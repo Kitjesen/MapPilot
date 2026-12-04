@@ -192,7 +192,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
               <div data-kind="planned"><dt>规划终点</dt><dd>{plannedGoal ? `${plannedGoal.x.toFixed(2)}, ${plannedGoal.y.toFixed(2)}, ${plannedGoal.z.toFixed(2)} m` : '等待预览'}</dd></div>
               <div><dt>端点偏移</dt><dd>{plannedGoal ? plannedGoal.offset < 0.001 ? '重合' : `${(plannedGoal.offset * 100).toFixed(1)} cm` : '—'}<span> · 到达范围 {goalAcceptanceRadius.toFixed(2)} m</span></dd></div>
             </dl>
-            {goalPreviewError && <p className={styles.goalPreviewReason}>{goalPreviewError}</p>}
+            {goalPreviewMessage && <p className={styles.goalPreviewReason}>{goalPreviewMessage}</p>}
             <div className={styles.goalHeadingRow}>
               <label>终点朝向（可选）<input key={goalYaw} type="number" step="1" aria-label="到达朝向（度）"
                 defaultValue={goalYaw === undefined ? '' : (goalYaw * 180 / Math.PI).toFixed(1)} placeholder="不限" disabled={goalSendPending}

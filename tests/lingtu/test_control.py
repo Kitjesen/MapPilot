@@ -174,4 +174,4 @@ def test_thunder_v4_semantic_profile_selects_bpu_and_camera_rotation() -> None:
     assert "PerceptionModule" in plan.modules
     builder = host_builder_from_run_plan(plan)
     camera_entry = next(entry for entry in builder._entries if entry.alias == "camera")
-    assert camera_entry.config["rotate"] == 180
+    assert camera_entry.config["rotate"] == 0

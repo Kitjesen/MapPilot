@@ -543,3 +543,37 @@ def test_driver_startup_still_requires_current_status(tmp_path):
     blockers = []
     inspector._status_files(spec, blockers)
     assert blockers == [f"status_file_stale:{path}"]
+
+
+def test_systemd_runner_stops_restarting_unit_during_conflict_cleanup() -> None:
+    calls: list[list[str]] = []
+    states = {"lt-camera.service": "activating"}
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        if command[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+            unit = command[-1]
+            return subprocess.CompletedProcess(command, 0, stdout=f"{states.get(unit, 'inactive')}\n", stderr="")
+        if command[:2] == ["systemctl", "is-active"]:
+            unit = command[-1]
+            return subprocess.CompletedProcess(command, 0 if states.get(unit) == "active" else 3, stdout="", stderr="")
+        if command[:2] == ["systemctl", "stop"]:
+            states[command[-1]] = "inactive"
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if command[:2] == ["systemctl", "start"]:
+            states[command[-1]] = "active"
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if command[:4] == ["systemctl", "show", "-p", "LoadState"]:
+            return subprocess.CompletedProcess(command, 0, stdout="loaded\n", stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    manager = Systemd(use_sudo=False, runner=run, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    assert manager.active("lt-camera.service") is False
+    assert manager.stopping_needed("lt-camera.service") is True
+
+    plan = _field_product()
+    plan = replace(plan, stop_before_start=("lt-camera.service",))
+    runner = SystemdRunner(manager, FakeReadiness())
+    assert runner.quiesce(plan).stopped == ["lt-camera.service"]
+    assert ["systemctl", "stop", "lt-camera.service"] in calls
+    assert states["lt-camera.service"] == "inactive"

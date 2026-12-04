@@ -15,52 +15,26 @@ It is deliberately not a planner, Product, or module orchestrator:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 
-from runtime.plugin_seed import (
-    register_plugin_module_catalog,
-    seed_registered_plugins,
-)
+from runtime.plugin_seed import register_plugin_module_catalog
 
 CATALOG_NAME = "lingtu_builtin"
 BASE_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = {
     "driver": ("drivers.sim.stub",),
     "driver_protocol": ("drivers.sim.stub",),
-    "driver_sim": (
-        "drivers.sim.mujoco.driver",
-        "drivers.sim.endpoint",
-    ),
-    "lidar": (
-        "drivers.real.lidar.module",
-        "drivers.sim.lidar.module",
-    ),
+    "driver_sim": ("drivers.sim.mujoco.driver",),
     "teleop": ("drivers.real.camera_jpeg_relay",),
-    "camera": (
-        "drivers.real.camera.module",
-        "drivers.real.camera.dds_module",
-    ),
-    "camera_sim": ("drivers.sim.camera.module",),
+    "camera": ("drivers.real.camera.dds_module",),
     "navigation": (
         "nav.commands.module",
         "nav.inspection.service",
         "nav.skills.skills_module",
     ),
-    "slam": (
-        "localization.profiles",
-        "localization.adapters.status",
-    ),
-    "exploration": (
-        "explore.tare.module",
-        "explore.tare.supervisor",
-    ),
+    "slam": ("localization.adapters.status",),
     "perception": (
         "perception.backends",
         "perception.module",
-    ),
-    "reconstruction": (
-        "perception.reconstruction.reconstruction_module",
-        "perception.reconstruction.dataset_recorder_module",
-        "perception.reconstruction.keyframe_exporter_module",
     ),
     "decision": (
         "decision.modules.semantic_planner",
@@ -76,7 +50,6 @@ BASE_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = {
         "memory.modules.locations",
         "memory.modules.vector",
         "memory.modules.temporal",
-        "memory.modules.topology",
     ),
     "gateway": (
         "gateway.gateway_module",
@@ -90,14 +63,11 @@ BUILTIN_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = BASE_PLUGIN_MODULES
 
 DEFAULT_BUILTIN_PLUGIN_GROUPS: tuple[str, ...] = (
     "driver",
-    "lidar",
     "teleop",
     "camera",
     "navigation",
     "slam",
-    "exploration",
     "perception",
-    "reconstruction",
     "llm",
     "decision",
     "memory",
@@ -112,27 +82,6 @@ def install_builtin_plugin_catalog() -> None:
         BUILTIN_PLUGIN_MODULES,
         default_groups=DEFAULT_BUILTIN_PLUGIN_GROUPS,
         replace=True,
-    )
-
-
-def seed_builtin_plugins(
-    groups: Iterable[str] | None = None,
-    *,
-    reload_loaded: bool = False,
-    strict: bool = False,
-) -> dict[str, dict[str, list[str]]]:
-    """Import selected LingTu built-in plugin groups.
-
-    This function is the normal startup entrypoint for product plugin
-    registration. It imports only the requested groups.
-    """
-
-    install_builtin_plugin_catalog()
-    return seed_registered_plugins(
-        groups,
-        catalog_names=(CATALOG_NAME,),
-        reload_loaded=reload_loaded,
-        strict=strict,
     )
 
 

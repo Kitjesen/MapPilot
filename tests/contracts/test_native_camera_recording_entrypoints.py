@@ -82,10 +82,12 @@ def test_field_camera_shm_ring_absorbs_segment_rotation_backlog() -> None:
 
 
 def test_camera_image_shm_inherits_the_latest_camera_info_calibration() -> None:
-    producer = _read(ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera_dds.cpp")
+    producer = _read(ROOT / "src" / "kernels" / "media" / "camera_rt" / "src" / "camera_dds.rs")
+    runner = _read(ROOT / "src" / "kernels" / "media" / "camera_rt" / "src" / "bin" / "lingtu_camera_dds.rs")
 
-    assert "RecordHeader withCalibrationFrom" in producer
-    assert producer.count("withCalibrationFrom(header, last_info_header)") == 2
+    assert "pub fn attach_calibration(" in producer
+    assert "with_calibration_from(" in producer
+    assert runner.count("attach_calibration(&out_header, last_info_header.as_ref(), cfg.rotate_deg)") == 2
 
 
 def test_default_camera_encoder_is_generic_software_not_a_platform_sdk() -> None:
@@ -152,3 +154,29 @@ def test_native_release_carries_the_camera_runtime_used_by_systemd() -> None:
     assert "extensions/depthengine" in package
     assert '"${ROOT}/build/orbbec_native/lib/"' in package
     assert '"${INSTALL_PREFIX}/lib/"' in package
+
+
+# Python launch config, run_camera_dds.sh, and lingtu_camera_dds agree on output_format values.
+def test_camera_output_format_aligns() -> None:
+    from lingtu.assembly.config.camera import camera_environment
+    from runtime.config import CameraConfig
+
+    runner = _read(ROOT / "scripts" / "deploy" / "thunder" / "run_camera_dds.sh")
+    producer = _read(ROOT / "src" / "kernels" / "media" / "camera_rt" / "src" / "camera_dds.rs")
+    camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
+    base = yaml.safe_load(_read(ROOT / "config/system/settings/camera.yaml"))["camera"]
+
+    # Omitting output_format defaults to native across Python config and shell launcher.
+    omitted = {k: dict(v) for k, v in base.items()}
+    omitted["shm"].pop("output_format", None)
+    assert camera_environment(omitted, CameraConfig(), include_video=False)["LINGTU_CAMERA_OUTPUT_FORMAT"] == "native"
+    assert ': "${LINGTU_CAMERA_OUTPUT_FORMAT:=native}"' in runner
+
+    for fmt in ("native", "nv12", "rgb8", "bgr8"):
+        cfg = {k: dict(v) for k, v in base.items()}
+        cfg["shm"]["output_format"] = fmt
+        assert camera_environment(cfg, CameraConfig(), include_video=False)["LINGTU_CAMERA_OUTPUT_FORMAT"] == fmt
+        assert f'"{fmt}"' in producer
+
+    # Linux SHM camera recorder accepts nv12 frames alongside rgb8/bgr8.
+    assert '"nv12"' in camera_linux

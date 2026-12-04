@@ -440,6 +440,94 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   )
 })
 
+interface ToolRelocControlProps {
+  quickRelocPick: boolean
+  quickRelocPending: boolean
+  savedMapRelocalizeSupported: boolean
+  activeMapName?: string | null
+  connected: boolean
+  onGlobalRelocalize?: () => void
+  onToggleQuickReloc?: () => void
+  onOpenLocalizationDrawer?: () => void
+}
+
+function ToolRelocControl({
+  quickRelocPick, quickRelocPending, savedMapRelocalizeSupported, activeMapName,
+  connected, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer,
+}: ToolRelocControlProps) {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handlePointerDown = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('pointerdown', handlePointerDown, true)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [open])
+
+  return (
+    <>
+      <div ref={wrapRef} className={styles.toolRelocWrap}>
+        <button type="button" className={styles.cameraToggle}
+          data-active={quickRelocPick || open || undefined}
+          aria-expanded={open}
+          aria-label={quickRelocPick ? '退出点选' : '重定位'}
+          title={quickRelocPick ? '退出点选' : '重定位'}
+          onClick={() => {
+            if (quickRelocPick && onToggleQuickReloc) {
+              setOpen(false)
+              onToggleQuickReloc()
+              return
+            }
+            setOpen(current => !current)
+          }}>
+          <LocateFixed size={16} aria-hidden="true" />
+          <span>{quickRelocPending ? '定位中…' : quickRelocPick ? '退出点选' : '重定位'}</span>
+        </button>
+        {open && (
+          <div className={`${styles.locPopover} ${styles.locPopoverRight}`} data-loc-popover="true" role="dialog" aria-label="快捷重定位">
+            {savedMapRelocalizeSupported && activeMapName && (
+              <div className={styles.locPopoverActions}>
+                {onGlobalRelocalize && (
+                  <button type="button" className={styles.locPopoverBtn} disabled={quickRelocPending || !connected}
+                    onClick={() => { setOpen(false); onGlobalRelocalize() }}>
+                    <RefreshCw size={13} aria-hidden="true" />{quickRelocPending ? '匹配中…' : '自动重定位'}
+                  </button>
+                )}
+                {onToggleQuickReloc && (
+                  <button type="button" className={styles.locPopoverBtn} data-active={quickRelocPick || undefined}
+                    disabled={!connected}
+                    onClick={() => { setOpen(false); onToggleQuickReloc() }}>
+                    <LocateFixed size={13} aria-hidden="true" />点选位姿
+                  </button>
+                )}
+              </div>
+            )}
+            {onOpenLocalizationDrawer && (
+              <button type="button" className={styles.locPopoverMore}
+                onClick={() => { setOpen(false); onOpenLocalizationDrawer() }}>
+                手动输入位姿
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      <span className={styles.toolHairline} aria-hidden="true" />
+    </>
+  )
+}
+
 export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
   const {
     observe, isMappingWorkspace, isMappingSession, mapEditing, stairEditing,
@@ -459,6 +547,12 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
     onOpenSavedMap, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer,
     notificationBell, teleopDock,
   } = props
+
+  const showToolReloc = !observe
+    && !mapEditing
+    && !stairEditing
+    && canRelocalize
+    && Boolean(onGlobalRelocalize || onToggleQuickReloc || onOpenLocalizationDrawer)
 
   return (
     <>
@@ -559,6 +653,18 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
               </button>
               <span className={styles.toolHairline} aria-hidden="true" />
             </>
+          )}
+          {showToolReloc && (
+            <ToolRelocControl
+              quickRelocPick={quickRelocPick}
+              quickRelocPending={quickRelocPending}
+              savedMapRelocalizeSupported={savedMapRelocalizeSupported}
+              activeMapName={activeMapName}
+              connected={connected}
+              onGlobalRelocalize={onGlobalRelocalize}
+              onToggleQuickReloc={onToggleQuickReloc}
+              onOpenLocalizationDrawer={onOpenLocalizationDrawer}
+            />
           )}
           {!observe && !mapEditing && !stairEditing && canFollow && onToggleFollow && (
             <>

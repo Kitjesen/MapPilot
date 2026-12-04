@@ -1066,7 +1066,7 @@ test('#68 PlannerTuning presets align robot_radius with descriptions', () => {
 // #69: Non-debug UI surfaces avoid raw codes, internal jargon, and preachy disclaimers.
 test('#69 non-debug UI surfaces omit jargon, raw codes, and preachy disclaimers', () => {
   // mapSavePresentation
-  assert.equal(mapSaveReason({ reason_code: 'pgo_timeout' }), '几何优化超时，原始点云仍保留。')
+  assert.equal(mapSaveReason({ reason_code: 'pgo_timeout' }), '优化超时')
   assert.doesNotMatch(mapSaveReason({ reason_code: 'pgo_timeout' }), /pgo_timeout/)
   assert.match(mapSaveReason({ reason_code: 'pgo_timeout' }, true), /pgo_timeout/)
   assert.equal(savedMapStatus({ schema_version: 1, ok: true, success: true, name: 'm1', ts: 1 }).detail, '地图已保存')

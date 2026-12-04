@@ -3,7 +3,7 @@
 //! normal-equation accumulation (`#![forbid(unsafe_code)]`, `std`-only).
 //!
 //! Eliminates thousands of per-point C++<->Rust FFI crossings per LiDAR scan
-//! by querying `IkdMap` and its owned `IkdTree` directly inside Rust.
+//! by querying `IkdMap` (`VoxelMap` or clean-room `SpatialPointGrid`) directly inside Rust.
 
 #![forbid(unsafe_code)]
 

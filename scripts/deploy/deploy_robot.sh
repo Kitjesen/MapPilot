@@ -60,8 +60,9 @@ from lingtu.assembly.build_scripts import product_native_build_scripts
 product = sys.argv[1]
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--variant")
+parser.add_argument("--profile")
 args, _ = parser.parse_known_args(sys.argv[3:])
-scripts = product_native_build_scripts(product, product_variant=args.variant, camera_driver=sys.argv[2])
+scripts = product_native_build_scripts(product, product_variant=(args.profile or args.variant), camera_driver=sys.argv[2])
 sys.stdout.write("\n".join(scripts))
 if scripts:
     sys.stdout.write("\n")
@@ -120,6 +121,10 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
     export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
     export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
+    if [ -f "${REPO}/scripts/build/rust_env.sh" ]; then
+        # shellcheck source=scripts/build/rust_env.sh
+        source "${REPO}/scripts/build/rust_env.sh"
+    fi
     echo "  mode: pure-rust=${LINGTU_PURE_RUST} (set LINGTU_PURE_RUST=0 for legacy CMake)"
     for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
         echo "  -> ${build_script}"
@@ -147,11 +152,36 @@ else
 fi
 
 echo "[5/5] Activation through ProductControl..."
-args=()
+profile="standard"
+mode_args=()
 if [ -n "${LINGTU_DEPLOY_MAP:-}" ]; then
-    args+=(--map "${LINGTU_DEPLOY_MAP}")
+    mode_args+=(--map "${LINGTU_DEPLOY_MAP}")
 fi
-args+=("$@")
-bash "${REPO}/scripts/lingtu" --robot "${ROBOT}" --env real switch "${PRODUCT}" "${args[@]}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --variant|--profile)
+            profile="${2:-standard}"
+            shift 2
+            ;;
+        --variant=*|--profile=*)
+            profile="${1#*=}"
+            shift
+            ;;
+        *)
+            mode_args+=("$1")
+            shift
+            ;;
+    esac
+done
+target_mode="${PRODUCT}"
+case "${target_mode}" in
+    tracking|inspection)
+        target_mode="nav"
+        ;;
+esac
+bash "${REPO}/scripts/lingtu" --robot "${ROBOT}" --env real up --profile "${profile}"
+if [ "${target_mode}" != "teleop_avoid" ] || [ "${#mode_args[@]}" -gt 0 ]; then
+    bash "${REPO}/scripts/lingtu" mode "${target_mode}" "${mode_args[@]}"
+fi
 
 echo "Deployment complete."

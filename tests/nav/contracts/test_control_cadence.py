@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 NAV_RT = ROOT / "src/kernels/nav/nav_rt/src"
 NAVD_BIN = NAV_RT / "bin/navd.rs"
+NAVD_LIFECYCLE = NAV_RT / "bin/navd/lifecycle.rs"
 NAVD_LIB = NAV_RT / "navd.rs"
 CONTROL_SETTINGS = ROOT / "config/system/settings/control.yaml"
 
@@ -22,14 +23,20 @@ def test_performance_metrics_do_not_own_motion() -> None:
 
 def test_driver_status_does_not_interrupt_navigation() -> None:
     navd_bin = NAVD_BIN.read_text(encoding="utf-8")
+    navd_lifecycle = NAVD_LIFECYCLE.read_text(encoding="utf-8")
     navd_lib = NAVD_LIB.read_text(encoding="utf-8")
     driver_drain = navd_bin.split("while let Ok(Some((ds, _))) = driver_sub.take()", 1)[1].split(
         "while let Ok(Some((ms, _))) = maps_state_sub.take()", 1
     )[0]
+    driver_handler = navd_lifecycle.split("fn handle_driver_control_state(", 1)[1].split(
+        "fn clear_local_path(", 1
+    )[0]
 
-    assert "driver_authority_previous" not in navd_bin + navd_lib
-    assert "DriverAuthorityLost" not in navd_bin + navd_lib
-    assert "rt.driver_zero_output = ds.zero_output;" in driver_drain
+    assert "driver_authority_previous" not in navd_bin + navd_lifecycle + navd_lib
+    assert "DriverAuthorityLost" not in navd_bin + navd_lifecycle + navd_lib
+    assert "rt.handle_driver_control_state(" in driver_drain
+    assert "self.stop_evidence.on_driver_state(ds, mono_s);" in driver_handler
+    assert "if !(motors_dropped || posture_grounded || fault_entered)" in driver_handler
     assert "cancel_active_goal" not in driver_drain
     assert "fail_active_goal" not in driver_drain
 

@@ -1240,11 +1240,11 @@ class CloudViewerService:
     def on_map_observation(self, frame: MapObservationFrame) -> None:
         """Render a current registered scan using its exact scan-time transform."""
         with self._scene_lock:
-            age_s = time.time() - frame.ts
+            # Receipt is the freshness signal; epoch/sequence order rejects replays.
+            # The stamp is sensor time and is never compared with host wall time,
+            # which jumps after an NTP step on boards without an RTC.
             if (
-                age_s > 2.0
-                or age_s < -1.0
-                or frame.reset_epoch < self._observation_epoch
+                frame.reset_epoch < self._observation_epoch
                 or (
                     frame.reset_epoch == self._observation_epoch
                     and frame.sequence <= self._observation_sequence

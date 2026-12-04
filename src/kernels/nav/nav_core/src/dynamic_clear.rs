@@ -126,7 +126,7 @@ impl DynamicClearCore {
             let keep = self
                 .evidence
                 .get(&key)
-                .map_or(false, |ev| self.should_keep(ev, stamp_s, cur_frame, &mut ray_cleared));
+                .is_some_and(|ev| self.should_keep(ev, stamp_s, cur_frame, &mut ray_cleared));
             if keep {
                 res.kept_xyzi.extend_from_slice(&[x, y, z, intensity]);
             } else {

@@ -1,12 +1,6 @@
-//! Safe 3-level adaptive probability-plane octree (`IkdMap`) owning an arena-indexed
-//! `IkdTree` directly in Rust (`#![forbid(unsafe_code)]`, `std`-only).
-//!
-//! Ported from `src/localization/ltlio/detail/IkdMap.hpp`:
-//! - Owns `IkdTree`, per-point 3x3 covariance map, and 1 m root-cell 3-level adaptive
-//!   probability-plane octree cache with lazy GenZ-LIO hybrid point buckets.
-//! - Runs KNN insertion filtering, voxel/local-cube/point-budget pruning, and
-//!   deterministic parallel root plane refreshes (`std::thread::scope`) directly
-//!   against the owned `IkdTree` with zero per-point FFI crossings.
+//! Safe 3-level adaptive probability-plane octree (`IkdMap`) backed by either our
+//! GenZ-style probabilistic `VoxelMap` (production default) or clean-room `SpatialPointGrid`
+//! directly in Rust (`#![forbid(unsafe_code)]`, `std`-only).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::deskew::LtSlamPoint;
 use crate::icp_core::{fit_probability_plane, LtSlamProbabilityPlane};
-use crate::ikd_tree::{IkdTree, LtSlamIkdBox, LtSlamIkdTreeConfig};
+use crate::spatial_point_grid::{LtSlamIkdBox, SpatialPointGrid};
 use crate::voxel_map::{VoxelMap, VoxelMapConfig};
 
 const MAX_PLANE_SUPPORT: usize = 100;
@@ -571,11 +565,11 @@ fn refresh_plane_node(
     );
 }
 
-/// Incremental 3D map owning `IkdTree`, per-point covariances, and the 3-level
-/// adaptive probability-plane octree cache.
+/// Incremental 3D map owning a clean-room `SpatialPointGrid` fallback, per-point
+/// covariances, 3-level adaptive probability-plane octree cache, and primary `VoxelMap`.
 pub struct IkdMap {
     config: LtSlamIkdMapConfig,
-    tree: IkdTree,
+    tree: SpatialPointGrid,
     initialized: bool,
     map_resolution: f64,
     localmap_initialized: bool,
@@ -604,8 +598,7 @@ impl IkdMap {
         {
             return None;
         }
-        let tree_cfg = LtSlamIkdTreeConfig::default();
-        let tree = IkdTree::new(tree_cfg)?;
+        let tree = SpatialPointGrid::new(0.2)?;
         Some(Self {
             map_resolution: config.default_map_resolution,
             config,
@@ -632,7 +625,7 @@ impl IkdMap {
         }
         if map_resolution > 0.0 {
             self.map_resolution = map_resolution;
-            let _ = self.tree.set_downsample_param(map_resolution as f32);
+            let _ = self.tree.set_downsample_size(map_resolution as f32);
         }
         self.initialized = true;
         true
@@ -674,7 +667,7 @@ impl IkdMap {
     }
 
     #[inline]
-    pub fn tree(&self) -> &IkdTree {
+    pub fn tree(&self) -> &SpatialPointGrid {
         &self.tree
     }
 

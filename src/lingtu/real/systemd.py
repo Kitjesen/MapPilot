@@ -85,6 +85,16 @@ class Systemd:
         )
         return result.returncode == 0
 
+    def stopping_needed(self, target: str) -> bool:
+        """Return whether *target* is active or in auto-restart backoff."""
+
+        result = self._run(
+            ["systemctl", "show", "-p", "ActiveState", "--value", target],
+            timeout_s=5.0,
+        )
+        state = (result.stdout or "").strip()
+        return result.returncode == 0 and state in {"active", "activating", "reloading", "deactivating"}
+
     def identity(self, target: str) -> dict[str, int | str]:
         """Return the exact live systemd invocation identity for *target*."""
 
@@ -629,7 +639,7 @@ class SystemdRunner:
             for target in plan.stop_before_start:
                 conflicting_process = process_by_target.get(target)
                 if conflicting_process is None:
-                    if not self._manager.active(target):
+                    if not self._target_needs_stop(target):
                         continue
                     self._manager.stop(target, float(timeouts.get(target, 15)))
                 else:
@@ -786,7 +796,7 @@ class SystemdRunner:
             try:
                 process = process_by_target.get(target)
                 if process is None:
-                    if not self._manager.active(target):
+                    if not self._target_needs_stop(target):
                         continue
                     self._manager.stop(target, float(timeouts.get(target, 15)))
                 else:
@@ -1005,10 +1015,16 @@ class SystemdRunner:
             and command.shutdown.kind == "file"
         )
 
+    def _target_needs_stop(self, target: str) -> bool:
+        needs_stop = getattr(self._manager, "stopping_needed", None)
+        if callable(needs_stop):
+            return bool(needs_stop(target))
+        return bool(self._manager.active(target))
+
     def _should_stop_process(self, process: ProcessSpec) -> bool:
         """Keep evidence-bearing stops independent of transient liveness probes."""
 
-        return self._requires_stop_evidence(process) or self._manager.active(
+        return self._requires_stop_evidence(process) or self._target_needs_stop(
             process.target
         )
 

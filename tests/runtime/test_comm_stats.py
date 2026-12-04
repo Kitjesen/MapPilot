@@ -308,5 +308,96 @@ class TestHostBuilderCommHealth(unittest.TestCase):
         system.stop()
 
 
+class TestClockJumpStats(unittest.TestCase):
+    """Port age, rate, callback latency, and throttling survive wall-clock steps."""
+
+    def test_out_clock_jump_resilience(self):
+        from unittest.mock import patch
+
+        wall = [1_700_000_000.0]
+        mono = [100.0]
+        with (
+            patch("runtime.stream.time.time", side_effect=lambda: wall[0]),
+            patch("runtime.stream.time.monotonic", side_effect=lambda: mono[0]),
+        ):
+            o = Out(int, "jump_out")
+            o.publish(1)
+            self.assertEqual(o.last_ts, 1_700_000_000.0)
+
+            wall[0] += 919.6
+            mono[0] += 0.25
+            self.assertAlmostEqual(o.stale_ms, 250.0, places=3)
+
+            wall[0] -= 1000.0
+            mono[0] += 0.75
+            o.publish(2)
+            mono[0] += 1.0
+            o.publish(3)
+            self.assertAlmostEqual(o.rate_hz, 1.0, places=3)
+            self.assertEqual(o.last_ts, wall[0])
+            mono[0] += 0.1
+            self.assertAlmostEqual(o.stale_ms, 100.0, places=3)
+
+            def fail_cb(_msg):
+                raise ValueError("boom")
+
+            o._add_callback(fail_cb)
+            with patch("runtime.stream.logger.exception") as mock_log:
+                o.publish(4)
+                self.assertEqual(mock_log.call_count, 1)
+                wall[0] += 919.6
+                mono[0] += 1.0
+                o.publish(5)
+                self.assertEqual(mock_log.call_count, 1)
+                wall[0] -= 1000.0
+                mono[0] += 4.0
+                o.publish(6)
+                self.assertEqual(mock_log.call_count, 2)
+
+    def test_in_clock_jump_resilience(self):
+        from unittest.mock import patch
+
+        wall = [1_700_000_000.0]
+        mono = [200.0]
+        delivered = []
+        with (
+            patch("runtime.stream.time.time", side_effect=lambda: wall[0]),
+            patch("runtime.stream.time.monotonic", side_effect=lambda: mono[0]),
+        ):
+            p = In(int, "jump_in")
+            p.set_policy("throttle", interval=0.1)
+
+            def cb(msg):
+                delivered.append(msg)
+                wall[0] -= 60.0
+                mono[0] += 0.015
+
+            p.subscribe(cb)
+            p._deliver(1)
+            self.assertEqual(delivered, [1])
+            self.assertAlmostEqual(p.max_callback_ms, 15.0, places=3)
+
+            # Backward wall step must not stall throttle or corrupt stale_ms.
+            mono[0] += 0.05
+            p._deliver(2)
+            self.assertEqual(delivered, [1])
+            self.assertEqual(p.drop_count, 1)
+
+            mono[0] += 0.05
+            p._deliver(3)
+            self.assertEqual(delivered, [1, 3])
+            self.assertAlmostEqual(p.stale_ms, 15.0, places=3)
+
+            # Forward NTP step (+919.6s) must not distort stale_ms or rate_hz.
+            wall[0] += 919.6
+            expected_wall = wall[0]
+            mono[0] = 202.0
+            p._deliver(4)
+            self.assertAlmostEqual(p.rate_hz, 1.5, places=3)
+            self.assertEqual(p.last_ts, expected_wall)
+            mono[0] = 202.2
+            self.assertAlmostEqual(p.stale_ms, 200.0, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

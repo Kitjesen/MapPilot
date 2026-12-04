@@ -71,5 +71,4 @@ critical_modules:
   - host.bus
   - nav.commands
   - GatewayModule
-forbidden_modules:
-  - SimEndpointDriverModule
+forbidden_modules: []

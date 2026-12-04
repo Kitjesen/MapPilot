@@ -7,8 +7,6 @@ over local callbacks, SHM, DDS, LCM, or another adapter.
 
 from __future__ import annotations
 
-import json
-import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -23,102 +21,9 @@ MAP_FRAME_ID = map_frame_id()
 MAP_CLOUD_FRAME_SCHEMA = "map.cloud_frame"
 MAP_OBSERVATION_FRAME_SCHEMA = "map.observation_frame"
 SEMANTIC_LABELS_FRAME_SCHEMA = "map.semantic_labels_frame"
-SEMANTIC_SAVE_REQUEST_SCHEMA = "map.semantic_save_request"
-SEMANTIC_SAVE_RESULT_SCHEMA = "map.semantic_save_result"
 MAP_SCENE_FRAME_SCHEMA = "map.scene_frame"
-MAP_CONTROL_REQUEST_SCHEMA = "map.control_request.v1"
 VALID_MAP_CLOUD_MODES = frozenset({"FULL", "KEYFRAME", "INCREMENTAL"})
 VALID_MAP_OBSERVATION_KINDS = frozenset({"INCREMENTAL"})
-
-_HEADER_LEN = struct.Struct("<I")
-
-
-def _encode_json_message(payload: dict[str, Any]) -> bytes:
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return _HEADER_LEN.pack(len(encoded)) + encoded
-
-
-def _decode_json_message(data: bytes, name: str) -> dict[str, Any]:
-    if len(data) < _HEADER_LEN.size:
-        raise ValueError(f"encoded {name} is too short")
-    payload_size = _HEADER_LEN.unpack_from(data, 0)[0]
-    payload = data[_HEADER_LEN.size :]
-    if len(payload) != payload_size:
-        raise ValueError(f"encoded {name} payload size mismatch")
-    decoded = json.loads(payload.decode("utf-8"))
-    if not isinstance(decoded, dict):
-        raise ValueError(f"encoded {name} payload must be an object")
-    return decoded
-
-
-@dataclass(frozen=True)
-class MapControlRequest:
-    """Validated in-process request for the Host maps adapter.
-
-    The runtime previously moved map commands as unvalidated JSON strings.
-    This object now keeps local Module calls explicit. It is not the pending
-    typed DDS control/query contract for the field ``mapd`` process.
-    """
-
-    msg_name: ClassVar[str] = "map.MapControlRequest"
-
-    action: str
-    params: dict[str, Any] = field(default_factory=dict)
-    request_id: str = ""
-    schema_version: str = MAP_CONTROL_REQUEST_SCHEMA
-
-    def __post_init__(self) -> None:
-        action = str(self.action or "").strip()
-        if not action:
-            raise ValueError("map control action is required")
-        if not isinstance(self.params, dict):
-            raise TypeError("map control params must be a dict")
-        if self.schema_version != MAP_CONTROL_REQUEST_SCHEMA:
-            raise ValueError(f"schema_version must be {MAP_CONTROL_REQUEST_SCHEMA!r}")
-        object.__setattr__(self, "action", action)
-        object.__setattr__(self, "request_id", str(self.request_id or ""))
-        object.__setattr__(self, "params", dict(self.params))
-
-    @classmethod
-    def from_mapping(cls, value: dict[str, Any]) -> MapControlRequest:
-        """Build a request from an API or CLI mapping without JSON transport."""
-        if not isinstance(value, dict):
-            raise TypeError("map control request must be a mapping")
-        payload = dict(value)
-        action = str(payload.pop("action", "") or "")
-        request_id = str(payload.pop("request_id", "") or payload.get("idempotency_key", "") or "")
-        payload.pop("schema_version", None)
-        return cls(action=action, params=payload, request_id=request_id)
-
-    def to_mapping(self) -> dict[str, Any]:
-        """Return the command-router view used by the native adapter shell."""
-        payload = dict(self.params)
-        payload["action"] = self.action
-        if self.request_id:
-            payload.setdefault("request_id", self.request_id)
-        return payload
-
-    def encode(self) -> bytes:
-        """Encode this request for a routed transport."""
-        return _encode_json_message(
-            {
-                "schema_version": self.schema_version,
-                "action": self.action,
-                "request_id": self.request_id,
-                "params": self.params,
-            }
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> MapControlRequest:
-        """Decode and validate one routed control request."""
-        payload = _decode_json_message(data, "MapControlRequest")
-        return cls(
-            action=str(payload.get("action") or ""),
-            params=payload.get("params"),  # type: ignore[arg-type]
-            request_id=str(payload.get("request_id") or ""),
-            schema_version=str(payload.get("schema_version") or ""),
-        )
 
 
 @dataclass
@@ -252,59 +157,6 @@ class MapCloudFrame:
             sequence=int(data.get("sequence", 0) or 0),
             metadata=dict(data.get("metadata") or {}),
             schema_version=str(data.get("schema_version", MAP_CLOUD_FRAME_SCHEMA)),
-        )
-
-    def encode(self) -> bytes:
-        points = np.asarray(self.points, dtype=np.float32)
-        header = {
-            "schema_version": self.schema_version,
-            "mode": self.mode,
-            "ts": float(self.ts),
-            "frame_id": self.frame_id,
-            "map_id": self.map_id,
-            "source": self.source,
-            "sequence": int(self.sequence),
-            "metadata": dict(self.metadata),
-            "point_shape": [int(points.shape[0]), int(points.shape[1])],
-            "point_dtype": "float32",
-        }
-        header_bytes = json.dumps(
-            header,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(header_bytes)) + header_bytes + points.astype("<f4", copy=False).tobytes()
-
-    @classmethod
-    def decode(cls, data: bytes) -> MapCloudFrame:
-        if len(data) < _HEADER_LEN.size:
-            raise ValueError("encoded MapCloudFrame is too short")
-        header_len = _HEADER_LEN.unpack_from(data, 0)[0]
-        start = _HEADER_LEN.size
-        end = start + header_len
-        if len(data) < end:
-            raise ValueError("encoded MapCloudFrame header is truncated")
-        header = json.loads(data[start:end].decode("utf-8"))
-        rows, cols = header.get("point_shape", [0, 3])
-        rows = int(rows)
-        cols = int(cols)
-        if rows < 0 or cols < 3:
-            raise ValueError(f"invalid point_shape: {[rows, cols]}")
-        expected_bytes = rows * cols * 4
-        payload = data[end:]
-        if len(payload) != expected_bytes:
-            raise ValueError(f"point payload size mismatch: expected {expected_bytes}, got {len(payload)}")
-        points = np.frombuffer(payload, dtype="<f4").reshape(rows, cols).copy()
-        return cls(
-            points=points,
-            mode=str(header.get("mode", "FULL")),
-            ts=float(header.get("ts", 0.0) or time.time()),
-            frame_id=str(header.get("frame_id", MAP_FRAME_ID) or MAP_FRAME_ID),
-            map_id=str(header.get("map_id", "") or ""),
-            source=str(header.get("source", "") or ""),
-            sequence=int(header.get("sequence", 0) or 0),
-            metadata=dict(header.get("metadata") or {}),
-            schema_version=str(header.get("schema_version", MAP_CLOUD_FRAME_SCHEMA)),
         )
 
 
@@ -469,40 +321,6 @@ class MapObservationFrame:
             schema_version=str(data.get("schema_version", MAP_OBSERVATION_FRAME_SCHEMA)),
         )
 
-    def encode(self) -> bytes:
-        points = np.asarray(self.points, dtype=np.float32)
-        header = self.to_dict(include_points=False)
-        header["point_shape"] = [int(points.shape[0]), int(points.shape[1])]
-        header["point_dtype"] = "float32"
-        header_bytes = json.dumps(
-            header,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return _HEADER_LEN.pack(len(header_bytes)) + header_bytes + points.astype("<f4", copy=False).tobytes()
-
-    @classmethod
-    def decode(cls, data: bytes) -> MapObservationFrame:
-        if len(data) < _HEADER_LEN.size:
-            raise ValueError("encoded MapObservationFrame is too short")
-        header_len = _HEADER_LEN.unpack_from(data, 0)[0]
-        start = _HEADER_LEN.size
-        end = start + header_len
-        if len(data) < end:
-            raise ValueError("encoded MapObservationFrame header is truncated")
-        header = json.loads(data[start:end].decode("utf-8"))
-        rows, cols = header.get("point_shape", [0, 3])
-        rows = int(rows)
-        cols = int(cols)
-        if rows <= 0 or cols not in (3, 4):
-            raise ValueError(f"invalid point_shape: {[rows, cols]}")
-        expected_bytes = rows * cols * 4
-        payload = data[end:]
-        if len(payload) != expected_bytes:
-            raise ValueError(f"point payload size mismatch: expected {expected_bytes}, got {len(payload)}")
-        header["points"] = np.frombuffer(payload, dtype="<f4").reshape(rows, cols).copy()
-        return cls.from_dict(header)
-
 
 @dataclass
 class SemanticLabelsFrame:
@@ -583,173 +401,6 @@ class SemanticLabelsFrame:
             data["confidence"] = self.confidence.tolist()
         return data
 
-    def encode(self) -> bytes:
-        header = self.to_dict(include_labels=False)
-        header_bytes = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        confidence_payload = self.confidence.astype("<f4", copy=False).tobytes() if self.confidence.size else b""
-        return (
-            _HEADER_LEN.pack(len(header_bytes))
-            + header_bytes
-            + self.labels.astype("<u2", copy=False).tobytes()
-            + confidence_payload
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> SemanticLabelsFrame:
-        if len(data) < _HEADER_LEN.size:
-            raise ValueError("encoded SemanticLabelsFrame is too short")
-        header_len = _HEADER_LEN.unpack_from(data, 0)[0]
-        start = _HEADER_LEN.size
-        end = start + header_len
-        if len(data) < end:
-            raise ValueError("encoded SemanticLabelsFrame header is truncated")
-        header = json.loads(data[start:end].decode("utf-8"))
-        count = int(header.get("num_labels", 0))
-        if count <= 0:
-            raise ValueError("encoded SemanticLabelsFrame label count is invalid")
-        labels_size = count * 2
-        confidence_size = count * 4 if header.get("has_confidence") else 0
-        payload = data[end:]
-        if len(payload) != labels_size + confidence_size:
-            raise ValueError("encoded SemanticLabelsFrame payload size mismatch")
-        labels = np.frombuffer(payload[:labels_size], dtype="<u2").copy()
-        confidence = np.frombuffer(payload[labels_size:], dtype="<f4").copy() if confidence_size else []
-        return cls(
-            labels=labels,
-            confidence=confidence,
-            sequence=int(header.get("sequence", 0)),
-            ts=float(header.get("ts", 0.0)),
-            frame_id=str(header.get("frame_id", "")),
-            taxonomy=str(header.get("taxonomy", "")),
-            taxonomy_version=int(header.get("taxonomy_version", 0)),
-            source=str(header.get("source", "")),
-            metadata=dict(header.get("metadata") or {}),
-            schema_version=str(header.get("schema_version", SEMANTIC_LABELS_FRAME_SCHEMA)),
-        )
-
-
-@dataclass(frozen=True)
-class SemanticSaveRequest:
-    """Request an atomic native snapshot of the live semantic map."""
-
-    msg_name: ClassVar[str] = "map.SemanticSaveRequest"
-
-    request_id: str
-    map_id: str
-    path: str
-    schema_version: str = SEMANTIC_SAVE_REQUEST_SCHEMA
-
-    def __post_init__(self) -> None:
-        if not all(isinstance(value, str) for value in (self.request_id, self.map_id, self.path, self.schema_version)):
-            raise TypeError("semantic save request fields must be strings")
-        if self.schema_version != SEMANTIC_SAVE_REQUEST_SCHEMA:
-            raise ValueError(f"schema_version must be {SEMANTIC_SAVE_REQUEST_SCHEMA!r}")
-        if not self.request_id.strip():
-            raise ValueError("request_id is required")
-        if not self.map_id.strip():
-            raise ValueError("map_id is required")
-        if not self.path.strip():
-            raise ValueError("path is required")
-
-    def encode(self) -> bytes:
-        """Encode the save request for routed runtime delivery."""
-        return _encode_json_message(
-            {
-                "schema_version": self.schema_version,
-                "request_id": self.request_id,
-                "map_id": self.map_id,
-                "path": self.path,
-            }
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> SemanticSaveRequest:
-        """Decode a routed semantic save request."""
-        payload = _decode_json_message(data, "SemanticSaveRequest")
-        return cls(
-            request_id=payload.get("request_id"),  # type: ignore[arg-type]
-            map_id=payload.get("map_id"),  # type: ignore[arg-type]
-            path=payload.get("path"),  # type: ignore[arg-type]
-            schema_version=payload.get("schema_version"),  # type: ignore[arg-type]
-        )
-
-
-@dataclass(frozen=True)
-class SemanticSaveResult:
-    """Result of an atomic native semantic-map snapshot request."""
-
-    msg_name: ClassVar[str] = "map.SemanticSaveResult"
-
-    request_id: str
-    map_id: str
-    path: str
-    success: bool
-    generation: int = 0
-    voxel_count: int = 0
-    message: str = ""
-    schema_version: str = SEMANTIC_SAVE_RESULT_SCHEMA
-
-    def __post_init__(self) -> None:
-        if not all(
-            isinstance(value, str)
-            for value in (
-                self.request_id,
-                self.map_id,
-                self.path,
-                self.message,
-                self.schema_version,
-            )
-        ):
-            raise TypeError("semantic save result text fields must be strings")
-        if not isinstance(self.success, bool):
-            raise TypeError("success must be bool")
-        if not isinstance(self.generation, int) or isinstance(self.generation, bool):
-            raise TypeError("generation must be int")
-        if not isinstance(self.voxel_count, int) or isinstance(self.voxel_count, bool):
-            raise TypeError("voxel_count must be int")
-        if self.schema_version != SEMANTIC_SAVE_RESULT_SCHEMA:
-            raise ValueError(f"schema_version must be {SEMANTIC_SAVE_RESULT_SCHEMA!r}")
-        if not self.request_id.strip():
-            raise ValueError("request_id is required")
-        if not self.map_id.strip():
-            raise ValueError("map_id is required")
-        if not self.path.strip():
-            raise ValueError("path is required")
-        if self.generation < 0:
-            raise ValueError("generation must be non-negative")
-        if self.voxel_count < 0:
-            raise ValueError("voxel_count must be non-negative")
-
-    def encode(self) -> bytes:
-        """Encode the save result for routed runtime delivery."""
-        return _encode_json_message(
-            {
-                "schema_version": self.schema_version,
-                "request_id": self.request_id,
-                "map_id": self.map_id,
-                "path": self.path,
-                "success": self.success,
-                "generation": self.generation,
-                "voxel_count": self.voxel_count,
-                "message": self.message,
-            }
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> SemanticSaveResult:
-        """Decode a routed semantic save result."""
-        payload = _decode_json_message(data, "SemanticSaveResult")
-        return cls(
-            request_id=payload.get("request_id"),  # type: ignore[arg-type]
-            map_id=payload.get("map_id"),  # type: ignore[arg-type]
-            path=payload.get("path"),  # type: ignore[arg-type]
-            success=payload.get("success"),  # type: ignore[arg-type]
-            generation=payload.get("generation"),  # type: ignore[arg-type]
-            voxel_count=payload.get("voxel_count"),  # type: ignore[arg-type]
-            message=payload.get("message"),  # type: ignore[arg-type]
-            schema_version=payload.get("schema_version"),  # type: ignore[arg-type]
-        )
-
 
 @dataclass
 class MapSceneFrame:
@@ -812,20 +463,3 @@ class MapSceneFrame:
             "metadata": dict(self.metadata),
             "layers": layers,
         }
-
-    def encode(self) -> bytes:
-        return _encode_json_message(self.to_dict(include_payload=False))
-
-    @classmethod
-    def decode(cls, data: bytes) -> MapSceneFrame:
-        payload = _decode_json_message(data, "MapSceneFrame")
-        return cls(
-            layers=list(payload.get("layers") or []),
-            ts=float(payload.get("ts", 0.0) or time.time()),
-            frame_id=str(payload.get("frame_id", MAP_FRAME_ID) or MAP_FRAME_ID),
-            map_id=str(payload.get("map_id", "") or ""),
-            source=str(payload.get("source", "") or ""),
-            sequence=int(payload.get("sequence", 0) or 0),
-            metadata=dict(payload.get("metadata") or {}),
-            schema_version=str(payload.get("schema_version", MAP_SCENE_FRAME_SCHEMA)),
-        )

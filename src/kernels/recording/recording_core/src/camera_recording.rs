@@ -260,25 +260,36 @@ fn validate_relative_segment_path(value: &str) -> RecResult<()> {
     Ok(())
 }
 
-fn bytes_per_pixel(encoding: &str) -> u32 {
-    if encoding == "rgb8" || encoding == "bgr8" {
-        3
-    } else {
-        0
+fn is_supported_encoding(encoding: &str) -> bool {
+    matches!(encoding, "rgb8" | "bgr8" | "nv12")
+}
+
+fn expected_payload_len(encoding: &str, width: u32, height: u32, stride: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
     }
+    let (min_stride, rows) = match encoding {
+        "rgb8" | "bgr8" => (width.checked_mul(3)?, height as usize),
+        "nv12" => {
+            if width % 2 != 0 || height % 2 != 0 {
+                return None;
+            }
+            let h = height as usize;
+            (width, h.checked_add(h / 2)?)
+        }
+        _ => return None,
+    };
+    if stride < min_stride {
+        return None;
+    }
+    (stride as usize).checked_mul(rows)
 }
 
 fn validate_frame(frame: &CameraFrame) -> RecResult<()> {
-    let bpp = bytes_per_pixel(&frame.encoding);
-    let expected_len = (frame.stride as usize).checked_mul(frame.height as usize);
-    let min_stride = frame.width.checked_mul(bpp);
+    let expected_len = expected_payload_len(&frame.encoding, frame.width, frame.height, frame.stride);
     let valid = frame.sequence != 0
         && frame.timestamp_ns != 0
-        && frame.width != 0
-        && frame.height != 0
-        && bpp != 0
-        && min_stride.map(|ms| frame.stride >= ms).unwrap_or(false)
-        && expected_len.map(|el| frame.payload.len() == el).unwrap_or(false)
+        && expected_len == Some(frame.payload.len())
         && frame.fx.is_finite()
         && frame.fy.is_finite()
         && frame.cx.is_finite()
@@ -292,7 +303,7 @@ fn validate_frame(frame: &CameraFrame) -> RecResult<()> {
         && frame.dist_k3.is_finite();
     if !valid {
         return Err(RecError::runtime(
-            "camera frame is not a valid rgb8/bgr8 image",
+            "camera frame is not a valid rgb8/bgr8/nv12 image",
         ));
     }
     Ok(())
@@ -652,7 +663,7 @@ pub(crate) fn parse_segment_json(json: &str) -> RecResult<CameraSegment> {
         .map_err(|e| RecError::runtime(e.message().to_string()))?;
     validate_relative_segment_path(&segment.relative_path)?;
     if segment.codec.is_empty()
-        || bytes_per_pixel(&segment.source_encoding) == 0
+        || !is_supported_encoding(&segment.source_encoding)
         || segment.width == 0
         || segment.height == 0
         || segment.start_time_ns == 0

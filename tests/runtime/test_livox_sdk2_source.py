@@ -1,111 +1,63 @@
 from __future__ import annotations
 
-import io
 from pathlib import Path
 
-import pytest
-
-from drivers.real.lidar.impl.livox.sdk2_stream_source import (
-    _HEADER,
-    _IMU_PAYLOAD,
-    _MAGIC,
-    _RECORD_CLOUD,
-    _RECORD_IMU,
-    _parse_record,
-)
-from drivers.real.lidar.native.sdk import create_lidar_source
-from runtime.msgs.numpy_compat import np
-from runtime.msgs.sensor import POINT_DTYPE, Imu, LivoxPointFrame
+ROOT = Path(__file__).resolve().parents[2]
+CRATE = ROOT / "src" / "kernels" / "drivers" / "livox_lidar"
 
 
-def test_create_lidar_source_selects_sdk2_source() -> None:
-    source = create_lidar_source(ip="192.168.1.115")
-
-    assert source.__class__.__name__ == "Sdk2Source"
-    assert source.ip == "192.168.1.115"
-
-
-def test_sdk2_cloud_record_preserves_livox_metadata() -> None:
-    points = np.zeros(2, dtype=POINT_DTYPE)
-    points["x"] = [1.0, 2.0]
-    points["y"] = [3.0, 4.0]
-    points["z"] = [5.0, 6.0]
-    points["intensity"] = [7.0, 8.0]
-    points["offset_time_ns"] = [0, 1250]
-    points["tag"] = [11, 12]
-    points["line"] = [0, 3]
-    payload = points.tobytes()
-    header = _HEADER.pack(_MAGIC, _RECORD_CLOUD, 1_234_000_000, 42, len(points), len(payload))
-
-    frame = _parse_record(io.BytesIO(payload), header)
-
-    assert isinstance(frame, LivoxPointFrame)
-    assert frame.timestamp_ns == 1_234_000_000
-    assert frame.sequence == 42
-    assert frame.point_count == 2
-    assert frame.points["offset_time_ns"].tolist() == [0, 1250]
-    assert frame.points["tag"].tolist() == [11, 12]
-    assert frame.points["line"].tolist() == [0, 3]
-    assert frame.to_xyzi().shape == (2, 4)
-
-
-def test_sdk2_imu_record_maps_to_runtime_imu() -> None:
-    payload = _IMU_PAYLOAD.pack(0.1, 0.2, 0.3, 9.7, 0.0, -0.1)
-    header = _HEADER.pack(_MAGIC, _RECORD_IMU, 2_500_000_000, 7, 1, len(payload))
-
-    imu = _parse_record(io.BytesIO(payload), header)
-
-    assert isinstance(imu, Imu)
-    assert imu.ts == pytest.approx(2.5)
-    assert imu.angular_velocity.x == pytest.approx(0.1)
-    assert imu.angular_velocity.y == pytest.approx(0.2)
-    assert imu.angular_velocity.z == pytest.approx(0.3)
-    assert imu.linear_acceleration.x == pytest.approx(9.7)
+def test_python_lidar_shells_and_cpp_sdk2_stream_are_retired() -> None:
+    for retired in (
+        "src/drivers/real/lidar/module.py",
+        "src/drivers/real/lidar/impl/livox/sdk2_stream_source.py",
+        "src/drivers/real/lidar/native/sdk.py",
+        "src/drivers/real/lidar/sdk2_stream",
+        "src/drivers/real/lidar/deps",
+        "src/drivers/real/lidar/native/dds_module.cpp",
+        "src/drivers/sim/lidar",
+    ):
+        assert not (ROOT / retired).exists(), retired
 
 
 def test_sdk2_stream_declares_optional_native_dds_publisher() -> None:
-    cmake = Path("src/drivers/real/lidar/sdk2_stream/CMakeLists.txt").read_text(encoding="utf-8")
-    zenoh_cmake = Path("cmake/LingTuZenoh.cmake").read_text(encoding="utf-8")
-    main = Path("src/drivers/real/lidar/sdk2_stream/main.cpp").read_text(encoding="utf-8")
-    dds_module = Path("src/drivers/real/lidar/native/dds_module.cpp").read_text(encoding="utf-8")
-    build_script = Path("scripts/build/build_livox_sdk2_stream.sh").read_text(encoding="utf-8")
-
-    assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS" in cmake
-    assert "LingTuZenoh.cmake" in cmake
-    assert "lingtu_zenoh_contracts" in cmake
-    assert "lingtu_zenoh_bus" in zenoh_cmake
-    assert "CycloneDDS" not in cmake
-    assert "LINGTU_LIVOX_SDK2_STREAM_HAS_DDS=1" in cmake
-    assert '#include "native/dds_module.hpp"' in main
-    assert '#include "dds/dds.h"' not in main
-    assert '#include "transport/zenoh/bus.hpp"' in dds_module
-    assert "lingtu::zenoh_bus::Publisher<lingtu::msg::LivoxFrame>" in dds_module
-    assert "lingtu::zenoh_bus::Publisher<lingtu::msg::Imu>" in dds_module
-    assert "kLidarRawFrame" in dds_module
-    assert "kLidarRawPacket" in dds_module
-    assert "lingtu::dds::QosProfile::SensorStream" in dds_module
-    assert "ScanAccumulator" in main
-    assert "--publish-freq" in main
-    assert "--stdin-records" in main
-    assert "run_stdin_records" in main
-    assert "--stdin-records requires --dds" in main
-    assert "--dds" in main
-    assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS" in build_script
-    assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS:-ON" in build_script
-    assert '-DLIVOX_SDK2_DIR="$ROOT/src/drivers/real/lidar/deps/livox/Livox-SDK2"' in build_script
-
-
-def test_native_lidar_dds_write_diagnostics_are_explicit_and_opt_in() -> None:
-    dds_module = Path("src/drivers/real/lidar/native/dds_module.cpp").read_text(
+    cargo = (CRATE / "Cargo.toml").read_text(encoding="utf-8")
+    main = (CRATE / "src" / "bin" / "livox_sdk2_stream.rs").read_text(encoding="utf-8")
+    dds_module = (CRATE / "src" / "dds.rs").read_text(encoding="utf-8")
+    driver = (CRATE / "src" / "driver.rs").read_text(encoding="utf-8")
+    replay = (CRATE / "src" / "replay.rs").read_text(encoding="utf-8")
+    build_script = (ROOT / "scripts" / "build" / "build_livox_sdk2_stream.sh").read_text(
         encoding="utf-8"
     )
 
+    assert 'name = "lingtu_livox_lidar"' in cargo
+    assert 'name = "livox_sdk2_stream"' in cargo
+    assert "lingtu_zenoh_bus" in cargo
+    assert "CycloneDDS" not in cargo
+    assert "use lingtu_zenoh_bus::" in dds_module
+    assert "TypedPublisher<msg::LivoxFrame>" in dds_module
+    assert "TypedPublisher<msg::Imu>" in dds_module
+    assert "topics::LIDAR_SCAN.wire_key" in dds_module
+    assert "topics::RAW_LIDAR_PACKET.wire_key" in dds_module
+    assert "QosProfile::SensorStream" in dds_module
+    assert "ScanAccumulator" in driver
+    assert "--publish-freq" in main
+    assert "--stdin-records" in main
+    assert "run_stdin_records" in main
+    assert "run_stdin_records" in replay
+    assert "--stdin-records requires --dds" in main
+    assert "--dds" in main
+    assert "cargo build" in build_script
+    assert "-p lingtu_livox_lidar --bin livox_sdk2_stream" in build_script
+
+
+def test_native_lidar_dds_write_diagnostics_are_explicit_and_opt_in() -> None:
+    dds_module = (CRATE / "src" / "dds.rs").read_text(encoding="utf-8")
+
     assert "LINGTU_LIVOX_DDS_WRITE_DIAGNOSTICS" in dds_module
-    assert 'std::strcmp(value, "1") == 0' in dds_module
+    assert '.map(|v| v == "1")' in dds_module
     assert '\\"profile\\":\\"RawLidarStream\\"' in dds_module
     assert '\\"transport\\":\\"zenoh\\"' in dds_module
-    assert "std::chrono::steady_clock::now()" in dds_module
-    assert "const bool ok = writer.publish(msg);" in dds_module
+    assert "Instant::now()" in dds_module
     assert "writer.matched_subscribers()" in dds_module
-    assert "kLivoxPointPayloadBytes = 24" in dds_module
-    assert 'zenoh_publish(livox)' in dds_module
+    assert "(point_count as u64) * 24" in dds_module
+    assert "zenoh_publish(livox)" in dds_module

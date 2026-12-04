@@ -24,7 +24,8 @@ import { instructionTaskCanDismiss } from './services/instructionTask'
 import { extractAgentGoalPreview } from './services/agentTargetPreview.ts'
 import { extractAgentRecipe, type AgentRecipe } from './services/agentRecipe.ts'
 import { AgentRecipeOverlay } from './components/AgentRecipeOverlay'
-import { freshScenePose, projectScenePose } from './services/sceneTelemetry.ts'
+import { activeMapRelocalizationTarget, freshScenePose, projectScenePose } from './services/sceneTelemetry.ts'
+import { shortMapLabel } from './services/mapLabel.ts'
 import { useTheme } from './components/useTheme'
 import { readStoredLocale, text, writeStoredLocale, type Locale } from './i18n'
 import { readCurrentBotId, setCurrentBotId } from './services/botProfile.ts'
@@ -41,11 +42,30 @@ import {
   MotionGateReason,
   evaluateMotionAction,
 } from './services/motionTruth'
-import type { FollowTaskRef, Tab } from './types'
+import type { FollowTaskRef, MapInfo, Tab } from './types'
 import './App.css'
 const AIAnswerShowcase = lazy(() => import('./components/AIAnswer').then(m => ({ default: m.AIAnswerShowcase })))
 
 const MOTION_TRUTH_MAX_AGE_MS = 7_000
+const LAST_NAV_MAP_KEY = 'lingtu:last-nav-map'
+
+function readStoredNavMap(): string | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_NAV_MAP_KEY)?.trim()
+    return raw || null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredNavMap(name: string | null): void {
+  try {
+    if (name) window.localStorage.setItem(LAST_NAV_MAP_KEY, name)
+    else window.localStorage.removeItem(LAST_NAV_MAP_KEY)
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 function motionBlockedMessage(reason: string, locale: Locale): string {
   switch (reason) {
@@ -367,19 +387,120 @@ function Dashboard() {
     visualServo,
   ])
 
+  const [lastNavMap, setLastNavMap] = useState<string | null>(() => readStoredNavMap())
+  const [navMapPickerOpen, setNavMapPickerOpen] = useState(false)
+  const [navMapList, setNavMapList] = useState<MapInfo[]>([])
+  const [navMapListLoading, setNavMapListLoading] = useState(false)
+  const navMapPickerRef = useRef<HTMLDivElement>(null)
+
+  const rememberNavMap = useCallback((name: string | null | undefined) => {
+    const clean = name?.trim() || null
+    if (!clean) return
+    setLastNavMap(prev => (prev === clean ? prev : clean))
+    writeStoredNavMap(clean)
+  }, [])
+
+  useEffect(() => {
+    rememberNavMap(modeControl.activeMap || sseState.session?.active_map || sseState.session?.saved_active_map)
+  }, [modeControl.activeMap, rememberNavMap, sseState.session?.active_map, sseState.session?.saved_active_map])
+
+  const openNavMapPicker = useCallback(() => {
+    setNavMapPickerOpen(true)
+    setNavMapListLoading(true)
+    void api.fetchMaps()
+      .then(items => {
+        const sorted = [...items].sort((a, b) => Number(b.is_active) - Number(a.is_active) || Number(b.can_activate) - Number(a.can_activate) || a.name.localeCompare(b.name))
+        setNavMapList(sorted)
+      })
+      .catch(() => {
+        setNavMapList([])
+      })
+      .finally(() => {
+        setNavMapListLoading(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    if (!navMapPickerOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (navMapPickerRef.current && !navMapPickerRef.current.contains(event.target as Node)) {
+        setNavMapPickerOpen(false)
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setNavMapPickerOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [navMapPickerOpen])
+
+  const handleNavigateSavedMap = useCallback((name: string) => {
+    rememberNavMap(name)
+    setNavMapPickerOpen(false)
+    setActiveTab('scene')
+    void modeControl.switchMode('nav', { mapName: name })
+  }, [modeControl, rememberNavMap])
+
+  const [relocPending, setRelocPending] = useState(false)
+  const handleGlobalRelocalize = useCallback(async () => {
+    if (relocPending) return
+    const mapName = activeMapRelocalizationTarget(sseState.session, modeControl.snapshot ?? sseState.mode)
+    if (!mapName) { showToast(text(locale, 'No active map', '未激活地图'), 'error'); return }
+    setRelocPending(true)
+    try {
+      const res = await api.globalRelocalize(mapName)
+      showToast(
+        res.message || text(locale, res.ok ? 'Relocalizing' : 'Relocalize rejected', res.ok ? '已发起重定位' : '重定位被拒绝'),
+        res.ok ? 'success' : 'error',
+      )
+    } catch (e: unknown) {
+      showToast(api.formatCommandError(e, text(locale, 'Relocalize failed', '重定位失败')), 'error')
+    } finally {
+      setRelocPending(false)
+    }
+  }, [locale, modeControl.snapshot, relocPending, showToast, sseState.mode, sseState.session])
+
   const triggerRuntimeMode = useCallback((mode: RuntimeMode) => {
     if (mode === 'nav') {
-      const mapCandidate = modeControl.activeMap || sseState.session?.saved_active_map || null
+      if (modeControl.mode === 'nav') {
+        if (navMapPickerOpen) setNavMapPickerOpen(false)
+        else openNavMapPicker()
+        return
+      }
+      const mapCandidate = modeControl.activeMap
+        || sseState.session?.active_map
+        || sseState.session?.saved_active_map
+        || lastNavMap
+        || null
       if (mapCandidate) {
-        void modeControl.switchMode('nav', { mapName: mapCandidate })
+        setNavMapPickerOpen(false)
+        void modeControl.switchMode('nav', { mapName: mapCandidate }).then(next => {
+          if (!next && mapCandidate === lastNavMap && !modeControl.activeMap) {
+            setLastNavMap(null)
+            writeStoredNavMap(null)
+            openNavMapPicker()
+          }
+        })
       } else {
-        showToast(text(locale, 'Select a map first', '请先选择地图'), 'info')
-        handleOpenSavedMap(null)
+        openNavMapPicker()
       }
       return
     }
+    setNavMapPickerOpen(false)
+    if (modeControl.mode === mode) return
     void modeControl.switchMode(mode)
-  }, [modeControl, sseState.session?.saved_active_map, handleOpenSavedMap, locale, showToast])
+  }, [
+    lastNavMap,
+    modeControl,
+    navMapPickerOpen,
+    openNavMapPicker,
+    sseState.session?.active_map,
+    sseState.session?.saved_active_map,
+  ])
   const nativeTaskIdentity = useSyncExternalStore(
     currentNavigationTaskStore.subscribe,
     currentNavigationTaskStore.getSnapshot,
@@ -534,6 +655,7 @@ function Dashboard() {
 
   const handleAlertsActivated = useCallback((alerts: SystemAlert[]) => {
     for (const alert of alerts) {
+      if (alert.severity === 'info') continue
       recordAlert(alert.label, alert.severity === 'danger' ? 'error' : 'warn')
     }
   }, [recordAlert])
@@ -561,6 +683,7 @@ function Dashboard() {
       <div ref={appRef} className="app">
         <Topbar
           sseState={sseState}
+          modeSnapshot={modeControl.snapshot}
           standby={standby}
           localNowS={nowMs / 1000}
           activeTab={activeTab === 'map' ? mapReturnTab : activeTab}
@@ -580,6 +703,7 @@ function Dashboard() {
         />
         <SystemAlertStrip
           sseState={sseState}
+          modeSnapshot={modeControl.snapshot}
           liveNavigation={liveNavigation}
           localNowS={nowMs / 1000}
           locale={locale}
@@ -587,6 +711,8 @@ function Dashboard() {
           hidden={!sceneWorkspace && !estop}
           canResetEstop={estopResetGate.allowed && !estopResetBusy}
           onResetEstop={() => void handleResetEstop()}
+          canRelocalize={modeCapabilities.canRelocalize && !relocPending}
+          onRelocalize={() => void handleGlobalRelocalize()}
           onAlertsActivated={handleAlertsActivated}
         />
 
@@ -600,17 +726,89 @@ function Dashboard() {
                 { id: 'nav', zh: '导航', en: 'Nav', key: '4' },
                 { id: 'explore', zh: '探索', en: 'Explore', key: '5' },
               ] as const).map(item => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
-                  aria-pressed={modeControl.mode === item.id}
-                  disabled={!modeControl.allowed}
-                  title={modeControl.reason || text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)}
-                  onClick={() => triggerRuntimeMode(item.id)}
-                >
-                  {text(locale, item.en, item.zh)}
-                </button>
+                item.id === 'nav' ? (
+                  <div key={item.id} ref={navMapPickerRef} className="mode-pill-group">
+                    <button
+                      type="button"
+                      className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
+                      data-pending={modeControl.targetMode === item.id || undefined}
+                      aria-pressed={modeControl.mode === item.id}
+                      disabled={!modeControl.allowed}
+                      title={modeControl.reason || (
+                        (modeControl.activeMap || lastNavMap)
+                          ? text(locale, `Nav (${modeControl.activeMap || lastNavMap}) (${item.key})`, `导航 · ${shortMapLabel(modeControl.activeMap || lastNavMap)} (${item.key})`)
+                          : text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)
+                      )}
+                      onClick={() => triggerRuntimeMode(item.id)}
+                    >
+                      {text(locale, item.en, item.zh)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mode-pill-caret"
+                      aria-label={text(locale, 'Choose navigation map', '选择导航地图')}
+                      aria-expanded={navMapPickerOpen}
+                      disabled={!modeControl.allowed}
+                      title={text(locale, 'Choose map', '切换地图')}
+                      onClick={() => {
+                        if (navMapPickerOpen) setNavMapPickerOpen(false)
+                        else openNavMapPicker()
+                      }}
+                    >
+                      ▾
+                    </button>
+                    {navMapPickerOpen && (
+                      <div className="mode-map-popover" role="menu" aria-label={text(locale, 'Navigation maps', '选择导航地图')}>
+                        {navMapListLoading ? (
+                          <div className="mode-map-empty">{text(locale, 'Loading…', '加载中…')}</div>
+                        ) : navMapList.filter(m => m.can_activate).length === 0 ? (
+                          <div className="mode-map-empty">{text(locale, 'No ready map', '暂无可用地图')}</div>
+                        ) : (
+                          <div className="mode-map-list">
+                            {navMapList.filter(m => m.can_activate).map(m => {
+                              const isCurrent = modeControl.mode === 'nav' && modeControl.activeMap === m.name
+                              return (
+                                <button
+                                  key={m.name}
+                                  type="button"
+                                  role="menuitem"
+                                  className={isCurrent ? 'mode-map-item mode-map-item-active' : 'mode-map-item'}
+                                  onClick={() => handleNavigateSavedMap(m.name)}
+                                >
+                                  <span className="mode-map-item-name" title={m.name}>{shortMapLabel(m.name) ?? m.name}</span>
+                                  {isCurrent && <span className="mode-map-item-tag">{text(locale, 'Active', '当前')}</span>}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="mode-map-manage"
+                          onClick={() => {
+                            setNavMapPickerOpen(false)
+                            handleOpenSavedMap(null)
+                          }}
+                        >
+                          {text(locale, 'Map library', '打开地图库')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
+                    data-pending={modeControl.targetMode === item.id || undefined}
+                    aria-pressed={modeControl.mode === item.id}
+                    disabled={!modeControl.allowed}
+                    title={modeControl.reason || text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)}
+                    onClick={() => triggerRuntimeMode(item.id)}
+                  >
+                    {text(locale, item.en, item.zh)}
+                  </button>
+                )
               ))}
               {modeControl.mode === 'map' && (
                 <button
@@ -641,10 +839,10 @@ function Dashboard() {
               )}
             </div>
           )}
-          {modeControl.message && <div className="product-transition" data-busy={modeControl.busy || undefined} role="status">
-            {modeControl.busy && <span className="product-transition-dot" aria-hidden="true" />}
+          {modeControl.message && <div className="product-transition" data-busy={modeControl.busy || modeControl.relocalizationPending || undefined} role="status">
+            {(modeControl.busy || modeControl.relocalizationPending) && <span className="product-transition-dot" aria-hidden="true" />}
             <span>{modeControl.message}</span>
-            {!modeControl.busy && <button type="button" onClick={modeControl.dismiss} aria-label={text(locale, 'Dismiss mode notice', '关闭模式切换提示')}>{text(locale, 'Close', '关闭')}</button>}
+            {!modeControl.busy && modeControl.error && <button type="button" onClick={modeControl.dismiss} aria-label={text(locale, 'Dismiss mode notice', '关闭模式切换提示')}>{text(locale, 'Close', '关闭')}</button>}
           </div>}
           {!sceneWorkspace && activeTab !== 'map' && (
             <div className="global-notification-slot">{renderNotificationBell('standalone')}</div>
@@ -671,6 +869,7 @@ function Dashboard() {
                   onOpenSavedMap={handleOpenSavedMap}
                   onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
                   onStartMapping={() => void modeControl.switchMode('map')}
+                  onNavigateMap={handleNavigateSavedMap}
                   productSwitchAllowed={modeControl.allowed}
                   productSwitchReason={modeControl.reason}
                   agentGoalPreview={effectiveAgentGoal}
@@ -716,6 +915,7 @@ function Dashboard() {
                 initialSelectedMap={selectedSavedMap}
                 onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
                 onUseMap={(name, pose) => {
+                  rememberNavMap(name)
                   setActiveTab('scene')
                   void modeControl.switchMode('nav', { mapName: name, initialPose: pose })
                 }}

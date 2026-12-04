@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use crate::fast_grid::{fast_set_with_capacity, ColumnGrid, FastHashSet};
+use crate::fast_grid::ColumnGrid;
+#[cfg(test)]
+use crate::fast_grid::{fast_set_with_capacity, FastHashSet};
 use crate::{PlannerState, SurfaceCell};
 
+#[cfg(test)]
 const EPSILON: f64 = 1e-6;
-
-pub type LtMlsCancelCheck = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -16,6 +17,7 @@ pub struct LtMlsPoint {
 }
 
 impl LtMlsPoint {
+    #[cfg(test)]
     fn interpolate(self, to: Self, t: f64) -> Self {
         Self {
             x: self.x + t * (to.x - self.x),
@@ -127,16 +129,16 @@ impl Index {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct Checker<'a> {
     config: LtMlsMetricConfig,
     occupied: &'a ColumnGrid<i32>,
     surface: &'a ColumnGrid<(i32, u32)>,
     regions: &'a [LtMlsMetricRegion],
     preblocked: FastHashSet<SurfaceCell>,
-    cancel: Option<LtMlsCancelCheck>,
-    context: *mut std::ffi::c_void,
 }
 
+#[cfg(test)]
 impl Checker<'_> {
     pub(crate) fn cell(&self, point: LtMlsPoint) -> SurfaceCell {
         let r = self.config.resolution;
@@ -275,7 +277,6 @@ impl Checker<'_> {
     /// Policy admission for a segment on the prepared surface: map bounds,
     /// no-go regions and temporary blocked cells.
     pub(crate) fn segment_allowed(&self, from: LtMlsPoint, to: LtMlsPoint) -> bool {
-        let _ = (self.cancel, self.context);
         if !from.finite() || !to.finite() || !self.inside(from) || !self.inside(to) {
             return false;
         }
@@ -395,13 +396,12 @@ pub(crate) fn no_go(
     false
 }
 
+#[cfg(test)]
 pub(crate) fn prepare<'a>(
     state: &'a PlannerState,
     config: LtMlsMetricConfig,
     regions: &'a [LtMlsMetricRegion],
     preblocked: &[SurfaceCell],
-    cancel: Option<LtMlsCancelCheck>,
-    context: *mut std::ffi::c_void,
 ) -> Result<Checker<'a>, ()> {
     let valid_config = config.resolution.is_finite()
         && config.resolution > 0.0
@@ -459,8 +459,6 @@ pub(crate) fn prepare<'a>(
         surface: &index.surface,
         regions,
         preblocked: preblocked_set,
-        cancel,
-        context,
     })
 }
 
@@ -505,7 +503,7 @@ mod tests {
     #[test]
     fn column_surface_selects_floor_below_body_and_rejects_body_height_obstacles() {
         let state = state(vec![SurfaceCell::new(0, 0, 0), SurfaceCell::new(0, 0, 10)]);
-        let checker = prepare(&state, config(), &[], &[], None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, config(), &[], &[]).unwrap();
         // Nominal, crouched and drifted body heights select the lower floor (top = 0.2).
         for z in [0.40, 0.55, 0.70] {
             assert_eq!(
@@ -529,7 +527,7 @@ mod tests {
         let state = state(vec![SurfaceCell::new(0, 0, 0)]);
         let mut c = config();
         c.support_height = 0.0;
-        let checker = prepare(&state, c, &[], &[], None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, c, &[], &[]).unwrap();
         assert_eq!(
             checker.column_surface(point(0.1, 0.1, 0.2)),
             Some(SurfaceCell::new(0, 0, 0))
@@ -545,7 +543,7 @@ mod tests {
         let state = state((0..6).map(|x| SurfaceCell::new(x, 0, 0)).collect());
         let a = point(0.1, 0.1, 0.55);
         let b = point(1.1, 0.1, 0.55);
-        let checker = prepare(&state, config(), &[], &[], None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, config(), &[], &[]).unwrap();
         assert!(checker.stance_allowed(a));
         assert!(checker.segment_allowed(a, b));
 
@@ -553,13 +551,13 @@ mod tests {
             min: point(0.55, 0.0, 0.2),
             max: point(0.70, 0.2, 1.0),
         }];
-        let checker = prepare(&state, config(), &region, &[], None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, config(), &region, &[]).unwrap();
         assert!(checker.stance_allowed(a));
         assert!(checker.stance_allowed(b));
         assert!(!checker.segment_allowed(a, b));
 
         let blocked = [checker.cell(point(0.6, 0.1, 0.55))];
-        let checker = prepare(&state, config(), &[], &blocked, None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, config(), &[], &blocked).unwrap();
         assert!(checker.stance_allowed(a));
         assert!(checker.stance_allowed(b));
         assert!(!checker.segment_allowed(a, b));
@@ -570,7 +568,7 @@ mod tests {
         let mut cells: Vec<_> = (0..6).map(|x| SurfaceCell::new(x, 0, 0)).collect();
         cells.push(SurfaceCell::new(2, 0, 3));
         let state = state(cells);
-        let checker = prepare(&state, config(), &[], &[], None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, config(), &[], &[]).unwrap();
         assert!(checker.step_and_slope_allowed(point(0.1, 0.1, 0.55), point(1.1, 0.1, 0.55)));
         assert!(!checker.step_and_slope_allowed(point(0.1, 0.1, 0.55), point(0.3, 0.1, 1.0)));
         // Same-floor height drift does not masquerade as terrain slope.
@@ -600,7 +598,7 @@ mod tests {
         // Preblocked cell in column 8 sits just outside min.x = 0.90; with zero
         // radius, a stance/segment starting at x = 0.90 must not spill into col 8.
         let blocked = [SurfaceCell::new(8, 0, 4)];
-        let checker = prepare(&state, c, &[], &blocked, None, std::ptr::null_mut()).unwrap();
+        let checker = prepare(&state, c, &[], &blocked).unwrap();
 
         // f64 -> f32 -> f64 previously turned 0.90 into 0.899999976, failing inside() and shifting to col 8.
         assert!(checker.stance_allowed(point(0.90, 0.05, 0.45)));

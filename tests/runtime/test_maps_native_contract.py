@@ -124,10 +124,10 @@ def test_retired_python_artifact_validator_is_absent() -> None:
         REPO / "src" / "gateway" / "routes" / "diagnostics.py",
         REPO / "src" / "diagnostics" / "field" / "field_check.py",
         REPO / "src" / "diagnostics" / "field" / "map_artifacts.py",
-        REPO / "src" / "diagnostics" / "field" / "map_acceptance.py",
     )
     for path in files:
         assert "validate_saved_map_artifact_dir" not in path.read_text(encoding="utf-8")
+    assert not (REPO / "src" / "diagnostics" / "field" / "map_acceptance.py").exists()
 
 
 def test_retired_map_c_apis_are_absent() -> None:
@@ -150,17 +150,11 @@ def test_retired_map_c_apis_are_absent() -> None:
     for path in retired:
         assert not path.exists(), path
 
-    cmake = (REPO / "src" / "maps" / "CMakeLists.txt").read_text(encoding="utf-8")
-    for retired_name in (
-        "store_c_api",
-        "pcd_c_api",
-        "rolling_occupancy_c_api",
-        "grid_layers_c_api",
-        "service_c_api",
-        "voxel_c_api",
-        "lingtu_maps_c_api",
-    ):
-        assert retired_name not in cmake
+    assert not (REPO / "src" / "maps" / "CMakeLists.txt").exists()
+    assert not (REPO / "src" / "maps" / "cpp").exists()
+    assert not (REPO / "src" / "maps" / "include").exists()
+    assert not (REPO / "src" / "kernels" / "maps" / "map_core" / "src" / "ffi").exists()
+    assert not (REPO / "src" / "kernels" / "maps" / "map_core" / "include").exists()
 
 
 def test_gateway_uses_public_maps_contract() -> None:
@@ -245,12 +239,14 @@ def test_map_package_exchange_paths_are_confined() -> None:
 
 
 def test_maps_core_declares_optional_native_octomap_builder() -> None:
-    cmake = (REPO / "src" / "maps" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert not (REPO / "src" / "maps" / "CMakeLists.txt").exists()
+    cargo = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "Cargo.toml").read_text(
+        encoding="utf-8"
+    )
     service = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "service.rs").read_text(
         encoding="utf-8"
     )
-    assert "LINGTU_MAPS_ENABLE_NATIVE_OCTOMAP" not in cmake
-    assert "find_package(octomap" not in cmake
+    assert "octomap" not in cargo.lower()
     assert "build_octomap_artifact_json" in service
     assert '"build_mode": "pcd_native"' in service
 

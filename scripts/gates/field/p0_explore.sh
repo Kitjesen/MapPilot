@@ -46,7 +46,7 @@ json_field() {
 }
 
 stop_explore() {
-  bash "$REPO_ROOT/scripts/lingtu" stop >/dev/null 2>&1 || true
+  bash "$REPO_ROOT/scripts/lingtu" mode teleop_avoid >/dev/null 2>&1 || true
 }
 
 echo "[1/6] Baseline health"
@@ -55,11 +55,11 @@ curl -sf "${AUTH_ARGS[@]}" http://localhost:5050/api/v1/health >/dev/null || {
   exit 2
 }
 
-echo "[2/6] Activating explore Product"
+echo "[2/6] Activating explore mode"
 if [[ -n "$EXPLORE_MAP" ]]; then
-  bash "$REPO_ROOT/scripts/lingtu" switch explore --map "$EXPLORE_MAP"
+  bash "$REPO_ROOT/scripts/lingtu" mode explore --map "$EXPLORE_MAP"
 else
-  bash "$REPO_ROOT/scripts/lingtu" switch explore
+  bash "$REPO_ROOT/scripts/lingtu" mode explore
 fi
 trap stop_explore EXIT
 
@@ -114,7 +114,7 @@ if [[ "$SAW_EXPLORING" != "1" ]]; then
 fi
 
 echo "[6/6] Stopping exploration"
-bash "$REPO_ROOT/scripts/lingtu" stop
+bash "$REPO_ROOT/scripts/lingtu" mode teleop_avoid
 trap - EXIT
 
 echo ""

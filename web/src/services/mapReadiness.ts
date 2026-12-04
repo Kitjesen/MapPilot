@@ -26,12 +26,22 @@ export interface ProductWaitOptions {
   sleep?: (delayMs: number) => Promise<void>
 }
 
+const MODE_LABELS: Record<ProductName, string> = {
+  teleop: '纯遥控',
+  teleop_avoid: '避障遥控',
+  map: '建图',
+  explore: '探索',
+  nav: '导航',
+  tracking: '跟人',
+  inspection: '巡检',
+}
+
 export function mapSaveBlockedReason(session: SessionEvent['data'] | null): string {
   if (!session) return '等待连接'
   const liveExplore = (session.product === 'explore' || session.runtime_mode === 'explore') && session.explore_route === 'live'
   const isMap = session.product === 'map' || session.runtime_mode === 'map' || session.mode === 'mapping'
   if (!isMap && !liveExplore) return '请先启动建图模式'
-  if (session.map_save_supported !== true) return '当前建图服务不支持保存'
+  if (session.map_save_supported !== true) return '不支持保存'
   return ''
 }
 
@@ -45,17 +55,17 @@ export function mapIsActivationReady(
 export function mapUseStatus(map: MapInfo | undefined, loadedForNavigation = false) {
   if (loadedForNavigation) return {
     label: '已加载到导航',
-    detail: '当前导航会话已加载此地图，定位与路线预览请在导航页查看。',
+    detail: '当前导航地图',
   }
-  if (!map) return { label: '读取中', detail: '正在读取地图状态。' }
+  if (!map) return { label: '读取中', detail: '读取地图中' }
   if (mapIsActivationReady(map)) return {
-    label: '导航数据齐全',
-    detail: '保存点云已就绪，加载后仍需完成定位与路线预览。',
+    label: '地图就绪',
+    detail: '导航数据齐全',
   }
-  if (!map.has_pcd) return { label: '数据不完整', detail: '缺少保存点云，暂不能加载此地图。' }
+  if (!map.has_pcd) return { label: '地图未就绪', detail: '缺少点云' }
   return {
-    label: '仅可查看',
-    detail: map.activation_blockers?.[0] || '地图服务尚未允许加载此地图导航。',
+    label: '地图未就绪',
+    detail: map.activation_blockers?.[0] || '地图未就绪',
   }
 }
 
@@ -135,24 +145,24 @@ export function productTransitionDetail(
   mapName?: string | null,
 ): string {
   if (session.product !== targetProduct) {
-    return `等待 Product ${targetProduct}，当前为 ${session.product || 'unknown'}`
+    return `切换${MODE_LABELS[targetProduct] ?? '模式'}中`
   }
   if (mapName && session.active_map !== mapName) {
-    return `等待地图 ${mapName}，当前为 ${session.active_map || '未加载'}`
+    return `加载地图 ${mapName}`
   }
-  if (targetProduct === 'map' && session.mode !== 'mapping') return '等待建图会话启动'
-  if (targetProduct === 'explore' && session.mode !== 'exploring') return '等待探索会话启动'
+  if (targetProduct === 'map' && session.mode !== 'mapping') return '建图启动中'
+  if (targetProduct === 'explore' && session.mode !== 'exploring') return '探索启动中'
   const expectsSavedMap = SAVED_MAP_PRODUCTS.has(targetProduct)
     || (targetProduct === 'explore' && Boolean(mapName?.trim()))
   if (expectsSavedMap) {
-    if (!session.map_has_pcd) return '等待保存地图就绪'
-    if (!session.localizer_ready) return '等待定位器就绪'
-    if (session.pose_fresh !== true) return '等待新鲜定位数据'
+    if (!session.map_has_pcd) return '地图未就绪'
+    if (!session.localizer_ready) return '定位未就绪'
+    if (session.pose_fresh !== true) return '等待定位'
   }
   if (targetProduct === 'explore' && !mapName?.trim() && session.active_map) {
-    return '等待实时探索会话启动'
+    return '探索启动中'
   }
-  return '等待运行时就绪'
+  return '模式启动中'
 }
 
 export async function waitForProductReady(
@@ -164,7 +174,7 @@ export async function waitForProductReady(
   const intervalMs = options.intervalMs ?? 1_000
   const sleep = options.sleep ?? (delayMs => new Promise(resolve => globalThis.setTimeout(resolve, delayMs)))
   const deadline = Date.now() + timeoutMs
-  let lastState = '等待运行时响应'
+  let lastState = '等待响应'
 
   while (Date.now() < deadline) {
     let session: SessionEvent['data']
@@ -183,7 +193,7 @@ export async function waitForProductReady(
           if (navigationRuntimeReady(session, navigation, mapName?.trim() ?? '')) {
             return session
           }
-          lastState = '等待导航输入链路就绪'
+          lastState = '导航未就绪'
         } catch (error) {
           lastState = error instanceof Error ? error.message : String(error)
         }
@@ -196,5 +206,5 @@ export async function waitForProductReady(
     await sleep(intervalMs)
   }
 
-  throw new Error(`产品模式切换未就绪：${lastState}`)
+  throw new Error(`模式切换超时：${lastState}`)
 }

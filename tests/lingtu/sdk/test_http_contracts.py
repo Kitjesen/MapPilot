@@ -571,14 +571,14 @@ async def test_async_workflows_preserve_optional_fields_and_results():
     sync.system.resume_motion = Mock(return_value={"accepted": True})
     assert await robot.system.resume_motion(request_id="resume_1", client_id="operator") == {"accepted": True}
     sync.system.resume_motion.assert_called_once_with(request_id="resume_1", client_id="operator")
-    sync.system.stop_product = Mock(return_value={"state": "running"})
-    assert await robot.system.stop_product("session_1", request_id="stop_1") == {"state": "running"}
-    sync.system.stop_product.assert_called_once_with("session_1", request_id="stop_1")
-    operation = {"state": "running", "request_id": "switch_1"}
-    sync.system.switch_product = Mock(return_value=operation)
+    sync.system.stop_mode = Mock(return_value={"mode": "teleop_avoid"})
+    assert await robot.system.stop_mode(reason="operator_stop") == {"mode": "teleop_avoid"}
+    sync.system.stop_mode.assert_called_once_with(reason="operator_stop")
+    operation = {"mode": "nav", "ok": True}
+    sync.system.switch_mode = Mock(return_value=operation)
     pose = {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.5}
-    assert await robot.system.switch_product("nav", expected_product_session_id="session_1", map_name="hall", initial_pose=pose, request_id="switch_1") is operation
-    sync.system.switch_product.assert_called_once_with("nav", expected_product_session_id="session_1", map_name="hall", initial_pose=pose, request_id="switch_1")
+    assert await robot.system.switch_mode("nav", map_name="hall", initial_pose=pose, teleop_avoid=False, reset_map=True, reason="switch_1") is operation
+    sync.system.switch_mode.assert_called_once_with("nav", map_name="hall", initial_pose=pose, teleop_avoid=False, reset_map=True, reason="switch_1")
     scene = {"scene": {"frames": []}}
     sync.observations.recording_scene = Mock(return_value=scene)
     assert await robot.observations.recording_scene("scan_1", path_topics=["/global", "/local"], end=3) is scene

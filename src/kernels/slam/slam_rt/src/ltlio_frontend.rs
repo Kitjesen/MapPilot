@@ -592,7 +592,13 @@ impl LtlioFrontend {
         self.last_insert_q = Some(state.q_wxyz);
     }
 
-    fn observe_ground_zupt(&mut self, scan_start_s: f64, scan_end_s: f64, state: &mut LtSlamEskfState) -> bool {
+    fn observe_ground_zupt(
+        &mut self,
+        scan_start_s: f64,
+        scan_end_s: f64,
+        state_t: f64,
+        state: &mut LtSlamEskfState,
+    ) -> bool {
         if !self.cfg.zupt_enabled || state.in_elevator != 0 {
             self.static_frame_count = 0;
             self.static_start_s = None;
@@ -624,9 +630,11 @@ impl LtlioFrontend {
         } else {
             self.cfg.zupt_max_gyro_rad_s
         };
-        let vel_ok = norm3(state.v) <= (3.0 * self.cfg.zupt_vel_sigma_mps).max(0.05);
+        // Allow ZUPT to arrest residual velocity drift up to 0.25 m/s once the 200 Hz IMU
+        // window and consecutive scan displacements independently prove the body is stationary.
+        let vel_ok = norm3(state.v) <= (3.0 * self.cfg.zupt_vel_sigma_mps).max(0.25);
         let disp_limit = (self.cfg.zupt_vel_sigma_mps * dt_scan).max(self.cfg.zupt_max_disp_m);
-        let ang_limit = gyro_thresh.min(0.01) * dt_scan;
+        let ang_limit = (gyro_thresh * dt_scan).max(0.005);
 
         let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
         let imu_quiet = !window.is_empty()
@@ -653,7 +661,7 @@ impl LtlioFrontend {
                 let var = self.cfg.zupt_vel_sigma_mps * self.cfg.zupt_vel_sigma_mps;
                 let r_cov = [var, 0.0, 0.0, 0.0, var, 0.0, 0.0, 0.0, var];
                 if joseph_update(state, 3, &h, &r_vec, &r_cov).is_ok() {
-                    let _ = self.imu.set_state_at_t(scan_end_s, *state, false);
+                    let _ = self.imu.set_state_at_t(state_t, *state, false);
                     return true;
                 }
             }
@@ -1105,13 +1113,16 @@ impl LtlioFrontend {
                 diag.posterior_covariance_positive_diagonal = pos_d;
 
                 let _ = self.imu.set_state_at_t(state_t, final_state, false);
-                let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, &mut final_state);
+                let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, state_t, &mut final_state);
 
                 if exit_from_elevator {
                     self.last_insert_pos = None;
                     self.last_insert_q = None;
                     self.insert_into_map(&mapping_pts, &final_state);
-                } else if final_state.in_elevator == 0 && self.should_insert_map(&final_state) {
+                } else if final_state.in_elevator == 0
+                    && !(localizability.detected != 0 && !converged)
+                    && self.should_insert_map(&final_state)
+                {
                     self.insert_into_map(&mapping_pts, &final_state);
                 }
             }

@@ -336,7 +336,6 @@ backends:
             readiness: {kind: file, target: host.ready.json}
             shutdown: {kind: process}
     host_config:
-      robot: sim_endpoint
       _endpoint_transport: dds
       _endpoint_contract: field_dds_v1
       enable_robot_driver: false
@@ -478,7 +477,6 @@ backends:
           - /nav/inspection/task/event
           - /nav/inspection/evidence/request
         forbidden_modules:
-          - SimEndpointDriverModule
           - Python GlobalPlanner
           - Python LocalPlanner
           - Python PathFollower

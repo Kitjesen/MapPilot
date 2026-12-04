@@ -18,6 +18,74 @@ impl PartialOrd for OrderedF32 {
     }
 }
 
+/// Exact monotonic min-priority queue for non-negative finite `f32` keys.
+/// For `x >= 0.0`, IEEE-754 `to_bits()` preserves exact total order, giving
+/// O(1) push and amortized O(1) pop with zero heap sift-down cache misses.
+pub(crate) struct RadixMinHeap {
+    last: u32,
+    len: usize,
+    buckets: [Vec<(u32, u32)>; 33],
+}
+
+impl RadixMinHeap {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: 0,
+            len: 0,
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn bucket_of(key: u32, last: u32) -> usize {
+        let diff = key ^ last;
+        if diff == 0 {
+            0
+        } else {
+            32 - diff.leading_zeros() as usize
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, cost: f32, value: u32) {
+        debug_assert!(cost >= 0.0 && cost.is_finite());
+        let key = if cost == 0.0 { 0 } else { cost.to_bits() };
+        debug_assert!(key >= self.last);
+        let b = Self::bucket_of(key, self.last);
+        self.buckets[b].push((key, value));
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<(f32, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.buckets[0].is_empty() {
+            let mut b = 1;
+            while self.buckets[b].is_empty() {
+                b += 1;
+            }
+            let min_key = self.buckets[b].iter().map(|&(k, _)| k).min().unwrap();
+            self.last = min_key;
+            let mut pulled = std::mem::take(&mut self.buckets[b]);
+            for (k, v) in pulled.drain(..) {
+                let nb = Self::bucket_of(k, self.last);
+                self.buckets[nb].push((k, v));
+            }
+            self.buckets[b] = pulled;
+        }
+        self.len -= 1;
+        let (k, v) = self.buckets[0].pop().unwrap();
+        Some((f32::from_bits(k), v))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn chain_to_source(
     current: usize,
@@ -69,5 +137,37 @@ mod tests {
         queue.push(Reverse((OrderedF32(2.0), 2)));
         queue.push(Reverse((OrderedF32(1.0), 1)));
         assert_eq!(queue.pop().unwrap().0 .0 .0, 1.0);
+    }
+
+    #[test]
+    fn radix_min_heap_pops_non_decreasing() {
+        let mut heap = super::RadixMinHeap::new();
+        for (i, &c) in [
+            0.0_f32,
+            -0.0,
+            2.5,
+            1.0,
+            std::f32::consts::SQRT_2,
+            0.0,
+            10.0,
+            1.0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            heap.push(c, i as u32);
+        }
+        let mut prev = 0.0_f32;
+        let mut popped = Vec::new();
+        while let Some((cost, id)) = heap.pop() {
+            assert!(cost >= prev, "non-monotonic pop: {cost} < {prev}");
+            prev = cost;
+            popped.push((cost, id));
+            if id == 3 {
+                heap.push(cost + 0.5, 99);
+                heap.push(cost + 3.25, 100);
+            }
+        }
+        assert_eq!(popped.len(), 10);
     }
 }

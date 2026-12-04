@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,37 +10,46 @@ def _read(path: str) -> str:
 
 
 def test_navigation_cpp_has_one_portable_build_entrypoint() -> None:
-    root_cmake = _read("src/nav/cpp/CMakeLists.txt")
-    targets = _read("src/nav/cpp/cmake/NavCoreTargets.cmake")
+    nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
+    nav_core_toml = _read("src/kernels/nav/nav_core/Cargo.toml")
+    mls_core_toml = _read("src/kernels/nav/mls_core/Cargo.toml")
 
-    assert "lingtu_nav_local_planner" in targets
-    assert "lingtu_nav_follower" in targets
-    assert "lingtu_nav_navigation" in targets
-    assert "LINGTU_NAV_CPP_BUILD_ENDPOINT" not in root_cmake
-    assert "add_subdirectory(endpoint)" not in root_cmake
-    assert "services/endpoint/cpp" not in root_cmake
-    assert not (ROOT / "src/nav/cpp/endpoint").exists()
-    assert not (ROOT / "src/nav/cpp/client").exists()
-    assert not (ROOT / "tests/nav/cpp/test_client.cpp").exists()
-    assert not (ROOT / "src/explore/cpp/endpoint").exists()
+    assert 'name = "lingtu_nav_rt"' in nav_rt_toml
+    assert 'name = "lingtu_nav_core"' in nav_core_toml
+    assert 'name = "lingtu_mls_core"' in mls_core_toml
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert not (ROOT / "tests/nav/cpp").exists()
+    assert not (ROOT / "src/kernels/nav/nav_core_ffi").exists()
+    assert not (ROOT / "src/explore").exists()
+    assert not (ROOT / "tests/explore").exists()
+    assert not (ROOT / "scripts/build/build_explore_py.sh").exists()
+    assert not (ROOT / "src/kernels/explore/explore_core/include").exists()
+    assert not (ROOT / "src/drivers/real/motion").exists()
+    assert not (ROOT / "tests/drivers/real/motion").exists()
+    assert not (ROOT / "src/kernels/drivers/motion_core/src/ffi").exists()
+    assert not (ROOT / "src/kernels/drivers/motion_core/include").exists()
     assert not (ROOT / "src/nav/inspection/CMakeLists.txt").exists()
 
 
 def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
-    root_cmake = _read("src/nav/cpp/CMakeLists.txt")
-    targets = _read("src/nav/cpp/cmake/NavCoreTargets.cmake")
-    for source in (root_cmake, targets):
-        assert "INSTALL_INTERFACE:" not in source
-        assert "DESTINATION include" not in source
-        assert "ARCHIVE DESTINATION" not in source
-        assert "lingtu_nav_far" not in source
-
-    assert "install(" not in root_cmake
-    assert "install(" not in targets
+    for retired in (
+        "src/nav/cpp",
+        "src/maps/CMakeLists.txt",
+        "src/maps/cpp",
+        "src/maps/include",
+        "src/kernels/nav/nav_core/include",
+        "src/kernels/nav/mls_core/include",
+        "src/kernels/nav/mls_core/src/ffi",
+        "src/kernels/maps/map_core/include",
+        "src/kernels/maps/map_core/src/ffi",
+    ):
+        assert not (ROOT / retired).exists(), retired
 
     nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
+    nav_client_toml = _read("src/kernels/nav/nav_client/Cargo.toml")
     inspection_toml = _read("src/kernels/nav/inspection_core/Cargo.toml")
-    assert 'crate-type = ["rlib", "cdylib"]' in nav_rt_toml
+    assert 'crate-type = ["rlib"]' in nav_rt_toml
+    assert 'crate-type = ["rlib", "cdylib"]' in nav_client_toml
     assert "cdylib" in inspection_toml
     for runtime_target in (
         "navd",
@@ -56,17 +64,10 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
     assert 'name = "mapd"' in maps_rt_toml
     assert 'name = "lingtu-mapctl"' in maps_rt_toml
 
-    maps = _read("src/maps/CMakeLists.txt")
-    assert "lingtu_maps_artifacts" in maps
-    assert "install(" not in maps
-    assert "add_executable(mapd" not in maps
-    assert not (ROOT / "src/maps/cpp/mapd").exists()
-
-    octoplanner_cmake = _read(
-        "src/nav/cpp/planning/global/octoplanner/CMakeLists.txt"
-    )
-    assert "octomap_vendor" not in octoplanner_cmake
-    assert "install(TARGETS octoplanner3d_route_viz" not in octoplanner_cmake
+    mls_core_toml = _read("src/kernels/nav/mls_core/Cargo.toml")
+    assert "octomap_vendor" not in mls_core_toml
+    assert 'name = "octoplanner3d_headless"' in mls_core_toml
+    assert 'name = "octoplanner3d_verify_path"' in mls_core_toml
 
     package_release = _read("scripts/deploy/package_native_release.sh")
     assert "navigation runtime install must not contain C/C++ headers" in package_release
@@ -89,7 +90,6 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
 
 def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> None:
     nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    targets = _read("src/nav/cpp/cmake/NavCoreTargets.cmake")
 
     for dep in (
         "lingtu_nav_core",
@@ -100,43 +100,42 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
         "lingtu_zenoh_bus",
     ):
         assert dep in nav_rt_toml
-    assert "lingtu_nav_follower" in targets
-    assert "lingtu_nav_core" in targets
+    for crate in (
+        "src/kernels/nav/nav_core/Cargo.toml",
+        "src/kernels/nav/mls_core/Cargo.toml",
+        "src/kernels/maps/map_core/Cargo.toml",
+    ):
+        assert 'crate-type = ["rlib"]' in _read(crate)
 
 
 def test_navigation_algorithms_follow_domain_boundaries() -> None:
-    cpp = ROOT / "src/nav/cpp"
-
-    assert (cpp / "planning/global/contract.hpp").is_file()
-    assert (cpp / "planning/local/planner.hpp").is_file()
-    assert (cpp / "trajectory/spline.hpp").is_file()
-    assert (cpp / "tracking/follower.hpp").is_file()
-    assert (cpp / "navigation/executor.hpp").is_file()
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert (ROOT / "src/kernels/nav/mls_core/src/session.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_core/src/local_map.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_core/src/mppi_3d/mod.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_core/src/bspline.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_core/src/control.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_core/src/nav_fsm.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_rt/src/bin/navd.rs").is_file()
 
 
 def test_follower_uses_one_tracking_interface() -> None:
-    header = _read("src/nav/cpp/tracking/follower.hpp")
-    implementation = _read("src/nav/cpp/tracking/follower.cpp")
-    executor = _read("src/nav/cpp/navigation/executor.cpp")
+    assert not (ROOT / "src/nav/cpp").exists()
+    control = _read("src/kernels/nav/nav_core/src/control.rs")
+    goal_flow = _read("src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs")
 
-    assert "FollowerOutput follow(const LocalPlan &plan, const FollowerState &state)" in header
-    assert "FollowerAlgorithm::Spline" in implementation
-    assert "follower_.follow(plan, follower_state)" in executor
-    for retired in ("computeControl", "trackTrajectory", "compute_control"):
-        assert retired not in header
-        assert retired not in implementation
-        assert retired not in executor
+    assert "pub struct SplineFollower" in control
+    assert "pub fn step(" in control
+    assert "self.tracker.set_path_with_yaw(" in goal_flow
 
 
 def test_endpoint_cmake_uses_portable_threads_and_compiler_options() -> None:
-    root_cmake = _read("src/nav/cpp/CMakeLists.txt")
     sh_builder = _read("scripts/build/build_nav_endpoint.sh")
     ps_builder = _read("scripts/build/build_nav_endpoint_windows.ps1")
 
-    assert "if(NOT UNIX)" not in root_cmake
-    assert "/W4" in root_cmake
-    assert "-Wall -Wextra -Wpedantic" in root_cmake
-    assert "cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs" in sh_builder
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert "cargo build -p lingtu_nav_rt --bin navd" in sh_builder
+    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in sh_builder
     assert "cmake -S" not in sh_builder
     assert "cmake --build" not in sh_builder
     assert "cmake_fast.sh" not in sh_builder
@@ -148,62 +147,59 @@ def test_endpoint_cmake_uses_portable_threads_and_compiler_options() -> None:
 
 def test_dds_types_are_compiled_once_per_endpoint_build_tree() -> None:
     nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    zenoh_cmake = _read("cmake/LingTuZenoh.cmake")
 
     assert "lingtu_zenoh_bus" in nav_rt_toml
     assert "CycloneDDS::ddsc" not in nav_rt_toml
-    assert "add_library(lingtu_zenoh_contracts INTERFACE)" in zenoh_cmake
+    assert not (ROOT / "cmake/LingTuZenoh.cmake").exists()
 
 
-def test_zenoh_transport_module_builds_rust_staticlib_without_idlc() -> None:
-    zenoh_cmake = _read("cmake/LingTuZenoh.cmake")
+def test_zenoh_transport_crate_exposes_rlib_and_cdylib_without_cpp_glue() -> None:
+    zenoh_toml = _read("src/kernels/transport/zenoh_bus/Cargo.toml")
 
-    assert "lingtu_zenoh_bus" in zenoh_cmake
-    assert "lingtu_zenoh_contracts" in zenoh_cmake
-    assert "find_package(CycloneDDS" not in zenoh_cmake
-    assert "CycloneDDS::ddsc" not in zenoh_cmake
-    assert "find_program(_LINGTU_IDLC" not in zenoh_cmake
+    assert 'crate-type = ["rlib", "cdylib"]' in zenoh_toml
+    assert "staticlib" not in zenoh_toml
+    assert not (ROOT / "src/kernels/transport/zenoh_bus/include/lingtu_zenoh_bus.h").exists()
+    assert not (ROOT / "src/transport/zenoh/bus.hpp").exists()
+    assert not (ROOT / "src/message/generated/cdr_messages.hpp").exists()
 
 
 def test_native_dds_processes_share_the_message_generation_module() -> None:
-    consumers = (
-        "src/drivers/real/lidar/sdk2_stream/CMakeLists.txt",
-        "src/drivers/real/motion/CMakeLists.txt",
-    )
+    assert not (ROOT / "src/drivers/real/lidar/sdk2_stream").exists()
+    assert not (ROOT / "src/drivers/real/lidar/deps").exists()
+    assert not (ROOT / "src/maps/CMakeLists.txt").exists()
+    assert not (ROOT / "src/drivers/real/motion").exists()
 
-    for path in consumers:
-        cmake = _read(path)
-        assert "LingTuZenoh.cmake" in cmake
-        assert "lingtu_zenoh_contracts" in cmake
-        assert "CycloneDDS::ddsc" not in cmake
-        assert "CYCLONEDDS_IDLC_EXECUTABLE" not in cmake
-
-    slam_rt_toml = _read("src/kernels/slam/slam_rt/Cargo.toml")
-    nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    maps_rt_toml = _read("src/kernels/maps/maps_rt/Cargo.toml")
-    maps_cmake = _read("src/maps/CMakeLists.txt")
-    assert "lingtu_zenoh_bus" in slam_rt_toml
-    assert "lingtu_zenoh_bus" in nav_rt_toml
-    assert "lingtu_zenoh_bus" in maps_rt_toml
-    assert "LingTuZenoh.cmake" not in maps_cmake
-    assert "CycloneDDS::ddsc" not in maps_cmake
+    for crate in (
+        "src/kernels/slam/slam_rt/Cargo.toml",
+        "src/kernels/nav/nav_rt/Cargo.toml",
+        "src/kernels/maps/maps_rt/Cargo.toml",
+        "src/kernels/drivers/motion_core/Cargo.toml",
+        "src/kernels/drivers/livox_lidar/Cargo.toml",
+    ):
+        toml = _read(crate)
+        assert "lingtu_zenoh_bus" in toml, crate
+        assert "CycloneDDS" not in toml, crate
 
 
 def test_driver_build_can_omit_test_sources_from_a_runtime_staging_tree() -> None:
     build = _read("scripts/build/build_driver.sh")
 
-    assert 'BUILD_TESTS="${LINGTU_DRIVER_BUILD_TESTS:-ON}"' in build
-    assert '-DBUILD_TESTING="${BUILD_TESTS}"' in build
+    assert 'RUN_TESTS="${LINGTU_DRIVER_RUN_TESTS:-1}"' in build
+    assert 'if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then' in build
+    assert "cargo build" in build
+    assert "lingtu_motion_core_rs" in build
+    assert "cmake" not in build.lower().replace("cmake_build_type", "")
 
 
 def test_global_planner_contract_does_not_expose_octomap_storage() -> None:
-    contract = _read("src/nav/cpp/planning/global/contract.hpp")
+    mls_session = _read("src/kernels/nav/mls_core/src/session.rs")
     navd_core = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    map_identity = mls_session.split("pub struct MapIdentity", 1)[1].split("}", 1)[0]
 
-    assert "map_path" not in contract
-    assert "octomap" not in contract.lower()
-    assert "pcd" not in contract.lower()
-    assert "MapIdentity" in contract
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert "map_path" not in map_identity
+    assert "octomap" not in map_identity.lower()
+    assert "octomap .ot/.bt is no longer supported" in mls_session.lower()
     assert "PlannerSession" in navd_core
     assert "MlsMapIdentity" in navd_core
 
@@ -235,47 +231,27 @@ def test_navigation_map_identity_is_runtime_bound_not_store_discovered() -> None
 
 
 def test_only_octoplanner3d_is_the_native_global_backend() -> None:
-    root_cmake = _read("src/nav/cpp/CMakeLists.txt")
-    targets = _read("src/nav/cpp/cmake/NavCoreTargets.cmake")
+    mls_cargo = _read("src/kernels/nav/mls_core/Cargo.toml")
     navd_core = _read("src/kernels/nav/nav_rt/src/navd.rs")
 
-    assert "include(cmake/NavCoreTargets.cmake)" in root_cmake
-    assert "lingtu_nav_far" not in targets
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert "lingtu_nav_far" not in mls_cargo
     assert "GlobalPlannerBackend::Far" not in navd_core
     assert "lingtu_mls_core::session::" in navd_core
     assert "PlannerSession" in navd_core
 
 
 def test_far_cpp_namespace_avoids_windows_far_macro() -> None:
-    suffixes = {".cpp", ".h", ".hpp"}
-    forbidden_substrings = (
-        "lingtu::nav::plan::far::",
-        "plan::far::",
-        "#undef far",
-        '#pragma push_macro("far")',
-        '#pragma pop_macro("far")',
-    )
-    violations: list[str] = []
-    for path in (ROOT / "src/nav/cpp").rglob("*"):
-        if path.suffix.lower() not in suffixes:
-            continue
-        relative = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for needle in forbidden_substrings:
-            if needle in text:
-                violations.append(f"{relative}: {needle}")
-        if re.search(r"namespace\s+lingtu::nav::plan::far\s*\{", text):
-            violations.append(f"{relative}: namespace lingtu::nav::plan::far")
-        if re.search(r"namespace\s+.*::far\s*\{", text):
-            violations.append(f"{relative}: namespace ending in ::far")
-    assert not violations, "\n".join(violations)
+    assert not (ROOT / "src/nav/cpp").exists()
 
 
 def test_octoplanner_product_source_has_one_canonical_location() -> None:
-    canonical = ROOT / "src/nav/cpp/planning/global/octoplanner"
+    canonical = ROOT / "src/kernels/nav/mls_core"
 
-    assert (canonical / "CMakeLists.txt").is_file()
-    assert (canonical / "octoplanner3d_core.cpp").is_file()
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert (canonical / "Cargo.toml").is_file()
+    assert (canonical / "src/bin/headless.rs").is_file()
+    assert (canonical / "src/bin/verify_path.rs").is_file()
 
 
 def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
@@ -284,8 +260,9 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     native_ci = _read(".github/workflows/native-motion-build.yml")
     portable_ci = _read(".github/workflows/nav-core-tests.yml")
 
-    assert "cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs" in endpoint_builder
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in endpoint_builder
+    assert "cargo build -p lingtu_nav_rt --bin navd" in endpoint_builder
+    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in endpoint_builder
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in endpoint_builder
     assert "LINGTU_NAV_PURE_RUST" not in endpoint_builder
     assert "LEGACY_NAV_ENDPOINT_DIR" not in endpoint_builder
     assert "src/nav/services/" + "endpoint/cpp" not in endpoint_builder
@@ -293,10 +270,12 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     assert "cmu_paths" not in endpoint_builder
     assert "windows-x64-nav-endpoint" in windows_builder
     assert "lingtu_inspection.dll" in windows_builder
-    assert native_ci.count("src/nav/cpp/**") == 2
+    assert "src/nav/cpp/**" not in native_ci
+    assert "tests/nav/cpp/**" not in native_ci
     assert native_ci.count("src/kernels/nav/nav_rt/**") == 2
     assert "cmake --install build/nav_endpoint" not in native_ci
-    assert "-S src/nav/cpp" in portable_ci
+    assert "-S src/nav/cpp" not in portable_ci
+    assert "cargo build --release -p lingtu_mls_core --bins" in portable_ci
     assert (
         "cargo test -p lingtu_nav_rt -p lingtu_nav_core "
         "-p lingtu_inspection_core_rs -p lingtu_explore_core_rs"

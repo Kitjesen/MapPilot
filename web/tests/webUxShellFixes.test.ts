@@ -516,7 +516,7 @@ test('operator copy preserves balanced parens on 502/503/504 and hides raw error
   for (const status of [502, 503, 504]) {
     const formatted = formatCommandError(new GatewayApiError(status), '保存失败')
     const toast = operatorToastMessage(formatted)
-    assert.ok(toast.includes('（服务暂未响应）'), `closing paren lost in: ${toast}`)
+    assert.ok(toast.includes('（服务未响应）'), `closing paren lost in: ${toast}`)
     assert.ok(!toast.includes(`HTTP ${status}`))
   }
   assert.equal(operatorToastMessage('failed (HTTP 503)'), 'failed (Service unavailable)')

@@ -1,8 +1,8 @@
 /**
  * Pull a WebRTC video stream through a WHEP endpoint.
  *
- * The endpoint is intentionally generic. Gateway may proxy go2rtc or a native
- * RTC publisher. Each manager owns one source generation so a late offer,
+ * The endpoint is intentionally generic. Gateway proxies the native WHEP
+ * publisher. Each manager owns one source generation so a late offer,
  * track event, or reconnect timer cannot modify the current view.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'

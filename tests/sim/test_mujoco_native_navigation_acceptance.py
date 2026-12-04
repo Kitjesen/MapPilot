@@ -3039,9 +3039,10 @@ def test_acceptance_text_capture_tolerates_missing_subprocess_streams():
 
 
 def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_replay():
-    publisher = (
-        ROOT / "src" / "drivers" / "real" / "lidar" / "sdk2_stream" / "main.cpp"
-    ).read_text(encoding="utf-8")
+    livox_crate = ROOT / "src" / "kernels" / "drivers" / "livox_lidar" / "src"
+    cli = (livox_crate / "bin" / "livox_sdk2_stream.rs").read_text(encoding="utf-8")
+    replay = (livox_crate / "replay.rs").read_text(encoding="utf-8")
+    restamper = (livox_crate / "clock.rs").read_text(encoding="utf-8")
     sensor_bridge = (
         ROOT / "sim" / "scripts" / "mujoco" / "native_dds_sensors.py"
     ).read_text(encoding="utf-8")
@@ -3052,26 +3053,15 @@ def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_r
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "lingtu_traversability_dds.rs"
     ).read_text(encoding="utf-8")
 
-    assert "--restamp-stdin-records" in publisher
-    assert "replay_restamper.stamp_ns(source_timestamp_ns, target_deadline)" in publisher
-    assert "if (navigation_fixture)" in publisher
-    navigation_fixture_branch = publisher.split("if (navigation_fixture)", 1)[1].split("}", 1)[0]
-    assert "return source_timestamp_ns;" in navigation_fixture_branch
-    assert "replay_restamper.stamp_monotonic_ns(" not in publisher
-    assert "source_timestamp_ns, std::chrono::steady_clock::now()" not in publisher
-    assert "replay_rate > 0.0 && !navigation_fixture" in publisher
-    restamper = (
-        ROOT
-        / "src"
-        / "drivers"
-        / "real"
-        / "lidar"
-        / "sdk2_stream"
-        / "replay_deadline_restamper.hpp"
-    ).read_text(encoding="utf-8")
-    assert "steady_now - target_deadline" in restamper
-    assert "cached_source_ns_ == source_timestamp_ns" in restamper
-    assert "*cached_output_ns_ <= realtime_now_ns" in restamper
+    assert "--restamp-stdin-records" in cli
+    assert "restamper.stamp_ns(header.timestamp_ns, target_steady_ns)" in replay
+    assert "if !opts.restamp_records || opts.navigation_fixture" in replay
+    navigation_fixture_branch = replay.split("if !opts.restamp_records || opts.navigation_fixture", 1)[1].split("}", 1)[0]
+    assert "header.timestamp_ns" in navigation_fixture_branch
+    assert "opts.replay_rate > 0.0 && !opts.navigation_fixture" in replay
+    assert "steady_now.saturating_sub(target_deadline_steady_ns)" in restamper
+    assert "self.cached_source_ns == Some(source_timestamp_ns)" in restamper
+    assert "if cached <= realtime_now_ns" in restamper
     publisher_start = sensor_bridge.split("def _start_native_publisher", 1)[1].split(
         "def ", 1
     )[0]
@@ -3088,10 +3078,10 @@ def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_r
     )[0]
     assert "tf_sub.take()" in drain_section
     assert "odom_sub.take()" in drain_section
-    assert "cloud_sub.take()" in drain_section
-    assert drain_section.index("odom_sub.take()") < drain_section.index("cloud_sub.take()")
+    assert "cloud_sub.take_latest()" in drain_section
+    assert drain_section.index("odom_sub.take()") < drain_section.index("cloud_sub.take_latest()")
     assert "rt.pose_buf.push(odom_stamp, map_body)" in drain_section
-    assert "rt.pose_buf\n                    .sample(c_stamp, 0.35)" in drain_section
+    assert "rt.pose_buf\n                        .sample(c_stamp, 0.35)" in drain_section
     assert "rt.start_instant.elapsed().as_secs_f64()" in drain_section
     assert "rt.compute_control(" in navd_rs
     assert "let now_inst = Instant::now();" in traversability

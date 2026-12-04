@@ -11,6 +11,7 @@ import {
   navigationPreviewIsCurrent,
   sceneGoalHeight,
 } from '../services/navigationPreview.ts'
+import { operatorReasonMessage } from '../services/navigationStatus.ts'
 import { normalizeGoalHeight, type NavigationSelectionMode } from '../components/scene/sceneFormat.ts'
 
 export interface UseGoalPreviewOptions {
@@ -109,7 +110,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     setGoalYaw(undefined)
     setGoalHeadingEditing(false)
     setGoalPreviewError(z === null
-      ? mode === 'surface' ? '等待机器人支撑高度，请重试' : '等待三维定位高度' : null)
+      ? mode === 'surface' ? '等待高度数据' : '等待定位高度' : null)
     onSelectFollowOff()
     return target
   }, [invalidatePendingGoalPreview, mapOdom?.z, navigationSupportHeight, onSelectFollowOff])
@@ -128,7 +129,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       return
     }
     if (z === null) {
-      if (!silent) setGoalPreviewError('等待三维定位高度')
+      if (!silent) setGoalPreviewError('等待定位高度')
       return
     }
     if (!silent) setGoalPreviewPending(true)
@@ -142,9 +143,9 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       if (request !== goalPreviewRequest.current) return
       if (!candidate.ok || candidate.preview?.feasible === false) {
         const reasons = candidate.reasons.length ? candidate.reasons : candidate.preview?.reasons ?? []
-        const rawReason = [...new Set(reasons)].join('；') || candidate.error || '目标预检未通过'
+        const rawReason = [...new Set(reasons)].join('；') || candidate.error || '路线不可达'
         setPendingGoalPreview(null)
-        setGoalPreviewError(rawReason === 'empty_path' ? '未找到可行路线' : `无法生成路线：${rawReason}`)
+        setGoalPreviewError(rawReason === 'empty_path' ? '无可用路线' : `无法生成路线：${rawReason}`)
         return
       }
       if (!navigationPlanEndpoint(candidate.preview ?? null, { x, y, z })) {
@@ -164,7 +165,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
 
   // Debounced auto-preview when a pending goal is selected or edited.
   useEffect(() => {
-    if (!pendingGoal || previewCurrent || goalSendPending || isMappingWorkspace || isMappingSession || isExplorationSession || observe
+    if (!pendingGoal || previewCurrent || goalSendPending || goalPreviewError || isMappingWorkspace || isMappingSession || isExplorationSession || observe
       || goalHeadingEditing || navigationSelectionMode !== 'single') return
     if (typeof pendingGoal.z !== 'number' || !Number.isFinite(pendingGoal.z)) return
     const timer = window.setTimeout(() => {
@@ -172,7 +173,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     }, 220)
     return () => window.clearTimeout(timer)
   }, [
-    goalAcceptanceRadius, goalMaxSpeed, goalHeadingEditing, goalYaw, goalSendPending,
+    goalAcceptanceRadius, goalMaxSpeed, goalHeadingEditing, goalPreviewError, goalYaw, goalSendPending,
     handlePendingGoal, isExplorationSession, isMappingSession, isMappingWorkspace, navigationSelectionMode,
     observe, pendingGoal, previewCurrent,
   ])
@@ -202,7 +203,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     if (!pendingGoal || goalSendPending) return
     if (goalHeadingEditing || goalPreviewPending || !previewCurrent || !plannedGoal) return
     if (!canSendGoal) {
-      showToast(`不能下发目标: ${goalDisabledReason}`, 'error')
+      showToast(goalDisabledReason || '无法下发目标', 'error')
       return
     }
     const { x, y } = pendingGoal
@@ -219,8 +220,10 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       setPendingGoalPreview(null)
       showToast(api.formatCommandAck(res, `目标 (${x.toFixed(2)}, ${y.toFixed(2)})`), 'info')
     } catch (e: unknown) {
+      const message = navigationGoalErrorMessage(e, locale)
       setPendingGoalPreview(null)
-      setGoalPreviewError(navigationGoalErrorMessage(e, locale))
+      setGoalPreviewError(message)
+      showToast(message, 'error')
     } finally {
       setGoalSendPending(false)
     }
@@ -233,7 +236,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
   const handleDirectedExploration = useCallback(async () => {
     if (!pendingGoal || !isExplorationSession || directedExplorationBusy) return
     if (!motionStartAllowed) {
-      showToast(`不能引导探索：${motionStartBlockedReason}`, 'error')
+      showToast(motionStartBlockedReason || '无法引导探索', 'error')
       return
     }
     const { x, y } = pendingGoal
@@ -244,7 +247,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       setExplorationStatus(status)
       const nativeTareActive = status.tare?.runtime === 'native_dds'
       if (!status.available || status.backend !== 'tare' || !status.exploring || !nativeTareActive) {
-        showToast(`不能引导探索: ${status.reason || '自主探索未就绪'}`, 'error')
+        showToast(status.reason ? operatorReasonMessage(status.reason, locale) : '探索未就绪', 'error')
         return
       }
       await api.setDirectedExplorationTarget(x, y, {
@@ -260,7 +263,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       setExplorationStatusLoading(false)
       setDirectedExplorationBusy(false)
     }
-  }, [directedExplorationBusy, isExplorationSession, motionStartAllowed, motionStartBlockedReason, pendingGoal, showToast])
+  }, [directedExplorationBusy, isExplorationSession, locale, motionStartAllowed, motionStartBlockedReason, pendingGoal, showToast])
 
   const pendingGoalStatus: GoalMarkerStatus = goalPreviewPending
     ? 'pending'

@@ -67,10 +67,16 @@ def build_control_state(
     driver = driver_info if isinstance(driver_info, Mapping) else {}
 
     has_bridge = bool(bridge)
+    want_delegated = mode != "teleop" and teleop_avoid
     delegated = (
         bool(bridge.get("delegated"))
         if bridge.get("available")
-        else (False if has_bridge else (mode != "teleop" and teleop_avoid))
+        else (False if has_bridge else want_delegated)
+    )
+    delegation_degraded = bool(
+        bridge.get("delegation_degraded")
+        if "delegation_degraded" in bridge
+        else (has_bridge and want_delegated and not delegated)
     )
     await_center_unlock = bool(bridge.get("await_center_unlock"))
     brainstem_owner = str(bridge.get("brainstem_owner") or driver.get("owner") or "none").strip().lower()
@@ -111,13 +117,21 @@ def build_control_state(
     else:
         owner = "idle"
 
-    return {
+    result = {
         "effective_owner": owner,
         "delegated": delegated,
+        "delegation_degraded": delegation_degraded,
         "await_center_unlock": await_center_unlock,
         "motion_ready": motion_ready,
         "mode": mode,
     }
+    delegation_reason = str(bridge.get("delegation_reason") or "").strip()
+    if delegation_degraded and delegation_reason:
+        result["delegation_reason"] = delegation_reason
+    active_profile = str(bridge.get("active_profile") or "").strip()
+    if delegation_degraded and active_profile:
+        result["active_profile"] = active_profile
+    return result
 
 
 __all__ = ["VALID_EFFECTIVE_OWNERS", "build_control_state"]

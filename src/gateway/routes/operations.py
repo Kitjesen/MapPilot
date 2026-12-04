@@ -535,7 +535,11 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
                 z=request.initial_pose.z,
                 timeout_s=30.0,
             )
+        voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+        notify_reloc = getattr(voice_bridge, "notify_relocalized", None)
         if result.timed_out:
+            if callable(notify_reloc):
+                notify_reloc(False)
             return _localization_operation_response(
                 False,
                 map_name=map_id,
@@ -545,6 +549,15 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
                 status_code=504,
             )
         ok = result.success
+        if ok:
+            controller = getattr(gw, "_mode_controller", None)
+            notify_ok = getattr(controller, "notify_relocalization_succeeded", None)
+            if callable(notify_ok):
+                await asyncio.to_thread(
+                    notify_ok, reason=f"manual_relocalize:{request.mode}"
+                )
+        if callable(notify_reloc):
+            notify_reloc(ok)
         quality = result.quality
         if quality is None and ok:
             quality = float(getattr(gw, "_icp_quality", 0.0))
@@ -558,6 +571,10 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
             details=dict(result.details),
         )
     except Exception as exc:
+        voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+        notify_reloc = getattr(voice_bridge, "notify_relocalized", None)
+        if callable(notify_reloc):
+            notify_reloc(False)
         return _localization_operation_response(
             False,
             map_name=map_id,
@@ -568,10 +585,8 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
         )
 
 
-def register_operation_routes(app, gw) -> None:
+def _register_temporal_memory_routes(app, gw) -> None:
     from fastapi.responses import JSONResponse
-
-    register_video_routes(app, gw)
 
     def _temporal_store():
         if gw._temporal_store is None:
@@ -671,6 +686,14 @@ def register_operation_routes(app, gw) -> None:
             ),
         )
         return {"observations": rows, "count": len(rows)}
+
+
+def register_operation_routes(app, gw, *, profile: str = "full") -> None:
+    from fastapi.responses import JSONResponse
+
+    register_video_routes(app, gw)
+    if profile != "compact":
+        _register_temporal_memory_routes(app, gw)
 
     @app.post(
         "/api/v1/explore/start",
@@ -1145,86 +1168,90 @@ def register_operation_routes(app, gw) -> None:
             content={"error": exc.code, "detail": detail},
         )
 
-    @app.post(
-        "/api/v1/recordings/start",
-        summary="Start native MCAP recording",
-        response_model=RecordingOperationResponse,
-        responses={
-            409: {"model": RecordingOperationResponse},
-            503: {"model": RecordingOperationResponse},
-        },
-    )
-    async def recording_start(body: RecordingStartRequest = RecordingStartRequest()):
-        duration = body.duration
-        prefix = body.prefix
-        capture_profile = body.capture_profile
-        task_id = body.task_id
-        camera = body.camera
-        minimum_free_gib = body.minimum_free_gib
-        try:
-            snapshot = await asyncio.to_thread(
-                gw._recording.start,
-                duration=duration,
-                prefix=prefix,
-                capture_profile=capture_profile,
-                topics=body.topics,
-                task_id=task_id,
-                camera=camera,
-                minimum_free_gib=minimum_free_gib,
-            )
-        except NativeRecordingError as exc:
-            return _recording_error_response(exc)
-        return {
-            "status": "started",
-            "state": snapshot.state,
-            "backend": "native_mcap",
-            "session_id": snapshot.session_id,
-            "path": None,
-            "pid": None,
-            "duration": duration,
-            "prefix": prefix,
-            "capture_profile": capture_profile,
-            "topics": body.topics,
-            "task_id": task_id,
-            "camera": camera,
-            "minimum_free_gib": minimum_free_gib,
-        }
-
-    @app.post(
-        "/api/v1/recordings/stop",
-        summary="Stop native MCAP recording",
-        response_model=RecordingOperationResponse,
-        responses={404: {"model": RecordingOperationResponse}, 409: {"model": RecordingOperationResponse}},
-    )
-    async def recording_stop(body: RecordingStopRequest | None = None):
-        try:
-            options = {} if body is None or body.expected_session_id is None else {
-                "expected_session_id": body.expected_session_id,
+    def _register_recording_control_routes() -> None:
+        @app.post(
+            "/api/v1/recordings/start",
+            summary="Start native MCAP recording",
+            response_model=RecordingOperationResponse,
+            responses={
+                409: {"model": RecordingOperationResponse},
+                503: {"model": RecordingOperationResponse},
+            },
+        )
+        async def recording_start(body: RecordingStartRequest = RecordingStartRequest()):
+            duration = body.duration
+            prefix = body.prefix
+            capture_profile = body.capture_profile
+            task_id = body.task_id
+            camera = body.camera
+            minimum_free_gib = body.minimum_free_gib
+            try:
+                snapshot = await asyncio.to_thread(
+                    gw._recording.start,
+                    duration=duration,
+                    prefix=prefix,
+                    capture_profile=capture_profile,
+                    topics=body.topics,
+                    task_id=task_id,
+                    camera=camera,
+                    minimum_free_gib=minimum_free_gib,
+                )
+            except NativeRecordingError as exc:
+                return _recording_error_response(exc)
+            return {
+                "status": "started",
+                "state": snapshot.state,
+                "backend": "native_mcap",
+                "session_id": snapshot.session_id,
+                "path": None,
+                "pid": None,
+                "duration": duration,
+                "prefix": prefix,
+                "capture_profile": capture_profile,
+                "topics": body.topics,
+                "task_id": task_id,
+                "camera": camera,
+                "minimum_free_gib": minimum_free_gib,
             }
-            snapshot = await asyncio.to_thread(gw._recording.stop, **options)
-        except NativeRecordingError as exc:
-            return _recording_error_response(exc)
-        return {
-            "status": snapshot.state,
-            "state": snapshot.state,
-            "backend": "native_mcap",
-            "session_id": snapshot.session_id,
-            "path": None,
-            "pid": None,
-        }
 
-    @app.get(
-        "/api/v1/recordings/status",
-        summary="Native MCAP recording status",
-        response_model=RecordingStatusResponse,
-    )
-    async def recording_status():
-        try:
-            snapshot = await asyncio.to_thread(gw._recording.status)
-        except NativeRecordingError as exc:
-            return _recording_error_response(exc)
-        payload = snapshot.as_payload()
-        payload["path"] = None
-        payload["pid"] = None
-        payload["exit_code"] = None
-        return payload
+        @app.post(
+            "/api/v1/recordings/stop",
+            summary="Stop native MCAP recording",
+            response_model=RecordingOperationResponse,
+            responses={404: {"model": RecordingOperationResponse}, 409: {"model": RecordingOperationResponse}},
+        )
+        async def recording_stop(body: RecordingStopRequest | None = None):
+            try:
+                options = {} if body is None or body.expected_session_id is None else {
+                    "expected_session_id": body.expected_session_id,
+                }
+                snapshot = await asyncio.to_thread(gw._recording.stop, **options)
+            except NativeRecordingError as exc:
+                return _recording_error_response(exc)
+            return {
+                "status": snapshot.state,
+                "state": snapshot.state,
+                "backend": "native_mcap",
+                "session_id": snapshot.session_id,
+                "path": None,
+                "pid": None,
+            }
+
+        @app.get(
+            "/api/v1/recordings/status",
+            summary="Native MCAP recording status",
+            response_model=RecordingStatusResponse,
+        )
+        async def recording_status():
+            try:
+                snapshot = await asyncio.to_thread(gw._recording.status)
+            except NativeRecordingError as exc:
+                return _recording_error_response(exc)
+            payload = snapshot.as_payload()
+            payload["path"] = None
+            payload["pid"] = None
+            payload["exit_code"] = None
+            return payload
+
+    if profile != "compact":
+        _register_recording_control_routes()

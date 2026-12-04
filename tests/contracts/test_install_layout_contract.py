@@ -107,30 +107,33 @@ CURRENT_RELEASE="${test_root}/dual"
 
 
 def test_native_release_owners_install_only_published_executables() -> None:
-    owners = {
-        "src/drivers/real/lidar/sdk2_stream/CMakeLists.txt": (
-            "install(TARGETS livox_sdk2_stream"
-        ),
-        "src/drivers/real/motion/CMakeLists.txt": "install(TARGETS lingtu_driver",
-        "src/drivers/real/camera/native/CMakeLists.txt": (
-            "install(TARGETS lingtu_camera_dds"
-        ),
-    }
+    camera_cargo = _read("src/kernels/media/camera_rt/Cargo.toml")
+    assert not (ROOT / "src/drivers/real/camera/native/CMakeLists.txt").exists()
+    assert not (ROOT / "src/drivers/real/camera/native/video/CMakeLists.txt").exists()
+    assert 'name = "lingtu_camera_dds"' in camera_cargo
+    assert 'name = "lingtu_video_enc"' in camera_cargo
+    assert 'name = "lingtu_camera_webrtc"' in camera_cargo
 
-    for path, install_rule in owners.items():
-        cmake = _read(path)
-        assert "include(GNUInstallDirs)" in cmake
-        assert install_rule in cmake
-        assert "RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}" in cmake
-        assert "COMPONENT lingtu_runtime" in cmake
+    motion_cargo = _read("src/kernels/drivers/motion_core/Cargo.toml")
+    livox_cargo = _read("src/kernels/drivers/livox_lidar/Cargo.toml")
+    assert not (ROOT / "src/drivers/real/motion").exists()
+    assert not (ROOT / "src/drivers/real/lidar/sdk2_stream").exists()
+    assert not (ROOT / "src/drivers/real/lidar/deps").exists()
+    assert 'name = "lingtu_driver"' in motion_cargo
+    assert 'name = "livox_sdk2_stream"' in livox_cargo
 
-    octoplanner_cmake = _read("src/nav/cpp/planning/global/octoplanner/CMakeLists.txt")
-    assert "octoplanner3d_headless" in octoplanner_cmake
-    assert "octoplanner3d_verify_path" in octoplanner_cmake
-    assert "lingtu_mls_core" in octoplanner_cmake
-    assert "octoplanner3d_pcd_to_octomap" not in octoplanner_cmake
+    mls_cargo = _read("src/kernels/nav/mls_core/Cargo.toml")
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert not (ROOT / "src/maps/CMakeLists.txt").exists()
+    assert not (ROOT / "src/maps/cpp").exists()
+    assert 'name = "octoplanner3d_headless"' in mls_cargo
+    assert 'name = "octoplanner3d_verify_path"' in mls_cargo
+    assert "octoplanner3d_pcd_to_octomap" not in mls_cargo
 
     package = _read("scripts/deploy/package_native_release.sh")
+    assert 'install_pure_rust_bin_list "${ROOT}/build/camera_dds" lingtu_camera_dds' in package
+    assert 'install_pure_rust_bin_list "${ROOT}/build/camera_video"' in package
+    assert "lingtu_camera_webrtc lingtu_video_enc lingtu_whep" in package
     assert 'install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl' in package
     assert 'install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify' in package
     for retired in (
@@ -139,14 +142,9 @@ def test_native_release_owners_install_only_published_executables() -> None:
         "src/localization/relocalization",
         "src/localization/online_mapping",
         "src/localization/map_optimization",
+        "src/localization/leg_odometry",
     ):
         assert not (ROOT / retired).exists(), retired
-
-    livox_vendor = _read(
-        "src/drivers/real/lidar/deps/livox/Livox-SDK2/sdk_core/CMakeLists.txt"
-    )
-    assert "install(TARGETS" in livox_vendor
-    assert "COMPONENT lingtu_runtime" not in livox_vendor
 
 
 def test_native_release_prune_is_pure_rust_with_preserved_licenses() -> None:
@@ -163,10 +161,10 @@ def test_native_release_prune_is_pure_rust_with_preserved_licenses() -> None:
 
 def test_direct_orbbec_build_is_relocatable_between_build_and_install() -> None:
     build = _read("scripts/build/build_orbbec_native.sh")
-    camera = _read("src/drivers/real/camera/native/camera_dds.cpp")
+    camera = _read("src/kernels/media/camera_rt/src/camera_dds.rs")
 
     assert "$ORIGIN/lib:$ORIGIN/../lib" in build
     assert '-Wl,-rpath,"$PWD/$RUNTIME_LIB"' not in build
     assert '-Wl,-rpath,"$PWD/$SDK_LIB"' not in build
-    assert 'std::string capture_bin{"orbbec_capture"};' in camera
+    assert 'capture_bin: "orbbec_capture".to_owned()' in camera
     assert "build/orbbec_native/orbbec_capture" not in camera

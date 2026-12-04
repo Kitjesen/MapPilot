@@ -31,8 +31,6 @@ def test_driver_stack_keeps_removed_driver_adapters_absent():
     [
         ("stub", "StubDogModule"),
         ("sim_mujoco", "MujocoDriverModule"),
-        ("sim_endpoint", "SimEndpointDriverModule"),
-
     ],
 )
 def test_driver_stack_resolves_runtime_driver_keys(robot, class_name):
@@ -47,7 +45,7 @@ def test_driver_stack_resolves_runtime_driver_keys(robot, class_name):
         restore(saved)
 
 
-@pytest.mark.parametrize("robot", ["s100p", "navigate", "sim_gazebo"])
+@pytest.mark.parametrize("robot", ["s100p", "navigate", "sim_gazebo", "sim_endpoint"])
 def test_driver_stack_rejects_removed_backend_aliases(robot):
     from lingtu.assembly.host.stacks.driver import driver_name
 
@@ -115,89 +113,6 @@ def test_driver_stack_rejects_retired_driver_backend_parameter():
         restore(saved)
 
 
-def test_lidar_stack_prefers_registered_mid360_module():
-    from lingtu.assembly.host.stacks.lidar import lidar
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("lidar", "mid360")
-        class FakeLidar(Module, layer=1):
-            pass
-
-        bp = lidar(ip="192.0.2.10")
-
-        assert _entry_classes(bp) == [FakeLidar]
-        assert _entry_names(bp) == ["lidar"]
-        assert bp._entries[0].config == {"ip": "192.0.2.10"}
-    finally:
-        restore(saved)
-
-
-def test_lidar_stack_uses_default_source_without_transport_config():
-    from lingtu.assembly.host.stacks.lidar import lidar
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("lidar", "mid360")
-        class FakeLidar(Module, layer=1):
-            pass
-
-        bp = lidar()
-
-        assert bp._entries[0].config == {}
-    finally:
-        restore(saved)
-
-
-def test_lidar_stack_can_select_mujoco_backend():
-    from lingtu.assembly.host.stacks.lidar import lidar
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("lidar", "mujoco")
-        class FakeMujocoLidar(Module, layer=1):
-            pass
-
-        bp = lidar(enabled=True, backend="mujoco")
-
-        assert _entry_classes(bp) == [FakeMujocoLidar]
-        assert _entry_names(bp) == ["lidar"]
-        assert bp._entries[0].config == {}
-    finally:
-        restore(saved)
-
-
-def test_lidar_stack_rejects_unknown_backend_without_mid360_fallback():
-    from lingtu.assembly.host.stacks.lidar import lidar
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("lidar", "mid360")
-        class FakeLidar(Module, layer=1):
-            pass
-
-        with pytest.raises(ValueError, match="Unsupported lidar backend"):
-            lidar(enabled=True, backend="ros2")
-    finally:
-        restore(saved)
-
-
-@pytest.mark.parametrize("backend", ["dds"])
-def test_lidar_stack_rejects_declared_unimplemented_backends(backend):
-    from lingtu.assembly.host.stacks.lidar import lidar
-
-    with pytest.raises(ValueError, match="declared but not implemented"):
-        lidar(enabled=True, backend=backend)
-
-
 def test_gateway_stack_prefers_registered_interface_modules():
     from lingtu.assembly.host.stacks.gateway import gateway
 
@@ -258,72 +173,6 @@ def test_navigation_stack_uses_registered_skills_with_canonical_alias():
 
         assert _entry_classes(bp) == [FakeNavSkills]
         assert _entry_names(bp) == ["nav.skills"]
-    finally:
-        restore(saved)
-
-
-def test_external_tare_stack_prefers_registered_modules_with_canonical_aliases():
-    from lingtu.assembly.host.stacks.exploration import exploration
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("exploration", "tare")
-        class FakeTareExplorer(Module, layer=5):
-            pass
-
-        @register("exploration", "supervisor")
-        class FakeExplorationSupervisor(Module, layer=5):
-            pass
-
-        bp = exploration(
-            backend="tare_external",
-            tare_warn_timeout_s=1.5,
-            tare_supervisor_hz=2.0,
-        )
-
-        assert _entry_classes(bp) == [FakeTareExplorer, FakeExplorationSupervisor]
-        assert _entry_names(bp) == [
-            "TAREExplorerModule",
-            "ExplorationSupervisorModule",
-        ]
-        assert bp._entries[1].config == {"warn_timeout_s": 1.5, "poll_hz": 2.0}
-    finally:
-        restore(saved)
-
-
-def test_tare_stack_prefers_registered_bridge_modules_with_canonical_aliases():
-    from lingtu.assembly.host.stacks.exploration import exploration
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("exploration", "tare")
-        class FakeTareExplorer(Module, layer=5):
-            pass
-
-        @register("exploration", "supervisor")
-        class FakeExplorationSupervisor(Module, layer=5):
-            pass
-
-        bp = exploration(
-            backend="tare",
-            tare_warn_timeout_s=1.5,
-            tare_supervisor_hz=2.0,
-        )
-
-        assert _entry_classes(bp) == [
-            FakeTareExplorer,
-            FakeExplorationSupervisor,
-        ]
-        assert _entry_names(bp) == [
-            "TAREExplorerModule",
-            "ExplorationSupervisorModule",
-        ]
-        assert bp._entries[0].config["configured_backend"] == "tare"
-        assert bp._entries[1].config == {"warn_timeout_s": 1.5, "poll_hz": 2.0}
     finally:
         restore(saved)
 
@@ -402,11 +251,6 @@ def test_perception_stack_skips_camera_resolution_for_driver_camera(
             pass
 
         monkeypatch.setattr(perception_stack, "optional_stack_module", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            perception_stack,
-            "optional_fallback_module",
-            lambda *a, **kw: None,
-        )
 
         bp = perception_stack.perception(
             detector="bpu",
@@ -435,11 +279,6 @@ def test_perception_stack_resolves_camera_for_mujoco_role(monkeypatch):
             pass
 
         monkeypatch.setattr(perception_stack, "optional_stack_module", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            perception_stack,
-            "optional_fallback_module",
-            lambda *a, **kw: None,
-        )
 
         bp = perception_stack.perception(
             detector="bpu",
@@ -468,11 +307,6 @@ def test_perception_stack_resolves_camera_for_external_camera(monkeypatch):
             pass
 
         monkeypatch.setattr(perception_stack, "optional_stack_module", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            perception_stack,
-            "optional_fallback_module",
-            lambda *a, **kw: None,
-        )
 
         bp = perception_stack.perception(
             detector="bpu",
@@ -494,60 +328,6 @@ def test_wiring_context_accepts_canonical_camera_name():
         "color_image",
     )
     assert camera_source(set(), driver_module="Driver") == ("Driver", "camera_image")
-
-
-def test_perception_stack_prefers_registered_optional_tool_modules():
-    from lingtu.assembly.host.stacks.perception import perception
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("camera", "orbbec")
-        class FakeCamera(Module, layer=1):
-            pass
-
-        @register("perception", "scene")
-        class FakePerception(Module, layer=3):
-            pass
-
-        @register("reconstruction", "default")
-        class FakeReconstruction(Module, layer=3):
-            pass
-
-        @register("reconstruction", "dataset_recorder")
-        class FakeDatasetRecorder(Module, layer=3):
-            pass
-
-        @register("reconstruction", "keyframe_exporter")
-        class FakeKeyframeExporter(Module, layer=3):
-            pass
-
-        bp = perception(
-            detector="bpu",
-            force_camera=True,
-            recon_save_dir="/tmp/lingtu-recon",
-            recon_server_url="http://127.0.0.1:7890",
-        )
-
-        assert _entry_classes(bp) == [
-            FakeCamera,
-            FakePerception,
-            FakeReconstruction,
-            FakeDatasetRecorder,
-            FakeKeyframeExporter,
-        ]
-        assert _entry_names(bp) == [
-            "camera",
-            "PerceptionModule",
-            "ReconstructionModule",
-            "DatasetRecorderModule",
-            "ReconKeyframeExporterModule",
-        ]
-        assert bp._entries[3].config["save_dir"] == "/tmp/lingtu-recon"
-        assert bp._entries[4].config["server_url"] == "http://127.0.0.1:7890"
-    finally:
-        restore(saved)
 
 
 def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
@@ -604,48 +384,6 @@ def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
             "llm_api_key_env": "",
             "llm_timeout_sec": 10.0,
         }
-    finally:
-        restore(saved)
-
-
-def test_planner_stack_only_adds_vla_when_requested():
-    from decision.modules.agent_planner import AgentPlannerModule
-    from decision.modules.visual_servo import VisualServoModule
-    from lingtu.assembly.host.stacks.semantic_tasks import planner
-
-    saved = snapshot()
-    try:
-        clear()
-
-        @register("semantic_planner", "default")
-        class FakeSemanticPlanner(Module, layer=4):
-            pass
-
-        @register("llm", "pluggable")
-        class FakeLlm(Module, layer=4):
-            pass
-
-        @register("vla", "default")
-        class FakeVla(Module, layer=4):
-            pass
-
-        bp = planner(llm="mock", vla_backend="mock-vla")
-
-        assert _entry_classes(bp) == [
-            FakeLlm,
-            FakeSemanticPlanner,
-            AgentPlannerModule,
-            VisualServoModule,
-            FakeVla,
-        ]
-        assert _entry_names(bp) == [
-            "LLMModule",
-            "SemanticPlannerModule",
-            "AgentPlannerModule",
-            "VisualServoModule",
-            "VLAModule",
-        ]
-        assert bp._entries[4].config == {"backend": "mock-vla"}
     finally:
         restore(saved)
 

@@ -214,7 +214,7 @@ pub fn default_planner_config() -> LtMlsPlannerConfig {
         same_floor_z_tolerance: DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
         obstacle_clearance_weight: DEFAULT_OBSTACLE_CLEARANCE_WEIGHT,
         max_iterations: DEFAULT_MAX_ITERATIONS,
-        snap_search_radius_cells: 24,
+        snap_search_radius_cells: 6,
         support_depth_cells: 2,
         support_patch_radius_cells: 0,
         support_patch_min_samples: 0,
@@ -1127,6 +1127,180 @@ impl PlannerSession {
         }
     }
 
+    pub fn filter_live_obstacles_to_regions(
+        &self,
+        map_id: &str,
+        content_epoch: i64,
+        start: LtMlsPoint,
+        options: &LtMlsPlannerConfig,
+        live_cols: &[[f64; 4]],
+        max_regions: usize,
+    ) -> Vec<LtMlsExternalBlockedRegion> {
+        if map_id.is_empty()
+            || content_epoch <= 0
+            || live_cols.is_empty()
+            || max_regions == 0
+            || !start.finite()
+        {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.map_loaded
+            || inner.map_identity.map_id != map_id
+            || inner.map_identity.content_epoch != content_epoch
+        {
+            return Vec::new();
+        }
+        let Some(ref prep) = inner.prepared else {
+            return Vec::new();
+        };
+        let res = prep.resolution;
+        if !res.is_finite() || res <= 0.0 {
+            return Vec::new();
+        }
+        let sanitized = sanitize_planner_config(options);
+        let reach = sanitized.robot_radius;
+        // Include half-voxel snap offset so cell_ground_point(start) stays clear of AABBs.
+        let start_margin = 0.5 * res + 0.05;
+        let index = prep
+            .state
+            .geometry_index
+            .get_or_init(|| crate::route_check::Index::new(&prep.state));
+        let clearance_cells = prep.state.surface_config.clearance_cells.max(1);
+
+        let mut filtered: std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> =
+            std::collections::HashMap::new();
+        for &[wx, wy, min_z, max_z] in live_cols {
+            if !wx.is_finite()
+                || !wy.is_finite()
+                || !min_z.is_finite()
+                || !max_z.is_finite()
+                || min_z > max_z
+            {
+                continue;
+            }
+            let cheb = (wx - start.x).abs().max((wy - start.y).abs());
+            let box_clearance = cheb - reach - start_margin;
+            if !box_clearance.is_finite() || box_clearance < 0.08 {
+                continue;
+            }
+            let cx = (wx / res).floor() as i32;
+            let cy = (wy / res).floor() as i32;
+            // Match pcd.rs voxelization `floor(z/res - 0.5)`: for 0.20 m voxels and live
+            // obstacles >= ground_z + 0.22 m, z_lo_cell stays strictly above the static floor.
+            let z_lo_cell = (min_z / res - 0.5).floor() as i32;
+            let z_hi_cell = ((max_z / res - 0.5).floor() as i32).max(z_lo_cell + clearance_cells);
+            let mut in_static_map = false;
+            'static_nb: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(levels) = index.occupied_levels(cx + dx, cy + dy) {
+                        if levels.iter().any(|&oz| oz >= z_lo_cell && oz <= z_hi_cell) {
+                            in_static_map = true;
+                            break 'static_nb;
+                        }
+                    }
+                }
+            }
+            if in_static_map {
+                continue;
+            }
+            filtered
+                .entry((cx, cy))
+                .and_modify(|e| {
+                    e.2 = e.2.min(min_z);
+                    e.3 = e.3.max(max_z);
+                })
+                .or_insert((wx, wy, min_z, max_z));
+        }
+
+        if filtered.is_empty() {
+            return Vec::new();
+        }
+
+        let mut unvisited: Vec<(i32, i32)> = filtered.keys().copied().collect();
+        unvisited.sort_unstable();
+        let mut seen = std::collections::HashSet::with_capacity(filtered.len());
+        let mut queue = std::collections::VecDeque::new();
+        let mut clusters: Vec<(f64, LtMlsExternalBlockedRegion)> = Vec::new();
+        // Cap clusters at <= 2x2 cells (0.40 m) so thin live edges do not bloat into large squares.
+        const MAX_CLUSTER_RADIUS_M: f64 = 0.29;
+
+        for seed in unvisited {
+            if !seen.insert(seed) {
+                continue;
+            }
+            let (_, _, s_min_z, s_max_z) = filtered[&seed];
+            let (mut min_cx, mut max_cx) = (seed.0, seed.0);
+            let (mut min_cy, mut max_cy) = (seed.1, seed.1);
+            let (mut min_z, mut max_z) = (s_min_z, s_max_z);
+            queue.clear();
+            queue.push_back(seed);
+            while let Some((cx, cy)) = queue.pop_front() {
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nb = (cx + dx, cy + dy);
+                        let Some(&(_, _, nb_min_z, nb_max_z)) = filtered.get(&nb) else {
+                            continue;
+                        };
+                        if seen.contains(&nb) {
+                            continue;
+                        }
+                        let cand_dx = (max_cx.max(nb.0) - min_cx.min(nb.0) + 1) as f64 * res * 0.5;
+                        let cand_dy = (max_cy.max(nb.1) - min_cy.min(nb.1) + 1) as f64 * res * 0.5;
+                        if cand_dx.hypot(cand_dy) > MAX_CLUSTER_RADIUS_M {
+                            continue;
+                        }
+                        seen.insert(nb);
+                        min_cx = min_cx.min(nb.0);
+                        max_cx = max_cx.max(nb.0);
+                        min_cy = min_cy.min(nb.1);
+                        max_cy = max_cy.max(nb.1);
+                        min_z = min_z.min(nb_min_z);
+                        max_z = max_z.max(nb_max_z);
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            let min_x = min_cx as f64 * res;
+            let max_x = (max_cx + 1) as f64 * res;
+            let min_y = min_cy as f64 * res;
+            let max_y = (max_cy + 1) as f64 * res;
+            let center_x = 0.5 * (min_x + max_x);
+            let center_y = 0.5 * (min_y + max_y);
+            let half_span = (0.5 * (max_x - min_x)).max(0.5 * (max_y - min_y));
+            let cheb = (center_x - start.x).abs().max((center_y - start.y).abs());
+            let box_clearance = cheb - reach - start_margin;
+            let radius = half_span.max(0.5 * res).min(box_clearance);
+            if !radius.is_finite() || radius < 0.08 {
+                continue;
+            }
+            let dist_sq = (center_x - start.x).powi(2) + (center_y - start.y).powi(2);
+            clusters.push((
+                dist_sq,
+                LtMlsExternalBlockedRegion {
+                    center: LtMlsPoint {
+                        x: center_x,
+                        y: center_y,
+                        z: 0.5 * (min_z + max_z),
+                    },
+                    radius_xy_m: radius,
+                    min_z: min_z - 0.05,
+                    max_z: max_z + 0.05,
+                },
+            ));
+        }
+
+        clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        clusters
+            .into_iter()
+            .take(max_regions)
+            .map(|(_, r)| r)
+            .collect()
+    }
+
     pub fn stats(&self) -> SessionStats {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         SessionStats {
@@ -1188,16 +1362,6 @@ pub fn run_plan_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::{
-        lt_mls_free_string, lt_mls_live_clear_result_size, lt_mls_observed_clear_column_size,
-        lt_mls_run_plan_once, lt_mls_session_clear_observed, lt_mls_session_create,
-        lt_mls_session_free, lt_mls_session_free_plan_result, lt_mls_session_free_projection,
-        lt_mls_session_plan_result_size, lt_mls_session_prepare, lt_mls_session_project,
-        lt_mls_session_projection_size, lt_mls_session_run, lt_mls_session_run_request_size,
-        lt_mls_session_stats, lt_mls_session_stats_size, LtMlsSessionPlanResult,
-        LtMlsSessionProjection, LtMlsSessionRunRequest,
-    };
-    use std::ffi::{CStr, CString};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1610,109 +1774,170 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Exercises the entire LtMlsSession C FFI surface, struct-size probes, and error/cancel paths.
+    // Verifies static-wall 3x3 exclusion, start Chebyshev margin, and new obstacle detouring.
     #[test]
-    fn ffi_session_abi_roundtrip() {
-        assert_eq!(lt_mls_observed_clear_column_size(), std::mem::size_of::<LtMlsObservedClearColumn>() as u64);
-        assert_eq!(lt_mls_live_clear_result_size(), std::mem::size_of::<LtMlsLiveClearResult>() as u64);
-        assert_eq!(lt_mls_session_stats_size(), std::mem::size_of::<LtMlsSessionStats>() as u64);
-        assert_eq!(lt_mls_session_run_request_size(), std::mem::size_of::<LtMlsSessionRunRequest>() as u64);
-        assert_eq!(lt_mls_session_plan_result_size(), std::mem::size_of::<LtMlsSessionPlanResult>() as u64);
-        assert_eq!(lt_mls_session_projection_size(), std::mem::size_of::<LtMlsSessionProjection>() as u64);
-
-        let dir = temp_dir("ffi");
-        let pcd = dir.join("map.pcd");
-        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
-        let c_pcd = CString::new(pcd.to_str().unwrap()).unwrap();
-        let c_cache = CString::new(dir.join(".nav").to_str().unwrap()).unwrap();
-        let c_id = CString::new("ffi-map").unwrap();
-        let c_frame = CString::new("map").unwrap();
-        let cfg = test_cfg();
-
-        unsafe {
-            let sess = lt_mls_session_create(c_cache.as_ptr());
-            assert!(!sess.is_null());
-
-            let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
-            assert_eq!(
-                lt_mls_session_prepare(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, None, std::ptr::null_mut(), &mut err),
-                0
-            );
-            assert!(err.is_null());
-
-            let mut stats = LtMlsSessionStats::default();
-            assert_eq!(lt_mls_session_stats(sess, &mut stats), 0);
-            assert_eq!(stats.map_load_count, 1);
-            assert_eq!(stats.prepare_count, 1);
-
-            let req = LtMlsSessionRunRequest {
-                start: pose(-1.5, 0.1, 0.35),
-                goal: pose(1.5, 0.1, 0.35),
-                config: cfg,
-                overlay_revision: 0,
-                overlay_frame_epoch: 0,
-                overlay_obstacle_generation: 0,
-                overlay_regions: std::ptr::null(),
-                overlay_regions_len: 0,
-                no_go_regions: std::ptr::null(),
-                no_go_regions_len: 0,
-            };
-            let mut res = LtMlsSessionPlanResult::default();
-            assert_eq!(
-                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
-                0
-            );
-            assert_eq!(res.ok, 0);
-            assert!(!res.failure_reason.is_null());
-
-            // Clear doorway via FFI and replan cleanly.
-            let cols: Vec<LtMlsObservedClearColumn> = (-2..=2)
-                .map(|y| LtMlsObservedClearColumn {
-                    x: 0.1,
-                    y: (y as f64 + 0.5) * 0.2,
-                    floor_z: 0.0,
-                    clear_min_z: 0.2,
-                    clear_max_z: 1.0,
-                })
-                .collect();
-            let mut clear_res = LtMlsLiveClearResult::default();
-            assert_eq!(
-                lt_mls_session_clear_observed(sess, c_id.as_ptr(), 1, cols.as_ptr(), cols.len() as u64, &mut clear_res),
-                0
-            );
-            assert_eq!(clear_res.applied, 1);
-
-            assert_eq!(
-                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
-                0
-            );
-            assert_eq!(res.ok, 1);
-            assert_eq!(res.reached_goal, 1);
-            assert!(res.poses_len >= 2);
-            lt_mls_session_free_plan_result(&mut res);
-
-            // Project slice via FFI.
-            let mut proj = LtMlsSessionProjection::default();
-            assert_eq!(
-                lt_mls_session_project(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, 0.35, 0, std::ptr::null(), 0, None, std::ptr::null_mut(), &mut proj, &mut err),
-                0
-            );
-            assert_eq!(proj.available, 1);
-            assert!(proj.cells_len > 0);
-            lt_mls_session_free_projection(&mut proj);
-
-            // Stateless run_plan_once + error string handling on missing path.
-            let missing = CString::new(dir.join("missing.pcd").to_str().unwrap()).unwrap();
-            let rc = lt_mls_run_plan_once(missing.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err);
-            assert!(rc < 0);
-            assert!(!err.is_null());
-            assert!(CStr::from_ptr(err).to_str().unwrap().contains("does not exist"));
-            lt_mls_free_string(err);
-            lt_mls_session_free_plan_result(&mut res);
-
-            lt_mls_session_free(sess);
+    fn live_overlay_skips_static_walls() {
+        let dir = temp_dir("live_overlay");
+        let pcd = dir.join("room.pcd");
+        // Floor x in [-2.0, 2.2), y in [-1.0, 1.2) with a static wall pillar at gx=5 (x=1.10).
+        let mut pts = floor_points(10, 5, None);
+        for z in 1..=5 {
+            pts.push([1.10, 0.70, z as f64 * 0.2]);
         }
+        write_ascii_pcd(&pcd, &pts);
 
+        let session = PlannerSession::new(Some(dir.join(".nav")));
+        let id = MapIdentity::new("overlay_room", 1, "map");
+        let cfg = test_cfg();
+        session.prepare(&pcd, &id, &cfg, || false).unwrap();
+
+        let start_pt = LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 };
+        // Live hit within 3x3 (1 cell) of static wall (1.10, 0.70) and hit on start must be skipped.
+        let filtered_skip = session.filter_live_obstacles_to_regions(
+            "overlay_room",
+            1,
+            start_pt,
+            &cfg,
+            &[
+                [1.25, 0.72, 0.25, 0.85],
+                [-1.45, 0.10, 0.25, 0.85],
+            ],
+            32,
+        );
+        assert!(
+            filtered_skip.is_empty(),
+            "3x3 static neighbors and start overlap must be excluded, got {filtered_skip:?}"
+        );
+
+        // New live obstacle in the middle of the corridor at (-0.30, 0.10) emits a region & detours.
+        let regions = session.filter_live_obstacles_to_regions(
+            "overlay_room",
+            1,
+            start_pt,
+            &cfg,
+            &[
+                [-0.30, 0.10, 0.25, 0.85],
+                [-0.30, 0.30, 0.25, 0.85],
+            ],
+            32,
+        );
+        assert!(!regions.is_empty(), "new corridor obstacle must produce temporary region");
+
+        let req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(0.7, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: TemporaryOverlay {
+                revision: 1,
+                frame_epoch: 1,
+                obstacle_generation: 1,
+                blocked_regions: regions,
+            },
+        };
+        let planned = session.run(&pcd, &id, &req, &[], || false).unwrap();
+        assert!(planned.ok && planned.reached_goal, "expected detour route around new live obstacle");
+        let min_clear_y = planned
+            .path
+            .iter()
+            .filter(|p| (p.point.x - (-0.30)).abs() <= 0.25)
+            .map(|p| (p.point.y - 0.10).abs())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_clear_y >= 0.25,
+            "route must detour around new corridor obstacle (min |dy|={min_clear_y})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Floor near the upper edge of a 0.20 m voxel (e.g. Thunder V4 at -0.39 m in cz=-2)
+    // must not mask live obstacles at ground_z + 0.22 m (-0.17 m) as static walls.
+    #[test]
+    fn live_overlay_keeps_obstacle_on_high_floor() {
+        let dir = temp_dir("high_floor_overlay");
+        let pcd = dir.join("room.pcd");
+        let mut pts = Vec::new();
+        for ix in -10..=10 {
+            for iy in -5..=5 {
+                pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, -0.39]);
+            }
+        }
+        write_ascii_pcd(&pcd, &pts);
+
+        let session = PlannerSession::new(Some(dir.join(".nav")));
+        let id = MapIdentity::new("thunder_room", 1, "map");
+        let cfg = test_cfg();
+        session.prepare(&pcd, &id, &cfg, || false).unwrap();
+
+        let regions = session.filter_live_obstacles_to_regions(
+            "thunder_room",
+            1,
+            LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 },
+            &cfg,
+            &[[0.30, 0.10, -0.17, 0.35]],
+            32,
+        );
+        assert!(
+            !regions.is_empty(),
+            "live obstacle at z=-0.17 over floor z=-0.39 must not be masked by static floor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Low static walls in cz=-2 over a -0.39 m floor must match static voxels (not leak as live
+    // obstacles), and elongated live obstacle strips must split into compact <= 0.25 m half-span boxes.
+    #[test]
+    fn live_overlay_skips_low_static_wall() {
+        let dir = temp_dir("low_static_wall_overlay");
+        let pcd = dir.join("room.pcd");
+        let mut pts = Vec::new();
+        for ix in -10..=10 {
+            for iy in -5..=5 {
+                pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, -0.39]);
+            }
+        }
+        // Low static baseboard/curb at x=0.50, y=0.10, z=-0.15 -> voxel cz = floor(-0.15/0.2 - 0.5) = -2.
+        pts.push([0.50, 0.10, -0.15]);
+        write_ascii_pcd(&pcd, &pts);
+
+        let session = PlannerSession::new(Some(dir.join(".nav")));
+        let id = MapIdentity::new("curb_room", 1, "map");
+        let cfg = test_cfg();
+        session.prepare(&pcd, &id, &cfg, || false).unwrap();
+
+        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 };
+        let skipped = session.filter_live_obstacles_to_regions(
+            "curb_room",
+            1,
+            start,
+            &cfg,
+            &[[0.50, 0.10, -0.15, -0.12]],
+            32,
+        );
+        assert!(
+            skipped.is_empty(),
+            "static obstacle in cz=-2 must match static map and not leak: {skipped:?}"
+        );
+
+        // 1x4 elongated live obstacle strip (0.80 m long) must split into compact regions (<= 0.21 m).
+        let strip = session.filter_live_obstacles_to_regions(
+            "curb_room",
+            1,
+            start,
+            &cfg,
+            &[
+                [0.10, -0.70, -0.15, 0.30],
+                [0.30, -0.70, -0.15, 0.30],
+                [0.50, -0.70, -0.15, 0.30],
+                [0.70, -0.70, -0.15, 0.30],
+            ],
+            32,
+        );
+        assert!(strip.len() >= 2, "0.80 m strip must split instead of bloating into one square");
+        assert!(
+            strip.iter().all(|r| r.radius_xy_m <= 0.21),
+            "compact live regions must cap half-span <= 0.21 m, got {strip:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

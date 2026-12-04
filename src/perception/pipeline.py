@@ -194,29 +194,11 @@ class PerceptionPipeline:
                 frame.timestamp,
             )
 
-        if not detections:
-            return self._complete(
-                "negative",
-                "",
-                robot_pose,
-                (),
-                SceneGraph(
-                    objects=[],
-                    relations=[],
-                    regions=[],
-                    ts=frame.timestamp,
-                    frame_id=frame.frame_id,
-                    map_id=map_id,
-                    content_epoch=content_epoch,
-                ),
-                frame.timestamp,
-            )
-
         try:
             scene_graph = _scene_graph_from_tracker(
                 self._tracker,
                 runtime_detections,
-                observed_ids={str(obj.object_id) for obj in observed_objects},
+                observed_ids={str(obj.object_id) for obj in observed_objects} if detections else set(),
                 frame_id=frame.frame_id,
                 source_ts=frame.timestamp,
                 map_id=map_id,
@@ -239,8 +221,9 @@ class PerceptionPipeline:
                 frame.timestamp,
             )
 
+        status: CompleteStatus = "positive" if detections else "negative"
         return self._complete(
-            "positive",
+            status,
             "",
             robot_pose,
             runtime_detections,

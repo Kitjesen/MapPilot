@@ -10,12 +10,26 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
+GatewayProfile = Literal["full", "compact"]
+GATEWAY_PROFILES: tuple[GatewayProfile, ...] = ("full", "compact")
 
-def build_gateway_app(gw: Any):
+
+def resolve_gateway_profile(profile: str | None = None) -> GatewayProfile:
+    """Resolve the active Gateway route profile (`full` default, `compact` mobile/embedded)."""
+    raw = profile if profile is not None else os.environ.get("LINGTU_GATEWAY_PROFILE", "full")
+    normalized = str(raw or "full").strip().lower()
+    if normalized == "compact":
+        return "compact"
+    if normalized not in {"", "full"}:
+        logger.warning("Unknown LINGTU_GATEWAY_PROFILE=%r; falling back to 'full'", raw)
+    return "full"
+
+
+def build_gateway_app(gw: Any, *, profile: str | None = None):
     try:
         from fastapi import FastAPI
         from fastapi.encoders import jsonable_encoder
@@ -26,6 +40,7 @@ def build_gateway_app(gw: Any):
         logger.error("FastAPI not installed -run: pip install fastapi uvicorn")
         return None
 
+    active_profile = resolve_gateway_profile(profile)
     cors_origins = os.environ.get(
         "LINGTU_CORS_ORIGINS",
         "http://localhost:5050,http://127.0.0.1:5050",
@@ -36,6 +51,11 @@ def build_gateway_app(gw: Any):
         docs_url="/docs",
         redoc_url="/redoc",
     )
+    app.state.gateway_profile = active_profile
+    try:
+        gw._app = app
+    except (AttributeError, TypeError):
+        pass
     from gateway.media_access import MediaAccessMiddleware
 
     app.add_middleware(
@@ -48,11 +68,17 @@ def build_gateway_app(gw: Any):
         allow_origins=cors_origins,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["Location", "ETag"],
+        expose_headers=[
+            "Location",
+            "ETag",
+            "X-Lingtu-Minimap-Meta",
+            "X-Lingtu-Map-Id",
+            "X-Lingtu-Content-Epoch",
+            "X-Lingtu-Frame-Id",
+        ],
     )
 
     from gateway.maps.locations import register_location_routes
-    from gateway.maps.places import register_place_routes
     from gateway.maps.routes import register_map_routes
     from gateway.maps.stairs import register_stair_routes
     from gateway.navigation.diagnostics import register_navigation_diagnostic_routes
@@ -138,12 +164,12 @@ def build_gateway_app(gw: Any):
         response.headers["X-Response-Time-Ms"] = f"{elapsed_ms:.1f}"
         return response
 
-    register_operation_routes(app, gw)
-    register_recording_routes(app, gw)
-    register_diagnostic_routes(app, gw)
-    register_map_routes(app, gw)
+    register_operation_routes(app, gw, profile=active_profile)
+    if active_profile != "compact":
+        register_recording_routes(app, gw)
+    register_diagnostic_routes(app, gw, profile=active_profile)
+    register_map_routes(app, gw, profile=active_profile)
     register_location_routes(app, gw)
-    register_place_routes(app, gw)
     register_stair_routes(app, gw)
     register_status_routes(app, gw)
     register_health_routes(app, gw)
@@ -151,21 +177,26 @@ def build_gateway_app(gw: Any):
     from gateway.routes.mode import register_mode_routes
 
     register_mode_routes(app, gw)
-    register_command_routes(app, gw)
-    register_agent_workspace_routes(app, gw)
+    register_command_routes(app, gw, profile=active_profile)
+    if active_profile != "compact":
+        register_agent_workspace_routes(app, gw)
     register_body_routes(app, gw)
     register_navigation_routes(app, gw)
     register_navigation_diagnostic_routes(app, gw)
-    register_inspection_routes(app, gw)
-    register_measurement_routes(app, gw)
-    register_sensor_control_routes(app, gw)
+    register_inspection_routes(app, gw, profile=active_profile)
+    if active_profile != "compact":
+        register_measurement_routes(app, gw)
+        register_sensor_control_routes(app, gw)
     register_safety_routes(app, gw)
 
-    register_app_routes(app, gw)
-    register_asset_routes(app)
+    register_app_routes(app, gw, profile=active_profile)
+    if active_profile != "compact":
+        register_asset_routes(app)
     register_camera_routes(app, gw)
-    register_observation_routes(app, gw)
+    if active_profile != "compact":
+        register_observation_routes(app, gw)
     register_realtime_routes(app, gw)
-    mount_dashboard_assets(app)
+    if active_profile != "compact":
+        mount_dashboard_assets(app)
 
     return app

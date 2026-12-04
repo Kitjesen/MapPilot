@@ -13,8 +13,6 @@ from typing import Iterator
 import numpy as np
 import pytest
 
-from drivers.sim import endpoint as sim_endpoint
-from drivers.sim.endpoint import SimEndpointDriverModule
 from drivers.sim.mujoco import sensors as mujoco_sensors
 from drivers.sim.mujoco.sensors import (
     make_livox_custom_msg,
@@ -37,7 +35,6 @@ from gateway.services.cloud_viewer import (
 from runtime.utils import binary_codec
 from runtime.utils.binary_codec import (
     HEADER_SIZE,
-    decode_pointcloud,
     decode_pointcloud_frame,
     encode_pointcloud,
     encoder_backend,
@@ -129,15 +126,15 @@ def test_v1_encode_decode_parity(monkeypatch: pytest.MonkeyPatch) -> None:
             py_buf = encode_pointcloud(pts, scale=scale, colors=colors)
         assert rust_buf == py_buf, f"v1 byte mismatch on {name}"
 
-        rust_pts, rust_rgb = decode_pointcloud(rust_buf)
+        rust_frame = decode_pointcloud_frame(rust_buf)
         with _force_python_codec(monkeypatch):
-            py_pts, py_rgb = decode_pointcloud(py_buf)
-        np.testing.assert_array_equal(rust_pts, py_pts)
-        if py_rgb is None:
-            assert rust_rgb is None
+            py_frame = decode_pointcloud_frame(py_buf)
+        np.testing.assert_array_equal(rust_frame.points, py_frame.points)
+        if py_frame.colors is None:
+            assert rust_frame.colors is None
         else:
-            assert rust_rgb is not None
-            np.testing.assert_array_equal(rust_rgb, py_rgb)
+            assert rust_frame.colors is not None
+            np.testing.assert_array_equal(rust_frame.colors, py_frame.colors)
 
 
 # Rust PCLD v2 encode and decode must match pure-Python fallback across metadata and UTF-8 frames.
@@ -603,11 +600,9 @@ def test_disable_env_flag_honored(monkeypatch: pytest.MonkeyPatch) -> None:
     with _enable_v3_native(monkeypatch):
         assert cloud_viewer._native_viewer_ops_lib() is not None
         assert mujoco_sensors._native_sim_pack_lib() is not None
-        assert sim_endpoint._native_sim_unpack_lib() is not None
     with _disable_v3_native(monkeypatch):
         assert cloud_viewer._native_viewer_ops_lib() is None
         assert mujoco_sensors._native_sim_pack_lib() is None
-        assert sim_endpoint._native_sim_unpack_lib() is None
 
 
 # Rust _downsample_min_observed_z must match NumPy fallback bit-for-bit across factors and NaNs.
@@ -791,96 +786,8 @@ def test_sim_pack_and_strided_unpack_parity(monkeypatch: pytest.MonkeyPatch) -> 
         p_livox_bytes = pack_livox_custom_points(xyzi, relative_times_s=rel_t_f64, rings=rings)
     assert r_livox_bytes == p_livox_bytes
 
-    # 3. SimEndpointDriverModule._pointcloud_from_ros_like strided unpack parity.
-    xyzi_with_nan = xyzi.copy()
-    xyzi_with_nan[5, 1] = np.nan
-    xyzi_with_nan[17, 2] = np.inf
-    xyzi_with_nan[42, 0] = -np.inf
-    pc2_24 = pack_pointcloud2_bytes(xyzi_with_nan, relative_times_s=rel_t_f32, rings=rings)
 
-    # Non-contiguous reordered offsets (step=28: z@16, x@4, y@20).
-    reordered = bytearray(n * 28)
-    for i in range(n):
-        base = i * 28
-        struct.pack_into("<f", reordered, base + 4, float(xyzi_with_nan[i, 0]))
-        struct.pack_into("<f", reordered, base + 20, float(xyzi_with_nan[i, 1]))
-        struct.pack_into("<f", reordered, base + 16, float(xyzi_with_nan[i, 2]))
-
-    unpack_msgs = [
-        (
-            "step16_xyzi",
-            types.SimpleNamespace(
-                header=types.SimpleNamespace(frame_id="odom"),
-                width=n,
-                height=1,
-                point_step=16,
-                data=xyzi_with_nan.tobytes(),
-                fields=[],
-            ),
-        ),
-        (
-            "step24_pc2",
-            types.SimpleNamespace(
-                header=types.SimpleNamespace(frame_id="odom"),
-                width=n,
-                height=1,
-                point_step=24,
-                data=bytearray(pc2_24),
-                fields=[
-                    types.SimpleNamespace(name="x", offset=0),
-                    types.SimpleNamespace(name="y", offset=4),
-                    types.SimpleNamespace(name="z", offset=8),
-                ],
-            ),
-        ),
-        (
-            "step28_reordered",
-            types.SimpleNamespace(
-                header=types.SimpleNamespace(frame_id="odom"),
-                width=n,
-                height=1,
-                point_step=28,
-                data=bytes(reordered),
-                fields=[
-                    types.SimpleNamespace(name="z", offset=16),
-                    types.SimpleNamespace(name="x", offset=4),
-                    types.SimpleNamespace(name="y", offset=20),
-                ],
-            ),
-        ),
-    ]
-    mod_r = SimEndpointDriverModule()
-    mod_p = SimEndpointDriverModule()
-    for name, msg in unpack_msgs:
-        with _enable_v3_native(monkeypatch):
-            r_cloud = mod_r._pointcloud_from_ros_like(msg, default_frame="odom")
-        with _disable_v3_native(monkeypatch):
-            p_cloud = mod_p._pointcloud_from_ros_like(msg, default_frame="odom")
-        assert r_cloud is not None and p_cloud is not None
-        np.testing.assert_array_equal(r_cloud.points, p_cloud.points, err_msg=name)
-
-    # Truncated buffer must record conversion error identically on both paths.
-    bad_msg = types.SimpleNamespace(
-        header=types.SimpleNamespace(frame_id="odom"),
-        width=10,
-        height=1,
-        point_step=24,
-        data=b"\x00" * 40,
-        fields=[
-            types.SimpleNamespace(name="x", offset=0),
-            types.SimpleNamespace(name="y", offset=4),
-            types.SimpleNamespace(name="z", offset=8),
-        ],
-    )
-    with _enable_v3_native(monkeypatch):
-        assert mod_r._pointcloud_from_ros_like(bad_msg, default_frame="odom") is None
-    with _disable_v3_native(monkeypatch):
-        assert mod_p._pointcloud_from_ros_like(bad_msg, default_frame="odom") is None
-    assert mod_r._cloud_conversion_errors == 1
-    assert mod_p._cloud_conversion_errors == 1
-
-
-# Benchmark 20k-pt sim packers/unpacker and cloud_viewer ops (Rust vs Python fallback).
+# Benchmark 20k-pt sim packers and cloud_viewer ops (Rust vs Python fallback).
 def test_benchmark_v3_viewer_and_sim_speedups(monkeypatch: pytest.MonkeyPatch) -> None:
     rng = np.random.default_rng(804)
     n_20k = 20_000
@@ -957,26 +864,6 @@ def test_benchmark_v3_viewer_and_sim_speedups(monkeypatch: pytest.MonkeyPatch) -
             runs=3,
         )
 
-    # 20k-pt strided unpack (point_step=24).
-    raw_24 = pack_pointcloud2_bytes(xyzi_20k, relative_times_s=rel_f32, rings=rings_20k)
-    msg_24 = types.SimpleNamespace(
-        header=types.SimpleNamespace(frame_id="odom"),
-        width=n_20k,
-        height=1,
-        point_step=24,
-        data=raw_24,
-        fields=[
-            types.SimpleNamespace(name="x", offset=0),
-            types.SimpleNamespace(name="y", offset=4),
-            types.SimpleNamespace(name="z", offset=8),
-        ],
-    )
-    ep = SimEndpointDriverModule()
-    with _enable_v3_native(monkeypatch):
-        r_unpack_ms = _median_ms(lambda: ep._pointcloud_from_ros_like(msg_24, default_frame="odom"))
-    with _disable_v3_native(monkeypatch):
-        p_unpack_ms = _median_ms(lambda: ep._pointcloud_from_ros_like(msg_24, default_frame="odom"), runs=5)
-
     # cloud_viewer ops: 513x513 min-Z, 513x513 occupancy, 60k semantic colors.
     z_grid = rng.uniform(-5.0, 15.0, size=(513, 513)).astype(np.float32)
     z_grid[rng.random((513, 513)) < 0.1] = np.nan
@@ -1001,7 +888,6 @@ def test_benchmark_v3_viewer_and_sim_speedups(monkeypatch: pytest.MonkeyPatch) -
         f"\n[v3 bench] 20k make_pointcloud2: py={p_pc2_ms:.3f}ms vs rust={r_pc2_ms:.3f}ms ({p_pc2_ms / max(r_pc2_ms, 1e-6):.1f}x) | "
         f"20k livox_pack_bytes: py={p_livox_bin_ms:.3f}ms vs rust={r_livox_bin_ms:.3f}ms ({p_livox_bin_ms / max(r_livox_bin_ms, 1e-6):.1f}x) | "
         f"20k make_livox_custom_msg: py={p_livox_msg_ms:.3f}ms vs rust={r_livox_msg_ms:.3f}ms ({p_livox_msg_ms / max(r_livox_msg_ms, 1e-6):.1f}x) | "
-        f"20k strided_unpack: py={p_unpack_ms:.3f}ms vs rust={r_unpack_ms:.3f}ms ({p_unpack_ms / max(r_unpack_ms, 1e-6):.1f}x) | "
         f"513x513 min_z: py={p_minz_ms:.3f}ms vs rust={r_minz_ms:.3f}ms ({p_minz_ms / max(r_minz_ms, 1e-6):.1f}x) | "
         f"513x513 occupancy: py={p_occ_ms:.3f}ms vs rust={r_occ_ms:.3f}ms ({p_occ_ms / max(r_occ_ms, 1e-6):.1f}x) | "
         f"60k semantic_colors: py={p_sem_ms:.3f}ms vs rust={r_sem_ms:.3f}ms ({p_sem_ms / max(r_sem_ms, 1e-6):.1f}x)"
@@ -1010,7 +896,6 @@ def test_benchmark_v3_viewer_and_sim_speedups(monkeypatch: pytest.MonkeyPatch) -
     assert r_pc2_ms < p_pc2_ms
     assert r_livox_bin_ms < p_livox_bin_ms
     assert r_livox_msg_ms < p_livox_msg_ms
-    assert r_unpack_ms < p_unpack_ms
     assert r_minz_ms < p_minz_ms
     assert r_occ_ms < p_occ_ms
     assert r_sem_ms < p_sem_ms

@@ -27,7 +27,7 @@ def test_explore_reader_uses_zenoh_typed_subscribers_without_cyclone_alloc() -> 
 
 def test_explore_status_path_borrows_snapshot_instead_of_copying_grid() -> None:
     source = _source()
-    status_section = source.split("if now_s >= next_status_s", maxsplit=1)[1].split(
+    status_section = source.split("if mono_s >= next_status_s", maxsplit=1)[1].split(
         "write_status_file(status_path, &payload);", maxsplit=1
     )[0]
 
@@ -101,7 +101,7 @@ def test_explore_shutdown_reports_terminal_state_and_flushes_outbox() -> None:
 
 def test_explore_status_exposes_run_event_delivery_health() -> None:
     source = _source()
-    status = source.split("if now_s >= next_status_s", maxsplit=1)[1].split(
+    status = source.split("if mono_s >= next_status_s", maxsplit=1)[1].split(
         "write_status_file(status_path, &payload);", maxsplit=1
     )[0]
 

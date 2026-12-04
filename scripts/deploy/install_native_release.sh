@@ -309,31 +309,48 @@ fi
 
 product_control() {
   local repo="$1"
-  local -a control_command
+  local profile="${ACTIVE_VARIANT:-standard}"
+  local target_mode="${ACTIVE_PRODUCT}"
+  local -a up_command
+  local -a mode_command
   if [[ "${TEST_MODE}" == "1" ]]; then
     "${TEST_CONTROL}" \
       "${repo}" switch "${CURRENT_LINK}" \
       "${ACTIVE_ROBOT}" "${ACTIVE_PRODUCT}" "${ACTIVE_MAP}"
     return
   fi
+  case "${profile}" in
+    standard|camera|semantic) ;;
+    *) profile="standard" ;;
+  esac
+  case "${target_mode}" in
+    tracking|inspection) target_mode="nav" ;;
+  esac
   (
     cd "${repo}"
-    control_command=(
+    up_command=(
       "${PYTHON_BIN}" -m lingtu.control
-      switch "${ACTIVE_PRODUCT}"
+      up
+      --profile "${profile}"
       --robot "${ACTIVE_ROBOT}"
       --env "${ACTIVE_ENV}"
       --state-dir "${STATE_DIR}"
       --json
     )
-    if [[ -n "${ACTIVE_MAP}" ]]; then
-      control_command+=(--map "${ACTIVE_MAP}")
-    fi
-    if [[ -n "${ACTIVE_VARIANT}" ]]; then
-      control_command+=(--variant "${ACTIVE_VARIANT}")
-    fi
     PYTHONPATH="${repo}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-      "${control_command[@]}"
+      "${up_command[@]}"
+    if [[ -n "${target_mode}" && ( "${target_mode}" != "teleop_avoid" || -n "${ACTIVE_MAP}" ) ]]; then
+      mode_command=(
+        "${PYTHON_BIN}" -m lingtu.control
+        mode "${target_mode}"
+        --json
+      )
+      if [[ -n "${ACTIVE_MAP}" ]]; then
+        mode_command+=(--map "${ACTIVE_MAP}")
+      fi
+      PYTHONPATH="${repo}/src${PYTHONPATH:+:${PYTHONPATH}}" \
+        "${mode_command[@]}"
+    fi
   )
 }
 

@@ -4,32 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from runtime.contracts import CAMERA_BACKEND_SIM
-
-EXPLORATION_CONFIG_KEYS = (
-    "way_point_topic",
-    "path_topic",
-    "runtime_topic",
-    "finish_topic",
-    "start_topic",
-    "goal_frame_id",
-    "way_point_timeout_s",
-    "hold_active_goal_until_terminal",
-    "max_waypoint_distance_m",
-    "waypoint_odometry_timeout_s",
-    "prefer_path_strategy",
-    "path_goal_min_distance_m",
-    "path_goal_spacing_m",
-    "path_start_tolerance_m",
-    "path_max_goal_count",
-    "path_strategy_timeout_s",
-    "path_strategy_fallback_to_waypoint",
-    "tare_warn_timeout_s",
-    "tare_fallback_timeout_s",
-    "tare_supervisor_hz",
-    "transport_mode",
-    "policy_rate_hz",
-)
+from runtime.contracts import CAMERA_BACKEND_DDS
 
 
 def driver_stack_config(
@@ -64,31 +39,6 @@ def perception_stack_config(config: dict[str, Any], *, driver_module: str) -> di
     perception_config["_driver_cls_name"] = driver_module
     if driver_module == "MujocoDriverModule":
         perception_config.setdefault("enable_camera", True)
-        perception_config.setdefault("camera_backend", CAMERA_BACKEND_SIM)
+        perception_config.setdefault("camera_backend", CAMERA_BACKEND_DDS)
         perception_config.setdefault("use_driver_camera", False)
     return perception_config
-
-
-def exploration_owner(config: dict[str, Any]) -> str:
-    """Return the single runtime owner for exploration goal generation."""
-    backend = str(config.get("exploration_backend", "none") or "none")
-    if backend == "tare" and config.get("native_navigation_endpoint"):
-        return "native"
-    return "module"
-
-
-def exploration_stack_config(config: dict[str, Any]) -> dict[str, Any]:
-    exploration_config = {
-        "backend": config.get("exploration_backend", "none"),
-        "owner": exploration_owner(config),
-        "tare_scenario": config.get("tare_scenario", "forest"),
-        "auto_start": config.get("exploration_auto_start", True),
-    }
-    for key in EXPLORATION_CONFIG_KEYS:
-        if key in config:
-            exploration_config[key] = config[key]
-    return exploration_config
-
-
-def needs_lidar_for_slam(slam_profile: str) -> bool:
-    return slam_profile == "native_dds"

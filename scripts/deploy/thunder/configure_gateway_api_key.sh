@@ -592,5 +592,5 @@ case "${action}" in
     printf 'Scoped API key files already exist; left unchanged. Use --rotate or --rotate-map.\n' >&2
     ;;
 esac
-printf 'Secrets were not printed. Switch the current Product after provisioning clients:\n'
-printf '  bash scripts/lingtu switch <product> --robot <vendor/model> --env real\n'
+printf 'Secrets were not printed. Restart the persistent stack after provisioning clients:\n'
+printf '  bash scripts/lingtu up --profile standard --robot <vendor/model> --env real\n'

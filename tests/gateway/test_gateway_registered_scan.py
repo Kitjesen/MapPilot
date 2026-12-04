@@ -84,12 +84,13 @@ def test_untransformed_sensor_frame_is_not_relabelled_as_map(viewer):
     assert service.debug_snapshot()["scan_incompatible_frame_drops"] == 2
 
 
-@pytest.mark.parametrize("stamp", [97.9, 101.1])
-def test_registered_scan_rejects_old_or_future_source_timestamps(viewer, stamp):
+# Sensor stamps far from host wall time (no RTC, NTP step either way) render immediately.
+@pytest.mark.parametrize("stamp", [100.0 + 919.6, 0.4])
+def test_registered_scan_ignores_sensor_clock_skew(viewer, stamp):
     service, queue, _ = viewer
     service.on_map_observation(observation(stamp=stamp))
-    assert queue.empty()
-    assert service.debug_snapshot()["stale_observation_drops"] == 1
+    assert decode_pointcloud_frame(queue.get_nowait()).stream_kind == "scan"
+    assert service.debug_snapshot()["stale_observation_drops"] == 0
 
 
 def test_registered_scan_epoch_reset_clears_old_scene_and_rejects_old_samples(viewer):

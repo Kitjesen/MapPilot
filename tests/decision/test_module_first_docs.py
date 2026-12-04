@@ -13,10 +13,3 @@ def test_semantic_planner_readme_describes_pure_module_orchestration() -> None:
     assert "Python semantic decision layer" in readme
     assert "The Host assembly creates these Modules" in readme
     assert "Native navigation remains the authority for geometry and motion" in readme
-
-
-def test_exploration_readme_keeps_ros2_bridge_as_compatibility_only() -> None:
-    readme = (ROOT / "src" / "explore" / "tare" / "README.md").read_text(encoding="utf-8")
-
-    assert "The CMU C++/ROS TARE project is not vendored here" in readme
-    assert "adapters/ros2" in readme

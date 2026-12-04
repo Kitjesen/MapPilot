@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 
 from gateway.routes import assets
 
-
 # Valid RFC 7932 Brotli streams matching the test payloads below so tests pass
 # whether or not httpx has optional brotli auto-decompression installed.
 _JS_RAW = b"console.log(1);" * 80

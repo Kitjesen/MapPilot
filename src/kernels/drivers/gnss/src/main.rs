@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use lingtu_gnss_dds::bus::GnssBus;
 use lingtu_gnss_dds::config::{parse_args, CliOutcome, USAGE};
@@ -59,7 +60,7 @@ fn run() -> Result<(), String> {
         reader.open()?;
 
         status.device = reader.device().to_owned();
-        let mut next_status_s = 0.0;
+        let mut next_status_at: Option<Instant> = None;
 
         eprintln!(
             "lingtu_gnss_dds: domain={} device={} fix={} status={} odom={}",
@@ -73,12 +74,14 @@ fn run() -> Result<(), String> {
         while RUNNING.load(Ordering::Relaxed) {
             let line = reader.read_line()?;
             let stamp_s = now_seconds();
+            let mono_now = Instant::now();
+            let status_due = next_status_at.is_none_or(|t| mono_now >= t);
             let Some(raw_line) = line else {
                 let had_location = status.location.is_some();
                 status.update(&FixSample::default(), "nmea_timeout", stamp_s);
-                if had_location || stamp_s >= next_status_s {
+                if had_location || status_due {
                     write_status_file(&cfg.status_file, &status);
-                    next_status_s = stamp_s + 1.0;
+                    next_status_at = Some(mono_now + Duration::from_secs(1));
                 }
                 continue;
             };
@@ -100,9 +103,9 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            if (had_location && status.location.is_none()) || stamp_s >= next_status_s {
+            if (had_location && status.location.is_none()) || status_due {
                 write_status_file(&cfg.status_file, &status);
-                next_status_s = stamp_s + 1.0;
+                next_status_at = Some(mono_now + Duration::from_secs(1));
             }
             if cfg.max_samples > 0 && status.nmea_lines >= cfg.max_samples {
                 break;

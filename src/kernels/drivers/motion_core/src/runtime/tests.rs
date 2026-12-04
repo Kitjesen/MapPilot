@@ -1,0 +1,2069 @@
+#![forbid(unsafe_code)]
+
+//! Loop safety scenarios (ported from `tests/drivers/real/motion/test_loop.cpp`)
+//! and in-process mock Tonic gRPC tests for `DosoBody`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tokio::net::TcpListener;
+use tokio::runtime::Builder as RtBuilder;
+use tokio::sync::oneshot;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::StreamExt;
+use tonic::body::Body as TonicBody;
+use tonic::server::{NamedService, StreamingService, UnaryService};
+use tonic::transport::Server;
+use tonic::{Request, Response, Status, Streaming};
+use tonic_prost::ProstCodec;
+use tower_service::Service;
+
+type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'static>>;
+type BoxStream<T> = Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+use crate::common::{
+    AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ControlState,
+    ExternalState, HealthState, Posture, Velocity, CMD_DISABLE_MOTORS, CMD_ENABLE_MOTORS,
+    CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
+};
+use crate::config::DriverConfig;
+use crate::core::Limits;
+use crate::posture::{PostureAck, PostureControl, PostureRequest};
+use crate::profile_switch::{ProfileRequest, ProfileStatus};
+use crate::runtime::body::{
+    steady_now_ns, wall_epoch_s, Body, BodyBridge, ExternalFrame, ExternalJointTarget, JointState,
+};
+use crate::runtime::bus::{DriverBus, ExternalRead, ReadResult, TwistSample};
+use crate::runtime::doso::DosoBody;
+use crate::runtime::go2::{
+    Go2Body, Go2LowSample, Go2SportSample, Go2Telemetry, Go2Transport, GO2_JOINT_NAMES,
+    GO2_RPC_TIMEOUT,
+};
+use crate::runtime::proto::{
+    AcquireControlRequest, CmsState, CommandAck, ControlLease, ControlLeaseRequest, ControlStatus,
+    Empty, ExternalEnterRequest, ExternalFrameMsg, ExternalSession, ExternalStatus, ProfileInfo,
+    ProfileRequest as ProtoProfileRequest, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
+    CMS_STATE_STANDING, CONTROL_OWNER_GRPC, CONTROL_OWNER_NONE, CONTROL_OWNER_YUNZHUO, REJECT_NONE,
+    REJECT_PREEMPTED,
+};
+use crate::runtime::runner::run_driver_loop;
+
+// ============================================================================
+// Part 1: 12 loop safety scenarios (matching tests/drivers/real/motion/test_loop.cpp)
+// ============================================================================
+
+struct LoopShared {
+    scenario: &'static str,
+    host: String,
+    running: Arc<AtomicBool>,
+    pending: Option<TwistSample>,
+    sent: Vec<Velocity>,
+    zero_outputs: Vec<bool>,
+    control_states: Vec<ControlState>,
+    stop_calls: u32,
+    inspect_calls: u32,
+    refresh_calls: u32,
+    reads: u32,
+    remote_preempted: bool,
+    simulated_lease: bool,
+}
+
+impl LoopShared {
+    fn new(scenario: &'static str) -> Self {
+        let initial_vx = if matches!(scenario, "replace" | "stale" | "rejection" | "lease_idle") {
+            0.0
+        } else {
+            0.1
+        };
+        let host = "test-host".to_string();
+        let pending = Some(make_sample(scenario, &host, initial_vx));
+        Self {
+            scenario,
+            host,
+            running: Arc::new(AtomicBool::new(true)),
+            pending,
+            sent: Vec::new(),
+            zero_outputs: Vec::new(),
+            control_states: Vec::new(),
+            stop_calls: 0,
+            inspect_calls: 0,
+            refresh_calls: 0,
+            reads: 0,
+            remote_preempted: false,
+            simulated_lease: false,
+        }
+    }
+}
+
+fn make_sample(scenario: &str, host: &str, vx: f64) -> TwistSample {
+    let now_ns = steady_now_ns();
+    let mut source_ns = now_ns as u64;
+    if scenario == "clock" {
+        source_ns = source_ns.saturating_add(9_000_000_000);
+    }
+    TwistSample {
+        host_boot_id: host.to_string(),
+        producer_boot_id: "nav".to_string(),
+        source_boottime_ns: source_ns,
+        receive_boottime_ns: source_ns,
+        received_at_ns: now_ns,
+        vx,
+        vy: 0.0,
+        wz: 0.0,
+    }
+}
+
+struct MockLoopBody {
+    shared: Arc<Mutex<LoopShared>>,
+}
+
+impl Body for MockLoopBody {
+    fn inspect_control(&mut self) -> BodyResult {
+        let mut s = self.shared.lock().unwrap();
+        s.inspect_calls += 1;
+        let lease = s.simulated_lease && !s.remote_preempted;
+        let mut r = BodyResult {
+            ok: true,
+            transport_ok: true,
+            accepted: false,
+            ..BodyResult::default()
+        };
+        r.state.connected = true;
+        r.state.motors_enabled = true;
+        r.state.fsm = "standing".to_string();
+        r.state.owner = if s.remote_preempted {
+            "yunzhuo".to_string()
+        } else if s.simulated_lease {
+            "grpc".to_string()
+        } else {
+            "none".to_string()
+        };
+        r.state.lease_valid = lease;
+        r.state.control_assured = lease;
+        r.state.ready = lease;
+        r
+    }
+
+    fn refresh(&mut self) -> BodyResult {
+        let (scenario, sleep_ms) = {
+            let mut s = self.shared.lock().unwrap();
+            s.refresh_calls += 1;
+            let sc = s.scenario;
+            let sleep_ms = if sc == "latest" {
+                let h = s.host.clone();
+                s.pending = Some(make_sample(sc, &h, 0.2));
+                s.pending = Some(make_sample(sc, &h, 0.0));
+                30
+            } else if sc == "replace" || sc == "stale" {
+                let h = s.host.clone();
+                let mut samp = make_sample(sc, &h, 0.2);
+                if sc == "stale" {
+                    samp.source_boottime_ns = samp.source_boottime_ns.saturating_sub(1_000_000_000);
+                }
+                s.pending = Some(samp);
+                30
+            } else if !matches!(
+                sc,
+                "rejection"
+                    | "unready"
+                    | "recovery"
+                    | "writer_missing"
+                    | "lease_idle"
+                    | "lease_preempt"
+                    | "lease_release"
+            ) {
+                220
+            } else {
+                0
+            };
+            (sc, sleep_ms)
+        };
+        if sleep_ms > 0 {
+            thread::sleep(Duration::from_millis(sleep_ms));
+        }
+
+        let mut s = self.shared.lock().unwrap();
+        let mut r = BodyResult::default();
+        if scenario == "lease_preempt" || scenario == "lease_release" {
+            s.simulated_lease = !s.remote_preempted;
+            r.transport_ok = true;
+            r.state.connected = true;
+            r.ok = s.simulated_lease;
+            r.accepted = s.simulated_lease;
+            r.state.motors_enabled = true;
+            r.state.fsm = "standing".to_string();
+            r.state.lease_valid = s.simulated_lease;
+            r.state.control_assured = s.simulated_lease;
+            r.state.ready = s.simulated_lease;
+            r.state.owner = if s.remote_preempted {
+                "yunzhuo".to_string()
+            } else {
+                "grpc".to_string()
+            };
+            return r;
+        }
+        r.ok = scenario != "unready";
+        r.accepted = true;
+        r.transport_ok = true;
+        r.state.ready = scenario != "unready";
+        r.state.connected = true;
+        r.state.control_assured = true;
+        r.state.motors_enabled = true;
+        r
+    }
+
+    fn move_vel(&mut self, vel: Velocity) -> BodyResult {
+        let scenario = {
+            let mut s = self.shared.lock().unwrap();
+            s.sent.push(vel);
+            if s.scenario == "lease_preempt" {
+                s.remote_preempted = true;
+                s.simulated_lease = false;
+                let mut r = BodyResult {
+                    ok: false,
+                    transport_ok: true,
+                    accepted: false,
+                    ..BodyResult::default()
+                };
+                r.state.connected = true;
+                r.state.motors_enabled = true;
+                r.state.owner = "yunzhuo".to_string();
+                r.state.reason = "preempted".to_string();
+                return r;
+            }
+            if s.scenario == "lease_release" {
+                let mut r = BodyResult {
+                    ok: true,
+                    transport_ok: true,
+                    accepted: true,
+                    ..BodyResult::default()
+                };
+                r.state.connected = true;
+                r.state.lease_valid = true;
+                r.state.control_assured = true;
+                r.state.ready = true;
+                r.state.motors_enabled = true;
+                r.state.fsm = "standing".to_string();
+                r.state.owner = "grpc".to_string();
+                return r;
+            }
+            s.scenario
+        };
+
+        if scenario == "rejection" {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let mut s = self.shared.lock().unwrap();
+        let target_sends = if scenario == "recovery" { 3 } else { 1 };
+        if s.sent.len() == target_sends {
+            s.running.store(false, Ordering::SeqCst);
+        }
+        let mut r = BodyResult {
+            transport_ok: true,
+            ..BodyResult::default()
+        };
+        r.state.connected = true;
+        let ok = scenario != "rejection";
+        r.ok = ok;
+        r.accepted = ok;
+        r.state.ready = ok;
+        r.state.control_assured = ok;
+        if scenario == "rejection" {
+            r.state.reason = "vendor_rejected".to_string();
+        }
+        if scenario == "recovery" && s.sent.len() == 1 {
+            r.ok = false;
+            r.accepted = false;
+            r.state.reason = "vendor_rejected".to_string();
+        }
+        if scenario == "recovery" && s.sent.len() == 2 {
+            let h = s.host.clone();
+            s.pending = Some(make_sample(scenario, &h, 0.2));
+        }
+        r.state.motors_enabled = true;
+        r
+    }
+
+    fn stop(&mut self) -> BodyResult {
+        let mut s = self.shared.lock().unwrap();
+        s.stop_calls += 1;
+        s.simulated_lease = false;
+        let mut r = BodyResult {
+            ok: true,
+            transport_ok: true,
+            accepted: true,
+            stop_confirmed: true,
+            ..BodyResult::default()
+        };
+        r.state.connected = true;
+        r.state.owner = "none".to_string();
+        r
+    }
+
+    fn act(&mut self, _action: BodyAction) -> BodyResult {
+        BodyResult::default()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let sc = self.shared.lock().unwrap().scenario;
+        Capabilities {
+            control_lease: matches!(sc, "lease_idle" | "lease_preempt" | "lease_release"),
+            ..Capabilities::default()
+        }
+    }
+
+    fn state(&self) -> BodyState {
+        BodyState::default()
+    }
+
+    fn health(&self) -> HealthState {
+        HealthState::default()
+    }
+
+    fn diagnostics(&self) -> AdapterDiagnostics {
+        AdapterDiagnostics::default()
+    }
+}
+
+struct MockLoopBus {
+    shared: Arc<Mutex<LoopShared>>,
+    host: String,
+    writer_missing_ticks: u32,
+}
+
+impl DriverBus for MockLoopBus {
+    fn host_boot_id(&self) -> &str {
+        &self.host
+    }
+
+    fn matched_cmd_writers(&self) -> u32 {
+        let s = self.shared.lock().unwrap();
+        if s.scenario == "writer_missing" {
+            0
+        } else if s.scenario == "writer_ambiguous" {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn take_latest(&mut self) -> ReadResult {
+        let mut s = self.shared.lock().unwrap();
+        s.reads += 1;
+        let sc = s.scenario;
+        if sc == "lease_idle" {
+            if s.reads >= 5 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.0)),
+                valid_samples: 1,
+            };
+        }
+        if sc == "lease_preempt" {
+            if s.reads >= 18 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.2)),
+                valid_samples: 1,
+            };
+        }
+        if sc == "lease_release" {
+            if s.reads >= 35 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            let vx = if s.reads <= 2 { 0.2 } else { 0.0 };
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, vx)),
+                valid_samples: 1,
+            };
+        }
+        if s.reads > 3 && s.sent.is_empty() {
+            s.running.store(false, Ordering::SeqCst);
+        }
+        let latest = s.pending.take();
+        let valid_samples = u64::from(latest.is_some());
+        ReadResult {
+            latest,
+            valid_samples,
+        }
+    }
+
+    fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
+        None
+    }
+
+    fn take_posture_request(&mut self) -> Option<PostureRequest> {
+        None
+    }
+
+    fn take_external(&mut self) -> ExternalRead {
+        ExternalRead::default()
+    }
+
+    fn write_control_state(
+        &mut self,
+        state: &ControlState,
+        zero_output: bool,
+        _stamp_s: f64,
+    ) -> bool {
+        self.writer_missing_ticks += 1;
+        let mut s = self.shared.lock().unwrap();
+        s.control_states.push(state.clone());
+        s.zero_outputs.push(zero_output);
+        if s.scenario == "writer_ambiguous" && self.writer_missing_ticks >= 1 {
+            s.running.store(false, Ordering::SeqCst);
+        }
+        true
+    }
+
+    fn write_profile_state(&mut self, _state: &ProfileStatus, _stamp_s: f64) -> bool {
+        true
+    }
+
+    fn write_posture_ack(&mut self, _ack: &PostureAck, _stamp_s: f64) -> bool {
+        true
+    }
+
+    fn write_external_state(&mut self, _state: &ExternalState, _stamp_s: f64) -> bool {
+        true
+    }
+
+    fn write_joint_state(&mut self, _state: &JointState) -> bool {
+        true
+    }
+}
+
+fn run_loop_scenario(scenario: &'static str) -> LoopShared {
+    let shared = Arc::new(Mutex::new(LoopShared::new(scenario)));
+    let running = Arc::clone(&shared.lock().unwrap().running);
+    let mut body = MockLoopBody {
+        shared: Arc::clone(&shared),
+    };
+    let mut bus = MockLoopBus {
+        shared: Arc::clone(&shared),
+        host: "test-host".to_string(),
+        writer_missing_ticks: 0,
+    };
+    let status_file = std::env::temp_dir()
+        .join(format!("lt_drv_loop_{scenario}_{}.json", steady_now_ns()))
+        .to_string_lossy()
+        .into_owned();
+    let cfg = DriverConfig {
+        robot: "doso".to_string(),
+        poll_hz: 50.0,
+        limits: Limits {
+            max_linear_mps: 1.0,
+            max_angular_rps: 1.0,
+            command_timeout_ns: 200_000_000,
+        },
+        rpc_timeout_ms: 200,
+        reconnect_delay_ms: 1000,
+        status_file: status_file.clone(),
+        ..DriverConfig::default()
+    };
+
+    let res = run_driver_loop(&cfg, &mut body, &mut bus, &running);
+    drop(body);
+    drop(bus);
+    let _ = std::fs::remove_file(&status_file);
+    assert!(res.is_ok(), "scenario {scenario} failed: {res:?}");
+    Arc::try_unwrap(shared).ok().unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn loop_latest_command() {
+    let s = run_loop_scenario("latest");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_expired_command() {
+    let s = run_loop_scenario("expired");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_clock_offset() {
+    let s = run_loop_scenario("clock");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_replace_command() {
+    let s = run_loop_scenario("replace");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.2);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_stale_command() {
+    let s = run_loop_scenario("stale");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_vendor_rejection() {
+    let s = run_loop_scenario("rejection");
+    assert_eq!(s.sent.len(), 2);
+    assert_eq!(s.sent[0].vx_mps, 0.0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.first(), Some(&false));
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_unready_refresh() {
+    let s = run_loop_scenario("unready");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.1);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_rejection_recovery() {
+    let s = run_loop_scenario("recovery");
+    assert_eq!(s.sent.len(), 3);
+    assert_eq!(s.sent[0].vx_mps, 0.1);
+    assert_eq!(s.sent[1].vx_mps, 0.0);
+    assert_eq!(s.sent[2].vx_mps, 0.2);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_writer_missing_uses_watchdog() {
+    let s = run_loop_scenario("writer_missing");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.1);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+#[test]
+fn loop_writer_ambiguous_stops_cleanly() {
+    let s = run_loop_scenario("writer_ambiguous");
+    assert!(s.sent.is_empty());
+    assert!(s.stop_calls >= 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+    assert_eq!(
+        s.control_states.first().map(|c| c.reason.as_str()),
+        Some("ambiguous_cmd_vel_writers")
+    );
+}
+
+#[test]
+fn loop_lease_idle_stays_unleased() {
+    let s = run_loop_scenario("lease_idle");
+    assert_eq!(s.refresh_calls, 0);
+    assert!(s.sent.is_empty());
+    assert_eq!(s.stop_calls, 0);
+    assert!(s.inspect_calls > 0);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+    assert!(s.control_states.last().is_some_and(|c| c.connected));
+}
+
+#[test]
+fn loop_lease_preempt_no_stop_storm() {
+    let s = run_loop_scenario("lease_preempt");
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.refresh_calls, 1);
+    assert!(s.inspect_calls >= 2);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+    let last = s.control_states.last().expect("control state published");
+    assert!(last.connected);
+    assert_eq!(last.owner, "yunzhuo");
+}
+
+#[test]
+fn loop_lease_release_after_idle_zero() {
+    let s = run_loop_scenario("lease_release");
+    assert!(s.sent.len() >= 2);
+    assert!(s.refresh_calls > 0);
+    assert_eq!(s.stop_calls, 1);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+    assert!(!s.control_states.last().expect("control state").lease_valid);
+}
+
+// ============================================================================
+// Part 2: In-process mock Tonic gRPC Brainstem server + DosoBody tests
+// ============================================================================
+
+struct MockBrainstemState {
+    legacy_walk_only: bool,
+    fsm_kind: i32,
+    motors_enabled: bool,
+    query_owner: i32,
+    query_owner_id: Option<String>,
+    query_grpc_lease_active: bool,
+    profile: String,
+    reject_next: bool,
+    preempt_by_grpc_client: Option<String>,
+    mismatch_next_ack: bool,
+    fail_next_release: bool,
+    first_vel: Velocity,
+    last_vel: Velocity,
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
+    walk_calls: u32,
+    release_calls: u32,
+    stand_calls: u32,
+    sit_calls: u32,
+    damp_calls: u32,
+    enable_calls: u32,
+    disable_calls: u32,
+    switch_calls: u32,
+    ext_selected: bool,
+    ext_active: bool,
+    ext_motors: bool,
+    ext_disable_confirmed: bool,
+    ext_session_id: String,
+    ext_token: String,
+    ext_last_seq: u64,
+    ext_input_window: u64,
+    ext_heartbeats: u32,
+    ext_frames: u32,
+}
+
+impl Default for MockBrainstemState {
+    fn default() -> Self {
+        Self {
+            legacy_walk_only: false,
+            fsm_kind: CMS_STATE_STANDING,
+            motors_enabled: true,
+            query_owner: CONTROL_OWNER_YUNZHUO,
+            query_owner_id: None,
+            query_grpc_lease_active: false,
+            profile: "ordinary".to_string(),
+            reject_next: false,
+            preempt_by_grpc_client: None,
+            mismatch_next_ack: false,
+            fail_next_release: false,
+            first_vel: Velocity::default(),
+            last_vel: Velocity::default(),
+            first_at: None,
+            last_at: None,
+            walk_calls: 0,
+            release_calls: 0,
+            stand_calls: 0,
+            sit_calls: 0,
+            damp_calls: 0,
+            enable_calls: 0,
+            disable_calls: 0,
+            switch_calls: 0,
+            ext_selected: false,
+            ext_active: false,
+            ext_motors: false,
+            ext_disable_confirmed: true,
+            ext_session_id: String::new(),
+            ext_token: String::new(),
+            ext_last_seq: 0,
+            ext_input_window: 0,
+            ext_heartbeats: 0,
+            ext_frames: 0,
+        }
+    }
+}
+
+impl MockBrainstemState {
+    fn fill_ready(&self) -> ControlStatus {
+        ControlStatus {
+            fsm: Some(CmsState {
+                kind: self.fsm_kind,
+                transition: 0,
+                gesture_name: String::new(),
+            }),
+            motor_output_enabled: self.motors_enabled,
+            owner: CONTROL_OWNER_GRPC,
+            critical_motor_fault: false,
+            grpc_lease_active: true,
+            lease_remaining_ms: 300,
+            last_accepted_sequence: 0,
+            last_decision: REJECT_NONE,
+            ready_for_walk: true,
+            owner_id: K_DRIVER_MOTION_PRINCIPAL.to_string(),
+            accepted_count: u64::from(self.walk_calls),
+            rejected_count: 0,
+        }
+    }
+
+    fn ext_status(&self, reason: &str) -> ExternalStatus {
+        ExternalStatus {
+            selected: self.ext_selected,
+            active: self.ext_active,
+            session_id: self.ext_session_id.clone(),
+            session_token: self.ext_token.clone(),
+            motor_output_enabled: self.ext_motors,
+            last_sequence: self.ext_last_seq,
+            reason: reason.to_string(),
+            motor_disable_confirmed: self.ext_disable_confirmed,
+            client_id: K_DRIVER_MOTION_PRINCIPAL.to_string(),
+            input_window: self.ext_input_window,
+            joint_count: 16,
+        }
+    }
+}
+
+struct UnaryFn<F>(F);
+
+impl<Req, Resp, F> UnaryService<Req> for UnaryFn<F>
+where
+    F: FnMut(Request<Req>) -> Result<Response<Resp>, Status>,
+{
+    type Response = Resp;
+    type Future = std::future::Ready<Result<Response<Resp>, Status>>;
+
+    fn call(&mut self, req: Request<Req>) -> Self::Future {
+        std::future::ready((self.0)(req))
+    }
+}
+
+struct ExtControlStreamSvc {
+    state: Arc<Mutex<MockBrainstemState>>,
+}
+
+impl StreamingService<ExternalFrameMsg> for ExtControlStreamSvc {
+    type Response = ExternalStatus;
+    type ResponseStream = BoxStream<ExternalStatus>;
+    type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
+
+    fn call(&mut self, req: Request<Streaming<ExternalFrameMsg>>) -> Self::Future {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut inbound = req.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                while let Some(Ok(frame)) = inbound.next().await {
+                    let status = {
+                        let mut st = state.lock().unwrap();
+                        if frame.session_token == st.ext_token && st.ext_selected {
+                            st.ext_frames += 1;
+                            st.ext_last_seq = frame.sequence;
+                            st.ext_input_window = frame.input_window;
+                            st.ext_status("frame_accepted")
+                        } else {
+                            st.ext_status("invalid_session_token")
+                        }
+                    };
+                    if tx.send(Ok(status)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let out: BoxStream<ExternalStatus> = Box::pin(ReceiverStream::new(rx));
+            Ok(Response::new(out))
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MockRobotControlSvc {
+    state: Arc<Mutex<MockBrainstemState>>,
+}
+
+impl NamedService for MockRobotControlSvc {
+    const NAME: &'static str = "brainstem.api.v1.RobotControl";
+}
+
+impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
+    type Response = http::Response<TonicBody>;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let state = Arc::clone(&self.state);
+        let path = req.uri().path().to_string();
+        Box::pin(async move {
+            if state.lock().unwrap().legacy_walk_only {
+                let st = Status::unimplemented(format!("unsupported RPC {path}"));
+                return Ok(st.into_http());
+            }
+            let resp = match path.as_str() {
+                "/brainstem.api.v1.RobotControl/GetControlStatus" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ControlStatus, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            let mut out = st.fill_ready();
+                            out.owner = st.query_owner;
+                            out.owner_id = if let Some(ref custom) = st.query_owner_id {
+                                custom.clone()
+                            } else if st.query_owner == CONTROL_OWNER_YUNZHUO {
+                                "physical-remote".to_string()
+                            } else {
+                                String::new()
+                            };
+                            out.grpc_lease_active = st.query_grpc_lease_active;
+                            out.ready_for_walk = false;
+                            Ok(Response::new(out))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/GetProfile" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ProfileInfo, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            Ok(Response::new(ProfileInfo {
+                                current: st.profile.clone(),
+                                available: vec!["ordinary".to_string(), "stair-test".to_string()],
+                                ..Default::default()
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/SwitchProfile" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ProfileInfo, ProtoProfileRequest>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ProtoProfileRequest>| {
+                            let mut st = state.lock().unwrap();
+                            if st.fsm_kind != CMS_STATE_GROUNDED
+                                || st.motors_enabled
+                                || st.query_owner != CONTROL_OWNER_NONE
+                            {
+                                return Err(Status::failed_precondition(
+                                    "must be Grounded, disabled and unowned",
+                                ));
+                            }
+                            st.switch_calls += 1;
+                            st.profile = r.into_inner().name;
+                            Ok(Response::new(ProfileInfo {
+                                current: st.profile.clone(),
+                                ..Default::default()
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/Enable" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let mut st = state.lock().unwrap();
+                            st.enable_calls += 1;
+                            st.motors_enabled = true;
+                            Ok(Response::new(Empty {}))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/Disable" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let mut st = state.lock().unwrap();
+                            st.disable_calls += 1;
+                            st.motors_enabled = false;
+                            st.query_owner = CONTROL_OWNER_NONE;
+                            Ok(Response::new(Empty {}))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/AcquireControl" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ControlLease, AcquireControlRequest>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<AcquireControlRequest>| {
+                            if r.into_inner().client_id != K_DRIVER_MOTION_PRINCIPAL {
+                                return Err(Status::invalid_argument("bad client_id"));
+                            }
+                            let st = state.lock().unwrap();
+                            let mut ctrl = st.fill_ready();
+                            ctrl.ready_for_walk = false;
+                            Ok(Response::new(ControlLease {
+                                accepted: true,
+                                token: "test-token".to_string(),
+                                lease_duration_ms: 300,
+                                reason: REJECT_NONE,
+                                status: Some(ctrl),
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/RenewControlLease" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ControlLease, ControlLeaseRequest>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ControlLeaseRequest>| {
+                            let st = state.lock().unwrap();
+                            let accepted = r.into_inner().token == "test-token";
+                            Ok(Response::new(ControlLease {
+                                accepted,
+                                token: "test-token".to_string(),
+                                lease_duration_ms: 300,
+                                reason: if accepted { REJECT_NONE } else { REJECT_PREEMPTED },
+                                status: Some(st.fill_ready()),
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/WalkChecked" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<CommandAck, WalkRequest>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<WalkRequest>| {
+                            let req = r.into_inner();
+                            let mut st = state.lock().unwrap();
+                            let accepted = req.token == "test-token" && !st.reject_next;
+                            let seq = if st.mismatch_next_ack {
+                                req.sequence + 1
+                            } else {
+                                req.sequence
+                            };
+                            st.mismatch_next_ack = false;
+                            let mut ctrl = st.fill_ready();
+                            ctrl.last_accepted_sequence = seq;
+                            ctrl.ready_for_walk = accepted;
+                            if !accepted {
+                                st.reject_next = false;
+                                if let Some(preemptor) = st.preempt_by_grpc_client.take() {
+                                    ctrl.grpc_lease_active = true;
+                                    ctrl.owner = CONTROL_OWNER_GRPC;
+                                    ctrl.owner_id = preemptor;
+                                } else {
+                                    ctrl.grpc_lease_active = false;
+                                    ctrl.owner = CONTROL_OWNER_YUNZHUO;
+                                    ctrl.owner_id.clear();
+                                }
+                                return Ok(Response::new(CommandAck {
+                                    accepted: false,
+                                    reason: REJECT_PREEMPTED,
+                                    sequence: seq,
+                                    status: Some(ctrl),
+                                }));
+                            }
+                            let dir = req.direction.unwrap_or_default();
+                            let vel = Velocity {
+                                vx_mps: dir.x,
+                                vy_mps: dir.y,
+                                yaw_rps: dir.z,
+                            };
+                            let now = Instant::now();
+                            if st.walk_calls == 0 {
+                                st.first_vel = vel;
+                                st.first_at = Some(now);
+                            }
+                            st.last_vel = vel;
+                            st.last_at = Some(now);
+                            st.walk_calls += 1;
+                            Ok(Response::new(CommandAck {
+                                accepted: true,
+                                reason: REJECT_NONE,
+                                sequence: seq,
+                                status: Some(ctrl),
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/ReleaseControl" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ControlStatus, ControlLeaseRequest>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<ControlLeaseRequest>| {
+                            let mut st = state.lock().unwrap();
+                            st.release_calls += 1;
+                            if st.fail_next_release {
+                                st.fail_next_release = false;
+                                return Err(Status::unavailable("release rejected"));
+                            }
+                            let mut ctrl = st.fill_ready();
+                            ctrl.ready_for_walk = false;
+                            ctrl.grpc_lease_active = false;
+                            ctrl.owner = CONTROL_OWNER_NONE;
+                            ctrl.owner_id.clear();
+                            Ok(Response::new(ctrl))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/StandUp" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            state.lock().unwrap().stand_calls += 1;
+                            Ok(Response::new(Empty {}))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/SitDown" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            state.lock().unwrap().sit_calls += 1;
+                            Ok(Response::new(Empty {}))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/Damp" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let mut st = state.lock().unwrap();
+                            st.damp_calls += 1;
+                            st.query_owner = CONTROL_OWNER_NONE;
+                            st.fsm_kind = CMS_STATE_DAMPING;
+                            Ok(Response::new(Empty {}))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                _ => Status::unimplemented(format!("unimplemented {path}")).into_http(),
+            };
+            Ok(resp)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MockExternalSvc {
+    state: Arc<Mutex<MockBrainstemState>>,
+}
+
+impl NamedService for MockExternalSvc {
+    const NAME: &'static str = "brainstem.api.v1.RobotExternalControl";
+}
+
+impl Service<http::Request<TonicBody>> for MockExternalSvc {
+    type Response = http::Response<TonicBody>;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let state = Arc::clone(&self.state);
+        let path = req.uri().path().to_string();
+        Box::pin(async move {
+            let resp = match path.as_str() {
+                "/brainstem.api.v1.RobotExternalControl/Enter" => {
+                    let mut grpc = tonic::server::Grpc::new(
+                        ProstCodec::<ExternalStatus, ExternalEnterRequest>::default(),
+                    );
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ExternalEnterRequest>| {
+                            let inner = r.into_inner();
+                            let mut st = state.lock().unwrap();
+                            st.ext_selected = true;
+                            st.ext_active = false;
+                            st.ext_motors = false;
+                            st.ext_disable_confirmed = true;
+                            st.ext_session_id = inner.request_id;
+                            st.ext_token = "ext-secret-token".to_string();
+                            Ok(Response::new(st.ext_status("external_entered")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/Enable" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ExternalStatus, ExternalSession>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ExternalSession>| {
+                            let mut st = state.lock().unwrap();
+                            if r.into_inner().session_token != st.ext_token {
+                                return Err(Status::permission_denied("bad external token"));
+                            }
+                            st.ext_active = true;
+                            st.ext_motors = true;
+                            st.ext_disable_confirmed = false;
+                            Ok(Response::new(st.ext_status("external_enabled")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/Disable" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ExternalStatus, ExternalSession>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ExternalSession>| {
+                            let mut st = state.lock().unwrap();
+                            if r.into_inner().session_token != st.ext_token {
+                                return Err(Status::permission_denied("bad external token"));
+                            }
+                            st.ext_active = false;
+                            st.ext_motors = false;
+                            st.ext_disable_confirmed = true;
+                            Ok(Response::new(st.ext_status("external_disabled")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/Heartbeat" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ExternalStatus, ExternalSession>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ExternalSession>| {
+                            let mut st = state.lock().unwrap();
+                            if r.into_inner().session_token != st.ext_token {
+                                return Err(Status::permission_denied("bad external token"));
+                            }
+                            st.ext_heartbeats += 1;
+                            Ok(Response::new(st.ext_status("heartbeat_ok")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/Exit" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ExternalStatus, ExternalSession>::default());
+                    grpc.unary(
+                        UnaryFn(move |r: Request<ExternalSession>| {
+                            let mut st = state.lock().unwrap();
+                            if r.into_inner().session_token != st.ext_token {
+                                return Err(Status::permission_denied("bad external token"));
+                            }
+                            st.ext_selected = false;
+                            st.ext_active = false;
+                            st.ext_motors = false;
+                            st.ext_disable_confirmed = true;
+                            Ok(Response::new(st.ext_status("external_exited")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/GetStatus" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ExternalStatus, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            Ok(Response::new(st.ext_status("external_status")))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotExternalControl/Control" => {
+                    let mut grpc = tonic::server::Grpc::new(
+                        ProstCodec::<ExternalStatus, ExternalFrameMsg>::default(),
+                    );
+                    grpc.streaming(ExtControlStreamSvc { state }, req).await
+                }
+                _ => Status::unimplemented(format!("unimplemented {path}")).into_http(),
+            };
+            Ok(resp)
+        })
+    }
+}
+
+struct TestBrainstemServer {
+    port: u16,
+    state: Arc<Mutex<MockBrainstemState>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestBrainstemServer {
+    fn start(initial: MockBrainstemState) -> Self {
+        let state = Arc::new(Mutex::new(initial));
+        let svc_state = Arc::clone(&state);
+        let (port_tx, port_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let handle = thread::spawn(move || {
+            let rt = RtBuilder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test server runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback");
+                let port = listener.local_addr().unwrap().port();
+                let _ = port_tx.send(port);
+                let _ = Server::builder()
+                    .add_service(MockRobotControlSvc {
+                        state: Arc::clone(&svc_state),
+                    })
+                    .add_service(MockExternalSvc { state: svc_state })
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+
+        let port = port_rx.blocking_recv().expect("server port");
+        Self {
+            port,
+            state,
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn client(&self) -> DosoBody {
+        let cfg = DriverConfig {
+            robot: "doso".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: self.port,
+            rpc_timeout_ms: 1000,
+            ..DriverConfig::default()
+        };
+        DosoBody::new(&cfg).expect("create DosoBody")
+    }
+}
+
+impl Drop for TestBrainstemServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn doso_lease_walk_spacing_ack_and_preempt() {
+    let srv = TestBrainstemServer::start(MockBrainstemState::default());
+    let mut client = srv.client();
+
+    let lease = client.refresh();
+    assert!(lease.ok);
+    assert!(lease.state.ready);
+    assert!(lease.state.initial_zero_acknowledged);
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.walk_calls, 1);
+        assert!(st.first_vel.is_zero());
+    }
+
+    let moved = client.move_vel(Velocity {
+        vx_mps: 0.25,
+        vy_mps: -0.5,
+        yaw_rps: 1.0,
+    });
+    assert!(moved.ok && moved.accepted);
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.walk_calls, 2);
+        let spacing = st.last_at.unwrap().duration_since(st.first_at.unwrap());
+        assert!(spacing >= Duration::from_millis(18), "spacing was {spacing:?}");
+        assert!((st.last_vel.vx_mps - 0.25).abs() < 1e-9);
+        assert!((st.last_vel.vy_mps + 0.5).abs() < 1e-9);
+        assert!((st.last_vel.yaw_rps - 1.0).abs() < 1e-9);
+    }
+
+    srv.state.lock().unwrap().mismatch_next_ack = true;
+    let mismatched = client.move_vel(Velocity::default());
+    assert!(!mismatched.ok);
+    assert!(mismatched.transport_ok);
+    assert!(!mismatched.accepted);
+    assert_eq!(mismatched.state.reason, "ack_sequence_mismatch");
+
+    assert!(client.refresh().ok);
+
+    srv.state.lock().unwrap().reject_next = true;
+    let rejected = client.move_vel(Velocity::default());
+    assert!(!rejected.ok);
+    assert!(rejected.transport_ok);
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.state.reason, "preempted");
+}
+
+#[test]
+fn doso_stop_release_and_release_transport_error() {
+    let srv = TestBrainstemServer::start(MockBrainstemState::default());
+    let mut client = srv.client();
+
+    assert!(client.refresh().ok);
+    assert!(client
+        .move_vel(Velocity {
+            vx_mps: 0.4,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .ok);
+
+    let stopped = client.stop();
+    assert!(stopped.ok && stopped.transport_ok && stopped.accepted);
+    assert!(stopped.confirms_stop());
+    assert_eq!(stopped.state.reason, "stop_confirmed");
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.release_calls, 1);
+        assert!(st.last_vel.is_zero());
+    }
+
+    assert!(client.refresh().ok);
+    assert!(client
+        .move_vel(Velocity {
+            vx_mps: 0.4,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .ok);
+    srv.state.lock().unwrap().fail_next_release = true;
+
+    let failed = client.stop();
+    assert!(!failed.ok && !failed.transport_ok && !failed.accepted);
+    assert_eq!(failed.state.reason, "release_transport_error");
+    assert!(failed.error.contains("ReleaseControl"));
+    assert!(srv.state.lock().unwrap().last_vel.is_zero());
+}
+
+#[test]
+fn doso_stand_sit_damp_and_recover() {
+    let srv = TestBrainstemServer::start(MockBrainstemState::default());
+    let mut client = srv.client();
+
+    let caps = client.capabilities();
+    assert!(caps.stand && caps.sit && !caps.recover && caps.damp);
+    assert!(caps.motor_power && caps.external_control && caps.control_lease);
+
+    assert!(client.refresh().ok);
+    assert_eq!(client.state().posture, Posture::Standing);
+
+    let sit = client.act(BodyAction::Sit);
+    assert!(sit.ok && sit.accepted);
+    assert_eq!(srv.state.lock().unwrap().sit_calls, 1);
+    assert_eq!(srv.state.lock().unwrap().release_calls, 1);
+    assert_eq!(client.state().posture, Posture::Transitioning);
+
+    let stand = client.act(BodyAction::Stand);
+    assert!(stand.ok && stand.accepted);
+    assert_eq!(srv.state.lock().unwrap().stand_calls, 1);
+
+    let recover = client.act(BodyAction::Recover);
+    assert!(!recover.ok && !recover.accepted && recover.transport_ok);
+    assert_eq!(recover.calls, 0);
+    assert_eq!(recover.state.reason, "unsupported_body_action:recover");
+
+    srv.state.lock().unwrap().fsm_kind = CMS_STATE_GROUNDED;
+    assert!(!client.refresh().ok);
+    assert_eq!(client.state().posture, Posture::Sitting);
+    assert!(client.stop().confirms_stop());
+
+    srv.state.lock().unwrap().fsm_kind = CMS_STATE_STANDING;
+    assert!(client.refresh().ok);
+    let releases_before = srv.state.lock().unwrap().release_calls;
+    let damp = client.act(BodyAction::Damp);
+    assert!(damp.ok && damp.accepted && damp.confirms_stop());
+    assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
+    assert_eq!(srv.state.lock().unwrap().release_calls, releases_before);
+    assert_eq!(damp.state.fsm, "damping");
+    assert_eq!(damp.state.reason, "body_action_accepted:damp");
+    assert_eq!(client.state().posture, Posture::Damping);
+}
+
+#[test]
+fn doso_inspect_profile_and_motor_power() {
+    let srv = TestBrainstemServer::start(MockBrainstemState::default());
+    let mut client = srv.client();
+
+    let observed = client.inspect_control();
+    assert!(observed.ok && observed.transport_ok && !observed.accepted);
+    assert_eq!(observed.state.owner, "yunzhuo");
+    assert_eq!(observed.state.owner_id, "physical-remote");
+    assert_eq!(srv.state.lock().unwrap().walk_calls, 0);
+
+    let initial = client.read_profile();
+    assert!(initial.supported && initial.fresh);
+    assert!(initial.requires_grounded && initial.requires_disabled);
+    assert_eq!(initial.motors_enabled, Some(true));
+    assert!(!initial.control_free && !initial.grounded);
+    assert_eq!(initial.current, "ordinary");
+    assert_eq!(initial.available.len(), 2);
+
+    assert!(!client.switch_profile("stair-test").ok);
+
+    srv.state.lock().unwrap().fsm_kind = CMS_STATE_GROUNDED;
+    assert!(client.read_profile().grounded);
+    assert!(!client.switch_profile("stair-test").ok);
+
+    srv.state.lock().unwrap().query_owner = CONTROL_OWNER_NONE;
+    let disabled = client.motor_power(false);
+    assert!(disabled.ok && disabled.accepted && !disabled.state.ready);
+    let grounded_disabled = client.read_profile();
+    assert_eq!(grounded_disabled.motors_enabled, Some(false));
+    assert!(grounded_disabled.control_free);
+
+    let switched = client.switch_profile("stair-test");
+    assert!(switched.ok && switched.accepted && !switched.state.ready);
+    assert_eq!(client.read_profile().current, "stair-test");
+    assert!(client.motor_power(true).ok);
+    assert_eq!(client.read_profile().motors_enabled, Some(true));
+
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.disable_calls, 1);
+    assert_eq!(st.enable_calls, 1);
+    assert_eq!(st.switch_calls, 1);
+}
+
+#[test]
+fn doso_legacy_unimplemented_fails_closed() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        legacy_walk_only: true,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    let res = client.refresh();
+    assert!(!res.ok && res.transport_ok && !res.accepted);
+    assert_eq!(res.state.reason, "protocol_incompatible");
+    assert!(res.error.contains("AcquireControl"));
+}
+
+#[test]
+fn doso_external_control_lifecycle_and_stream() {
+    let srv = TestBrainstemServer::start(MockBrainstemState::default());
+    let mut client = srv.client();
+
+    let entered = client.enter_external("ext-session-1");
+    assert!(entered.ok && entered.accepted);
+    assert!(client.external_selected());
+
+    let enabled = client.enable_external();
+    assert!(enabled.ok && enabled.accepted);
+    assert!(client.external_state().motors_enabled);
+
+    let hb = client.external_heartbeat();
+    assert!(hb.ok && hb.accepted);
+    assert_eq!(srv.state.lock().unwrap().ext_heartbeats, 1);
+
+    let frame = ExternalFrame {
+        session_id: "ext-session-1".to_string(),
+        sequence: 42,
+        input_window: 7,
+        joints: [ExternalJointTarget {
+            q: 0.1,
+            dq: 0.0,
+            kp: 20.0,
+            kd: 0.5,
+            tau: 0.0,
+        }; 16],
+    };
+    let sent = client.external_frame(&frame);
+    assert!(sent.ok && sent.accepted);
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if srv.state.lock().unwrap().ext_frames >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.ext_frames, 1);
+        assert_eq!(st.ext_last_seq, 42);
+        assert_eq!(st.ext_input_window, 7);
+    }
+
+    let disabled = client.stop();
+    assert!(disabled.ok && disabled.stop_confirmed);
+    let exited = client.exit_external();
+    assert!(exited.ok && exited.accepted);
+    assert!(!client.external_selected());
+}
+
+#[test]
+fn doso_posture_control_end_to_end_via_bridge() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        fsm_kind: CMS_STATE_GROUNDED,
+        query_owner: CONTROL_OWNER_NONE,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+    let mut posture = PostureControl::new();
+
+    let req = |id: &str, action: i32, profile: &str| PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "sdk".to_string(),
+        request_id: id.to_string(),
+        action,
+        phase: 0,
+        profile_name: profile.to_string(),
+        external_session_id: String::new(),
+    };
+
+    let r1 = req("stand-1", CMD_STAND, "");
+    let stand = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false, false);
+    assert!(stand.ack.accepted);
+    // Replay must return cached ACK without issuing a second StandUp.
+    let replay = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false, false);
+    assert!(replay.ack.accepted);
+
+    let r2 = req("disable-1", CMD_DISABLE_MOTORS, "");
+    assert!(
+        posture
+            .request(&r2, &mut BodyBridge::new(&mut client), "", false, false)
+            .ack
+            .accepted
+    );
+
+    let r3 = req("switch-1", CMD_SWITCH_PROFILE, "stair-test");
+    assert!(
+        posture
+            .request(&r3, &mut BodyBridge::new(&mut client), "", false, false)
+            .ack
+            .accepted
+    );
+
+    let r4 = req("enable-1", CMD_ENABLE_MOTORS, "");
+    assert!(
+        posture
+            .request(&r4, &mut BodyBridge::new(&mut client), "", false, false)
+            .ack
+            .accepted
+    );
+
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.stand_calls, 1);
+    assert_eq!(st.disable_calls, 1);
+    assert_eq!(st.switch_calls, 1);
+    assert_eq!(st.enable_calls, 1);
+    assert_eq!(st.walk_calls, 0);
+}
+
+#[test]
+fn doso_rejects_remote_host_without_tls() {
+    let cfg = DriverConfig {
+        robot: "doso".to_string(),
+        host: "192.168.66.13".to_string(),
+        port: 13145,
+        ..DriverConfig::default()
+    };
+    let err = DosoBody::new(&cfg).err().expect("remote without TLS must fail");
+    assert!(err.message.contains("mTLS"));
+}
+
+#[test]
+fn doso_external_grpc_owner_unleased_and_preempt() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        query_owner: CONTROL_OWNER_GRPC,
+        query_owner_id: Some("doso-app".to_string()),
+        query_grpc_lease_active: true,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    // Another gRPC client ("doso-app") holds Brainstem's lease; driver has no token.
+    let inspected = client.inspect_control();
+    assert!(inspected.ok && inspected.transport_ok && !inspected.accepted);
+    assert_eq!(inspected.state.owner, "grpc");
+    assert_eq!(inspected.state.owner_id, "doso-app");
+    assert!(!inspected.state.lease_valid);
+    assert!(!inspected.state.control_assured);
+    assert!(!inspected.state.ready);
+
+    // stop() with empty lease_token must confirm stop while another gRPC client owns Brainstem.
+    let stopped_other = client.stop();
+    assert!(stopped_other.confirms_stop());
+    assert_eq!(stopped_other.state.reason, "stop_confirmed");
+    assert!(!stopped_other.state.lease_valid);
+
+    // A stale lingtu-driver lease on Brainstem with empty local token must still fail closed.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.query_owner_id = Some(K_DRIVER_MOTION_PRINCIPAL.to_string());
+        st.query_grpc_lease_active = true;
+    }
+    let stale_stop = client.stop();
+    assert!(!stale_stop.confirms_stop());
+    assert_eq!(stale_stop.state.reason, "stop_unconfirmed");
+    assert!(stale_stop.state.lease_valid);
+
+    // Acquire our own lease, then get preempted by "doso-app" (still grpc_lease_active == true).
+    assert!(client.refresh().ok);
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.reject_next = true;
+        st.preempt_by_grpc_client = Some("doso-app".to_string());
+    }
+    let preempted = client.move_vel(Velocity {
+        vx_mps: 0.2,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!preempted.ok && preempted.transport_ok && !preempted.accepted);
+    assert_eq!(preempted.state.reason, "preempted");
+    assert_eq!(preempted.state.owner, "grpc");
+    assert_eq!(preempted.state.owner_id, "doso-app");
+    assert!(!preempted.state.lease_valid);
+    assert!(!preempted.state.control_assured);
+
+    // Preemption must have cleared our local lease token (follow-up move issues no RPC).
+    let after = client.move_vel(Velocity::default());
+    assert_eq!(after.calls, 0);
+    assert_eq!(after.state.reason, "lease_missing");
+}
+
+// ============================================================================
+// Part 3: Go2 acquisition, tilt/stale safety, and 12-joint telemetry tests
+// (ported from tests/drivers/real/motion/test_go2_{acquisition,joint_telemetry}.cpp)
+// ============================================================================
+
+struct MockGo2State {
+    calls: Vec<&'static str>,
+    enabled: bool,
+    apply_setting: bool,
+    stop_code: i32,
+    move_code: i32,
+    set_code: i32,
+    failed_query: i32,
+    queries: i32,
+}
+
+impl Default for MockGo2State {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            enabled: true,
+            apply_setting: true,
+            stop_code: 0,
+            move_code: 0,
+            set_code: 0,
+            failed_query: 0,
+            queries: 0,
+        }
+    }
+}
+
+struct MockGo2Transport {
+    state: Arc<Mutex<MockGo2State>>,
+}
+
+impl Go2Transport for MockGo2Transport {
+    fn stop_move(&mut self) -> i32 {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push("stop");
+        s.stop_code
+    }
+
+    fn move_vel(&mut self, _vx: f32, _vy: f32, _wz: f32) -> i32 {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push("move");
+        s.move_code
+    }
+
+    fn stand_up(&mut self) -> i32 {
+        0
+    }
+
+    fn sit(&mut self) -> i32 {
+        0
+    }
+
+    fn recovery_stand(&mut self) -> i32 {
+        0
+    }
+
+    fn damp(&mut self) -> i32 {
+        0
+    }
+
+    fn avoid_switch_get(&mut self) -> (i32, bool) {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push("get");
+        s.queries += 1;
+        if s.queries == s.failed_query {
+            return (42, true);
+        }
+        (0, s.enabled)
+    }
+
+    fn avoid_switch_set(&mut self, enabled: bool) -> i32 {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(if enabled { "enable" } else { "disable" });
+        if s.set_code != 0 {
+            return s.set_code;
+        }
+        if s.apply_setting {
+            s.enabled = enabled;
+        }
+        0
+    }
+}
+
+fn default_go2_sport() -> Go2SportSample {
+    Go2SportSample {
+        mode: 1,
+        body_height: 0.3,
+        ..Go2SportSample::default()
+    }
+}
+
+fn make_mock_go2() -> (Go2Body<MockGo2Transport>, Arc<Mutex<MockGo2State>>, Arc<Go2Telemetry>) {
+    let sdk = Arc::new(Mutex::new(MockGo2State::default()));
+    let telemetry = Arc::new(Go2Telemetry::new());
+    telemetry.on_sport(default_go2_sport());
+    let cfg = DriverConfig {
+        robot: "go2".to_string(),
+        network_interface: "eth0".to_string(),
+        ..DriverConfig::default()
+    };
+    let body = Go2Body::with_transport(
+        &cfg,
+        MockGo2Transport {
+            state: Arc::clone(&sdk),
+        },
+        Arc::clone(&telemetry),
+    );
+    (body, sdk, telemetry)
+}
+
+#[test]
+fn go2_timeout_and_rejection_codes() {
+    let (mut body, sdk, _) = make_mock_go2();
+    assert!(body.refresh().ok);
+    sdk.lock().unwrap().stop_code = GO2_RPC_TIMEOUT;
+    let stopped = body.stop();
+    assert!(!stopped.confirms_stop());
+    assert_eq!(stopped.state.reason, "stop_timeout:code=3104");
+    let reacquired = body.refresh();
+    assert!(!reacquired.ok);
+    assert_eq!(reacquired.error, "rpc_timeout:code=3104");
+
+    let (mut body, sdk, _) = make_mock_go2();
+    sdk.lock().unwrap().move_code = 42;
+    let rejected = body.move_vel(Velocity {
+        vx_mps: 0.5,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!rejected.accepted && !rejected.transport_ok);
+    assert_eq!(rejected.state.reason, "command_rejected:code=42");
+
+    sdk.lock().unwrap().move_code = GO2_RPC_TIMEOUT;
+    let timed_out = body.move_vel(Velocity {
+        vx_mps: 0.5,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!timed_out.accepted);
+    assert_eq!(timed_out.error, "rpc_timeout:code=3104");
+
+    assert!(body.move_vel(Velocity::default()).accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move", "move", "stop"]);
+}
+
+#[test]
+fn go2_acquisition_hot_path_and_reacquire() {
+    let (mut body, sdk, _) = make_mock_go2();
+    let caps = body.capabilities();
+    assert!(caps.stand && caps.sit && caps.recover && caps.damp && !caps.control_lease);
+    let diag = body.diagnostics();
+    assert_eq!(diag.name, "go2");
+    assert_eq!(diag.protocol, "unitree_sdk2");
+    assert_eq!(diag.target, "dds://eth0/rt/api/sport/request");
+
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.5,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    sdk.lock().unwrap().calls.clear();
+
+    let acquired = body.refresh();
+    assert!(acquired.state.ready && acquired.calls == 4);
+    assert_eq!(
+        sdk.lock().unwrap().calls,
+        vec!["stop", "get", "disable", "get"]
+    );
+    sdk.lock().unwrap().calls.clear();
+
+    for _ in 0..100 {
+        let r = body.refresh();
+        assert!(r.ok && r.calls == 0);
+    }
+
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.5,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .accepted);
+    assert!(body.move_vel(Velocity::default()).accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move", "stop"]);
+
+    assert!(body.stop().confirms_stop());
+    sdk.lock().unwrap().enabled = true;
+    sdk.lock().unwrap().calls.clear();
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.0,
+            vy_mps: 0.0,
+            yaw_rps: 0.25,
+        })
+        .accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    sdk.lock().unwrap().calls.clear();
+    assert!(body.refresh().ok);
+    assert_eq!(
+        sdk.lock().unwrap().calls,
+        vec!["stop", "get", "disable", "get"]
+    );
+
+    // Already disabled avoidance skips SwitchSet + second SwitchGet.
+    let (mut body2, sdk2, _) = make_mock_go2();
+    sdk2.lock().unwrap().enabled = false;
+    assert!(body2.refresh().ok);
+    assert_eq!(sdk2.lock().unwrap().calls, vec!["stop", "get"]);
+}
+
+#[test]
+fn go2_acquisition_failure_matrix_recovers() {
+    for failure in 0..5 {
+        let (mut body, sdk, _) = make_mock_go2();
+        {
+            let mut s = sdk.lock().unwrap();
+            match failure {
+                0 => s.stop_code = 42,
+                1 => s.failed_query = 1,
+                2 => s.set_code = 42,
+                3 => s.failed_query = 2,
+                4 => s.apply_setting = false,
+                _ => unreachable!(),
+            }
+        }
+        let res = body.refresh();
+        assert_eq!(res.calls as usize, sdk.lock().unwrap().calls.len());
+        assert!(!res.ok && !res.state.ready && !res.error.is_empty());
+        if failure == 0 {
+            assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
+        }
+        sdk.lock().unwrap().calls.clear();
+        assert!(body
+            .move_vel(Velocity {
+                vx_mps: 0.5,
+                vy_mps: 0.0,
+                yaw_rps: 0.0,
+            })
+            .accepted);
+        assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+        {
+            let mut s = sdk.lock().unwrap();
+            s.stop_code = 0;
+            s.set_code = 0;
+            s.failed_query = 0;
+            s.apply_setting = true;
+        }
+        assert!(body.stop().confirms_stop());
+        assert!(body.refresh().ok);
+    }
+}
+
+#[test]
+fn go2_stale_state_tilt_and_imu_faults() {
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().ok);
+    thread::sleep(Duration::from_millis(550));
+    let stale = body.refresh();
+    assert!(!stale.ok && stale.accepted && stale.transport_ok);
+    assert_eq!(stale.error, "sport_state_stale");
+    sdk.lock().unwrap().calls.clear();
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.5,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    assert!(body.act(BodyAction::Stand).accepted);
+    assert!(body.stop().confirms_stop());
+    sdk.lock().unwrap().enabled = true;
+    telemetry.on_sport(default_go2_sport());
+    sdk.lock().unwrap().calls.clear();
+    assert!(body.refresh().ok);
+    assert_eq!(
+        sdk.lock().unwrap().calls,
+        vec!["stop", "get", "disable", "get"]
+    );
+
+    // Combined roll/pitch exceeds 30 deg tilt limit even though each axis is below it.
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.4,
+        pitch: 0.4,
+        ..default_go2_sport()
+    });
+    assert!(!body.health().healthy);
+    assert_eq!(body.health().reason, "tilt_limit_exceeded");
+    assert!(!body.refresh().state.ready);
+    sdk.lock().unwrap().calls.clear();
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.1,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    sdk.lock().unwrap().calls.clear();
+    assert!(body.move_vel(Velocity::default()).accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
+    assert!(body.act(BodyAction::Recover).accepted);
+
+    // NaN IMU reading fails health and readiness, but stop still confirms.
+    telemetry.on_sport(Go2SportSample {
+        roll: f32::NAN,
+        pitch: 0.0,
+        ..default_go2_sport()
+    });
+    assert!(!body.health().healthy);
+    assert_eq!(body.health().reason, "imu_attitude_invalid");
+    sdk.lock().unwrap().calls.clear();
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.1,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    assert!(body.stop().confirms_stop());
+
+    // Level attitude restores health and readiness; check posture mapping for Lying/Damping/Sitting.
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.1,
+        pitch: -0.1,
+        ..default_go2_sport()
+    });
+    assert!(body.health().healthy && body.refresh().state.ready);
+    assert_eq!(body.state().posture, Posture::Standing);
+    telemetry.on_sport(Go2SportSample {
+        mode: 5,
+        ..default_go2_sport()
+    });
+    assert_eq!(body.state().posture, Posture::Lying);
+    telemetry.on_sport(Go2SportSample {
+        mode: 7,
+        ..default_go2_sport()
+    });
+    assert_eq!(body.state().posture, Posture::Damping);
+    telemetry.on_sport(Go2SportSample {
+        mode: 8,
+        ..default_go2_sport()
+    });
+    assert_eq!(body.state().posture, Posture::Recovering);
+    assert!(!body.refresh().state.ready);
+    telemetry.on_sport(Go2SportSample {
+        mode: 10,
+        ..default_go2_sport()
+    });
+    assert_eq!(body.state().posture, Posture::Sitting);
+}
+
+#[test]
+fn go2_joint_telemetry_order_dedup_nan_and_expiry() {
+    let (body, sdk, telemetry) = make_mock_go2();
+    assert!(body.joint_state().is_none());
+    assert!(sdk.lock().unwrap().calls.is_empty());
+
+    let mut sample = Go2LowSample {
+        tick: 42,
+        ..Go2LowSample::default()
+    };
+    for i in 0..12 {
+        sample.q[i] = (i as f32) * 0.125 - 1.0;
+        sample.dq[i] = (i as f32) * -0.25;
+        sample.tau_est[i] = (i as f32) * 0.5;
+    }
+
+    let before = wall_epoch_s();
+    telemetry.on_low(sample);
+    let first = body.joint_state().expect("fresh LowState exposed");
+    assert_eq!(first.robot_model, "go2");
+    assert_eq!(first.names, GO2_JOINT_NAMES);
+    assert_eq!(first.position.len(), 12);
+    assert_eq!(first.velocity.len(), 12);
+    assert_eq!(first.effort.len(), 12);
+    for i in 0..12 {
+        assert_eq!(first.position[i], f64::from(sample.q[i]));
+        assert_eq!(first.velocity[i], f64::from(sample.dq[i]));
+        assert_eq!(first.effort[i], f64::from(sample.tau_est[i]));
+    }
+    assert!(first.stamp_s >= before && first.stamp_s <= wall_epoch_s());
+
+    // Duplicate tick must not refresh timestamp or overwrite joint values.
+    sample.q[0] = 0.375;
+    telemetry.on_low(sample);
+    let dup = body.joint_state().unwrap();
+    assert_eq!(dup.stamp_s, first.stamp_s);
+    assert_eq!(dup.position[0], first.position[0]);
+
+    // New tick captures updated sample.
+    sample.tick = 43;
+    telemetry.on_low(sample);
+    let second = body.joint_state().unwrap();
+    assert_eq!(second.position[0], 0.375);
+
+    // Non-finite motor reading is ignored without refreshing timestamp.
+    sample.tick = 44;
+    sample.q[1] = f32::NAN;
+    telemetry.on_low(sample);
+    assert_eq!(body.joint_state().unwrap().stamp_s, second.stamp_s);
+
+    // 500 ms expiry hides stale joint telemetry; duplicate old tick must not revive it.
+    thread::sleep(Duration::from_millis(550));
+    assert!(body.joint_state().is_none());
+    sample.tick = 43;
+    sample.q[1] = 0.5;
+    telemetry.on_low(sample);
+    assert!(body.joint_state().is_none());
+
+    // Fresh tick recovers telemetry with zero motion calls.
+    sample.tick = 45;
+    telemetry.on_low(sample);
+    assert!(body.joint_state().is_some());
+    assert!(sdk.lock().unwrap().calls.is_empty());
+}

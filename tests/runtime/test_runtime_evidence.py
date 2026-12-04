@@ -104,7 +104,6 @@ def test_named_frame_helpers_are_canonical_runtime_contract() -> None:
 
 def test_core_message_defaults_use_runtime_frame_helpers() -> None:
     from runtime.msgs.geometry import PoseStamped, Transform, TwistStamped
-    from runtime.msgs.gnss import GnssOdom
     from runtime.msgs.nav import OccupancyGrid, Odometry, Path
     from runtime.msgs.semantic import GoalResult, SceneGraph
     from runtime.msgs.sensor import Image, PointCloud2
@@ -125,7 +124,6 @@ def test_core_message_defaults_use_runtime_frame_helpers() -> None:
     assert SceneGraph().frame_id == map_frame_id()
     assert GoalResult().as_pose_stamped().frame_id == map_frame_id()
     assert PointCloud2().frame_id == map_frame_id()
-    assert GnssOdom().frame_id == map_frame_id()
     assert Image().frame_id == camera_frame_id()
 
 

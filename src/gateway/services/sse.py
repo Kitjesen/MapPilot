@@ -341,6 +341,17 @@ def subscribe(
     return q
 
 
+def update_subscription_event_types(
+    gw: Any,
+    q: asyncio.Queue,
+    event_types: set[str] | None,
+) -> None:
+    """Update the live event-type filter for an active SSE/WebSocket subscriber."""
+    with gw._sse_lock:
+        if q in gw._sse_queues:
+            gw._sse_queue_event_types[q] = set(event_types) if event_types is not None else None
+
+
 def unsubscribe(gw: Any, q: asyncio.Queue) -> None:
     with gw._sse_lock:
         try:

@@ -212,7 +212,7 @@ impl TransformBuffer {
         let mut best: Option<(RigidTransform, f64)> = None;
         for &(ts, tf) in &self.entries {
             let gap = (ts - stamp_s).abs();
-            if best.map_or(true, |(_, g)| gap < g) {
+            if best.is_none_or(|(_, g)| gap < g) {
                 best = Some((tf, gap));
             }
         }
@@ -503,7 +503,7 @@ pub fn build_surface_risk_grid(
 
     for c in terrain_xyzi.chunks_exact(4) {
         let (x, y, z, h) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3]);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || !(z > z_floor && z < z_ceil) {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || z <= z_floor || z >= z_ceil {
             continue;
         }
         if let Some((r, col)) = grid.world_to_cell(x, y) {
@@ -608,6 +608,10 @@ impl ObservedFreeCache {
 
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
     }
 
     pub fn observe_cloud(&mut self, ox: f64, oy: f64, xyz: &[f32], stamp_s: f64, max_range_m: f64) {

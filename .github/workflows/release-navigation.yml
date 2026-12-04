@@ -96,17 +96,11 @@ jobs:
             ccache \
             cmake \
             curl \
-            libeigen3-dev \
-            libgrpc++-dev \
             libgtest-dev \
-            liboctomap-dev \
-            libpcl-dev \
-            libprotobuf-dev \
-            libyaml-cpp-dev \
+            lld \
             ninja-build \
             pkg-config \
             protobuf-compiler \
-            protobuf-compiler-grpc \
             python3 \
             python3-yaml \
             python3-cryptography \
@@ -124,11 +118,6 @@ jobs:
 
       - name: Test native release packager
         run: bash scripts/deploy/package_native_release.sh --self-test
-
-      - name: Prepare the locked GTSAM CPU SDK
-        run: |
-          LINGTU_GTSAM_PREFIX="${RUNNER_TEMP}/gtsam" bash scripts/build/prepare_gtsam.sh
-          echo "CMAKE_PREFIX_PATH=${RUNNER_TEMP}/gtsam" >> "${GITHUB_ENV}"
 
       - name: Build native product artifacts
         env:

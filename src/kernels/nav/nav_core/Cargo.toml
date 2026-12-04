@@ -6,6 +6,13 @@ description = "LingTu unified navigation core: in-process 3D rolling obstacle ma
 license = "Apache-2.0"
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [dependencies]
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

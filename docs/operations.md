@@ -269,7 +269,7 @@ Go2's factory handheld remote is a separate vendor control path. It is not yet
 routed through this panel or the native operator-input protocol. Its supported
 handoff requires disabling competing firmware joystick motion while preserving
 the intended stop behavior and obtaining usable remote input after that change.
-See the [driver control boundary](../src/drivers/real/motion/README.md#control-assurance-and-vendor-leases).
+See the [driver control boundary](../src/drivers/real/README.md).
 Do not treat factory motion outside LingTu as a tested navigation takeover.
 
 ## Stop and recovery

@@ -21,18 +21,6 @@ def _restore_import_state(module_names: set[str], before: set[str]) -> None:
         sys.modules.pop(module_name, None)
 
 
-def test_localization_profile_catalog_excludes_placeholder_backends():
-    saved = snapshot()
-    try:
-        clear()
-        module = importlib.import_module("localization.profiles")
-        importlib.reload(module)
-
-        assert list_plugins("slam") == ["native_dds"]
-    finally:
-        restore(saved)
-
-
 def test_builtin_plugin_seed_restores_core_plugin_surfaces_after_clear():
     from lingtu.assembly.host.plugin_catalog import BUILTIN_PLUGIN_MODULES, seed_builtin_plugins
     from runtime.plugin_seed import registered_plugin_catalog_names
@@ -49,12 +37,9 @@ def test_builtin_plugin_seed_restores_core_plugin_surfaces_after_clear():
             groups=(
                 "driver",
                 "driver_sim",
-                "lidar",
                 "navigation",
                 "slam",
-                "exploration",
                 "perception",
-                "reconstruction",
                 "llm",
                 "decision",
             ),
@@ -64,29 +49,28 @@ def test_builtin_plugin_seed_restores_core_plugin_surfaces_after_clear():
         assert set(BUILTIN_PLUGIN_MODULES) >= {
             "driver",
             "driver_sim",
-            "lidar",
             "navigation",
             "slam",
-            "exploration",
             "perception",
-            "reconstruction",
             "decision",
             "llm",
         }
+        assert "lidar" not in BUILTIN_PLUGIN_MODULES
+        assert "exploration" not in BUILTIN_PLUGIN_MODULES
+        assert "reconstruction" not in BUILTIN_PLUGIN_MODULES
         assert set(report) == {"loaded", "failed"}
 
         assert {
             "stub",
             "sim_mujoco",
-            "sim_endpoint",
         } <= set(list_plugins("driver"))
-        assert {"lidar_mid360"} <= set(list_plugins("driver"))
-        assert {"mid360"} <= set(list_plugins("lidar"))
-        assert list_plugins("slam") == ["native_dds"]
-        assert {"tare", "supervisor"} <= set(list_plugins("exploration"))
+        assert "sim_endpoint" not in list_plugins("driver")
+        assert list_plugins("lidar") == []
+        assert list_plugins("slam") == []
+        assert "cpp_slam_status" in list_plugins("localization_adapter")
+        assert list_plugins("exploration") == []
         assert {"scene"} <= set(list_plugins("perception"))
         assert {"clip", "mobileclip"} <= set(list_plugins("encoder"))
-        assert {"default", "dataset_recorder", "keyframe_exporter"} <= set(list_plugins("reconstruction"))
         assert {"yoloe", "yolo_world", "yolo_trt", "bpu", "sim_scene"} <= set(list_plugins("detector"))
         assert {"clip", "mobileclip"} <= set(list_plugins("encoder"))
         assert {"default"} <= set(list_plugins("semantic_planner"))
@@ -184,7 +168,8 @@ def test_driver_plugin_seed_does_not_mutate_sys_path():
         assert "sim_ros2" not in list_plugins("driver")
 
         seed_builtin_plugins(groups=("driver_sim",), reload_loaded=True)
-        assert {"sim_mujoco", "sim_endpoint"} <= set(list_plugins("driver"))
+        assert {"sim_mujoco"} <= set(list_plugins("driver"))
+        assert "sim_endpoint" not in list_plugins("driver")
 
     finally:
         sys.path[:] = sys_path_before
@@ -207,7 +192,8 @@ def test_slam_plugin_seed_stays_lightweight_for_registration_only():
         seed_builtin_plugins(groups=("slam",), reload_loaded=True)
 
         assert "cv2" not in sys.modules
-        assert list_plugins("slam") == ["native_dds"]
+        assert list_plugins("slam") == []
+        assert list_plugins("localization_adapter") == ["cpp_slam_status"]
     finally:
         if had_cv2:
             sys.modules["cv2"] = cv2_before
@@ -234,6 +220,8 @@ def test_builtin_plugin_seed_default_groups_skip_optional_runtime_surfaces():
 
         assert "driver" in DEFAULT_BUILTIN_PLUGIN_GROUPS
         assert "driver_sim" not in DEFAULT_BUILTIN_PLUGIN_GROUPS
+        assert "lidar" not in DEFAULT_BUILTIN_PLUGIN_GROUPS
+        assert "exploration" not in DEFAULT_BUILTIN_PLUGIN_GROUPS
         assert "map" not in DEFAULT_BUILTIN_PLUGIN_GROUPS
         assert BUILTIN_PLUGIN_MODULES["camera"] == (
             "drivers.real.camera.module",

@@ -51,5 +51,6 @@ test('3D right-click menu, 3-tier speed presets, side-docked assistant, and ego 
   assert.match(sceneView, /egoCausalStatus/)
   assert.match(goalCard, /GOAL_SPEED_PRESETS/)
   assert.match(chat, /setSideDocked\(true\)/)
-  assert.match(ribbon, /sweptGain = 1 \+ cur\.turn \* 0\.22/)
+  assert.match(ribbon, /sweptGain = this\.kind === 'local' \? 1 : 1 \+ cur\.turn \* 0\.22/)
+  assert.match(ribbon, /maxHingeSq/)
 })

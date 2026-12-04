@@ -19,7 +19,6 @@ import numpy as np
 
 from decision.goals.resolver import TargetBeliefManager
 from decision.tasks.decomposition import SubGoalAction, TaskDecomposer
-from memory.scheduling.voi_scheduler import SchedulerAction, SchedulerState, VoIScheduler
 from perception.tracking.instance_tracker import InstanceTracker, TrackedObject
 from perception.tracking.projection import Detection3D
 
@@ -318,65 +317,6 @@ class TestMultiHypothesis:
         mgr.bayesian_update(object_id=1, detected=False, clip_sim=0.1)
 
         assert mgr.is_converged or mgr.best_hypothesis.posterior > 0.5
-
-
-class TestVoIScheduler:
-    """VoI scheduler decision tests."""
-
-    def test_high_credibility_continues(self):
-        scheduler = VoIScheduler()
-        state = SchedulerState(
-            target_credibility=0.85,
-            distance_to_goal=2.0,
-            distance_since_last_reperception=1.0,
-        )
-        action = scheduler.decide(state)
-        assert action == SchedulerAction.CONTINUE
-
-    def test_low_credibility_reperceives(self):
-        scheduler = VoIScheduler()
-        state = SchedulerState(
-            target_credibility=0.2,
-            distance_to_goal=5.0,
-            distance_since_last_reperception=3.0,
-            last_reperception_time=0.0,
-        )
-        action = scheduler.decide(state)
-        assert action == SchedulerAction.REPERCEIVE
-
-    def test_cooldown_prevents_reperception(self):
-        scheduler = VoIScheduler()
-        state = SchedulerState(
-            target_credibility=0.3,
-            distance_to_goal=5.0,
-            distance_since_last_reperception=3.0,
-            last_reperception_time=time.time() - 1.0,
-        )
-        action = scheduler.decide(state)
-        assert action in (SchedulerAction.CONTINUE, SchedulerAction.REPERCEIVE)
-
-    def test_insufficient_movement_continues(self):
-        scheduler = VoIScheduler()
-        state = SchedulerState(
-            target_credibility=0.5,
-            distance_to_goal=5.0,
-            distance_since_last_reperception=0.2,
-        )
-        action = scheduler.decide(state)
-        assert action == SchedulerAction.CONTINUE
-
-    def test_decision_stats(self):
-        scheduler = VoIScheduler()
-        for _ in range(5):
-            state = SchedulerState(
-                target_credibility=0.85,
-                distance_to_goal=2.0,
-                distance_since_last_reperception=0.5,
-            )
-            scheduler.decide(state)
-
-        stats = scheduler.decision_stats
-        assert stats["continue"] >= 4
 
 
 class TestFollowMode:

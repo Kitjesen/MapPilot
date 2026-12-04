@@ -95,16 +95,31 @@ if [[ "${LINGTU_CARGO_OFFLINE:-1}" == "1" ]]; then
   CARGO_OFFLINE_FLAG=(--offline)
 fi
 
+# Auto-enable fast Linux/ARM64 linker (mold -> lld) and sccache when installed.
+if [[ -f "${WORK}/scripts/build/rust_env.sh" ]]; then
+  # shellcheck source=scripts/build/rust_env.sh
+  source "${WORK}/scripts/build/rust_env.sh"
+fi
+
+DRIVER_CARGO_ARGS=(-p lingtu_motion_core_rs --bin lingtu_driver)
+if [[ "${LINGTU_DRIVER_BACKEND}" == "go2" ]]; then
+  export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+  DRIVER_CARGO_ARGS+=(--features lingtu_motion_core_rs/go2)
+fi
+
 run_stage "rust_workspace_unified" \
   cargo build --release "${CARGO_OFFLINE_FLAG[@]}" --jobs "${LINGTU_BUILD_JOBS}" \
     -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
-    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
+    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_map_core_rs \
     -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_whep \
+    -p lingtu_livox_lidar \
+    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_whep -p lingtu_camera_rt \
+    "${DRIVER_CARGO_ARGS[@]}" \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
     --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin lingtu_whep
+    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin livox_sdk2_stream \
+    --bin lingtu_whep --bin lingtu_camera_dds --bin lingtu_camera_webrtc --bin lingtu_video_enc
 
 stage_all_rust() {
   bash scripts/build/build_nav_endpoint.sh
@@ -113,35 +128,16 @@ stage_all_rust() {
   bash scripts/build/build_map_opt.sh
   bash scripts/build/build_dds_probe.sh
   bash scripts/build/build_gnss_dds.sh
+  bash scripts/build/build_livox_sdk2_stream.sh
+  bash scripts/build/build_driver.sh
+  bash scripts/build/build_camera_dds.sh
+  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+    bash scripts/build/build_camera_video.sh
+  fi
   bash scripts/build/build_native_recording.sh
   bash scripts/build/build_python_kernels.sh
 }
 run_stage "stage_rust_wrappers" stage_all_rust
-
-run_cpp_if_dirty "cpp_livox_sdk2_stream" \
-  "build/livox_sdk2_stream/livox_sdk2_stream" \
-  "scripts/build/build_livox_sdk2_stream.sh" \
-  "src/drivers/real/lidar" "src/transport/zenoh" "src/message/generated"
-
-run_cpp_if_dirty "cpp_driver" \
-  "build/driver/lingtu_driver" \
-  "scripts/build/build_driver.sh" \
-  "src/drivers/real/motion" "src/transport/zenoh" "src/message/generated"
-
-run_cpp_if_dirty "cpp_camera_dds" \
-  "build/camera_dds/lingtu_camera_dds" \
-  "scripts/build/build_camera_dds.sh" \
-  "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated"
-
-if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-  if needs_cpp_build "build/camera_video/lingtu_camera_webrtc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_video_enc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_whep" "src/kernels/media/whep_server" "src/message/generated"; then
-    run_stage "cpp_camera_video" bash "scripts/build/build_camera_video.sh"
-  else
-    echo "[TIMING] cpp_camera_video=0.00s (up-to-date)" | { [[ -n "${TIMING_FILE}" ]] && tee -a "${TIMING_FILE}" || cat; }
-  fi
-fi
 
 if [[ "${LINGTU_CAMERA_DRIVER}" == "realsense_native" ]]; then
   run_cpp_if_dirty "cpp_realsense_native" \

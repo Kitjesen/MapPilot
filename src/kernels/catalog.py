@@ -3,9 +3,9 @@
 Metadata only. Runtime code should not branch on this file; it is for audits
 and build scripts.
 
-Only list materialized kernel directories here. Production C++ navigation
-kernels that already live under ``src/nav/cpp`` stay with that owning
-domain instead of getting speculative placeholder paths under ``src/kernels``.
+Only list materialized kernel directories here. Production pure-Rust compute
+and navigation kernels live under ``src/kernels`` instead of speculative
+placeholder paths.
 """
 
 from __future__ import annotations
@@ -138,8 +138,6 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
         "Accelerate perception projection, RGB-D coloring, ByteTrack/3D Hungarian/DBSCAN/spatial-relations, BPU/TRT NMS+DFL+proto masks, belief propagation, goal selection, and frontier scoring/TSP",
         (
             "src/perception/tracking/projection.py",
-            "src/perception/reconstruction/color_projector.py",
-            "src/perception/reconstruction/semantic_labeler.py",
             "src/perception/reconstruction/splat_io.py",
             "src/perception/reconstruction/structural_mesh.py",
             "src/perception/tracking/native_byte_tracker.py",

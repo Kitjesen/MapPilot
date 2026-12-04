@@ -85,9 +85,17 @@ class TrackedObject:
         if norm > 0:
             self.features = features / norm
 
-    def update(self, det, alpha: float = 0.3) -> None:
+    def update(self, det, alpha: float = 0.3, *, dynamic: bool = False) -> None:
         """Update with new detection (USS-Nav + BA-HSG)."""
-        if hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
+        if dynamic:
+            # Dynamic actors (e.g. person) move continuously; keep det.position
+            # so foreground person_depth_sample filtering is not diluted by raw
+            # mask point-cloud mean (which can include background bleed-through).
+            if hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
+                self.points = det.points.copy()
+            self.position = 0.3 * self.position + 0.7 * det.position
+            self.position_variance = 0.5
+        elif hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
             self._fuse_pointcloud(det.points)
             self.position = np.mean(self.points, axis=0) if len(self.points) > 0 else det.position.copy()
             self.position_variance = max(0.01, self.position_variance * 0.8)

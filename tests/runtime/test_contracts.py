@@ -1,5 +1,3 @@
-import pytest
-
 from diagnostics.runtime_contract import (
     DATA_SOURCE_CONTRACTS,
     REAL_RUNTIME_CONTRACT,
@@ -17,16 +15,7 @@ from runtime.contracts import (
     CAMERA_CONFIG_FORCE,
     CAMERA_PORTS,
     CAMERA_ROLE,
-    LIDAR_ALIAS,
-    LIDAR_BACKEND_DDS,
-    LIDAR_BACKEND_MID360,
-    LIDAR_BACKEND_MUJOCO,
-    LIDAR_BACKENDS,
-    LIDAR_PORTS,
     LIDAR_ROLE,
-    ContractError,
-    assert_valid_message,
-    validate_message,
 )
 from runtime.tf.frames import runtime_topic_allowed_frame_ids
 
@@ -41,124 +30,7 @@ def test_camera_contract_defines_generic_stream_boundary():
         CAMERA_BACKEND_DDS,
     )
     assert CAMERA_PORTS == ("color_image", "depth_image", "camera_info", "alive")
-
-
-def test_lidar_contract_defines_generic_raw_sensor_boundary():
     assert LIDAR_ROLE == "lidar"
-    assert LIDAR_ALIAS == "lidar"
-    assert LIDAR_BACKENDS == (
-        LIDAR_BACKEND_MID360,
-        LIDAR_BACKEND_MUJOCO,
-        LIDAR_BACKEND_DDS,
-    )
-    assert LIDAR_PORTS == ("scan", "raw_scan", "imu", "alive")
-
-
-def test_mission_status_contract_accepts_navigation_payload():
-    assert_valid_message(
-        "mission_status",
-        {
-            "state": "EXECUTING",
-            "replan_count": 1,
-            "wp_index": 2,
-            "wp_total": 5,
-            "speed_scale": 0.7,
-            "degeneracy": "MILD",
-            "ts": 10.0,
-        },
-    )
-
-
-def test_contract_reports_missing_required_fields():
-    issues = validate_message("localization_status", {"state": "TRACKING"})
-
-    assert {issue.path for issue in issues} >= {"confidence", "degeneracy", "ts"}
-    assert any(issue.code == "missing" for issue in issues)
-
-
-def test_contract_reports_schema_version_mismatch():
-    issues = validate_message(
-        "fused_cost",
-        {
-            "schema_version": 999,
-            "grid": [[0.0]],
-            "resolution": 0.2,
-            "origin": [0.0, 0.0],
-            "ts": 1.0,
-        },
-    )
-
-    assert any(issue.code == "version_mismatch" for issue in issues)
-
-
-def test_contract_reports_illegal_values():
-    issues = validate_message(
-        "mission_status",
-        {
-            "state": "DRIVING",
-            "replan_count": -1,
-            "wp_index": 0,
-            "wp_total": 1,
-            "speed_scale": 1.5,
-            "degeneracy": "NONE",
-            "ts": 1.0,
-        },
-    )
-
-    assert any(issue.path == "state" and issue.code == "invalid_value" for issue in issues)
-    assert any(issue.path == "speed_scale" and issue.code == "out_of_range" for issue in issues)
-    assert any(issue.path == "replan_count" and issue.code == "out_of_range" for issue in issues)
-
-
-def test_scene_graph_contract_accepts_minimal_graph_dict():
-    assert_valid_message(
-        "scene_graph",
-        {
-            "objects": [],
-            "relations": [],
-            "regions": [],
-            "frame_id": "map",
-            "ts": 1.0,
-        },
-    )
-
-
-def test_height_rays_contract_accepts_fixed_ray_payload():
-    payload = {
-        "heights": [0.55, 0.56],
-        "points_body": [[0.0, 0.0, -0.55], [0.1, 0.0, -0.56]],
-        "points_world": [[1.0, 2.0, 0.0], [1.1, 2.0, 0.0]],
-        "valid_mask": [True, True],
-        "frame_id": "body",
-        "ts": 1.0,
-    }
-
-    assert_valid_message("height_rays", payload)
-
-    bad = {**payload, "points_world": [[1.0, 2.0, 0.0]]}
-    issues = validate_message("height_rays", bad)
-    assert any(issue.path == "points_world" and issue.code == "shape_mismatch" for issue in issues)
-
-
-def test_traversability_contract_accepts_risk_grid_payload():
-    assert_valid_message(
-        "traversability",
-        {
-            "grid": [[0.0, 70.0], [20.0, 0.0]],
-            "resolution": 1.0,
-            "origin": [0.0, 0.0],
-            "ts": 1.0,
-        },
-    )
-
-
-def test_traversability_contract_keeps_status_payload_valid():
-    assert_valid_message("traversability", {"status": "passthrough"})
-
-
-def test_assert_valid_message_raises_with_issue_detail():
-    with pytest.raises(ContractError, match="confidence"):
-        assert_valid_message("localization_status", {"state": "LOST"})
 
 
 def test_runtime_interface_resolves_topics_and_data_sources_directly():

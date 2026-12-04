@@ -303,6 +303,7 @@ def ensure_sim_supervisor(
                         "simulation supervisor daemon exited before readiness"
                     )
                 load_connection(session)
+                _detach_daemon(child)
                 return SimulationSupervisorClient(session)
             if child.poll() is not None:
                 raise SimulationSupervisorDaemonError(
@@ -484,6 +485,17 @@ def _clean_supervisor_files(session_root: Path) -> None:
         supervisor_dir.rmdir()
     except OSError:
         pass
+
+
+def _detach_daemon(child: subprocess.Popen[bytes]) -> None:
+    """Release the parent Popen handle after the detached daemon is ready."""
+    handle = getattr(child, "_handle", None)
+    if handle is not None and hasattr(handle, "Close"):
+        handle.Close()
+    active = getattr(subprocess, "_active", None)
+    if active is not None and child.poll() is None:
+        active.append(child)
+    child._child_created = False  # type: ignore[attr-defined]
 
 
 def _terminate_spawned_daemon(child: subprocess.Popen[bytes]) -> None:

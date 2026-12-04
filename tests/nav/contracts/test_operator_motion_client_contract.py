@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-NAV_CLIENT_RS = ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "nav_client_c_api.rs"
+NAV_CLIENT_RS = ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "nav_client_c_api.rs"
 NAVD_LIB_RS = ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
 
 

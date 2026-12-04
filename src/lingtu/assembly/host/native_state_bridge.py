@@ -67,7 +67,6 @@ class HostBus(Module):
             ),
         )
         self._session: NativeCommandSession | None = None
-        self._simulation_clock = config.get("env") == "sim"
         self._require_map_scene = bool(config.get("require_map_scene", False))
         self._enable_map_scene = bool(config.get("enable_map_scene", self._require_map_scene))
         self._require_inspection_task_events = bool(
@@ -97,13 +96,6 @@ class HostBus(Module):
         self._map_scene_max_age_s = max(
             0.1,
             min(30.0, float(config.get("map_scene_max_age_s", 2.0))),
-        )
-        self._map_scene_future_tolerance_s = max(
-            0.0,
-            min(
-                5.0,
-                float(config.get("map_scene_future_tolerance_s", 1.0)),
-            ),
         )
         self._map_scene_enabled = False
         self._traversability_enabled = False
@@ -568,7 +560,6 @@ class HostBus(Module):
         if not bool(health.get("state_received")):
             return "waiting_for_mapd_state"
         now_monotonic = time.monotonic()
-        now_wall = time.time()
         if self._map_state_received_monotonic <= 0.0:
             return "waiting_for_fresh_mapd_state"
         if (
@@ -576,14 +567,11 @@ class HostBus(Module):
             > self._map_scene_max_age_s
         ):
             return "mapd_state_stale"
+        # Freshness is judged by monotonic receipt time only. Producer stamps are
+        # validated but never compared with host wall time: sensor time and wall
+        # time diverge after an NTP step on boards without an RTC.
         state_timestamp_s = float(health.get("state_timestamp_s", 0.0) or 0.0)
-        if (
-            not math.isfinite(state_timestamp_s)
-            or state_timestamp_s <= 0.0
-            or now_wall - state_timestamp_s > self._map_scene_max_age_s
-            or state_timestamp_s - now_wall
-            > self._map_scene_future_tolerance_s
-        ):
+        if not math.isfinite(state_timestamp_s) or state_timestamp_s <= 0.0:
             return "mapd_state_timestamp_stale"
         if not bool(health.get("state_running")):
             return "mapd_not_running"
@@ -607,11 +595,6 @@ class HostBus(Module):
         if (
             not math.isfinite(self._scene_source_timestamp_s)
             or self._scene_source_timestamp_s <= 0.0
-            # MapScene uses sensor time. Simulation time can lag wall time.
-            or (not self._simulation_clock and (
-                now_wall - self._scene_source_timestamp_s > self._map_scene_max_age_s
-                or self._scene_source_timestamp_s - now_wall > self._map_scene_future_tolerance_s
-            ))
         ):
             return "map_scene_timestamp_stale"
         if not self._scene_live:

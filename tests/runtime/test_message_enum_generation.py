@@ -1,12 +1,10 @@
-"""Wire enum regression: numeric compatibility and both generated consumers."""
+"""Wire enum regression: numeric compatibility across Python and Rust bindings."""
 
 from __future__ import annotations
 
-import shutil
-import subprocess
+import re
 from pathlib import Path
 
-import pytest
 from tools.generate_topic_contracts import load_constants
 
 from message.generated import enums
@@ -117,34 +115,16 @@ def test_every_dds_topic_has_an_idl_payload() -> None:
         assert spec.message_type in MESSAGE_FIELDS, spec.topic
 
 
-def test_cpp_protocol_consumers_compile_with_preserved_values() -> None:
-    compiler = shutil.which("clang++") or shutil.which("g++")
-    if compiler is None:
-        pytest.skip("C++ compiler is not installed")
-    source = "\n".join(
-        f'#include "message/protocol/{domain}.hpp"'
-        for domain in ("navigation", "operator_motion", "inspection", "exploration", "geofence", "posture", "external")
-    ) + "\n"
-    cpp_names = {
-        "NavigationControlMode": "NavigationControlState",
-        "NavigationLifecycle": "NavigationLifecycleState",
-    }
-    for name, values in load_constants().items():
-        for member, value in values.items():
-            cpp_member = "".join(part.title() for part in member.split("_"))
-            if name == "NavigationCommandKind":
-                cpp_member = {"PAUSE_TASK": "TaskPause", "RESUME_TASK": "TaskResume"}.get(member, cpp_member)
-            if name not in {"NavigationCommandKind", "NavigationGoalState", "OperatorMotionAction"}:
-                cpp_member = "k" + cpp_member
-            source += (
-                f"static_assert(static_cast<int>(lingtu::message::{cpp_names.get(name, name)}"
-                f"::{cpp_member}) == {value});\n"
-            )
-    result = subprocess.run(
-        [compiler, "-std=c++17", "-I", str(ROOT / "src"), "-x", "c++", "-fsyntax-only", "-"],
-        input=source,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_rust_enums_match_idl() -> None:
+    rust_source = (
+        ROOT / "src/kernels/transport/zenoh_bus/src/generated/enums.rs"
+    ).read_text(encoding="utf-8")
+    parsed: dict[str, dict[str, int]] = {}
+    for mod_name, body in re.findall(r"pub mod (\w+) \{([^{}]*)\}", rust_source):
+        parsed[mod_name] = {
+            key: int(value)
+            for key, value in re.findall(r"pub const (\w+): i32 = (-?\d+);", body)
+        }
+    assert parsed == load_constants()
+    assert not (ROOT / "src/message/generated/enums.hpp").exists()
+    assert not (ROOT / "src/message/protocol").exists()

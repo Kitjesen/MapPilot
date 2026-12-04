@@ -148,9 +148,9 @@ def test_nav_uses_practical_terminal_tolerances(monkeypatch) -> None:
     expected_tolerances = {
         "LINGTU_NAV_GOAL_REACHED_M": "0.15",
         "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M": "0.15",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M": "0.15",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.15",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.15",
+        "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M": "0.5",
+        "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.35",
+        "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.75",
     }
     assert {
         name: plan.native_process_environment[name] for name in expected_tolerances

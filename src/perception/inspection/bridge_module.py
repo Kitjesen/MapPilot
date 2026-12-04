@@ -163,6 +163,10 @@ class InspectionEvidenceModule(Module, layer=3):
         self._camera_info: _Sample | None = None
         self._odom: _Sample | None = None
         self._odom_history: deque[_Sample] = deque(maxlen=256)
+        self._prev_odom_sample: _Sample | None = None
+        self._odom_offset_candidate: float | None = None
+        self._odom_offset_streak = 0
+        self._odom_clock_offset_s = 0.0
         self._detections: _Sample | None = None
         self._state = "init"
         self._last_request_id = ""
@@ -298,7 +302,40 @@ class InspectionEvidenceModule(Module, layer=3):
             sample = _Sample(value=value, received_at_s=time.time(), message_ts_s=ts)
             setattr(self, name, sample)
             if name == "_odom":
+                self._update_odom_clock_offset(sample)
                 self._odom_history.append(sample)
+
+    def _update_odom_clock_offset(self, sample: _Sample) -> None:
+        """Track a steady wall-vs-LiDAR clock offset when live odometry advances at 1:1 rate."""
+
+        prev = self._prev_odom_sample
+        self._prev_odom_sample = sample
+        if prev is None or sample.message_ts_s is None or prev.message_ts_s is None:
+            return
+        if not (math.isfinite(sample.message_ts_s) and math.isfinite(prev.message_ts_s)):
+            return
+        dt_msg = sample.message_ts_s - prev.message_ts_s
+        dt_recv = sample.received_at_s - prev.received_at_s
+        if dt_msg <= 1e-4 or dt_recv <= 1e-4 or abs(dt_recv - dt_msg) > 0.15:
+            self._odom_offset_streak = 0
+            return
+        raw_offset = sample.received_at_s - sample.message_ts_s
+        if abs(raw_offset) <= 0.5:
+            candidate = 0.0
+        elif abs(raw_offset) > 1.0:
+            candidate = raw_offset
+        else:
+            return
+        if (
+            self._odom_offset_candidate is not None
+            and abs(candidate - self._odom_offset_candidate) <= 0.2
+        ):
+            self._odom_offset_streak += 1
+        else:
+            self._odom_offset_candidate = candidate
+            self._odom_offset_streak = 1
+        if self._odom_offset_streak >= 2:
+            self._odom_clock_offset_s = candidate
 
     def _handle_request(self, request: Mapping[str, Any]) -> None:
         now = time.time()
@@ -392,7 +429,10 @@ class InspectionEvidenceModule(Module, layer=3):
                 run_identity = source_run
                 validate_measurement_time(
                     samples[sensor_id], now=time.time(), rgb_ts=snapshot["captured_at_s"],
-                    odom_ts=_sample_timestamp(snapshot["odom"]), max_age_s=self._max_measurement_age_s,
+                    odom_ts=_sample_timestamp(
+                        snapshot["odom"], snapshot.get("odom_clock_offset_s", 0.0)
+                    ),
+                    max_age_s=self._max_measurement_age_s,
                     max_skew_s=self._max_measurement_skew_s,
                 )
             measurements, finding = capture_measurements(samples, sensor_ids, self._measurement_rules, action=action)
@@ -448,7 +488,8 @@ class InspectionEvidenceModule(Module, layer=3):
         with self._lock:
             color = self._color
             latest_odom = self._odom
-            odom = self._odometry_for_color(color, now)
+            odom_offset = self._odom_clock_offset_s
+            odom = self._odometry_for_color(color, now, odom_clock_offset_s=odom_offset)
             depth = self._depth
             camera_info = self._camera_info
             detections = self._detections
@@ -458,6 +499,7 @@ class InspectionEvidenceModule(Module, layer=3):
             color=color,
             latest_odom=latest_odom,
             paired_odom=odom,
+            odom_clock_offset_s=odom_offset,
         )
         if blocker != "ready":
             return {"blocker": blocker}
@@ -466,26 +508,43 @@ class InspectionEvidenceModule(Module, layer=3):
             "blocker": "",
             "color": color,
             "odom": odom,
+            "odom_clock_offset_s": odom_offset,
             "depth": depth,
             "camera_info": camera_info,
             "detections": detections,
             "captured_at_s": _sample_timestamp(color),
-            "rgb_odom_skew_s": _sample_skew_s(color, odom),
+            "rgb_odom_skew_s": _sample_skew_s(color, odom, odom_clock_offset_s=odom_offset),
         }
 
-    def _odometry_for_color(self, color: _Sample | None, now: float) -> _Sample | None:
+    def _odometry_for_color(
+        self,
+        color: _Sample | None,
+        now: float,
+        *,
+        odom_clock_offset_s: float = 0.0,
+    ) -> _Sample | None:
         # The stream age belongs to the latest sample; a photo's pose belongs
         # to its capture time, even while newer odometry continues arriving.
         history_age_s = self._max_frame_age_s + self._max_rgb_odom_skew_s
         self._odom_history = deque(
             (sample for sample in self._odom_history if _sample_readiness_reason(
-                sample, now=now, max_age_s=history_age_s, missing="missing", stale="stale",
+                sample,
+                now=now,
+                max_age_s=history_age_s,
+                missing="missing",
+                stale="stale",
+                clock_offset_s=odom_clock_offset_s,
             ) == "ready"),
             maxlen=256,
         )
         if color is None or not self._odom_history:
             return None
-        return min(self._odom_history, key=lambda sample: _sample_skew_s(color, sample))
+        return min(
+            self._odom_history,
+            key=lambda sample: _sample_skew_s(
+                color, sample, odom_clock_offset_s=odom_clock_offset_s
+            ),
+        )
 
     def _encode_jpeg(self, image: Image) -> bytes:
         if self._jpeg_encoder is not None:
@@ -567,8 +626,7 @@ class InspectionEvidenceModule(Module, layer=3):
         return existing
 
     def _heartbeat(self) -> None:
-        now = time.time()
-        if now - self._last_heartbeat_s >= self._heartbeat_interval_s:
+        if self._last_heartbeat_s <= 0.0 or time.monotonic() - self._last_heartbeat_s >= self._heartbeat_interval_s:
             self._write_status(ready=True, state=self._state)
 
     def _sensor_readiness_reason(
@@ -578,6 +636,7 @@ class InspectionEvidenceModule(Module, layer=3):
         color: _Sample | None,
         latest_odom: _Sample | None,
         paired_odom: _Sample | None,
+        odom_clock_offset_s: float = 0.0,
     ) -> str:
         color_reason = _sample_readiness_reason(
             color,
@@ -595,16 +654,23 @@ class InspectionEvidenceModule(Module, layer=3):
             max_age_s=self._max_odom_age_s,
             missing="odometry_missing",
             stale="odometry_stale",
+            clock_offset_s=odom_clock_offset_s,
         )
         if odom_reason != "ready":
             return odom_reason
-        if paired_odom is None or _sample_skew_s(color, paired_odom) > self._max_rgb_odom_skew_s:
+        if (
+            paired_odom is None
+            or _sample_skew_s(
+                color, paired_odom, odom_clock_offset_s=odom_clock_offset_s
+            )
+            > self._max_rgb_odom_skew_s
+        ):
             return "rgb_odometry_unsynchronized"
         return "ready"
 
     def _write_status(self, *, ready: bool, state: str) -> None:
         now = time.time()
-        self._last_heartbeat_s = now
+        self._last_heartbeat_s = time.monotonic()
         readiness_reason = state if not ready else (self._snapshot(now)["blocker"] or "ready")
         if state == "error":
             readiness_reason = "worker_error"
@@ -641,10 +707,16 @@ def _sample_readiness_reason(
     max_age_s: float,
     missing: str,
     stale: str,
+    clock_offset_s: float = 0.0,
 ) -> str:
     if sample is None:
         return missing
-    sample_ts = sample.message_ts_s if sample.message_ts_s is not None else sample.received_at_s
+    if sample.message_ts_s is not None:
+        if not math.isfinite(sample.message_ts_s) or sample.message_ts_s <= 0.0:
+            return stale
+        sample_ts = sample.message_ts_s + clock_offset_s
+    else:
+        sample_ts = sample.received_at_s
     if not math.isfinite(sample_ts) or sample_ts <= 0.0:
         return stale
     age_s = now - sample_ts
@@ -653,15 +725,22 @@ def _sample_readiness_reason(
     return "ready"
 
 
-def _sample_timestamp(sample: _Sample) -> float:
+def _sample_timestamp(sample: _Sample, clock_offset_s: float = 0.0) -> float:
     if sample.message_ts_s is not None and math.isfinite(sample.message_ts_s):
-        return sample.message_ts_s
+        return sample.message_ts_s + clock_offset_s
     return sample.received_at_s
 
 
-def _sample_skew_s(left: _Sample, right: _Sample) -> float:
+def _sample_skew_s(
+    left: _Sample,
+    right: _Sample,
+    *,
+    odom_clock_offset_s: float = 0.0,
+) -> float:
     if left.message_ts_s is not None and right.message_ts_s is not None:
-        return abs(_sample_timestamp(left) - _sample_timestamp(right))
+        return abs(
+            _sample_timestamp(left) - _sample_timestamp(right, odom_clock_offset_s)
+        )
     return abs(left.received_at_s - right.received_at_s)
 
 

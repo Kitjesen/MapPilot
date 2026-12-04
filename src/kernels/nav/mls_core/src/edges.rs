@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use crate::adjacency::{self, CsrAdjacency};
-use crate::corridor::OrderedF32;
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid};
+use crate::adjacency::{self, AdjacencySpec, CsrAdjacency};
+use crate::corridor::RadixMinHeap;
+use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
 use crate::nodes;
-use crate::{Edge, GraphConfig, Node, SurfaceCell, SurfaceGraph};
+use crate::{Edge, GraphConfig, Node, RegionBounds, SurfaceCell, SurfaceGraph};
 
 pub(crate) struct BuiltGraphCache {
     pub(crate) cells: Vec<SurfaceCell>,
@@ -17,14 +17,35 @@ pub(crate) fn build_graph(cells: &[SurfaceCell], config: GraphConfig) -> Surface
     build_graph_with_cache(cells, config, &[]).0
 }
 
+pub(crate) struct LocalWallSeed<'a> {
+    pub(crate) prev_columns: &'a ColumnGrid<(i32, u32)>,
+    pub(crate) prev_wall: &'a [f32],
+    pub(crate) prev_overlay: &'a FastHashMap<SurfaceCell, f32>,
+    pub(crate) has_any_wall: bool,
+    pub(crate) dirty_phys: RegionBounds,
+    pub(crate) dirty_expanded: Vec<RegionBounds>,
+    pub(crate) shell_bounds: Vec<RegionBounds>,
+}
+
 pub(crate) fn build_graph_with_wall_context(
     cells: &[SurfaceCell],
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
     wall_context_cells: Option<&[SurfaceCell]>,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
-) -> SurfaceGraph {
-    build_graph_core(cells, config, forced_nodes, wall_context_cells, occupied_clearance).0
+    adj_spec: Option<&AdjacencySpec>,
+    wall_seed: Option<&LocalWallSeed<'_>>,
+) -> (SurfaceGraph, Vec<f32>) {
+    let (graph, cache) = build_graph_core(
+        cells,
+        config,
+        forced_nodes,
+        wall_context_cells,
+        occupied_clearance,
+        adj_spec,
+        wall_seed,
+    );
+    (graph, cache.wall)
 }
 
 pub(crate) fn build_graph_with_cache(
@@ -41,8 +62,19 @@ pub(crate) fn build_graph_with_cache_occupied(
     forced_nodes: &[SurfaceCell],
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_core(cells, config, forced_nodes, None, occupied_clearance)
+    build_graph_core(
+        cells,
+        config,
+        forced_nodes,
+        None,
+        occupied_clearance,
+        None,
+        None,
+    )
 }
+
+const PARALLEL_BOUNDARY_CELLS: usize = 16_384;
+const MAX_BOUNDARY_THREADS: usize = 8;
 
 fn build_graph_core(
     cells: &[SurfaceCell],
@@ -50,10 +82,14 @@ fn build_graph_core(
     forced_nodes: &[SurfaceCell],
     wall_context_cells: Option<&[SurfaceCell]>,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    adj_spec: Option<&AdjacencySpec>,
+    wall_seed: Option<&LocalWallSeed<'_>>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
     let mut sorted = cells.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
+    if !sorted.windows(2).all(|w| w[0] < w[1]) {
+        sorted.sort_unstable();
+        sorted.dedup();
+    }
     if sorted.is_empty() {
         return (
             SurfaceGraph::default(),
@@ -68,39 +104,106 @@ fn build_graph_core(
 
     let step = config.max_link_cells.max(1);
     let columns = Arc::new(ColumnGrid::from_sorted_indexed(&sorted));
-    let adjacency = adjacency::build_adjacency_with_columns(&sorted, &columns, config);
-    // When repairing a local window, compute wall distances on a clearance-padded
-    // context so artificial crop borders are not misclassified as physical walls.
-    let wall = if let Some(ctx_cells) = wall_context_cells {
-        let mut ctx_sorted = ctx_cells.to_vec();
-        ctx_sorted.sort_unstable();
-        ctx_sorted.dedup();
-        let ctx_columns = ColumnGrid::from_sorted_indexed(&ctx_sorted);
-        let ctx_adj = adjacency::build_adjacency_with_columns(&ctx_sorted, &ctx_columns, config);
-        let ctx_wall = nodes::wall_distances_grid_with_occupied(
-            &ctx_sorted,
-            &ctx_adj,
-            &ctx_columns,
+    // When repairing a local window, compute adjacency + wall distances ONCE on
+    // the clearance-padded context, then project the induced subgraph onto `sorted`
+    // (valid because `graph_window` is a convex AABB, so every intermediate stencil
+    // cell between two `sorted` cells lies inside `sorted`).
+    let (adjacency, wall) = if let Some(ctx_cells) = wall_context_cells {
+        let ctx_owned;
+        let ctx_sorted: &[SurfaceCell] = if ctx_cells.windows(2).all(|w| w[0] < w[1]) {
+            ctx_cells
+        } else {
+            ctx_owned = {
+                let mut v = ctx_cells.to_vec();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            &ctx_owned
+        };
+        let ctx_columns = ColumnGrid::from_sorted_indexed(ctx_sorted);
+        if let Some(seed) = wall_seed {
+            let local_adj = match adj_spec {
+                Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
+                None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+            };
+            let local_wall = nodes::wall_distances_local_seeded(
+                &sorted,
+                &local_adj,
+                &ctx_columns,
+                step,
+                occupied_clearance,
+                seed,
+            );
+            (local_adj, local_wall)
+        } else {
+            let ctx_adj = match adj_spec {
+                Some(spec) => adjacency::build_adjacency_with_spec(ctx_sorted, &ctx_columns, spec),
+                None => adjacency::build_adjacency_with_columns(ctx_sorted, &ctx_columns, config),
+            };
+            let ctx_wall = nodes::wall_distances_grid_with_occupied(
+                ctx_sorted,
+                &ctx_adj,
+                &ctx_columns,
+                step,
+                occupied_clearance,
+            );
+            let mut ctx_to_local = vec![u32::MAX; ctx_sorted.len()];
+            let mut local_to_ctx = Vec::with_capacity(sorted.len());
+            let mut wall = Vec::with_capacity(sorted.len());
+            for (li, &c) in sorted.iter().enumerate() {
+                if let Some(ci) = ctx_columns.find_index(c) {
+                    ctx_to_local[ci] = li as u32;
+                    local_to_ctx.push(ci as u32);
+                    wall.push(ctx_wall[ci]);
+                } else {
+                    local_to_ctx.push(u32::MAX);
+                    wall.push(0.0);
+                }
+            }
+            let mut offsets = Vec::with_capacity(sorted.len() + 1);
+            let mut edges_out = Vec::with_capacity(sorted.len().saturating_mul(16));
+            offsets.push(0u32);
+            for &ci_u32 in &local_to_ctx {
+                if ci_u32 != u32::MAX {
+                    for &(nb_ctx, cost) in ctx_adj.neighbors(ci_u32 as usize) {
+                        let nb_local = ctx_to_local[nb_ctx as usize];
+                        if nb_local != u32::MAX {
+                            edges_out.push((nb_local, cost));
+                        }
+                    }
+                }
+                offsets.push(edges_out.len() as u32);
+            }
+            (CsrAdjacency::from_parts(offsets, edges_out), wall)
+        }
+    } else if let Some(seed) = wall_seed {
+        let local_adj = match adj_spec {
+            Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
+            None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+        };
+        let local_wall = nodes::wall_distances_local_seeded(
+            &sorted,
+            &local_adj,
+            &columns,
             step,
             occupied_clearance,
+            seed,
         );
-        sorted
-            .iter()
-            .map(|c| {
-                ctx_sorted
-                    .binary_search(c)
-                    .map(|idx| ctx_wall[idx])
-                    .unwrap_or(0.0)
-            })
-            .collect()
+        (local_adj, local_wall)
     } else {
-        nodes::wall_distances_grid_with_occupied(
+        let adjacency = match adj_spec {
+            Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
+            None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+        };
+        let wall = nodes::wall_distances_grid_with_occupied(
             &sorted,
             &adjacency,
             &columns,
             step,
             occupied_clearance,
-        )
+        );
+        (adjacency, wall)
     };
     let clearance = config.wall_clearance_cells.max(0) as f32;
     let node_cells =
@@ -191,12 +294,13 @@ fn build_graph_core(
         );
     }
 
+    let pen = PenaltyParams::new(config);
     let n = sorted.len();
     let mut owner = vec![u32::MAX; n];
     let mut distance = vec![f32::INFINITY; n];
     let mut predecessor = vec![u32::MAX; n];
     let mut is_source = vec![false; n];
-    let mut queue = std::collections::BinaryHeap::<std::cmp::Reverse<(OrderedF32, u32)>>::new();
+    let mut queue = RadixMinHeap::new();
     for (node_id, &cell) in node_cells.iter().enumerate() {
         if wall[cell] + 1e-6 < clearance {
             continue;
@@ -204,9 +308,9 @@ fn build_graph_core(
         owner[cell] = node_id as u32;
         distance[cell] = 0.0;
         is_source[cell] = true;
-        queue.push(std::cmp::Reverse((OrderedF32(0.0), cell as u32)));
+        queue.push(0.0, cell as u32);
     }
-    while let Some(std::cmp::Reverse((OrderedF32(cost), current_u32))) = queue.pop() {
+    while let Some((cost, current_u32)) = queue.pop() {
         let current = current_u32 as usize;
         if cost > distance[current] + 1e-6 {
             continue;
@@ -221,57 +325,164 @@ fn build_graph_core(
             if cost + base + 1e-6 >= distance[next] || wall[next] + 1e-6 < clearance {
                 continue;
             }
-            let penalty = edge_penalty(cur_cell, sorted[next], cur_wall.min(wall[next]), config);
+            let penalty = pen.eval(cur_cell.z, sorted[next].z, cur_wall.min(wall[next]));
             let next_cost = cost + base + penalty;
             if next_cost + 1e-6 >= distance[next] {
                 continue;
             }
-            if !hop_clears_wall(cur_cell, sorted[next], &columns, &wall, clearance) {
+            if clearance > 0.0 && !hop_clears_wall(cur_cell, sorted[next], &columns, &wall, clearance) {
                 continue;
             }
             distance[next] = next_cost;
             owner[next] = cur_owner;
             predecessor[next] = current_u32;
-            queue.push(std::cmp::Reverse((OrderedF32(next_cost), next_u32)));
+            queue.push(next_cost, next_u32);
         }
     }
 
-    let mut boundaries =
-        fast_map_with_capacity::<(u32, u32), (f32, u32, u32)>(nodes.len() * 4 + 16);
-    for current in 0..n {
-        if wall[current] + 1e-6 < clearance || owner[current] == u32::MAX {
-            continue;
-        }
-        let a = owner[current];
-        let cur_cell = sorted[current];
-        let cur_wall = wall[current];
-        let cur_dist = distance[current];
-        let current_u32 = current as u32;
-        for &(next_u32, base) in adjacency.neighbors(current) {
-            let next = next_u32 as usize;
-            let b = owner[next];
-            if b == u32::MAX || a == b || wall[next] + 1e-6 < clearance {
+    let boundary_threads = if n >= PARALLEL_BOUNDARY_CELLS {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_BOUNDARY_THREADS)
+    } else {
+        1
+    };
+    let boundaries = if boundary_threads <= 1 {
+        let mut boundaries =
+            fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
+        for current in 0..n {
+            if wall[current] + 1e-6 < clearance || owner[current] == u32::MAX {
                 continue;
             }
-            let key = if a < b { (a, b) } else { (b, a) };
-            let crossing =
-                base + edge_penalty(cur_cell, sorted[next], cur_wall.min(wall[next]), config);
-            let cost = cur_dist + crossing + distance[next];
-            // Gate `hop_clears_wall` behind the incumbent cost: skips redundant reverse-direction
-            // hops and strictly worse boundary crossings with zero behavior change.
-            if let Some(existing) = boundaries.get(&key) {
-                if cost >= existing.0 {
+            let a = owner[current];
+            let cur_cell = sorted[current];
+            let cur_wall = wall[current];
+            let cur_dist = distance[current];
+            let current_u32 = current as u32;
+            for &(next_u32, base) in adjacency.neighbors(current) {
+                let next = next_u32 as usize;
+                let b = owner[next];
+                if b == u32::MAX || a == b || wall[next] + 1e-6 < clearance {
                     continue;
                 }
+                let key = if a < b {
+                    (u64::from(a) << 32) | u64::from(b)
+                } else {
+                    (u64::from(b) << 32) | u64::from(a)
+                };
+                let crossing =
+                    base + pen.eval(cur_cell.z, sorted[next].z, cur_wall.min(wall[next]));
+                let cost = cur_dist + crossing + distance[next];
+                // Gate `hop_clears_wall` behind the incumbent cost: skips redundant reverse-direction
+                // hops and strictly worse boundary crossings with zero behavior change.
+                if let Some(existing) = boundaries.get(&key) {
+                    if cost >= existing.0 {
+                        continue;
+                    }
+                }
+                if clearance > 0.0
+                    && !hop_clears_wall(cur_cell, sorted[next], &columns, &wall, clearance)
+                {
+                    continue;
+                }
+                boundaries.insert(key, (cost, current_u32, next_u32));
             }
-            if !hop_clears_wall(cur_cell, sorted[next], &columns, &wall, clearance) {
-                continue;
-            }
-            boundaries.insert(key, (cost, current_u32, next_u32));
         }
-    }
+        boundaries
+    } else {
+        let chunk_size = n.div_ceil(boundary_threads);
+        let sorted_ref = &sorted;
+        let wall_ref = &wall;
+        let owner_ref = &owner;
+        let dist_ref = &distance;
+        let adj_ref = &adjacency;
+        let cols_ref = &columns;
+        let partials: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(boundary_threads);
+            for t in 0..boundary_threads {
+                let start = t * chunk_size;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_size).min(n);
+                let cap_hint = (nodes.len() * 4 / boundary_threads).max(64);
+                handles.push(scope.spawn(move || {
+                    let mut local = fast_map_with_capacity::<u64, (f32, u32, u32)>(cap_hint);
+                    for current in start..end {
+                        if wall_ref[current] + 1e-6 < clearance || owner_ref[current] == u32::MAX {
+                            continue;
+                        }
+                        let a = owner_ref[current];
+                        let cur_cell = sorted_ref[current];
+                        let cur_wall = wall_ref[current];
+                        let cur_dist = dist_ref[current];
+                        let current_u32 = current as u32;
+                        for &(next_u32, base) in adj_ref.neighbors(current) {
+                            let next = next_u32 as usize;
+                            let b = owner_ref[next];
+                            if b == u32::MAX || a == b || wall_ref[next] + 1e-6 < clearance {
+                                continue;
+                            }
+                            let key = if a < b {
+                                (u64::from(a) << 32) | u64::from(b)
+                            } else {
+                                (u64::from(b) << 32) | u64::from(a)
+                            };
+                            let crossing = base
+                                + pen.eval(
+                                    cur_cell.z,
+                                    sorted_ref[next].z,
+                                    cur_wall.min(wall_ref[next]),
+                                );
+                            let cost = cur_dist + crossing + dist_ref[next];
+                            if let Some(existing) = local.get(&key) {
+                                if cost >= existing.0 {
+                                    continue;
+                                }
+                            }
+                            if clearance > 0.0
+                                && !hop_clears_wall(
+                                    cur_cell,
+                                    sorted_ref[next],
+                                    cols_ref,
+                                    wall_ref,
+                                    clearance,
+                                )
+                            {
+                                continue;
+                            }
+                            local.insert(key, (cost, current_u32, next_u32));
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("boundary worker panicked"))
+                .collect()
+        });
+        let mut merged =
+            fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
+        for part in partials {
+            for (key, val) in part {
+                merged
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if val.0 < cur.0
+                            || (val.0 == cur.0 && (val.1, val.2) < (cur.1, cur.2))
+                        {
+                            *cur = val;
+                        }
+                    })
+                    .or_insert(val);
+            }
+        }
+        merged
+    };
 
-    let mut sorted_boundaries: Vec<((u32, u32), (f32, u32, u32))> =
+    let mut sorted_boundaries: Vec<(u64, (f32, u32, u32))> =
         boundaries.into_iter().collect();
     sorted_boundaries.sort_unstable_by_key(|&(key, _)| key);
 
@@ -293,7 +504,9 @@ fn build_graph_core(
     let mut corridor_pool = Vec::with_capacity(sorted_boundaries.len().saturating_mul(4));
     let mut left_chain: Vec<u32> = Vec::with_capacity(16);
     let mut right_chain: Vec<u32> = Vec::with_capacity(16);
-    for ((a, b), (cost, current, next)) in sorted_boundaries {
+    for (key, (cost, current, next)) in sorted_boundaries {
+        let a = (key >> 32) as u32;
+        let b = key as u32;
         let (left, right) = if owner[current as usize] == a {
             (current, next)
         } else {
@@ -355,6 +568,7 @@ fn hop_clears_wall(
     let z_lo = a.z.min(b.z);
     let z_hi = a.z.max(b.z);
     let samples = steps * 2;
+    let mut last_sample = (i32::MIN, i32::MIN, i32::MIN);
     for k in 1..samples {
         let t = k as f32 / samples as f32;
         let mx = a.x + (dx as f32 * t).round() as i32;
@@ -363,6 +577,10 @@ fn hop_clears_wall(
             continue;
         }
         let z_mid = a.z + (dz as f32 * t).round() as i32;
+        if (mx, my, z_mid) == last_sample {
+            continue;
+        }
+        last_sample = (mx, my, z_mid);
         let band_lo = z_lo.max(z_mid - 1);
         let band_hi = z_hi.min(z_mid + 1);
         let clear = columns.get(mx, my).is_some_and(|levels| {
@@ -377,17 +595,46 @@ fn hop_clears_wall(
     true
 }
 
+#[derive(Clone, Copy)]
+struct PenaltyParams {
+    step_weight: f32,
+    clearance: f32,
+    buffer: f32,
+    band_hi: f32,
+    wall_weight: f32,
+}
+
+impl PenaltyParams {
+    fn new(config: GraphConfig) -> Self {
+        let clearance = config.wall_clearance_cells.max(0) as f32;
+        let buffer = config.wall_buffer_cells.max(0) as f32;
+        Self {
+            step_weight: config.step_penalty_weight.max(0.0),
+            clearance,
+            buffer,
+            band_hi: clearance + buffer,
+            wall_weight: config.wall_buffer_weight.max(0.0),
+        }
+    }
+
+    #[inline]
+    fn eval(self, za: i32, zb: i32, wall: f32) -> f32 {
+        let step = if self.step_weight > 0.0 && za != zb {
+            (za - zb).unsigned_abs() as f32 * self.step_weight
+        } else {
+            0.0
+        };
+        let wall_cost = if self.buffer > 0.0 && wall < self.band_hi && self.wall_weight > 0.0 {
+            (1.0 - (wall - self.clearance).max(0.0) / self.buffer).max(0.0) * self.wall_weight
+        } else {
+            0.0
+        };
+        step + wall_cost
+    }
+}
+
 pub(crate) fn edge_penalty(a: SurfaceCell, b: SurfaceCell, wall: f32, config: GraphConfig) -> f32 {
-    let rise = (a.z - b.z).unsigned_abs() as f32;
-    let step = rise * config.step_penalty_weight.max(0.0);
-    let clearance = config.wall_clearance_cells.max(0) as f32;
-    let buffer = config.wall_buffer_cells.max(0) as f32;
-    let wall_cost = if buffer > 0.0 && wall < clearance + buffer {
-        (1.0 - (wall - clearance).max(0.0) / buffer).max(0.0) * config.wall_buffer_weight.max(0.0)
-    } else {
-        0.0
-    };
-    step + wall_cost
+    PenaltyParams::new(config).eval(a.z, b.z, wall)
 }
 
 #[cfg(test)]

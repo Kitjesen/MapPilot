@@ -239,7 +239,14 @@ class _AsyncSocket:
         """Close the WebSocket and release its connection-scoped resources."""
         socket, self._socket = self._socket, None
         if socket is not None:
-            await socket.close()
+            try:
+                await socket.close()
+            finally:
+                # Python 3.10 SSLProtocol leaves _SSLProtocolTransport unmarked
+                # when the server closes TCP first during WebSocket shutdown.
+                transport = getattr(socket, "transport", None)
+                if isinstance(transport, asyncio.BaseTransport) and not transport.is_closing():
+                    transport.close()
 
     def _opened(self):
         if self._socket is None:

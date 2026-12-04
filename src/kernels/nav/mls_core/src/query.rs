@@ -7,7 +7,7 @@ use crate::corridor::OrderedF32;
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
-use crate::{edges, graph_cells, nodes, GraphConfig, PlannerState, SurfaceCell, SurfaceGraph};
+use crate::{edges, nodes, GraphConfig, PlannerState, SurfaceCell, SurfaceGraph};
 
 const REVERSE_BIT: u32 = 1u32 << 31;
 const EDGE_MASK: u32 = !REVERSE_BIT;
@@ -296,10 +296,56 @@ impl Surface {
     }
 
     pub(crate) fn new(state: &PlannerState) -> Self {
-        let mut cells = graph_cells(&state.artifact.surface);
-        cells.sort_unstable();
-        cells.dedup();
+        let cells = crate::state::sorted_graph_cells(&state.artifact.surface);
         let columns = Arc::new(ColumnGrid::from_sorted_indexed(&cells));
+        if let Some(base) = &state.wall_patch_base {
+            let patched_wall = if base.dirty.is_empty() {
+                let has_overlay = !base.overlay.is_empty();
+                let mut wall = Vec::with_capacity(cells.len());
+                let mut all_found = true;
+                for &cell in &cells {
+                    if let Some(pi) = base.columns.find_index(cell) {
+                        wall.push(base.wall[pi]);
+                    } else if has_overlay {
+                        if let Some(&w) = base.overlay.get(&cell) {
+                            wall.push(w);
+                        } else {
+                            all_found = false;
+                            break;
+                        }
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                all_found.then_some(wall)
+            } else {
+                nodes::patch_wall_distances(
+                    &cells,
+                    &columns,
+                    &base.columns,
+                    &base.wall,
+                    &base.overlay,
+                    &base.dirty,
+                    state.graph_config,
+                    &state.occupied,
+                    state.surface_config.clearance_cells,
+                )
+            };
+            if let Some(wall) = patched_wall {
+                return Self::from_built(
+                    edges::BuiltGraphCache {
+                        cells,
+                        columns,
+                        adjacency: None,
+                        wall,
+                    },
+                    &state.artifact.graph,
+                    state.graph_config,
+                    !state.surface_source,
+                );
+            }
+        }
         let adjacency =
             adjacency::build_adjacency_with_columns(&cells, &columns, state.graph_config);
         let occupied_grid =
@@ -324,6 +370,10 @@ impl Surface {
             state.graph_config,
             !state.surface_source,
         )
+    }
+
+    pub(crate) fn into_wall_base(self) -> (Arc<ColumnGrid<(i32, u32)>>, Vec<f32>) {
+        (self.columns, self.wall)
     }
 
     #[inline]
@@ -1265,6 +1315,7 @@ fn sparse_search(
     Ok(SparseOutcome::Found(route))
 }
 
+#[cfg(test)]
 pub(crate) fn plan(
     state: &PlannerState,
     start: SurfaceCell,
@@ -1287,6 +1338,7 @@ pub(crate) fn plan(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn plan_budgeted(
     state: &PlannerState,
     start: SurfaceCell,
@@ -1309,6 +1361,7 @@ pub(crate) fn plan_budgeted(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn plan_budgeted_with_stage(
     state: &PlannerState,
     start: SurfaceCell,
@@ -2119,67 +2172,6 @@ mod tests {
     }
 
     #[test]
-    fn checked_abi_distinguishes_exact_endpoint_connectors() {
-        unsafe extern "C" fn record(
-            _from: crate::LtMlsCell,
-            _to: crate::LtMlsCell,
-            kind: u32,
-            context: *mut std::ffi::c_void,
-        ) -> i32 {
-            (&mut *(context as *mut Vec<u32>)).push(kind);
-            1
-        }
-        let state = state(
-            vec![SurfaceCell::new(0, 0, 0)],
-            SurfaceGraph::default(),
-            GraphConfig::default(),
-        );
-        let handle = crate::LtMlsArtifactHandle { state, revision: 1 };
-        let mut kinds = Vec::<u32>::new();
-        let mut route = crate::LtMlsBuffer::default();
-        let cell = crate::LtMlsCell { x: 0, y: 0, z: 0 };
-        let status = unsafe {
-            crate::lt_mls_artifact_query_checked(
-                &handle,
-                cell,
-                cell,
-                0,
-                20,
-                Some(record),
-                &mut kinds as *mut _ as *mut std::ffi::c_void,
-                &mut route,
-            )
-        };
-        assert_eq!(status, 0);
-        assert!(kinds.contains(&1));
-        assert!(kinds.contains(&2));
-        assert_eq!(route.len, 1);
-        unsafe { crate::lt_mls_free_buffer(&mut route) };
-    }
-
-    #[test]
-    fn legacy_query_keeps_disconnected_surfaces_separate() {
-        let state = state(
-            vec![
-                SurfaceCell::new(0, 0, 0),
-                SurfaceCell::new(1, 0, 0),
-                SurfaceCell::new(4, 0, 0),
-                SurfaceCell::new(5, 0, 0),
-            ],
-            SurfaceGraph::default(),
-            GraphConfig::default(),
-        );
-        let handle = crate::LtMlsArtifactHandle { state, revision: 1 };
-        let start = crate::LtMlsCell { x: 0, y: 0, z: 0 };
-        let goal = crate::LtMlsCell { x: 5, y: 0, z: 0 };
-        let mut route = crate::LtMlsBuffer::default();
-        let status =
-            unsafe { crate::lt_mls_artifact_query_limited(&handle, start, goal, 8, &mut route) };
-        assert_eq!(status, -2);
-        assert_eq!(route.len, 0);
-    }
-
-    #[test]
     fn surface_detour_stops_after_reaching_its_goal() {
         let cells = (0..100).map(|x| SurfaceCell::new(x, 0, 0)).collect();
         let state = state(cells, SurfaceGraph::default(), GraphConfig::default());
@@ -2350,35 +2342,5 @@ mod tests {
             plan(&flat_gap, start, flat_goal, 0, 30, true, |_, _, _| 1),
             Err(QueryError::Exhausted)
         );
-    }
-
-    #[test]
-    fn legacy_query_rejects_an_unchecked_xy_gap() {
-        let start = SurfaceCell::new(0, 0, 0);
-        let goal = SurfaceCell::new(1, 2, 1);
-        let state = state(
-            vec![start, goal],
-            SurfaceGraph::default(),
-            GraphConfig {
-                max_link_cells: 1,
-                max_step_cells: 1,
-                horizontal_hop_cells: 2,
-                max_slope: 0.7,
-                ..GraphConfig::default()
-            },
-        );
-        let handle = crate::LtMlsArtifactHandle { state, revision: 1 };
-        let mut route = crate::LtMlsBuffer::default();
-        let status = unsafe {
-            crate::lt_mls_artifact_query_limited(
-                &handle,
-                crate::cell_to_abi(start),
-                crate::cell_to_abi(goal),
-                0,
-                &mut route,
-            )
-        };
-        assert_eq!(status, -2);
-        assert_eq!(route.len, 0);
     }
 }

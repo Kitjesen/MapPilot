@@ -62,13 +62,18 @@ case "$(uname -s)" in
     ;;
 esac
 
+if [[ -f "$ROOT/scripts/build/rust_env.sh" ]]; then
+  # shellcheck source=scripts/build/rust_env.sh
+  source "$ROOT/scripts/build/rust_env.sh"
+fi
+
 if [[ -z "$BIN_EXT" ]]; then
   (
     cd "$ROOT"
     CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_nav_rt --bin navd --lib "${CARGO_PROFILE_ARGS[@]}"
+      cargo build -p lingtu_nav_rt --bin navd "${CARGO_PROFILE_ARGS[@]}"
     CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_inspection_core_rs --lib "${CARGO_PROFILE_ARGS[@]}"
+      cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib "${CARGO_PROFILE_ARGS[@]}"
   )
   SRC_NAVD="$OUT_DIR/navd"
   if [[ ! -f "$SRC_NAVD" ]]; then
@@ -87,7 +92,9 @@ else
   (
     cd "$ROOT"
     CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs --bins --lib "${CARGO_PROFILE_ARGS[@]}"
+      cargo build -p lingtu_nav_rt --bins "${CARGO_PROFILE_ARGS[@]}"
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+      cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib "${CARGO_PROFILE_ARGS[@]}"
   )
   for bin_name in \
     navd \
@@ -104,22 +111,22 @@ else
   done
 fi
 
-NAV_RT_LIB="$OUT_DIR/${LIB_PREFIX}lingtu_nav_rt${LIB_EXT}"
+NAV_CLIENT_LIB="$OUT_DIR/${LIB_PREFIX}lingtu_nav_client${LIB_EXT}"
 INSP_LIB="$OUT_DIR/${LIB_PREFIX}lingtu_inspection_core_rs${LIB_EXT}"
-if [[ ! -f "$NAV_RT_LIB" ]]; then
-  echo "ERROR: pure-Rust navigation cdylib missing: $NAV_RT_LIB" >&2
+if [[ ! -f "$NAV_CLIENT_LIB" ]]; then
+  echo "ERROR: pure-Rust navigation cdylib missing: $NAV_CLIENT_LIB" >&2
   exit 1
 fi
 if [[ ! -f "$INSP_LIB" ]]; then
   echo "ERROR: pure-Rust inspection cdylib missing: $INSP_LIB" >&2
   exit 1
 fi
-install -m "$LIB_MODE" "$NAV_RT_LIB" "$BUILD_DIR/${LIB_PREFIX}lingtu_nav_client${LIB_EXT}"
+install -m "$LIB_MODE" "$NAV_CLIENT_LIB" "$BUILD_DIR/${LIB_PREFIX}lingtu_nav_client${LIB_EXT}"
 if [[ -z "$BIN_EXT" ]]; then
   ln -f "$BUILD_DIR/${LIB_PREFIX}lingtu_nav_client${LIB_EXT}" \
     "$BUILD_DIR/${LIB_PREFIX}lingtu_inspection_evidence_bridge${LIB_EXT}"
 else
-  install -m "$LIB_MODE" "$NAV_RT_LIB" "$BUILD_DIR/${LIB_PREFIX}lingtu_inspection_evidence_bridge${LIB_EXT}"
+  install -m "$LIB_MODE" "$NAV_CLIENT_LIB" "$BUILD_DIR/${LIB_PREFIX}lingtu_inspection_evidence_bridge${LIB_EXT}"
 fi
 install -m "$LIB_MODE" "$INSP_LIB" "$BUILD_DIR/inspection/${LIB_PREFIX}lingtu_inspection${LIB_EXT}"
 
@@ -145,7 +152,7 @@ case "${RUN_TESTS,,}" in
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-        cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs "${CARGO_PROFILE_ARGS[@]}"
+        cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs "${CARGO_PROFILE_ARGS[@]}"
     )
     ;;
 esac

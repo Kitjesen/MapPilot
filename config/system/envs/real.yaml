@@ -267,7 +267,6 @@ endpoints:
       - /nav/inspection/status
       - /nav/inspection/task/event
       - /nav/inspection/evidence/request
-    forbidden_modules:
-      - SimEndpointDriverModule
+    forbidden_modules: []
     forbidden_claims:
       - module_sim_real_equivalence

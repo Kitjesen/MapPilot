@@ -113,22 +113,14 @@ def test_orbbec_sdk_calls_stay_in_native_capture_functions() -> None:
     sdk_header = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "impl" / "orbbec" / "camera.hpp").read_text(
         encoding="utf-8"
     )
-    compat_source = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera.cpp").read_text(
-        encoding="utf-8"
-    )
-    compat_header = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera.hpp").read_text(
-        encoding="utf-8"
-    )
 
     assert "#include <libobsensor/ObSensor.hpp>" in sdk_source
     assert "libobsensor" not in service_header
     assert "libobsensor" not in service_source
     assert "libobsensor" not in sdk_header
     assert "libobsensor" not in capture_source
-    assert "libobsensor" not in compat_source
-    assert "libobsensor" not in compat_header
-    assert "../impl/orbbec/camera.cpp" in compat_source
-    assert "../impl/orbbec/camera.hpp" in compat_header
+    assert not (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera.cpp").exists()
+    assert not (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera.hpp").exists()
 
     for api_name in (
         "namespace lingtu::drivers::camera",
@@ -243,96 +235,80 @@ def test_orbbec_native_build_includes_service_sdk() -> None:
     assert '"$SDK_SRC"' in build_script
 
 
-def test_camera_dds_cpp_publisher_has_typed_writers_and_build_target() -> None:
-    camera_dds_source = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera_dds.cpp").read_text(
-        encoding="utf-8"
-    )
-    camera_cmake = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "CMakeLists.txt").read_text(
-        encoding="utf-8"
-    )
+def test_camera_dds_publisher_has_typed_writers_and_build_target() -> None:
+    camera_rt = _REPO_ROOT / "src" / "kernels" / "media" / "camera_rt"
+    camera_dds_bin = (camera_rt / "src" / "bin" / "lingtu_camera_dds.rs").read_text(encoding="utf-8")
+    camera_dds_lib = (camera_rt / "src" / "camera_dds.rs").read_text(encoding="utf-8")
+    camera_cargo = (camera_rt / "Cargo.toml").read_text(encoding="utf-8")
     build_script = (_REPO_ROOT / "scripts" / "build" / "build_camera_dds.sh").read_text(encoding="utf-8")
     runner = (_REPO_ROOT / "scripts" / "deploy" / "thunder" / "run_camera_dds.sh").read_text(encoding="utf-8")
 
-    assert "add_executable(lingtu_camera_dds" in camera_cmake
-    assert "lingtu_zenoh_contracts" in camera_cmake
-    assert "--target lingtu_camera_dds" in build_script
-    assert "--parallel" in build_script
+    assert 'name = "lingtu_camera_dds"' in camera_cargo
+    assert "lingtu_zenoh_bus" in camera_cargo
+    assert "-p lingtu_camera_rt --bin lingtu_camera_dds" in build_script
     assert "native camera DDS publisher is missing" in build_script
     assert "LINGTU_CAMERA_DDS_BIN" in runner
     assert "ERROR: native camera DDS publisher is missing" in runner
 
-    assert "lingtu::zenoh_bus::Publisher<" in camera_dds_source
-    for writer in ("color_writer_", "depth_writer_", "info_writer_"):
-        assert writer in camera_dds_source
+    assert "TypedPublisher<msg::Image>" in camera_dds_bin
+    assert "TypedPublisher<msg::CameraInfo>" in camera_dds_bin
+    for writer in ("color_writer", "depth_writer", "info_writer"):
+        assert writer in camera_dds_bin
 
-    for topic in ("kCameraColor", "kCameraDepth", "kCameraInfo"):
-        assert topic in camera_dds_source
+    for topic in ("topics::CAMERA_COLOR", "topics::CAMERA_DEPTH", "topics::CAMERA_INFO"):
+        assert topic in camera_dds_lib
 
-    for msg_type in ("lingtu::msg::Image", "lingtu::msg::CameraInfo"):
-        assert msg_type in camera_dds_source
+    assert "depth_scale: header.depth_scale_m" in camera_dds_lib
+    assert "last_info_header" in camera_dds_bin
+    assert "next_info_publish_s" in camera_dds_bin
+    assert "info_header.timestamp_s = now_s" in camera_dds_bin
 
-    assert "msg.depth_scale = header.depth_scale_m" in camera_dds_source
-    assert "last_info_header" in camera_dds_source
-    assert "next_info_publish_s" in camera_dds_source
-    assert "info_header.timestamp_s = now_s" in camera_dds_source
-
+    assert "publish_in_place(" in camera_dds_bin
     for write_call in (
-        "color_writer_.publish(msg)",
-        "depth_writer_.publish(msg)",
-        "info_writer_.publish(msg)",
+        "write_image_zero_copy(",
+        "self.color_writer.as_ref()",
+        "self.depth_writer.as_ref()",
+        "self.info_writer.publish(msg)",
     ):
-        assert write_call in camera_dds_source
+        assert write_call in camera_dds_bin
 
 
 def test_camera_dds_uses_one_absolute_deadline_for_each_complete_record() -> None:
-    camera_dds_source = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera_dds.cpp").read_text(
-        encoding="utf-8"
-    )
+    camera_rt = _REPO_ROOT / "src" / "kernels" / "media" / "camera_rt"
+    camera_dds_bin = (camera_rt / "src" / "bin" / "lingtu_camera_dds.rs").read_text(encoding="utf-8")
+    camera_dds_lib = (camera_rt / "src" / "camera_dds.rs").read_text(encoding="utf-8")
+    record_source = (camera_rt / "src" / "record.rs").read_text(encoding="utf-8")
+    rust_tests = (camera_rt / "src" / "tests.rs").read_text(encoding="utf-8")
 
-    contract_source = (
-        _REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera_record.hpp"
-    ).read_text(encoding="utf-8")
-    deadline_test = (
-        _REPO_ROOT
-        / "tests"
-        / "drivers"
-        / "cpp"
-        / "camera"
-        / "native"
-        / "test_camera_record_deadline.cpp"
-    ).read_text(encoding="utf-8")
-
-    assert "camera_record::RecordDeadline deadline" in camera_dds_source
-    assert "camera_record::readExactUntil(" in camera_dds_source
-    assert "remainingRecordTimeoutMs(deadline)" in contract_source
-    assert "testTrickleBytesCannotExtendRecordDeadline" in deadline_test
-    assert "std::this_thread::sleep_for(std::chrono::milliseconds(20))" in deadline_test
-    assert "record::makeRecordDeadline(75)" in deadline_test
-    assert "non-record camera capture bytes" in camera_dds_source
-    assert "camera_record::makeRecordDeadline(cfg.capture_stale_timeout_ms)" in camera_dds_source
-    assert "capture.readHeader(header, record_deadline)" in camera_dds_source
-    assert "capture.readExact(payload.data(), payload.size(), record_deadline)" in camera_dds_source
-    assert "capture.readHeader(header, cfg.capture_stale_timeout_ms)" not in camera_dds_source
-    assert "camera record exceeded absolute read deadline" in camera_dds_source
-    assert "camera_record::kMinRecordTimeoutMs" in camera_dds_source
-    assert "camera_record::kMaxRecordTimeoutMs" in camera_dds_source
-    assert "--capture-stale-timeout-ms must be between" in camera_dds_source
+    assert "make_deadline(cfg.capture_stale_timeout_ms)" in camera_dds_bin
+    assert "read_exact_until(" in camera_dds_bin
+    assert "remaining_timeout_ms" in record_source
+    assert "fn record_deadline_bounds()" in rust_tests
+    assert "read_exact_until(" in rust_tests
+    assert "make_deadline(55)" in rust_tests
+    assert "non-record camera capture bytes" in camera_dds_bin
+    assert "capture.read_header(record_deadline)" in camera_dds_bin
+    assert "capture.read_exact(&mut payload, record_deadline)" in camera_dds_bin
+    assert "camera record exceeded absolute read deadline" in camera_dds_bin
+    assert "MIN_TIMEOUT_MS" in camera_dds_lib
+    assert "MAX_TIMEOUT_MS" in camera_dds_lib
+    assert "--capture-stale-timeout-ms must be between" in camera_dds_lib
 
 
 def test_camera_record_validation_precedes_allocation_publish_and_counting() -> None:
     native = _REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native"
-    camera_dds_source = (native / "camera_dds.cpp").read_text(encoding="utf-8")
+    camera_rt = _REPO_ROOT / "src" / "kernels" / "media" / "camera_rt"
+    camera_dds_bin = (camera_rt / "src" / "bin" / "lingtu_camera_dds.rs").read_text(encoding="utf-8")
+    record_source = (camera_rt / "src" / "record.rs").read_text(encoding="utf-8")
     capture_source = (native / "capture_process.cpp").read_text(encoding="utf-8")
-    contract_source = (native / "camera_record.hpp").read_text(encoding="utf-8")
-
-    validation = camera_dds_source.index("validateHeader(header);")
-    intrinsics_gate = camera_dds_source.index("validateRecordSequence(header, has_info)")
-    allocation = camera_dds_source.index("payload.resize(header.payload_size)")
-    assert validation < intrinsics_gate < allocation
-    assert intrinsics_gate < camera_dds_source.index("color_shm.publish")
-    assert intrinsics_gate < camera_dds_source.index("records += 1")
-    assert "validateRecordHeader(header)" in camera_dds_source
     writer_source = (native / "record_writer.hpp").read_text(encoding="utf-8")
+
+    validation = camera_dds_bin.index("validate_header(&header)")
+    intrinsics_gate = camera_dds_bin.index("validate_sequence(&header, last_info_header.is_some())")
+    allocation = camera_dds_bin.index("payload.resize(header.payload_size as usize, 0)")
+    assert validation < intrinsics_gate < allocation
+    assert intrinsics_gate < camera_dds_bin.index("color_shm.publish")
+    assert intrinsics_gate < camera_dds_bin.index("records += 1")
     header_validation = writer_source.index("validateRecordHeader(header)")
     payload_validation = writer_source.index("validateRecordPayloadPointer(header, payload)")
     header_write = writer_source.index("output_.write(reinterpret_cast<const char*>(&header)")
@@ -345,7 +321,6 @@ def test_camera_record_validation_precedes_allocation_publish_and_counting() -> 
     assert "normalizeDepthSampleMillimeters(" in capture_source
     assert 'throw std::runtime_error("camera_record_output_failed")' in writer_source
     assert "output.write(header, payload)" in capture_source
-    assert "timestamp_s > 0.0 ? timestamp_s : nowSeconds()" not in camera_dds_source
     for token in (
         "kUnsupportedKind",
         "kInvalidDimensions",
@@ -357,7 +332,19 @@ def test_camera_record_validation_precedes_allocation_publish_and_counting() -> 
         "kWireByteOrder",
         "offsetof(RecordHeader, payload_size) == 72",
     ):
-        assert token in contract_source
+        assert token in writer_source
+    for token in (
+        "UnsupportedKind",
+        "InvalidDimensions",
+        "InvalidColorFormat",
+        "InvalidColorChannels",
+        "InvalidDepthFormat",
+        "InvalidDepthChannels",
+        "PayloadSizeMismatch",
+        "WIRE_BYTE_ORDER",
+        "payload_size: u32_at(72)",
+    ):
+        assert token in record_source
 
 
 def test_orbbec_connect_options_are_exposed_to_native_process() -> None:
@@ -403,15 +390,15 @@ def test_orbbec_capture_fails_fast_when_no_frames() -> None:
     capture_source = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "capture_process.cpp").read_text(
         encoding="utf-8"
     )
-    camera_dds_source = (_REPO_ROOT / "src" / "drivers" / "real" / "camera" / "native" / "camera_dds.cpp").read_text(
-        encoding="utf-8"
-    )
+    camera_dds_bin = (
+        _REPO_ROOT / "src" / "kernels" / "media" / "camera_rt" / "src" / "bin" / "lingtu_camera_dds.rs"
+    ).read_text(encoding="utf-8")
     runner = (_REPO_ROOT / "scripts" / "deploy" / "thunder" / "run_camera_dds.sh").read_text(encoding="utf-8")
     service = (_REPO_ROOT / "scripts" / "deploy" / "thunder" / "lt-camera.service").read_text(encoding="utf-8")
 
     assert "startup_frame_timeout_ms" in capture_source
     assert "no valid Orbbec frames before startup timeout" in capture_source
-    assert "camera capture ended before publishing the next record" in camera_dds_source
+    assert "camera capture ended before publishing the next record" in camera_dds_bin
     assert "LINGTU_CAMERA_STARTUP_FRAME_TIMEOUT_MS" in runner
     assert "EnvironmentFile=-/run/lingtu/session.env" in service
 
@@ -425,3 +412,15 @@ def test_orbbec_module_uses_device_inventory_and_robot_mount_config() -> None:
     assert module._connect_timeout_ms == 10000
     assert module._rotate == 0
     assert module._frame_id == "camera_link"
+
+
+# Orbbec native capture enables hardware D2C alignment with software Align fallback.
+def test_orbbec_enables_d2c_align() -> None:
+    sdk_source = (
+        _REPO_ROOT / "src" / "drivers" / "real" / "camera" / "impl" / "orbbec" / "camera.cpp"
+    ).read_text(encoding="utf-8")
+
+    assert "ALIGN_D2C_HW_MODE" in sdk_source
+    assert "getD2CDepthProfileList(" in sdk_source
+    assert "setAlignMode(" in sdk_source
+    assert "ob::Align>(OB_STREAM_COLOR)" in sdk_source

@@ -82,7 +82,7 @@ def _read_video_status_sync(gw: Any) -> dict[str, Any]:
                     }
             except Exception:
                 return {"backend": "native", "source_reason": "video_status_read_failed"}
-    return {"backend": "go2rtc", "available": True}
+    return {"backend": "native", "source_reason": "video_status_unavailable", "whep_available": None}
 
 
 def _maps_snapshot(gw: Any) -> dict[str, Any]:
@@ -295,26 +295,6 @@ class GatewayZenohBridge:
             return {"ok": True, "status_code": 200, "data": diag}
         if action == "maps":
             return {"ok": True, "status_code": 200, "data": _maps_snapshot(gw)}
-        if action == "places_resolve":
-            from gateway.maps.places import _MapdPlacePort, _serialize_resolution
-            from memory.spatial.places import PlaceCatalog, PlaceCatalogError
-
-            query = str(body.get("q") or body.get("query") or "").strip()
-            if not query:
-                return {"ok": False, "status_code": 400, "error": "query_required", "message": "q is required"}
-            try:
-                resolution = PlaceCatalog(_MapdPlacePort(gw)).resolve(
-                    query,
-                    map_id=(str(body["map"]).strip() if body.get("map") else None),
-                    building_id=(str(body["building"]).strip() if body.get("building") else None),
-                    floor_id=(str(body["floor"]).strip() if body.get("floor") else None),
-                    kind=(str(body["kind"]).strip() if body.get("kind") else None),
-                )
-            except PlaceCatalogError as exc:
-                return {"ok": False, "status_code": 400, "error": "invalid_place_query", "message": str(exc)}
-            except (TypeError, RuntimeError) as exc:
-                return {"ok": False, "status_code": 503, "error": "place_catalog_unavailable", "message": str(exc)}
-            return {"ok": True, "status_code": 200, "data": _serialize_resolution(resolution)}
         if action == "instruction":
             from gateway.schemas import InstructionRequest
             from gateway.services import instructions
@@ -341,45 +321,43 @@ class GatewayZenohBridge:
             self.notify_state_changed()
             return {"ok": 200 <= status_code < 300, "status_code": status_code, "data": data}
         if action == "mode_get":
-            from gateway.routes.mode import ensure_mode_controller
+            from gateway.routes.mode import mode_status_payload
 
-            controller = ensure_mode_controller(gw)
-            commands_available = getattr(controller, "commands_available", None)
-            available = bool(commands_available()) if callable(commands_available) else True
-            data = {"available": available, **controller.current_mode().to_dict()}
-            return {"ok": True, "status_code": 200, "data": data}
+            return {"ok": True, "status_code": 200, "data": mode_status_payload(gw)}
         if action == "mode_switch":
-            from gateway.routes.mode import ensure_mode_controller
-            from lingtu.mode_controller import ModeSwitchError
+            from gateway.routes.mode import execute_mode_switch
 
-            mode = str(body.get("mode") or "").strip()
-            if not mode:
-                return {"ok": False, "status_code": 400, "error": "mode_required", "message": "mode field is required"}
-            controller = ensure_mode_controller(gw)
-            try:
-                state = controller.switch_mode(
-                    mode,
-                    map_name=body.get("map_name") if body.get("map_name") is not None else body.get("map"),
-                    initial_pose=body.get("initial_pose"),
-                    teleop_avoid=body.get("teleop_avoid"),
-                    reset_map=bool(body.get("reset_map", False)),
-                    reason=str(body.get("reason") or "zenoh_switch"),
-                )
-            except ModeSwitchError as exc:
-                return {"ok": False, "status_code": exc.status_code, "data": exc.to_dict()}
-            self.notify_state_changed()
-            return {"ok": True, "status_code": 200, "data": {"ok": True, **state.to_dict()}}
+            client_id = str(body.get("client_id") or body.get("operator_id") or "zenoh").strip() or "zenoh"
+            status_code, data = execute_mode_switch(
+                gw,
+                body,
+                client_id=client_id,
+                default_reason="zenoh_switch",
+            )
+            ok = 200 <= status_code < 300
+            if ok:
+                self.notify_state_changed()
+                return {"ok": True, "status_code": status_code, "data": data}
+            resp: dict[str, Any] = {"ok": False, "status_code": status_code, "data": data}
+            if data.get("error"):
+                resp["error"] = data["error"]
+            if data.get("message"):
+                resp["message"] = data["message"]
+            return resp
         if action == "mode_stop":
-            from gateway.routes.mode import ensure_mode_controller
-            from lingtu.mode_controller import ModeSwitchError
+            from gateway.routes.mode import execute_mode_stop
 
-            controller = ensure_mode_controller(gw)
-            try:
-                state = controller.stop_to_standby(reason=str(body.get("reason") or "zenoh_stop"))
-            except ModeSwitchError as exc:
-                return {"ok": False, "status_code": exc.status_code, "data": exc.to_dict()}
-            self.notify_state_changed()
-            return {"ok": True, "status_code": 200, "data": {"ok": True, **state.to_dict()}}
+            status_code, data = execute_mode_stop(gw, reason=str(body.get("reason") or "zenoh_stop"))
+            ok = 200 <= status_code < 300
+            if ok:
+                self.notify_state_changed()
+                return {"ok": True, "status_code": status_code, "data": data}
+            resp = {"ok": False, "status_code": status_code, "data": data}
+            if data.get("error"):
+                resp["error"] = data["error"]
+            if data.get("message"):
+                resp["message"] = data["message"]
+            return resp
         return {
             "ok": False,
             "status_code": 404,

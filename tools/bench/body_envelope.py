@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.bench.body_model import BodyModel
 
-URDF = ROOT / 'web/public/assets/robots/go2/urdf/go2_mid360_flatpack.urdf'
+URDF = ROOT / 'tools/assets/robots/go2/urdf/go2_mid360_flatpack.urdf'
 LABELS = {'circle': 'XYZ: all-heading circle', 'twin': 'XY + yaw: twin cylinders',
           'urdf': 'XY + yaw: URDF collision'}
 

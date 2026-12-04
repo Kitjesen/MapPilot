@@ -425,6 +425,7 @@ class NativeTeleopSession:
         self._opened = False
         self._owns_native_authority = False
         self._claim_before_move = True
+        self._takeover_claim = False
         self._last_native_activity_s = 0.0
 
     def open(
@@ -449,6 +450,7 @@ class NativeTeleopSession:
             self._gw._web_teleop_displace_cb = on_displace
             self._gw._web_teleop_session = self
         self._opened = True
+        self._takeover_claim = bool(takeover)
         if displaced_session is not None and displaced_session is not self:
             try:
                 displaced_session.release_for_takeover()
@@ -612,18 +614,20 @@ class NativeTeleopSession:
         last_reason = "claim_failed"
         for _ in range(3):
             sequence = self._next_sequence()
+            claim_kind = "takeover" if self._takeover_claim else "claim"
             receipt = self._gw._teleop_claim(
                 source_id=self._source_id,
                 source_epoch=self._source_epoch,
                 sequence=sequence,
                 lease_ttl_ms=NATIVE_TELEOP_LEASE_TTL_MS,
-                request_id=f"{self._source_id}:claim:{sequence}",
+                request_id=f"{self._source_id}:{claim_kind}:{sequence}",
             )
             if isinstance(receipt, OperatorMotionReceipt) and receipt.source_accepted:
                 if callable(publisher_resume):
                     publisher_resume()
                 self._owns_native_authority = True
                 self._claim_before_move = False
+                self._takeover_claim = False
                 self._last_native_activity_s = time.monotonic()
                 return TeleopSessionResult(True, "claimed")
             last_reason = receipt.reason if isinstance(receipt, OperatorMotionReceipt) else "claim_failed"

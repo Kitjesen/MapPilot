@@ -556,5 +556,410 @@ def test_nav_switch_releases_hold_async(tmp_path):
     assert len(resumed) == 2
 
 
+# Same-mode switch re-configures navd without resetting SLAM when navd restarted into standby.
+def test_same_mode_resyncs_restarted_navd(tmp_path):
+    import json
+    import time
+
+    nav_status = tmp_path / "nav_status.json"
+    nav = _FakeNavCommands()
+    act = _FakeMapActivator()
+    controller = RuntimeModeController(
+        env="real",
+        profile="semantic",
+        nav_commands=nav,
+        map_activator=act,
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+        },
+    )
+    controller.switch_mode("nav", map_name="office")
+    nav.calls.clear()
+    act.calls.clear()
+
+    # Simulate lt-nav restart: navd reverted to teleop_avoid with empty map_path.
+    nav_status.write_text(
+        json.dumps({
+            "control_mode": "teleop_avoid",
+            "map_path": "",
+            "map_id": "office",
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    resynced = controller.switch_mode("nav", map_name="office", reason="resync_check")
+    assert resynced.mode == "nav"
+    assert resynced.map_name == "office"
+    assert act.calls == []
+    assert not any(name == "slam_command" for name, _ in nav.calls)
+    cfg_calls = [args for name, args in nav.calls if name == "configure_mode"]
+    assert len(cfg_calls) == 1
+    assert cfg_calls[0]["control_mode"] == int(NavigationControlMode.AUTONOMY)
+    assert cfg_calls[0]["map_path"].endswith("/office/map.pcd")
+
+
+# Re-selecting nav or map reconfigures slamd and navd when lt-slam restarted into odometry.
+def test_same_mode_resyncs_restarted_slam(tmp_path):
+    import json
+    import time
+
+    slam_status = tmp_path / "slam_status.json"
+    nav_status = tmp_path / "nav_status.json"
+    nav = _FakeNavCommands()
+    act = _FakeMapActivator()
+    controller = RuntimeModeController(
+        env="real",
+        profile="semantic",
+        nav_commands=nav,
+        map_activator=act,
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+        },
+    )
+    controller.switch_mode("nav", map_name="office")
+    nav.calls.clear()
+    act.calls.clear()
+
+    # navd looks in sync on office, while lt-slam restarted into odometry without map_loaded.
+    now = time.time()
+    nav_status.write_text(
+        json.dumps({
+            "control_mode": "autonomy",
+            "map_path": "/var/lib/lingtu/maps/office/map.pcd",
+            "map_id": "office",
+            "stamp_s": now,
+        }),
+        encoding="utf-8",
+    )
+    slam_status.write_text(
+        json.dumps({
+            "alive": True,
+            "mode": "odometry",
+            "map_loaded": False,
+            "snapshot_written_at_s": now,
+        }),
+        encoding="utf-8",
+    )
+    recovered = controller.switch_mode("nav", map_name="office", reason="slam_recover")
+    assert recovered.mode == "nav"
+    assert recovered.map_name == "office"
+    assert act.calls == [("stage", "office")]
+    slam_calls = [args for name, args in nav.calls if name == "slam_command"]
+    assert len(slam_calls) == 1
+    assert slam_calls[0]["action"] == "start-localization"
+    assert any(name == "configure_mode" for name, _ in nav.calls)
+
+    # Also recover map mode when lt-slam restarted into odometry (must not no-op or skip SLAM).
+    controller.switch_mode("map")
+    nav.calls.clear()
+    act.calls.clear()
+    now = time.time()
+    nav_status.write_text(
+        json.dumps({"control_mode": "teleop_avoid", "map_path": "", "map_id": "", "stamp_s": now}),
+        encoding="utf-8",
+    )
+    slam_status.write_text(
+        json.dumps({"alive": True, "mode": "odometry", "map_loaded": False, "snapshot_written_at_s": now}),
+        encoding="utf-8",
+    )
+    recovered_map = controller.switch_mode("map", reason="slam_map_recover")
+    assert recovered_map.mode == "map"
+    assert act.calls == [("clear", None)]
+    slam_calls = [args for name, args in nav.calls if name == "slam_command"]
+    assert len(slam_calls) == 1
+    assert slam_calls[0]["action"] == "start-mapping"
+
+
+# Non-explore switches and stop_to_standby must stop active native explore even if controller mode drifted.
+def test_switch_stops_active_native_explore(tmp_path):
+    import json
+    import time
+
+    explore_status = tmp_path / "explore_status.json"
+
+    class _ExploreNav(_FakeNavCommands):
+        def stop_exploration(self, run_id: str, session_id: str, *, reason: str = "stop") -> dict[str, Any]:
+            self.calls.append(("stop_exploration", {"run_id": run_id, "session_id": session_id, "reason": reason}))
+            return {"accepted": True, "reason": "ok"}
+
+    # 1. With explore_stop callback, leaving nav stops active native exploration first.
+    hook_calls: list[str] = []
+    nav1 = _ExploreNav()
+    ctrl1 = RuntimeModeController(
+        env="real",
+        profile="standard",
+        initial_mode="nav",
+        initial_map_name="office",
+        nav_commands=nav1,
+        map_activator=_FakeMapActivator(),
+        explore_stop=hook_calls.append,
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_EXPLORE_STATUS_FILE": str(explore_status),
+        },
+    )
+    explore_status.write_text(
+        json.dumps({
+            "active": True,
+            "state": "executing",
+            "exploration_run_id": "run-1",
+            "product_session_id": "persistent",
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    ctrl1.stop_to_standby(reason="operator_stop")
+    assert hook_calls == ["operator_stop"]
+
+    # 2. Standalone without explore_stop callback: even in teleop_avoid, stop_to_standby stops active explorer.
+    nav2 = _ExploreNav()
+    ctrl2 = RuntimeModeController(
+        env="real",
+        profile="standard",
+        initial_mode="teleop_avoid",
+        nav_commands=nav2,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_EXPLORE_STATUS_FILE": str(explore_status),
+        },
+    )
+    explore_status.write_text(
+        json.dumps({
+            "active": True,
+            "state": "planning",
+            "exploration_run_id": "run-7",
+            "product_session_id": "persistent",
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    ctrl2.stop_to_standby(reason="operator_stop")
+    assert nav2.calls[0] == (
+        "stop_exploration",
+        {"run_id": "run-7", "session_id": "persistent", "reason": "operator_stop"},
+    )
+    assert nav2.calls[1] == ("stop_motion", {"reason": "mode_switch:teleop_avoid"})
+
+    # 3. Stale explore status is ignored and same-mode standby stays a no-op.
+    nav2.calls.clear()
+    explore_status.write_text(
+        json.dumps({
+            "active": True,
+            "state": "planning",
+            "exploration_run_id": "run-old",
+            "product_session_id": "persistent",
+            "stamp_s": time.time() - 60.0,
+        }),
+        encoding="utf-8",
+    )
+    ctrl2.stop_to_standby(reason="operator_stop")
+    assert nav2.calls == []
+
+
+# Failed or timed-out relocalization keeps navd HELD and surfaces explicit error state.
+def test_reloc_fail_timeout_keep_hold(tmp_path, monkeypatch):
+    import json
+    import time
+    import lingtu.mode_controller as mc
+
+    monkeypatch.setattr(mc, "_RELOC_HOLD_TIMEOUT_S", 0.35)
+    monkeypatch.setattr(mc, "_RELOC_POLL_INTERVAL_S", 0.03)
+    monkeypatch.setattr(mc, "_RELOC_SETTLE_DELAY_S", 0.03)
+
+    slam_status = tmp_path / "slam_status.json"
+    slam_status.write_text(
+        json.dumps({"mode": "odometry", "map_loaded": False, "relocalization_state": "idle"}),
+        encoding="utf-8",
+    )
+    resumed: list[str] = []
+
+    class _HoldAwareNav(_FakeNavCommands):
+        def resume_autonomy_with_receipt(self, reason: str = "resume") -> dict[str, Any]:
+            resumed.append(reason)
+            return {"accepted": True, "reason": "autonomy_resume_ready"}
+
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=_HoldAwareNav(),
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+        },
+    )
+
+    # 1. relocalization_state="failed" must NOT release hold and must expose relocalization_failed.
+    state = controller.switch_mode("nav", map_name="office")
+    assert state.relocalization_pending is True
+    slam_status.write_text(
+        json.dumps({
+            "mode": "localization",
+            "map_loaded": True,
+            "relocalization_state": "failed",
+            "last_relocalization_message": "icp_diverged",
+            "stamp_s": 10.0,
+        }),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 1.5
+    while controller.current_mode().last_error is None and time.monotonic() < deadline:
+        time.sleep(0.03)
+    failed_state = controller.current_mode()
+    assert failed_state.relocalization_pending is True
+    assert failed_state.last_error == "relocalization_failed: icp_diverged"
+    assert len(resumed) == 1
+
+    # 2. Relocalization timeout keeps hold and records relocalization_timeout.
+    resumed.clear()
+    slam_status.write_text(
+        json.dumps({"mode": "odometry", "map_loaded": False, "relocalization_state": "running"}),
+        encoding="utf-8",
+    )
+    controller.switch_mode("teleop_avoid")
+    resumed.clear()
+    controller.switch_mode("nav", map_name="office")
+    deadline = time.monotonic() + 1.5
+    while controller.current_mode().last_error is None and time.monotonic() < deadline:
+        time.sleep(0.03)
+    timeout_state = controller.current_mode()
+    assert timeout_state.relocalization_pending is True
+    assert timeout_state.last_error == "relocalization_timeout"
+    assert len(resumed) == 1
+
+    # 3. Manual relocalization success releases navd hold and clears timeout error.
+    released = controller.notify_relocalization_succeeded(reason="manual_relocalize:global")
+    assert released.relocalization_pending is False
+    assert released.last_error is None
+    assert resumed[-1] == "manual_relocalize:global"
+    assert len(resumed) == 2
+
+
+# Incomplete standby fallback preserves error state instead of writing clean teleop_avoid.
+def test_fallback_failure_keeps_error():
+    nav = _FakeNavCommands(fail_configure_mode="navd_down")
+    controller, _, _ = _make_controller(nav=nav)
+
+    # Switch to map first so current mode is not teleop_avoid.
+    nav.fail_configure_mode = None
+    controller.switch_mode("map")
+    assert controller.current_mode().mode == "map"
+
+    # Now fail configure_mode on switch AND during fallback.
+    nav.fail_configure_mode = "navd_down"
+    with pytest.raises(ModeSwitchError):
+        controller.switch_mode("nav", map_name="office")
+
+    state = controller.current_mode()
+    assert state.mode == "map"
+    assert state.switching is False
+    assert state.last_error is not None
+    assert "standby fallback incomplete" in state.last_error
+
+    # Once navd recovers, retrying the same mode reconfigures daemons instead of no-oping.
+    nav.fail_configure_mode = None
+    nav.calls.clear()
+    recovered = controller.switch_mode("map")
+    assert recovered.mode == "map"
+    assert recovered.last_error is None
+    assert any(name == "configure_mode" for name, _ in nav.calls)
+
+
+# Configured nav status path that is missing or stale must not false-positive as in sync.
+def test_nav_sync_rejects_missing_stale(tmp_path):
+    import json
+    import time
+
+    nav_status = tmp_path / "nav_status.json"
+    nav = _FakeNavCommands()
+    controller = RuntimeModeController(
+        env="real",
+        profile="standard",
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+        },
+    )
+
+    # Missing file on explicit status path triggers resync instead of no-op.
+    controller.switch_mode("teleop_avoid")
+    assert len([c for c in nav.calls if c[0] == "configure_mode"]) == 1
+
+    # Stale file also triggers resync.
+    nav.calls.clear()
+    nav_status.write_text(
+        json.dumps({"control_mode": "teleop_avoid", "stamp_s": time.time() - 30.0}),
+        encoding="utf-8",
+    )
+    controller.switch_mode("teleop_avoid")
+    assert len([c for c in nav.calls if c[0] == "configure_mode"]) == 1
+
+    # Fresh matching file stays a no-op.
+    nav.calls.clear()
+    nav_status.write_text(
+        json.dumps({"control_mode": "teleop_avoid", "stamp_s": time.time()}),
+        encoding="utf-8",
+    )
+    controller.switch_mode("teleop_avoid")
+    assert nav.calls == []
+
+
+# Switching teleop <-> teleop_avoid confirms zero-speed stop and toggles navd without resetting mapd/slamd.
+def test_teleop_avoid_toggle_in_place():
+    controller, nav, act = _make_controller()
+
+    s_raw = controller.switch_mode("teleop", reason="operator_switch")
+    assert s_raw.mode == "teleop"
+    assert s_raw.teleop_avoid is False
+    assert act.calls == []
+    assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
+    assert nav.calls[1][1]["control_mode"] == int(NavigationControlMode.TELEOP)
+
+    nav.calls.clear()
+    s_avoid = controller.switch_mode("teleop_avoid", reason="operator_switch")
+    assert s_avoid.mode == "teleop_avoid"
+    assert s_avoid.teleop_avoid is True
+    assert act.calls == []
+    assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
+    assert nav.calls[1][1]["control_mode"] == int(NavigationControlMode.TELEOP_AVOID)
+
+    # Explicit stop_to_standby from teleop also confirms zero-speed stop without redundant map/slam reset.
+    controller.switch_mode("teleop", reason="operator_switch")
+    nav.calls.clear()
+    s_stop = controller.stop_to_standby(reason="operator_stop")
+    assert s_stop.mode == "teleop_avoid"
+    assert act.calls == []
+    assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
+
+
+# Entering nav with a saved map prewarms navd before waiting on slamd map loading.
+def test_nav_switch_prewarms_before_slam():
+    class _PrewarmNav(_FakeNavCommands):
+        def prewarm_map(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("prewarm_map", dict(kwargs)))
+            return {"accepted": True, "reason": "prewarm_scheduled"}
+
+    nav = _PrewarmNav()
+    controller, _, _ = _make_controller(nav=nav)
+    controller.switch_mode("nav", map_name="office")
+    names = [name for name, _ in nav.calls]
+    assert names.index("prewarm_map") < names.index("slam_command")
+    assert names.index("slam_command") < names.index("configure_mode")
+
+
+
+
 
 

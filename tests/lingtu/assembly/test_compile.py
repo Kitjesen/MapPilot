@@ -85,12 +85,12 @@ def test_thunder_real_and_sim_share_twin_cylinder_geometry() -> None:
     assert "LINGTU_CONFIG_PATH" not in plan.native_process_environment
     assert RunPlan.from_dict(plan.as_dict()).native_process_environment == plan.native_process_environment
     real_plan = compile_run_plan("nav", "real", robot="doso/thunder_v4", local_planner="scan")
-    for current in (plan, real_plan):
+    for current, radius, offset in ((plan, 0.32, 0.23), (real_plan, 0.31, 0.17)):
         environment = current.native_process_environment
         assert "LINGTU_NAV_BODY_FILE" not in environment
-        assert float(environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"]) == .32
-        assert float(environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"]) == .23
-        assert float(environment["LINGTU_MAPD_INFLATION_RADIUS_M"]) == .32
+        assert float(environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"]) == radius
+        assert float(environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"]) == offset
+        assert float(environment["LINGTU_MAPD_INFLATION_RADIUS_M"]) == radius
         assert float(environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_UP_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_DOWN_M"]) == .35
@@ -2131,7 +2131,7 @@ def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"] == "0.23"
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"] == "0.05"
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M"] == "0.35"
-    assert plan.native_process_environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.39"
+    assert plan.native_process_environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.435"
     assert plan.native_process_environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.1"
     expected_processes = [
         *(["camera_publisher"] if product in {"inspection", "tracking"} else []),

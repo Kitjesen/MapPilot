@@ -416,5 +416,5 @@ def test_deployment_contract_uses_two_least_privilege_environment_files() -> Non
         '"${gateway_temp}" "${gateway_target}" "${gateway_exists}"'
     )
     assert map_install < gateway_install
-    assert "scripts/lingtu switch <product> --robot <vendor/model> --env real" in script
+    assert "scripts/lingtu up --profile standard --robot <vendor/model> --env real" in script
     assert "svc restart" not in script

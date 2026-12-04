@@ -299,8 +299,10 @@ test('missing height or unfinished heading does not schedule an automatic previe
       pendingGoal: { x: 1, y: 2, z: height },
       previewCurrent: false,
       goalSendPending: false,
+      goalPreviewError: null,
       goalHeadingEditing,
       goalYaw,
+      isMappingWorkspace: false,
       isMappingSession: false,
       isExplorationSession: false,
       observe: false,
@@ -686,7 +688,7 @@ test('mapping workspace cannot select navigation targets or plan navigation prev
   const effect = effectNode as ts.CallExpression
   const run = evaluate(effect.arguments[0], {
     isMappingWorkspace: true, isMappingSession: false, isExplorationSession: false, observe: false,
-    pendingGoal: { x: 1, y: 2, z: .435 }, previewCurrent: false, goalSendPending: false,
+    pendingGoal: { x: 1, y: 2, z: .435 }, previewCurrent: false, goalSendPending: false, goalPreviewError: null,
     goalHeadingEditing: false, goalYaw: 0, navigationSelectionMode: 'single',
     window: { setTimeout: () => assert.fail('mapping workspace cannot schedule navigation preview') },
     handlePendingGoal: () => assert.fail('mapping workspace cannot preview a goal'),

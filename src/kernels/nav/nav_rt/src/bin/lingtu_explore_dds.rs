@@ -375,6 +375,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut map_odom_recv_s = -1.0_f64;
     let mut robot: Option<(LtExplorePose2D, f64)> = None;
     let mut snapshot: Option<ExplorationSnapshot> = None;
+    let mut snapshot_recv_s = -1.0_f64;
     let mut pending: Option<PendingGoal> = None;
     let mut pending_seg: Option<PendingSegment> = None;
     let mut seg_barrier: Option<SegmentReplanBarrier> = None;
@@ -457,6 +458,8 @@ fn run(mut cfg: Config) -> Result<(), String> {
         let loop_start = Instant::now();
         let now_s = now_unix_s();
         let cmd_s = started_mono.elapsed().as_secs_f64();
+        // Positive monotonic clock for stream freshness (immune to NTP wall-clock steps).
+        let mono_s = cmd_s + 1.0;
 
         outbox.flush(32, |ev| run_event_pub.publish(ev).is_ok());
 
@@ -470,13 +473,13 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 counters.tf_messages += 1;
                 if let Some(t) = extract_map_odom_tf(&tf) {
                     map_odom = Some(t);
-                    map_odom_recv_s = now_s;
+                    map_odom_recv_s = mono_s;
                 }
             }
         }
         while let Ok(Some((odom, _))) = odom_sub.take() {
             counters.odometry_messages += 1;
-            match map_pose_from_odometry(&odom, map_odom, map_odom_recv_s, now_s, &cfg.input_gate) {
+            match map_pose_from_odometry(&odom, mono_s, map_odom, map_odom_recv_s, mono_s, &cfg.input_gate) {
                 Ok(p) => robot = Some(p),
                 Err(r) => {
                     counters.odometry_rejected += 1;
@@ -487,12 +490,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
         while let Ok(Some((raw_snap, _))) = snap_sub.take() {
             counters.snapshot_messages += 1;
             let parsed = match parse_exploration_snapshot(&raw_snap, &cfg.input_gate) {
-                Ok(s) if stamp_fresh(s.stamp_s, now_s, cfg.input_gate.snapshot_max_age_s, cfg.input_gate.future_tolerance_s) => s,
-                Ok(_) => {
-                    counters.snapshot_rejected += 1;
-                    last_reason = "snapshot_stale".into();
-                    continue;
-                }
+                Ok(s) => s,
                 Err(r) => {
                     counters.snapshot_rejected += 1;
                     last_reason = r.into();
@@ -556,13 +554,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 }
             }
             snapshot = Some(parsed);
+            snapshot_recv_s = mono_s;
         }
 
-        let robot_fresh = robot.map_or(false, |(_, st)| {
-            stamp_fresh(st, now_s, cfg.input_gate.odometry_max_age_s, cfg.input_gate.future_tolerance_s)
+        let robot_fresh = robot.is_some_and(|(_, recv_s)| {
+            stamp_fresh(recv_s, mono_s, cfg.input_gate.odometry_max_age_s, cfg.input_gate.future_tolerance_s)
         });
-        let snapshot_route_bound = snapshot.as_ref().map_or(false, |s| {
-            stamp_fresh(s.stamp_s, now_s, cfg.input_gate.snapshot_max_age_s, cfg.input_gate.future_tolerance_s)
+        let snapshot_route_bound = snapshot.as_ref().is_some_and(|s| {
+            stamp_fresh(snapshot_recv_s, mono_s, cfg.input_gate.snapshot_max_age_s, cfg.input_gate.future_tolerance_s)
                 && canonical_snapshot_binding(
                     cfg.route,
                     &cfg.product_session_id,
@@ -575,7 +574,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 )
         });
 
-        if directed.expire(now_s) {
+        if directed.expire(mono_s) {
             counters.directed_targets_expired += 1;
             queued = None;
             last_decision = ExploreDecision::default();
@@ -703,7 +702,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 snapshot_ready: snapshot_route_bound,
                 goal_pending: motion_before,
                 cancellation_pending: cancel_reason.is_some()
-                    || pending_seg.as_ref().map_or(false, |s| s.phase == SegmentPhase::CancelRequested),
+                    || pending_seg.as_ref().is_some_and(|s| s.phase == SegmentPhase::CancelRequested),
                 event_capacity_ready: cap_ok,
                 has_directed_target: m.has_directed_target,
                 directed_target_x: m.directed_target_x,
@@ -720,7 +719,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         m.directed_target_x,
                         m.directed_target_y,
                         m.directed_target_ttl_s,
-                        now_s,
+                        mono_s,
                     ) {
                         Ok(rev) => {
                             outcome.intent_revision = rev;
@@ -863,7 +862,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             } else {
                 gs.reason.clone()
             };
-            let current_map = snapshot.as_ref().map_or(false, |s| same_map_epoch(&p.map, &s.identity));
+            let current_map = snapshot.as_ref().is_some_and(|s| same_map_epoch(&p.map, &s.identity));
             match gs.state {
                 enums::NavigationGoalState::REACHED => {
                     if current_map {
@@ -1091,7 +1090,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     cancel_reason = Some("exploration_odometry_stale".into());
                 } else if !snapshot_route_bound {
                     cancel_reason = Some("exploration_snapshot_stale".into());
-                } else if p.start_acked && now_s - p.accepted_s > cfg.goal_timeout_s {
+                } else if p.start_acked && mono_s - p.accepted_s > cfg.goal_timeout_s {
                     cancel_reason = Some("exploration_goal_timeout".into());
                     counters.goals_timed_out += 1;
                 }
@@ -1104,7 +1103,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             && cancel_reason.is_none()
             && robot_fresh
             && snapshot_route_bound
-            && now_s >= next_goal_dispatch_s
+            && mono_s >= next_goal_dispatch_s
         {
             if let Some(q) = queued.take() {
                 if same_map_epoch(&q.map, &snapshot.as_ref().unwrap().identity) {
@@ -1118,7 +1117,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         task_id,
                         request_id: req_id,
                         cancel_request_id: String::new(),
-                        accepted_s: now_s,
+                        accepted_s: mono_s,
                         start_acked: false,
                         cancel_acked: false,
                     });
@@ -1150,7 +1149,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         if ack.accepted {
                             if !p.start_acked {
                                 p.start_acked = true;
-                                p.accepted_s = now_s;
+                                p.accepted_s = mono_s;
                                 counters.goals_accepted += 1;
                             }
                             if cancel_reason.is_none() {
@@ -1189,7 +1188,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                 } else if control.running() {
                     queued = Some(rej);
-                    next_goal_dispatch_s = now_s + cfg.command_retry_s;
+                    next_goal_dispatch_s = mono_s + cfg.command_retry_s;
                 }
             }
         }
@@ -1240,7 +1239,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             if !already_committed {
                 counters.plans += 1;
                 let dir_target = directed
-                    .current(control.session_id(), &snap.identity, now_s)
+                    .current(control.session_id(), &snap.identity, mono_s)
                     .map(|d| DirectedTarget { x: d.x, y: d.y });
                 let (exp_view, obs_view) = if cfg.route == Route::Map {
                     if let Some(ref saved) = saved_coverage {
@@ -1324,7 +1323,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
 
         runtime_state = if cancel_reason.is_some()
-            || pending_seg.as_ref().map_or(false, |s| s.phase == SegmentPhase::CancelRequested)
+            || pending_seg.as_ref().is_some_and(|s| s.phase == SegmentPhase::CancelRequested)
         {
             "cancelling"
         } else if !control.active() {
@@ -1349,8 +1348,8 @@ fn run(mut cfg: Config) -> Result<(), String> {
             "planning"
         };
 
-        if now_s >= next_status_s {
-            next_status_s = now_s + cfg.status_period_s;
+        if mono_s >= next_status_s {
+            next_status_s = mono_s + cfg.status_period_s;
             if let Some(ref status_path) = cfg.status_file {
                 let d = &last_decision.diagnostics;
                 let ob = outbox.stats();

@@ -2,40 +2,64 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "${ROOT}/scripts/build/cmake_fast.sh"
 OUT_DIR="${ROOT}/build/driver"
 BACKEND="${LINGTU_DRIVER_BACKEND:?set LINGTU_DRIVER_BACKEND to doso or go2}"
-BUILD_DIR="${LINGTU_DRIVER_BUILD_DIR:-$(lingtu_wsl_ext4_build_dir "driver_${BACKEND}" "${OUT_DIR}")}"
-BUILD_TESTS="${LINGTU_DRIVER_BUILD_TESTS:-ON}"
-RUN_TESTS="${LINGTU_DRIVER_RUN_TESTS:-1}"
-if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
-  BUILD_TESTS="OFF"
-  RUN_TESTS="0"
-fi
-BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
-
-lingtu_cmake_fast_args "${BUILD_DIR}"
-if lingtu_cmake_needs_configure "${BUILD_DIR}" \
-  "CMAKE_BUILD_TYPE=${BUILD_TYPE}" \
-  "LINGTU_DRIVER_BUILD_RUNTIME=ON" \
-  "LINGTU_DRIVER_BACKEND=${BACKEND}" \
-  "BUILD_TESTING=${BUILD_TESTS}"; then
-  cmake -S "${ROOT}/src/drivers/real/motion" -B "${BUILD_DIR}" \
-    "${LINGTU_CMAKE_FAST_ARGS[@]}" \
-    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-    -DLINGTU_DRIVER_BUILD_RUNTIME=ON \
-    -DLINGTU_DRIVER_BACKEND="${BACKEND}" \
-    -DBUILD_TESTING="${BUILD_TESTS}"
-fi
-cmake --build "${BUILD_DIR}" --parallel "${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-lingtu_sync_build_artifacts "${BUILD_DIR}" "${OUT_DIR}" lingtu_driver
-
-case "${RUN_TESTS}" in
-  1|on|ON|true|TRUE|yes|YES)
-    (cd "${BUILD_DIR}" && ctest --output-on-failure)
+case "${BACKEND}" in
+  doso|go2) ;;
+  *)
+    echo "ERROR: LINGTU_DRIVER_BACKEND must be doso or go2; got '${BACKEND}'" >&2
+    exit 2
     ;;
 esac
 
+RUN_TESTS="${LINGTU_DRIVER_RUN_TESTS:-1}"
+if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
+  RUN_TESTS="0"
+fi
+BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
+TARGET_DIR="${LINGTU_DRIVER_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}}"
+
+if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "ERROR: cargo is required to build lingtu_driver." >&2
+  exit 2
+fi
+
+CARGO_ARGS=(--release)
+PROFILE_DIR="release"
+if [[ "${BUILD_TYPE}" == "Debug" || "${BUILD_TYPE}" == "debug" ]]; then
+  CARGO_ARGS=()
+  PROFILE_DIR="debug"
+fi
+if [[ "${LINGTU_CARGO_OFFLINE:-0}" == "1" ]]; then
+  CARGO_ARGS+=(--offline)
+fi
+if [[ -n "${LINGTU_BUILD_JOBS:-}" ]]; then
+  CARGO_ARGS+=(--jobs "${LINGTU_BUILD_JOBS}")
+fi
+if [[ "${BACKEND}" == "go2" ]]; then
+  export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+  CARGO_ARGS+=(--features go2)
+fi
+
+mkdir -p "${OUT_DIR}"
+(
+  cd "${ROOT}"
+  CARGO_TARGET_DIR="${TARGET_DIR}" \
+    cargo build "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs --bin lingtu_driver
+  case "${RUN_TESTS}" in
+    1|on|ON|true|TRUE|yes|YES)
+      CARGO_TARGET_DIR="${TARGET_DIR}" \
+        cargo test "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs
+      ;;
+  esac
+)
+
+BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_driver"
 BIN="${OUT_DIR}/lingtu_driver"
+[[ -x "${BUILT_BIN}" ]] || { echo "ERROR: cargo finished but driver binary is missing: ${BUILT_BIN}" >&2; exit 1; }
+install -m 0755 "${BUILT_BIN}" "${BIN}"
 [[ -x "${BIN}" ]] || { echo "ERROR: driver binary is missing: ${BIN}" >&2; exit 1; }
 echo "${BIN} (${BACKEND})"

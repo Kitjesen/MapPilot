@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
@@ -203,7 +203,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
 
     let mut pose = [cfg.x, cfg.y, cfg.z, cfg.yaw];
     let mut cmd = [0.0_f64; 3];
-    let mut cmd_stamp_s = -1.0_f64;
+    let mut cmd_rx_at: Option<Instant> = None;
     let mut cmd_count = 0u64;
     let mut odom_count = 0u64;
     let mut nonzero_commands = 0u64;
@@ -218,8 +218,9 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         ..Default::default()
     };
 
-    let mut last_s = now_seconds();
-    let mut next_status_s = last_s;
+    let mut last_tick = Instant::now();
+    let mut next_status_at = last_tick;
+    let status_period = Duration::from_millis(500);
     let sleep_dur = Duration::from_secs_f64((1.0 / cfg.publish_hz).max(0.001));
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -240,15 +241,18 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             cmd[0] = vx.clamp(-cfg.max_linear, cfg.max_linear);
             cmd[1] = vy.clamp(-cfg.max_linear, cfg.max_linear);
             cmd[2] = wz.clamp(-cfg.max_angular, cfg.max_angular);
-            cmd_stamp_s = now_seconds();
+            cmd_rx_at = Some(Instant::now());
             cmd_count += 1;
         }
 
+        let tick_now = Instant::now();
+        let dt = tick_now.duration_since(last_tick).as_secs_f64().clamp(0.0, 0.1);
+        last_tick = tick_now;
+        let active_cmd = cmd_rx_at.is_some_and(|at| {
+            cfg.command_timeout_s <= 0.0
+                || tick_now.saturating_duration_since(at).as_secs_f64() <= cfg.command_timeout_s
+        });
         let now = now_seconds();
-        let dt = (now - last_s).clamp(0.0, 0.1);
-        last_s = now;
-        let active_cmd = cmd_stamp_s > 0.0
-            && (cfg.command_timeout_s <= 0.0 || now - cmd_stamp_s <= cfg.command_timeout_s);
         if active_cmd {
             let (s, c) = pose[3].sin_cos();
             pose[0] += (cmd[0] * c - cmd[1] * s) * dt;
@@ -310,8 +314,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         let _ = tf_pub.publish(&tf);
         odom_count += 1;
 
-        if now >= next_status_s {
-            next_status_s = now + 0.5;
+        if tick_now >= next_status_at {
+            next_status_at = tick_now + status_period;
             if let Some(ref status_path) = cfg.status_file {
                 write_status_atomic(
                     status_path,

@@ -474,6 +474,78 @@ fn camera_recording_round_trip_verify_and_extract() {
     assert!(resolve_camera_segment_path(&index, "../escape.mkv").is_err());
 }
 
+// NV12 camera frames validate stride*(h+h/2) geometry and round-trip through MCAP segment indexes.
+#[test]
+fn nv12_recording_round_trip() {
+    let tmp = TempDir::new("camera_nv12");
+    // 4x2 NV12 with stride=6 -> 6 * (2 + 1) = 18 bytes.
+    let make_nv12 = |seq: u64, ts: u64, val: u8| CameraFrame {
+        sequence: seq,
+        timestamp_ns: ts,
+        width: 4,
+        height: 2,
+        stride: 6,
+        encoding: "nv12".into(),
+        frame_id: "camera_link".into(),
+        fx: 401.5,
+        fy: 402.5,
+        cx: 320.5,
+        cy: 240.5,
+        depth_scale: 0.001,
+        payload: vec![val; 18],
+        ..CameraFrame::default()
+    };
+
+    let mut source = VecSource {
+        frames: vec![make_nv12(1, 100, 1), make_nv12(2, 150, 2)],
+        next: 0,
+    };
+    let mut encoder = DummyEncoder { file: None };
+    let options = CameraRecordingOptions {
+        session_directory: tmp.path.clone(),
+        camera_id: "color".into(),
+        segment_duration_ns: 1_000,
+        nominal_fps: 30.0,
+    };
+
+    let written = record_camera_segments(&options, &mut source, &mut encoder).unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].source_encoding, "nv12");
+
+    let index = camera_index_path(&tmp.path, "color").unwrap();
+    let loaded = read_camera_segment_index(&index).unwrap();
+    assert_eq!(loaded, written);
+    assert!(verify_camera_segments(&index).unwrap().is_empty());
+
+    // Wrong NV12 payload size (missing UV plane) and odd dimensions must fail.
+    let mut bad_payload = make_nv12(1, 100, 1);
+    bad_payload.payload.truncate(12);
+    let mut bad_src = VecSource {
+        frames: vec![bad_payload],
+        next: 0,
+    };
+    let bad_dir = TempDir::new("camera_nv12_bad");
+    let bad_opts = CameraRecordingOptions {
+        session_directory: bad_dir.path.clone(),
+        ..options.clone()
+    };
+    assert!(record_camera_segments(&bad_opts, &mut bad_src, &mut DummyEncoder { file: None }).is_err());
+
+    let mut odd_nv12 = make_nv12(1, 100, 1);
+    odd_nv12.height = 3;
+    odd_nv12.payload = vec![1; 6 * 4];
+    let mut odd_src = VecSource {
+        frames: vec![odd_nv12],
+        next: 0,
+    };
+    let odd_dir = TempDir::new("camera_nv12_odd");
+    let odd_opts = CameraRecordingOptions {
+        session_directory: odd_dir.path.clone(),
+        ..options
+    };
+    assert!(record_camera_segments(&odd_opts, &mut odd_src, &mut DummyEncoder { file: None }).is_err());
+}
+
 struct FakeProc {
     pid: i64,
     running: bool,

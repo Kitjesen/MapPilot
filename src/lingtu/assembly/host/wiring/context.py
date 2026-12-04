@@ -8,14 +8,12 @@ from message.topics import TOPICS
 from runtime.contracts import CAMERA_ROLE
 
 MAP_OBSERVATION_CONSUMERS = (
-    "ReconstructionModule",
     "GatewayModule",
 )
 
 SEMANTIC_CAMERA_CONSUMERS = (
     "PerceptionModule",
     "InspectionEvidenceModule",
-    "ReconstructionModule",
 )
 
 ODOMETRY_CONSUMERS = (
@@ -27,13 +25,7 @@ ODOMETRY_CONSUMERS = (
     "VectorMemoryModule",
     "TemporalMemoryModule",
     "InspectionEvidenceModule",
-    "ReconstructionModule",
     "MCPServerModule",
-)
-
-RECON_RECORDERS = (
-    "DatasetRecorderModule",
-    "ReconKeyframeExporterModule",
 )
 
 MAP_OUT = "map.out"

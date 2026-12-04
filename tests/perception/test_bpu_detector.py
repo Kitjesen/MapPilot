@@ -373,8 +373,8 @@ class TestMaskDecodeAndPreprocessParity(unittest.TestCase):
 
     # 640x480 NV12 enters BPU tensors without resize/cvtColor and keeps tracker luma-only.
     def test_nv12_fast_path_skips_bgr_conversion(self):
-        from runtime.msgs.sensor import Image, ImageFormat
         from perception.tracking.bpu_tracker import BPUTracker
+        from runtime.msgs.sensor import Image, ImageFormat
 
         det = BPUDetector()
         y_src = np.arange(640 * 480, dtype=np.uint8).reshape(480, 640)

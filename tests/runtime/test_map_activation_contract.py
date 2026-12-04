@@ -58,10 +58,10 @@ def test_map_activation_topics_and_qos_are_canonical() -> None:
     assert "/maps/activation/request" in graph.native_contract_topics
     assert "/maps/activation/ack" in graph.native_contract_topics
 
-    cpp_topics = _read("src/message/generated/topics.hpp")
-    assert '"/maps/activation/request", "rt/maps/activation/request"' in cpp_topics
-    assert '"/maps/activation/ack", "rt/maps/activation/ack"' in cpp_topics
-    assert "/slam/map_activation" not in cpp_topics
+    rust_topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
+    assert 'topic: "/maps/activation/request",\n    wire_key: "rt/maps/activation/request",' in rust_topics
+    assert 'topic: "/maps/activation/ack",\n    wire_key: "rt/maps/activation/ack",' in rust_topics
+    assert "/slam/map_activation" not in rust_topics
 
 def test_mapd_owns_exact_stage_restore_verify_and_stale_rollback() -> None:
     assert not (REPO / "src/maps/cpp/mapd").exists()
@@ -81,7 +81,7 @@ def test_mapd_owns_exact_stage_restore_verify_and_stale_rollback() -> None:
     main = _read("src/kernels/maps/maps_rt/src/bin/mapd.rs")
     assert "MapsService::new(" in main
     assert "ActivationCoordinator::new(" in main
-    assert "dispatch_query_json(" in main
+    assert "dispatch_query_json_shared(" in main
     assert ".execute(&req)" in main
     assert '"request_id_conflict"' in main
     assert "set_active_map(" not in main

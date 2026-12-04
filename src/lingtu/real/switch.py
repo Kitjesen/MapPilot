@@ -261,7 +261,3 @@ def stop_real_stack(
         root = resolve_product_state_dir(state_dir, environment=env)
         resolve_current_run_path(root, environment=env).unlink(missing_ok=True)
     return report
-
-
-# Legacy alias retained only for internal callers during transition.
-execute_switch = start_real_stack

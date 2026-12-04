@@ -556,6 +556,7 @@ class VisualServoRequest(BaseModel):
     require_confirmation: bool = Field(default=False)
     follow_task_id: str | None = Field(default=None, max_length=128)
     product_session_id: str | None = Field(default=None, max_length=128)
+    force_active: bool = Field(default=False)
     reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
     request_id: str | None = Field(default=None, max_length=128)
     client_id: str = Field(default="unknown", max_length=128)
@@ -577,6 +578,8 @@ class VisualServoRequest(BaseModel):
             raise ValueError("target_id is only valid for follow")
         if (self.follow_task_id or self.product_session_id) and self.mode != "stop":
             raise ValueError("follow_task_id and product_session_id are only valid for stop")
+        if self.force_active and self.mode != "stop":
+            raise ValueError("force_active is only valid for stop")
         if bool(self.follow_task_id) != bool(self.product_session_id):
             raise ValueError("follow_task_id and product_session_id must be provided together")
         if self.mode == "find" and not self.target:
@@ -593,6 +596,14 @@ class FollowTaskCancelRequest(BaseModel):
     """Cancel one Follow execution in its original Product run."""
 
     product_session_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
+    request_id: str | None = Field(default=None, max_length=128)
+    client_id: str = Field(default="unknown", max_length=128)
+
+
+class FollowStopActiveRequest(BaseModel):
+    """Safely stop whichever Follow task is currently active without requiring stored IDs."""
+
     reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
     request_id: str | None = Field(default=None, max_length=128)
     client_id: str = Field(default="unknown", max_length=128)
@@ -2021,6 +2032,7 @@ class LocalizationStatusResponse(GatewayResponseModel):
     restart_recovery_supported: bool | None = None
     recovery_method: str | None = None
     relocalization_state: str | None = None
+    relocalization_progress: dict[str, Any] | None = None
     recovery_signal: str | None = None
     recovery_action: str | None = None
     localizer_health: str | None = None
@@ -2141,6 +2153,7 @@ class SessionResponse(GatewayResponseModel):
     restart_recovery_supported: bool | None = None
     recovery_method: str | None = None
     relocalization_state: str | None = None
+    relocalization_progress: dict[str, Any] | None = None
     recovery_signal: str | None = None
     recovery_action: str | None = None
     exploration_blockers: list[str] = Field(default_factory=list)
@@ -2504,15 +2517,12 @@ class RecordingStatusResponse(GatewayResponseModel):
     error: str | None = None
 
 
-class Go2RTCStatusResponse(GatewayResponseModel):
+class WebRTCStatusResponse(GatewayResponseModel):
     available: bool
     reason: str | None = None
     status: int | None = None
     streams: list[str] = Field(default_factory=list)
-
-
-class WebRTCStatusResponse(Go2RTCStatusResponse):
-    backend: Literal["go2rtc", "native", "gstreamer"]
+    backend: Literal["native"]
     ice_servers: list[dict[str, Any]] = Field(default_factory=list)
     rotation_degrees: int = 0
     whep_available: bool | None = None
@@ -2541,6 +2551,7 @@ class ClientLinks(GatewayResponseModel):
     readiness: str | None = None
     metrics: str | None = None
     events: str | None = None
+    events_ws: str | None = None
     teleop_ws: str | None = None
     camera_ws: str | None = None
     cloud_ws: str | None = None
@@ -2548,7 +2559,6 @@ class ClientLinks(GatewayResponseModel):
     camera_snapshot: str | None = None
     webrtc_whep: str | None = None
     webrtc_status: str | None = None
-    go2rtc_status: str | None = None
     health: str | None = None
     session: str | None = None
     navigation_goal_candidate: str | None = None
@@ -2576,6 +2586,7 @@ class ClientLinks(GatewayResponseModel):
     estop_reset: str | None = None
     instruction: str | None = None
     visual_servo: str | None = None
+    follow_stop_active: str | None = None
     mode: str | None = None
     lease: str | None = None
     maps: str | None = None
@@ -2602,6 +2613,7 @@ class ClientLinks(GatewayResponseModel):
     map_cloud_reset: str | None = None
     map_points: str | None = None
     saved_map_points: str | None = None
+    map_minimap: str | None = None
     explore_status: str | None = None
     explore_start: str | None = None
     explore_stop: str | None = None
@@ -2664,19 +2676,18 @@ class CameraMediaStatus(GatewayResponseModel):
 class WHEPMediaStatus(GatewayResponseModel):
     supported: bool
     endpoint: str
-    go2rtc_status: str
     status: str = "/api/v1/webrtc/status"
 
 
 class AppMediaLinks(GatewayResponseModel):
     events: str
+    events_ws: str | None = None
     teleop_ws: str
     camera_ws: str
     cloud_ws: str
     scan_ws: str | None = None
     camera_snapshot: str
     webrtc_whep: str | None = None
-    go2rtc_status: str | None = None
     webrtc_status: str | None = None
     camera: CameraMediaStatus
     whep: WHEPMediaStatus
@@ -2728,6 +2739,7 @@ class RealtimeCloudCapability(GatewayResponseModel):
 
 class AppRealtimeCapabilities(GatewayResponseModel):
     events: RealtimeEventsCapability
+    events_ws: dict[str, Any] | None = None
     teleop: RealtimeTeleopCapability
     camera: RealtimeCameraCapability
     cloud: RealtimeCloudCapability

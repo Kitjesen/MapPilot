@@ -50,7 +50,6 @@ pwsh scripts/deploy/sync_robot.ps1 -TargetHost <host> -TargetUser <user>
 # Run explicit diagnostics and gates
 PYTHONPATH=src python -m diagnostics.field.doctor
 PYTHONPATH=src python -m diagnostics.field.soak --help
-PYTHONPATH=src python -m diagnostics.field.system_acceptance --help
 python tools/validate/validate_architecture_boundaries.py
 python tools/validate/validate_topics.py
 ```

@@ -77,10 +77,11 @@ def test_slamd_publishes_native_localization_health_on_every_runtime_tick():
     health = _read("src/kernels/slam/slam_rt/src/map_tracking_health.rs")
 
     write_health = "bus.write_health(health_json(&out, &tracking_status, &imu_frame_input));"
-    status_timer = "if !cli.status_json_path.is_empty() && status_json_period_s > 0.0"
+    status_timer = "if let Some(status_period) = status_json_period {"
     assert write_health in runtime
     assert runtime.index(write_health) < runtime.index(status_timer)
-    assert "matches!(backend_state, SlamState::Lost | SlamState::Failed)" in health
+    assert "let backend_unhealthy = matches!(" in health
+    assert "SlamState::Degraded | SlamState::Lost | SlamState::Failed" in health
     assert '"map_tracking_repeated_failures"' in health
 
 

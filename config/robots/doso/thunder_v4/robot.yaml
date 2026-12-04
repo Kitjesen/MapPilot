@@ -9,9 +9,9 @@ geometry:
   vehicle_height: 0.5
   vehicle_width: 0.6
   vehicle_length: 1.0
-  # Twin cylinders cover the nominal MJCF body-height band with at least 5 cm XY allowance.
-  collision_cylinder_radius: 0.32
-  collision_cylinder_offset: 0.23
+  # Twin cylinders cover Thunder V4 URDF body/wheel bounds (0.835 x 0.598 m) with ~3-5 cm margin.
+  collision_cylinder_radius: 0.31
+  collision_cylinder_offset: 0.17
   collision_hard_margin: 0.05
   collision_clearance_below: 0.05
   collision_clearance_above: 0.35
@@ -78,7 +78,7 @@ camera:
   width: 640
   height: 480
   depth_scale: 0.001
-  rotate: 180
+  rotate: 0
   video_fps: 30
 
 # RDK S100P Nash BPU perception defaults for semantic/tracking profiles.

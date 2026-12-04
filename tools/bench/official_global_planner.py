@@ -364,7 +364,6 @@ def _lingtu_source_provenance() -> dict[str, Any]:
     if revision.returncode != 0:
         raise RegressionError("could not read the LingTu source revision")
     tracked_surfaces = [
-        "src/nav/cpp/planning/global/octoplanner",
         "src/kernels/nav/mls_core",
         "src/kernels/maps/map_core",
         "tools/bench/official_global_planner.py",

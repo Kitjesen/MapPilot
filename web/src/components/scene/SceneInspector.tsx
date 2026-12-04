@@ -1,6 +1,6 @@
 import { memo, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
 import {
-  Activity, Bot, Box, Cloud, Grid3x3, Layers2, MapPinned, Navigation, Radio, Route, Sparkles, Target, Trash2, X,
+  Activity, Bot, Box, Cloud, Grid3x3, Layers2, MapPinned, Navigation, Radio, Route, Sparkles, Tag, Target, Trash2, X,
 } from 'lucide-react'
 import type { BinaryCloud } from '../../hooks/useBinaryCloud'
 import type { MapSceneAssets } from '../../services/sceneAssets.ts'
@@ -242,6 +242,7 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
             <LayerButton active={layers.trail} icon={<Route size={13} />} label="行走轨迹" onClick={() => onToggleLayer('trail')} />
             <LayerButton active={layers.robot} icon={<Bot size={13} />} label="机器人" onClick={() => onToggleLayer('robot')} />
             <LayerButton active={layers.grid} icon={<Grid3x3 size={13} />} label="参考网格" onClick={() => onToggleLayer('grid')} />
+            <LayerButton active={layers.semanticObjects} icon={<Tag size={13} />} label="物体标注" onClick={() => onToggleLayer('semanticObjects')} />
             {debugOverlays && (
               <>
                 <LayerButton active={layers.elevation} icon={<MapPinned size={13} />} label="观测高程" onClick={() => onToggleLayer('elevation')} />

@@ -45,7 +45,7 @@ def test_slam_control_dds_topics_have_runtime_contracts_and_command_qos() -> Non
     for topic, qos in expected_qos.items():
         assert graph.topic_contracts[topic]["qos_profile"] == qos
 
-    native_topics = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
+    native_topics = Path("src/kernels/transport/zenoh_bus/src/generated/topics.rs").read_text(encoding="utf-8")
     for topic in ("rt/slam/map_command", "rt/slam/relocalization/request"):
         assert topic in native_topics
     for topic in ("rt/slam/map_event", "rt/slam/relocalization/response"):
@@ -84,7 +84,7 @@ def test_slam_control_dds_topics_have_runtime_contracts_and_command_qos() -> Non
 
 def test_slam_map_snapshot_uses_typed_request_and_ack() -> None:
     idl = Path("src/message/idl/localization.idl").read_text(encoding="utf-8")
-    topics = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
+    topics = Path("src/kernels/transport/zenoh_bus/src/generated/topics.rs").read_text(encoding="utf-8")
     runtime = _slamd_runtime_source()
     control = _slamctl_source()
 
@@ -403,7 +403,7 @@ def test_pure_rust_slam_build_declares_native_runtime() -> None:
     cargo_toml = (SLAM_RT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
     runtime = _slamd_runtime_source()
     ltlio = _ltlio_backend_source()
-    sdk2_dds = Path("src/drivers/real/lidar/native/dds_module.cpp").read_text(encoding="utf-8")
+    sdk2_dds = Path("src/kernels/drivers/livox_lidar/src/dds.rs").read_text(encoding="utf-8")
     build_script = Path("scripts/build/build_slam_core.sh").read_text(encoding="utf-8")
 
     assert 'name = "slamd"' in cargo_toml
@@ -430,12 +430,12 @@ def test_pure_rust_slam_build_declares_native_runtime() -> None:
     assert "--track-against-map-period-s" in runtime
     assert "TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT" in runtime
     assert "registered_cloud_stale" in runtime
-    assert "last_track_against_map_scan_s" in runtime
+    assert "tracking.last_scan_s" in runtime
     assert "topics::TF" in runtime
-    assert '#include "transport/zenoh/bus.hpp"' in sdk2_dds
-    assert "lingtu::message::kLidarRawFrame" in sdk2_dds
-    assert "lingtu::message::kLidarRawPacket" in sdk2_dds
-    assert "lingtu::dds::QosProfile::SensorStream" in sdk2_dds
+    assert "use lingtu_zenoh_bus::" in sdk2_dds
+    assert "topics::LIDAR_SCAN.wire_key" in sdk2_dds
+    assert "topics::RAW_LIDAR_PACKET.wire_key" in sdk2_dds
+    assert "QosProfile::SensorStream" in sdk2_dds
     assert "state_estimation_at_scan" in ltlio
     assert "relocalization_max_fitness" in ltlio
     assert "evaluate_relocalization_gate" in ltlio
@@ -468,7 +468,7 @@ def test_native_slam_product_binary_names_hide_transport_details() -> None:
 
 def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     idl = Path("src/message/idl/localization.idl").read_text(encoding="utf-8")
-    topics = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
+    topics = Path("src/kernels/transport/zenoh_bus/src/generated/topics.rs").read_text(encoding="utf-8")
     runtime_topics = Path("src/message/topics.py").read_text(encoding="utf-8")
     runtime = _slamd_runtime_source()
     control = _slamctl_source()
@@ -482,8 +482,8 @@ def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     assert "boolean track_against_map_enabled" in idl
     assert "long track_against_map_failures" in idl
 
-    assert "kSlamRelocalizationRequest" in topics
-    assert "kSlamRelocalizationResponse" in topics
+    assert "SLAM_RELOCALIZATION_REQUEST" in topics
+    assert "SLAM_RELOCALIZATION_RESPONSE" in topics
     assert "/slam/relocalization/request" in topics
     assert "/slam/relocalization/response" in topics
     assert "slam_relocalization_request" in runtime_topics
@@ -552,8 +552,8 @@ def test_native_relocalization_uses_map_icp_with_generation_guard() -> None:
     assert "relocalization_yaw_jump_rejected" in gate
 
 
-def test_cpp_message_topic_contract_stays_ros_free() -> None:
-    header = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
+def test_native_message_topic_contract_stays_ros_free() -> None:
+    header = Path("src/kernels/transport/zenoh_bus/src/generated/topics.rs").read_text(encoding="utf-8")
 
     forbidden = (
         "rclcpp",

@@ -26,15 +26,24 @@ def _read(relative: str) -> str:
 def _bash_path(path: Path) -> str:
     if os.name != "nt":
         return str(path)
+    quoted = shlex.quote(str(path))
+    script = (
+        f"if command -v cygpath >/dev/null 2>&1; then cygpath -u {quoted}; "
+        f"elif command -v wslpath >/dev/null 2>&1; then wslpath -a {quoted}; "
+        "else exit 127; fi"
+    )
     result = subprocess.run(
-        ["bash", "-lc", f"wslpath -a {shlex.quote(str(path))}"],
-        check=True,
+        ["bash", "-lc", script],
+        check=False,
         cwd=ROOT,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
+    if result.returncode == 127:
+        pytest.skip("bash with cygpath or wslpath is required")
+    result.check_returncode()
     return result.stdout.strip()
 
 
@@ -105,8 +114,9 @@ def test_video_launcher_uses_exact_encoder_and_preinstalled_runtime() -> None:
     assert "GST_PLUGIN_SCANNER" not in prepare
 
     build = _read("scripts/build/build_camera_video.sh")
-    assert "lingtu_camera_webrtc lingtu_video_enc lingtu_camera_video" in build
+    assert "-p lingtu_camera_rt --bin lingtu_camera_webrtc --bin lingtu_video_enc" in build
     assert "-p lingtu_whep --bin lingtu_whep" in build
+    assert "lingtu_camera_video" not in build
     assert "LINGTU_VIDEO_RUNTIME_PREFIX" not in build
 
     makefile = _read("Makefile")
@@ -188,7 +198,11 @@ def test_yaml_settings_reach_native_launcher_arguments(tmp_path: Path, video: bo
     executable = _bash_path(recorder)
     runtime = tmp_path / "runtime-env.sh"
     runtime.write_text("# test runtime\n", encoding="utf-8")
+    usb_dir = tmp_path / "usb"
+    (usb_dir / "1-1").mkdir(parents=True)
+    (usb_dir / "1-1" / "idVendor").write_text("2bc5\n", encoding="utf-8", newline="\n")
     environment.update({
+        "LINGTU_USB_SYSFS_DIR": _bash_path(usb_dir),
         "LINGTU_CAMERA_DDS_BIN": executable,
         "LINGTU_CAMERA_STATUS_FILE": _bash_path(tmp_path / "camera.json"),
         "LINGTU_CAMERA_COLOR_TOPIC": "rt/test/camera/color",

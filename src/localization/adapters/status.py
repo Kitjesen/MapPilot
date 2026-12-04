@@ -107,7 +107,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         stale_after = (
             status_snapshot_stale_after_s
             if status_snapshot_stale_after_s is not None
-            else os.environ.get("LINGTU_SLAM_STATUS_STALE_AFTER_S", "0.5")
+            else os.environ.get("LINGTU_SLAM_STATUS_STALE_AFTER_S", "2.0")
         )
         self._status_snapshot_stale_after_s = max(0.1, float(stale_after))
         self._status_snapshot_thread: threading.Thread | None = None
@@ -264,6 +264,14 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             quality = 0.0
         faulted = state in {"LOST", "FAILED", "DIVERGED", "STALE"}
         alive = bool(payload.get("alive", False)) and not faulted
+        raw_has_odom = bool(payload.get("has_odom", False))
+        has_odom = raw_has_odom and not faulted
+        pose_fresh = has_odom and not source_stalled
+        odom_age_ms = (
+            round(source_data_age_s * 1000.0, 1)
+            if (raw_has_odom or source_stalled)
+            else None
+        )
         reported_ltlio_velocity = (
             None
             if source_stalled
@@ -291,7 +299,9 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "reason": reason,
             "ts": stamp_s,
             "alive": alive,
-            "has_odom": bool(payload.get("has_odom", False)) and not faulted,
+            "has_odom": has_odom,
+            "pose_fresh": pose_fresh,
+            "odom_age_ms": odom_age_ms,
             "source_data_age_s": source_data_age_s,
             "source_data_stale": source_stalled,
             "ltlio_velocity": reported_ltlio_velocity,
@@ -338,6 +348,11 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "relocalization_supported": bool(payload.get("relocalization_supported", False)),
             "saved_map_relocalization_supported": bool(payload.get("saved_map_relocalization_supported", False)),
             "relocalization_state": str(payload.get("relocalization_state") or "unsupported"),
+            "relocalization_progress": (
+                dict(payload["relocalization_progress"])
+                if isinstance(payload.get("relocalization_progress"), Mapping)
+                else None
+            ),
             "last_relocalization_message": str(payload.get("last_relocalization_message") or ""),
             "relocalization_quality": _float(payload.get("relocalization_quality"), -1.0),
             "relocalization_map_body": payload.get("relocalization_map_body"),
@@ -779,6 +794,8 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "ts": time.time(),
             "alive": False,
             "has_odom": False,
+            "pose_fresh": False,
+            "odom_age_ms": round(age_s * 1000.0, 1),
             "status_snapshot_age_s": age_s,
         }
         self.localization_status.publish(status)

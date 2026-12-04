@@ -31,8 +31,8 @@ real/sim implementations under `envs/`.
 | 机器人尺寸、设备标定、驱动限制 | `config/robots/<vendor>/<model>/robot.yaml` |
 | 实机 IMU 噪声、雷达到 IMU 的外参 | `config/robots/<vendor>/<model>/sensors/*.yaml` |
 | 仿真定位算法的专用参数 | `config/system/settings/sim_mid360*.yaml` |
-| 相机设备、标定和明确指定的采集参数 | 选定机器人的 RobotConfig；`config/devices.yaml` 用于兼容驱动 |
-| 设备侧视频编码器和可选视频服务 | `config/video.env.example`、`config/go2rtc.yaml` |
+| 相机设备、标定和明确指定的采集参数 | 选定机器人的 RobotConfig |
+| 设备侧视频编码器和可选视频服务 | `config/video.env.example` |
 | DDS 消息类型、话题名称和 QoS | `src/message/topics/*.yaml` |
 | 语义类别和评分 | `config/semantics/` |
 
@@ -64,8 +64,7 @@ Products select functions and keep intentional mode-specific overrides. Camera
 variants explicitly select preview processes and interfaces. `camera.yaml` owns
 the acquisition/transport defaults for every camera role, including perception
 without preview; explicit RobotConfig capture overrides take precedence. Physical
-camera selection and calibration remain with the robot. The field launcher does
-not read `devices.yaml`; that file remains a compatibility-driver input.
+camera selection and calibration remain with the robot.
 Capture dimensions control the stream, while RobotConfig intrinsic dimensions
 describe the calibration. The frame name comes from `runtime.tf.frames`, and
 status-file paths come from the real service catalogue used by readiness checks.

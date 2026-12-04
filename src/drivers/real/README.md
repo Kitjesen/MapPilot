@@ -4,15 +4,15 @@ This package holds physical robot and sensor drivers. Normal business modules
 should consume their Module ports or native typed contracts, not vendor SDK APIs
 directly.
 
-## `motion/` - Native Robot Motion
+## Native Robot Motion (`src/kernels/drivers/motion_core/`)
 
-- The common C++ driver reads typed DDS `rt/nav/cmd_vel`, enforces
-  frame/finite/watchdog/sequence and single-writer rules, and owns status plus
-  fail-closed shutdown behavior.
-- `motion/robots/unitree/go2/` translates the common contract to Unitree SDK2 Sport API.
-- `motion/robots/doso/` translates it to the checked Brainstem Client SDK.
+- The unified pure-Rust `lingtu_driver` binary reads typed Zenoh `rt/nav/cmd_vel`,
+  enforces frame/finite/watchdog/sequence and single-writer rules, and owns status
+  plus fail-closed shutdown behavior.
+- DOSO/Thunder V4 uses pure-Rust Tonic gRPC (`src/runtime/doso.rs`); Unitree Go2
+  uses `src/runtime/go2.rs` with the optional `--features go2` SDK2 bridge.
 - `RobotConfig.driver.backend` selects one adapter at build and runtime; Products
-  do not encode robot vendor identity. See `motion/README.md`.
+  do not encode robot vendor identity.
 - Python Host code has no physical motion client. Real motion is owned by the
   Product's native `lingtu_driver` process under `lt-driver.service`.
 
@@ -37,21 +37,11 @@ directly.
 The camera runtime uses the native capture and SHM/DDS path. Product dataflow
 selects the canonical `camera` role with the `orbbec` or `dds` backend.
 
-## `lidar/` - Livox MID-360 LiDAR
+## LiDAR (`src/kernels/drivers/livox_lidar/`)
 
-- `module.py` - `LidarModule`: canonical LiDAR Module registered as
-  `("lidar", "mid360")`. Delegates to a `LidarSource` protocol. Ports:
-  `scan`, `raw_scan`, `imu`, `alive`.
-- `native/sdk.py` - `LidarSource` protocol and factory used by `LidarModule`.
-- `native/model.py` - source lifecycle and health status model.
-- `sdk2_stream/main.cpp` - C++ Livox SDK2 stream executable (product hot path).
-- `impl/livox/sdk2_stream_source.py` - Python-managed SDK2 process source for
-  local runs.
-- `api/frames.py` - `LivoxPointFrame` and `POINT_DTYPE` re-exports.
-- `api/frame_stream.py` - `LidarFrameStream` ring buffer.
-- `native/dds_module.hpp` / `dds_module.cpp` - C++ native DDS publisher.
-- `deps/livox/Livox-SDK2/` - official Livox SDK2 source.
-- Product LiDAR transport is native CycloneDDS through `sdk2_stream/`.
+- Product LiDAR/IMU ingestion is owned by the pure-Rust `livox_sdk2_stream`
+  executable (`src/kernels/drivers/livox_lidar/`), publishing typed Zenoh
+  pointcloud and IMU streams directly without a Python LiDAR module.
 
 ## IMU ownership
 

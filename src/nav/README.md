@@ -108,7 +108,7 @@ discarding the route. Explicit pause, takeover and E-stop remain independent.
 ## References
 
 - [Short file index](FILES.md)
-- [Native navigation](cpp/README.md)
+- [Native compute kernels](../kernels/README.md)
 - [Native runtime (`nav_rt`)](../kernels/nav/nav_rt/Cargo.toml)
 - [Architecture and ownership](../../docs/architecture.md)
 - [Product runtime and native dataflow](../../docs/runtime.md)
@@ -117,5 +117,5 @@ discarding the route. Explicit pause, takeover and E-stop remain independent.
 
 Python tests cover the retained Host command and facade surfaces under
 `tests/nav/`; exploration tests live under `tests/explore/`. Native planner,
-tracker, endpoint, and safety tests are built through the CMake presets
-documented in [`cpp/README.md`](cpp/README.md).
+tracker, endpoint, and safety tests are run via Cargo across the pure-Rust
+crates under [`src/kernels/nav/`](../kernels/README.md).

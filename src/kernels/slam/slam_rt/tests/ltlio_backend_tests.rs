@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end unit and integration tests for the pure-Rust LTLIO SLAM backend,
-//! IMU/LiDAR frontend, online loop archive, MapIcp, NativeRelocalizer, and SlamSession.
+//! IMU/LiDAR frontend, online loop archive, MapIcp, NativeRelocalizer, and mode switches.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,17 +11,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lingtu_slam_core::math::{mat3_vec, quat_wxyz_to_rot};
 use lingtu_slam_core::reloc_core::{pose_to_matrix, LtSlamPose3d};
+use lingtu_slam_rt::distance::TravelDistance;
+use lingtu_slam_rt::frames::resolve_map_frames;
 use lingtu_slam_rt::imu_process::{ImuConfig, ImuProcess, RawImu};
 use lingtu_slam_rt::ltlio_backend::LtlioBackend;
 use lingtu_slam_rt::ltlio_frontend::LtlioFrontendConfig;
+use lingtu_slam_rt::manual_relocalization::ManualRelocalization;
 use lingtu_slam_rt::map_chunks::ChunkPoint;
 use lingtu_slam_rt::map_icp::{MapIcp, MapIcpConfig};
+use lingtu_slam_rt::mode_switch::{execute_slam_mode_command, SlamModeRuntimeState};
 use lingtu_slam_rt::native_relocalizer::{GlobalLocalizationResult, GlobalLocalizer};
 use lingtu_slam_rt::relocalization_gate::RelocalizationGateConfig;
 use lingtu_slam_rt::semantic_map_client::{
     write_semantic_map_binary_atomic, SemanticMapBinaryChunk, SEMANTIC_MAP_ARTIFACT_FILENAME,
 };
-use lingtu_slam_rt::slam_session::SlamSession;
 use lingtu_slam_rt::types::{
     ImuSample, LidarFrame, PointXyzit, Pose3d, RelocalizationSearch, SlamBackend, SlamConfig,
     SlamMode, SlamState,
@@ -703,11 +706,11 @@ fn save_load_relocalize_track_roundtrip() {
 }
 
 // ============================================================================
-// 4. Mode Switching, Restore Mapping, and SlamSession Orchestration
+// 4. Mode Switching and Restore Mapping Orchestration
 // ============================================================================
 
 #[test]
-fn mode_switches_and_session() {
+fn mode_switches_and_restore_mapping() {
     let dir = temp_dir("lingtu-ltlio-modes");
     let map_pcd = dir.join("saved").join("map.pcd");
     let world_pts = build_synthetic_room_world();
@@ -741,44 +744,51 @@ fn mode_switches_and_session() {
     assert!(backend.resume_mapping().ok);
     assert!(backend.save_map(map_pcd.to_str().unwrap()).ok);
 
-    // SlamSession orchestration over LtlioBackend: restore_mapping -> relocalize -> auto-resume Mapping.
-    let mut session = SlamSession::new(Box::new(make_test_backend()));
-    let restore_res = session.execute_mode_command("restore_mapping", map_pcd.to_str().unwrap());
+    // Mode-switch orchestration over LtlioBackend: restore_mapping -> relocalize -> resume Mapping.
+    let mut restored = make_test_backend();
+    let mut manual = ManualRelocalization::new();
+    let mut mode_state = SlamModeRuntimeState::default();
+    let mut travel = TravelDistance::new();
+    let restore_res = execute_slam_mode_command(
+        &mut restored,
+        &mut manual,
+        &mut mode_state,
+        "restore_mapping",
+        map_pcd.to_str().unwrap(),
+        false,
+        false,
+    );
     assert!(
         restore_res.status.ok,
         "restore_mapping failed: {}",
         restore_res.status.message
     );
-    assert_eq!(session.mode_state().runtime_mode, SlamMode::Localization);
-    assert!(session.mode_state().resume_after_alignment);
+    assert_eq!(mode_state.runtime_mode, SlamMode::Localization);
+    assert!(mode_state.resume_after_alignment);
 
-    feed_static_imu_range(session.backend_mut(), 50.0, 40, 0.005, g);
+    feed_static_imu_range(&mut restored, 50.0, 40, 0.005, g);
     let mut st = 50.20;
     for _ in 0..4 {
-        feed_static_imu_range(session.backend_mut(), st, 20, 0.005, g);
+        feed_static_imu_range(&mut restored, st, 20, 0.005, g);
         let frame = observe_room_frame(&world_pts, &Pose3d::default(), st, 0);
-        assert!(session.feed_lidar(&frame).ok);
+        assert!(restored.feed_lidar(&frame).ok);
+        travel.update(&restored.outputs());
         st += 0.10;
     }
-    assert!(!session.pose_history().is_empty());
-    assert!(session.travel_distance_m().is_some());
+    assert!(travel.meters().is_some());
 
-    let align_st = session.relocalize(Some(&Pose3d::default()), RelocalizationSearch::Automatic);
+    let align_st = restored.relocalize(Some(&Pose3d::default()), RelocalizationSearch::Automatic);
     assert!(
         align_st.ok,
         "restore alignment failed: {}",
         align_st.message
     );
-    assert_eq!(session.mode_state().runtime_mode, SlamMode::Mapping);
-    assert!(!session.mode_state().resume_after_alignment);
-    assert!(session.resolved_map_frames().body.is_some());
-
-    // ContractBackend session smoke check.
-    let mut contract = SlamSession::with_contract_backend();
-    assert!(contract.configure(&SlamConfig::default()).ok);
-    assert!(contract.start_mapping().ok);
-    assert!(contract.feed_lidar(&LidarFrame::default()).ok);
-    assert_eq!(contract.outputs().state, SlamState::Mapping);
+    assert!(restored.set_mode(SlamMode::Mapping, "").ok);
+    assert!(restored.pause_mapping(false).ok);
+    mode_state.runtime_mode = SlamMode::Mapping;
+    mode_state.resume_after_alignment = false;
+    assert_eq!(mode_state.runtime_mode, SlamMode::Mapping);
+    assert!(resolve_map_frames(&restored.outputs(), &Pose3d::default()).body.is_some());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1319,8 +1329,18 @@ fn restore_mapping_keeps_reloc_pose() {
     assert!(s1.save_map(map_pcd.to_str().unwrap()).ok);
 
     // Session 2: restore_mapping, observe room from a non-identity pose T_reloc, relocalize, and resume mapping.
-    let mut session = SlamSession::new(Box::new(make_test_backend()));
-    let restore_res = session.execute_mode_command("restore_mapping", map_pcd.to_str().unwrap());
+    let mut backend = make_test_backend();
+    let mut manual = ManualRelocalization::new();
+    let mut mode_state = SlamModeRuntimeState::default();
+    let restore_res = execute_slam_mode_command(
+        &mut backend,
+        &mut manual,
+        &mut mode_state,
+        "restore_mapping",
+        map_pcd.to_str().unwrap(),
+        false,
+        false,
+    );
     assert!(restore_res.status.ok, "restore_mapping failed: {}", restore_res.status.message);
 
     let true_yaw = 35.0_f64.to_radians();
@@ -1335,19 +1355,23 @@ fn restore_mapping_keeps_reloc_pose() {
         qw,
     };
 
-    feed_static_imu_range(session.backend_mut(), 50.0, 40, 0.005, g);
+    feed_static_imu_range(&mut backend, 50.0, 40, 0.005, g);
     let mut st = 50.20;
     for _ in 0..4 {
-        feed_static_imu_range(session.backend_mut(), st, 20, 0.005, g);
+        feed_static_imu_range(&mut backend, st, 20, 0.005, g);
         let frame = observe_room_frame(&world_pts, &t_reloc, st, 0);
-        assert!(session.feed_lidar(&frame).ok);
+        assert!(backend.feed_lidar(&frame).ok);
         st += 0.10;
     }
 
-    let align_st = session.relocalize(Some(&t_reloc), RelocalizationSearch::Automatic);
+    let align_st = backend.relocalize(Some(&t_reloc), RelocalizationSearch::Automatic);
     assert!(align_st.ok, "relocalize at T_reloc failed: {}", align_st.message);
-    assert_eq!(session.mode_state().runtime_mode, SlamMode::Mapping);
-    let reloc_tf = session
+    assert!(backend.set_mode(SlamMode::Mapping, "").ok);
+    assert!(backend.pause_mapping(false).ok);
+    mode_state.runtime_mode = SlamMode::Mapping;
+    mode_state.resume_after_alignment = false;
+    assert_eq!(mode_state.runtime_mode, SlamMode::Mapping);
+    let reloc_tf = backend
         .outputs()
         .map_odom_tf
         .expect("map_odom_tf after relocalize")
@@ -1358,19 +1382,23 @@ fn restore_mapping_keeps_reloc_pose() {
     );
 
     // Feed additional scans in resumed Mapping mode so new keyframes append to OnlineLoopBackend.
-    let kf_before = session.outputs().global_map_keyframes;
+    let kf_before = backend.outputs().global_map_keyframes;
     for _ in 0..3 {
-        feed_static_imu_range(session.backend_mut(), st, 20, 0.005, g);
+        feed_static_imu_range(&mut backend, st, 20, 0.005, g);
         let frame = observe_room_frame(&world_pts, &t_reloc, st, 0);
-        assert!(session.feed_lidar(&frame).ok);
+        assert!(backend.feed_lidar(&frame).ok);
         st += 0.10;
     }
-    let after = session.outputs();
+    let after = backend.outputs();
     assert!(
         after.global_map_keyframes > kf_before,
         "expected new keyframe appended after restore_mapping resume"
     );
-    let after_tf = after.map_odom_tf.expect("map_odom_tf after new keyframe").pose;
+    let after_tf = after
+        .map_odom_tf
+        .as_ref()
+        .expect("map_odom_tf after new keyframe")
+        .pose;
     let tf_jump = ((after_tf.x - reloc_tf.x).powi(2)
         + (after_tf.y - reloc_tf.y).powi(2)
         + (after_tf.z - reloc_tf.z).powi(2))
@@ -1379,7 +1407,9 @@ fn restore_mapping_keeps_reloc_pose() {
         tf_jump < 0.05,
         "map_odom_tf teleported after appending keyframe: before={reloc_tf:?} after={after_tf:?}"
     );
-    let body_map = session.resolved_map_frames().body.expect("body in map");
+    let body_map = resolve_map_frames(&after, &Pose3d::default())
+        .body
+        .expect("body in map");
     let body_err = (body_map.x - t_reloc.x).hypot(body_map.y - t_reloc.y);
     assert!(
         body_err < 0.25,

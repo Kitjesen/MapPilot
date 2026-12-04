@@ -1,23 +1,21 @@
-"""lingtu.runtime.msgs.semantic 鈥?semantic navigation message types.
+"""lingtu.runtime.msgs.semantic — semantic navigation message types.
 
-Defines Detection3D, SceneGraph, GoalResult, and NavigationCommand.
-for LingTu semantic perception and command contracts.
+Defines Detection3D, SceneGraph, and GoalResult for LingTu semantic perception
+and command contracts.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from runtime.tf.frames import map_frame_id
 
-from .geometry import Pose, PoseStamped, Quaternion, Twist, Vector3
+from .geometry import Pose, PoseStamped, Quaternion, Vector3
 from .numpy_compat import np
-from .protocol import json_message_decode, json_message_encode
 from .sensor import CameraIntrinsics, Image
 
 SEMANTIC_MSG_MAP_FRAME_ID = map_frame_id()
@@ -113,68 +111,6 @@ class Detection3D:
             ts=float(d.get("ts", 0)),
         )
 
-    def encode(self) -> bytes:
-        """Binary encoding."""
-        id_b = self.id.encode("utf-8")
-        label_b = self.label.encode("utf-8")
-        bbox = self.bbox_2d + [0.0] * max(0, 4 - len(self.bbox_2d))
-        has_clip = 1 if self.clip_feature is not None else 0
-        header = struct.pack(
-            "<HHf3d4ddB",
-            len(id_b), len(label_b), self.confidence,
-            self.position.x, self.position.y, self.position.z,
-            bbox[0], bbox[1], bbox[2], bbox[3],
-            self.ts, has_clip,
-        )
-        parts = [header, id_b, label_b]
-        if self.clip_feature is not None:
-            clip_arr = np.asarray(self.clip_feature, dtype=np.float32)
-            parts.append(struct.pack("<I", clip_arr.size))
-            parts.append(clip_arr.tobytes())
-        if self.dino_feature is not None:
-            dino_arr = np.asarray(self.dino_feature, dtype=np.float32)
-            parts.append(struct.pack("<BI", 1, dino_arr.size))
-            parts.append(dino_arr.tobytes())
-        return b"".join(parts)
-
-    @classmethod
-    def decode(cls, data: bytes) -> Detection3D:
-        # header: 2H(4) + f(4) + 3d(24) + 4d(32) + d(8) + B(1) = 73 bytes
-        hdr_fmt = struct.Struct("<HHf3d4ddB")
-        vals = hdr_fmt.unpack(data[: hdr_fmt.size])
-        id_len, label_len, conf = vals[0], vals[1], vals[2]
-        px, py, pz = vals[3], vals[4], vals[5]
-        b0, b1, b2, b3 = vals[6], vals[7], vals[8], vals[9]
-        ts_val = vals[10]
-        has_clip = vals[11]
-        off = hdr_fmt.size
-        det_id = data[off: off + id_len].decode("utf-8")
-        off += id_len
-        label = data[off: off + label_len].decode("utf-8")
-        off += label_len
-        clip_feature = None
-        if has_clip:
-            clip_size = struct.unpack("<I", data[off: off + 4])[0]
-            off += 4
-            clip_feature = np.frombuffer(data[off: off + clip_size * 4], dtype=np.float32).copy()
-            off += clip_size * 4
-        dino_feature = None
-        if len(data) > off:
-            has_dino = struct.unpack("<B", data[off: off + 1])[0]
-            off += 1
-            if has_dino:
-                dino_size = struct.unpack("<I", data[off: off + 4])[0]
-                off += 4
-                dino_feature = np.frombuffer(
-                    data[off: off + dino_size * 4], dtype=np.float32
-                ).copy()
-        return cls(
-            id=det_id, label=label, confidence=conf,
-            position=Vector3(px, py, pz),
-            bbox_2d=[b0, b1, b2, b3], clip_feature=clip_feature,
-            dino_feature=dino_feature, ts=ts_val,
-        )
-
     def __repr__(self) -> str:
         clip_str = f", clip={self.clip_feature.shape}" if self.clip_feature is not None else ""
         dino_str = f", dino={self.dino_feature.shape}" if self.dino_feature is not None else ""
@@ -219,13 +155,6 @@ class Relation:
     def __repr__(self) -> str:
         return f"Relation({self.subject_id} --{self.predicate}--> {self.object_id})"
 
-    def encode(self) -> bytes:
-        return json_message_encode(self)
-
-    @classmethod
-    def decode(cls, data: bytes) -> Relation:
-        return json_message_decode(data, cls)
-
 
 @dataclass
 class Region:
@@ -255,13 +184,6 @@ class Region:
 
     def __repr__(self) -> str:
         return f"Region('{self.name}', objects={len(self.object_ids)})"
-
-    def encode(self) -> bytes:
-        return json_message_encode(self)
-
-    @classmethod
-    def decode(cls, data: bytes) -> Region:
-        return json_message_decode(data, cls)
 
 
 # ---------------------------------------------------------------------------
@@ -468,17 +390,6 @@ class SceneGraph:
         """Deserialize from JSON string."""
         return cls.from_dict(json.loads(s))
 
-    def encode(self) -> bytes:
-        """Binary encoding via JSON intermediate."""
-        payload = self.to_json().encode("utf-8")
-        return struct.pack("<I", len(payload)) + payload
-
-    @classmethod
-    def decode(cls, data: bytes) -> SceneGraph:
-        length = struct.unpack("<I", data[:4])[0]
-        payload = data[4: 4 + length].decode("utf-8")
-        return cls.from_json(payload)
-
     def __repr__(self) -> str:
         return (
             f"SceneGraph(objects={len(self.objects)}, relations={len(self.relations)}, "
@@ -552,84 +463,8 @@ class GoalResult:
             score_entropy=float(d.get("score_entropy", 0)),
         )
 
-    def encode(self) -> bytes:
-        payload = json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
-        return struct.pack("<I", len(payload)) + payload
-
-    @classmethod
-    def decode(cls, data: bytes) -> GoalResult:
-        length = struct.unpack("<I", data[:4])[0]
-        return cls.from_dict(json.loads(data[4: 4 + length].decode("utf-8")))
-
     def __repr__(self) -> str:
         return (
             f"GoalResult(action='{self.action}', label='{self.target_label}', "
             f"conf={self.confidence:.2f}, valid={self.is_valid}, path='{self.path}')"
         )
-
-
-# ---------------------------------------------------------------------------
-# NavigationCommand
-# ---------------------------------------------------------------------------
-
-@dataclass
-class NavigationCommand:
-    """Navigation command 鈥?convertible to Twist for cmd_vel."""
-
-    msg_name: ClassVar[str] = "lingtu_msgs.NavigationCommand"
-    command_type: str = "velocity"  # velocity | goto | label
-    target_position: Vector3 | None = None
-    target_label: str | None = None
-    linear_x: float = 0.0
-    linear_y: float = 0.0
-    angular_z: float = 0.0
-    confidence: float = 1.0
-
-    def to_twist(self) -> Twist:
-        """Convert to Twist velocity command."""
-        return Twist(
-            linear=Vector3(self.linear_x, self.linear_y, 0.0),
-            angular=Vector3(0.0, 0.0, self.angular_z),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {
-            "command_type": self.command_type,
-            "linear_x": self.linear_x,
-            "linear_y": self.linear_y,
-            "angular_z": self.angular_z,
-            "confidence": self.confidence,
-        }
-        if self.target_position is not None:
-            d["target_position"] = [self.target_position.x, self.target_position.y,
-                                    self.target_position.z]
-        if self.target_label is not None:
-            d["target_label"] = self.target_label
-        return d
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> NavigationCommand:
-        tp = d.get("target_position")
-        target_position = Vector3(float(tp[0]), float(tp[1]), float(tp[2])) if tp else None
-        return cls(
-            command_type=str(d.get("command_type", "velocity")),
-            target_position=target_position,
-            target_label=d.get("target_label"),
-            linear_x=float(d.get("linear_x", 0)),
-            linear_y=float(d.get("linear_y", 0)),
-            angular_z=float(d.get("angular_z", 0)),
-            confidence=float(d.get("confidence", 1.0)),
-        )
-
-    def __repr__(self) -> str:
-        return (
-            f"NavigationCommand(type='{self.command_type}', "
-            f"vx={self.linear_x:.2f}, wz={self.angular_z:.2f})"
-        )
-
-    def encode(self) -> bytes:
-        return json_message_encode(self)
-
-    @classmethod
-    def decode(cls, data: bytes) -> NavigationCommand:
-        return json_message_decode(data, cls)

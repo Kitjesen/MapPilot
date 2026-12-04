@@ -69,12 +69,13 @@ def test_environment_map_feedback_marks_old_scene_stale_and_does_not_claim_eleva
     from gateway.maps.status import EnvironmentMapFeedback
 
     feedback = EnvironmentMapFeedback(freshness_limit_s=5.0)
-    feedback.observe_scene(_current_scene(stamp_s=10.0))
+    feedback.observe_scene(_current_scene(stamp_s=10.0), received_mono=10.0)
 
     payload = feedback.snapshot(
         traversability_status={"stamp_s": 10.0, "counters": {"published": 3}},
         nav_endpoint_status={"has_traversability": True},
         now_s=16.0,
+        now_mono=16.0,
     )
 
     assert payload["state"] == "stale"
@@ -82,6 +83,16 @@ def test_environment_map_feedback_marks_old_scene_stale_and_does_not_claim_eleva
     assert payload["layers"]["scene"]["state"] == "stale"
     assert payload["layers"]["elevation"]["state"] == "stale"
     assert payload["layers"]["traversability"]["state"] == "stale"
+
+
+# A just-received MapScene stamped 919.6 s behind host wall time (no RTC) is current.
+def test_environment_map_feedback_ignores_sensor_clock_skew() -> None:
+    from gateway.maps.status import EnvironmentMapFeedback
+
+    feedback = EnvironmentMapFeedback(freshness_limit_s=5.0)
+    feedback.observe_scene(_current_scene(stamp_s=1000.0 - 919.6))
+    payload = feedback.snapshot(traversability_status=None, nav_endpoint_status=None, now_s=1000.0)
+    assert payload["layers"]["scene"]["state"] == "ready"
 
 
 def test_environment_map_feedback_does_not_call_an_undated_risk_engine_current() -> None:

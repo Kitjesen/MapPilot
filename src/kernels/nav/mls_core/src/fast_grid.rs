@@ -256,7 +256,75 @@ impl ColumnGrid<i32> {
     }
 }
 
+pub(crate) struct DenseCols<'a> {
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) starts: &'a [u32],
+    pub(crate) lens: &'a [u16],
+    pub(crate) values: &'a [(i32, u32)],
+}
+
+impl<'a> DenseCols<'a> {
+    #[inline]
+    pub(crate) fn find_z_slot(&self, slot: usize, z: i32) -> Option<u32> {
+        let len = self.lens[slot] as usize;
+        if len == 0 {
+            return None;
+        }
+        let start = self.starts[slot] as usize;
+        if len == 1 {
+            let (tz, idx) = self.values[start];
+            return (tz == z).then_some(idx);
+        }
+        let slice = &self.values[start..start + len];
+        if len <= 8 {
+            slice.iter().find_map(|&(tz, idx)| (tz == z).then_some(idx))
+        } else {
+            slice
+                .binary_search_by_key(&z, |&(tz, _)| tz)
+                .ok()
+                .map(|p| slice[p].1)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_z(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
+        if dx >= self.width || dy >= self.height {
+            return None;
+        }
+        self.find_z_slot(dy * self.width + dx, z)
+    }
+}
+
 impl ColumnGrid<(i32, u32)> {
+    #[inline]
+    pub(crate) fn as_dense(&self) -> Option<DenseCols<'_>> {
+        match self {
+            Self::Dense {
+                min_x,
+                min_y,
+                width,
+                height,
+                starts,
+                lens,
+                values,
+            } => Some(DenseCols {
+                min_x: *min_x,
+                min_y: *min_y,
+                width: *width,
+                height: *height,
+                starts,
+                lens,
+                values,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_sorted_indexed(cells: &[SurfaceCell]) -> Self {
         debug_assert!(cells.len() <= u32::MAX as usize);
         Self::from_sorted_cells_mapped(cells, |idx, c| (c.z, idx as u32))

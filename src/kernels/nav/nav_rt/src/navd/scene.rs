@@ -1,0 +1,2675 @@
+//! 3D local obstacle scene, scan grid cache, and async global/scene workers.
+
+use super::*;
+
+// ============================================================================
+// 3D Local Obstacle Scene & SCAN Safety Gate
+// ============================================================================
+
+#[derive(Clone)]
+pub struct ScanGridSnapshot {
+    pub check_obstacle: bool,
+    pub resolution_m: f64,
+    pub size_x: usize,
+    pub size_y: usize,
+    pub size_z: usize,
+    pub min_xyz: [f64; 3],
+    pub max_xyz: [f64; 3],
+    pub cylinder_offset_m: f64,
+    pub cylinder_radius_m: f64,
+    pub clearance_below_m: f64,
+    pub clearance_above_m: f64,
+    pub heading_align_rad: f64,
+    pub max_yaw_rate_rad_s: f64,
+    pub robot_pos: [f64; 3],
+    pub robot_yaw: f64,
+    pub no_go_boxes: Vec<LtScanNoGoBox>,
+    pub inflated_bits: Arc<Vec<u8>>,
+    pub measured_bits: Arc<Vec<u8>>,
+}
+
+impl ScanGridSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    fn make_grid_cfg(
+        check_obstacle: bool,
+        allow_boundary_departure: bool,
+        resolution_m: f64,
+        cylinder_offset_m: f64,
+        cylinder_radius_m: f64,
+        clearance_below_m: f64,
+        clearance_above_m: f64,
+        heading_align_rad: f64,
+        max_yaw_rate_rad_s: f64,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        pred_age: f64,
+        pred_horizon: f64,
+        size_x: usize,
+        size_y: usize,
+        size_z: usize,
+        min_xyz: [f64; 3],
+        max_xyz: [f64; 3],
+    ) -> LtScanGridConfig {
+        LtScanGridConfig {
+            valid: 1,
+            check_obstacle: u8::from(check_obstacle),
+            collision_valid: 1,
+            allow_boundary_departure: u8::from(allow_boundary_departure),
+            configured_resolution: resolution_m,
+            cylinder_offset: cylinder_offset_m,
+            cylinder_radius: cylinder_radius_m,
+            clearance_below: clearance_below_m,
+            clearance_above: clearance_above_m,
+            heading_align_threshold_rad: heading_align_rad,
+            max_departure_yaw_rate_rad_s: max_yaw_rate_rad_s,
+            heading_sweep_padding: 0.0,
+            robot_yaw,
+            robot_pos,
+            prediction_age_s: pred_age,
+            prediction_horizon_s: pred_horizon,
+            size_x: size_x as i32,
+            size_y: size_y as i32,
+            size_z: size_z as i32,
+            resolution: resolution_m,
+            aabb_min: min_xyz,
+            aabb_max: max_xyz,
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        }
+    }
+
+    pub fn build_grid(&self) -> ScanGrid {
+        let scan_cfg = Self::make_grid_cfg(
+            self.check_obstacle,
+            true,
+            self.resolution_m,
+            self.cylinder_offset_m,
+            self.cylinder_radius_m,
+            self.clearance_below_m,
+            self.clearance_above_m,
+            self.heading_align_rad,
+            self.max_yaw_rate_rad_s,
+            self.robot_pos,
+            self.robot_yaw,
+            0.0,
+            0.0,
+            self.size_x,
+            self.size_y,
+            self.size_z,
+            self.min_xyz,
+            self.max_xyz,
+        );
+        ScanGrid::from_parts(
+            &scan_cfg,
+            Vec::new(),
+            self.no_go_boxes.clone(),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    pub fn bitmaps(&self) -> ScanBitmaps<'_> {
+        ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        }
+    }
+}
+
+pub struct ObstacleScene3D {
+    local_map: LocalObstacleMap,
+    motion_layer: MotionLayer,
+    dynamic_cluster_count: usize,
+    pub(super) grid: SceneGridCache,
+    initialized: bool,
+    pub last_cloud_at_s: f64,
+    pub cloud_count: u64,
+    scratch_xyzh: Vec<f32>,
+    scratch_static_xyzh: Vec<f32>,
+    sensor_offset_x_m: f64,
+    sensor_offset_y_m: f64,
+    sensor_offset_z_m: f64,
+    last_sensor_origin: [f64; 3],
+    support_height_m: f64,
+    max_ray_range_m: f64,
+    prev_dynamic_boxes: Vec<Box3>,
+    prev_dynamic_until_s: f64,
+    last_ground_z: f64,
+    last_robot_xy: [f64; 2],
+    mapped_support_path: Vec<[f64; 3]>,
+}
+
+type Box3 = ([f64; 3], [f64; 3]);
+
+// Build AABBs for confirmed dynamic clusters/predicted volumes so moving actors are kept
+// in MotionLayer predictions instead of leaving static ghost voxels in LocalObstacleMap.
+fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3>, Vec<Box3>) {
+    let mut filter_boxes = Vec::new();
+    let mut clear_boxes = Vec::new();
+    let floor_z = ground_z + 0.10;
+    const PAD_M: f64 = 0.18;
+
+    for c in motion_layer.dynamic_clusters() {
+        let r = c.radius_xy.max(0.15) + PAD_M;
+        let z_lo = (c.min_z - PAD_M).max(floor_z);
+        let z_hi = c.max_z + PAD_M;
+        if !(c.x.is_finite()
+            && c.y.is_finite()
+            && r.is_finite()
+            && z_lo.is_finite()
+            && z_hi.is_finite())
+            || z_lo > z_hi
+        {
+            continue;
+        }
+        let b = ([c.x - r, c.y - r, z_lo], [c.x + r, c.y + r, z_hi]);
+        filter_boxes.push(b);
+        clear_boxes.push(b);
+
+        if c.vx.is_finite() && c.vy.is_finite() {
+            let speed = c.vx.hypot(c.vy);
+            if speed > 0.10 {
+                let dt_back = c.age_s.clamp(0.15, 0.60);
+                let step = (speed * dt_back).min(0.80);
+                let prev_x = c.x - c.vx * (step / speed);
+                let prev_y = c.y - c.vy * (step / speed);
+                clear_boxes.push((
+                    [c.x.min(prev_x) - r, c.y.min(prev_y) - r, z_lo],
+                    [c.x.max(prev_x) + r, c.y.max(prev_y) + r, z_hi],
+                ));
+            }
+        }
+    }
+
+    for v in motion_layer.predicted_volumes() {
+        let r = v.radius.max(0.15) + PAD_M;
+        let z_lo = (v.min_z - PAD_M).max(floor_z);
+        let z_hi = v.max_z + PAD_M;
+        if !v.start.iter().all(|x| x.is_finite())
+            || !r.is_finite()
+            || !z_lo.is_finite()
+            || !z_hi.is_finite()
+            || z_lo > z_hi
+        {
+            continue;
+        }
+        let b = (
+            [v.start[0] - r, v.start[1] - r, z_lo],
+            [v.start[0] + r, v.start[1] + r, z_hi],
+        );
+        filter_boxes.push(b);
+        clear_boxes.push(b);
+    }
+
+    (filter_boxes, clear_boxes)
+}
+
+fn filter_static_points(xyzh: &[f32], boxes: &[Box3], ground_z: f64, out: &mut Vec<f32>) {
+    let floor_z = ground_z + 0.10;
+    out.clear();
+    out.reserve(xyzh.len());
+    for pt in xyzh.chunks_exact(4) {
+        let (x, y, z) = (pt[0] as f64, pt[1] as f64, pt[2] as f64);
+        let inside = z >= floor_z
+            && boxes.iter().any(|(mn, mx)| {
+                x >= mn[0] && x <= mx[0] && y >= mn[1] && y <= mx[1] && z >= mn[2] && z <= mx[2]
+            });
+        if !inside {
+            out.extend_from_slice(pt);
+        }
+    }
+}
+
+impl ObstacleScene3D {
+    pub fn new(cfg: &NavdConfig) -> Self {
+        let res = cfg.obstacle_voxel_size_m.clamp(0.04, 0.20);
+        let span_xy = ((11.0 / res).round() as usize).clamp(64, 220);
+        let span_z = ((3.0 / res).round() as usize).clamp(32, 60);
+        let max_ray_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 10.0);
+        let inflation_radius_m = if cfg.live_obstacle_inflation_radius_m > 0.0 {
+            cfg.live_obstacle_inflation_radius_m
+                .max(cfg.collision_cylinder_radius_m)
+        } else {
+            cfg.collision_cylinder_radius_m
+        }
+        .clamp(0.05, 1.5);
+        let lm_cfg = LocalMapConfig {
+            resolution_m: res,
+            size_x: span_xy,
+            size_y: span_xy,
+            size_z: span_z,
+            max_ray_range_m,
+            min_range_m: 0.20,
+            inflation_radius_m,
+            inflate_z_min_m: -cfg.collision_clearance_above_m.max(0.25),
+            inflate_z_max_m: cfg.collision_clearance_below_m.max(0.05),
+            roll_slide_m: (res * 2.0).max(0.15),
+        };
+        let local_map = LocalObstacleMap::new(lm_cfg)
+            .unwrap_or_else(|| LocalObstacleMap::new(LocalMapConfig::default()).unwrap());
+        let mut motion_cfg = LtMotionLayerConfig::default();
+        // Use >= 0.08 m voxels so 5x5x5 BFS (+/-16 cm reach) avoids fragmenting distant sparse
+        // pedestrian torsos/legs, and triple ray-clearing budget for dense 20k-pt Mid-360 scans.
+        motion_cfg.voxel_size_m = res.clamp(0.08, 0.15);
+        motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
+        motion_cfg.max_clearing_rays = 1536;
+        let motion_layer = MotionLayer::new(motion_cfg);
+        let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
+        Self {
+            local_map,
+            motion_layer,
+            dynamic_cluster_count: 0,
+            grid,
+            initialized: false,
+            last_cloud_at_s: 0.0,
+            cloud_count: 0,
+            scratch_xyzh: Vec::new(),
+            scratch_static_xyzh: Vec::new(),
+            sensor_offset_x_m: cfg.sensor_offset_x_m,
+            sensor_offset_y_m: cfg.sensor_offset_y_m,
+            sensor_offset_z_m: cfg.sensor_offset_z_m,
+            last_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
+            support_height_m: cfg
+                .octo_options
+                .support_height_m
+                .max(cfg.collision_clearance_below_m + 0.18),
+            max_ray_range_m,
+            prev_dynamic_boxes: Vec::new(),
+            prev_dynamic_until_s: -10.0,
+            last_ground_z: 0.0,
+            last_robot_xy: [0.0, 0.0],
+            mapped_support_path: Vec::new(),
+        }
+    }
+
+    pub fn set_mapped_support_path(&mut self, path: &[[f64; 3]]) {
+        if self.mapped_support_path.as_slice() != path {
+            self.mapped_support_path.clear();
+            self.mapped_support_path.extend_from_slice(path);
+            self.grid.last_map_gen = u64::MAX;
+        }
+    }
+
+    pub fn ensure_initialized(&mut self, robot_pos: [f64; 3]) {
+        if !self.initialized {
+            self.local_map.update(robot_pos, &[]);
+            self.initialized = true;
+            self.grid.last_map_gen = u64::MAX;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.local_map.clear();
+        self.motion_layer.clear();
+        self.dynamic_cluster_count = 0;
+        self.grid.last_motion_stamp_s = -1.0;
+        self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
+        self.last_cloud_at_s = 0.0;
+        self.cloud_count = 0;
+        self.initialized = false;
+        self.prev_dynamic_boxes.clear();
+        self.prev_dynamic_until_s = -10.0;
+        self.last_ground_z = 0.0;
+        self.last_robot_xy = [0.0, 0.0];
+        self.mapped_support_path.clear();
+    }
+
+    pub fn ingest_cloud(
+        &mut self,
+        sensor_origin: [f64; 3],
+        cloud: &msg::PointCloud2,
+        now_s: f64,
+        mono_s: f64,
+    ) {
+        self.ingest_cloud_transformed(sensor_origin, cloud, None, None, now_s, mono_s);
+    }
+
+    pub fn ingest_cloud_transformed(
+        &mut self,
+        sensor_origin: [f64; 3],
+        cloud: &msg::PointCloud2,
+        map_body: Option<&RigidTransform>,
+        map_odom: Option<&RigidTransform>,
+        now_s: f64,
+        mono_s: f64,
+    ) {
+        let Some((ox, oy, oz)) = cloud_xyz_offsets(cloud) else {
+            return;
+        };
+        let step = cloud.point_step as usize;
+        if step < 12 || cloud.data.is_empty() {
+            return;
+        }
+        let (tf, add_sensor_offset): (Option<&RigidTransform>, bool) =
+            match cloud.header.frame_id.as_str() {
+                "map" | "" => (None, false),
+                "odom" => match map_odom {
+                    Some(t) => (Some(t), false),
+                    None => return,
+                },
+                "body" | "base_link" | "base" => match map_body {
+                    Some(t) => (Some(t), false),
+                    None => return,
+                },
+                "lidar_link" => match map_body {
+                    Some(t) => (Some(t), true),
+                    None => return,
+                },
+                _ => return,
+            };
+        let n_pts = cloud.data.len() / step;
+        // Derive floor elevation from base Z minus support height when body pose is known;
+        // fallback preserves unit tests passing sensor_origin directly above z = 0.
+        let ground_z = map_body
+            .map(|t| t.tz - self.support_height_m)
+            .unwrap_or(sensor_origin[2] - self.sensor_offset_z_m) as f32;
+        let body_from_map = map_body.map(RigidTransform::inverse);
+        self.scratch_xyzh.clear();
+        self.scratch_xyzh.reserve(n_pts * 4);
+        for i in 0..n_pts {
+            let base = i * step;
+            let x = read_f32_le(&cloud.data, base + ox);
+            let y = read_f32_le(&cloud.data, base + oy);
+            let z = read_f32_le(&cloud.data, base + oz);
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                let (wx, wy, wz) = if let Some(t) = tf {
+                    let pt = if add_sensor_offset {
+                        [
+                            x as f64 + self.sensor_offset_x_m,
+                            y as f64 + self.sensor_offset_y_m,
+                            z as f64 + self.sensor_offset_z_m,
+                        ]
+                    } else {
+                        [x as f64, y as f64, z as f64]
+                    };
+                    let mp = t.transform_point(pt);
+                    (mp[0] as f32, mp[1] as f32, mp[2] as f32)
+                } else {
+                    (x, y, z)
+                };
+                if let (Some(t), Some(inv)) = (map_body, body_from_map.as_ref()) {
+                    let dx = (wx as f64) - t.tx;
+                    let dy = (wy as f64) - t.ty;
+                    if dx.abs() <= 0.40 && dy.abs() <= 0.40 {
+                        let bp = inv.transform_point([wx as f64, wy as f64, wz as f64]);
+                        // Nose-mounted LiDAR rays can graze swinging legs/wheels under the chassis core
+                        // beyond min_range_m; keep bounds strictly inside external wall contact (>= 0.42 m).
+                        if bp[0].abs() <= 0.28
+                            && bp[1].abs() <= 0.20
+                            && bp[2] >= -0.40
+                            && bp[2] <= 0.12
+                        {
+                            continue;
+                        }
+                    }
+                }
+                self.scratch_xyzh.push(wx);
+                self.scratch_xyzh.push(wy);
+                self.scratch_xyzh.push(wz);
+                self.scratch_xyzh.push((wz - ground_z).max(0.0));
+            }
+        }
+        // Feed the full unfiltered 3D scan into MotionLayer first so confirmed moving
+        // obstacles are separated into dynamic predictions before updating the static map
+        // (matching the upstream SCAN separation contract in UPSTREAM.md).
+        let hdr_stamp = (cloud.header.stamp.sec as f64) + (cloud.header.stamp.nanosec as f64) * 1e-9;
+        let mut motion_stamp = if hdr_stamp.is_finite() && hdr_stamp > 0.0 {
+            hdr_stamp
+        } else {
+            mono_s
+        };
+        if self.grid.last_motion_stamp_s >= 0.0 && motion_stamp <= self.grid.last_motion_stamp_s {
+            motion_stamp = self.grid.last_motion_stamp_s + 1e-3;
+        }
+        self.grid.last_motion_stamp_s = motion_stamp;
+        self.last_sensor_origin = sensor_origin;
+        let origin = LtSensorOrigin {
+            x: sensor_origin[0],
+            y: sensor_origin[1],
+            z: sensor_origin[2],
+            valid: 1,
+        };
+        self.motion_layer
+            .update_from_scan(origin, &self.scratch_xyzh, motion_stamp, None);
+        let vol_count = self.motion_layer.prepare_predicted_volumes(motion_stamp);
+        self.dynamic_cluster_count = self.motion_layer.dynamic_clusters().len();
+        self.grid.predictions.clear();
+        if vol_count > 0 {
+            self.grid.predictions.reserve(vol_count);
+            for v in self.motion_layer.predicted_volumes() {
+                self.grid.predictions.push(LtScanPrediction {
+                    start_x: v.start[0],
+                    start_y: v.start[1],
+                    end_x: v.end[0],
+                    end_y: v.end[1],
+                    radius: v.radius + self.grid.cylinder_radius_m,
+                    min_z: v.min_z - self.grid.clearance_above_m,
+                    max_z: v.max_z + self.grid.clearance_below_m,
+                });
+            }
+        }
+        self.grid.last_prediction_mono_s = mono_s;
+
+        // Clear vacated and current dynamic footprints before updating static occupancy;
+        // retain prior dynamic boxes briefly so stopping/exiting actors do not freeze
+        // into static ghost trails (any live stationary points immediately re-occupy).
+        self.last_ground_z = ground_z as f64;
+        self.last_robot_xy = map_body
+            .map(|t| [t.tx, t.ty])
+            .unwrap_or([sensor_origin[0], sensor_origin[1]]);
+        let (filter_boxes, clear_boxes) = collect_dynamic_boxes(&self.motion_layer, ground_z as f64);
+        if mono_s <= self.prev_dynamic_until_s {
+            for &(bmin, bmax) in &self.prev_dynamic_boxes {
+                let _ = self.local_map.clear_occupied_box(bmin, bmax);
+            }
+        } else if !self.prev_dynamic_boxes.is_empty() {
+            self.prev_dynamic_boxes.clear();
+        }
+        if clear_boxes.is_empty() {
+            self.local_map.update(sensor_origin, &self.scratch_xyzh);
+        } else {
+            for &(bmin, bmax) in &clear_boxes {
+                let _ = self.local_map.clear_occupied_box(bmin, bmax);
+            }
+            self.prev_dynamic_boxes = clear_boxes;
+            self.prev_dynamic_until_s = mono_s + 0.60;
+            filter_static_points(
+                &self.scratch_xyzh,
+                &filter_boxes,
+                ground_z as f64,
+                &mut self.scratch_static_xyzh,
+            );
+            self.local_map.update(sensor_origin, &self.scratch_static_xyzh);
+        }
+        if self.cloud_count.is_multiple_of(2) {
+            let _ = self.local_map.prune_ray_adjacent_ghosts(
+                10,
+                ground_z as f64 + 0.14,
+                self.max_ray_range_m,
+                sensor_origin,
+            );
+        }
+
+        self.initialized = true;
+        self.last_cloud_at_s = now_s;
+        self.cloud_count += 1;
+    }
+
+    pub fn extract_observed_clear_columns(
+        &self,
+        sensor_origin: [f64; 3],
+        ground_z: f64,
+    ) -> Vec<ObservedClearColumn> {
+        let body_height = (self.support_height_m + self.grid.clearance_above_m).max(0.55);
+        self.local_map
+            .extract_observed_clear_columns(
+                0.20,
+                sensor_origin,
+                self.max_ray_range_m.min(5.0),
+                ground_z,
+                body_height,
+            )
+            .into_iter()
+            .map(|c| ObservedClearColumn {
+                x: c[0],
+                y: c[1],
+                floor_z: c[2],
+                clear_min_z: c[3],
+                clear_max_z: c[4],
+            })
+            .collect()
+    }
+
+    pub fn live_obstacle_columns(&self) -> Vec<[f64; 4]> {
+        if !self.initialized || self.cloud_count == 0 {
+            return Vec::new();
+        }
+        let body_height = (self.support_height_m + self.grid.clearance_above_m).max(0.55);
+        self.local_map.extract_live_obstacle_columns(
+            0.20,
+            self.last_sensor_origin,
+            self.max_ray_range_m.min(5.0),
+            self.last_ground_z,
+            body_height,
+        )
+    }
+
+    pub fn dynamic_cluster_count(&self) -> usize {
+        self.dynamic_cluster_count
+    }
+
+    pub fn predicted_volume_count(&self) -> usize {
+        self.grid.predictions.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_scan_spline(
+        &mut self,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        measured_body_vel: LtNavTwist,
+        reference_path: &[[f64; 3]],
+        goal_xyz: [f64; 3],
+        goal_yaw: Option<f64>,
+        align_terminal_yaw: bool,
+        acceptance_radius_m: f64,
+        height_tolerance_m: f64,
+        max_vel: f64,
+        max_acc: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> ScanPlanOutcome {
+        self.ensure_initialized(pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.plan_scan_spline(
+            meta,
+            Some(pack),
+            planner,
+            pos,
+            yaw,
+            measured_body_vel,
+            reference_path,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            acceptance_radius_m,
+            height_tolerance_m,
+            max_vel,
+            max_acc,
+            now_s,
+            geofence,
+        )
+    }
+
+    pub fn snapshot_scan_grid(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        geofence: &GeofenceStore,
+        now_s: f64,
+    ) -> ScanGridSnapshot {
+        self.ensure_initialized(pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid
+            .snapshot_scan_grid(meta, Some(pack), pos, yaw, geofence, now_s)
+    }
+
+    pub fn check_scan_spline_collision(
+        &mut self,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> Option<f64> {
+        self.ensure_initialized(pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid
+            .check_scan_spline_collision(meta, Some(pack), planner, pos, yaw, now_s, geofence)
+    }
+
+    pub fn occupied_cells(&self) -> usize {
+        self.local_map.meta().occupied_cells
+    }
+
+    /// Sample up to `max_points` occupied 3D voxel centers nearest `sensor_origin` for status/video debug.
+    pub fn sample_debug_obstacle_points(
+        &self,
+        sensor_origin: [f64; 3],
+        max_points: usize,
+    ) -> Vec<[f32; 4]> {
+        if max_points == 0 {
+            return Vec::new();
+        }
+        let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;
+        let ox = sensor_origin[0] as f32;
+        let oy = sensor_origin[1] as f32;
+        let mut pts: Vec<([f32; 4], f32)> = Vec::with_capacity(self.local_map.hit_bounds_count());
+        self.local_map.for_each_hit_bounds(|b| {
+            let cx = 0.5 * (b[0] + b[3]);
+            let cy = 0.5 * (b[1] + b[4]);
+            let cz = 0.5 * (b[2] + b[5]);
+            if cx.is_finite() && cy.is_finite() && cz.is_finite() {
+                let dx = cx - ox;
+                let dy = cy - oy;
+                pts.push(([cx, cy, cz, (cz - ground_z).max(0.0)], dx * dx + dy * dy));
+            }
+        });
+        if pts.len() > max_points {
+            pts.select_nth_unstable_by(max_points, |a, b| a.1.total_cmp(&b.1));
+            pts.truncate(max_points);
+        }
+        pts.into_iter().map(|(p, _)| p).collect()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.local_map.meta().generation
+    }
+
+    pub fn voxel_resolution(&self) -> f64 {
+        self.local_map.meta().resolution_m
+    }
+
+    pub fn with_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.with_grid_view(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            false,
+            0.0,
+            f,
+        )
+    }
+
+    pub fn with_predicted_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.with_grid_view(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            true,
+            mono_s,
+            f,
+        )
+    }
+
+    /// Return whether the upcoming polyline span (within `lookahead_m`) collides in live 3D voxels.
+    pub fn path_segment_blocked(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+    ) -> bool {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.path_segment_blocked(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            false,
+            0.0,
+        )
+    }
+
+    pub fn path_segment_blocked_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.path_segment_blocked(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            true,
+            mono_s,
+        )
+    }
+
+    /// Compute a 3D collision-free local detour via `DynAStar` over the live `ScanGridView`.
+    pub fn plan_local_detour(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+    ) -> Option<Vec<[f64; 3]>> {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.plan_local_detour(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            false,
+            0.0,
+        )
+    }
+
+    pub fn plan_local_detour_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        self.ensure_initialized(robot_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.plan_local_detour(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            true,
+            mono_s,
+        )
+    }
+
+    pub fn evaluate_safety(
+        &mut self,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+    ) -> LtNavCmdSafetyDecision {
+        self.ensure_initialized(input.pose_pos);
+        let meta = self.local_map.meta();
+        let pack = LocalMapPackSource {
+            local_map: &mut self.local_map,
+            cloud_count: self.cloud_count,
+            ground_z: self.last_ground_z,
+            robot_xy: self.last_robot_xy,
+            mapped_path: &self.mapped_support_path,
+            support_height_m: self.support_height_m,
+        };
+        self.grid.evaluate_safety(
+            meta,
+            Some(pack),
+            input,
+            geofence,
+            enforce_autonomy_braking,
+            mono_s,
+        )
+    }
+}
+
+fn cloud_xyz_offsets(cloud: &msg::PointCloud2) -> Option<(usize, usize, usize)> {
+    let mut ox = None;
+    let mut oy = None;
+    let mut oz = None;
+    for f in &cloud.fields {
+        match f.name.as_str() {
+            "x" => ox = Some(f.offset as usize),
+            "y" => oy = Some(f.offset as usize),
+            "z" => oz = Some(f.offset as usize),
+            _ => {}
+        }
+    }
+    Some((ox?, oy?, oz?))
+}
+
+#[inline]
+fn read_f32_le(data: &[u8], off: usize) -> f32 {
+    if off + 4 > data.len() {
+        return f32::NAN;
+    }
+    f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+// ============================================================================
+// Async 3D MLS Global Planner Worker
+// ============================================================================
+
+pub enum PlanWorkerJob {
+    Prewarm {
+        request_id: String,
+        map_path: PathBuf,
+        identity: MlsMapIdentity,
+        options: LtMlsPlannerConfig,
+    },
+    ClearObserved {
+        map_id: String,
+        content_epoch: i64,
+        columns: Vec<ObservedClearColumn>,
+    },
+    PlanGoal {
+        goal_epoch: u64,
+        task_id: String,
+        request_id: String,
+        map_path: PathBuf,
+        identity: MlsMapIdentity,
+        start: LtMlsPose,
+        goal: LtMlsPose,
+        options: LtMlsPlannerConfig,
+        no_go: Vec<LtMlsMetricRegion>,
+        temporary_overlay: TemporaryOverlay,
+        live_obstacles: Vec<[f64; 4]>,
+        cancel: Arc<AtomicBool>,
+    },
+    PlanQuery {
+        request_id: String,
+        map_path: PathBuf,
+        identity: MlsMapIdentity,
+        start: LtMlsPose,
+        goal: LtMlsPose,
+        options: LtMlsPlannerConfig,
+        no_go: Vec<LtMlsMetricRegion>,
+        live_obstacles: Vec<[f64; 4]>,
+    },
+    Shutdown,
+}
+
+pub enum PlanWorkerReply {
+    Prewarmed {
+        request_id: String,
+        ok: bool,
+        reason: String,
+    },
+    GoalPlanned {
+        goal_epoch: u64,
+        task_id: String,
+        request_id: String,
+        result: Result<MlsPlanResult, String>,
+    },
+    QueryPlanned {
+        request_id: String,
+        start: [f64; 3],
+        goal: [f64; 3],
+        result: Result<MlsPlanResult, String>,
+    },
+}
+
+pub struct GlobalPlanWorker {
+    tx: Sender<PlanWorkerJob>,
+    rx: Receiver<PlanWorkerReply>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl GlobalPlanWorker {
+    pub fn spawn(cache_dir: Option<PathBuf>) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<PlanWorkerJob>();
+        let (rep_tx, rep_rx) = mpsc::channel::<PlanWorkerReply>();
+        let join = thread::spawn(move || {
+            let fixed_cache_dir = cache_dir.clone();
+            let session = PlannerSession::new(cache_dir);
+            let sync_cache_dir = |map_path: &Path| {
+                if fixed_cache_dir.is_none() {
+                    session.set_cache_dir(map_path.parent().map(|p| p.join(".nav")));
+                }
+            };
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    PlanWorkerJob::Prewarm {
+                        request_id,
+                        map_path,
+                        identity,
+                        options,
+                    } => {
+                        sync_cache_dir(&map_path);
+                        let res = session.prepare(&map_path, &identity, &options, || false);
+                        let (ok, reason) = match res {
+                            Ok(true) => (true, "prewarmed".to_owned()),
+                            Ok(false) => (false, "cancelled".to_owned()),
+                            Err(e) => (false, e.0),
+                        };
+                        let _ = rep_tx.send(PlanWorkerReply::Prewarmed {
+                            request_id,
+                            ok,
+                            reason,
+                        });
+                    }
+                    PlanWorkerJob::ClearObserved {
+                        map_id,
+                        content_epoch,
+                        columns,
+                    } => {
+                        let _ = session.clear_observed(&map_id, content_epoch, &columns);
+                    }
+                    PlanWorkerJob::PlanGoal {
+                        goal_epoch,
+                        task_id,
+                        request_id,
+                        map_path,
+                        identity,
+                        start,
+                        goal,
+                        options,
+                        no_go,
+                        mut temporary_overlay,
+                        live_obstacles,
+                        cancel,
+                    } => {
+                        sync_cache_dir(&map_path);
+                        let _ = session.prepare(&map_path, &identity, &options, || {
+                            cancel.load(AtomicOrdering::Relaxed)
+                        });
+                        if !live_obstacles.is_empty() {
+                            let room = MAX_TEMPORARY_BLOCKED_REGIONS
+                                .saturating_sub(temporary_overlay.blocked_regions.len())
+                                .min(48);
+                            let live_regions = session.filter_live_obstacles_to_regions(
+                                &identity.map_id,
+                                identity.content_epoch,
+                                start.point,
+                                &options,
+                                &live_obstacles,
+                                room,
+                            );
+                            if !live_regions.is_empty() {
+                                temporary_overlay.blocked_regions.extend(live_regions);
+                                temporary_overlay.revision = temporary_overlay.revision.max(1);
+                                temporary_overlay.frame_epoch =
+                                    temporary_overlay.frame_epoch.max(1);
+                                temporary_overlay.obstacle_generation =
+                                    temporary_overlay.obstacle_generation.max(1);
+                            }
+                        }
+                        let req = MlsPlanRequest {
+                            start,
+                            goal,
+                            options,
+                            temporary_overlay,
+                        };
+                        let result = session
+                            .run(&map_path, &identity, &req, &no_go, || {
+                                cancel.load(AtomicOrdering::Relaxed)
+                            })
+                            .map_err(|e| e.0);
+                        let _ = rep_tx.send(PlanWorkerReply::GoalPlanned {
+                            goal_epoch,
+                            task_id,
+                            request_id,
+                            result,
+                        });
+                    }
+                    PlanWorkerJob::PlanQuery {
+                        request_id,
+                        map_path,
+                        identity,
+                        start,
+                        goal,
+                        options,
+                        no_go,
+                        live_obstacles,
+                    } => {
+                        sync_cache_dir(&map_path);
+                        let _ = session.prepare(&map_path, &identity, &options, || false);
+                        let mut temporary_overlay = TemporaryOverlay::default();
+                        if !live_obstacles.is_empty() {
+                            let live_regions = session.filter_live_obstacles_to_regions(
+                                &identity.map_id,
+                                identity.content_epoch,
+                                start.point,
+                                &options,
+                                &live_obstacles,
+                                48,
+                            );
+                            if !live_regions.is_empty() {
+                                temporary_overlay.blocked_regions = live_regions;
+                                temporary_overlay.revision = 1;
+                                temporary_overlay.frame_epoch = 1;
+                                temporary_overlay.obstacle_generation = 1;
+                            }
+                        }
+                        let req = MlsPlanRequest {
+                            start,
+                            goal,
+                            options,
+                            temporary_overlay,
+                        };
+                        let result = session
+                            .run(&map_path, &identity, &req, &no_go, || false)
+                            .map_err(|e| e.0);
+                        let _ = rep_tx.send(PlanWorkerReply::QueryPlanned {
+                            request_id,
+                            start: [start.point.x, start.point.y, start.point.z],
+                            goal: [goal.point.x, goal.point.y, goal.point.z],
+                            result,
+                        });
+                    }
+                    PlanWorkerJob::Shutdown => break,
+                }
+            }
+        });
+        Self {
+            tx: job_tx,
+            rx: rep_rx,
+            join: Some(join),
+        }
+    }
+
+    pub fn submit(&self, job: PlanWorkerJob) -> Result<(), String> {
+        self.tx
+            .send(job)
+            .map_err(|_| "planner worker disconnected".to_owned())
+    }
+
+    pub fn try_recv(&self) -> Option<PlanWorkerReply> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for GlobalPlanWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(PlanWorkerJob::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+// ============================================================================
+// Shared Grid Query Cache, Scene Trait & Async Live Obstacle Worker
+// ============================================================================
+
+pub trait NavScene {
+    fn map_generation(&self) -> u64;
+
+    fn with_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R;
+
+    fn with_predicted_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R;
+
+    fn path_segment_blocked(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+    ) -> bool;
+
+    #[allow(clippy::too_many_arguments)]
+    fn path_segment_blocked_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool;
+
+    fn plan_local_detour(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+    ) -> Option<Vec<[f64; 3]>>;
+
+    fn plan_local_detour_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>>;
+}
+
+impl NavScene for ObstacleScene3D {
+    fn map_generation(&self) -> u64 {
+        Self::generation(self)
+    }
+
+    fn with_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        Self::with_grid_view(self, robot_pos, robot_yaw, geofence, allow_boundary_departure, f)
+    }
+
+    fn with_predicted_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        Self::with_predicted_grid_view(
+            self,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            mono_s,
+            f,
+        )
+    }
+
+    fn path_segment_blocked(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+    ) -> bool {
+        Self::path_segment_blocked(
+            self,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+        )
+    }
+
+    fn path_segment_blocked_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool {
+        Self::path_segment_blocked_at(
+            self,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            mono_s,
+        )
+    }
+
+    fn plan_local_detour(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+    ) -> Option<Vec<[f64; 3]>> {
+        Self::plan_local_detour(self, robot_pos, robot_yaw, target, geofence)
+    }
+
+    fn plan_local_detour_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        Self::plan_local_detour_at(self, robot_pos, robot_yaw, target, geofence, mono_s)
+    }
+}
+
+pub(crate) struct LocalMapPackSource<'a> {
+    pub(crate) local_map: &'a mut LocalObstacleMap,
+    pub(crate) cloud_count: u64,
+    pub(crate) ground_z: f64,
+    pub(crate) robot_xy: [f64; 2],
+    pub(crate) mapped_path: &'a [[f64; 3]],
+    pub(crate) support_height_m: f64,
+}
+
+fn pack_local_map_with_negatives(
+    local_map: &mut LocalObstacleMap,
+    cloud_count: u64,
+    ground_z: f64,
+    robot_xy: [f64; 2],
+    mapped_path: &[[f64; 3]],
+    support_height_m: f64,
+    inf: &mut [u8],
+    meas: &mut [u8],
+    known_free: &mut Vec<u8>,
+) {
+    local_map.pack_inflated(inf);
+    local_map.pack_measured(meas);
+    if cloud_count > 0 {
+        known_free.resize(local_map.meta().bitmap_bytes, 0);
+        local_map.pack_known_free(known_free);
+        let _ = local_map.overlay_negative_obstacles_with_path(
+            ground_z,
+            robot_xy,
+            mapped_path,
+            support_height_m,
+            inf,
+            meas,
+            known_free,
+        );
+    }
+}
+
+pub(crate) struct SceneGridCache {
+    pub(crate) check_obstacle: bool,
+    pub(crate) cylinder_radius_m: f64,
+    pub(crate) cylinder_offset_m: f64,
+    pub(crate) clearance_below_m: f64,
+    pub(crate) clearance_above_m: f64,
+    pub(crate) heading_align_rad: f64,
+    pub(crate) max_yaw_rate_rad_s: f64,
+    pub(crate) inflated_bits: Arc<Vec<u8>>,
+    pub(crate) measured_bits: Arc<Vec<u8>>,
+    pub(crate) known_free_bits: Vec<u8>,
+    pub(crate) predictions: Vec<LtScanPrediction>,
+    pub(crate) last_motion_stamp_s: f64,
+    pub(crate) last_prediction_mono_s: f64,
+    pub(crate) cached_grid: Option<ScanGrid>,
+    pub(crate) dyn_astar: DynAStar,
+    pub(crate) last_map_gen: u64,
+    pub(crate) last_geofence_rev: u64,
+}
+
+impl SceneGridCache {
+    pub(crate) fn new(cfg: &NavdConfig, init_bitmap_bytes: usize) -> Self {
+        let res = cfg.obstacle_voxel_size_m.clamp(0.04, 0.20);
+        let mut dyn_astar = DynAStar::new();
+        dyn_astar.init_pool(search_pool_size(res));
+        Self {
+            check_obstacle: cfg.check_obstacle,
+            cylinder_radius_m: cfg.collision_cylinder_radius_m,
+            cylinder_offset_m: cfg.collision_cylinder_offset_m,
+            clearance_below_m: cfg.collision_clearance_below_m,
+            clearance_above_m: cfg.collision_clearance_above_m,
+            heading_align_rad: cfg.heading_align_enter_rad,
+            max_yaw_rate_rad_s: cfg.max_yaw_rate_rad_s,
+            inflated_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
+            measured_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
+            known_free_bits: Vec::new(),
+            predictions: Vec::new(),
+            last_motion_stamp_s: -1.0,
+            last_prediction_mono_s: -10.0,
+            cached_grid: None,
+            dyn_astar,
+            last_map_gen: u64::MAX,
+            last_geofence_rev: u64::MAX,
+        }
+    }
+
+    pub(crate) fn clear_buffers(&mut self, bitmap_bytes: usize) {
+        self.predictions.clear();
+        self.last_prediction_mono_s = -10.0;
+        let inf = Arc::make_mut(&mut self.inflated_bits);
+        inf.clear();
+        inf.resize(bitmap_bytes, 0);
+        let meas = Arc::make_mut(&mut self.measured_bits);
+        meas.clear();
+        meas.resize(bitmap_bytes, 0);
+        self.known_free_bits.clear();
+        self.cached_grid = None;
+        self.last_map_gen = u64::MAX;
+        self.last_geofence_rev = u64::MAX;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_grid(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        include_predictions: bool,
+        mono_s: f64,
+    ) {
+        let gf_rev = geofence.revision();
+        let pred_age = if include_predictions && !self.predictions.is_empty() {
+            (mono_s - self.last_prediction_mono_s).max(0.0)
+        } else {
+            0.0
+        };
+        let pred_horizon = if include_predictions
+            && !self.predictions.is_empty()
+            && pred_age <= DYNAMIC_PREDICTION_HORIZON_S
+        {
+            DYNAMIC_PREDICTION_HORIZON_S
+        } else {
+            0.0
+        };
+        let active_preds: &[LtScanPrediction] = if pred_horizon > 0.0 {
+            &self.predictions
+        } else {
+            &[]
+        };
+
+        if self.cached_grid.is_some()
+            && self.last_map_gen == meta.generation
+            && self.last_geofence_rev == gf_rev
+        {
+            if let Some(grid) = self.cached_grid.as_mut() {
+                grid.update_dynamic_state(
+                    robot_pos,
+                    robot_yaw,
+                    allow_boundary_departure,
+                    pred_age,
+                    pred_horizon,
+                    active_preds,
+                );
+            }
+            return;
+        }
+
+        if let Some(src) = pack_source {
+            let inf = Arc::make_mut(&mut self.inflated_bits);
+            let meas = Arc::make_mut(&mut self.measured_bits);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            pack_local_map_with_negatives(
+                src.local_map,
+                src.cloud_count,
+                src.ground_z,
+                src.robot_xy,
+                src.mapped_path,
+                src.support_height_m,
+                inf,
+                meas,
+                &mut self.known_free_bits,
+            );
+        }
+
+        let scan_cfg = ScanGridSnapshot::make_grid_cfg(
+            self.check_obstacle,
+            allow_boundary_departure,
+            meta.resolution_m,
+            self.cylinder_offset_m,
+            self.cylinder_radius_m,
+            self.clearance_below_m,
+            self.clearance_above_m,
+            self.heading_align_rad,
+            self.max_yaw_rate_rad_s,
+            robot_pos,
+            robot_yaw,
+            pred_age,
+            pred_horizon,
+            meta.size_x,
+            meta.size_y,
+            meta.size_z,
+            meta.min_xyz,
+            meta.max_xyz,
+        );
+        let grid = ScanGrid::from_parts(
+            &scan_cfg,
+            Vec::new(),
+            geofence.scan_no_go_boxes(),
+            active_preds.to_vec(),
+            None,
+            None,
+        );
+        self.cached_grid = Some(grid);
+        self.last_map_gen = meta.generation;
+        self.last_geofence_rev = gf_rev;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_grid_view<R>(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        include_predictions: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        self.refresh_grid(
+            meta,
+            pack_source,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            include_predictions,
+            mono_s,
+        );
+        let bits = ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        };
+        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
+        f(view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn path_segment_blocked(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        include_predictions: bool,
+        mono_s: f64,
+    ) -> bool {
+        if !self.check_obstacle || waypoints.is_empty() || cursor >= waypoints.len() {
+            return false;
+        }
+        self.with_grid_view(
+            meta,
+            pack_source,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            false,
+            include_predictions,
+            mono_s,
+            |view| {
+                let Some(g) = view else {
+                    return false;
+                };
+                let mut prev = robot_pos;
+                let mut accum = 0.0;
+                for &wp in &waypoints[cursor..] {
+                    let seg = (wp[0] - prev[0]).hypot(wp[1] - prev[1]);
+                    if seg > 1e-4 {
+                        let yaw = (wp[1] - prev[1]).atan2(wp[0] - prev[0]);
+                        let end = if accum + seg > lookahead_m {
+                            let frac = ((lookahead_m - accum) / seg).clamp(0.0, 1.0);
+                            [
+                                prev[0] + frac * (wp[0] - prev[0]),
+                                prev[1] + frac * (wp[1] - prev[1]),
+                                prev[2] + frac * (wp[2] - prev[2]),
+                            ]
+                        } else {
+                            wp
+                        };
+                        if g.inflate_occupancy_segment(prev, yaw, end, yaw) != 0
+                            || (include_predictions
+                                && g.prediction_intersects(prev, yaw, end, yaw))
+                        {
+                            return true;
+                        }
+                        accum += seg;
+                        if accum >= lookahead_m {
+                            break;
+                        }
+                    }
+                    prev = wp;
+                }
+                false
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_local_detour(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        include_predictions: bool,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        let dist = (target[0] - robot_pos[0]).hypot(target[1] - robot_pos[1]);
+        if !dist.is_finite() || dist < 0.25 {
+            return None;
+        }
+        self.refresh_grid(
+            meta,
+            pack_source,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            true,
+            include_predictions,
+            mono_s,
+        );
+        // Coarse 3D guide polyline for MPPI (downsampled to >= 0.25 m below); cap A*
+        // expansions deterministically so dead-end teleop carrots never stall a 50 Hz tick.
+        const DETOUR_MAX_EXPANSIONS: i32 = 600;
+        const DETOUR_TIMEOUT_S: f64 = 0.020;
+        let use_predictions = include_predictions
+            && !self.predictions.is_empty()
+            && (mono_s - self.last_prediction_mono_s).max(0.0) <= DYNAMIC_PREDICTION_HORIZON_S;
+        let step_size = if use_predictions {
+            (meta.resolution_m * 2.0).max(0.10)
+        } else {
+            (meta.resolution_m * 3.0).clamp(0.15, 0.20)
+        };
+        let bits = ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        };
+        let grid_ref = self.cached_grid.as_ref()?;
+        let view = grid_ref.view(bits);
+        let status = if use_predictions {
+            self.dyn_astar.search_fn_with_budget(
+                step_size,
+                robot_pos,
+                target,
+                DETOUR_MAX_EXPANSIONS,
+                DETOUR_TIMEOUT_S,
+                |p, yaw| {
+                    let occ = view.cylinder_occupancy(p, yaw);
+                    if occ != 0 {
+                        occ
+                    } else if view.prediction_intersects(p, yaw, p, yaw) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+                None,
+            )
+        } else {
+            self.dyn_astar.search_with_grid_budget(
+                step_size,
+                robot_pos,
+                target,
+                DETOUR_MAX_EXPANSIONS,
+                DETOUR_TIMEOUT_S,
+                view,
+            )
+        };
+        if status != LT_SCAN_ASTAR_SUCCESS {
+            return None;
+        }
+        let raw = self.dyn_astar.path();
+        if raw.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw.len().min(64));
+        out.push(robot_pos);
+        let mut last = robot_pos;
+        for &pt in raw.iter().skip(1) {
+            if (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25 {
+                out.push(pt);
+                last = pt;
+            }
+        }
+        if out
+            .last()
+            .is_none_or(|p| (p[0] - target[0]).hypot(p[1] - target[1]) > 0.08)
+        {
+            out.push(target);
+        }
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_scan_spline(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        measured_body_vel: LtNavTwist,
+        reference_path: &[[f64; 3]],
+        goal_xyz: [f64; 3],
+        goal_yaw: Option<f64>,
+        align_terminal_yaw: bool,
+        acceptance_radius_m: f64,
+        height_tolerance_m: f64,
+        max_vel: f64,
+        max_acc: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> ScanPlanOutcome {
+        self.refresh_grid(meta, pack_source, pos, yaw, geofence, true, false, now_s);
+        let bits = ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        };
+        let Some(grid_ref) = self.cached_grid.as_ref() else {
+            return ScanPlanOutcome::Blocked("grid_unavailable");
+        };
+        let view = grid_ref.view(bits);
+        planner.plan_segment(
+            pos,
+            yaw,
+            measured_body_vel,
+            reference_path,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            acceptance_radius_m,
+            height_tolerance_m,
+            max_vel,
+            max_acc,
+            now_s,
+            &view,
+            &mut self.dyn_astar,
+        )
+    }
+
+    pub(crate) fn snapshot_scan_grid(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        pos: [f64; 3],
+        yaw: f64,
+        geofence: &GeofenceStore,
+        now_s: f64,
+    ) -> ScanGridSnapshot {
+        self.refresh_grid(meta, pack_source, pos, yaw, geofence, true, false, now_s);
+        ScanGridSnapshot {
+            check_obstacle: self.check_obstacle,
+            resolution_m: meta.resolution_m,
+            size_x: meta.size_x,
+            size_y: meta.size_y,
+            size_z: meta.size_z,
+            min_xyz: meta.min_xyz,
+            max_xyz: meta.max_xyz,
+            cylinder_offset_m: self.cylinder_offset_m,
+            cylinder_radius_m: self.cylinder_radius_m,
+            clearance_below_m: self.clearance_below_m,
+            clearance_above_m: self.clearance_above_m,
+            heading_align_rad: self.heading_align_rad,
+            max_yaw_rate_rad_s: self.max_yaw_rate_rad_s,
+            robot_pos: pos,
+            robot_yaw: yaw,
+            no_go_boxes: geofence.scan_no_go_boxes(),
+            inflated_bits: Arc::clone(&self.inflated_bits),
+            measured_bits: Arc::clone(&self.measured_bits),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_scan_spline_collision(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> Option<f64> {
+        if !self.check_obstacle || !planner.has_trajectory() {
+            return None;
+        }
+        self.refresh_grid(meta, pack_source, pos, yaw, geofence, true, false, now_s);
+        let bits = ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        };
+        let grid_ref = self.cached_grid.as_ref()?;
+        planner.check_active_collision(&grid_ref.view(bits), pos, yaw, now_s)
+    }
+
+    pub(crate) fn evaluate_safety(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+    ) -> LtNavCmdSafetyDecision {
+        // Dynamic obstacle predictions belong to final braking/safety evaluation (scan/README.md).
+        self.refresh_grid(
+            meta,
+            pack_source,
+            input.pose_pos,
+            input.pose_yaw,
+            geofence,
+            input.recovery_escaping != 0,
+            true,
+            mono_s,
+        );
+        let bits = ScanBitmaps {
+            inflated: self.inflated_bits.as_slice(),
+            measured: self.measured_bits.as_slice(),
+        };
+        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
+        let mut decision = evaluate_final_safety_with_grid(input, view.as_ref());
+
+        // In autonomy mode, also apply 3D SCAN braking against live obstacles / geofences,
+        // including measured-velocity braking momentum when moving toward an obstacle.
+        if enforce_autonomy_braking
+            && decision.stopped == 0
+            && input.has_pose != 0
+            && (self.check_obstacle || geofence.has_enabled_zones())
+        {
+            if let Some(g) = view.as_ref() {
+                let tick_dt = if input.params.tick_hz > 0.0 {
+                    1.0 / input.params.tick_hz
+                } else {
+                    0.05
+                };
+                let reaction = if !self.predictions.is_empty() {
+                    input.params.teleop_cmd_max_age_s.max(tick_dt)
+                } else {
+                    (2.0 * tick_dt).max(0.20)
+                };
+                let decel = input
+                    .params
+                    .smoother_x_decel
+                    .min(input.params.smoother_y_decel)
+                    .max(0.5);
+                let yaw_decel = input.yaw_decel.max(1.0);
+                let measured_blocked = input.measured_velocity_valid != 0
+                    && (linear_speed(input.measured) > 1e-3 || input.measured.wz.abs() > 1e-3)
+                    && g.braking_occupancy(
+                        input.pose_pos,
+                        input.pose_yaw,
+                        input.measured.vx,
+                        input.measured.vy,
+                        input.measured.wz,
+                        reaction,
+                        decel,
+                        yaw_decel,
+                    ) != 0;
+                if measured_blocked {
+                    apply_braking_scale(&mut decision, true, 0.0);
+                } else if linear_speed(decision.cmd) > 1e-6 || decision.cmd.wz.abs() > 1e-6 {
+                    let scale = g.braking_scale(
+                        input.pose_pos,
+                        input.pose_yaw,
+                        decision.cmd.vx,
+                        decision.cmd.vy,
+                        decision.cmd.wz,
+                        reaction,
+                        decel,
+                        yaw_decel,
+                    );
+                    if scale < 1.0 {
+                        let cmd_linear = linear_speed(decision.cmd);
+                        if cmd_linear <= 1e-6 {
+                            apply_braking_scale(&mut decision, false, scale);
+                        } else {
+                            let min_lin = input.base_safety.min_motion_speed_mps.max(0.03);
+                            let scaled_linear = cmd_linear * scale;
+                            if scale <= 0.0 || scaled_linear < min_lin {
+                                if decision.cmd.wz.abs() > 0.05 {
+                                    let turn_scale = g.braking_scale(
+                                        input.pose_pos,
+                                        input.pose_yaw,
+                                        0.0,
+                                        0.0,
+                                        decision.cmd.wz,
+                                        reaction,
+                                        decel,
+                                        yaw_decel,
+                                    );
+                                    if turn_scale > 0.0 {
+                                        decision.cmd.vx = 0.0;
+                                        decision.cmd.vy = 0.0;
+                                        decision.cmd.wz *= turn_scale;
+                                        decision.stopped = 0;
+                                        decision.slowed = 1;
+                                        decision.limited = 1;
+                                        decision.reason_code = LT_SAFETY_REASON_CMD_LIMITED;
+                                    } else {
+                                        apply_braking_scale(&mut decision, false, 0.0);
+                                    }
+                                } else {
+                                    apply_braking_scale(&mut decision, false, 0.0);
+                                }
+                            } else {
+                                apply_braking_scale(&mut decision, false, scale);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        decision
+    }
+}
+
+struct CloudIngestJob {
+    sensor_origin: [f64; 3],
+    cloud: msg::PointCloud2,
+    map_body: Option<RigidTransform>,
+    map_odom: Option<RigidTransform>,
+    now_s: f64,
+    mono_s: f64,
+}
+
+struct SceneWorkerInput {
+    shutdown: bool,
+    clear_epoch: u64,
+    init_pos: Option<[f64; 3]>,
+    latest_cloud: Option<CloudIngestJob>,
+    mapped_support_path: Option<Arc<Vec<[f64; 3]>>>,
+    want_clear_columns: bool,
+    clear_sensor_origin: [f64; 3],
+    clear_ground_z: f64,
+}
+
+struct LiveSceneSnapshot {
+    reset_epoch: u64,
+    meta: LocalMapMeta,
+    cloud_count: u64,
+    dynamic_cluster_count: usize,
+    predictions: Vec<LtScanPrediction>,
+    last_prediction_mono_s: f64,
+    inflated_bits: Arc<Vec<u8>>,
+    measured_bits: Arc<Vec<u8>>,
+    live_obstacle_cols: Vec<[f64; 4]>,
+    debug_points: Vec<[f32; 4]>,
+}
+
+struct SceneWorkerOutput {
+    latest_snap: Option<LiveSceneSnapshot>,
+    pending_clear_cols: Option<(u64, Vec<ObservedClearColumn>)>,
+}
+
+/// Asynchronous wrapper around `ObstacleScene3D` that keeps 3D LiDAR ingestion,
+/// `MotionLayer` clustering, and bitmap packing off the 100 Hz control loop.
+pub struct AsyncObstacleScene {
+    input: Arc<(Mutex<SceneWorkerInput>, Condvar)>,
+    output: Arc<Mutex<SceneWorkerOutput>>,
+    join: Option<JoinHandle<()>>,
+    reset_epoch: u64,
+    initialized: bool,
+    meta: LocalMapMeta,
+    cloud_count: u64,
+    dynamic_cluster_count: usize,
+    live_obstacle_cols: Vec<[f64; 4]>,
+    pending_clear_cols: Vec<ObservedClearColumn>,
+    debug_points: Vec<[f32; 4]>,
+    last_submitted_path: Vec<[f64; 3]>,
+    pub(super) grid: SceneGridCache,
+}
+
+impl AsyncObstacleScene {
+    pub fn new(cfg: &NavdConfig) -> Self {
+        let mut worker_scene = ObstacleScene3D::new(cfg);
+        let init_meta = worker_scene.local_map.meta();
+        let debug_points_limit = cfg.local_map_debug_points;
+        let input = Arc::new((
+            Mutex::new(SceneWorkerInput {
+                shutdown: false,
+                clear_epoch: 0,
+                init_pos: None,
+                latest_cloud: None,
+                mapped_support_path: None,
+                want_clear_columns: false,
+                clear_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
+                clear_ground_z: 0.0,
+            }),
+            Condvar::new(),
+        ));
+        let output = Arc::new(Mutex::new(SceneWorkerOutput {
+            latest_snap: None,
+            pending_clear_cols: None,
+        }));
+        let input_bg = Arc::clone(&input);
+        let output_bg = Arc::clone(&output);
+
+        let join = thread::spawn(move || {
+            let mut worker_clear_epoch = 0u64;
+            let mut worker_known_free = Vec::new();
+            loop {
+                let (clear_ep, init_pos, cloud_job, mapped_path, want_clear, clear_origin, clear_ground_z) = {
+                    let (lock, cvar) = &*input_bg;
+                    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !slot.shutdown
+                        && slot.clear_epoch == worker_clear_epoch
+                        && slot.init_pos.is_none()
+                        && slot.latest_cloud.is_none()
+                        && slot.mapped_support_path.is_none()
+                        && !slot.want_clear_columns
+                    {
+                        slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if slot.shutdown {
+                        break;
+                    }
+                    let ce = slot.clear_epoch;
+                    let ip = slot.init_pos.take();
+                    let cj = slot.latest_cloud.take();
+                    let mp = slot.mapped_support_path.take();
+                    let wc = slot.want_clear_columns;
+                    slot.want_clear_columns = false;
+                    let co = slot.clear_sensor_origin;
+                    let cg = slot.clear_ground_z;
+                    (ce, ip, cj, mp, wc, co, cg)
+                };
+
+                if clear_ep > worker_clear_epoch {
+                    worker_scene.clear();
+                    worker_clear_epoch = clear_ep;
+                }
+                if let Some(pos) = init_pos {
+                    worker_scene.ensure_initialized(pos);
+                }
+                let mut path_updated = false;
+                if let Some(mp) = mapped_path {
+                    worker_scene.set_mapped_support_path(&mp);
+                    path_updated = true;
+                }
+                let cloud_updated = cloud_job.is_some();
+                if let Some(job) = cloud_job {
+                    worker_scene.ingest_cloud_transformed(
+                        job.sensor_origin,
+                        &job.cloud,
+                        job.map_body.as_ref(),
+                        job.map_odom.as_ref(),
+                        job.now_s,
+                        job.mono_s,
+                    );
+                }
+
+                let snap = if (cloud_updated || init_pos.is_some() || path_updated)
+                    && worker_scene.initialized
+                {
+                    let meta = worker_scene.local_map.meta();
+                    let mut inf = vec![0u8; meta.bitmap_bytes];
+                    let mut meas = vec![0u8; meta.bitmap_bytes];
+                    pack_local_map_with_negatives(
+                        &mut worker_scene.local_map,
+                        worker_scene.cloud_count,
+                        worker_scene.last_ground_z,
+                        worker_scene.last_robot_xy,
+                        &worker_scene.mapped_support_path,
+                        worker_scene.support_height_m,
+                        &mut inf,
+                        &mut meas,
+                        &mut worker_known_free,
+                    );
+                    let live_obstacle_cols = worker_scene.live_obstacle_columns();
+                    let debug_points = if debug_points_limit > 0 {
+                        worker_scene.sample_debug_obstacle_points(
+                            worker_scene.last_sensor_origin,
+                            debug_points_limit,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    Some(LiveSceneSnapshot {
+                        reset_epoch: worker_clear_epoch,
+                        meta,
+                        cloud_count: worker_scene.cloud_count,
+                        dynamic_cluster_count: worker_scene.dynamic_cluster_count,
+                        predictions: worker_scene.grid.predictions.clone(),
+                        last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
+                        inflated_bits: Arc::new(inf),
+                        measured_bits: Arc::new(meas),
+                        live_obstacle_cols,
+                        debug_points,
+                    })
+                } else {
+                    None
+                };
+
+                let clear_cols = if want_clear && worker_scene.cloud_count > 0 {
+                    let cols =
+                        worker_scene.extract_observed_clear_columns(clear_origin, clear_ground_z);
+                    (!cols.is_empty()).then_some(cols)
+                } else {
+                    None
+                };
+
+                if snap.is_some() || clear_cols.is_some() {
+                    let latest_clear_epoch =
+                        input_bg.0.lock().unwrap_or_else(|e| e.into_inner()).clear_epoch;
+                    if latest_clear_epoch == worker_clear_epoch {
+                        let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = snap {
+                            out.latest_snap = Some(s);
+                        }
+                        if let Some(cols) = clear_cols {
+                            out.pending_clear_cols = Some((worker_clear_epoch, cols));
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            input,
+            output,
+            join: Some(join),
+            reset_epoch: 0,
+            initialized: false,
+            meta: init_meta,
+            cloud_count: 0,
+            dynamic_cluster_count: 0,
+            live_obstacle_cols: Vec::new(),
+            pending_clear_cols: Vec::new(),
+            debug_points: Vec::new(),
+            last_submitted_path: Vec::new(),
+            grid: SceneGridCache::new(cfg, init_meta.bitmap_bytes),
+        }
+    }
+
+    pub fn set_mapped_support_path(&mut self, path: &[[f64; 3]]) {
+        if self.last_submitted_path.as_slice() == path {
+            return;
+        }
+        self.last_submitted_path.clear();
+        self.last_submitted_path.extend_from_slice(path);
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.mapped_support_path = Some(Arc::new(path.to_vec()));
+        if self.initialized {
+            cvar.notify_one();
+        }
+    }
+
+    pub fn ensure_initialized(&mut self, robot_pos: [f64; 3]) {
+        if self.initialized {
+            return;
+        }
+        let res = self.meta.resolution_m.max(1e-3);
+        let ox = (robot_pos[0] / res).floor() as i32 - (self.meta.size_x as i32 / 2);
+        let oy = (robot_pos[1] / res).floor() as i32 - (self.meta.size_y as i32 / 2);
+        let oz = (robot_pos[2] / res).floor() as i32 - (self.meta.size_z as i32 / 2);
+        self.meta.min_xyz = [ox as f64 * res, oy as f64 * res, oz as f64 * res];
+        self.meta.max_xyz = [
+            (ox + self.meta.size_x as i32) as f64 * res,
+            (oy + self.meta.size_y as i32) as f64 * res,
+            (oz + self.meta.size_z as i32) as f64 * res,
+        ];
+        self.meta.generation = self.meta.generation.wrapping_add(1);
+        self.initialized = true;
+        self.grid.last_map_gen = u64::MAX;
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.init_pos = Some(robot_pos);
+        cvar.notify_one();
+    }
+
+    pub fn clear(&mut self) {
+        self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
+        self.initialized = false;
+        self.cloud_count = 0;
+        self.dynamic_cluster_count = 0;
+        self.meta.occupied_cells = 0;
+        self.meta.generation = self.meta.generation.wrapping_add(1);
+        self.live_obstacle_cols.clear();
+        self.pending_clear_cols.clear();
+        self.debug_points.clear();
+        self.last_submitted_path.clear();
+        self.grid.clear_buffers(self.meta.bitmap_bytes);
+        {
+            let (lock, cvar) = &*self.input;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clear_epoch = self.reset_epoch;
+            slot.init_pos = None;
+            slot.latest_cloud = None;
+            slot.mapped_support_path = None;
+            slot.want_clear_columns = false;
+            cvar.notify_one();
+        }
+        let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        out.latest_snap = None;
+        out.pending_clear_cols = None;
+    }
+
+    pub fn submit_cloud_transformed(
+        &mut self,
+        sensor_origin: [f64; 3],
+        cloud: msg::PointCloud2,
+        map_body: Option<RigidTransform>,
+        map_odom: Option<RigidTransform>,
+        now_s: f64,
+        mono_s: f64,
+    ) {
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest_cloud = Some(CloudIngestJob {
+            sensor_origin,
+            cloud,
+            map_body,
+            map_odom,
+            now_s,
+            mono_s,
+        });
+        cvar.notify_one();
+    }
+
+    pub fn request_clear_columns(&mut self, sensor_origin: [f64; 3], ground_z: f64) {
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.clear_sensor_origin = sensor_origin;
+        slot.clear_ground_z = ground_z;
+        slot.want_clear_columns = true;
+        cvar.notify_one();
+    }
+
+    pub fn poll_snapshot(&mut self) -> bool {
+        let (snap, clear_cols) = {
+            let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = out
+                .latest_snap
+                .take()
+                .filter(|s| s.reset_epoch == self.reset_epoch);
+            let cols = if out
+                .pending_clear_cols
+                .as_ref()
+                .is_some_and(|(ep, _)| *ep == self.reset_epoch)
+            {
+                out.pending_clear_cols.take().map(|(_, c)| c)
+            } else {
+                out.pending_clear_cols = None;
+                None
+            };
+            (snap, cols)
+        };
+        if let Some(cols) = clear_cols {
+            self.pending_clear_cols = cols;
+        }
+        let Some(snap) = snap else {
+            return false;
+        };
+        self.meta = snap.meta;
+        self.initialized = true;
+        self.cloud_count = snap.cloud_count;
+        self.dynamic_cluster_count = snap.dynamic_cluster_count;
+        self.grid.inflated_bits = snap.inflated_bits;
+        self.grid.measured_bits = snap.measured_bits;
+        self.grid.predictions = snap.predictions;
+        self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
+        self.live_obstacle_cols = snap.live_obstacle_cols;
+        self.debug_points = snap.debug_points;
+        self.grid.last_map_gen = u64::MAX;
+        true
+    }
+
+    pub fn take_observed_clear_columns(&mut self) -> Vec<ObservedClearColumn> {
+        std::mem::take(&mut self.pending_clear_cols)
+    }
+
+    pub fn live_obstacle_columns(&self) -> Vec<[f64; 4]> {
+        self.live_obstacle_cols.clone()
+    }
+
+    pub fn debug_obstacle_points(&self) -> Vec<[f32; 4]> {
+        self.debug_points.clone()
+    }
+
+    pub fn cloud_count(&self) -> u64 {
+        self.cloud_count
+    }
+
+    pub fn occupied_cells(&self) -> usize {
+        self.meta.occupied_cells
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.meta.generation
+    }
+
+    pub fn voxel_resolution(&self) -> f64 {
+        self.meta.resolution_m
+    }
+
+    pub fn dynamic_cluster_count(&self) -> usize {
+        self.dynamic_cluster_count
+    }
+
+    pub fn predicted_volume_count(&self) -> usize {
+        self.grid.predictions.len()
+    }
+
+    pub fn with_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        self.ensure_initialized(robot_pos);
+        self.grid.with_grid_view(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            false,
+            0.0,
+            f,
+        )
+    }
+
+    pub fn with_predicted_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        self.ensure_initialized(robot_pos);
+        self.grid.with_grid_view(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            true,
+            mono_s,
+            f,
+        )
+    }
+
+    pub fn path_segment_blocked(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+    ) -> bool {
+        self.ensure_initialized(robot_pos);
+        self.grid.path_segment_blocked(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            false,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_segment_blocked_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool {
+        self.ensure_initialized(robot_pos);
+        self.grid.path_segment_blocked(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            true,
+            mono_s,
+        )
+    }
+
+    pub fn plan_local_detour(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+    ) -> Option<Vec<[f64; 3]>> {
+        self.ensure_initialized(robot_pos);
+        self.grid.plan_local_detour(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            false,
+            0.0,
+        )
+    }
+
+    pub fn plan_local_detour_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        self.ensure_initialized(robot_pos);
+        self.grid.plan_local_detour(
+            self.meta,
+            None,
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            true,
+            mono_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_scan_spline(
+        &mut self,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        measured_body_vel: LtNavTwist,
+        reference_path: &[[f64; 3]],
+        goal_xyz: [f64; 3],
+        goal_yaw: Option<f64>,
+        align_terminal_yaw: bool,
+        acceptance_radius_m: f64,
+        height_tolerance_m: f64,
+        max_vel: f64,
+        max_acc: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> ScanPlanOutcome {
+        self.ensure_initialized(pos);
+        self.grid.plan_scan_spline(
+            self.meta,
+            None,
+            planner,
+            pos,
+            yaw,
+            measured_body_vel,
+            reference_path,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            acceptance_radius_m,
+            height_tolerance_m,
+            max_vel,
+            max_acc,
+            now_s,
+            geofence,
+        )
+    }
+
+    pub fn snapshot_scan_grid(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        geofence: &GeofenceStore,
+        now_s: f64,
+    ) -> ScanGridSnapshot {
+        self.ensure_initialized(pos);
+        self.grid
+            .snapshot_scan_grid(self.meta, None, pos, yaw, geofence, now_s)
+    }
+
+    pub fn check_scan_spline_collision(
+        &mut self,
+        planner: &mut ScanLocalPlanner,
+        pos: [f64; 3],
+        yaw: f64,
+        now_s: f64,
+        geofence: &GeofenceStore,
+    ) -> Option<f64> {
+        self.ensure_initialized(pos);
+        self.grid
+            .check_scan_spline_collision(self.meta, None, planner, pos, yaw, now_s, geofence)
+    }
+
+    pub fn evaluate_safety(
+        &mut self,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+    ) -> LtNavCmdSafetyDecision {
+        self.ensure_initialized(input.pose_pos);
+        self.grid.evaluate_safety(
+            self.meta,
+            None,
+            input,
+            geofence,
+            enforce_autonomy_braking,
+            mono_s,
+        )
+    }
+}
+
+impl NavScene for AsyncObstacleScene {
+    fn map_generation(&self) -> u64 {
+        Self::generation(self)
+    }
+
+    fn with_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        Self::with_grid_view(self, robot_pos, robot_yaw, geofence, allow_boundary_departure, f)
+    }
+
+    fn with_predicted_grid_view<R>(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
+        Self::with_predicted_grid_view(
+            self,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            mono_s,
+            f,
+        )
+    }
+
+    fn path_segment_blocked(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+    ) -> bool {
+        Self::path_segment_blocked(
+            self,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+        )
+    }
+
+    fn path_segment_blocked_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        waypoints: &[[f64; 3]],
+        cursor: usize,
+        lookahead_m: f64,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool {
+        Self::path_segment_blocked_at(
+            self,
+            robot_pos,
+            robot_yaw,
+            waypoints,
+            cursor,
+            lookahead_m,
+            geofence,
+            mono_s,
+        )
+    }
+
+    fn plan_local_detour(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+    ) -> Option<Vec<[f64; 3]>> {
+        Self::plan_local_detour(self, robot_pos, robot_yaw, target, geofence)
+    }
+
+    fn plan_local_detour_at(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        Self::plan_local_detour_at(self, robot_pos, robot_yaw, target, geofence, mono_s)
+    }
+}
+
+impl Drop for AsyncObstacleScene {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.input;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.shutdown = true;
+            cvar.notify_one();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+

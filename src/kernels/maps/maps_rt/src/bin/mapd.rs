@@ -293,13 +293,14 @@ fn write_status_snapshot(
     dds_received: u64,
     dds_decoded: u64,
     last_cloud_gen: u64,
+    cloud_current: bool,
     last_map_gen: u64,
     last_scene_gen: u64,
     write_attempts: u64,
     write_failures: u64,
 ) {
     let publications_ready = stats.live && last_cloud_gen > 0;
-    let current_generation_published = stats.live && last_cloud_gen == stats.generation;
+    let current_generation_published = stats.live && cloud_current;
     let ready = running
         && stats.live
         && stats.observation_sequence > 0
@@ -548,6 +549,11 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut next_cloud = Instant::now();
     let mut next_map = Instant::now();
     let mut next_scene = Instant::now();
+    let mut last_cloud_publish_at: Option<Instant> = None;
+    // Observations advance the generation faster than cloud_hz publishes it, so a
+    // cloud published within this window still counts as current instead of
+    // flapping readiness between every throttled publish.
+    let cloud_current_window = cloud_period.mul_f64(2.0) + Duration::from_millis(50);
     let mut commit_handles: Vec<thread::JoinHandle<()>> = Vec::new();
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -682,6 +688,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 if due_cloud {
                     if ok1 && ok2 && ok3 {
                         last_cloud_gen = gen;
+                        last_cloud_publish_at = Some(now);
                     }
                     next_cloud = now + cloud_period;
                 }
@@ -769,6 +776,10 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         // 7. Publish /maps/state + atomic status file at state_hz.
         if now >= next_state {
             let stats = engine.stats();
+            let cloud_current = last_cloud_gen > 0
+                && (last_cloud_gen == stats.generation
+                    || last_cloud_publish_at
+                        .is_some_and(|at| now.duration_since(at) <= cloud_current_window));
             let active_id = activation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -798,7 +809,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 dds_write_attempts: write_attempts,
                 dds_write_failures: write_failures,
                 required_publications_ready: stats.live && last_cloud_gen > 0,
-                current_generation_published: stats.live && last_cloud_gen == stats.generation,
+                current_generation_published: stats.live && cloud_current,
                 state_published_generation: stats.generation,
                 realtime_clouds_published_generation: last_cloud_gen,
                 map_layers_published_generation: last_map_gen,
@@ -823,6 +834,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     dds_received,
                     dds_decoded,
                     last_cloud_gen,
+                    cloud_current,
                     last_map_gen,
                     last_scene_gen,
                     write_attempts,
@@ -856,6 +868,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             dds_received,
             dds_decoded,
             last_cloud_gen,
+            false,
             last_map_gen,
             last_scene_gen,
             write_attempts,

@@ -974,3 +974,33 @@ def test_native_distance_reaches_gateway_without_map_pose_recount(native_distanc
         assert gateway._runtime_cache._odom["session_distance_m"] == native_distance
         expected_source = "slam_odom" if native_distance is not None else None
         assert events[-1]["data"]["session_distance_source"] == expected_source
+
+
+# Low confidence with a live odometry stream must keep pose_fresh=True instead of triggering stale-pose fallback.
+def test_low_confidence_live_snapshot_keeps_pose_fresh(monkeypatch) -> None:
+    from gateway.services.runtime_status import classify_pose_freshness
+
+    monkeypatch.delenv("LINGTU_SLAM_STATUS_STALE_AFTER_S", raising=False)
+    adapter = CppSlamStatusAdapterModule()
+    assert adapter._status_snapshot_stale_after_s == pytest.approx(2.0)
+
+    seen: list[dict] = []
+    adapter.localization_status.subscribe(seen.append)
+
+    payload = _status_payload()
+    payload["confidence"] = 0.25
+    payload["localization_quality"] = 0.25
+    adapter._publish_status_snapshot(payload)
+
+    assert seen[-1]["pose_fresh"] is True
+    assert seen[-1]["odom_age_ms"] == 0.0
+    assert classify_pose_freshness(seen[-1]) == (True, "fresh")
+
+    # Faulted/lost snapshot explicitly marks pose_fresh=False.
+    lost_payload = _status_payload()
+    lost_payload["stamp_s"] = 124.0
+    lost_payload["scan_end_s"] = 124.0
+    lost_payload["state"] = "LOST"
+    adapter._publish_status_snapshot(lost_payload)
+    assert seen[-1]["pose_fresh"] is False
+    assert classify_pose_freshness(seen[-1]) == (False, "lost")

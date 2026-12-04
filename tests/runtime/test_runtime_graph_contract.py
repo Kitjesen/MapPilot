@@ -11,8 +11,6 @@ from lingtu.assembly.config.validation import validate_product
 from lingtu.assembly.graph import (
     RuntimeGraph,
     load_runtime_graph,
-    render_env_mermaid,
-    render_product_markdown,
     resolve_env_implementation,
     resolve_processes,
     validate_runtime_graph,
@@ -1568,7 +1566,7 @@ def test_operator_motion_observability_consumers_are_truthful() -> None:
     graph = load_runtime_graph()
     ack = graph.topic_contracts[TOPICS.operator_motion_ack]
     status = graph.topic_contracts[TOPICS.operator_motion_status]
-    client_rs = (REPO_ROOT / "src/kernels/nav/nav_rt/src/nav_client_c_api.rs").read_text(encoding="utf-8")
+    client_rs = (REPO_ROOT / "src/kernels/nav/nav_client/src/nav_client_c_api.rs").read_text(encoding="utf-8")
 
     assert ack["consumers"] == ["operator_motion_adapter"]
     assert {(binding["owner"], binding["direction"], binding["port"]) for binding in ack["port_bindings"]} == {
@@ -1987,40 +1985,3 @@ def test_real_product_rejects_noncanonical_or_duplicate_driver() -> None:
     assert "real_product_driver_boundary_drift" in codes
     assert "real_product_duplicate_driver" in codes
     assert {issue.scope for issue in issues} == {"product:nav"}
-
-
-def test_runtime_graph_renderers_emit_human_readable_contracts() -> None:
-    mermaid = render_env_mermaid(
-        "sim",
-        env_config={"backend": "mujoco"},
-    )
-    markdown = render_product_markdown("nav")
-
-    assert mermaid.startswith("flowchart LR")
-    assert 'env["sim"]' in mermaid
-    assert 'backend["mujoco"]' in mermaid
-    assert TOPICS.lidar_scan in mermaid
-    assert "# nav" in markdown
-    assert f"`{TOPICS.odometry}`" in markdown
-    assert "native localization" in markdown.lower()
-    assert "## Forbidden Modules" in markdown
-    assert "`SlamBridgeModule`" not in markdown
-
-
-def test_env_renderer_rejects_missing_endpoint_contract() -> None:
-    graph = load_runtime_graph()
-    envs = deepcopy(graph.envs)
-    del envs["sim"]["backends"]["mujoco"]["endpoints"]["contract"]
-    broken = RuntimeGraph(
-        root=graph.root,
-        topics=graph.topics,
-        products=graph.products,
-        envs=envs,
-    )
-
-    with pytest.raises(ValueError, match=r"endpoints\.contract"):
-        render_env_mermaid(
-            "sim",
-            graph=broken,
-            env_config={"backend": "mujoco"},
-        )

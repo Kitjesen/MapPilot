@@ -161,7 +161,16 @@ def register_navigation_routes(app, gw) -> None:
         *,
         route_task_id: str | None = None,
     ):
-        return await asyncio.to_thread(cancel, gw, body, route_task_id)
+        result = await asyncio.to_thread(cancel, gw, body, route_task_id)
+        if isinstance(result, dict) and result.get("accepted") is True:
+            voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+            notify_cancel = getattr(voice_bridge, "notify_nav_cancelled", None)
+            if callable(notify_cancel):
+                try:
+                    notify_cancel()
+                except Exception:
+                    pass
+        return result
 
     @app.post(
         "/api/v1/navigation/cancel",

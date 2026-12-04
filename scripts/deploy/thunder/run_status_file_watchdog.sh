@@ -50,6 +50,15 @@ status_signature() {
     stat -c '%i:%Y:%s' "${status_file}" 2>/dev/null || true
 }
 
+monotonic_seconds() {
+    local up _rest
+    if [ -r /proc/uptime ] && read -r up _rest < /proc/uptime; then
+        printf '%s\n' "${up%%.*}"
+        return
+    fi
+    printf '%s\n' "${SECONDS}"
+}
+
 child_pid=""
 cleanup_child() {
     local exit_code=$?
@@ -78,7 +87,7 @@ trap 'forward_signal INT 130' INT
 
 initial_signature="$(status_signature)"
 last_signature="${initial_signature}"
-start_epoch="$(date +%s)"
+start_mono_s="$(monotonic_seconds)"
 ready=0
 
 "$@" &
@@ -97,8 +106,8 @@ while kill -0 "${child_pid}" 2>/dev/null; do
                 "STATUS=healthy; status heartbeat advancing at ${status_file}"
         fi
     elif [ "${ready}" -eq 0 ]; then
-        now_epoch="$(date +%s)"
-        if [ $((now_epoch - start_epoch)) -ge "${startup_timeout_s}" ]; then
+        now_mono_s="$(monotonic_seconds)"
+        if [ $((now_mono_s - start_mono_s)) -ge "${startup_timeout_s}" ]; then
             echo "status_watchdog: no new status heartbeat within ${startup_timeout_s}s: ${status_file}" >&2
             forward_signal TERM 70
         fi

@@ -28,9 +28,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_WRITE_INTERVAL: Duration = Duration::from_millis(500);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const BWE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
-const BWE_MIN_KBPS: u32 = 300;
+const BWE_MIN_KBPS: u32 = 600;
 const BWE_MAX_KBPS: u32 = 6000;
-const BWE_INITIAL_KBPS: u32 = 2000;
+const BWE_INITIAL_KBPS: u32 = 2500;
 
 #[derive(Debug, Clone)]
 pub struct VideoFrameInput {
@@ -131,6 +131,7 @@ struct PeerEntry {
     sent_keyframe: bool,
     pts_generation: Option<u64>,
     pts_origin_us: Option<u64>,
+    pts_offset_us: u64,
     last_written_us: u64,
     bwe_kbps: Option<u32>,
 }
@@ -488,10 +489,19 @@ impl WhepHub {
         let h264_pt = rtc
             .writer(mid)
             .and_then(|writer| {
-                writer
-                    .payload_params()
-                    .find(|p| p.spec().codec == Codec::H264)
-                    .map(|p| p.pt())
+                let mut fallback = None;
+                for p in writer.payload_params() {
+                    if p.spec().codec != Codec::H264 {
+                        continue;
+                    }
+                    if p.spec().format.packetization_mode == Some(1) {
+                        return Some(p.pt());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(p.pt());
+                    }
+                }
+                fallback
             })
             .ok_or_else(|| {
                 HubError::NotAcceptable("offer must negotiate H.264 video codec".to_owned())
@@ -518,6 +528,7 @@ impl WhepHub {
                 sent_keyframe: false,
                 pts_generation: None,
                 pts_origin_us: None,
+                pts_offset_us: 0,
                 last_written_us: 0,
                 bwe_kbps: None,
             },
@@ -806,26 +817,43 @@ impl WhepHub {
     }
 }
 
-fn write_peer_au(peer: &mut PeerEntry, pts_us: u64, now: Instant, data: Arc<[u8]>) {
-    let rel_us = match peer.pts_origin_us {
+fn next_peer_pts_us(
+    pts_origin_us: &mut Option<u64>,
+    pts_offset_us: &mut u64,
+    last_written_us: &mut u64,
+    pts_us: u64,
+) -> u64 {
+    let rel_us = match *pts_origin_us {
         Some(origin) => {
-            let raw = pts_us.saturating_sub(origin);
-            if raw <= peer.last_written_us {
-                peer.last_written_us + 1
+            let raw = pts_offset_us.saturating_add(pts_us.saturating_sub(origin));
+            if raw <= *last_written_us {
+                last_written_us.saturating_add(1)
             } else {
                 raw
             }
         }
         None => {
-            peer.pts_origin_us = Some(pts_us);
-            if peer.last_written_us > 0 {
-                peer.last_written_us + 16_667
+            *pts_origin_us = Some(pts_us);
+            let base = if *last_written_us > 0 {
+                last_written_us.saturating_add(16_667)
             } else {
                 0
-            }
+            };
+            *pts_offset_us = base;
+            base
         }
     };
-    peer.last_written_us = rel_us;
+    *last_written_us = rel_us;
+    rel_us
+}
+
+fn write_peer_au(peer: &mut PeerEntry, pts_us: u64, now: Instant, data: Arc<[u8]>) {
+    let rel_us = next_peer_pts_us(
+        &mut peer.pts_origin_us,
+        &mut peer.pts_offset_us,
+        &mut peer.last_written_us,
+        pts_us,
+    );
     if let Some(writer) = peer.rtc.writer(peer.video_mid) {
         let _ = writer.write(peer.h264_pt, now, MediaTime::from_micros(rel_us), data);
     }
@@ -975,4 +1003,50 @@ fn etag_matches(expected: &str, header: Option<&str>) -> bool {
         return true;
     }
     trimmed.trim_matches('"') == expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_peer_pts_us;
+
+    // WebRTC peer RTP timestamps must keep advancing smoothly after a long-uptime camera restart.
+    #[test]
+    fn pts_advances_after_restart() {
+        let mut origin: Option<u64> = None;
+        let mut offset: u64 = 0;
+        let mut last_written: u64 = 0;
+
+        // Generation 1 streams for 120 seconds (3601 frames at 30 fps).
+        let gen1_start = 5_000_000u64;
+        let step = 33_333u64;
+        let mut prev = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, gen1_start);
+        assert_eq!(prev, 0);
+        for i in 1..=3600u64 {
+            let rel = next_peer_pts_us(
+                &mut origin,
+                &mut offset,
+                &mut last_written,
+                gen1_start + i * step,
+            );
+            assert_eq!(rel - prev, step);
+            prev = rel;
+        }
+        assert_eq!(last_written, 3600 * step);
+
+        // Camera restarts with a new generation and PTS resetting to 0.
+        origin = None;
+        let gen2_f1 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 0);
+        assert_eq!(gen2_f1, 3600 * step + 16_667);
+        let gen2_f2 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, step);
+        assert_eq!(gen2_f2 - gen2_f1, step);
+        let gen2_f3 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 2 * step);
+        assert_eq!(gen2_f3 - gen2_f2, step);
+
+        // A second restart continues monotonically from the cumulative offset.
+        origin = None;
+        let gen3_f1 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 100_000);
+        assert_eq!(gen3_f1, gen2_f3 + 16_667);
+        let gen3_f2 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 100_000 + step);
+        assert_eq!(gen3_f2 - gen3_f1, step);
+    }
 }

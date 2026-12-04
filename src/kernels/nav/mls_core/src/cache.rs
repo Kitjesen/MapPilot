@@ -19,7 +19,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 5] = b"LTMLS";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 4;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
 const MAX_PROFILE_LEN: usize = 256;
@@ -668,6 +668,7 @@ pub(crate) fn load_from_file(
         resolution,
         query_surface,
         geometry_index,
+        wall_patch_base: None,
     };
     Ok((state, revision))
 }

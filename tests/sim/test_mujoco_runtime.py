@@ -1142,21 +1142,22 @@ def test_mujoco_native_dds_odom_prior_contract_is_wired():
     from sim.scripts.mujoco import native_sensor_records
 
     bridge_source = Path("sim/scripts/mujoco/native_dds_sensors.py").read_text(encoding="utf-8")
-    sdk_source = Path("src/drivers/real/lidar/sdk2_stream/main.cpp").read_text(encoding="utf-8")
+    wire_source = Path("src/kernels/drivers/livox_lidar/src/wire.rs").read_text(encoding="utf-8")
+    driver_source = Path("src/kernels/drivers/livox_lidar/src/driver.rs").read_text(encoding="utf-8")
     runtime_source = Path("src/kernels/slam/slam_rt/src/slamd_runtime.rs").read_text(encoding="utf-8")
     ltlio_source = Path("src/kernels/slam/slam_rt/src/ltlio_backend.rs").read_text(encoding="utf-8")
-    topics_source = Path("src/message/generated/topics.hpp").read_text(encoding="utf-8")
+    topics_source = Path("src/kernels/transport/zenoh_bus/src/generated/topics.rs").read_text(encoding="utf-8")
 
     assert native_sensor_records.RECORD_ODOM_PRIOR == 3
     assert bridge._RECORD_ODOM_PRIOR == native_sensor_records.RECORD_ODOM_PRIOR
     assert "_RECORD_ODOM_PRIOR = _sensor_records.RECORD_ODOM_PRIOR" in bridge_source
     assert "sensor_counts[TOPICS.odom_prior]" in bridge_source
-    assert "kRecordOdomPrior = 3" in sdk_source
-    assert "publish_odom_prior" in sdk_source
+    assert "RECORD_ODOM_PRIOR: u8 = 3" in wire_source
+    assert "publish_odom_prior" in driver_source
     assert "drain_odom_prior" in runtime_source
     assert "fn feed_visual_odom" in ltlio_source
     assert _ltlio_profile("config/system/settings/sim_mid360_slam.yaml")["odom_prior_enabled"] is False
-    assert "kSlamOdomPrior" in topics_source
+    assert "pub const ODOM_PRIOR: TopicContract" in topics_source
     assert "rt/slam/odom_prior" in topics_source
 
 
@@ -2646,61 +2647,6 @@ def test_mujoco_driver_raw_scan_uses_lidar_frame_for_native_slam():
 
     assert driver.MUJOCO_MODULE_LIDAR_FRAME_ID == topic_default_frame_id(TOPICS.lidar_scan)
     assert "frame_id=MUJOCO_MODULE_LIDAR_FRAME_ID" in source
-
-
-def test_thunder_v3_source_assets_are_resolvable():
-    asset_root = Path(__file__).resolve().parents[2] / "sim" / "compat" / "assets" / "thunder_v3"
-    urdf_path = asset_root / "urdf" / "thunder_v3.urdf"
-    xml_path = asset_root / "xml" / "thunder_v3.xml"
-
-    assert urdf_path.exists()
-    assert xml_path.exists()
-    assert xml_path.read_text(encoding="utf-8") == urdf_path.read_text(encoding="utf-8")
-
-    root = ET.parse(urdf_path).getroot()
-    assert root.attrib["name"] == "thunder_v3"
-
-    masses = [float(m.attrib["value"]) for m in root.findall(".//mass")]
-    assert sum(masses) == pytest.approx(48.79163, abs=1e-5)
-    assert sum(1 for value in masses if value == pytest.approx(1.40377, abs=1e-5)) == 4
-
-    joints = {j.attrib["name"]: j for j in root.findall("joint")}
-    assert "FR_hip_joint" in joints
-    assert "fr_hip_joint" not in joints
-    assert joints["FR_hip_joint"].find("limit").attrib["effort"] == "120"
-    assert joints["FR_hip_joint"].find("limit").attrib["velocity"] == "17.48"
-    assert joints["FR_foot_joint"].attrib["type"] == "continuous"
-    assert joints["FR_foot_joint"].find("limit") is None
-
-    for mesh in root.findall(".//mesh"):
-        mesh_path = (urdf_path.parent / mesh.attrib["filename"]).resolve()
-        assert mesh_path.exists(), mesh.attrib["filename"]
-
-
-def test_thunder_v3_mjcf_runtime_keeps_lingtu_sensor_and_control_contracts():
-    asset_root = Path(__file__).resolve().parents[2] / "sim" / "compat" / "assets" / "thunder_v3"
-    upstream_path = asset_root / "mjcf" / "thunder_v3_mujoco.xml"
-    runtime_path = asset_root / "mjcf" / "thunder_v3_lingtu.xml"
-
-    upstream = ET.parse(upstream_path).getroot()
-    runtime = ET.parse(runtime_path).getroot()
-
-    assert upstream.attrib["model"] == "thunder_v3_mujoco"
-    assert runtime.attrib["model"] == "thunder_v3_mujoco"
-    assert runtime.find(".//body[@name='base_link']") is not None
-    assert runtime.find(".//body[@name='lidar_link']") is not None
-    assert runtime.find(".//camera[@name='front_camera']") is not None
-
-    upstream_motors = upstream.findall("./actuator/motor")
-    runtime_positions = runtime.findall("./actuator/position")
-    assert len(upstream_motors) == 16
-    assert len(runtime_positions) == 16
-    assert {a.attrib["joint"] for a in runtime_positions} >= {
-        "FR_hip_joint",
-        "FL_foot_joint",
-        "RR_calf_joint",
-        "RL_foot_joint",
-    }
 
 
 def test_semantic_namespace_wrappers_expose_runtime_import_paths():

@@ -380,6 +380,7 @@ export interface NavigationDdsSnapshotResponse {
     linear?: Record<string, number>
     angular?: Record<string, number>
     active_source?: string
+    operator_motion?: Record<string, unknown> | null
     ts?: number | null
   } | null
   nav_endpoint: NativeNavigationEndpointStatus | null
@@ -932,7 +933,7 @@ export interface ClientLinks {
   scan_ws?: string
   camera_snapshot?: string
   webrtc_whep?: string
-  go2rtc_status?: string
+  webrtc_status?: string
   health?: string
   session?: string
   navigation_goal_candidate?: string
@@ -1048,19 +1049,20 @@ export interface CameraMediaStatus {
 export interface WHEPMediaStatus {
   supported: boolean
   endpoint: string
-  go2rtc_status: string
+  status?: string
   [key: string]: unknown
 }
 
 export interface AppMediaLinks {
   events: string
+  events_ws?: string
   teleop_ws: string
   camera_ws: string
   cloud_ws: string
   scan_ws?: string
   camera_snapshot: string
   webrtc_whep?: string
-  go2rtc_status?: string
+  webrtc_status?: string
   camera: CameraMediaStatus
   whep: WHEPMediaStatus
   [key: string]: unknown
@@ -1764,16 +1766,6 @@ export interface SlamDriftEvent {
   data?: Record<string, unknown>
 }
 
-export interface TareStatsEvent {
-  type: 'tare_stats'
-  data?: Record<string, unknown>
-}
-
-export interface ExplorationSupervisorEvent {
-  type: 'exploration_supervisor'
-  data?: Record<string, unknown>
-}
-
 export interface ExploringEvent {
   type: 'exploring'
   active?: boolean
@@ -1795,12 +1787,24 @@ export type ControlOwnerKind =
   | 'autonomy'
   | 'idle'
 
-export interface ControlStateSnapshot {
-  effective_owner: ControlOwnerKind
-  delegated: boolean
+export interface YunzhuoControlState {
+  delegated?: boolean
   await_center_unlock?: boolean
-  motion_ready: boolean
-  mode: string
+  available?: boolean
+  stick_active?: boolean
+  claimed?: boolean
+  [key: string]: unknown
+}
+
+export interface ControlStateSnapshot {
+  effective_owner?: ControlOwnerKind
+  owner?: ControlOwnerKind
+  delegated?: boolean
+  await_center_unlock?: boolean
+  delegation_degraded?: boolean
+  motion_ready?: boolean
+  mode?: string
+  yunzhuo?: YunzhuoControlState | null
 }
 
 export interface RobotStatusEvent {
@@ -2122,8 +2126,6 @@ export type SSEEvent = SSEEnvelopeFields & (
   | GnssFusionEvent
   | SlamDiagnosticEvent
   | SlamDriftEvent
-  | TareStatsEvent
-  | ExplorationSupervisorEvent
   | ExploringEvent
   | SlamStatusEvent
   | RobotStatusEvent
@@ -2171,8 +2173,6 @@ export interface SSEState {
   gnssFusion: GnssFusionEvent | null
   slamDiag: SlamDiagnosticEvent | null
   slamDrift: SlamDriftEvent | null
-  tareStats: TareStatsEvent | null
-  explorationSupervisor: ExplorationSupervisorEvent | null
   exploring: ExploringEvent | null
   evalEvent: EvalEvent | null
   dialogue: DialogueEvent | null

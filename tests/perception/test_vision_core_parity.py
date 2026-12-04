@@ -13,9 +13,8 @@ import pytest
 from decision.frontiers import scorer
 from decision.goals import resolver
 from kernels.perception.vision_core import loader as vc_loader
-from memory.knowledge.belief import propagation
 from perception.detection import bpu_detector, yolo_trt
-from perception.reconstruction import color_projector, semantic_labeler, splat_io, structural_mesh
+from perception.reconstruction import splat_io, structural_mesh
 from perception.tracking import instance_tracker, native_byte_tracker, projection, scene_graph_builder
 from runtime.msgs.sensor import CameraIntrinsics
 
@@ -27,8 +26,6 @@ pytestmark = pytest.mark.skipif(
 _BOUND_FUNCTIONS = (
     ("mask_to_pointcloud", projection, "mask_to_pointcloud", "_py_mask_to_pointcloud"),
     ("person_depth_sample", projection, "person_depth_sample", "_py_person_depth_sample"),
-    ("project_rgbd_frame", color_projector, "_project_rgbd_frame", "_py_project_rgbd_frame"),
-    ("unpack_colored_cloud", color_projector, "_unpack_colored_cloud", "_py_unpack_colored_cloud"),
     (
         "build_structural_glb",
         structural_mesh,
@@ -42,7 +39,6 @@ _BOUND_FUNCTIONS = (
         "_py_build_structural_glb_from_pcd",
     ),
     ("ply_to_splat", splat_io, "_ply_to_splat_kernel", "_py_ply_to_splat"),
-    ("label_cloud_nearest", semantic_labeler, "_label_cloud_nearest", "_py_label_cloud_nearest"),
     ("associate_boxes", native_byte_tracker, "_associate_boxes", "_py_associate_boxes"),
     ("nms_by_class", bpu_detector, "_nms_by_class", "_py_nms_by_class"),
     ("nms_by_class", yolo_trt, "_nms_by_class", "_py_nms_by_class"),
@@ -53,7 +49,6 @@ _BOUND_FUNCTIONS = (
     ("tsp_sort_order", scorer, "_tsp_sort_order", "_py_tsp_sort_order"),
     ("score_frontiers_numeric", scorer, "_score_frontiers_numeric", "_py_score_frontiers_numeric"),
     ("select_next_target_index", resolver, "_select_next_target_index", "_py_select_next_target_index"),
-    ("propagate_beliefs_step", propagation, "_propagate_beliefs_step", "_py_propagate_beliefs_step"),
     ("geometric_similarity", instance_tracker, "_geometric_similarity_kernel", "_py_geometric_similarity"),
     ("match_detections_3d", instance_tracker, "_match_detections_3d", "_py_match_detections_3d"),
     ("dbscan_regions_3d", scene_graph_builder, "_dbscan_regions_3d", "_py_dbscan_regions_3d"),
@@ -100,20 +95,17 @@ def test_disable_env_subprocess_falls_back_to_python():
         "import inspect; "
         "from kernels.perception.vision_core import vision_core_backend; "
         "from perception.tracking import projection, native_byte_tracker, instance_tracker, scene_graph_builder; "
-        "from perception.reconstruction import color_projector; "
         "from perception.detection import bpu_detector, yolo_trt; "
         "from decision.frontiers import scorer; "
         "from decision.goals import resolver; "
-        "from memory.knowledge.belief import propagation; "
         "assert vision_core_backend() == 'python'; "
         "fns = [projection.mask_to_pointcloud, projection.person_depth_sample, "
-        "color_projector._project_rgbd_frame, color_projector._unpack_colored_cloud, "
         "native_byte_tracker._associate_boxes, bpu_detector._nms_by_class, "
         "yolo_trt._nms_by_class, bpu_detector._decode_yoloe_detections, "
         "bpu_detector._decode_dfl_heads, bpu_detector._decode_proto_masks, "
         "scorer._extract_frontier_clusters, scorer._tsp_sort_order, "
         "scorer._score_frontiers_numeric, resolver._select_next_target_index, "
-        "propagation._propagate_beliefs_step, instance_tracker._geometric_similarity_kernel, "
+        "instance_tracker._geometric_similarity_kernel, "
         "instance_tracker._match_detections_3d, scene_graph_builder._dbscan_regions_3d, "
         "scene_graph_builder._compute_spatial_relations_3d]; "
         "assert all(not inspect.isbuiltin(fn) for fn in fns)"
@@ -214,74 +206,6 @@ def test_parity_person_depth_sample():
     assert rust_fn(depth, np.array([np.nan, 0.0, 100.0, 100.0])) is None
     assert rust_fn(depth, np.array([100.0, 100.0, 50.0, 50.0])) is None
     assert rust_fn(depth, bbox, mask=np.ones((10, 10), dtype=bool)) is None
-
-
-def test_parity_project_rgbd_frame():
-    rust_fn = _rust_module().project_rgbd_frame
-    py_fn = color_projector._py_project_rgbd_frame
-
-    rng = np.random.default_rng(19)
-    color_bgr = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
-    depth_u16 = rng.integers(400, 5500, size=(480, 640), dtype=np.uint16)
-    depth_u16[::16, ::16] = 0  # invalid depth
-    c2w = np.array(
-        [
-            [0.866, -0.5, 0.0, 2.0],
-            [0.5, 0.866, 0.0, -1.5],
-            [0.0, 0.0, 1.0, 0.5],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
-    )
-    exclude = np.array([[100.0, 80.0, 220.0, 260.0], [np.nan, 0.0, 10.0, 10.0]], dtype=np.float64)
-
-    ref_k, ref_c, ref_n = py_fn(color_bgr, depth_u16, 600.0, 600.0, 320.0, 240.0, c2w, 0.05, exclude, 0.001)
-    got_k, got_c, got_n = rust_fn(color_bgr, depth_u16, 600.0, 600.0, 320.0, 240.0, c2w, 0.05, exclude, 0.001)
-    assert got_n == ref_n and got_n > 0
-    np.testing.assert_array_equal(got_k, ref_k)
-    np.testing.assert_array_equal(got_c, ref_c)
-
-    # Float32 depth + large voxel_size to stress last-pixel-wins collisions.
-    depth_f32 = (depth_u16.astype(np.float32) * 0.001)
-    depth_f32[0:12, 0:12] = np.nan
-    rk2, rc2, rn2 = py_fn(color_bgr, depth_f32, 600.0, 600.0, 320.0, 240.0, c2w, 0.5, None, 1.0)
-    gk2, gc2, gn2 = rust_fn(color_bgr, depth_f32, 600.0, 600.0, 320.0, 240.0, c2w, 0.5, None, 1.0)
-    assert gn2 == rn2
-    np.testing.assert_array_equal(gk2, rk2)
-    np.testing.assert_array_equal(gc2, rc2)
-
-    # Edge cases: None, bad voxel_size, bad transform.
-    ek, ec, en = rust_fn(None, depth_u16, 600.0, 600.0, 320.0, 240.0, c2w, 0.05)
-    assert (len(ek), ec.shape, en) == (0, (0, 3), 0)
-    ek2, ec2, en2 = rust_fn(color_bgr, depth_u16, 600.0, 600.0, 320.0, 240.0, c2w, 0.0)
-    assert (len(ek2), ec2.shape, en2) == (0, (0, 3), 0)
-
-
-def test_parity_unpack_colored_cloud():
-    rust_fn = _rust_module().unpack_colored_cloud
-    py_fn = color_projector._py_unpack_colored_cloud
-
-    bias = 1 << 20
-    rng = np.random.default_rng(23)
-    ix = rng.integers(-5000, 5000, size=2048, dtype=np.int64)
-    iy = rng.integers(-5000, 5000, size=2048, dtype=np.int64)
-    iz = rng.integers(-200, 500, size=2048, dtype=np.int64)
-    keys = ((ix + bias) << 42) | ((iy + bias) << 21) | (iz + bias)
-    colors = rng.integers(0, 256, size=(2048, 3), dtype=np.uint8)
-
-    ref = py_fn(keys, colors, 0.05)
-    got = rust_fn(keys, colors, 0.05)
-    assert got.dtype == np.float32 and got.shape == ref.shape
-    np.testing.assert_array_equal(got, ref)
-
-    # Edge cases: mismatched lengths, extra color channel, empty, invalid voxel_size.
-    ref_trim = py_fn(keys[:10], np.hstack([colors[:15], np.zeros((15, 1), dtype=np.uint8)]), 0.1)
-    got_trim = rust_fn(keys[:10], np.hstack([colors[:15], np.zeros((15, 1), dtype=np.uint8)]), 0.1)
-    np.testing.assert_array_equal(got_trim, ref_trim)
-
-    empty = rust_fn(np.empty((0,), dtype=np.int64), np.empty((0, 3), dtype=np.uint8), 0.05)
-    assert empty.shape == (0, 6) and empty.dtype == np.float32
-    assert rust_fn(keys, colors, -1.0).shape == (0, 6)
 
 
 def test_parity_associate_boxes():
@@ -494,60 +418,6 @@ def test_parity_select_next_target_index():
     assert rust_fn(np.empty((0, 3)), np.empty((0,), dtype=np.int64), np.empty((0,))) is None
 
 
-def test_parity_propagate_beliefs_step():
-    rust_fn = _rust_module().propagate_beliefs_step
-    py_fn = propagation._py_propagate_beliefs_step
-
-    rng = np.random.default_rng(79)
-    n_obj = 65  # > 30 exercises 2D spatial hash lateral path
-    n_regions = 6
-    n_rt = 12
-    n_lbl = 15
-
-    positions_2d = rng.uniform(0.0, 12.0, size=(n_obj, 2))
-    label_ids = rng.integers(0, n_lbl, size=n_obj, dtype=np.int64)
-    det_counts = rng.integers(1, 6, size=n_obj, dtype=np.int64)
-    alpha = rng.uniform(1.0, 5.0, size=n_obj)
-    beta = rng.uniform(0.5, 2.0, size=n_obj)
-    kg_alpha = rng.uniform(0.0, 1.0, size=n_obj)
-    cred = rng.uniform(0.2, 0.95, size=n_obj)
-
-    offsets = [0]
-    indices = []
-    for r in range(n_regions):
-        chunk = list(range(r * 10, min((r + 1) * 10, n_obj)))
-        indices.extend(chunk)
-        offsets.append(len(indices))
-    expected_mat = rng.integers(0, 2, size=(n_rt, n_lbl), dtype=np.uint8)
-
-    args = (
-        positions_2d,
-        label_ids,
-        det_counts,
-        alpha,
-        beta,
-        kg_alpha,
-        cred,
-        np.array(offsets, dtype=np.int64),
-        np.array(indices, dtype=np.int64),
-        expected_mat,
-        22,
-    )
-    ref = py_fn(*args)
-    got = rust_fn(*args)
-
-    for idx in (0, 1, 2, 5, 6, 9):
-        np.testing.assert_allclose(got[idx], ref[idx], rtol=1e-12, atol=1e-12)
-    assert got[3] == ref[3]
-    assert got[4] == ref[4]
-    assert got[7] == ref[7]
-    assert got[8] == ref[8]
-    assert len(got[10]) == len(ref[10])
-    for gm, rm in zip(got[10], ref[10], strict=True):
-        assert gm[:2] == rm[:2]
-        np.testing.assert_allclose(gm[2:], rm[2:], rtol=1e-12, atol=1e-12)
-
-
 def test_parity_geometric_similarity():
     rust_fn = _rust_module().geometric_similarity
     py_fn = instance_tracker._py_geometric_similarity
@@ -742,11 +612,11 @@ def test_parity_structural_glb_and_from_pcd(tmp_path):
     assert _read_glb_bin(rs_pcd_glb)[1] == _read_glb_bin(py_pcd_glb)[1]
 
 
-def test_parity_ply_to_splat_and_label_cloud_nearest(tmp_path):
+def test_parity_ply_to_splat(tmp_path):
     mod = _rust_module()
     rng = np.random.default_rng(113)
 
-    # 1) ply_to_splat parity (with Sim(3) transform, Y-up conversion, opacity filter, top-K cap).
+    # ply_to_splat parity (with Sim(3) transform, Y-up conversion, opacity filter, top-K cap).
     n = 150
     pos = rng.uniform(-3.0, 3.0, size=(n, 3)).astype(np.float32)
     scales = rng.uniform(0.02, 0.25, size=(n, 3)).astype(np.float32)
@@ -776,12 +646,3 @@ def test_parity_ply_to_splat_and_label_cloud_nearest(tmp_path):
     np.testing.assert_allclose(u_rs["scales"], u_py["scales"], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(u_rs["rgba"], u_py["rgba"], atol=1.0 / 255.0 + 1e-6)
     np.testing.assert_allclose(u_rs["rotations"], u_py["rotations"], atol=1.0 / 128.0 + 1e-4)
-
-    # 2) label_cloud_nearest parity across (N, 3) and (N, 6) point clouds.
-    pts6 = np.hstack([rng.uniform(-4.0, 4.0, size=(400, 3)), np.zeros((400, 3))]).astype(np.float32)
-    centers = rng.uniform(-3.0, 3.0, size=(16, 3)).astype(np.float64)
-    radii = rng.uniform(0.5, 2.0, size=(16,)).astype(np.float64)
-    for arr in (pts6, pts6[:, :3]):
-        ref_ids = semantic_labeler._py_label_cloud_nearest(arr, centers, radii)
-        got_ids = mod.label_cloud_nearest(arr, centers, radii)
-        np.testing.assert_array_equal(got_ids, ref_ids)

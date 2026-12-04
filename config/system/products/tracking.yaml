@@ -72,5 +72,4 @@ critical_modules:
   - VisualServoModule
   - GatewayModule
 forbidden_modules:
-  - SimEndpointDriverModule
   - SemanticPlannerModule

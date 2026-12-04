@@ -47,6 +47,7 @@ from runtime.tf.frames import map_frame_id
 logger = logging.getLogger(__name__)
 
 AGENT_PLANNER_MAP_FRAME_ID = map_frame_id()
+_OBSERVATION_MAX_AGE_S = 0.75
 
 # Skills blocked from the agent loop (safety-critical, must not be LLM-invoked).
 _AGENT_SKILL_BLOCKLIST = {
@@ -158,12 +159,14 @@ class AgentPlannerModule(Module, layer=4):
         # Map-frame position from the same perception pipeline as scene objects.
         self._robot_pos = [0.0, 0.0, 0.0]
         self._current_robot_pose: PoseStamped | None = None
+        self._pose_rx_mono = 0.0
         self._navigation_context: tuple[str, str, int] | None = None
         self._navigation_sequence = 0
 
         # Scene graph - keep both JSON string and the original object.
         self._latest_sg: str | None = None
         self._current_scene_graph: SceneGraph | None = None
+        self._scene_rx_mono = 0.0
 
         # Nav status (cached from mission_status for agent context)
         self._last_nav_state: str = ""
@@ -257,16 +260,21 @@ class AgentPlannerModule(Module, layer=4):
         sg_json = sg.to_json() if hasattr(sg, "to_json") else str(sg)
         self._latest_sg = sg_json
         self._current_scene_graph = sg
+        self._scene_rx_mono = time.monotonic()
 
-    @staticmethod
-    def _valid_map_pose(pose: PoseStamped | None) -> bool:
+    # Freshness uses monotonic receipt time. Message stamps are sensor time, which
+    # can differ from host wall time after an NTP step on boards without an RTC;
+    # stamps are only compared with each other to keep observations aligned.
+    def _valid_map_pose(self, pose: PoseStamped | None) -> bool:
         return (
             pose is not None and pose.frame_id == AGENT_PLANNER_MAP_FRAME_ID
             and all(math.isfinite(v) for v in (pose.x, pose.y, pose.z, pose.ts))
-            and -0.2 <= time.time() - pose.ts <= 0.75
+            and (pose is not self._current_robot_pose
+                 or time.monotonic() - self._pose_rx_mono <= _OBSERVATION_MAX_AGE_S)
         )
 
     def _on_robot_pose(self, pose: PoseStamped) -> None:
+        self._pose_rx_mono = time.monotonic()
         self._current_robot_pose = pose if self._valid_map_pose(pose) else None
         if self._current_robot_pose is not None:
             self._robot_pos = np.array([pose.x, pose.y, pose.z])
@@ -277,10 +285,11 @@ class AgentPlannerModule(Module, layer=4):
     def _fresh_scene(self) -> dict | None:
         scene = self._current_scene_graph
         if (scene is None or scene.frame_id != AGENT_PLANNER_MAP_FRAME_ID
-                or not -0.2 <= time.time() - scene.ts <= 0.75):
+                or time.monotonic() - self._scene_rx_mono > _OBSERVATION_MAX_AGE_S):
             return None
         result = scene.to_dict()
-        result["objects"] = [obj for obj in result["objects"] if -0.2 <= time.time() - obj["ts"] <= 0.75]
+        result["objects"] = [obj for obj in result["objects"]
+                             if -0.2 <= scene.ts - obj["ts"] <= _OBSERVATION_MAX_AGE_S]
         ids = {obj["id"] for obj in result["objects"]}
         result["relations"] = [rel for rel in result["relations"]
                                if rel["subject_id"] in ids and rel["object_id"] in ids]

@@ -1236,15 +1236,14 @@ prepare_default_install_prefix() {
     reset_install_directory "${INSTALL_PREFIX}/${directory}"
   done
 
-  local cmake_components=(livox_sdk2_stream camera_dds driver)
-  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-    cmake_components+=(camera_video)
-  fi
+  local cmake_components=(livox_sdk2_stream driver)
   for component in "${cmake_components[@]}"; do
     install_cmake_tree "${ROOT}/build/${component}"
   done
+  install_pure_rust_bin_list "${ROOT}/build/camera_dds" lingtu_camera_dds
   if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-    install_pure_rust_bin_list "${ROOT}/build/camera_video" lingtu_whep
+    install_pure_rust_bin_list "${ROOT}/build/camera_video" \
+      lingtu_camera_webrtc lingtu_video_enc lingtu_whep
   fi
 
   install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl

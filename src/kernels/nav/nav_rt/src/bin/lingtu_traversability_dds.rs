@@ -663,7 +663,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 other => other.to_owned(),
             };
             let now_inst = Instant::now();
-            let due = last_pub_inst.map_or(true, |t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
+            let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
             if due {
                 let c_stamp = (cloud_msg.header.stamp.sec as f64) + (cloud_msg.header.stamp.nanosec as f64) * 1e-9;
                 if let Some((mb, _)) = map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s) {

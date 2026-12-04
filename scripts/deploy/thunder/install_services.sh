@@ -164,6 +164,15 @@ PY
         installed_units+=("lt-stack.target")
     fi
 
+    if [ -f "${SCRIPT_DIR}/configure_platform_overrides.py" ]; then
+        sudo env LINGTU_CPU_AFFINITY="${LINGTU_CPU_AFFINITY:-auto}" \
+            "${PYTHON_BIN}" "${SCRIPT_DIR}/configure_platform_overrides.py" \
+            --systemd-dir "${systemd_dir}" \
+            --voice-env "${LINGTU_VOICE_ENV_FILE:-/etc/lingtu/voice.env}" \
+            --pin-rt-irqs \
+            "${installed_units[@]}"
+    fi
+
     sudo systemctl daemon-reload
 
     local active_retired=()

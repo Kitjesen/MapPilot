@@ -275,8 +275,9 @@ def test_runtime_projection_keeps_mapless_nav_without_saved_map(monkeypatch):
 # Gateway-only restart recovers live nav/map mode from resident slamd and mapd.
 def test_recover_live_mode_on_restart(tmp_path, monkeypatch):
     import json
-    from gateway.routes.mode import ensure_mode_controller
+
     from gateway.maps import transport as map_transport
+    from gateway.routes.mode import ensure_mode_controller
 
     status_file = tmp_path / "slam_status.json"
     status_file.write_text(json.dumps({"alive": True, "mode": "localization"}), encoding="utf-8")
@@ -295,6 +296,141 @@ def test_recover_live_mode_on_restart(tmp_path, monkeypatch):
     ctrl = ensure_mode_controller(_RestartedGw())
     assert ctrl.current_mode().mode == "nav"
     assert ctrl.current_mode().map_name == "go2_1129"
+
+
+# Gateway-only restart recovers raw teleop, map avoid flag, and active live/map explore accurately.
+def test_recover_live_mode_nav_and_explore(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from gateway.maps import transport as map_transport
+    from gateway.routes.mode import ensure_mode_controller
+
+    slam_file = tmp_path / "slam_status.json"
+    nav_file = tmp_path / "nav_status.json"
+    explore_file = tmp_path / "explore_status.json"
+    monkeypatch.setenv("LINGTU_SLAM_STATUS_JSON", str(slam_file))
+    monkeypatch.setenv("LINGTU_NAV_STATUS_FILE", str(nav_file))
+    monkeypatch.setenv("LINGTU_EXPLORE_STATUS_FILE", str(explore_file))
+    monkeypatch.setattr(map_transport, "active_map", lambda _gw: "hall")
+
+    def _new_gw() -> Any:
+        class _RestartedGw:
+            _compiled_env = "real"
+            _compiled_product = "teleop_avoid"
+            _compiled_product_session_id = "persistent"
+            _nav_commands = _FakeNav()
+
+            def push_event(self, _event: dict[str, Any]) -> None:
+                pass
+
+        return _RestartedGw()
+
+    now = time.time()
+    # 1. Raw teleop (slamd odometry + navd teleop) must recover teleop with teleop_avoid=False.
+    slam_file.write_text(json.dumps({"alive": True, "mode": "odometry", "snapshot_written_at_s": now}), encoding="utf-8")
+    nav_file.write_text(json.dumps({"control_mode": "teleop", "stamp_s": now}), encoding="utf-8")
+    ctrl_teleop = ensure_mode_controller(_new_gw())
+    assert ctrl_teleop.current_mode().mode == "teleop"
+    assert ctrl_teleop.current_mode().teleop_avoid is False
+
+    # 2. Mapping with avoid OFF must recover map with teleop_avoid=False.
+    slam_file.write_text(json.dumps({"alive": True, "mode": "mapping", "snapshot_written_at_s": now}), encoding="utf-8")
+    nav_file.write_text(json.dumps({"control_mode": "teleop", "stamp_s": now}), encoding="utf-8")
+    ctrl_map = ensure_mode_controller(_new_gw())
+    assert ctrl_map.current_mode().mode == "map"
+    assert ctrl_map.current_mode().teleop_avoid is False
+
+    # 3. Active live exploration overrides mapping slam status.
+    explore_file.write_text(
+        json.dumps({"active": True, "route": "live", "state": "planning", "stamp_s": now}),
+        encoding="utf-8",
+    )
+    nav_file.write_text(json.dumps({"control_mode": "autonomy", "stamp_s": now}), encoding="utf-8")
+    ctrl_exp_live = ensure_mode_controller(_new_gw())
+    assert ctrl_exp_live.current_mode().mode == "explore"
+    assert ctrl_exp_live.current_mode().explore_route == "live"
+    assert ctrl_exp_live.current_mode().map_name is None
+
+    # 4. Active map exploration recovers explore with map route and map_name.
+    slam_file.write_text(json.dumps({"alive": True, "mode": "localization", "snapshot_written_at_s": now}), encoding="utf-8")
+    explore_file.write_text(
+        json.dumps({
+            "active": True,
+            "route": "map",
+            "map": {"map_id": "office", "live": False},
+            "state": "executing",
+            "stamp_s": now,
+        }),
+        encoding="utf-8",
+    )
+    ctrl_exp_map = ensure_mode_controller(_new_gw())
+    assert ctrl_exp_map.current_mode().mode == "explore"
+    assert ctrl_exp_map.current_mode().explore_route == "map"
+    assert ctrl_exp_map.current_mode().map_name == "office"
+
+    # 5. Stale explore status is ignored and falls back to live nav recovery.
+    explore_file.write_text(
+        json.dumps({"active": True, "route": "live", "state": "planning", "stamp_s": now - 60.0}),
+        encoding="utf-8",
+    )
+    ctrl_nav = ensure_mode_controller(_new_gw())
+    assert ctrl_nav.current_mode().mode == "nav"
+    assert ctrl_nav.current_mode().map_name == "hall"
+
+    # 6. Idle live explore (slamd mapping + navd autonomy) recovers explore instead of map.
+    slam_file.write_text(json.dumps({"alive": True, "mode": "mapping", "snapshot_written_at_s": now}), encoding="utf-8")
+    nav_file.write_text(json.dumps({"control_mode": "autonomy", "stamp_s": now}), encoding="utf-8")
+    explore_file.write_text(
+        json.dumps({"active": False, "route": "live", "state": "idle", "stamp_s": now}),
+        encoding="utf-8",
+    )
+    ctrl_exp_idle = ensure_mode_controller(_new_gw())
+    assert ctrl_exp_idle.current_mode().mode == "explore"
+    assert ctrl_exp_idle.current_mode().explore_route == "live"
+
+
+# Mode switch broadcasts clear cached Gateway global/local paths and emit empty SSE path events.
+def test_mode_switch_clears_cached_paths():
+    from threading import RLock
+
+    from gateway.routes.mode import ensure_mode_controller
+
+    nav = _FakeNav()
+
+    class _PathGateway:
+        def __init__(self) -> None:
+            self._state_lock = RLock()
+            self._mode_controller = None
+            self._compiled_env = "sim"
+            self._compiled_product = ""
+            self._compiled_product_session_id = "persistent"
+            self._exploring = False
+            self._all_modules = {"nav.commands": nav}
+            self._last_path = [{"x": 1.0, "y": 2.0, "z": 0.0}]
+            self._last_local_path = [{"x": 0.5, "y": 0.1, "z": 0.0}]
+            self._last_path_meta = {"frame_id": "map", "stamp_s": 10.0, "receive_sequence": 1}
+            self._last_local_path_meta = {"frame_id": "map", "stamp_s": 10.5, "receive_sequence": 2}
+            self._local_path_last_sent_mono = 123.4
+            self.events: list[dict[str, Any]] = []
+
+        def push_event(self, event: dict[str, Any]) -> None:
+            self.events.append(event)
+
+    gw = _PathGateway()
+    controller = ensure_mode_controller(gw)
+    controller._map_activator = _fake_map_activator
+    controller._environment = {"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""}
+
+    controller.switch_mode("map")
+
+    assert gw._last_path == []
+    assert gw._last_local_path == []
+    assert gw._last_path_meta is None
+    assert gw._last_local_path_meta is None
+    assert gw._local_path_last_sent_mono == -1.0
+    assert {"type": "global_path", "points": [], "frame_id": None, "stamp_s": None, "receive_sequence": None} in gw.events
+    assert {"type": "local_path", "points": [], "frame_id": None, "stamp_s": None, "receive_sequence": None} in gw.events
 
 
 # Native LOCALIZING state without map pose must report relocalizing (not stale/no_odometry) while staying not-ready.

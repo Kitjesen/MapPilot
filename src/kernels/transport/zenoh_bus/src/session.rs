@@ -570,6 +570,14 @@ impl BusSession {
 
         // Default local peer mesh over unixsock-stream (Unix) or 127.0.0.1 TCP (Windows)
         // per-domain seed slots so services discover deterministically without UDP multicast.
+        // Optional LINGTU_ZENOH_EXTRA_LISTEN appends LAN locators (e.g. udp/0.0.0.0:17447)
+        // to the same session without detaching it from the local seed mesh.
+        let extra_listen = Self::parse_endpoint_csv(
+            std::env::var("LINGTU_ZENOH_EXTRA_LISTEN")
+                .ok()
+                .as_deref()
+                .unwrap_or(""),
+        );
         let transport = resolve_local_transport();
         let _guard = LOCAL_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut last_err = String::new();
@@ -584,11 +592,18 @@ impl BusSession {
                         Some((path, lease)) => (Some(path), Some(lease)),
                         None => (None, None),
                     };
+                    let mut listen_endpoints: Vec<String> = Vec::new();
                     if let Some(ref path) = listen_path {
-                        let listen_arr = format!("[\"unixsock-stream/{}\"]", path.display());
-                        config
-                            .insert_json5("listen/endpoints", &listen_arr)
-                            .map_err(|e| format!("invalid local unix listen endpoint: {e}"))?;
+                        listen_endpoints.push(format!("unixsock-stream/{}", path.display()));
+                    }
+                    listen_endpoints.extend(extra_listen.iter().cloned());
+                    if !listen_endpoints.is_empty() {
+                        Self::insert_endpoint_list(
+                            &mut config,
+                            "listen/endpoints",
+                            &listen_endpoints,
+                            "local unix listen endpoint",
+                        )?;
                     }
                     if !connect_peers.is_empty() {
                         let peers_csv = connect_peers
@@ -610,10 +625,15 @@ impl BusSession {
                         Some((port, lease)) => (Some(port), Some(lease)),
                         None => (None, None),
                     };
-                    let listen_arr = format!("[\"tcp/127.0.0.1:{}\"]", listen_port.unwrap_or(0));
-                    config
-                        .insert_json5("listen/endpoints", &listen_arr)
-                        .map_err(|e| format!("invalid local listen endpoint: {e}"))?;
+                    let mut listen_endpoints =
+                        vec![format!("tcp/127.0.0.1:{}", listen_port.unwrap_or(0))];
+                    listen_endpoints.extend(extra_listen.iter().cloned());
+                    Self::insert_endpoint_list(
+                        &mut config,
+                        "listen/endpoints",
+                        &listen_endpoints,
+                        "local listen endpoint",
+                    )?;
                     if !connect_peers.is_empty() {
                         let peers_csv = connect_peers
                             .iter()
@@ -663,25 +683,80 @@ impl BusSession {
         Err(last_err)
     }
 
+    /// Opens a direct remote peer session to explicit Zenoh locators (e.g.
+    /// `udp/192.168.66.13:17447`) without joining the local seed ring, SHM, or
+    /// gossip mesh. Suitable for off-robot operator clients over Wi-Fi/LAN.
+    pub fn open_remote(domain_id: i32, connect_endpoints: &[String]) -> Result<Self, String> {
+        let cleaned: Vec<String> = connect_endpoints
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err("open_remote requires at least one connect endpoint".into());
+        }
+        let mut config = Self::default_config(None)?;
+        let _ = config.insert_json5("scouting/gossip/enabled", "false");
+        config
+            .insert_json5("listen/endpoints", "[]")
+            .map_err(|e| format!("invalid remote listen endpoints: {e}"))?;
+        Self::insert_endpoint_list(
+            &mut config,
+            "connect/endpoints",
+            &cleaned,
+            "remote connect endpoints",
+        )?;
+        let session = zenoh::open(config)
+            .wait()
+            .map_err(|e| format!("zenoh::open(remote) failed: {e}"))?;
+        Ok(Self {
+            domain_id,
+            session,
+            shm_enabled: false,
+            shm_pool_bytes: 0,
+            shm_provider: Arc::new(OnceLock::new()),
+            _seed_lease: None,
+        })
+    }
+
+    fn parse_endpoint_csv(endpoints: &str) -> Vec<String> {
+        endpoints
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn insert_endpoint_list(
+        config: &mut Config,
+        key: &str,
+        endpoints: &[String],
+        label: &str,
+    ) -> Result<(), String> {
+        let list: Vec<String> = endpoints
+            .iter()
+            .map(|s| {
+                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            })
+            .collect();
+        if !list.is_empty() {
+            let arr = format!("[{}]", list.join(","));
+            config
+                .insert_json5(key, &arr)
+                .map_err(|e| format!("invalid {label}: {e}"))?;
+        }
+        Ok(())
+    }
+
     fn apply_endpoint_csv(
         config: &mut Config,
         key: &str,
         endpoints: &str,
         env_name: &str,
     ) -> Result<(), String> {
-        let list: Vec<String> = endpoints
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("\"{s}\""))
-            .collect();
-        if !list.is_empty() {
-            let arr = format!("[{}]", list.join(","));
-            config
-                .insert_json5(key, &arr)
-                .map_err(|e| format!("invalid {env_name}: {e}"))?;
-        }
-        Ok(())
+        let parsed = Self::parse_endpoint_csv(endpoints);
+        Self::insert_endpoint_list(config, key, &parsed, env_name)
     }
 
     fn default_config(shm_pool: Option<usize>) -> Result<Config, String> {
@@ -1594,5 +1669,98 @@ Max locked memory         67108864             67108864             bytes
 
         let unlim = "Max locked memory         unlimited            unlimited            bytes\n";
         assert_eq!(parse_linux_memlock_limit(unlim), Some(u64::MAX));
+    }
+
+    // Verifies a local seed-ring session with extra UDP listener exchanges both Reliable
+    // control messages and BestEffort RealTime samples with a direct remote peer and
+    // accepts a fresh client reconnect on the same UDP port.
+    #[test]
+    fn remote_udp_peer_roundtrip_and_reconnect() {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp port");
+        let port = probe.local_addr().expect("udp local addr").port();
+        drop(probe);
+
+        let domain = 197;
+        let udp_locator = format!("udp/127.0.0.1:{port}");
+        let mut server_cfg = BusSession::default_config(None).expect("default config");
+        BusSession::insert_endpoint_list(
+            &mut server_cfg,
+            "listen/endpoints",
+            &[udp_locator.clone()],
+            "test udp listen",
+        )
+        .expect("insert udp listen");
+        let server_session = zenoh::open(server_cfg).wait().expect("open udp server");
+        let server = BusSession {
+            domain_id: domain,
+            session: server_session,
+            shm_enabled: false,
+            shm_pool_bytes: 0,
+            shm_provider: Arc::new(OnceLock::new()),
+            _seed_lease: None,
+        };
+
+        let ctrl_sub = server
+            .declare_subscriber("rt/test/op/ctrl", QosProfile::OperatorMotionControl)
+            .expect("ctrl sub");
+        let sample_sub = server
+            .declare_subscriber("rt/test/op/sample", QosProfile::OperatorMotionSample)
+            .expect("sample sub");
+        let ack_pub = server
+            .declare_publisher("rt/test/op/ack", QosProfile::OperatorMotionAck)
+            .expect("ack pub");
+
+        for attempt in 0..2u8 {
+            let client =
+                BusSession::open_remote(domain, &[udp_locator.clone()]).expect("open remote");
+            let ctrl_pub = client
+                .declare_publisher("rt/test/op/ctrl", QosProfile::OperatorMotionControl)
+                .expect("ctrl pub");
+            let sample_pub = client
+                .declare_publisher("rt/test/op/sample", QosProfile::OperatorMotionSample)
+                .expect("sample pub");
+            let ack_sub = client
+                .declare_subscriber("rt/test/op/ack", QosProfile::OperatorMotionAck)
+                .expect("ack sub");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut got_ctrl = false;
+            while std::time::Instant::now() < deadline {
+                let _ = ctrl_pub.publish_owned(vec![attempt, 1, 2, 3], 0);
+                if let Some(pkt) = ctrl_sub.wait_take(Duration::from_millis(40)) {
+                    if pkt.as_bytes().as_ref() == [attempt, 1, 2, 3] {
+                        got_ctrl = true;
+                        break;
+                    }
+                }
+            }
+            assert!(got_ctrl, "attempt {attempt}: UDP control message not received");
+
+            let mut got_ack = false;
+            while std::time::Instant::now() < deadline {
+                let _ = ack_pub.publish_owned(vec![attempt, 9], 0);
+                if let Some(pkt) = ack_sub.wait_take(Duration::from_millis(40)) {
+                    if pkt.as_bytes().as_ref() == [attempt, 9] {
+                        got_ack = true;
+                        break;
+                    }
+                }
+            }
+            assert!(got_ack, "attempt {attempt}: UDP ack message not received");
+
+            let mut got_sample = false;
+            while std::time::Instant::now() < deadline {
+                let _ = sample_pub.publish_owned(vec![attempt, 7, 7], 0);
+                if let Some(pkt) = sample_sub.wait_take(Duration::from_millis(40)) {
+                    if pkt.as_bytes().as_ref() == [attempt, 7, 7] {
+                        got_sample = true;
+                        break;
+                    }
+                }
+            }
+            assert!(got_sample, "attempt {attempt}: UDP best-effort sample not received");
+            drop(client);
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

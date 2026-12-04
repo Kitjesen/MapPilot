@@ -5,11 +5,7 @@ from typing import Any
 
 
 def build_sim_robot_state() -> dict[str, Any]:
-    """Return a standard robot-state dict shared by all sim drivers.
-
-    ``MujocoDriverModule`` and ``SimEndpointDriverModule`` publish the
-    same robot-state fields. This helper keeps them in sync.
-    """
+    """Return a standard robot-state dict shared by simulation drivers."""
     return {
         "standing": True,
         "enabled": True,

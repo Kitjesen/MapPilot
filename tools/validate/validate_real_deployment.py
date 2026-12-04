@@ -426,7 +426,8 @@ def _validate_deploy_script(blockers: list[str], checked_files: set[str]) -> Non
         "from lingtu.assembly.build_scripts import product_native_build_scripts",
         "scripts/build/build_driver.sh",
         "scripts/deploy/thunder/install_services.sh",
-        'scripts/lingtu" --robot "${ROBOT}" --env real switch',
+        'scripts/lingtu" --robot "${ROBOT}" --env real up --profile "${profile}"',
+        'scripts/lingtu" mode "${target_mode}"',
         "LINGTU_DEPLOY_ROBOT",
         "LINGTU_DEPLOY_MAP",
     )

@@ -12,7 +12,7 @@ native_nav:
 
     # Query controls update the prepared planner without rebuilding geometry.
     max_iterations: 500000
-    snap_search_radius_cells: 24
+    snap_search_radius_cells: 6  # 1.20 m at 0.20 m voxels; prevents cross-wall snapping while keeping local escape.
     # These preparation inputs select/rebuild the saved .nav profile.
     # Inferred support remains separate from measured OctoMap occupancy.
     search_resolution_m: 0.10  # Nominal XY spacing; exhausted searches retry at map resolution.

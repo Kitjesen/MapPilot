@@ -17,6 +17,7 @@ export interface SceneLayers {
   elevation: boolean
   nativeTraversability: boolean
   localPlanner: boolean
+  semanticObjects: boolean
 }
 
 export const TRAIL_MAX = 300

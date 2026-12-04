@@ -77,12 +77,18 @@ def test_old_map_memory_remains_searchable_but_cannot_drive(memory, change):
 
 @pytest.mark.parametrize("options", [
     {"frame_id": "odom"}, {"pose_ts": 999.0},
-    {"pose_ts": 970.0, "scene_ts": 970.0},
 ])
 def test_unsynchronized_or_stale_pose_is_query_only(memory, options):
     context(memory)
     observation(memory, **options)
     assert json.loads(memory.query_location("chair"))["navigable"] is False
+
+
+# Aligned sensor stamps 919.6 s behind host wall time (no RTC, NTP step) still bind.
+def test_sensor_clock_skew_still_binds(memory):
+    context(memory)
+    observation(memory, pose_ts=1000.0 - 919.6, scene_ts=1000.0 - 919.6)
+    assert json.loads(memory.query_location("chair"))["navigable"] is True
 
 
 def test_new_runtime_does_not_overwrite_previous_chroma_snapshots():

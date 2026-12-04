@@ -6,13 +6,15 @@ import { operatorReasonMessage } from './navigationStatus.ts'
 export function navigationPreviewErrorMessage(error: string): string {
   if (error.startsWith('规划失败：')
     && /Failed to fetch|NetworkError|Load failed|local_review_preview_service_unavailable/i.test(error)) {
-    return '路线预览服务不可用'
+    return '预览服务未就绪'
   }
   for (const prefix of ['规划失败：', '无法生成路线：']) {
-    if (error.startsWith(prefix)) return prefix + error.slice(prefix.length).split('；').map(code => {
-      const message = operatorReasonMessage(code, 'zh')
-      return message.startsWith('导航状态：') ? '导航未通过，请查看详细原因。' : message
-    }).join('；').replace(/。；/g, '；')
+    if (error.startsWith(prefix)) {
+      return error.slice(prefix.length).split('；').map(code => {
+        const message = operatorReasonMessage(code, 'zh')
+        return message.startsWith('导航状态：') ? '规划未通过' : message
+      }).join('、').replace(/。、/g, '、')
+    }
   }
   return error
 }
@@ -34,16 +36,14 @@ export function navigationPlanEndpoint(preview: PlanPreviewResponse | null, requ
 export function navigationGoalErrorMessage(error: unknown, locale: Locale): string {
   if (isGatewayApiError(error)) {
     if (error.errorCode === 'native_command_unconfirmed') {
-      return locale === 'zh' ? '未收到导航服务确认，请先查看当前任务，再重新操作。'
-        : 'Navigation did not confirm the request. Check the current task before trying again.'
+      return locale === 'zh' ? '导航未确认，请核对任务' : 'Unconfirmed; check task'
     }
     if (error.errorCode === 'native_command_rejected' && error.detail && typeof error.detail === 'object'
       && 'reason_code' in error.detail && typeof error.detail.reason_code === 'string') {
-      const reason = operatorReasonMessage(error.detail.reason_code, locale)
-      return locale === 'zh' ? `目标未接受：${reason}` : `Goal not accepted: ${reason}`
+      return operatorReasonMessage(error.detail.reason_code, locale)
     }
   }
-  return formatCommandError(error, locale === 'zh' ? '发送目标失败' : 'Goal submission failed')
+  return formatCommandError(error, locale === 'zh' ? '下发失败' : 'Goal failed')
 }
 
 export function navigationPreviewIsCurrent(

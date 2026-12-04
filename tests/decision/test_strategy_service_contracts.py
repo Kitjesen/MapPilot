@@ -1,10 +1,8 @@
-"""Use concrete strategies so permissive service mocks cannot hide API drift."""
+"""Use concrete strategies so permissive mocks cannot hide API drift."""
 
-import asyncio
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -13,8 +11,6 @@ from decision.frontiers.scorer import FrontierScorer
 from decision.goals.resolver import GoalResolver
 from decision.llm.client import LLMConfig
 from decision.modules.semantic_planner import SemanticPlannerModule
-from decision.tasks.actions import ActionExecutor
-from decision.tasks.services import ActionExecutionService, FrontierExplorationService, GoalResolutionService
 from runtime.msgs.geometry import Pose, PoseStamped, Vector3
 from runtime.msgs.nav import NavigationGoalState, NavigationGoalStatus
 from runtime.msgs.semantic import Detection3D, SceneGraph
@@ -30,12 +26,6 @@ def _chairs():
         Detection3D(id=str(i), label="chair", confidence=0.99, position=Vector3(x, 0, 0))
         for i, x in [(1, 1.0), (2, 9.0)]
     ])
-
-
-def test_goal_service_preserves_robot_position_for_target_selection(resolver):
-    result = GoalResolutionService(resolver).resolve_fast("find chair", _chairs().to_json(), {"x": 8, "y": 0})
-    assert result is not None
-    assert result.target_x == 9.0
 
 
 def test_planner_preserves_robot_position_for_target_selection(resolver, observation_backend):
@@ -68,35 +58,10 @@ def test_retained_nearby_track_cannot_hide_current_object(resolver, observation_
     assert len(module._current_scene_graph.objects) == 2
 
 
-def test_async_resolution_calls_real_resolver_entrypoint(resolver):
-    resolver._call_with_fallback = AsyncMock(return_value=json.dumps({
-        "action": "explore", "target": {"x": 2, "y": 1, "z": 0}, "confidence": 0.4,
-    }))
-    result = asyncio.run(GoalResolutionService(resolver).resolve_slow("find quokka", '{"objects":[]}'))
-    assert result is not None
-    assert result.action == "explore"
-    resolver._call_with_fallback.assert_awaited_once()
-
-
 def _frontier_grid():
     grid = np.full((12, 12), -1, dtype=np.int8)
     grid[3:9, 3:9] = 0
     return grid
-
-
-def test_frontier_service_evaluates_and_remembers_failure_with_real_scorer():
-    scorer = FrontierScorer(tsp_reorder=False)
-    service = FrontierExplorationService(scorer)
-    args = (_frontier_grid(), 0.1, 0.0, 0.0, np.array([0.6, 0.6]))
-    first = service.evaluate(*args, instruction="find chair")
-    assert first is not None
-    first_score = first.score
-
-    service.record_failure(first.center_world)
-    second = service.evaluate(*args, instruction="find chair")
-
-    assert second is not None
-    assert second.score < first_score
 
 
 def test_planner_dispatches_actual_frontier_coordinates():
@@ -117,36 +82,6 @@ def test_planner_dispatches_actual_frontier_coordinates():
     assert len(goals) == 1
     assert (goals[0]["x"], goals[0]["y"]) == pytest.approx(expected.center_world)
     assert servo == []
-
-
-def test_action_service_uses_real_executor_for_positions_and_standoff():
-    executor = ActionExecutor(approach_distance=0.5)
-    service = ActionExecutionService(executor)
-    target, robot = np.array([4.0, 0.0, 0.2]), np.array([0.0, 0.0, 0.2])
-    goal = service.navigate(target, robot)
-    approach = service.approach(target, robot, stop_distance=1.0)
-    look = service.look_around(robot)
-
-    assert (goal.target_x, goal.target_y, goal.target_z) == (4.0, 0.0, 0.2)
-    assert approach.target_x == 3.0
-    assert executor.approach_distance == 0.5
-    assert look.command_type == "velocity"
-    assert look.angular_z != 0.0
-
-
-def test_action_service_recovery_uses_real_executor_and_failure_count():
-    service = ActionExecutionService(ActionExecutor())
-    strategy = asyncio.run(service.recover("find chair", {"failure_count": 3}))
-    assert strategy == "abort"
-
-
-def test_action_service_can_await_synchronous_executor_recovery():
-    llm = AsyncMock()
-    llm.chat.return_value = '{"action":"expand_search","reason":"target absent","params":{}}'
-    service = ActionExecutionService(ActionExecutor(), llm)
-    strategy = asyncio.run(service.recover("find chair", {"current_labels": ["table"]}))
-    assert strategy == "expand_search"
-    llm.chat.assert_awaited_once()
 
 
 def test_planner_recovery_receives_configured_model_client(resolver, monkeypatch, observation_backend):

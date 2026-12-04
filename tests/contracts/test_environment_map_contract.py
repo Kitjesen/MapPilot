@@ -37,22 +37,22 @@ def test_odom_local_risk_is_a_native_volatile_planning_input() -> None:
 def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     """Odom risk may guide local planning but must not replace map safety input."""
 
-    topics = _read("src/message/generated/topics.hpp")
-    profile = _read("src/transport/dds/profile.hpp")
+    topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     qos = _read("src/kernels/transport/zenoh_bus/src/qos.rs")
     producer = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
     trav_lib = _read("src/kernels/nav/nav_rt/src/traversability.rs")
     navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
 
-    assert '"/nav/local_traversability", "rt/nav/local_traversability"' in topics
-    assert "LocalRiskGrid" in profile
+    assert 'topic: "/nav/local_traversability",' in topics
+    assert 'wire_key: "rt/nav/local_traversability",' in topics
+    assert "qos: QosProfile::LocalRiskGrid," in topics
     assert "Self::LocalRiskGrid => mk(false, false, 1, Priority::RealTime, true)" in qos
     assert "topics::TRAVERSABILITY.wire_key" in producer
     assert "topics::LOCAL_TRAVERSABILITY.wire_key" in producer
-    assert 'trav_pub.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"))' in producer
+    assert '.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"))' in producer
     assert "project_risk_to_odom(" in producer
-    assert 'local_trav_pub.publish(&to_occupancy_msg(&local, c_stamp, "odom"))' in producer
+    assert '.publish(&to_occupancy_msg(&local, c_stamp, "odom"))' in producer
     assert "pub fn project_risk_to_odom(" in trav_lib
     assert '"map" => None,' in trav_lib
     assert '"odom" => Some(map_odom.ok_or("map_odom_tf_missing")?),' in trav_lib

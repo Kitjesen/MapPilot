@@ -1,1 +1,1 @@
-"""Frontier scoring and semantic exploration strategies."""
+"""Frontier scoring and VL-Nav exploration helpers."""

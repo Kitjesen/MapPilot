@@ -16,8 +16,6 @@ the interfaces in `sim/runtime/`; protocol conversion belongs in
 | `mujoco/` | MuJoCo engine implementation: `MuJoCoEngine` (physics stepping, ONNX policy to joint control), `MuJoCoCamera`, `MuJoCoLidar`, `HistoryPolicy`. |
 | `worlds/` | `WorldRegistry` scene XML lookup, alias registration, empty-world fallback. |
 
-Gazebo compatibility adapters live under `sim/adapters/gazebo/`.
-
 ## Usage
 
 ### Import as package

@@ -25,6 +25,7 @@ Environment=LINGTU_NAV_CONTROL_MODE=teleop_avoid
 Environment=LINGTU_TELEOP_LOCAL_PLANNER=1
 Environment=LINGTU_SLAM_MODE=odometry
 Environment=LINGTU_PRODUCT_SESSION_ID=persistent
+Environment=LINGTU_ZENOH_EXTRA_LISTEN=udp/0.0.0.0:17447
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/nav.env

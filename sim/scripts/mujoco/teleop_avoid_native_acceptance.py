@@ -50,6 +50,8 @@ DEFAULT_SCENARIOS = (
 OPTIONAL_SCENARIOS = (
     "terrain_soft_injected",
     "terrain_hard_injected",
+    "wide_desk",
+    "ultra_wide_desk",
 )
 TERRAIN_PRODUCER_CONTRACT: dict[str, Any] = {
     "source": "height_plus_slope_step_roughness",
@@ -317,6 +319,26 @@ _SCENE_GEOMS: dict[str, dict[str, str]] = {
         "group": "0",
         "rgba": "0.75 0.10 0.75 1",
     },
+    "wide_desk": {
+        "name": "acceptance_wide_desk",
+        "type": "box",
+        "pos": "2.00 0.00 0.45",
+        "size": "0.30 0.90 0.45",
+        "contype": "1",
+        "conaffinity": "15",
+        "group": "0",
+        "rgba": "0.85 0.42 0.12 1",
+    },
+    "ultra_wide_desk": {
+        "name": "acceptance_ultra_wide_desk",
+        "type": "box",
+        "pos": "2.20 0.00 0.45",
+        "size": "0.30 1.40 0.45",
+        "contype": "1",
+        "conaffinity": "15",
+        "group": "0",
+        "rgba": "0.85 0.25 0.12 1",
+    },
 }
 
 _OBSERVED_FREE_BACKSTOP = {
@@ -445,6 +467,7 @@ def _binary_source_provenance(
     """Record binary identity and reject core artifacts older than their sources."""
 
     nav_rt = ROOT / "src" / "kernels" / "nav" / "nav_rt"
+    nav_client = ROOT / "src" / "kernels" / "nav" / "nav_client"
     nav_core_rs = ROOT / "src" / "kernels" / "nav" / "nav_core"
     mls_core_rs = ROOT / "src" / "kernels" / "nav" / "mls_core"
     inspection_core_rs = ROOT / "src" / "kernels" / "nav" / "inspection_core"
@@ -454,7 +477,6 @@ def _binary_source_provenance(
     slam_rt = ROOT / "src" / "kernels" / "slam" / "slam_rt"
     slam_core_rs = ROOT / "src" / "kernels" / "slam" / "lidar_frontend"
     map_opt_core_rs = ROOT / "src" / "kernels" / "slam" / "map_opt_core"
-    message_protocol = ROOT / "src" / "message" / "protocol"
     inspection_core_sources = [
         inspection_core_rs / "Cargo.toml",
         inspection_core_rs / "src",
@@ -462,13 +484,10 @@ def _binary_source_provenance(
     common_sources = [
         ROOT / "src" / "message" / "idl",
         ROOT / "src" / "message" / "topics",
-        ROOT / "src" / "message" / "generated" / "topics.hpp",
-        ROOT / "src" / "transport" / "dds" / "profile.hpp",
-        ROOT / "src" / "transport" / "zenoh" / "bus.hpp",
-        ROOT / "cmake" / "LingTuZenoh.cmake",
     ]
     sim_adapters = ROOT / "src" / "kernels" / "sim" / "sim_adapters"
     motion_core_rs = ROOT / "src" / "kernels" / "drivers" / "motion_core"
+    livox_lidar_rs = ROOT / "src" / "kernels" / "drivers" / "livox_lidar"
     zenoh_bus_rs = ROOT / "src" / "kernels" / "transport" / "zenoh_bus"
     source_exclusions = {
         "navigation": (
@@ -498,14 +517,11 @@ def _binary_source_provenance(
         "navigation_control": [
             nav_rt / "Cargo.toml",
             nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
-            nav_rt / "src" / "client.rs",
-            nav_rt / "src" / "nav_client_c_api.rs",
+            nav_client / "Cargo.toml",
+            nav_client / "src" / "client.rs",
+            nav_client / "src" / "nav_client_c_api.rs",
             zenoh_bus_rs / "Cargo.toml",
             zenoh_bus_rs / "src",
-            message_protocol / "exploration.hpp",
-            message_protocol / "inspection.hpp",
-            message_protocol / "navigation.hpp",
-            message_protocol / "operator_motion.hpp",
             *common_sources,
         ],
         "explore": [
@@ -518,7 +534,6 @@ def _binary_source_provenance(
             map_core_rs / "src",
             zenoh_bus_rs / "Cargo.toml",
             zenoh_bus_rs / "src",
-            message_protocol / "exploration.hpp",
             *common_sources,
         ],
         "traversability": [
@@ -547,9 +562,10 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "sensor_publisher": [
-            ROOT / "src" / "drivers" / "real" / "lidar" / "sdk2_stream",
-            ROOT / "src" / "drivers" / "real" / "lidar" / "sdk2_stream" / "CMakeLists.txt",
-            ROOT / "src" / "drivers" / "real" / "lidar" / "native",
+            livox_lidar_rs / "Cargo.toml",
+            livox_lidar_rs / "src",
+            zenoh_bus_rs / "Cargo.toml",
+            zenoh_bus_rs / "src",
             *common_sources,
         ],
         "sensor_publisher_windows": [
@@ -581,15 +597,11 @@ def _binary_source_provenance(
     runtime_dependency_source_specs = {
         "navigation_control": {
             "lingtu_nav_client": [
-                nav_rt / "Cargo.toml",
-                nav_rt / "src" / "client.rs",
-                nav_rt / "src" / "nav_client_c_api.rs",
+                nav_client / "Cargo.toml",
+                nav_client / "src" / "client.rs",
+                nav_client / "src" / "nav_client_c_api.rs",
                 zenoh_bus_rs / "Cargo.toml",
                 zenoh_bus_rs / "src",
-                message_protocol / "exploration.hpp",
-                message_protocol / "inspection.hpp",
-                message_protocol / "navigation.hpp",
-                message_protocol / "operator_motion.hpp",
                 *common_sources,
             ],
         },

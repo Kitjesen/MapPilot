@@ -227,38 +227,39 @@ class ImuMonitor:
         buckets, stats, count = {}, {}, 0
         gaps, last_signature = 0, None
         duration = max(.001, record.get("ended_at_s", time.time()) - record["started_at_s"])
-        for line in path.open(encoding="utf-8"):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get("type") != "sample":
-                continue
-            row["t"] = row["received_at_s"] - record["started_at_s"]
-            if not start <= row["t"] <= end:
-                continue
-            signature = tuple(value is not None for value in numbers(row))
-            if row.get("gap_before") or (last_signature is not None and signature != last_signature):
-                gaps += 1
-            row["_gaps"] = gaps
-            last_signature = signature
-            count += 1
-            bucket = min(119, int(row["t"] / duration * 120))
-            selected = buckets.setdefault(bucket, {"first": row})
-            selected["last"] = row
-            if row.get("gap_before"):
-                selected.setdefault("gap", row)
-            for index, value in enumerate(numbers(row)):
-                if not isinstance(value, (int, float)):
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
                     continue
-                stat = stats.setdefault(FIELDS[index], {"min": value, "max": value, "sum": 0, "square_sum": 0, "count": 0})
-                stat.update(min=min(stat["min"], value), max=max(stat["max"], value),
-                            sum=stat["sum"] + value, square_sum=stat["square_sum"] + value * value, count=stat["count"] + 1)
-                for direction in ("min", "max"):
-                    key = f"{direction}{index}"
-                    old = numbers(selected[key])[index] if key in selected else None
-                    if old is None or (value < old if direction == "min" else value > old):
-                        selected[key] = row
+                if row.get("type") != "sample":
+                    continue
+                row["t"] = row["received_at_s"] - record["started_at_s"]
+                if not start <= row["t"] <= end:
+                    continue
+                signature = tuple(value is not None for value in numbers(row))
+                if row.get("gap_before") or (last_signature is not None and signature != last_signature):
+                    gaps += 1
+                row["_gaps"] = gaps
+                last_signature = signature
+                count += 1
+                bucket = min(119, int(row["t"] / duration * 120))
+                selected = buckets.setdefault(bucket, {"first": row})
+                selected["last"] = row
+                if row.get("gap_before"):
+                    selected.setdefault("gap", row)
+                for index, value in enumerate(numbers(row)):
+                    if not isinstance(value, (int, float)):
+                        continue
+                    stat = stats.setdefault(FIELDS[index], {"min": value, "max": value, "sum": 0, "square_sum": 0, "count": 0})
+                    stat.update(min=min(stat["min"], value), max=max(stat["max"], value),
+                                sum=stat["sum"] + value, square_sum=stat["square_sum"] + value * value, count=stat["count"] + 1)
+                    for direction in ("min", "max"):
+                        key = f"{direction}{index}"
+                        old = numbers(selected[key])[index] if key in selected else None
+                        if old is None or (value < old if direction == "min" else value > old):
+                            selected[key] = row
         samples = {row["seq"]: row for bucket in buckets.values() for row in bucket.values()}
         ordered, previous_gaps = [], None
         for key in sorted(samples):
@@ -277,18 +278,19 @@ class ImuMonitor:
         writer = csv.writer(buffer)
         writer.writerow(["received_at_s", "source_seconds", "source_nanos", "gap_before", *CSV_FIELDS])
         yield buffer.getvalue()
-        for line in path.open(encoding="utf-8"):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get("type") != "sample":
-                continue
-            buffer.seek(0)
-            buffer.truncate(0)
-            elapsed = row["values"].get("source_elapsed", {})
-            writer.writerow([row["received_at_s"], elapsed.get("seconds", ""), elapsed.get("nanos", ""), row["gap_before"], *numbers(row, CSV_FIELDS)])
-            yield buffer.getvalue()
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("type") != "sample":
+                    continue
+                buffer.seek(0)
+                buffer.truncate(0)
+                elapsed = row["values"].get("source_elapsed", {})
+                writer.writerow([row["received_at_s"], elapsed.get("seconds", ""), elapsed.get("nanos", ""), row["gap_before"], *numbers(row, CSV_FIELDS)])
+                yield buffer.getvalue()
 
     def close(self):
         self.closed.set()

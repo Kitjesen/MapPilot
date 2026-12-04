@@ -1,25 +1,36 @@
-//! 3D SCAN-backed local obstacle-avoidance detour planner for `teleop_avoid`.
+//! Unified 3D ESDF + 3D MPPI local obstacle-avoidance assist for `teleop_avoid`.
 //!
-//! Keeps open-space teleop 1:1 responsive and, when a 3D obstacle blocks the
-//! operator's forward lookahead on `ScanGridView`, smoothly detours around it
-//! using 3D `DynAStar` virtual-carrot planning with a 3D swept-arc fallback.
-//! Every output velocity still passes through `evaluate_final_safety_with_grid`.
+//! Keeps open-space teleop 1:1 responsive and, when a 3D obstacle or dynamic
+//! prediction blocks the operator's forward lookahead on `ScanGridView`,
+//! executes continuous 3D ESDF + 3D twin-cylinder MPPI (`Mppi3dController`)
+//! guided by throttled lightweight virtual-carrot reference paths, with a
+//! 3D swept-arc fallback. Every output passes `evaluate_final_safety_with_grid`.
 
 use lingtu_nav_core::control::{linear_speed, LtNavTwist};
+use lingtu_nav_core::esdf_3d::LocalEsdf3d;
+use lingtu_nav_core::mppi_3d::{Mppi3dConfig, Mppi3dController, Mppi3dStepOutcome};
 use lingtu_nav_core::scan_grid::ScanGridView;
 
 use crate::geofence::GeofenceStore;
-use crate::navd::{normalize_angle, NavdConfig, ObstacleScene3D};
+use crate::navd::{normalize_angle, NavScene, NavdConfig};
+
+#[cfg(test)]
+use crate::navd::ObstacleScene3D;
 
 const MIN_ASSIST_SPEED_MPS: f64 = 0.05;
 const MANUAL_YAW_OVERRIDE_RPS: f64 = 0.15;
-const REPLAN_PERIOD_S: f64 = 0.35;
+const REJOIN_PROBE_PERIOD_S: f64 = 0.80;
+const MIN_DETOUR_REPLAN_S: f64 = 0.70;
 const SIDE_MEMORY_S: f64 = 1.5;
 const LOOKAHEAD_STEP_M: f64 = 0.15;
 const PATH_LOOKAHEAD_M: f64 = 0.75;
-const PATH_GOAL_TOL_M: f64 = 0.55;
-const CLEAR_ALIGN_TOL_RAD: f64 = 0.30;
-const PIVOT_ERR_RAD: f64 = 1.15;
+const CLEAR_ALIGN_TOL_RAD: f64 = 0.08;
+const CORRIDOR_REJOIN_TOL_M: f64 = 0.18;
+const MAX_CORRIDOR_REJOIN_LAT_M: f64 = 3.0;
+const MAX_CARROT_PLANS_PER_TICK: usize = 4;
+const MAX_CENTER_CARROTS: usize = 2;
+const MAX_ASTAR_TRIES_PER_PLAN: usize = 2;
+const REJOIN_BLOCKED_HOLD_S: f64 = 1.5;
 const MAX_DETOUR_HEADING_RAD: f64 = 1.75; // ~100 deg: never U-turn backward on forward stick
 const MAX_DETOUR_BACKTRACK_M: f64 = 0.25;
 const MIN_ARC_FREE_M: f64 = 0.70;
@@ -32,6 +43,8 @@ pub struct TeleopAvoidOutcome {
     pub replanned: bool,
     pub local_path: Option<Vec<[f64; 3]>>,
     pub reason: &'static str,
+    pub margin_escaping: bool,
+    pub using_spline: bool,
 }
 
 #[derive(Default)]
@@ -40,27 +53,94 @@ pub struct TeleopAvoidPlanner {
     preferred_side: f64,
     /// World travel heading locked while rounding an obstacle under steady forward stick.
     anchor_yaw: Option<f64>,
-    /// Active 3D collision-free detour polyline in map frame.
+    /// World origin of the travel corridor line locked when a detour begins.
+    anchor_pos: Option<[f64; 3]>,
+    /// Unified 3D ESDF + 3D twin-cylinder MPPI local controller.
+    mppi: Mppi3dController,
+    esdf: LocalEsdf3d,
+    /// Active 3D collision-free reference polyline in map frame.
     active_path: Vec<[f64; 3]>,
-    last_plan_s: f64,
+    active_target: [f64; 3],
+    active_target_is_center: bool,
+    last_detour_plan_s: f64,
+    last_rejoin_probe_s: f64,
     last_avoid_s: f64,
+    rejoin_blocked_until_s: Option<f64>,
+    rejoin_miss_count: u8,
 }
 
 impl TeleopAvoidPlanner {
     pub fn reset(&mut self) {
         self.preferred_side = 0.0;
         self.anchor_yaw = None;
-        self.active_path.clear();
-        self.last_plan_s = -10.0;
+        self.anchor_pos = None;
+        self.clear_detour();
+        self.esdf.invalidate();
+        self.last_detour_plan_s = -10.0;
+        self.last_rejoin_probe_s = -10.0;
         self.last_avoid_s = -10.0;
+        self.rejoin_blocked_until_s = None;
+        self.rejoin_miss_count = 0;
+    }
+
+    pub fn reset_command_shaper(&mut self) {
+        self.mppi.reset_shaper();
     }
 
     pub fn is_active(&self) -> bool {
         !self.active_path.is_empty() || self.anchor_yaw.is_some()
     }
 
+    fn clear_detour(&mut self) {
+        self.mppi.reset();
+        self.active_path.clear();
+        self.active_target = [0.0; 3];
+        self.active_target_is_center = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn assist(
+    fn refresh_carrot_reference<S: NavScene>(
+        &mut self,
+        scene: &mut S,
+        pos: [f64; 3],
+        yaw: f64,
+        anchor: f64,
+        carrots: &[([f64; 3], bool)],
+        only_center: bool,
+        geofence: &GeofenceStore,
+        mono_s: f64,
+    ) -> bool {
+        self.last_detour_plan_s = mono_s;
+        let mut tries = 0usize;
+        for &(target, is_center) in carrots {
+            if only_center && !is_center {
+                continue;
+            }
+            if tries >= MAX_ASTAR_TRIES_PER_PLAN {
+                break;
+            }
+            tries += 1;
+            let Some(raw_path) = scene.plan_local_detour_at(pos, yaw, target, geofence, mono_s)
+            else {
+                continue;
+            };
+            if !detour_is_forward_feasible(pos, anchor, &raw_path) {
+                continue;
+            }
+            if self.preferred_side == 0.0 {
+                self.preferred_side = infer_path_side(pos, anchor, &raw_path);
+            }
+            self.active_path = raw_path;
+            self.active_target = target;
+            self.active_target_is_center = is_center;
+            self.mppi.on_new_path();
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assist<S: NavScene>(
         &mut self,
         op_cmd: LtNavTwist,
         pos: [f64; 3],
@@ -69,7 +149,7 @@ impl TeleopAvoidPlanner {
         measured_valid: bool,
         mono_s: f64,
         cfg: &NavdConfig,
-        scene: &mut ObstacleScene3D,
+        scene: &mut S,
         geofence: &GeofenceStore,
         task_speed_limit: Option<f64>,
     ) -> TeleopAvoidOutcome {
@@ -102,27 +182,36 @@ impl TeleopAvoidPlanner {
             0.05
         };
         let reaction_s = cfg.teleop_cmd_max_age_s.max(tick_dt);
+        let step_dt = tick_dt.max(0.10);
 
         if op_cmd.wz.abs() > MANUAL_YAW_OVERRIDE_RPS {
             self.preferred_side = op_cmd.wz.signum();
             self.anchor_yaw = None;
-            self.active_path.clear();
+            self.anchor_pos = None;
+            self.rejoin_blocked_until_s = None;
+            self.rejoin_miss_count = 0;
+            self.clear_detour();
         }
 
         let move_yaw = normalize_angle(yaw + op_cmd.vy.atan2(op_cmd.vx));
-        let lookahead_m = (cmd_speed * 2.2).clamp(1.35, 2.20);
+        let support_h = cfg
+            .octo_options
+            .support_height_m
+            .max(cfg.collision_clearance_below_m + 0.18);
+        let lookahead_m = (cmd_speed * 1.4).clamp(0.95, 1.55);
+        let (s_cur, lat_err) = match (self.anchor_pos, self.anchor_yaw) {
+            (Some(anc_pos), Some(anc_yaw)) => corridor_frame(anc_pos, anc_yaw, pos),
+            _ => (0.0, 0.0),
+        };
 
-        let (measured_blocked, straight_blocked, anchor_clear) = scene.with_grid_view(
-            pos,
-            yaw,
-            geofence,
-            false,
-            |view| {
+        let (measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin) =
+            scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                 let Some(g) = view else {
-                    return (false, false, true);
+                    return (false, false, true, false, false);
                 };
+                let m_occ = g.cylinder_occupancy(pos, yaw) != 0;
                 let m_blk = measured_valid
-                    && linear_speed(measured) > 0.08
+                    && (linear_speed(measured) > 0.06 || measured.wz.abs() > 0.12)
                     && g.braking_occupancy(
                         pos,
                         yaw,
@@ -144,37 +233,207 @@ impl TeleopAvoidPlanner {
                     yaw_decel,
                 ) != 0;
                 let fwd_blk = cmd_braking_blk
-                    || !arc_is_clear(&g, pos, yaw, op_cmd, lookahead_m);
+                    || !arc_is_clear(&g, pos, yaw, op_cmd, lookahead_m, support_h);
                 let anc_clr = match self.anchor_yaw {
-                    Some(anc) => ray_is_clear(&g, pos, anc, lookahead_m),
+                    Some(anc) => ray_is_clear(&g, pos, anc, lookahead_m, support_h),
                     None => !fwd_blk,
                 };
-                (m_blk, fwd_blk, anc_clr)
-            },
-        );
+                let rej_clr = match (self.anchor_pos, self.anchor_yaw) {
+                    (Some(anc_pos), Some(anc_yaw))
+                        if lat_err.abs() > CORRIDOR_REJOIN_TOL_M
+                            && lat_err.abs() <= MAX_CORRIDOR_REJOIN_LAT_M =>
+                    {
+                        [2.0, 2.6, 1.5].into_iter().any(|fwd| {
+                            let mut pt = corridor_point(anc_pos, anc_yaw, s_cur + fwd, 0.0, pos[2]);
+                            pt[2] = surface_z_along(&g, pos, [pt[0], pt[1]], support_h);
+                            g.pose_clear(pt, anc_yaw)
+                                && !g.prediction_intersects(pt, anc_yaw, pt, anc_yaw)
+                        })
+                    }
+                    _ => false,
+                };
+                (m_blk, fwd_blk, anc_clr, rej_clr, m_occ)
+            });
 
-        // If current momentum is heading into an imminent collision, let final safety brake first.
-        if measured_blocked {
-            return passthrough(op_cmd);
-        }
-
-        // Exit detour once past the obstacle and aligned with the original corridor.
-        if !self.active_path.is_empty() {
-            let near_end = self
-                .active_path
-                .last()
-                .is_some_and(|e| (e[0] - pos[0]).hypot(e[1] - pos[1]) <= PATH_GOAL_TOL_M);
-            let aligned_with_anchor = self
-                .anchor_yaw
-                .is_none_or(|anc| normalize_angle(anc - yaw).abs() <= CLEAR_ALIGN_TOL_RAD);
-            if (near_end && !straight_blocked) || (anchor_clear && !straight_blocked && aligned_with_anchor) {
-                self.active_path.clear();
-                self.anchor_yaw = None;
+        // Recover cleanly if current footprint grazes an obstacle margin instead of deadlocking in brake_blocked.
+        if in_margin {
+            self.last_avoid_s = mono_s;
+            let anchor = *self.anchor_yaw.get_or_insert(move_yaw);
+            self.anchor_pos.get_or_insert(pos);
+            let escape_choice =
+                scene.with_predicted_grid_view(pos, yaw, geofence, true, mono_s, |view| {
+                    let g = view?;
+                    select_margin_escape(
+                        &g,
+                        pos,
+                        yaw,
+                        anchor,
+                        self.preferred_side,
+                        measured,
+                        measured_valid,
+                        cfg.recovery_translation_speed_mps.min(0.30),
+                        safety.min_motion_speed_mps,
+                        max_vx,
+                        max_vy,
+                        reaction_s,
+                        linear_decel,
+                        support_h,
+                    )
+                });
+            if let Some((cmd, end_pos)) = escape_choice {
+                self.mppi.reset_shaper();
+                return TeleopAvoidOutcome {
+                    cmd,
+                    active: true,
+                    replanned: true,
+                    local_path: Some(vec![pos, end_pos]),
+                    reason: "teleop_3d_escape",
+                    margin_escaping: true,
+                    using_spline: false,
+                };
             }
         }
 
-        if !straight_blocked && self.active_path.is_empty() {
-            self.anchor_yaw = None;
+        // If current momentum is heading into an imminent collision, let final safety brake first.
+        if measured_blocked {
+            self.mppi.reset_shaper();
+            return passthrough(op_cmd);
+        }
+
+        let rejoin_clear =
+            raw_rejoin_clear && self.rejoin_blocked_until_s.is_none_or(|until| mono_s >= until);
+
+        if let Some(anc) = self.anchor_yaw {
+            let yaw_err = normalize_angle(anc - yaw);
+            let aligned_with_anchor = yaw_err.abs() <= CLEAR_ALIGN_TOL_RAD;
+            let on_corridor = lat_err.abs() <= CORRIDOR_REJOIN_TOL_M;
+            if !straight_blocked && anchor_clear && aligned_with_anchor && (on_corridor || !rejoin_clear) {
+                self.clear_detour();
+                self.anchor_yaw = None;
+                self.anchor_pos = None;
+                self.rejoin_blocked_until_s = None;
+                self.rejoin_miss_count = 0;
+                if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
+                    self.preferred_side = 0.0;
+                }
+                return passthrough(op_cmd);
+            }
+            if !straight_blocked && anchor_clear && !on_corridor && rejoin_clear {
+                // Predictive lateral-lead Stanley rejoin: lead lat_err by the yaw-unwind horizon
+                // so steep detour headings straighten out before crossing centerline.
+                let heading_off = normalize_angle(yaw - anc);
+                let unwind_s = 0.25 + 0.50 * heading_off.abs() / (0.65 * max_wz);
+                let lat_pred = lat_err + cmd_speed * heading_off.sin() * unwind_s;
+                // Scale Stanley aggressiveness only for wide open-space detours (|lat_err| > 0.45 m)
+                // while keeping narrow-corridor settling gentle so corridor walls are never clipped.
+                let wide_blend = ((lat_err.abs() - 0.45) / 0.45).clamp(0.0, 1.0);
+                let stanley_denom = 2.0 - 0.85 * wide_blend;
+                let max_rejoin_rad = 0.36 + 0.16 * wide_blend;
+                let rejoin_yaw = normalize_angle(
+                    anc + (-lat_pred / stanley_denom)
+                        .atan()
+                        .clamp(-max_rejoin_rad, max_rejoin_rad),
+                );
+                let steer_err = normalize_angle(rejoin_yaw - yaw);
+                // Firm gain when unwinding excess inward heading; gentle gain when initiating turn
+                // so near-corner arcs clear the obstacle cleanly.
+                let unwinding = (heading_off * steer_err) < 0.0;
+                let wz_gain = if unwinding { 2.6 } else { 1.8 };
+                let align_slow = if unwinding && steer_err.abs() > 0.25 {
+                    steer_err.cos().clamp(0.20, 1.0)
+                } else {
+                    steer_err.cos().clamp(0.35, 1.0)
+                };
+                let raw_rejoin = LtNavTwist {
+                    vx: (cmd_speed * align_slow).min(max_vx),
+                    vy: 0.0,
+                    wz: (wz_gain * steer_err).clamp(-max_wz, max_wz),
+                };
+                let rejoin_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+                    let g = view?;
+                    let (cmd, _) = fit_braking_linear_speed(
+                        &g,
+                        pos,
+                        yaw,
+                        raw_rejoin,
+                        reaction_s,
+                        step_dt,
+                        linear_decel,
+                        yaw_decel,
+                    )?;
+                    let ok = (linear_speed(cmd) >= safety.min_motion_speed_mps || cmd.wz.abs() >= 0.08)
+                        && arc_is_clear(&g, pos, yaw, cmd, lookahead_m.min(1.1), support_h);
+                    ok.then_some(cmd)
+                });
+                if let Some(rejoin_cmd) = rejoin_cmd {
+                    self.clear_detour();
+                    self.rejoin_miss_count = 0;
+                    self.rejoin_blocked_until_s = None;
+                    return TeleopAvoidOutcome {
+                        cmd: rejoin_cmd,
+                        active: true,
+                        replanned: false,
+                        local_path: Some(vec![
+                            pos,
+                            [
+                                pos[0] + 1.2 * rejoin_yaw.cos(),
+                                pos[1] + 1.2 * rejoin_yaw.sin(),
+                                pos[2],
+                            ],
+                        ]),
+                        reason: "teleop_3d_realign",
+                        margin_escaping: false,
+                        using_spline: false,
+                    };
+                }
+            }
+            if anchor_clear && !aligned_with_anchor && (on_corridor || !rejoin_clear) {
+                let align_slow = if on_corridor && yaw_err.abs() > 0.25 {
+                    (1.0 - 1.1 * yaw_err.abs()).clamp(0.15, 1.0)
+                } else {
+                    yaw_err.cos().clamp(0.35, 1.0)
+                };
+                let raw_realign = LtNavTwist {
+                    vx: (cmd_speed * align_slow).min(max_vx),
+                    vy: 0.0,
+                    wz: (2.4 * yaw_err).clamp(-max_wz, max_wz),
+                };
+                let realign_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+                    let g = view?;
+                    let (cmd, _) = fit_braking_linear_speed(
+                        &g,
+                        pos,
+                        yaw,
+                        raw_realign,
+                        reaction_s,
+                        step_dt,
+                        linear_decel,
+                        yaw_decel,
+                    )?;
+                    (linear_speed(cmd) >= safety.min_motion_speed_mps || cmd.wz.abs() >= 0.08)
+                        .then_some(cmd)
+                });
+                if let Some(realign_cmd) = realign_cmd {
+                    self.mppi.reset_shaper();
+                    return TeleopAvoidOutcome {
+                        cmd: realign_cmd,
+                        active: true,
+                        replanned: false,
+                        local_path: Some(vec![
+                            pos,
+                            [pos[0] + 1.2 * anc.cos(), pos[1] + 1.2 * anc.sin(), pos[2]],
+                        ]),
+                        reason: "teleop_3d_realign",
+                        margin_escaping: false,
+                        using_spline: false,
+                    };
+                }
+            }
+        } else if !straight_blocked {
+            self.clear_detour();
+            self.anchor_pos = None;
+            self.rejoin_blocked_until_s = None;
+            self.rejoin_miss_count = 0;
             if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
                 self.preferred_side = 0.0;
             }
@@ -183,82 +442,224 @@ impl TeleopAvoidPlanner {
 
         self.last_avoid_s = mono_s;
         let anchor = *self.anchor_yaw.get_or_insert(move_yaw);
+        let anchor_pos = *self.anchor_pos.get_or_insert(pos);
 
-        // Tier 1: 3D DynAStar virtual-carrot detour around the obstacle.
+        // Tier 1: Unified 3D ESDF + 3D MPPI guided by throttled virtual-carrot reference paths.
+        let target_dist = if self.active_path.len() >= 2 {
+            (self.active_target[0] - pos[0]).hypot(self.active_target[1] - pos[1])
+        } else {
+            0.0
+        };
+        let path_blocked = self.active_path.len() >= 2
+            && scene.path_segment_blocked_at(pos, yaw, &self.active_path, 0, 1.4, geofence, mono_s);
+        let need_refresh = self.active_path.len() < 2 || target_dist < 0.55 || path_blocked;
+        let can_astar = (mono_s - self.last_detour_plan_s) >= MIN_DETOUR_REPLAN_S
+            || self.active_path.len() < 2;
+        let rejoin_probe = !need_refresh
+            && !self.active_target_is_center
+            && rejoin_clear
+            && (mono_s - self.last_rejoin_probe_s) >= REJOIN_PROBE_PERIOD_S;
+
         let mut replanned = false;
-        let path_blocked = !self.active_path.is_empty()
-            && scene.path_segment_blocked(pos, yaw, &self.active_path, 0, 1.4, geofence);
-        let need_replan = self.active_path.len() < 2
-            || path_blocked
-            || (mono_s - self.last_plan_s) >= REPLAN_PERIOD_S;
-
-        if need_replan {
-            let carrot = select_virtual_carrot(scene, pos, yaw, anchor, self.preferred_side, geofence);
-            self.last_plan_s = mono_s;
-            if let Some(target) = carrot {
-                if let Some(path) = scene.plan_local_detour(pos, yaw, target, geofence) {
-                    if detour_is_forward_feasible(pos, anchor, &path) {
-                        if self.preferred_side == 0.0 {
-                            self.preferred_side = infer_path_side(pos, anchor, &path);
-                        }
-                        self.active_path = path;
-                        replanned = true;
-                    } else {
-                        self.active_path.clear();
+        if need_refresh && can_astar {
+            let carrots = collect_virtual_carrots(
+                scene,
+                pos,
+                yaw,
+                anchor_pos,
+                anchor,
+                self.preferred_side,
+                geofence,
+                mono_s,
+                support_h,
+            );
+            let center_tried = carrots.iter().any(|&(_, is_c)| is_c);
+            let refreshed = self.refresh_carrot_reference(
+                scene, pos, yaw, anchor, &carrots, false, geofence, mono_s,
+            );
+            if refreshed {
+                replanned = true;
+                if self.active_target_is_center {
+                    self.rejoin_blocked_until_s = None;
+                    self.rejoin_miss_count = 0;
+                } else if anchor_clear && lat_err.abs() > CORRIDOR_REJOIN_TOL_M && center_tried {
+                    self.rejoin_miss_count = self.rejoin_miss_count.saturating_add(1);
+                    if self.rejoin_miss_count >= 2 {
+                        self.rejoin_blocked_until_s = Some(mono_s + REJOIN_BLOCKED_HOLD_S);
                     }
-                } else {
-                    self.active_path.clear();
                 }
             } else {
-                self.active_path.clear();
+                if path_blocked {
+                    self.active_path.clear();
+                }
+                if anchor_clear && lat_err.abs() > CORRIDOR_REJOIN_TOL_M && center_tried {
+                    self.rejoin_miss_count = self.rejoin_miss_count.saturating_add(1);
+                    if self.rejoin_miss_count >= 2 {
+                        self.rejoin_blocked_until_s = Some(mono_s + REJOIN_BLOCKED_HOLD_S);
+                    }
+                }
+            }
+            if !anchor_clear {
+                self.rejoin_miss_count = 0;
+            }
+        } else if rejoin_probe {
+            self.last_rejoin_probe_s = mono_s;
+            let carrots = collect_virtual_carrots(
+                scene,
+                pos,
+                yaw,
+                anchor_pos,
+                anchor,
+                self.preferred_side,
+                geofence,
+                mono_s,
+                support_h,
+            );
+            if carrots.iter().any(|&(_, is_c)| is_c) {
+                if self.refresh_carrot_reference(
+                    scene, pos, yaw, anchor, &carrots, true, geofence, mono_s,
+                ) {
+                    replanned = true;
+                    self.rejoin_blocked_until_s = None;
+                    self.rejoin_miss_count = 0;
+                } else {
+                    self.rejoin_miss_count = self.rejoin_miss_count.saturating_add(1);
+                    if self.rejoin_miss_count >= 2 {
+                        self.rejoin_blocked_until_s = Some(mono_s + REJOIN_BLOCKED_HOLD_S);
+                    }
+                }
             }
         }
 
-        if self.active_path.len() >= 2 {
-            let track_cmd = track_detour_path(
-                pos,
-                yaw,
-                &self.active_path,
-                cmd_speed,
-                max_vx,
-                max_wz,
-            );
-            let track_ok = scene.with_grid_view(pos, yaw, geofence, false, |view| {
+        let mppi_cfg = Mppi3dConfig {
+            max_speed_mps: cmd_speed.min(max_vx.hypot(max_vy)).max(0.15),
+            min_speed_mps: safety.min_motion_speed_mps,
+            max_lateral_mps: max_vy.min(0.14),
+            max_accel_mps2: linear_decel.clamp(2.5, 4.0),
+            max_yaw_rate_rad_s: max_wz,
+            max_yaw_accel_rad_s2: yaw_decel.clamp(3.5, 6.0),
+            heading_align_enter_rad: cfg.heading_align_enter_rad,
+            heading_align_exit_rad: cfg.heading_align_exit_rad,
+            acceptance_radius_m: 0.20,
+            height_tolerance_m: cfg.goal_height_tolerance_m,
+            esdf_margin_m: 0.34,
+            temperature: 0.45,
+        };
+        let map_gen = scene.map_generation();
+        let gf_rev = geofence.revision();
+        let (mppi_outcome, safe_twist) = scene.with_predicted_grid_view(
+            pos, yaw, geofence, true, mono_s, |view| {
                 let Some(g) = view else {
-                    return false;
+                    return (Mppi3dStepOutcome::Blocked("grid_unavailable"), None);
                 };
-                g.braking_occupancy(
+                let mut fb = [pos; 4];
+                if self.active_path.len() < 2 {
+                    let mut prev_pt = pos;
+                    for (slot, &ds) in fb.iter_mut().zip([0.0_f64, 1.0, 2.0, 3.2].iter()) {
+                        let mut pt = corridor_point(anchor_pos, anchor, s_cur + ds, 0.0, prev_pt[2]);
+                        if ds > 0.0 {
+                            pt[2] = surface_z_along(&g, prev_pt, [pt[0], pt[1]], support_h);
+                        }
+                        *slot = pt;
+                        prev_pt = pt;
+                    }
+                }
+                let ref_slice: &[[f64; 3]] = if self.active_path.len() >= 2 {
+                    &self.active_path
+                } else {
+                    &fb
+                };
+                let goal_pt = ref_slice[ref_slice.len() - 1];
+                let (z_lo, z_hi) = Mppi3dController::local_z_bounds(
+                    pos,
+                    ref_slice,
+                    g.grid.cylinder_offset(),
+                );
+                self.esdf.update_if_needed_for_z_range(&g, pos, z_lo, z_hi, map_gen, gf_rev);
+                let out = self.mppi.step(
                     pos,
                     yaw,
-                    track_cmd.vx,
-                    track_cmd.vy,
-                    track_cmd.wz,
-                    reaction_s,
-                    linear_decel,
-                    yaw_decel,
-                ) == 0
-            });
-            if track_ok {
-                if track_cmd.wz.abs() > 0.15 {
-                    self.preferred_side = track_cmd.wz.signum();
+                    measured,
+                    ref_slice,
+                    goal_pt,
+                    None,
+                    false,
+                    mono_s,
+                    &mppi_cfg,
+                    &g,
+                    &self.esdf,
+                );
+                let safe = match &out {
+                    Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => {
+                        if *margin_escaping {
+                            Some(*twist)
+                        } else if let Some((fitted, scaled)) = fit_braking_linear_speed(
+                            &g,
+                            pos,
+                            yaw,
+                            *twist,
+                            reaction_s,
+                            step_dt,
+                            linear_decel,
+                            yaw_decel,
+                        ) {
+                            let look = (linear_speed(fitted) * 0.45).clamp(0.16, 0.35);
+                            let ok = if !scaled {
+                                true
+                            } else if linear_speed(fitted) >= safety.min_motion_speed_mps {
+                                arc_is_clear(&g, pos, yaw, fitted, look, support_h)
+                            } else {
+                                fitted.wz.abs() >= 0.20
+                            };
+                            ok.then_some(fitted)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                (out, safe)
+            },
+        );
+        if let (
+            Mppi3dStepOutcome::Command {
+                local_path,
+                margin_escaping,
+                ..
+            },
+            Some(cmd),
+        ) = (mppi_outcome, safe_twist)
+        {
+            let lp_disp = local_path
+                .last()
+                .map(|end| (end[0] - pos[0]).hypot(end[1] - pos[1]))
+                .unwrap_or(0.0);
+            if self.active_path.len() >= 2 || lp_disp >= MIN_ARC_FREE_M {
+                if self.preferred_side == 0.0 && self.mppi.detour_side() != 0 {
+                    self.preferred_side = self.mppi.detour_side() as f64;
                 }
                 return TeleopAvoidOutcome {
-                    cmd: track_cmd,
+                    cmd,
                     active: true,
                     replanned,
-                    local_path: Some(self.active_path.clone()),
+                    local_path: Some(local_path),
                     reason: "teleop_3d_detour",
+                    margin_escaping,
+                    using_spline: true,
                 };
             }
         }
 
         // Tier 2: 3D swept-arc & close-range turn/sidestep fallback on ScanGridView.
-        let steer_choice = scene.with_grid_view(pos, yaw, geofence, false, |view| {
+        let steer_choice = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
             let g = view?;
             select_3d_steer_arc(
                 &g,
                 pos,
                 yaw,
+                anchor,
+                anchor_pos,
+                anchor_clear,
                 cmd_speed,
                 op_cmd.wz,
                 self.preferred_side,
@@ -266,596 +667,38 @@ impl TeleopAvoidPlanner {
                 max_vy,
                 max_wz,
                 reaction_s,
+                step_dt,
                 linear_decel,
                 yaw_decel,
+                support_h,
             )
         });
 
         if let Some((cmd, preview, chosen_side)) = steer_choice {
-            if chosen_side != 0.0 {
+            if !anchor_clear && self.preferred_side == 0.0 && chosen_side != 0.0 {
                 self.preferred_side = chosen_side;
             }
+            self.mppi.reset_shaper();
             return TeleopAvoidOutcome {
                 cmd,
                 active: true,
                 replanned: true,
                 local_path: Some(preview),
                 reason: "teleop_3d_steer",
+                margin_escaping: false,
+                using_spline: false,
             };
         }
 
         // No collision-free detour exists (dead-end / boxed in) -> let final safety brake to 0.
-        self.active_path.clear();
+        self.clear_detour();
         passthrough(op_cmd)
     }
 }
 
-fn passthrough(cmd: LtNavTwist) -> TeleopAvoidOutcome {
-    TeleopAvoidOutcome {
-        cmd,
-        active: false,
-        replanned: false,
-        local_path: None,
-        reason: "",
-    }
-}
 
-fn ray_is_clear(g: &ScanGridView<'_>, pos: [f64; 3], heading: f64, dist_m: f64) -> bool {
-    let steps = ((dist_m / LOOKAHEAD_STEP_M).ceil() as usize).max(1);
-    let c = heading.cos();
-    let s = heading.sin();
-    for i in 1..=steps {
-        let d = (i as f64) * LOOKAHEAD_STEP_M.min(dist_m / steps as f64);
-        let p = [pos[0] + d * c, pos[1] + d * s, pos[2]];
-        if g.cylinder_occupancy(p, heading) != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-fn arc_is_clear(
-    g: &ScanGridView<'_>,
-    pos: [f64; 3],
-    yaw: f64,
-    cmd: LtNavTwist,
-    dist_m: f64,
-) -> bool {
-    let speed = linear_speed(cmd);
-    if speed <= 1e-4 {
-        return true;
-    }
-    let dt = (LOOKAHEAD_STEP_M / speed).clamp(0.05, 0.25);
-    let total_t = (dist_m / speed).clamp(0.2, 3.0);
-    let steps = ((total_t / dt).ceil() as usize).clamp(1, 24);
-    let mut x = pos[0];
-    let mut y = pos[1];
-    let mut psi = yaw;
-    for _ in 0..steps {
-        let c = psi.cos();
-        let s = psi.sin();
-        x += (c * cmd.vx - s * cmd.vy) * dt;
-        y += (s * cmd.vx + c * cmd.vy) * dt;
-        psi = normalize_angle(psi + cmd.wz * dt);
-        if g.cylinder_occupancy([x, y, pos[2]], psi) != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-fn select_virtual_carrot(
-    scene: &mut ObstacleScene3D,
-    pos: [f64; 3],
-    yaw: f64,
-    anchor: f64,
-    preferred_side: f64,
-    geofence: &GeofenceStore,
-) -> Option<[f64; 3]> {
-    let c = anchor.cos();
-    let s = anchor.sin();
-    let sign = if preferred_side < 0.0 { -1.0 } else { 1.0 };
-    let lateral_offsets = [
-        0.0,
-        0.5 * sign,
-        -0.5 * sign,
-        1.0 * sign,
-        -1.0 * sign,
-        1.5 * sign,
-        -1.5 * sign,
-    ];
-    let forward_dists = [2.8, 2.2, 3.5, 1.8];
-
-    scene.with_grid_view(pos, yaw, geofence, false, |view| {
-        let g = view?;
-        for &fwd in &forward_dists {
-            for &lat in &lateral_offsets {
-                let candidate = [pos[0] + fwd * c - lat * s, pos[1] + fwd * s + lat * c, pos[2]];
-                if g.pose_clear(candidate, anchor) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    })
-}
-
-fn detour_is_forward_feasible(pos: [f64; 3], anchor: f64, path: &[[f64; 3]]) -> bool {
-    if path.len() < 2 {
-        return false;
-    }
-    let c = anchor.cos();
-    let s = anchor.sin();
-    let mut total_len = 0.0;
-    let mut look = path[path.len() - 1];
-    let mut found_look = false;
-    for w in path.windows(2) {
-        let seg = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-        total_len += seg;
-        let dx = w[1][0] - pos[0];
-        let dy = w[1][1] - pos[1];
-        let fwd = c * dx + s * dy;
-        if total_len <= 1.2 && fwd < -MAX_DETOUR_BACKTRACK_M {
-            return false;
-        }
-        if !found_look && total_len >= PATH_LOOKAHEAD_M {
-            look = w[1];
-            found_look = true;
-        }
-    }
-    let end = path[path.len() - 1];
-    let direct = (end[0] - pos[0]).hypot(end[1] - pos[1]);
-    if direct < 0.25 || total_len > (direct * 1.9).max(direct + 1.8) {
-        return false;
-    }
-    let init_yaw = (look[1] - pos[1]).atan2(look[0] - pos[0]);
-    normalize_angle(init_yaw - anchor).abs() <= MAX_DETOUR_HEADING_RAD
-}
-
-fn infer_path_side(pos: [f64; 3], anchor: f64, path: &[[f64; 3]]) -> f64 {
-    let c = anchor.cos();
-    let s = anchor.sin();
-    let mut max_lat = 0.0_f64;
-    for p in path {
-        let dx = p[0] - pos[0];
-        let dy = p[1] - pos[1];
-        let lat = -s * dx + c * dy;
-        if lat.abs() > max_lat.abs() {
-            max_lat = lat;
-        }
-    }
-    if max_lat.abs() > 0.10 {
-        max_lat.signum()
-    } else {
-        0.0
-    }
-}
-
-fn track_detour_path(
-    pos: [f64; 3],
-    yaw: f64,
-    path: &[[f64; 3]],
-    cmd_speed: f64,
-    max_vx: f64,
-    max_wz: f64,
-) -> LtNavTwist {
-    let mut closest = 0usize;
-    let mut best_d = f64::INFINITY;
-    for (i, p) in path.iter().enumerate() {
-        let d = (p[0] - pos[0]).hypot(p[1] - pos[1]);
-        if d < best_d {
-            best_d = d;
-            closest = i;
-        }
-    }
-
-    let mut look = *path.last().unwrap_or(&pos);
-    let mut accum = 0.0;
-    let mut prev = path[closest];
-    for &p in path.iter().skip(closest + 1) {
-        accum += (p[0] - prev[0]).hypot(p[1] - prev[1]);
-        look = p;
-        if accum >= PATH_LOOKAHEAD_M {
-            break;
-        }
-        prev = p;
-    }
-
-    let target_yaw = (look[1] - pos[1]).atan2(look[0] - pos[0]);
-    let err = normalize_angle(target_yaw - yaw);
-    if err.abs() > PIVOT_ERR_RAD {
-        return LtNavTwist {
-            vx: 0.0,
-            vy: 0.0,
-            wz: (max_wz.min(0.85)) * err.signum(),
-        };
-    }
-
-    let vx = (cmd_speed * err.cos().clamp(0.22, 1.0)).min(max_vx);
-    let wz = (1.9 * err).clamp(-max_wz, max_wz);
-    LtNavTwist { vx, vy: 0.0, wz }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn select_3d_steer_arc(
-    g: &ScanGridView<'_>,
-    pos: [f64; 3],
-    yaw: f64,
-    cmd_speed: f64,
-    op_wz: f64,
-    preferred_side: f64,
-    max_vx: f64,
-    max_vy: f64,
-    max_wz: f64,
-    reaction_s: f64,
-    linear_decel: f64,
-    yaw_decel: f64,
-) -> Option<(LtNavTwist, Vec<[f64; 3]>, f64)> {
-    let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(20);
-    for &wz_frac in &[0.30, -0.30, 0.55, -0.55, 0.80, -0.80, 1.0, -1.0] {
-        let wz = (wz_frac * max_wz).clamp(-max_wz, max_wz);
-        let side = wz_frac.signum();
-        for &vx_scale in &[0.85, 0.45] {
-            let vx = (cmd_speed * vx_scale).min(max_vx);
-            candidates.push((LtNavTwist { vx, vy: 0.0, wz }, side, false));
-        }
-    }
-    for &side in &[1.0_f64, -1.0_f64] {
-        let vx = (cmd_speed * 0.20).min(max_vx);
-        let vy = (cmd_speed * 0.45 * side).clamp(-max_vy, max_vy);
-        let wz = (0.75 * max_wz * side).clamp(-max_wz, max_wz);
-        candidates.push((LtNavTwist { vx, vy, wz }, side, false));
-        candidates.push((
-            LtNavTwist {
-                vx: 0.0,
-                vy: 0.0,
-                wz: (0.80 * max_wz * side).clamp(-max_wz, max_wz),
-            },
-            side,
-            true,
-        ));
-    }
-
-    let mut best: Option<(f64, LtNavTwist, Vec<[f64; 3]>, f64)> = None;
-    for (cand, side, is_pivot) in candidates {
-        if g.braking_occupancy(
-            pos,
-            yaw,
-            cand.vx,
-            cand.vy,
-            cand.wz,
-            reaction_s,
-            linear_decel,
-            yaw_decel,
-        ) != 0
-        {
-            continue;
-        }
-
-        let (free_dist, preview) = if is_pivot {
-            let probe_yaw = normalize_angle(yaw + 0.78 * side);
-            let mut open = 0.0;
-            let mut pts = vec![pos];
-            let c = probe_yaw.cos();
-            let s = probe_yaw.sin();
-            for step in 1..=10 {
-                let d = step as f64 * 0.15;
-                let p = [pos[0] + d * c, pos[1] + d * s, pos[2]];
-                if g.cylinder_occupancy(p, probe_yaw) != 0 {
-                    break;
-                }
-                open = d;
-                pts.push(p);
-            }
-            if open < MIN_PIVOT_OPEN_M {
-                continue;
-            }
-            // Pivot scores below forward-moving arcs unless close-range arcs are blocked.
-            (open * 0.55, pts)
-        } else {
-            let (dist, pts) = rollout_arc(g, pos, yaw, cand, 1.6, 0.20);
-            if dist < MIN_ARC_FREE_M {
-                continue;
-            }
-            (dist, pts)
-        };
-
-        let fwd_bonus = 0.35 * (cand.vx / cmd_speed.max(0.1));
-        let turn_penalty = 0.22 * (cand.wz.abs() / max_wz.max(0.2));
-        let side_bonus = if preferred_side != 0.0 && (side * preferred_side) > 0.0 {
-            0.30
-        } else {
-            0.0
-        };
-        let op_yaw_bonus = if op_wz.abs() > 0.08 && (side * op_wz) > 0.0 {
-            0.35
-        } else {
-            0.0
-        };
-        let score = free_dist + fwd_bonus - turn_penalty + side_bonus + op_yaw_bonus;
-
-        if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, cand, preview, side));
-        }
-    }
-
-    best.map(|(_, cmd, preview, side)| (cmd, preview, side))
-}
-
-fn rollout_arc(
-    g: &ScanGridView<'_>,
-    pos: [f64; 3],
-    yaw: f64,
-    cmd: LtNavTwist,
-    horizon_s: f64,
-    dt: f64,
-) -> (f64, Vec<[f64; 3]>) {
-    let steps = ((horizon_s / dt).round() as usize).clamp(1, 12);
-    let mut x = pos[0];
-    let mut y = pos[1];
-    let mut psi = yaw;
-    let mut dist = 0.0;
-    let mut pts = Vec::with_capacity(steps + 1);
-    pts.push(pos);
-    for _ in 0..steps {
-        let c = psi.cos();
-        let s = psi.sin();
-        let dx = (c * cmd.vx - s * cmd.vy) * dt;
-        let dy = (s * cmd.vx + c * cmd.vy) * dt;
-        x += dx;
-        y += dy;
-        psi = normalize_angle(psi + cmd.wz * dt);
-        if g.cylinder_occupancy([x, y, pos[2]], psi) != 0 {
-            break;
-        }
-        dist += dx.hypot(dy);
-        pts.push([x, y, pos[2]]);
-    }
-    (dist, pts)
-}
+mod fallback;
+use fallback::*;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lingtu_zenoh_bus::generated::messages as msg;
-
-    fn make_cloud(points: &[[f32; 3]], stamp_s: f64) -> msg::PointCloud2 {
-        let mut data = Vec::with_capacity(points.len() * 12);
-        for p in points {
-            data.extend_from_slice(&p[0].to_le_bytes());
-            data.extend_from_slice(&p[1].to_le_bytes());
-            data.extend_from_slice(&p[2].to_le_bytes());
-        }
-        let sec = stamp_s.floor() as i32;
-        let nanosec = ((stamp_s - stamp_s.floor()) * 1e9).round() as u32;
-        msg::PointCloud2 {
-            header: msg::Header {
-                stamp: msg::Time { sec, nanosec },
-                frame_id: "map".into(),
-            },
-            height: 1,
-            width: points.len() as u32,
-            fields: vec![
-                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
-                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
-                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
-            ],
-            is_bigendian: false,
-            point_step: 12,
-            row_step: (points.len() * 12) as u32,
-            data,
-            is_dense: true,
-        }
-    }
-
-    fn pillar_points(cx: f32, cy: f32, half_w: f32) -> Vec<[f32; 3]> {
-        let mut pts = Vec::new();
-        let mut x = cx - half_w;
-        while x <= cx + half_w + 1e-4 {
-            let mut y = cy - half_w;
-            while y <= cy + half_w + 1e-4 {
-                for iz in 2..=7 {
-                    pts.push([x, y, (iz as f32) * 0.10]);
-                }
-                y += 0.08;
-            }
-            x += 0.08;
-        }
-        pts
-    }
-
-    // Open space leaves forward teleop velocity untouched.
-    #[test]
-    fn open_space_passthrough() {
-        let cfg = NavdConfig::default();
-        let mut scene = ObstacleScene3D::new(&cfg);
-        let geofence = GeofenceStore::new(None);
-        let mut planner = TeleopAvoidPlanner::default();
-        let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
-        let out = planner.assist(
-            op,
-            [0.0, 0.0, 0.0],
-            0.0,
-            LtNavTwist::default(),
-            true,
-            1.0,
-            &cfg,
-            &mut scene,
-            &geofence,
-            None,
-        );
-        assert!(!out.active);
-        assert!((out.cmd.vx - 0.6).abs() < 1e-9);
-        assert!(out.cmd.wz.abs() < 1e-9);
-    }
-
-    // Centered obstacle in front triggers 3D detour and passes around it while stick stays forward.
-    #[test]
-    fn detours_around_centered_obstacle_on_forward_stick() {
-        let cfg = NavdConfig::default();
-        let mut scene = ObstacleScene3D::new(&cfg);
-        let geofence = GeofenceStore::new(None);
-        let mut planner = TeleopAvoidPlanner::default();
-
-        let cloud = make_cloud(&pillar_points(1.4, 0.0, 0.16), 1.0);
-        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
-
-        let mut pos = [0.0_f64, 0.0, 0.0];
-        let mut yaw = 0.0_f64;
-        let mut measured = LtNavTwist::default();
-        let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
-        let mut max_abs_y = 0.0_f64;
-        let mut steered = false;
-
-        for step in 0..80 {
-            let t = 1.0 + (step as f64) * 0.1;
-            let out = planner.assist(
-                op,
-                pos,
-                yaw,
-                measured,
-                true,
-                t,
-                &cfg,
-                &mut scene,
-                &geofence,
-                None,
-            );
-            if out.active && out.cmd.wz.abs() > 0.05 {
-                steered = true;
-            }
-            let c = yaw.cos();
-            let s = yaw.sin();
-            pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.1;
-            pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.1;
-            yaw = normalize_angle(yaw + out.cmd.wz * 0.1);
-            measured = out.cmd;
-            max_abs_y = max_abs_y.max(pos[1].abs());
-            assert!(
-                (pos[0] - 1.4).hypot(pos[1]) > 0.30,
-                "collided with pillar at pos={pos:?}"
-            );
-            if pos[0] > 2.3 {
-                break;
-            }
-        }
-
-        assert!(steered, "expected steering around obstacle");
-        assert!(max_abs_y > 0.40, "expected lateral detour, max_abs_y={max_abs_y:.3}");
-        assert!(pos[0] > 2.1, "expected robot to pass beyond pillar x=1.4, got x={:.3}", pos[0]);
-    }
-
-    // Closed dead-end box has no valid detour and falls back cleanly for safety braking.
-    #[test]
-    fn dead_end_falls_back_to_stop() {
-        let cfg = NavdConfig::default();
-        let mut scene = ObstacleScene3D::new(&cfg);
-        let geofence = GeofenceStore::new(None);
-        let mut planner = TeleopAvoidPlanner::default();
-
-        // Build a tight U-shaped enclosure blocking front, left, and right.
-        let mut pts = Vec::new();
-        for iy in -12..=12 {
-            for iz in 2..=7 {
-                pts.push([0.85, iy as f32 * 0.10, iz as f32 * 0.10]);
-            }
-        }
-        for ix in -4..=9 {
-            for iz in 2..=7 {
-                pts.push([ix as f32 * 0.10, 0.55, iz as f32 * 0.10]);
-                pts.push([ix as f32 * 0.10, -0.55, iz as f32 * 0.10]);
-            }
-        }
-        let cloud = make_cloud(&pts, 1.0);
-        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
-
-        let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
-        let out = planner.assist(
-            op,
-            [0.0, 0.0, 0.0],
-            0.0,
-            LtNavTwist::default(),
-            true,
-            1.0,
-            &cfg,
-            &mut scene,
-            &geofence,
-            None,
-        );
-        assert!(!out.active, "dead-end must not fabricate an unsafe detour: {out:?}");
-    }
-
-    // Close-range person standing 0.70 m straight ahead still steers smoothly around them.
-    #[test]
-    fn detours_around_close_person_ahead() {
-        let cfg = NavdConfig::default();
-        let mut scene = ObstacleScene3D::new(&cfg);
-        let geofence = GeofenceStore::new(None);
-        let mut planner = TeleopAvoidPlanner::default();
-
-        let cloud = make_cloud(&pillar_points(0.75, 0.0, 0.14), 1.0);
-        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
-
-        let mut pos = [0.0_f64, 0.0, 0.0];
-        let mut yaw = 0.0_f64;
-        let mut measured = LtNavTwist::default();
-        let op = LtNavTwist { vx: 0.5, vy: 0.0, wz: 0.0 };
-
-        for step in 0..90 {
-            let t = 1.0 + (step as f64) * 0.1;
-            let out = planner.assist(
-                op,
-                pos,
-                yaw,
-                measured,
-                true,
-                t,
-                &cfg,
-                &mut scene,
-                &geofence,
-                None,
-            );
-            let c = yaw.cos();
-            let s = yaw.sin();
-            pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.1;
-            pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.1;
-            yaw = normalize_angle(yaw + out.cmd.wz * 0.1);
-            measured = out.cmd;
-            assert!(
-                (pos[0] - 0.75).hypot(pos[1]) > 0.28,
-                "collided with close person at pos={pos:?}"
-            );
-            if pos[0] > 1.7 {
-                break;
-            }
-        }
-        assert!(pos[0] > 1.5, "expected robot to pass close person at x=0.75, got x={:.3}", pos[0]);
-    }
-
-    // Reverse stick command bypasses forward detour planner.
-    #[test]
-    fn reverse_passthrough() {
-        let cfg = NavdConfig::default();
-        let mut scene = ObstacleScene3D::new(&cfg);
-        let geofence = GeofenceStore::new(None);
-        let mut planner = TeleopAvoidPlanner::default();
-        let cloud = make_cloud(&pillar_points(1.0, 0.0, 0.15), 1.0);
-        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
-
-        let op = LtNavTwist { vx: -0.4, vy: 0.0, wz: 0.0 };
-        let out = planner.assist(
-            op,
-            [0.0, 0.0, 0.0],
-            0.0,
-            LtNavTwist::default(),
-            true,
-            1.0,
-            &cfg,
-            &mut scene,
-            &geofence,
-            None,
-        );
-        assert!(!out.active);
-        assert!((out.cmd.vx + 0.4).abs() < 1e-9);
-    }
-}
+mod tests;

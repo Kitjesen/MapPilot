@@ -120,25 +120,9 @@ class TrackerKnowledgeEnrichment:
     # ------------------------------------------------------------------
 
     def load_belief_model(self, path: str) -> bool:
-        """Load pre-trained KG-BELIEF GCN weights.
-
-        Returns ``True`` on success.  After loading, the downward phase
-        of belief propagation will use GCN inference instead of KG
-        table look-up.
-        """
-        if self._get_kg() is None:
-            logger.warning("Cannot load belief model without KG")
-            return False
-        try:
-            from memory.knowledge.belief.network import BeliefPredictor
-
-            predictor = BeliefPredictor.from_kg(self._get_kg(), weights_path=path)
-            self._set_belief_model(predictor)
-            logger.info("Belief GCN model loaded from %s", path)
-            return True
-        except Exception as e:
-            logger.warning("Failed to load belief model: %s", e)
-            return False
+        """Deprecated: KG-BELIEF GCN support has been removed."""
+        logger.warning("Belief GCN model support has been removed (path=%s)", path)
+        return False
 
     def train_belief_model(
         self,
@@ -146,91 +130,6 @@ class TrackerKnowledgeEnrichment:
         epochs: int = 50,
         save_path: str | None = None,
     ) -> bool:
-        """Train a KG-BELIEF GCN model from synthetic KG data.
-
-        Returns ``True`` on success.  The trained predictor is stored on
-        the tracker so that subsequent belief propagation uses it.
-        """
-        kg = self._get_kg()
-        if kg is None:
-            logger.warning("Cannot train belief model without KG")
-            return False
-        try:
-            import torch
-
-            from memory.knowledge.belief.network import (
-                BeliefPredictor,
-                KGBeliefGCN,
-                KGSceneGraphDataset,
-                SafetyWeightedBCELoss,
-                build_affordance_vectors,
-                build_cooccurrence_matrix,
-                build_object_vocabulary,
-                build_room_prior_vectors,
-                build_safety_loss_weights,
-                build_safety_vector,
-            )
-            from memory.knowledge.belief.network import (
-                BeliefTrainer as BTrainer,
-            )
-
-            label2idx, idx2label = build_object_vocabulary(kg)
-            C = len(label2idx)
-            cooc = build_cooccurrence_matrix(kg, label2idx)
-            safety_vec = build_safety_vector(kg, label2idx)
-            aff_mat = build_affordance_vectors(kg, label2idx)
-            priors = build_room_prior_vectors(kg, label2idx)
-            loss_weights = build_safety_loss_weights(kg, label2idx)
-
-            model = KGBeliefGCN(num_objects=C)
-            loss_fn = SafetyWeightedBCELoss(torch.tensor(loss_weights))
-
-            n_train = int(num_scenes * 0.8)
-            train_ds = KGSceneGraphDataset(
-                kg,
-                label2idx,
-                cooc,
-                safety_vec,
-                aff_mat,
-                priors,
-                num_scenes=n_train,
-                seed=42,
-            )
-            val_ds = KGSceneGraphDataset(
-                kg,
-                label2idx,
-                cooc,
-                safety_vec,
-                aff_mat,
-                priors,
-                num_scenes=num_scenes - n_train,
-                seed=123,
-            )
-
-            trainer = BTrainer(model, loss_fn)
-            result = trainer.train(train_ds, val_ds, epochs=epochs)
-
-            predictor = BeliefPredictor(
-                model,
-                label2idx,
-                idx2label,
-                cooc,
-                safety_vec,
-                aff_mat,
-                priors,
-            )
-            self._set_belief_model(predictor)
-
-            if save_path:
-                predictor.save_weights(save_path)
-
-            logger.info(
-                "Belief GCN trained: %d scenes, %d epochs, best_val=%.4f",
-                num_scenes,
-                epochs,
-                result["best_val_loss"],
-            )
-            return True
-        except Exception as e:
-            logger.warning("Failed to train belief model: %s", e)
-            return False
+        """Deprecated: KG-BELIEF GCN support has been removed."""
+        logger.warning("Belief GCN model training support has been removed")
+        return False

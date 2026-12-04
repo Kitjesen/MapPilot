@@ -19,8 +19,9 @@ echo "=== P0-01 Cold Boot - $(date) ==="
 
 # 1. Start the mapping Product. ProductControl owns staging, process launch,
 # readiness, rollback, and current RunPlan commit.
-echo "[1/3] Starting map Product ..."
-bash "$REPO_ROOT/scripts/lingtu" switch map
+echo "[1/3] Starting persistent stack and switching to map mode ..."
+bash "$REPO_ROOT/scripts/lingtu" up --profile "${LINGTU_PROFILE:-standard}"
+bash "$REPO_ROOT/scripts/lingtu" mode map
 
 # 2. Poll Gateway health (max 60s)
 echo "[2/3] Polling Gateway /api/v1/health ..."

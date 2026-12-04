@@ -422,6 +422,9 @@ def build_localization_status_from_parts(
         "restart_recovery_supported": restart_recovery_supported,
         "recovery_method": recovery_method,
         "relocalization_state": diagnostics.get("relocalization_state"),
+        "relocalization_progress": (
+            _mapping(diagnostics.get("relocalization_progress")) or None
+        ),
         "relocalization_quality": _as_float(diagnostics.get("relocalization_quality")),
         "relocalization_map_body": diagnostics.get("relocalization_map_body"),
         "relocalization_refine_backend": diagnostics.get("relocalization_refine_backend"),

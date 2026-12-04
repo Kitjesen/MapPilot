@@ -131,7 +131,7 @@ def _rust_function_body(source: str, function_name: str) -> str:
 
 def test_every_native_inspection_c_export_has_a_catch_all_exception_boundary() -> None:
     source = Path("src/kernels/nav/inspection_core/src/store_c_api.rs").read_text(encoding="utf-8")
-    core_ffi = Path("src/kernels/nav/inspection_core/src/ffi.rs").read_text(encoding="utf-8")
+    assert not Path("src/kernels/nav/inspection_core/src/ffi.rs").exists()
     exports = set(
         re.findall(r'extern\s+"C"\s+fn\s+(lingtu_inspection_[a-z0-9_]+)\s*\(', source)
     )
@@ -159,4 +159,3 @@ def test_every_native_inspection_c_export_has_a_catch_all_exception_boundary() -
                 assert forbidden not in body, f"{export} can panic across the C ABI"
         else:
             assert "catch_unwind(" in body, f"{export} is missing its Rust C ABI panic boundary"
-    assert "catch_unwind(AssertUnwindSafe(f))" in core_ffi

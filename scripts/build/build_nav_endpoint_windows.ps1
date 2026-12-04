@@ -44,16 +44,30 @@ Push-Location $Root
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
 
-    $BuildArgs = @(
+    $LldLink = Get-Command "lld-link.exe" -ErrorAction SilentlyContinue
+    if ($LldLink -and -not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "lld-link.exe"
+    }
+
+    $BinBuildArgs = @(
         "build",
         "-p", "lingtu_nav_rt",
+        "--bins"
+    ) + $CargoProfileArgs
+    & $CargoCommand.Source @BinBuildArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build (nav_rt bins) failed with exit code $LASTEXITCODE"
+    }
+
+    $LibBuildArgs = @(
+        "build",
+        "-p", "lingtu_nav_client",
         "-p", "lingtu_inspection_core_rs",
-        "--bins",
         "--lib"
     ) + $CargoProfileArgs
-    & $CargoCommand.Source @BuildArgs
+    & $CargoCommand.Source @LibBuildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
+        throw "cargo build (cdylibs) failed with exit code $LASTEXITCODE"
     }
 
     $OutDir = Join-Path $CargoTargetDir $CargoOutSubdir
@@ -77,7 +91,7 @@ try {
         Copy-Item -LiteralPath $Src -Destination (Join-Path $StageDir $BinName) -Force
     }
 
-    $NavClientDll = Join-Path $OutDir "lingtu_nav_rt.dll"
+    $NavClientDll = Join-Path $OutDir "lingtu_nav_client.dll"
     if (-not (Test-Path -LiteralPath $NavClientDll -PathType Leaf)) {
         throw "Pure-Rust navigation cdylib missing: $NavClientDll"
     }
@@ -94,6 +108,7 @@ try {
     if ($RunTests) {
         $TestArgs = @(
             "test",
+            "-p", "lingtu_nav_client",
             "-p", "lingtu_nav_rt",
             "-p", "lingtu_inspection_core_rs"
         ) + $CargoProfileArgs

@@ -5,7 +5,7 @@ independent of Go2. Robot selection does not choose `real` or `sim`.
 
 | Area | Owner |
 | --- | --- | --- |
-| Motion | `src/drivers/real/motion/robots/doso/` |
+| Motion | `src/kernels/drivers/motion_core/` |
 | MID-360 / LTLIO | `config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml` |
 | Simulation | `sim/packages/robots/doso/thunder_v4/` |
 | Deployment | `scripts/deploy/thunder/` |

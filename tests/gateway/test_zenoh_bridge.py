@@ -156,3 +156,48 @@ def test_gateway_zenoh_bridge() -> None:
             assert snap == fake_jpeg
     finally:
         bridge.stop()
+
+
+# Zenoh mode_switch enforces control lease and E-STOP identically to HTTP /api/v1/mode/switch.
+def test_zenoh_mode_switch_guards() -> None:
+    from gateway.services.commands import ControlLease
+    from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
+
+    gw = _FakeGateway(b"\xff\xd8\xff\xd9")
+    gw._mode_controller._map_activator = lambda op, _map_name, _t: {
+        "schema_version": MAP_ACTIVATION_TOKEN_SCHEMA,
+        "operation": op,
+        "accepted": True,
+        "message": "ok",
+    }
+    gw._lease = ControlLease()
+    gw._lease.acquire("web-owner", 30.0)
+    gw._navigation_state = {}
+    bridge = GatewayZenohBridge(gw, domain_id=195)
+
+    blocked = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "other-client"})
+    assert blocked["ok"] is False
+    assert blocked["status_code"] == 403
+    assert blocked["error"] == "control_lease"
+
+    gw._navigation_state = {"estop_latched": True, "authority": "estop", "ts": time.time()}
+    estop_res = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "web-owner"})
+    assert estop_res["ok"] is False
+    assert estop_res["status_code"] == 409
+    assert estop_res["error"] == "estop_latched"
+
+    stop_res = bridge._dispatch_action("mode_stop", {"reason": "zenoh_stop"})
+    assert stop_res["ok"] is False
+    assert stop_res["status_code"] == 409
+    assert stop_res["error"] == "estop_latched"
+
+    gw._navigation_state = {}
+    gw._mode = "manual"
+    allowed = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "web-owner"})
+    assert allowed["ok"] is True
+    assert allowed["status_code"] == 200
+    assert allowed["data"]["mode"] == "teleop"
+
+    mode_get = bridge._dispatch_action("mode_get", {})
+    assert mode_get["ok"] is True
+    assert "control_state" in mode_get["data"]

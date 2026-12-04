@@ -163,19 +163,6 @@ class _FilesystemMapdClient:
         return {"action": action, "success": False, "reason_code": "unsupported_test_action"}
 
 
-def test_diagnostics_plugin_catalog_route():
-    from gateway.gateway_module import GatewayModule
-    from gateway.routes.diagnostics import clear_diagnostics_cache
-
-    clear_diagnostics_cache()
-
-    gateway = GatewayModule()
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/diagnostics/plugins")())
-
-    assert payload["schema_version"] == 1
-    assert "gateway" in payload["categories"]
-
-
 def test_localization_status_covers_product_states():
     from gateway.gateway_module import GatewayModule
     from gateway.services.runtime_status import build_localization_status

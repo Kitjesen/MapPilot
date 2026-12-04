@@ -39,16 +39,12 @@ def map_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
             for consumer in MAP_OBSERVATION_CONSUMERS
             if consumer in ctx.names
         )
-    elif ctx.driver_module in {
-        "MujocoDriverModule",
-        "SimEndpointDriverModule",
-    }:
-        if ctx.driver_module == "MujocoDriverModule":
-            specs.extend(
-                WireSpec(ctx.driver_module, "map_observation", consumer, "map_observation")
-                for consumer in MAP_OBSERVATION_CONSUMERS
-                if consumer in ctx.names
-            )
+    elif ctx.driver_module == "MujocoDriverModule":
+        specs.extend(
+            WireSpec(ctx.driver_module, "map_observation", consumer, "map_observation")
+            for consumer in MAP_OBSERVATION_CONSUMERS
+            if consumer in ctx.names
+        )
     return tuple(specs)
 
 

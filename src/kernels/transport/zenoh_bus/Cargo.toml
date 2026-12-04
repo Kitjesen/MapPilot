@@ -6,7 +6,7 @@ description = "LingTu Zenoh 1.x + SHM + OMG XCDR1 transport core (Rust native + 
 
 [lib]
 name = "lingtu_zenoh_bus"
-crate-type = ["rlib", "staticlib", "cdylib"]
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "lingtu_dds_probe"

@@ -40,6 +40,4 @@ def setup_subscriptions(gw: Any) -> None:
     gw.gnss_fusion_health.subscribe(gw._on_gnss_fusion_health)
     gw.localization_status.subscribe(gw._on_localization_status)
     gw.localization_status.set_policy("latest")
-    gw.tare_stats.subscribe(gw._on_tare_stats)
-    gw.supervisor_state.subscribe(gw._on_exploration_supervisor)
     gw._app = gw._build_app()

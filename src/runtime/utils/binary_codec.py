@@ -549,13 +549,6 @@ def encode_pointcloud(
     return header + quant.tobytes()
 
 
-def decode_pointcloud(buf: bytes) -> tuple[np.ndarray, np.ndarray | None]:
-    """Decode a v1 or v2 cloud while preserving the legacy return shape."""
-
-    frame = decode_pointcloud_frame(buf)
-    return frame.points, frame.colors
-
-
 def decode_pointcloud_frame(buf: bytes) -> DecodedPointCloudFrame:
     """Decode a cloud frame, including v2 alignment metadata."""
     native = _load_native_codec()

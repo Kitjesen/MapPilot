@@ -188,3 +188,38 @@ test('teleop takeover query and displaced 4410 stop reconnect', async () => {
     client.disconnect()
   }
 })
+
+// Explicit takeover reconnects with takeover=1 even when the socket is already open.
+test('teleop takeover replaces an already-open socket on external_control_in_use', () => {
+  const urls: string[] = []
+  let closedCount = 0
+  const client = new TeleopWsClient({
+    url: '/ws/teleop',
+    reconnectDelayMs: 5,
+    socketFactory: (url: string) => {
+      urls.push(url)
+      return {
+        readyState: 1,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send() {},
+        close() {
+          closedCount += 1
+        },
+      }
+    },
+  })
+  try {
+    client.connect()
+    assert.equal(urls.length, 1)
+    assert.doesNotMatch(urls[0], /takeover=1/)
+    client.connect({ takeover: true })
+    assert.equal(closedCount, 1)
+    assert.equal(urls.length, 2)
+    assert.match(urls[1], /takeover=1/)
+  } finally {
+    client.disconnect()
+  }
+})

@@ -226,7 +226,9 @@ def test_app_bootstrap_service_returns_client_contract():
     assert payload["capabilities"]["exploration"] is False
     assert payload["media"]["camera_ws"] == "/ws/camera"
     assert payload["media"]["webrtc_whep"] == "/api/v1/webrtc/whep"
-    assert payload["media"]["go2rtc_status"] == "/api/v1/webrtc/go2rtc/status"
+    assert payload["media"]["webrtc_status"] == "/api/v1/webrtc/status"
+    assert "go2rtc_status" not in payload["media"]
+    assert "go2rtc_status" not in payload["links"]
     assert payload["media"]["whep"]["supported"] is True
     assert payload["media"]["whep"]["endpoint"] == "/api/v1/webrtc/whep"
     assert payload["capabilities_endpoint"] == "/api/v1/app/capabilities"
@@ -649,7 +651,7 @@ def test_app_bootstrap_includes_camera_media_runtime_status():
     camera = payload["media"]["camera"]
 
     assert payload["media"]["whep"]["supported"] is True
-    assert payload["media"]["whep"]["go2rtc_status"] == "/api/v1/webrtc/go2rtc/status"
+    assert payload["media"]["whep"]["status"] == "/api/v1/webrtc/status"
     assert camera["available"] is True
     assert camera["status"] == "streaming"
     assert camera["reason"] is None
@@ -925,13 +927,21 @@ def test_app_capabilities_reuses_openapi_contract_cache_without_freezing_runtime
     if hasattr(gateway, app_bootstrap._OPERATION_CONTRACT_CACHE_ATTR):
         delattr(gateway, app_bootstrap._OPERATION_CONTRACT_CACHE_ATTR)
 
-    calls = 0
+    openapi_calls = 0
     original_openapi = gateway._app.openapi
 
     def counted_openapi():
-        nonlocal calls
-        calls += 1
+        nonlocal openapi_calls
+        openapi_calls += 1
         return original_openapi()
+
+    extract_calls = 0
+    original_extract = app_bootstrap._contracts_from_fastapi_routes
+
+    def counted_extract(app):
+        nonlocal extract_calls
+        extract_calls += 1
+        return original_extract(app)
 
     clock = {"value": 100.0}
 
@@ -940,12 +950,14 @@ def test_app_capabilities_reuses_openapi_contract_cache_without_freezing_runtime
         return clock["value"]
 
     monkeypatch.setattr(gateway._app, "openapi", counted_openapi)
+    monkeypatch.setattr(app_bootstrap, "_contracts_from_fastapi_routes", counted_extract)
     monkeypatch.setattr(app_bootstrap.time, "time", next_time)
 
     first = app_bootstrap.build_app_capabilities(gateway)
     second = app_bootstrap.build_app_capabilities(gateway)
 
-    assert calls == 1
+    assert openapi_calls == 0
+    assert extract_calls == 1
     assert second["ts"] > first["ts"]
     assert first["server"]["time"] == first["ts"]
     assert second["server"]["time"] == second["ts"]
@@ -1049,7 +1061,7 @@ def test_app_web_cold_start_routes_return_stable_client_shapes(monkeypatch):
     assert bootstrap_payload["links"]["explore_directed"] == "/api/v1/explore/directed"
     assert bootstrap_payload["links"]["explore_directed_clear"] == "/api/v1/explore/directed/clear"
     assert bootstrap_payload["media"]["webrtc_whep"] == "/api/v1/webrtc/whep"
-    assert bootstrap_payload["media"]["go2rtc_status"] == "/api/v1/webrtc/go2rtc/status"
+    assert bootstrap_payload["media"]["webrtc_status"] == "/api/v1/webrtc/status"
     assert "scene_graph" not in bootstrap_payload["scene"]
     assert "path" not in bootstrap_payload["path"]
     assert set(bootstrap_payload["control"]) == {"teleop", "command_policy"}
@@ -1363,3 +1375,46 @@ def test_app_web_events_reconnect_snapshot_uses_latest_state_and_monotonic_id():
     assert second["data"]["localization"]["odometry"]["x"] == 3.0
     assert second["data"]["navigation"]["task"]["state"] == "EXECUTING"
     assert gateway._traffic_stats_snapshot()["sse"]["clients"] == 0
+
+
+# robot.online reflects fresh brainstem, driver, or gateway telemetry instead of hardcoding True.
+def test_bootstrap_robot_online_truth(tmp_path, monkeypatch):
+    from gateway.gateway_module import GatewayModule
+    from gateway.services.app_bootstrap import build_app_bootstrap
+
+    missing_driver = tmp_path / "missing_driver_status.json"
+    missing_nav = tmp_path / "missing_nav_status.json"
+    monkeypatch.setenv("LINGTU_DRIVER_STATUS_FILE", str(missing_driver))
+    monkeypatch.setenv("LINGTU_NAV_STATUS_FILE", str(missing_nav))
+
+    # Cold Gateway without any fresh telemetry must report online=False.
+    gateway = GatewayModule()
+    assert build_app_bootstrap(gateway)["robot"]["online"] is False
+
+    # Fresh Brainstem robot_status drives online truth directly.
+    now = time.time()
+    gateway._latest_robot_status = {"connected": True, "ts": now}
+    assert build_app_bootstrap(gateway)["robot"]["online"] is True
+
+    gateway._latest_robot_status = {"connected": False, "ts": now}
+    assert build_app_bootstrap(gateway)["robot"]["online"] is False
+
+    # Stale robot_status no longer counts as online.
+    gateway._latest_robot_status = {"connected": True, "ts": now - 30.0}
+    assert build_app_bootstrap(gateway)["robot"]["online"] is False
+
+    # Fresh driver_status.json reports connected vs unreachable truthfully.
+    driver_file = tmp_path / "driver_status.json"
+    monkeypatch.setenv("LINGTU_DRIVER_STATUS_FILE", str(driver_file))
+    driver_file.write_text(json.dumps({"connected": True, "stamp_s": time.time()}), encoding="utf-8")
+    assert build_app_bootstrap(gateway)["robot"]["online"] is True
+
+    driver_file.write_text(json.dumps({"connected": False, "stamp_s": time.time()}), encoding="utf-8")
+    assert build_app_bootstrap(gateway)["robot"]["online"] is False
+
+    # Without driver file, fresh odometry timestamp marks robot online (e.g. Go2 / sim).
+    monkeypatch.setenv("LINGTU_DRIVER_STATUS_FILE", str(missing_driver))
+    with gateway._state_lock:
+        gateway._odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        gateway._odom_timestamps.append(time.time())
+    assert build_app_bootstrap(gateway)["robot"]["online"] is True

@@ -1,5 +1,4 @@
-//! Named QoS profiles mirroring `src/transport/dds/profile.hpp` and `qos.hpp`.
-//! Discriminant values match `lingtu::dds::QosProfile` 1:1 across C ABI.
+//! Named QoS profiles used across Rust services and the `cdylib` C ABI.
 
 use zenoh::qos::{CongestionControl, Priority};
 

@@ -323,7 +323,7 @@ class OrbbecNativeCameraModule(Module, layer=1):
         with self._stderr_lock:
             if self._stderr_tail:
                 info["native_stderr_tail"] = self._stderr_tail
-        now = time.time()
+        now = time.monotonic()
         if self._last_color_ts:
             dt = now - self._last_color_ts
             info["fps"] = round(1.0 / dt, 1) if dt > 0 else 0.0
@@ -457,7 +457,7 @@ class OrbbecNativeCameraModule(Module, layer=1):
         elif fmt != _FMT_BGR8:
             return
         arr = self._rotate_array(arr)
-        self._last_color_ts = time.time()
+        self._last_color_ts = time.monotonic()
         self.color_image.publish(
             Image(
                 data=arr.copy(),
@@ -475,7 +475,7 @@ class OrbbecNativeCameraModule(Module, layer=1):
         height = int(record["height"])
         arr = np.frombuffer(record["payload"], dtype=np.uint16).reshape(height, width)
         arr = self._rotate_array(arr)
-        self._last_depth_ts = time.time()
+        self._last_depth_ts = time.monotonic()
         self.depth_image.publish(
             Image(
                 data=arr.copy(),

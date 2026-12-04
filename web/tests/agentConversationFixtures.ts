@@ -35,10 +35,9 @@ const addSource = ts.transpileModule(readFileSync(new URL('../src/components/age
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText
 export function conversationDependency(name: string) {
-  if (name.endsWith('/DecisionInbox.tsx') || name.endsWith('/FollowSelectionCard')) {
-    const component = name.endsWith('/DecisionInbox.tsx') ? 'DecisionInbox' : 'FollowSelectionCard'
+  if (name.endsWith('/FollowSelectionCard')) {
     const exports: Record<string, unknown> = {}
-    const code = ts.transpileModule(readFileSync(new URL(`../src/components/agentConversation/${component}.tsx`, import.meta.url), 'utf8'), {
+    const code = ts.transpileModule(readFileSync(new URL('../src/components/agentConversation/FollowSelectionCard.tsx', import.meta.url), 'utf8'), {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
     }).outputText
     runInNewContext(code, { exports, require: (dependency: string) => dependency.endsWith('/services/api') ? {}
@@ -77,7 +76,7 @@ export function conversationDependency(name: string) {
     runInNewContext(code, { exports, require: (dependency: string) => dependency.endsWith('.css') ? {} : require(dependency) })
     return exports
   }
-  if (name.endsWith('/agentConversation/PlanCard.tsx') || name.endsWith('/agentConversation/DecisionInbox.tsx')) {
+  if (name.endsWith('/agentConversation/PlanCard.tsx')) {
     const exports: Record<string, unknown> = {}
     const code = ts.transpileModule(readFileSync(new URL(`../src/components/agentConversation/${name.split('/').at(-1)}`, import.meta.url), 'utf8'), {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },

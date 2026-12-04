@@ -75,7 +75,7 @@ def test_map_routes_register_expected_paths():
     assert "/api/v1/maps/{name}/voxels/edits" in paths
     assert "/api/v1/map/points" in paths
     assert "/api/v1/map_cloud/reset" in paths
-    assert "/map/viewer" in paths
+    assert "/map/viewer" not in paths
     assert "/robot/meshes/{filename}" not in paths
     assert "/api/v1/map/restore_predufo" not in paths
     assert "/api/v1/map/activate" not in paths
@@ -210,62 +210,6 @@ def test_save_map_fails_closed_when_slam_profile_is_unavailable(monkeypatch):
     assert payload["reason_code"] == "slam_profile_unavailable"
 
 
-@pytest.mark.parametrize(
-    ("map_name", "expected_location"),
-    [
-        ("", "/?tab=map"),
-        ("903-room.v6", "/?tab=map&map=903-room.v6"),
-    ],
-)
-def test_map_viewer_redirects_to_product_map_without_gateway_snapshot(map_name, expected_location):
-    from fastapi import FastAPI
-    from fastapi.responses import RedirectResponse
-
-    from gateway.maps.routes import register_map_routes
-
-    class MapClient:
-        def service(self, *_args, **_kwargs):
-            raise AssertionError("viewer redirect must not query or activate a map")
-
-    class Gateway:
-        _map_client = MapClient()
-
-        def _generate_viewer_live(self):
-            raise AssertionError("map viewer route must not snapshot live map")
-
-        def _generate_viewer_from_pcd(self, map):
-            raise AssertionError("map viewer route must not parse saved PCD")
-
-    app = FastAPI()
-    register_map_routes(app, Gateway())
-
-    route = next(route for route in app.routes if route.path == "/map/viewer")
-    response = asyncio.run(route.endpoint(map=map_name))
-
-    assert isinstance(response, RedirectResponse)
-    assert response.status_code == 307
-    assert response.headers["location"] == expected_location
-
-
-def test_map_viewer_rejects_invalid_map_without_calling_map_service():
-    from fastapi import FastAPI
-
-    from gateway.maps.routes import register_map_routes
-
-    class MapClient:
-        def service(self, *_args, **_kwargs):
-            raise AssertionError("viewer redirect must not query or activate a map")
-
-    app = FastAPI()
-    register_map_routes(app, SimpleNamespace(_map_client=MapClient()))
-
-    route = next(route for route in app.routes if route.path == "/map/viewer")
-    with pytest.raises(fastapi.HTTPException) as exc_info:
-        asyncio.run(route.endpoint(map="../yard"))
-
-    assert exc_info.value.status_code == 400
-
-
 def test_map_voxel_overlay_route_reads_saved_edits(monkeypatch, tmp_path):
     from fastapi import FastAPI
 
@@ -356,7 +300,6 @@ def domain_route_app():
         ("/api/v1/maps/environment/layers", "gateway.maps.routes"),
         ("/api/v1/locations", "gateway.maps.locations"),
         ("/api/v1/locations/{name}", "gateway.maps.locations"),
-        ("/api/v1/places", "gateway.maps.places"),
         ("/api/v1/runtime/dataflow", "gateway.routes.diagnostics"),
         ("/api/v1/runtime/dataflow/topic", "gateway.routes.diagnostics"),
         ("/api/v1/runtime/dataflow/subscribe", "gateway.routes.diagnostics"),
@@ -426,78 +369,6 @@ def test_camera_snapshot_returns_cached_gateway_jpeg(monkeypatch):
     assert response.status_code == 200
     assert response.media_type == "image/jpeg"
     assert response.body == b"\xff\xd8\xffcamera"
-
-
-def test_camera_snapshot_falls_back_to_go2rtc_frame(monkeypatch):
-    from fastapi import FastAPI
-
-    from gateway.routes.camera import register_camera_routes
-
-    class Response:
-        status_code = 200
-        headers = {"Content-Type": "image/jpeg"}
-        content = b"\xff\xd8\xffgo2rtc"
-
-    calls = []
-    monkeypatch.setattr("gateway.routes.camera.httpx.get", lambda url, **kwargs: calls.append((url, kwargs)) or Response())
-    monkeypatch.setattr("gateway.routes.camera._registered_snapshot_adapter_jpeg", lambda: None)
-    app = FastAPI()
-    camera = SimpleNamespace(health=lambda: {
-        "ports_out": {
-            "color_image": {"msg_count": 1, "stale_ms": 0, "rate_hz": 30},
-            "depth_image": {"msg_count": 1, "stale_ms": 0, "rate_hz": 30},
-        },
-        "backend": "orbbec_native",
-    })
-    gw = SimpleNamespace(_go2rtc_upstream="http://127.0.0.1:1984", _all_modules={}, _camera_status_probe=camera)
-    register_camera_routes(app, gw)
-
-    route = next(route for route in app.routes if route.path == "/api/v1/camera/snapshot")
-    response = asyncio.run(route.endpoint())
-
-    assert response.status_code == 200
-    assert response.body == b"\xff\xd8\xffgo2rtc"
-    assert calls and calls[0][0].endswith("/api/frame.jpeg?src=cam")
-    assert calls[0][1]["timeout"] == 2.0
-
-
-# go2rtc fallback in /api/v1/camera/snapshot runs off the asyncio event loop.
-def test_snapshot_offloads_go2rtc_http(monkeypatch):
-    from fastapi import FastAPI
-
-    from gateway.routes.camera import register_camera_routes
-
-    started = threading.Event()
-    release = threading.Event()
-
-    class _Resp:
-        status_code = 200
-        headers = {"Content-Type": "image/jpeg"}
-        content = b"\xff\xd8\xffoffloaded"
-
-    def slow_get(url, **kwargs):
-        started.set()
-        assert release.wait(2.0)
-        return _Resp()
-
-    monkeypatch.setattr("gateway.routes.camera.httpx.get", slow_get)
-    app = FastAPI()
-    gw = SimpleNamespace(_go2rtc_upstream="http://127.0.0.1:1984", _all_modules={})
-    register_camera_routes(app, gw)
-    route = next(route for route in app.routes if route.path == "/api/v1/camera/snapshot")
-
-    async def run():
-        task = asyncio.create_task(route.endpoint())
-        while not started.is_set():
-            await asyncio.sleep(0.005)
-        # Event loop stays responsive while slow_get blocks in worker thread.
-        await asyncio.sleep(0)
-        release.set()
-        return await task
-
-    response = asyncio.run(run())
-    assert response.status_code == 200
-    assert response.body == b"\xff\xd8\xffoffloaded"
 
 
 def test_camera_snapshot_uses_camera_relay_one_shot_encoder(monkeypatch):
@@ -1538,7 +1409,8 @@ def test_openapi_exposes_client_response_models():
     assert "RecordingStartRequest" in schemas
     assert "RecordingOperationResponse" in schemas
     assert "RecordingStatusResponse" in schemas
-    assert "Go2RTCStatusResponse" in schemas
+    assert "Go2RTCStatusResponse" not in schemas
+    assert "WebRTCStatusResponse" in schemas
     assert "TemporalSemanticRequest" in schemas
     assert schemas["AppMediaLinks"]["properties"]["camera"]["$ref"].endswith("/CameraMediaStatus")
     assert schemas["AppMediaLinks"]["properties"]["whep"]["$ref"].endswith("/WHEPMediaStatus")
@@ -1738,7 +1610,8 @@ def test_openapi_exposes_client_response_models():
     assert _schema_ref_for(openapi, "/api/v1/recordings/status").endswith(
         "/RecordingStatusResponse"
     )
-    assert _schema_ref_for(openapi, "/api/v1/webrtc/go2rtc/status").endswith("/Go2RTCStatusResponse")
+    assert "/api/v1/webrtc/go2rtc/status" not in openapi["paths"]
+    assert _schema_ref_for(openapi, "/api/v1/webrtc/status").endswith("/WebRTCStatusResponse")
     assert _schema_ref_for(openapi, "/api/v1/map_cloud/reset", method="post").endswith("/MapLifecycleResponse")
     assert _schema_ref_for(openapi, "/api/v1/map/rename", method="post").endswith("/MapLifecycleResponse")
     assert _request_schema_ref_for(openapi, "/api/v1/map/rename").endswith("/MapRenameRequest")

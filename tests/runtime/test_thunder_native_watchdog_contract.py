@@ -150,9 +150,9 @@ def test_driver_installation_uses_robot_config_and_the_service_catalog() -> None
     install_all = _read("install_services.sh")
     install_driver = _read("install_driver_service.sh")
 
-    assert '[ "${service}" = "driver" ]' in install_all
+    assert '[ "${svc}" = "driver" ]' in install_all
     assert 'bash "${SCRIPT_DIR}/install_driver_service.sh"' in install_all
-    assert 'bash "${SCRIPT_DIR}/install_catalog_service.sh" "${service}"' in install_all
+    assert 'sudo cp "${SCRIPT_DIR}/${unit}" "${systemd_dir}/${unit}"' in install_all
     assert "load_config" in install_driver
     assert "validate_config" in install_driver
     assert 'install_catalog_service.sh" driver' in install_driver
@@ -456,3 +456,15 @@ def test_status_watchdog_fails_startup_and_stops_child_without_heartbeat(
     )
 
     assert stopped_marker.read_text(encoding="utf-8") == "stopped"
+
+
+# Startup timeouts and wait-loop throttles must use /proc/uptime instead of
+# wall-clock date +%s so NTP steps on RTC-less boards cannot kill healthy units.
+def test_watchdog_uses_monotonic_clock() -> None:
+    watchdog = _read("run_status_file_watchdog.sh")
+    camera = _read("run_camera_dds.sh")
+
+    assert "/proc/uptime" in watchdog
+    assert "date +%s" not in watchdog
+    assert "/proc/uptime" in camera
+    assert "date +%s" not in camera

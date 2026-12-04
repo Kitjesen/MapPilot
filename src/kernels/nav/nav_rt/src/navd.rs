@@ -14,16 +14,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::client::{now_header, now_unix_ns};
+use crate::client::now_header;
 
 use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use lingtu_mls_core::session::{
-    default_planner_config, MapIdentity as MlsMapIdentity, PlanRequest as MlsPlanRequest,
-    PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
+    default_planner_config, MapIdentity as MlsMapIdentity, ObservedClearColumn,
+    PlanRequest as MlsPlanRequest, PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
+    MAX_TEMPORARY_BLOCKED_REGIONS,
 };
 use lingtu_nav_core::control::{
     apply_braking_scale, evaluate_final_safety_with_grid, linear_speed, LtNavAxisLimits,
@@ -31,10 +32,11 @@ use lingtu_nav_core::control::{
     LtNavSmootherConfig, LtNavTwist, LT_NAV_FEEDBACK_OPEN_LOOP, LT_SAFETY_REASON_CMD_LIMITED,
 };
 use lingtu_nav_core::dyn_astar::{DynAStar, LT_SCAN_ASTAR_SUCCESS};
-use lingtu_nav_core::local_map::{LocalMapConfig, LocalObstacleMap};
+use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap};
 use lingtu_nav_core::motion_layer::{
     LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
 };
+use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
 use lingtu_nav_core::plan_manage::search_pool_size;
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
@@ -47,6 +49,14 @@ use crate::geofence::GeofenceStore;
 use crate::scan_local::{ScanLocalPlanner, ScanPlanOutcome};
 use crate::traversability::RigidTransform;
 
+
+mod gates;
+mod scene;
+#[cfg(test)]
+mod tests;
+
+pub use gates::*;
+pub use scene::*;
 pub const SEGMENT_CMD_EXECUTE: i32 = 1;
 pub const SEGMENT_CMD_CANCEL: i32 = 2;
 pub const SEGMENT_STATE_ACCEPTED: i32 = 1;
@@ -86,6 +96,9 @@ pub struct NavdConfig {
     pub max_accel_mps2: f64,
     pub max_yaw_rate_rad_s: f64,
     pub max_yaw_accel_rad_s2: f64,
+    pub smoother_x_decel_mps2: Option<f64>,
+    pub smoother_y_decel_mps2: Option<f64>,
+    pub smoother_yaw_decel_rad_s2: Option<f64>,
     pub heading_align_enter_rad: f64,
     pub heading_align_exit_rad: f64,
     pub lookahead_m: f64,
@@ -101,6 +114,8 @@ pub struct NavdConfig {
     pub recovery_escape_distance_m: f64,
     pub recovery_timeout_s: f64,
     pub scan_local_enabled: bool,
+    pub mppi_local_enabled: bool,
+    pub scan_collision_distance_m: f64,
     pub velocity_smoother_enabled: bool,
     pub obstacle_voxel_size_m: f64,
     pub live_obstacle_inflation_radius_m: f64,
@@ -156,24 +171,29 @@ impl Default for NavdConfig {
             max_accel_mps2: 1.2,
             max_yaw_rate_rad_s: 1.2,
             max_yaw_accel_rad_s2: 2.0,
+            smoother_x_decel_mps2: None,
+            smoother_y_decel_mps2: None,
+            smoother_yaw_decel_rad_s2: None,
             heading_align_enter_rad: 0.9,
             heading_align_exit_rad: 0.35,
             lookahead_m: 0.6,
             waypoint_reached_m: 0.35,
             goal_reached_m: 0.25,
             goal_height_tolerance_m: 0.75,
-            recovery_translation_speed_mps: 0.30,
+            recovery_translation_speed_mps: 0.42,
             local_block_replan_timeout_s: 1.5,
             max_recoveries: 3,
             recovery_backoff_s: 0.5,
             recovery_progress_reset_m: 0.5,
-            recovery_rotate_speed: 0.6,
+            recovery_rotate_speed: 0.85,
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
             scan_local_enabled: true,
+            mppi_local_enabled: true,
+            scan_collision_distance_m: 0.12,
             velocity_smoother_enabled: true,
             obstacle_voxel_size_m: 0.05,
-            live_obstacle_inflation_radius_m: 0.35,
+            live_obstacle_inflation_radius_m: 0.0,
             live_obstacle_ray_clear_max_range_m: 5.0,
             collision_cylinder_radius_m: 0.28,
             collision_cylinder_offset_m: 0.15,
@@ -327,6 +347,11 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M")? {
             cfg.lookahead_m = v;
         }
+        if let Some(v) = env_f64("LINGTU_TELEOP_CMD_MAX_AGE_S")? {
+            if v.is_finite() && v > 0.0 {
+                cfg.teleop_cmd_max_age_s = v.clamp(0.05, 2.0);
+            }
+        }
         if let Some(v) = env_f64("LINGTU_TELEOP_MAX_SPEED_MPS")? {
             cfg.teleop_max_speed_mps = v;
         }
@@ -336,8 +361,31 @@ impl NavdConfig {
         if let Some(v) = env_opt("LINGTU_NAV_SMOOTHER_ENABLED") {
             cfg.velocity_smoother_enabled = parse_bool(&v, "LINGTU_NAV_SMOOTHER_ENABLED")?;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_SMOOTHER_X_DECEL_MPS2")? {
+            if v.is_finite() && v > 0.0 {
+                cfg.smoother_x_decel_mps2 = Some(v.clamp(0.5, 10.0));
+            }
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2")? {
+            if v.is_finite() && v > 0.0 {
+                cfg.smoother_y_decel_mps2 = Some(v.clamp(0.5, 10.0));
+            }
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2")? {
+            if v.is_finite() && v > 0.0 {
+                cfg.smoother_yaw_decel_rad_s2 = Some(v.clamp(0.5, 15.0));
+            }
+        }
         if let Some(v) = env_opt("LINGTU_NAV_SCAN_LOCAL_ENABLED") {
             cfg.scan_local_enabled = parse_bool(&v, "LINGTU_NAV_SCAN_LOCAL_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_MPPI_LOCAL_ENABLED") {
+            cfg.mppi_local_enabled = parse_bool(&v, "LINGTU_NAV_MPPI_LOCAL_ENABLED")?;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SCAN_COLLISION_DISTANCE_M")? {
+            if v.is_finite() && v > 0.0 {
+                cfg.scan_collision_distance_m = v.clamp(0.05, 0.50);
+            }
         }
         if let Some(v) = env_f64("LINGTU_NAV_GOAL_REACHED_M")?
             .or(env_f64("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M")?)
@@ -448,6 +496,20 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M")? {
             cfg.octo_options.support_height_tolerance_m = v;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS") {
+            cfg.octo_options.snap_search_radius_cells = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS")?;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M")? {
+            cfg.octo_options.terminal_goal_tolerance_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M")? {
+            cfg.octo_options.terminal_goal_xy_tolerance_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M")? {
+            cfg.octo_options.terminal_goal_z_tolerance_m = v;
+        }
 
         let mut i = 0usize;
         while i < args.len() {
@@ -522,6 +584,9 @@ impl NavdConfig {
                 }
                 "--teleop-local-planner" => {
                     cfg.teleop_local_planner = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--mppi-local" => {
+                    cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
                 }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
@@ -755,27 +820,33 @@ impl NavdConfig {
     pub fn smoother_config(&self) -> LtNavSmootherConfig {
         let vmax = self.max_speed_mps.max(self.teleop_max_speed_mps);
         let wmax = self.max_yaw_rate_rad_s.max(self.teleop_max_yaw_rate);
-        let decel = (self.max_accel_mps2 * 1.5).max(1.5);
+        let default_lin_decel = (self.max_accel_mps2 * 1.5).max(1.5);
+        let x_decel = self.smoother_x_decel_mps2.unwrap_or(default_lin_decel).max(0.5);
+        let y_decel = self.smoother_y_decel_mps2.unwrap_or(default_lin_decel).max(0.5);
+        let yaw_decel = self
+            .smoother_yaw_decel_rad_s2
+            .unwrap_or((self.max_yaw_accel_rad_s2 * 1.5).max(2.0))
+            .max(1.0);
         LtNavSmootherConfig {
             x: LtNavAxisLimits {
                 minimum: -vmax,
                 maximum: vmax,
                 acceleration: self.max_accel_mps2,
-                deceleration: decel,
+                deceleration: x_decel,
                 deadband: 0.0,
             },
             y: LtNavAxisLimits {
                 minimum: -vmax,
                 maximum: vmax,
                 acceleration: self.max_accel_mps2,
-                deceleration: decel,
+                deceleration: y_decel,
                 deadband: 0.0,
             },
             yaw: LtNavAxisLimits {
                 minimum: -wmax,
                 maximum: wmax,
                 acceleration: self.max_yaw_accel_rad_s2,
-                deceleration: (self.max_yaw_accel_rad_s2 * 1.5).max(2.0),
+                deceleration: yaw_decel,
                 deadband: 0.0,
             },
             feedback_mode: LT_NAV_FEEDBACK_OPEN_LOOP,
@@ -830,6 +901,27 @@ impl NavdConfig {
         cfg.escape_distance_m = self.recovery_escape_distance_m.clamp(0.15, 0.48);
         cfg.timeout_s = self.recovery_timeout_s.max(1.0);
         cfg
+    }
+
+    pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
+        let max_speed = task_speed_limit
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.min(self.max_speed_mps))
+            .unwrap_or(self.max_speed_mps)
+            .clamp(0.10, 2.5);
+        Mppi3dConfig {
+            max_speed_mps: max_speed,
+            min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
+            max_lateral_mps: (0.35 * max_speed).clamp(0.12, 0.35),
+            max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
+            max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
+            max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
+            heading_align_enter_rad: self.heading_align_enter_rad,
+            heading_align_exit_rad: self.heading_align_exit_rad,
+            acceptance_radius_m: acceptance_radius_m.max(0.05),
+            height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
+            ..Mppi3dConfig::default()
+        }
     }
 }
 
@@ -891,51 +983,57 @@ impl OperatorAuthority {
                         && !allow_autonomy_takeover
                     {
                         reason = "autonomy_takeover_disabled".to_owned();
-                    } else if self.has_authority
-                        && now_s < self.lease_deadline_s
-                        && ((self.active_source_id == req.source_id
-                            && req.source_epoch < self.active_source_epoch)
-                            || (self.active_source_id != req.source_id
-                                && operator_source_priority(&req.source_id)
-                                    <= operator_source_priority(&self.active_source_id)))
-                    {
-                        reason = format!("authority_held_by:{}", self.active_source_id);
                     } else {
-                        let preempted = self.has_authority
-                            && now_s < self.lease_deadline_s
-                            && self.active_source_id != req.source_id
-                            && operator_source_priority(&req.source_id)
-                                > operator_source_priority(&self.active_source_id);
-                        let ttl_ms = if req.lease_ttl_ms == 0 {
-                            1500
+                        let active_lease = self.has_authority && now_s < self.lease_deadline_s;
+                        let same_source = self.active_source_id == req.source_id;
+                        let req_prio = operator_source_priority(&req.source_id);
+                        let active_prio = operator_source_priority(&self.active_source_id);
+                        // Allow same-tier software handoff when current owner is stationary or
+                        // explicitly taken over; physical RC (priority 2) is never preemptable.
+                        let explicit_takeover =
+                            req.reason == "takeover" || req.request_id.contains(":takeover:");
+                        let peer_handoff = !same_source
+                            && req_prio == active_prio
+                            && (self.is_stationary(now_s) || explicit_takeover);
+                        let higher_prio = !same_source && req_prio > active_prio;
+                        let blocked = active_lease
+                            && ((same_source && req.source_epoch < self.active_source_epoch)
+                                || (!same_source && !higher_prio && !peer_handoff));
+                        if blocked {
+                            reason = format!("authority_held_by:{}", self.active_source_id);
                         } else {
-                            req.lease_ttl_ms.clamp(100, 60_000)
-                        };
-                        let session_changed = !self.has_authority
-                            || self.active_source_id != req.source_id
-                            || self.active_source_epoch != req.source_epoch;
-                        if session_changed {
-                            self.has_sample = false;
-                            self.last_sample_seq = 0;
-                            self.last_sample_at_s = 0.0;
-                            self.sample_deadman = false;
-                            self.sample_manual_mode = false;
-                            self.sample_twist = LtNavTwist::default();
+                            let preempted = active_lease && higher_prio;
+                            let ttl_ms = if req.lease_ttl_ms == 0 {
+                                1500
+                            } else {
+                                req.lease_ttl_ms.clamp(100, 60_000)
+                            };
+                            let session_changed = !self.has_authority
+                                || !same_source
+                                || self.active_source_epoch != req.source_epoch;
+                            if session_changed {
+                                self.has_sample = false;
+                                self.last_sample_seq = 0;
+                                self.last_sample_at_s = 0.0;
+                                self.sample_deadman = false;
+                                self.sample_manual_mode = false;
+                                self.sample_twist = LtNavTwist::default();
+                            }
+                            self.active_source_id = req.source_id.clone();
+                            self.active_source_epoch = req.source_epoch;
+                            self.has_authority = true;
+                            self.holding = false;
+                            self.lease_deadline_s = now_s + (ttl_ms as f64) * 1e-3;
+                            self.admitted_seq = req.source_sequence;
+                            let claim_reason = if preempted {
+                                "preempted_by_higher_priority"
+                            } else {
+                                "claimed"
+                            };
+                            self.authority_reason = claim_reason.to_owned();
+                            accepted = true;
+                            reason = claim_reason.to_owned();
                         }
-                        self.active_source_id = req.source_id.clone();
-                        self.active_source_epoch = req.source_epoch;
-                        self.has_authority = true;
-                        self.holding = false;
-                        self.lease_deadline_s = now_s + (ttl_ms as f64) * 1e-3;
-                        self.admitted_seq = req.source_sequence;
-                        let claim_reason = if preempted {
-                            "preempted_by_higher_priority"
-                        } else {
-                            "claimed"
-                        };
-                        self.authority_reason = claim_reason.to_owned();
-                        accepted = true;
-                        reason = claim_reason.to_owned();
                     }
                 }
                 enums::OperatorMotionAction::HOLD => {
@@ -1088,1158 +1186,20 @@ impl OperatorAuthority {
         }
     }
 
+    fn is_stationary(&self, now_s: f64) -> bool {
+        self.holding
+            || !self.has_sample
+            || !self.sample_deadman
+            || (now_s - self.last_sample_at_s > self.sample_budget_s)
+            || (self.sample_twist.vx.abs() <= 1e-6
+                && self.sample_twist.vy.abs() <= 1e-6
+                && self.sample_twist.wz.abs() <= 1e-6)
+    }
+
     fn matches_active(&self, source_id: &str, source_epoch: u64) -> bool {
         self.has_authority
             && self.active_source_id == source_id
             && self.active_source_epoch == source_epoch
-    }
-}
-
-// ============================================================================
-// 3D Local Obstacle Scene & SCAN Safety Gate
-// ============================================================================
-
-#[derive(Clone)]
-pub struct ScanGridSnapshot {
-    pub check_obstacle: bool,
-    pub resolution_m: f64,
-    pub size_x: usize,
-    pub size_y: usize,
-    pub size_z: usize,
-    pub min_xyz: [f64; 3],
-    pub max_xyz: [f64; 3],
-    pub cylinder_offset_m: f64,
-    pub cylinder_radius_m: f64,
-    pub clearance_below_m: f64,
-    pub clearance_above_m: f64,
-    pub heading_align_rad: f64,
-    pub max_yaw_rate_rad_s: f64,
-    pub robot_pos: [f64; 3],
-    pub robot_yaw: f64,
-    pub no_go_boxes: Vec<LtScanNoGoBox>,
-    pub inflated_bits: Arc<Vec<u8>>,
-    pub measured_bits: Arc<Vec<u8>>,
-}
-
-impl ScanGridSnapshot {
-    #[allow(clippy::too_many_arguments)]
-    fn make_grid_cfg(
-        check_obstacle: bool,
-        allow_boundary_departure: bool,
-        resolution_m: f64,
-        cylinder_offset_m: f64,
-        cylinder_radius_m: f64,
-        clearance_below_m: f64,
-        clearance_above_m: f64,
-        heading_align_rad: f64,
-        max_yaw_rate_rad_s: f64,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        pred_age: f64,
-        pred_horizon: f64,
-        size_x: usize,
-        size_y: usize,
-        size_z: usize,
-        min_xyz: [f64; 3],
-        max_xyz: [f64; 3],
-    ) -> LtScanGridConfig {
-        LtScanGridConfig {
-            valid: 1,
-            check_obstacle: u8::from(check_obstacle),
-            collision_valid: 1,
-            allow_boundary_departure: u8::from(allow_boundary_departure),
-            configured_resolution: resolution_m,
-            cylinder_offset: cylinder_offset_m,
-            cylinder_radius: cylinder_radius_m,
-            clearance_below: clearance_below_m,
-            clearance_above: clearance_above_m,
-            heading_align_threshold_rad: heading_align_rad,
-            max_departure_yaw_rate_rad_s: max_yaw_rate_rad_s,
-            heading_sweep_padding: 0.0,
-            robot_yaw,
-            robot_pos,
-            prediction_age_s: pred_age,
-            prediction_horizon_s: pred_horizon,
-            size_x: size_x as i32,
-            size_y: size_y as i32,
-            size_z: size_z as i32,
-            resolution: resolution_m,
-            aabb_min: min_xyz,
-            aabb_max: max_xyz,
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        }
-    }
-
-    pub fn build_grid(&self) -> ScanGrid {
-        let scan_cfg = Self::make_grid_cfg(
-            self.check_obstacle,
-            true,
-            self.resolution_m,
-            self.cylinder_offset_m,
-            self.cylinder_radius_m,
-            self.clearance_below_m,
-            self.clearance_above_m,
-            self.heading_align_rad,
-            self.max_yaw_rate_rad_s,
-            self.robot_pos,
-            self.robot_yaw,
-            0.0,
-            0.0,
-            self.size_x,
-            self.size_y,
-            self.size_z,
-            self.min_xyz,
-            self.max_xyz,
-        );
-        ScanGrid::from_parts(
-            &scan_cfg,
-            Vec::new(),
-            self.no_go_boxes.clone(),
-            Vec::new(),
-            None,
-            None,
-        )
-    }
-
-    pub fn bitmaps(&self) -> ScanBitmaps<'_> {
-        ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        }
-    }
-}
-
-pub struct ObstacleScene3D {
-    local_map: LocalObstacleMap,
-    motion_layer: MotionLayer,
-    predictions: Vec<LtScanPrediction>,
-    last_motion_stamp_s: f64,
-    last_prediction_mono_s: f64,
-    dynamic_cluster_count: usize,
-    inflated_bits: Arc<Vec<u8>>,
-    measured_bits: Arc<Vec<u8>>,
-    cached_grid: Option<ScanGrid>,
-    dyn_astar: DynAStar,
-    last_map_gen: u64,
-    last_geofence_rev: u64,
-    initialized: bool,
-    pub last_cloud_at_s: f64,
-    pub cloud_count: u64,
-    scratch_xyzh: Vec<f32>,
-    scratch_static_xyzh: Vec<f32>,
-    check_obstacle: bool,
-    sensor_offset_x_m: f64,
-    sensor_offset_y_m: f64,
-    sensor_offset_z_m: f64,
-    cylinder_radius_m: f64,
-    cylinder_offset_m: f64,
-    clearance_below_m: f64,
-    clearance_above_m: f64,
-    support_height_m: f64,
-    heading_align_rad: f64,
-    max_yaw_rate_rad_s: f64,
-}
-
-type Box3 = ([f64; 3], [f64; 3]);
-
-// Build AABBs for confirmed dynamic clusters/predicted volumes so moving actors are kept
-// in MotionLayer predictions instead of leaving static ghost voxels in LocalObstacleMap.
-fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3>, Vec<Box3>) {
-    let mut filter_boxes = Vec::new();
-    let mut clear_boxes = Vec::new();
-    let floor_z = ground_z + 0.10;
-    const PAD_M: f64 = 0.18;
-
-    for c in motion_layer.dynamic_clusters() {
-        let r = c.radius_xy.max(0.15) + PAD_M;
-        let z_lo = (c.min_z - PAD_M).max(floor_z);
-        let z_hi = c.max_z + PAD_M;
-        if !(c.x.is_finite()
-            && c.y.is_finite()
-            && r.is_finite()
-            && z_lo.is_finite()
-            && z_hi.is_finite())
-            || z_lo > z_hi
-        {
-            continue;
-        }
-        let b = ([c.x - r, c.y - r, z_lo], [c.x + r, c.y + r, z_hi]);
-        filter_boxes.push(b);
-        clear_boxes.push(b);
-
-        if c.vx.is_finite() && c.vy.is_finite() {
-            let speed = c.vx.hypot(c.vy);
-            if speed > 0.10 {
-                let dt_back = c.age_s.clamp(0.15, 0.60);
-                let step = (speed * dt_back).min(0.80);
-                let prev_x = c.x - c.vx * (step / speed);
-                let prev_y = c.y - c.vy * (step / speed);
-                clear_boxes.push((
-                    [c.x.min(prev_x) - r, c.y.min(prev_y) - r, z_lo],
-                    [c.x.max(prev_x) + r, c.y.max(prev_y) + r, z_hi],
-                ));
-            }
-        }
-    }
-
-    for v in motion_layer.predicted_volumes() {
-        let r = v.radius.max(0.15) + PAD_M;
-        let z_lo = (v.min_z - PAD_M).max(floor_z);
-        let z_hi = v.max_z + PAD_M;
-        if !v.start.iter().all(|x| x.is_finite())
-            || !r.is_finite()
-            || !z_lo.is_finite()
-            || !z_hi.is_finite()
-            || z_lo > z_hi
-        {
-            continue;
-        }
-        let b = (
-            [v.start[0] - r, v.start[1] - r, z_lo],
-            [v.start[0] + r, v.start[1] + r, z_hi],
-        );
-        filter_boxes.push(b);
-        clear_boxes.push(b);
-    }
-
-    (filter_boxes, clear_boxes)
-}
-
-fn filter_static_points(xyzh: &[f32], boxes: &[Box3], ground_z: f64, out: &mut Vec<f32>) {
-    let floor_z = ground_z + 0.10;
-    out.clear();
-    out.reserve(xyzh.len());
-    for pt in xyzh.chunks_exact(4) {
-        let (x, y, z) = (pt[0] as f64, pt[1] as f64, pt[2] as f64);
-        let inside = z >= floor_z
-            && boxes.iter().any(|(mn, mx)| {
-                x >= mn[0] && x <= mx[0] && y >= mn[1] && y <= mx[1] && z >= mn[2] && z <= mx[2]
-            });
-        if !inside {
-            out.extend_from_slice(pt);
-        }
-    }
-}
-
-impl ObstacleScene3D {
-    pub fn new(cfg: &NavdConfig) -> Self {
-        let res = cfg.obstacle_voxel_size_m.clamp(0.04, 0.20);
-        let span_xy = ((11.0 / res).round() as usize).clamp(64, 220);
-        let span_z = ((3.0 / res).round() as usize).clamp(32, 60);
-        let lm_cfg = LocalMapConfig {
-            resolution_m: res,
-            size_x: span_xy,
-            size_y: span_xy,
-            size_z: span_z,
-            max_ray_range_m: cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 10.0),
-            min_range_m: 0.20,
-            inflation_radius_m: cfg
-                .live_obstacle_inflation_radius_m
-                .max(cfg.collision_cylinder_radius_m)
-                .clamp(0.05, 1.5),
-            inflate_z_min_m: -cfg.collision_clearance_above_m.max(0.25),
-            inflate_z_max_m: cfg.collision_clearance_below_m.max(0.05),
-            roll_slide_m: (res * 2.0).max(0.15),
-        };
-        let local_map = LocalObstacleMap::new(lm_cfg)
-            .unwrap_or_else(|| LocalObstacleMap::new(LocalMapConfig::default()).unwrap());
-        let mut motion_cfg = LtMotionLayerConfig::default();
-        motion_cfg.voxel_size_m = res.clamp(0.06, 0.15);
-        motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
-        let motion_layer = MotionLayer::new(motion_cfg);
-        let mut dyn_astar = DynAStar::new();
-        dyn_astar.init_pool(search_pool_size(res));
-        Self {
-            local_map,
-            motion_layer,
-            predictions: Vec::new(),
-            last_motion_stamp_s: -1.0,
-            last_prediction_mono_s: -10.0,
-            dynamic_cluster_count: 0,
-            inflated_bits: Arc::new(Vec::new()),
-            measured_bits: Arc::new(Vec::new()),
-            cached_grid: None,
-            dyn_astar,
-            last_map_gen: u64::MAX,
-            last_geofence_rev: u64::MAX,
-            initialized: false,
-            last_cloud_at_s: 0.0,
-            cloud_count: 0,
-            scratch_xyzh: Vec::new(),
-            scratch_static_xyzh: Vec::new(),
-            check_obstacle: cfg.check_obstacle,
-            sensor_offset_x_m: cfg.sensor_offset_x_m,
-            sensor_offset_y_m: cfg.sensor_offset_y_m,
-            sensor_offset_z_m: cfg.sensor_offset_z_m,
-            cylinder_radius_m: cfg.collision_cylinder_radius_m,
-            cylinder_offset_m: cfg.collision_cylinder_offset_m,
-            clearance_below_m: cfg.collision_clearance_below_m,
-            clearance_above_m: cfg.collision_clearance_above_m,
-            support_height_m: cfg
-                .octo_options
-                .support_height_m
-                .max(cfg.collision_clearance_below_m + 0.18),
-            heading_align_rad: cfg.heading_align_enter_rad,
-            max_yaw_rate_rad_s: cfg.max_yaw_rate_rad_s,
-        }
-    }
-
-    pub fn ensure_initialized(&mut self, robot_pos: [f64; 3]) {
-        if !self.initialized {
-            self.local_map.update(robot_pos, &[]);
-            self.initialized = true;
-            self.last_map_gen = u64::MAX;
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.local_map.clear();
-        self.motion_layer.clear();
-        self.predictions.clear();
-        self.last_motion_stamp_s = -1.0;
-        self.last_prediction_mono_s = -10.0;
-        self.dynamic_cluster_count = 0;
-        Arc::make_mut(&mut self.inflated_bits).clear();
-        Arc::make_mut(&mut self.measured_bits).clear();
-        self.last_cloud_at_s = 0.0;
-        self.initialized = false;
-        self.cached_grid = None;
-        self.last_map_gen = u64::MAX;
-    }
-
-    pub fn ingest_cloud(
-        &mut self,
-        sensor_origin: [f64; 3],
-        cloud: &msg::PointCloud2,
-        now_s: f64,
-        mono_s: f64,
-    ) {
-        self.ingest_cloud_transformed(sensor_origin, cloud, None, None, now_s, mono_s);
-    }
-
-    pub fn ingest_cloud_transformed(
-        &mut self,
-        sensor_origin: [f64; 3],
-        cloud: &msg::PointCloud2,
-        map_body: Option<&RigidTransform>,
-        map_odom: Option<&RigidTransform>,
-        now_s: f64,
-        mono_s: f64,
-    ) {
-        let Some((ox, oy, oz)) = cloud_xyz_offsets(cloud) else {
-            return;
-        };
-        let step = cloud.point_step as usize;
-        if step < 12 || cloud.data.is_empty() {
-            return;
-        }
-        let (tf, add_sensor_offset): (Option<&RigidTransform>, bool) =
-            match cloud.header.frame_id.as_str() {
-                "map" | "" => (None, false),
-                "odom" => match map_odom {
-                    Some(t) => (Some(t), false),
-                    None => return,
-                },
-                "body" | "base_link" | "base" => match map_body {
-                    Some(t) => (Some(t), false),
-                    None => return,
-                },
-                "lidar_link" => match map_body {
-                    Some(t) => (Some(t), true),
-                    None => return,
-                },
-                _ => return,
-            };
-        let n_pts = cloud.data.len() / step;
-        // Derive floor elevation from base Z minus support height when body pose is known;
-        // fallback preserves unit tests passing sensor_origin directly above z = 0.
-        let ground_z = map_body
-            .map(|t| t.tz - self.support_height_m)
-            .unwrap_or(sensor_origin[2] - self.sensor_offset_z_m) as f32;
-        let body_from_map = map_body.map(RigidTransform::inverse);
-        self.scratch_xyzh.clear();
-        self.scratch_xyzh.reserve(n_pts * 4);
-        for i in 0..n_pts {
-            let base = i * step;
-            let x = read_f32_le(&cloud.data, base + ox);
-            let y = read_f32_le(&cloud.data, base + oy);
-            let z = read_f32_le(&cloud.data, base + oz);
-            if x.is_finite() && y.is_finite() && z.is_finite() {
-                let (wx, wy, wz) = if let Some(t) = tf {
-                    let pt = if add_sensor_offset {
-                        [
-                            x as f64 + self.sensor_offset_x_m,
-                            y as f64 + self.sensor_offset_y_m,
-                            z as f64 + self.sensor_offset_z_m,
-                        ]
-                    } else {
-                        [x as f64, y as f64, z as f64]
-                    };
-                    let mp = t.transform_point(pt);
-                    (mp[0] as f32, mp[1] as f32, mp[2] as f32)
-                } else {
-                    (x, y, z)
-                };
-                if let (Some(t), Some(inv)) = (map_body, body_from_map.as_ref()) {
-                    let dx = (wx as f64) - t.tx;
-                    let dy = (wy as f64) - t.ty;
-                    if dx.abs() <= 0.40 && dy.abs() <= 0.40 {
-                        let bp = inv.transform_point([wx as f64, wy as f64, wz as f64]);
-                        // Nose-mounted LiDAR rays can graze swinging legs/wheels under the chassis core
-                        // beyond min_range_m; keep bounds strictly inside external wall contact (>= 0.42 m).
-                        if bp[0].abs() <= 0.28
-                            && bp[1].abs() <= 0.20
-                            && bp[2] >= -0.40
-                            && bp[2] <= 0.12
-                        {
-                            continue;
-                        }
-                    }
-                }
-                self.scratch_xyzh.push(wx);
-                self.scratch_xyzh.push(wy);
-                self.scratch_xyzh.push(wz);
-                self.scratch_xyzh.push((wz - ground_z).max(0.0));
-            }
-        }
-        // Feed the full unfiltered 3D scan into MotionLayer first so confirmed moving
-        // obstacles are separated into dynamic predictions before updating the static map
-        // (matching the upstream SCAN separation contract in UPSTREAM.md).
-        let hdr_stamp = (cloud.header.stamp.sec as f64) + (cloud.header.stamp.nanosec as f64) * 1e-9;
-        let mut motion_stamp = if hdr_stamp.is_finite() && hdr_stamp > 0.0 {
-            hdr_stamp
-        } else {
-            mono_s
-        };
-        if self.last_motion_stamp_s >= 0.0 && motion_stamp <= self.last_motion_stamp_s {
-            motion_stamp = self.last_motion_stamp_s + 1e-3;
-        }
-        self.last_motion_stamp_s = motion_stamp;
-        let origin = LtSensorOrigin {
-            x: sensor_origin[0],
-            y: sensor_origin[1],
-            z: sensor_origin[2],
-            valid: 1,
-        };
-        self.motion_layer
-            .update_from_scan(origin, &self.scratch_xyzh, motion_stamp, None);
-        let vol_count = self.motion_layer.prepare_predicted_volumes(motion_stamp);
-        self.dynamic_cluster_count = self.motion_layer.dynamic_clusters().len();
-        self.predictions.clear();
-        if vol_count > 0 {
-            self.predictions.reserve(vol_count);
-            for v in self.motion_layer.predicted_volumes() {
-                self.predictions.push(LtScanPrediction {
-                    start_x: v.start[0],
-                    start_y: v.start[1],
-                    end_x: v.end[0],
-                    end_y: v.end[1],
-                    radius: v.radius + self.cylinder_radius_m,
-                    min_z: v.min_z - self.clearance_above_m,
-                    max_z: v.max_z + self.clearance_below_m,
-                });
-            }
-        }
-        self.last_prediction_mono_s = mono_s;
-
-        // Clear vacated and current dynamic footprints before updating static occupancy;
-        // if no dynamic obstacles are confirmed, pass the full scan (fail-closed).
-        let (filter_boxes, clear_boxes) = collect_dynamic_boxes(&self.motion_layer, ground_z as f64);
-        if clear_boxes.is_empty() {
-            self.local_map.update(sensor_origin, &self.scratch_xyzh);
-        } else {
-            for (bmin, bmax) in clear_boxes {
-                let _ = self.local_map.clear_occupied_box(bmin, bmax);
-            }
-            filter_static_points(
-                &self.scratch_xyzh,
-                &filter_boxes,
-                ground_z as f64,
-                &mut self.scratch_static_xyzh,
-            );
-            self.local_map.update(sensor_origin, &self.scratch_static_xyzh);
-        }
-
-        self.initialized = true;
-        self.last_cloud_at_s = now_s;
-        self.cloud_count += 1;
-    }
-
-    pub fn dynamic_cluster_count(&self) -> usize {
-        self.dynamic_cluster_count
-    }
-
-    pub fn predicted_volume_count(&self) -> usize {
-        self.predictions.len()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_scan_spline(
-        &mut self,
-        planner: &mut ScanLocalPlanner,
-        pos: [f64; 3],
-        yaw: f64,
-        measured_body_vel: LtNavTwist,
-        reference_path: &[[f64; 3]],
-        goal_xyz: [f64; 3],
-        goal_yaw: Option<f64>,
-        align_terminal_yaw: bool,
-        acceptance_radius_m: f64,
-        height_tolerance_m: f64,
-        max_vel: f64,
-        max_acc: f64,
-        now_s: f64,
-        geofence: &GeofenceStore,
-    ) -> ScanPlanOutcome {
-        // Planning uses static/measured 3D occupancy only (no dynamic predictions).
-        self.refresh_grid(pos, yaw, geofence, true, false, now_s);
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
-        let Some(grid_ref) = self.cached_grid.as_ref() else {
-            return ScanPlanOutcome::Blocked("grid_unavailable");
-        };
-        let view = grid_ref.view(bits);
-        planner.plan_segment(
-            pos,
-            yaw,
-            measured_body_vel,
-            reference_path,
-            goal_xyz,
-            goal_yaw,
-            align_terminal_yaw,
-            acceptance_radius_m,
-            height_tolerance_m,
-            max_vel,
-            max_acc,
-            now_s,
-            &view,
-            &mut self.dyn_astar,
-        )
-    }
-
-    pub fn snapshot_scan_grid(
-        &mut self,
-        pos: [f64; 3],
-        yaw: f64,
-        geofence: &GeofenceStore,
-        now_s: f64,
-    ) -> ScanGridSnapshot {
-        self.refresh_grid(pos, yaw, geofence, true, false, now_s);
-        let meta = self.local_map.meta();
-        ScanGridSnapshot {
-            check_obstacle: self.check_obstacle,
-            resolution_m: meta.resolution_m,
-            size_x: meta.size_x,
-            size_y: meta.size_y,
-            size_z: meta.size_z,
-            min_xyz: meta.min_xyz,
-            max_xyz: meta.max_xyz,
-            cylinder_offset_m: self.cylinder_offset_m,
-            cylinder_radius_m: self.cylinder_radius_m,
-            clearance_below_m: self.clearance_below_m,
-            clearance_above_m: self.clearance_above_m,
-            heading_align_rad: self.heading_align_rad,
-            max_yaw_rate_rad_s: self.max_yaw_rate_rad_s,
-            robot_pos: pos,
-            robot_yaw: yaw,
-            no_go_boxes: geofence.scan_no_go_boxes(),
-            inflated_bits: Arc::clone(&self.inflated_bits),
-            measured_bits: Arc::clone(&self.measured_bits),
-        }
-    }
-
-    pub fn check_scan_spline_collision(
-        &mut self,
-        planner: &mut ScanLocalPlanner,
-        pos: [f64; 3],
-        yaw: f64,
-        now_s: f64,
-        geofence: &GeofenceStore,
-    ) -> Option<f64> {
-        if !self.check_obstacle || !planner.has_trajectory() {
-            return None;
-        }
-        self.refresh_grid(pos, yaw, geofence, true, false, now_s);
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
-        let grid_ref = self.cached_grid.as_ref()?;
-        planner.check_active_collision(&grid_ref.view(bits), pos, now_s)
-    }
-
-    pub fn occupied_cells(&self) -> usize {
-        self.local_map.meta().occupied_cells
-    }
-
-    /// Sample up to `max_points` occupied 3D voxel centers nearest `sensor_origin` for status/video debug.
-    pub fn sample_debug_obstacle_points(
-        &self,
-        sensor_origin: [f64; 3],
-        max_points: usize,
-    ) -> Vec<[f32; 4]> {
-        if max_points == 0 {
-            return Vec::new();
-        }
-        let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;
-        let ox = sensor_origin[0] as f32;
-        let oy = sensor_origin[1] as f32;
-        let mut pts: Vec<([f32; 4], f32)> = Vec::with_capacity(self.local_map.hit_bounds_count());
-        self.local_map.for_each_hit_bounds(|b| {
-            let cx = 0.5 * (b[0] + b[3]);
-            let cy = 0.5 * (b[1] + b[4]);
-            let cz = 0.5 * (b[2] + b[5]);
-            if cx.is_finite() && cy.is_finite() && cz.is_finite() {
-                let dx = cx - ox;
-                let dy = cy - oy;
-                pts.push(([cx, cy, cz, (cz - ground_z).max(0.0)], dx * dx + dy * dy));
-            }
-        });
-        if pts.len() > max_points {
-            pts.select_nth_unstable_by(max_points, |a, b| a.1.total_cmp(&b.1));
-            pts.truncate(max_points);
-        }
-        pts.into_iter().map(|(p, _)| p).collect()
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.local_map.meta().generation
-    }
-
-    pub fn voxel_resolution(&self) -> f64 {
-        self.local_map.meta().resolution_m
-    }
-
-    pub fn with_grid_view<R>(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        geofence: &GeofenceStore,
-        allow_boundary_departure: bool,
-        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
-    ) -> R {
-        self.refresh_grid(robot_pos, robot_yaw, geofence, allow_boundary_departure, false, 0.0);
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
-        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
-        f(view)
-    }
-
-    /// Return whether the upcoming polyline span (within `lookahead_m`) collides in live 3D voxels.
-    pub fn path_segment_blocked(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        waypoints: &[[f64; 3]],
-        cursor: usize,
-        lookahead_m: f64,
-        geofence: &GeofenceStore,
-    ) -> bool {
-        if !self.check_obstacle || waypoints.is_empty() || cursor >= waypoints.len() {
-            return false;
-        }
-        self.with_grid_view(robot_pos, robot_yaw, geofence, false, |view| {
-            let Some(g) = view else {
-                return false;
-            };
-            let mut prev = robot_pos;
-            let mut accum = 0.0;
-            for &wp in &waypoints[cursor..] {
-                let seg = (wp[0] - prev[0]).hypot(wp[1] - prev[1]);
-                if seg > 1e-4 {
-                    let yaw = (wp[1] - prev[1]).atan2(wp[0] - prev[0]);
-                    let end = if accum + seg > lookahead_m {
-                        let frac = ((lookahead_m - accum) / seg).clamp(0.0, 1.0);
-                        [
-                            prev[0] + frac * (wp[0] - prev[0]),
-                            prev[1] + frac * (wp[1] - prev[1]),
-                            prev[2] + frac * (wp[2] - prev[2]),
-                        ]
-                    } else {
-                        wp
-                    };
-                    if g.inflate_occupancy_segment(prev, yaw, end, yaw) != 0 {
-                        return true;
-                    }
-                    accum += seg;
-                    if accum >= lookahead_m {
-                        break;
-                    }
-                }
-                prev = wp;
-            }
-            false
-        })
-    }
-
-    /// Compute a 3D collision-free local detour via `DynAStar` over the live `ScanGridView`.
-    pub fn plan_local_detour(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        target: [f64; 3],
-        geofence: &GeofenceStore,
-    ) -> Option<Vec<[f64; 3]>> {
-        let dist = (target[0] - robot_pos[0]).hypot(target[1] - robot_pos[1]);
-        if !dist.is_finite() || dist < 0.25 {
-            return None;
-        }
-        self.refresh_grid(robot_pos, robot_yaw, geofence, true, false, 0.0);
-        let step_size = (self.local_map.meta().resolution_m * 2.0).max(0.10);
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
-        let grid_ref = self.cached_grid.as_ref()?;
-        let status = self.dyn_astar.search_with_grid(
-            step_size,
-            robot_pos,
-            target,
-            grid_ref.view(bits),
-            None,
-        );
-        if status != LT_SCAN_ASTAR_SUCCESS {
-            return None;
-        }
-        let raw = self.dyn_astar.path();
-        if raw.len() < 2 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(raw.len().min(64));
-        out.push(robot_pos);
-        let mut last = robot_pos;
-        for &pt in raw.iter().skip(1) {
-            if (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25 {
-                out.push(pt);
-                last = pt;
-            }
-        }
-        if out
-            .last()
-            .is_none_or(|p| (p[0] - target[0]).hypot(p[1] - target[1]) > 0.08)
-        {
-            out.push(target);
-        }
-        Some(out)
-    }
-
-    fn refresh_grid(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        geofence: &GeofenceStore,
-        allow_boundary_departure: bool,
-        include_predictions: bool,
-        mono_s: f64,
-    ) {
-        self.ensure_initialized(robot_pos);
-        let meta = self.local_map.meta();
-        let gf_rev = geofence.revision();
-        let pred_age = if include_predictions && !self.predictions.is_empty() {
-            (mono_s - self.last_prediction_mono_s).max(0.0)
-        } else {
-            0.0
-        };
-        let pred_horizon = if include_predictions
-            && !self.predictions.is_empty()
-            && pred_age <= DYNAMIC_PREDICTION_HORIZON_S
-        {
-            DYNAMIC_PREDICTION_HORIZON_S
-        } else {
-            0.0
-        };
-        let active_preds: &[LtScanPrediction] = if pred_horizon > 0.0 {
-            &self.predictions
-        } else {
-            &[]
-        };
-
-        if self.cached_grid.is_some()
-            && self.last_map_gen == meta.generation
-            && self.last_geofence_rev == gf_rev
-        {
-            if let Some(grid) = self.cached_grid.as_mut() {
-                grid.update_dynamic_state(
-                    robot_pos,
-                    robot_yaw,
-                    allow_boundary_departure,
-                    pred_age,
-                    pred_horizon,
-                    active_preds,
-                );
-            }
-            return;
-        }
-
-        let inf = Arc::make_mut(&mut self.inflated_bits);
-        let meas = Arc::make_mut(&mut self.measured_bits);
-        inf.resize(meta.bitmap_bytes, 0);
-        meas.resize(meta.bitmap_bytes, 0);
-        self.local_map.pack_inflated(inf);
-        self.local_map.pack_measured(meas);
-
-        let scan_cfg = ScanGridSnapshot::make_grid_cfg(
-            self.check_obstacle,
-            allow_boundary_departure,
-            meta.resolution_m,
-            self.cylinder_offset_m,
-            self.cylinder_radius_m,
-            self.clearance_below_m,
-            self.clearance_above_m,
-            self.heading_align_rad,
-            self.max_yaw_rate_rad_s,
-            robot_pos,
-            robot_yaw,
-            pred_age,
-            pred_horizon,
-            meta.size_x,
-            meta.size_y,
-            meta.size_z,
-            meta.min_xyz,
-            meta.max_xyz,
-        );
-        let grid = ScanGrid::from_parts(
-            &scan_cfg,
-            Vec::new(),
-            geofence.scan_no_go_boxes(),
-            active_preds.to_vec(),
-            None,
-            None,
-        );
-        self.cached_grid = Some(grid);
-        self.last_map_gen = meta.generation;
-        self.last_geofence_rev = gf_rev;
-    }
-
-    pub fn evaluate_safety(
-        &mut self,
-        input: &LtNavFinalEvalInput,
-        geofence: &GeofenceStore,
-        enforce_autonomy_braking: bool,
-        mono_s: f64,
-    ) -> LtNavCmdSafetyDecision {
-        // Dynamic obstacle predictions belong to final braking/safety evaluation (scan/README.md).
-        self.refresh_grid(
-            input.pose_pos,
-            input.pose_yaw,
-            geofence,
-            input.recovery_escaping != 0,
-            true,
-            mono_s,
-        );
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
-        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
-        let mut decision = evaluate_final_safety_with_grid(input, view.as_ref());
-
-        // In autonomy mode, also apply 3D SCAN braking against live obstacles / geofences,
-        // including measured-velocity braking momentum when moving toward an obstacle.
-        if enforce_autonomy_braking
-            && decision.stopped == 0
-            && input.has_pose != 0
-            && (self.check_obstacle || geofence.has_enabled_zones())
-        {
-            if let Some(g) = view.as_ref() {
-                let tick_dt = if input.params.tick_hz > 0.0 {
-                    1.0 / input.params.tick_hz
-                } else {
-                    0.05
-                };
-                let reaction = input.params.teleop_cmd_max_age_s.max(tick_dt);
-                let decel = input
-                    .params
-                    .smoother_x_decel
-                    .min(input.params.smoother_y_decel)
-                    .max(0.5);
-                let yaw_decel = input.yaw_decel.max(1.0);
-                let measured_blocked = input.measured_velocity_valid != 0
-                    && linear_speed(input.measured) > 1e-3
-                    && g.braking_occupancy(
-                        input.pose_pos,
-                        input.pose_yaw,
-                        input.measured.vx,
-                        input.measured.vy,
-                        input.measured.wz,
-                        reaction,
-                        decel,
-                        yaw_decel,
-                    ) != 0;
-                if measured_blocked {
-                    apply_braking_scale(&mut decision, true, 0.0);
-                } else if linear_speed(decision.cmd) > 1e-6 {
-                    let scale = g.braking_scale(
-                        input.pose_pos,
-                        input.pose_yaw,
-                        decision.cmd.vx,
-                        decision.cmd.vy,
-                        decision.cmd.wz,
-                        reaction,
-                        decel,
-                        yaw_decel,
-                    );
-                    if scale < 1.0 {
-                        let min_lin = input.base_safety.min_motion_speed_mps.max(0.03);
-                        let scaled_linear = linear_speed(decision.cmd) * scale;
-                        if scale <= 0.0 || scaled_linear < min_lin {
-                            if decision.cmd.wz.abs() > 0.05 {
-                                let turn_scale = g.braking_scale(
-                                    input.pose_pos,
-                                    input.pose_yaw,
-                                    0.0,
-                                    0.0,
-                                    decision.cmd.wz,
-                                    reaction,
-                                    decel,
-                                    yaw_decel,
-                                );
-                                if turn_scale > 0.0 {
-                                    decision.cmd.vx = 0.0;
-                                    decision.cmd.vy = 0.0;
-                                    decision.cmd.wz *= turn_scale;
-                                    decision.stopped = 0;
-                                    decision.slowed = 1;
-                                    decision.limited = 1;
-                                    decision.reason_code = LT_SAFETY_REASON_CMD_LIMITED;
-                                } else {
-                                    apply_braking_scale(&mut decision, false, 0.0);
-                                }
-                            } else {
-                                apply_braking_scale(&mut decision, false, 0.0);
-                            }
-                        } else {
-                            apply_braking_scale(&mut decision, false, scale);
-                        }
-                    }
-                }
-            }
-        }
-        decision
-    }
-}
-
-fn cloud_xyz_offsets(cloud: &msg::PointCloud2) -> Option<(usize, usize, usize)> {
-    let mut ox = None;
-    let mut oy = None;
-    let mut oz = None;
-    for f in &cloud.fields {
-        match f.name.as_str() {
-            "x" => ox = Some(f.offset as usize),
-            "y" => oy = Some(f.offset as usize),
-            "z" => oz = Some(f.offset as usize),
-            _ => {}
-        }
-    }
-    Some((ox?, oy?, oz?))
-}
-
-#[inline]
-fn read_f32_le(data: &[u8], off: usize) -> f32 {
-    if off + 4 > data.len() {
-        return f32::NAN;
-    }
-    f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-}
-
-// ============================================================================
-// Async 3D MLS Global Planner Worker
-// ============================================================================
-
-pub enum PlanWorkerJob {
-    Prewarm {
-        request_id: String,
-        map_path: PathBuf,
-        identity: MlsMapIdentity,
-        options: LtMlsPlannerConfig,
-    },
-    PlanGoal {
-        goal_epoch: u64,
-        task_id: String,
-        request_id: String,
-        map_path: PathBuf,
-        identity: MlsMapIdentity,
-        start: LtMlsPose,
-        goal: LtMlsPose,
-        options: LtMlsPlannerConfig,
-        no_go: Vec<LtMlsMetricRegion>,
-        temporary_overlay: TemporaryOverlay,
-        cancel: Arc<AtomicBool>,
-    },
-    PlanQuery {
-        request_id: String,
-        map_path: PathBuf,
-        identity: MlsMapIdentity,
-        start: LtMlsPose,
-        goal: LtMlsPose,
-        options: LtMlsPlannerConfig,
-        no_go: Vec<LtMlsMetricRegion>,
-    },
-    Shutdown,
-}
-
-pub enum PlanWorkerReply {
-    Prewarmed {
-        request_id: String,
-        ok: bool,
-        reason: String,
-    },
-    GoalPlanned {
-        goal_epoch: u64,
-        task_id: String,
-        request_id: String,
-        result: Result<MlsPlanResult, String>,
-    },
-    QueryPlanned {
-        request_id: String,
-        start: [f64; 3],
-        goal: [f64; 3],
-        result: Result<MlsPlanResult, String>,
-    },
-}
-
-pub struct GlobalPlanWorker {
-    tx: Sender<PlanWorkerJob>,
-    rx: Receiver<PlanWorkerReply>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl GlobalPlanWorker {
-    pub fn spawn(cache_dir: Option<PathBuf>) -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<PlanWorkerJob>();
-        let (rep_tx, rep_rx) = mpsc::channel::<PlanWorkerReply>();
-        let join = thread::spawn(move || {
-            let fixed_cache_dir = cache_dir.clone();
-            let session = PlannerSession::new(cache_dir);
-            let sync_cache_dir = |map_path: &Path| {
-                if fixed_cache_dir.is_none() {
-                    session.set_cache_dir(map_path.parent().map(|p| p.join(".nav")));
-                }
-            };
-            while let Ok(job) = job_rx.recv() {
-                match job {
-                    PlanWorkerJob::Prewarm {
-                        request_id,
-                        map_path,
-                        identity,
-                        options,
-                    } => {
-                        sync_cache_dir(&map_path);
-                        let res = session.prepare(&map_path, &identity, &options, || false);
-                        let (ok, reason) = match res {
-                            Ok(true) => (true, "prewarmed".to_owned()),
-                            Ok(false) => (false, "cancelled".to_owned()),
-                            Err(e) => (false, e.0),
-                        };
-                        let _ = rep_tx.send(PlanWorkerReply::Prewarmed {
-                            request_id,
-                            ok,
-                            reason,
-                        });
-                    }
-                    PlanWorkerJob::PlanGoal {
-                        goal_epoch,
-                        task_id,
-                        request_id,
-                        map_path,
-                        identity,
-                        start,
-                        goal,
-                        options,
-                        no_go,
-                        temporary_overlay,
-                        cancel,
-                    } => {
-                        sync_cache_dir(&map_path);
-                        let req = MlsPlanRequest {
-                            start,
-                            goal,
-                            options,
-                            temporary_overlay,
-                        };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || {
-                                cancel.load(AtomicOrdering::Relaxed)
-                            })
-                            .map_err(|e| e.0);
-                        let _ = rep_tx.send(PlanWorkerReply::GoalPlanned {
-                            goal_epoch,
-                            task_id,
-                            request_id,
-                            result,
-                        });
-                    }
-                    PlanWorkerJob::PlanQuery {
-                        request_id,
-                        map_path,
-                        identity,
-                        start,
-                        goal,
-                        options,
-                        no_go,
-                    } => {
-                        sync_cache_dir(&map_path);
-                        let req = MlsPlanRequest {
-                            start,
-                            goal,
-                            options,
-                            temporary_overlay: TemporaryOverlay::default(),
-                        };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || false)
-                            .map_err(|e| e.0);
-                        let _ = rep_tx.send(PlanWorkerReply::QueryPlanned {
-                            request_id,
-                            start: [start.point.x, start.point.y, start.point.z],
-                            goal: [goal.point.x, goal.point.y, goal.point.z],
-                            result,
-                        });
-                    }
-                    PlanWorkerJob::Shutdown => break,
-                }
-            }
-        });
-        Self {
-            tx: job_tx,
-            rx: rep_rx,
-            join: Some(join),
-        }
-    }
-
-    pub fn submit(&self, job: PlanWorkerJob) -> Result<(), String> {
-        self.tx
-            .send(job)
-            .map_err(|_| "planner worker disconnected".to_owned())
-    }
-
-    pub fn try_recv(&self) -> Option<PlanWorkerReply> {
-        self.rx.try_recv().ok()
-    }
-}
-
-impl Drop for GlobalPlanWorker {
-    fn drop(&mut self) {
-        let _ = self.tx.send(PlanWorkerJob::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
     }
 }
 
@@ -2711,12 +1671,7 @@ pub fn normalize_angle(mut a: f64) -> f64 {
     a
 }
 
-#[inline]
-pub fn yaw_from_quat(q: &msg::Quaternion) -> f64 {
-    let siny = 2.0 * (q.w * q.z + q.x * q.y);
-    let cosy = q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z;
-    siny.atan2(cosy)
-}
+pub use lingtu_nav_client::client::{now_boottime_ns, read_host_boot_id, yaw_from_quat};
 
 #[inline]
 pub fn twist_to_msg(t: LtNavTwist) -> msg::Twist {
@@ -2869,80 +1824,6 @@ pub fn mls_pose(pos: [f64; 3], yaw: f64) -> LtMlsPose {
 // Host Boot Identity, Monotonic Boottime, Stop Evidence, Localization Gate
 // ============================================================================
 
-/// Read the OS host boot id matching `lingtu-driver` (`LINGTU_HOST_BOOT_ID`
-/// override, then Linux `/proc/sys/kernel/random/boot_id`, with safe fallback).
-pub fn read_host_boot_id(fallback_hint: Option<&str>) -> String {
-    let pid_mix = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let fallback_host = format!("{:016x}{:016x}", pid_mix, now_unix_ns());
-    env::var("LINGTU_HOST_BOOT_ID")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            fallback_hint
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or(fallback_host)
-}
-
-/// Host monotonic boot clock in nanoseconds, matching `CLOCK_BOOTTIME` (Linux)
-/// and `QueryPerformanceCounter` (Windows) used by `lingtu-driver` and sim bridge.
-#[cfg(windows)]
-pub fn now_boottime_ns() -> u64 {
-    extern "system" {
-        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
-    }
-    let mut counter: i64 = 0;
-    let mut freq: i64 = 0;
-    unsafe {
-        if QueryPerformanceCounter(&mut counter) != 0
-            && QueryPerformanceFrequency(&mut freq) != 0
-            && counter > 0
-            && freq > 0
-        {
-            let ticks = counter as u64;
-            let tps = freq as u64;
-            let secs = ticks / tps;
-            let rem = ticks % tps;
-            return secs
-                .saturating_mul(1_000_000_000)
-                .saturating_add(((rem as u128) * 1_000_000_000 / (tps as u128)) as u64);
-        }
-    }
-    now_unix_ns()
-}
-
-#[cfg(target_os = "linux")]
-pub fn now_boottime_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe {
-        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0
-        {
-            return (ts.tv_sec as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec as u64);
-        }
-    }
-    now_unix_ns()
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn now_boottime_ns() -> u64 {
-    now_unix_ns()
-}
-
 /// Return true when a `map -> odom` transform update represents a relocalization
 /// or rebase jump discontinuity large enough to invalidate cached local voxels/buffers.
 pub fn is_tf_jump(prev: &RigidTransform, next: &RigidTransform) -> bool {
@@ -2957,747 +1838,3 @@ pub fn is_tf_jump(prev: &RigidTransform, next: &RigidTransform) -> bool {
     !trans.is_finite() || !rot.is_finite() || trans >= 0.25 || rot >= 0.15
 }
 
-/// Freshness- and sequence-correlated motion stop confirmation evidence.
-/// Defaults fail-closed (`driver_zero_output = false`) until a fresh driver
-/// confirmation arrives after a zero-velocity command is published.
-#[derive(Clone, Debug, Default)]
-pub struct StopEvidence {
-    pub driver_seen: bool,
-    pub driver_zero_output: bool,
-    pub driver_ready: bool,
-    pub driver_connected: bool,
-    pub driver_motors_enabled: bool,
-    pub driver_state_at_s: f64,
-    pub driver_accepted_seq: u64,
-    pub driver_sample_count: u64,
-    pub zero_cmd_published: bool,
-    pub zero_cmd_driver_count: u64,
-    pub last_nonzero_driver_seq: Option<u64>,
-}
-
-impl StopEvidence {
-    pub fn on_driver_state(&mut self, ds: &msg::DriverControlState, mono_s: f64) {
-        self.driver_seen = true;
-        self.driver_state_at_s = mono_s;
-        self.driver_sample_count = self.driver_sample_count.saturating_add(1);
-        self.driver_zero_output = ds.zero_output;
-        self.driver_ready = ds.ready;
-        self.driver_connected = ds.connected;
-        self.driver_motors_enabled = ds.motors_enabled;
-        self.driver_accepted_seq = ds.accepted_sequence;
-        if !ds.zero_output && ds.accepted_sequence > 0 {
-            self.last_nonzero_driver_seq = Some(ds.accepted_sequence);
-        } else if ds.zero_output
-            && self.zero_cmd_published
-            && self.driver_sample_count > self.zero_cmd_driver_count
-            && self
-                .last_nonzero_driver_seq
-                .is_none_or(|nz| ds.accepted_sequence == 0 || ds.accepted_sequence > nz)
-        {
-            self.last_nonzero_driver_seq = None;
-        }
-    }
-
-    pub fn on_stop_requested(&mut self) {
-        self.zero_cmd_published = false;
-        self.zero_cmd_driver_count = self.driver_sample_count;
-    }
-
-    pub fn on_cmd_published(&mut self, zero: bool) {
-        if !zero {
-            self.zero_cmd_published = false;
-            self.zero_cmd_driver_count = self.driver_sample_count;
-        } else if !self.zero_cmd_published {
-            self.zero_cmd_published = true;
-            self.zero_cmd_driver_count = self.driver_sample_count;
-        }
-    }
-
-    pub fn driver_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
-        self.driver_seen && (mono_s - self.driver_state_at_s) <= max_age_s.max(0.05)
-    }
-
-    /// Returns `(state, reason, confirmed_driver_zero)`.
-    pub fn evaluate(
-        &self,
-        zero_output: bool,
-        publish_cmd_vel: bool,
-        mono_s: f64,
-        max_age_s: f64,
-    ) -> (&'static str, &'static str, bool) {
-        if !zero_output {
-            return ("NOT_REQUESTED", "nonzero_output_published", false);
-        }
-        if !self.driver_seen {
-            return ("PENDING", "driver_control_missing", false);
-        }
-        if !self.driver_fresh(mono_s, max_age_s) {
-            return ("UNCONFIRMED", "driver_control_stale", false);
-        }
-        if !self.driver_zero_output {
-            return ("PENDING", "driver_nonzero_output", false);
-        }
-        if publish_cmd_vel {
-            if !self.zero_cmd_published {
-                return ("PENDING", "awaiting_zero_output_publish", false);
-            }
-            if self.driver_sample_count <= self.zero_cmd_driver_count {
-                return ("PENDING", "awaiting_driver_zero_confirmation", false);
-            }
-            if let Some(nz_seq) = self.last_nonzero_driver_seq {
-                if self.driver_accepted_seq > 0 && self.driver_accepted_seq <= nz_seq {
-                    return ("PENDING", "awaiting_driver_sequence_advance", false);
-                }
-            }
-        }
-        ("CONFIRMED", "stop_confirmed", true)
-    }
-}
-
-/// Bounded TTL cache for idempotent `request_id` deduplication in `navd`.
-pub struct RequestIdCache<T> {
-    max_entries: usize,
-    ttl_s: f64,
-    order: VecDeque<String>,
-    entries: HashMap<String, (f64, T)>,
-}
-
-impl<T> RequestIdCache<T> {
-    pub fn new(max_entries: usize, ttl_s: f64) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            ttl_s: ttl_s.max(1.0),
-            order: VecDeque::with_capacity(max_entries.max(1)),
-            entries: HashMap::with_capacity(max_entries.max(1)),
-        }
-    }
-
-    fn prune(&mut self, mono_s: f64) {
-        while let Some(front) = self.order.front() {
-            let expired = self
-                .entries
-                .get(front)
-                .is_none_or(|(ts, _)| mono_s - *ts > self.ttl_s);
-            if expired {
-                if let Some(k) = self.order.pop_front() {
-                    self.entries.remove(&k);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn get(&mut self, request_id: &str, mono_s: f64) -> Option<&T> {
-        if request_id.is_empty() {
-            return None;
-        }
-        self.prune(mono_s);
-        self.entries
-            .get(request_id)
-            .filter(|(ts, _)| mono_s - *ts <= self.ttl_s)
-            .map(|(_, v)| v)
-    }
-
-    pub fn insert(&mut self, request_id: String, value: T, mono_s: f64) {
-        if request_id.is_empty() {
-            return;
-        }
-        self.prune(mono_s);
-        if self.entries.contains_key(&request_id) {
-            self.entries.insert(request_id, (mono_s, value));
-            return;
-        }
-        while self.entries.len() >= self.max_entries {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(request_id.clone());
-        self.entries.insert(request_id, (mono_s, value));
-    }
-}
-
-/// Tracks `/slam/localization_health` state and gates autonomy/readiness on
-/// fresh `map -> odom` TF and localization health.
-#[derive(Clone, Debug, Default)]
-pub struct LocalizationGate {
-    pub seen: bool,
-    pub state: String,
-    pub reason: String,
-    pub received_at_s: f64,
-    pub source_epoch: u64,
-    pub jump_seq: u64,
-    pub quality: Option<f32>,
-    pub quality_at_s: f64,
-}
-
-impl LocalizationGate {
-    /// Parse one `/slam/localization_health` JSON payload.
-    /// Returns `true` when `source_epoch` or `map_frame_jump_sequence` jumps.
-    pub fn on_health_json(&mut self, raw: &str, mono_s: f64) -> bool {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-            return false;
-        };
-        let state = val
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        let reason = val
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let epoch = val
-            .get("source_epoch")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(self.source_epoch);
-        let jump_seq = val
-            .get("map_frame_jump_sequence")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(self.jump_seq);
-
-        let jumped = self.received_at_s > 0.0
-            && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
-                || jump_seq > self.jump_seq);
-        self.seen = true;
-        self.state = state;
-        self.reason = reason;
-        self.received_at_s = mono_s;
-        self.source_epoch = epoch;
-        self.jump_seq = jump_seq;
-        jumped
-    }
-
-    pub fn on_quality(&mut self, quality: f32, mono_s: f64) {
-        if quality.is_finite() {
-            self.quality = Some(quality);
-            self.quality_at_s = mono_s;
-        }
-    }
-
-    /// Clear cached health sample on mode switch while remembering if a health
-    /// producer has been seen on the bus.
-    pub fn on_mode_switch(&mut self) {
-        self.state.clear();
-        self.reason.clear();
-        self.received_at_s = 0.0;
-        self.quality = None;
-        self.quality_at_s = 0.0;
-    }
-
-    pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
-        self.seen && self.received_at_s > 0.0 && (mono_s - self.received_at_s) <= max_age_s.max(0.1)
-    }
-
-    /// Evaluate the input gate. Returns `(ready, reason, require_localization_health)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate(
-        &self,
-        control_mode: i32,
-        check_obstacle: bool,
-        has_static_map: bool,
-        map_tf_required: bool,
-        map_tf_present: bool,
-        map_tf_fresh: bool,
-        odom_fresh: bool,
-        has_health_pub: bool,
-        explicit_require_health: Option<bool>,
-        mono_s: f64,
-        health_max_age_s: f64,
-    ) -> (bool, &'static str, bool) {
-        if control_mode == enums::NavigationControlMode::TELEOP || !check_obstacle {
-            return (true, "ready", false);
-        }
-        let require_health = explicit_require_health.unwrap_or(self.seen || has_health_pub);
-        if map_tf_required {
-            if !map_tf_present {
-                return (false, "tf_missing", require_health);
-            }
-            if !map_tf_fresh {
-                return (false, "tf_stale", require_health);
-            }
-        }
-        if !odom_fresh {
-            return (false, "waiting_for_odometry", require_health);
-        }
-        if require_health {
-            if !self.seen || self.received_at_s <= 0.0 {
-                return (false, "localization_health_missing", true);
-            }
-            if !self.health_fresh(mono_s, health_max_age_s) {
-                return (false, "localization_health_stale", true);
-            }
-            match self.state.as_str() {
-                "TRACKING" => {}
-                "MAPPING" if !has_static_map => {}
-                "LOCALIZING" | "INITIALIZING" | "UNCONFIGURED" | "MAPPING" => {
-                    return (false, "localization_not_tracking", true);
-                }
-                _ => return (false, "localization_unhealthy", true),
-            }
-        }
-        (true, "ready", require_health)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn op_authority_estop_and_epoch() {
-        let mut auth = OperatorAuthority::default();
-        let claim1 = msg::OperatorMotionControl {
-            source_id: "pad".into(),
-            source_epoch: 1,
-            source_sequence: 1,
-            request_id: "r1".into(),
-            action: enums::OperatorMotionAction::CLAIM,
-            lease_ttl_ms: 2000,
-            ..Default::default()
-        };
-        // Reject CLAIM during ESTOP.
-        let ack = auth.handle_control(
-            &claim1,
-            10.0,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            true,
-            0,
-        );
-        assert!(!ack.accepted);
-        assert_eq!(ack.reason, "estop_active");
-        assert!(!auth.has_authority);
-
-        // Claim succeeds once ESTOP is cleared.
-        let ack = auth.handle_control(
-            &claim1,
-            10.0,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            false,
-            0,
-        );
-        assert!(ack.accepted);
-        let sample = msg::OperatorMotionSample {
-            source_id: "pad".into(),
-            source_epoch: 1,
-            source_sequence: 5,
-            deadman: true,
-            velocity: msg::Twist {
-                linear: msg::Vector3 { x: 0.4, y: 0.0, z: 0.0 },
-                angular: msg::Vector3::default(),
-            },
-            freshness_budget_ms: 500,
-            ..Default::default()
-        };
-        // Ignored while ESTOP active.
-        auth.handle_sample(&sample, 10.1, 0.35, true);
-        assert!(!auth.has_sample);
-
-        // Accepted when not estopped.
-        auth.handle_sample(&sample, 10.1, 0.35, false);
-        assert!(auth.has_sample);
-        assert_eq!(auth.last_sample_seq, 5);
-        assert!((auth.sample_twist.vx - 0.4).abs() < 1e-6);
-
-        // New source_epoch resets stale sample state and allows seq 1.
-        let claim2 = msg::OperatorMotionControl {
-            source_epoch: 2,
-            source_sequence: 1,
-            request_id: "r2".into(),
-            ..claim1
-        };
-        let ack2 = auth.handle_control(
-            &claim2,
-            10.2,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            false,
-            1,
-        );
-        assert!(ack2.accepted);
-        assert!(!auth.has_sample);
-        assert_eq!(auth.last_sample_seq, 0);
-        assert_eq!(auth.sample_twist.vx, 0.0);
-
-        let sample_new_epoch = msg::OperatorMotionSample {
-            source_epoch: 2,
-            source_sequence: 1,
-            ..sample
-        };
-        auth.handle_sample(&sample_new_epoch, 10.3, 0.35, false);
-        assert!(auth.has_sample);
-        assert_eq!(auth.last_sample_seq, 1);
-    }
-
-    #[test]
-    fn stop_evidence_fresh_and_seq() {
-        let mut ev = StopEvidence::default();
-        assert!(!ev.driver_zero_output);
-        let (st, reason, ok) = ev.evaluate(true, true, 1.0, 1.0);
-        assert_eq!((st, reason, ok), ("PENDING", "driver_control_missing", false));
-
-        // Moving with driver sequence 10.
-        ev.on_cmd_published(false);
-        ev.on_driver_state(
-            &msg::DriverControlState {
-                zero_output: false,
-                ready: true,
-                connected: true,
-                motors_enabled: true,
-                accepted_sequence: 10,
-                ..Default::default()
-            },
-            1.1,
-        );
-        assert_eq!(
-            ev.evaluate(false, true, 1.2, 1.0),
-            ("NOT_REQUESTED", "nonzero_output_published", false)
-        );
-
-        // Stop requested and zero published; driver still reports nonzero output.
-        ev.on_stop_requested();
-        ev.on_cmd_published(true);
-        assert_eq!(
-            ev.evaluate(true, true, 1.3, 1.0),
-            ("PENDING", "driver_nonzero_output", false)
-        );
-        // Old sequence 10 with zero_output=true cannot confirm stop after nonzero seq 10.
-        ev.on_driver_state(
-            &msg::DriverControlState {
-                zero_output: true,
-                accepted_sequence: 10,
-                ..Default::default()
-            },
-            1.35,
-        );
-        assert_eq!(
-            ev.evaluate(true, true, 1.4, 1.0),
-            ("PENDING", "awaiting_driver_sequence_advance", false)
-        );
-
-        // Fresh post-zero sample with advanced sequence confirms stop.
-        ev.on_driver_state(
-            &msg::DriverControlState {
-                zero_output: true,
-                accepted_sequence: 11,
-                ..Default::default()
-            },
-            1.45,
-        );
-        assert_eq!(
-            ev.evaluate(true, true, 1.5, 1.0),
-            ("CONFIRMED", "stop_confirmed", true)
-        );
-
-        // New stop request requires a new post-zero driver sample even if already zero.
-        ev.on_stop_requested();
-        ev.on_cmd_published(true);
-        assert_eq!(
-            ev.evaluate(true, true, 1.55, 1.0),
-            ("PENDING", "awaiting_driver_zero_confirmation", false)
-        );
-        ev.on_driver_state(
-            &msg::DriverControlState {
-                zero_output: true,
-                accepted_sequence: 12,
-                ..Default::default()
-            },
-            1.6,
-        );
-        assert_eq!(
-            ev.evaluate(true, true, 1.65, 1.0),
-            ("CONFIRMED", "stop_confirmed", true)
-        );
-
-        // Stale driver telemetry revokes confirmation.
-        assert_eq!(
-            ev.evaluate(true, true, 3.0, 1.0),
-            ("UNCONFIRMED", "driver_control_stale", false)
-        );
-    }
-
-    #[test]
-    fn loc_gate_tf_and_health() {
-        let mut gate = LocalizationGate::default();
-        // Missing map->odom TF blocks autonomy.
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                false,
-                false,
-                true,
-                true,
-                None,
-                5.0,
-                2.0,
-            ),
-            (false, "tf_missing", true)
-        );
-        // Stale TF blocks autonomy.
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                true,
-                false,
-                true,
-                true,
-                None,
-                5.0,
-                2.0,
-            ),
-            (false, "tf_stale", true)
-        );
-        // Health publisher active but no sample yet.
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                None,
-                5.0,
-                2.0,
-            ),
-            (false, "localization_health_missing", true)
-        );
-        // MAPPING allowed mapless, blocked with static map.
-        assert!(!gate.on_health_json(
-            r#"{"state":"MAPPING","reason":"ok","source_epoch":1,"map_frame_jump_sequence":0}"#,
-            5.0
-        ));
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                false,
-                true,
-                true,
-                true,
-                true,
-                true,
-                None,
-                5.5,
-                2.0,
-            ),
-            (true, "ready", true)
-        );
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                None,
-                5.5,
-                2.0,
-            ),
-            (false, "localization_not_tracking", true)
-        );
-        // First map_frame_jump_sequence increment (0 -> 1) is detected.
-        assert!(gate.on_health_json(
-            r#"{"state":"TRACKING","reason":"ok","source_epoch":1,"map_frame_jump_sequence":1}"#,
-            6.0
-        ));
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                None,
-                6.2,
-                2.0,
-            ),
-            (true, "ready", true)
-        );
-        // LOST blocks autonomy; TELEOP still passes.
-        assert!(!gate.on_health_json(
-            r#"{"state":"LOST","reason":"low_inliers","source_epoch":1,"map_frame_jump_sequence":1}"#,
-            6.5
-        ));
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::AUTONOMY,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                true,
-                None,
-                6.6,
-                2.0,
-            ),
-            (false, "localization_unhealthy", true)
-        );
-        assert_eq!(
-            gate.evaluate(
-                enums::NavigationControlMode::TELEOP,
-                true,
-                true,
-                true,
-                false,
-                false,
-                false,
-                true,
-                None,
-                6.6,
-                2.0,
-            ),
-            (true, "ready", false)
-        );
-        // Mode switch clears sample without flagging next health message as a jump.
-        gate.on_mode_switch();
-        assert!(!gate.on_health_json(
-            r#"{"state":"TRACKING","reason":"ok","source_epoch":2,"map_frame_jump_sequence":0}"#,
-            7.0
-        ));
-    }
-
-    #[test]
-    fn tf_jump_threshold_sub10m() {
-        let a = RigidTransform {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.0,
-            qx: 0.0,
-            qy: 0.0,
-            qz: 0.0,
-            qw: 1.0,
-            stamp_s: 0.0,
-        };
-        let small = RigidTransform { tx: 0.05, ..a };
-        let jump_t = RigidTransform { tx: 0.5, ..a };
-        let half = 0.25_f64 * 0.5;
-        let jump_r = RigidTransform {
-            qz: half.sin(),
-            qw: half.cos(),
-            ..a
-        };
-        assert!(!is_tf_jump(&a, &small));
-        assert!(is_tf_jump(&a, &jump_t));
-        assert!(is_tf_jump(&a, &jump_r));
-    }
-
-    #[test]
-    fn req_cache_ttl_and_cap() {
-        let mut cache = RequestIdCache::new(2, 5.0);
-        cache.insert("r1".into(), (1, true), 1.0);
-        cache.insert("r2".into(), (2, false), 2.0);
-        cache.insert("r3".into(), (3, true), 3.0);
-        assert!(cache.get("r1", 3.1).is_none());
-        assert_eq!(cache.get("r2", 3.1), Some(&(2, false)));
-        assert!(cache.get("r2", 8.0).is_none());
-        assert_eq!(cache.get("r3", 7.5), Some(&(3, true)));
-    }
-
-    #[test]
-    fn boottime_and_host_boot_id() {
-        let id = read_host_boot_id(None);
-        assert!(!id.trim().is_empty());
-        assert!(!id.starts_with("nav-client-rs-"));
-        let t1 = now_boottime_ns();
-        let t2 = now_boottime_ns();
-        assert!(t1 > 0 && t2 >= t1);
-    }
-
-    // Physical Yunzhuo RC unconditionally preempts Web teleop and blocks Web from stealing it back.
-    #[test]
-    fn physical_rc_preempts_web_and_blocks_web_steal() {
-        let mut auth = OperatorAuthority::default();
-        let web_claim = msg::OperatorMotionControl {
-            header: now_header("map"),
-            source_id: "web:101".to_owned(),
-            source_epoch: 10,
-            source_sequence: 1,
-            request_id: "req-web-1".to_owned(),
-            action: enums::OperatorMotionAction::CLAIM,
-            lease_ttl_ms: 1500,
-            reason: String::new(),
-        };
-        let ack1 = auth.handle_control(
-            &web_claim,
-            10.0,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            false,
-            1,
-        );
-        assert!(ack1.accepted);
-        assert_eq!(auth.active_source_id, "web:101");
-
-        // Physical RC preempts active Web session immediately.
-        let rc_claim = msg::OperatorMotionControl {
-            source_id: "yunzhuo:rc".to_owned(),
-            source_epoch: 20,
-            source_sequence: 1,
-            request_id: "req-rc-1".to_owned(),
-            ..web_claim.clone()
-        };
-        let ack2 = auth.handle_control(
-            &rc_claim,
-            10.2,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            false,
-            2,
-        );
-        assert!(ack2.accepted);
-        assert_eq!(ack2.reason, "preempted_by_higher_priority");
-        assert_eq!(auth.active_source_id, "yunzhuo:rc");
-
-        // Web cannot steal back while physical RC lease is active.
-        let web_retry = msg::OperatorMotionControl {
-            source_epoch: 30,
-            source_sequence: 2,
-            request_id: "req-web-2".to_owned(),
-            ..web_claim
-        };
-        let ack3 = auth.handle_control(
-            &web_retry,
-            10.4,
-            enums::NavigationControlMode::TELEOP_AVOID,
-            true,
-            false,
-            3,
-        );
-        assert!(!ack3.accepted);
-        assert_eq!(ack3.reason, "authority_held_by:yunzhuo:rc");
-        assert_eq!(auth.active_source_id, "yunzhuo:rc");
-    }
-
-    // Verifies default step height and floor-change penalty alignment in NavdConfig.
-    #[test]
-    fn octo_defaults_align_with_global_settings() {
-        let cfg = NavdConfig::default();
-        assert_eq!(cfg.octo_options.max_step_height, 0.23);
-        assert_eq!(cfg.octo_options.floor_change_penalty, 4.0);
-    }
-}

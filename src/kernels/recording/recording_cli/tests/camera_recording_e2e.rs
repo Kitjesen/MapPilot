@@ -323,6 +323,48 @@ fn camera_segment_rotation_legacy_compat_and_player_cli() {
     assert!(stdout.contains("\"recording_camera_unreadable\""));
 }
 
+// NV12 camera segments record cleanly and pass lingtu_camera_player verification.
+#[test]
+fn nv12_recording_and_player_verify() {
+    let tmp = TempDir::new("nv12_player");
+    let session = tmp.path.join("session");
+    let mk_nv12 = |seq: u64, ts: u64, val: u8| CameraFrame {
+        sequence: seq,
+        timestamp_ns: ts,
+        width: 4,
+        height: 2,
+        stride: 4,
+        encoding: "nv12".to_owned(),
+        frame_id: "camera_link".to_owned(),
+        fx: 401.5,
+        fy: 402.5,
+        cx: 320.5,
+        cy: 240.5,
+        depth_scale: 0.001,
+        payload: vec![val; 12],
+        ..CameraFrame::default()
+    };
+    let mut source = VecSource {
+        frames: vec![mk_nv12(1, 100, 10), mk_nv12(2, 150, 20)],
+        next: 0,
+    };
+    let mut encoder = FileEncoder { file: None };
+    let options = CameraRecordingOptions {
+        session_directory: session.clone(),
+        camera_id: "color".to_owned(),
+        segment_duration_ns: 1_000,
+        nominal_fps: 30.0,
+    };
+    let written = record_camera_segments(&options, &mut source, &mut encoder).unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].source_encoding, "nv12");
+
+    let index = camera_index_path(&session, "color").unwrap();
+    let (code, stdout, stderr) = run_bin(&player_bin(), &[index.to_str().unwrap(), "--verify"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(stdout.trim(), "verified=1");
+}
+
 #[test]
 fn camera_timestamp_regression_and_path_escape_rejected() {
     let tmp = TempDir::new("safety");
@@ -417,6 +459,7 @@ mod unix_camera_tests {
         let body = r#"#!/bin/sh
 codec=""
 framerate=""
+pixfmt=""
 has_ultrafast=0
 has_zerolatency=0
 last=""
@@ -424,6 +467,7 @@ prev=""
 for arg in "$@"; do
   if [ "$prev" = "-c:v" ]; then codec="$arg"; fi
   if [ "$prev" = "-framerate" ]; then framerate="$arg"; fi
+  if [ "$prev" = "-pixel_format" ]; then pixfmt="$arg"; fi
   if [ "$prev" = "-preset" ] && [ "$arg" = "ultrafast" ]; then has_ultrafast=1; fi
   if [ "$prev" = "-tune" ] && [ "$arg" = "zerolatency" ]; then has_zerolatency=1; fi
   prev="$arg"
@@ -431,6 +475,7 @@ for arg in "$@"; do
 done
 if [ "$codec" = "intentional-failure" ]; then exit 17; fi
 if [ "$codec" = "expect-dot-decimal" ] && [ "$framerate" != "29.5" ]; then exit 21; fi
+if [ "$codec" = "expect-nv12" ] && [ "$pixfmt" != "nv12" ]; then exit 24; fi
 if [ "$codec" = "libx264" ] && { [ "$has_ultrafast" -ne 1 ] || [ "$has_zerolatency" -ne 1 ]; }; then exit 23; fi
 if [ -z "$last" ]; then exit 18; fi
 exec cat > "$last"
@@ -440,6 +485,85 @@ exec cat > "$last"
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
         script
+    }
+
+    // NV12 SHM frames read stride*(h+h/2) bytes and FFmpeg strips row padding with -pixel_format nv12.
+    #[test]
+    fn nv12_shm_and_ffmpeg_encoder() {
+        let name = unique_shm_name("nv12");
+        let mut writer = PosixShmFrameWriter::open(PosixShmWriterConfig {
+            name: name.clone(),
+            slot_count: 2,
+            slot_capacity: 1024,
+            unlink_on_destroy: true,
+            ..PosixShmWriterConfig::default()
+        })
+        .unwrap();
+        let meta = PosixShmFrameMetadata {
+            stream_kind: STREAM_KIND_COLOR,
+            timestamp_ns: 123_456_789,
+            width: 4,
+            height: 2,
+            stride: 6,
+            encoding: "nv12".to_owned(),
+            frame_id: "camera_link".to_owned(),
+            fx: 100.0,
+            fy: 101.0,
+            cx: 2.0,
+            cy: 1.0,
+            ..PosixShmFrameMetadata::default()
+        };
+        // 2 Y rows + 1 UV row, each 4 visible bytes + 2 padding bytes.
+        let payload = vec![
+            1, 2, 3, 4, 99, 99,
+            5, 6, 7, 8, 99, 99,
+            10, 20, 30, 40, 99, 99,
+        ];
+        writer.publish(&meta, &payload).unwrap();
+
+        let mut source = PosixShmCameraFrameSource::open(PosixShmCameraSourceOptions {
+            name,
+            max_frames: 1,
+            ..PosixShmCameraSourceOptions::default()
+        })
+        .unwrap();
+        let frame = source.next_frame().unwrap().expect("NV12 SHM frame");
+        assert_eq!(frame.encoding, "nv12");
+        assert_eq!(frame.payload, payload);
+
+        let tmp = TempDir::new("nv12_ffmpeg");
+        let fake = write_fake_ffmpeg(&tmp.path);
+        let out = tmp.path.join("nv12.mkv.tmp");
+        let mut enc = FfmpegSegmentEncoder::new(FfmpegSegmentEncoderOptions {
+            executable: fake.to_string_lossy().into_owned(),
+            codec: "expect-nv12".to_owned(),
+        })
+        .unwrap();
+        let stream = CameraStreamDescription {
+            width: 4,
+            height: 2,
+            stride: 6,
+            encoding: "nv12".to_owned(),
+            frame_id: "camera_link".to_owned(),
+            fx: 100.0,
+            fy: 101.0,
+            cx: 2.0,
+            cy: 1.0,
+            depth_scale: 0.001,
+            dist_k1: 0.0,
+            dist_k2: 0.0,
+            dist_p1: 0.0,
+            dist_p2: 0.0,
+            dist_k3: 0.0,
+            nominal_fps: 30.0,
+        };
+        enc.begin(&out, &stream).unwrap();
+        enc.write(&frame).unwrap();
+        enc.finish().unwrap();
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40]
+        );
     }
 
     #[test]

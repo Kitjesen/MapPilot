@@ -3127,7 +3127,7 @@ Ping 只能检查 IP 连通性，
 不要直接运行 SDK 运动示例来检查网络。
 
 地址和接口以 [RobotConfig](./robot.yaml) 及机器现场配置为准，
-SDK2 接线见 [Go2 Driver](../../../../src/drivers/real/motion/robots/unitree/go2/go2.cpp)。
+SDK2 接线见 [Go2 Driver](../../../../src/kernels/drivers/motion_core/src/runtime/go2.rs)。
 Product 启停、服务诊断、历史调试结论和无运动／运动验收边界见
 [运维说明](../../../../docs/operations.md#go2-connection-and-debug-records)。
 连接信息保存在本 README；凭据不写入仓库，地址不复制进 Product YAML。
@@ -3918,7 +3918,7 @@ nav=4827、其内嵌 ACK=4824，153.6 ms 后的 driver=4840，同一 producer �
 
 ### 监督键盘操作入口
 
-本地 [`src/lingtu/operator_keyboard.py`](../../../../src/lingtu/operator_keyboard.py)
+本地 `src/lingtu/operator_keyboard.py`（后已切换至 Rust `lingtu_operator_keyboard`）
 已完成 22/22 测试与独立审查；这不代表键盘已完成实机运动验收。
 同目录 [`start-wasd.ps1`](./start-wasd.ps1) 提供专用 Windows 控制窗口。
 本轮已实际打开窗口；NX 确认 `active_source_id=go2-keyboard`、

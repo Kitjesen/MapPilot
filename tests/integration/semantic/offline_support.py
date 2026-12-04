@@ -18,7 +18,6 @@ from decision.goals.resolver import (
     TargetHypothesis,
 )
 from decision.tasks.decomposition import SubGoalAction, SubGoalStatus, TaskDecomposer
-from memory.scheduling.voi_scheduler import SchedulerAction, SchedulerState, VoIConfig, VoIScheduler
 from perception.tracking.instance_tracker import (
     BELIEF_FRESHNESS_TAU,
     InstanceTracker,

@@ -58,7 +58,6 @@ own Product lifecycle.
   simulation Product through `ProductControl` before collecting the reports.
 - `python -m sim.diagnostics.dimos_gap` — read-only gap view over the current
   native gate set.
-- `python -m sim.diagnostics.gazebo_tf` — read-only Gazebo/TF contract smoke.
 - `scripts/sim/setup_linux_validation_host.sh` — ROS-free Linux native
   validation setup.
 

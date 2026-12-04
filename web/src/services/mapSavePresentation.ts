@@ -20,24 +20,24 @@ export function mapLibraryEntries(maps: MapInfo[], operations: MapSaveOperationS
 }
 
 export function mapLibraryStatus(map?: MapInfo, operation?: MapSaveOperationStatus, unavailable = false) {
-  if (unavailable) return { kind: 'attention', label: '保存状态待确认', detail: '暂时无法更新保存记录，请刷新后确认。' } as const
+  if (unavailable) return { kind: 'attention', label: '状态待确认', detail: '记录更新失败' } as const
   if (operation && mapSaveStateLabel(operation.state) === '进行中') return {
     kind: 'busy', label: operation.cancel_requested ? '取消待确认'
       : operation.state === 'QUEUED' ? '等待处理'
       : operation.phase ? mapSavePhaseLabel(operation.phase) : '正在保存',
-    detail: operation.source_saved ? '原始点云已保存，导航地图仍在处理。' : '正在保存建图数据。',
+    detail: operation.source_saved ? '点云已存档，导航图处理中' : '保存建图数据中',
   } as const
   if (operation && operation.state !== 'SUCCEEDED') return {
     kind: 'attention', label: mapSaveStateLabel(operation.state),
-    detail: map && mapIsActivationReady(map) ? '本次更新尚未完成，已有导航地图仍保留。'
-      : operation.source_saved ? '原始点云已保存，导航地图尚未就绪。' : '地图尚未保存完成。',
+    detail: map && mapIsActivationReady(map) ? '更新未完成，已有导航地图仍保留'
+      : operation.source_saved ? '点云已存档，导航图未就绪' : '保存未完成',
   } as const
   if (map && mapIsActivationReady(map)) return {
-    kind: 'ready', label: '地图就绪', detail: '导航数据齐全，使用前仍需完成定位。',
+    kind: 'ready', label: '地图就绪', detail: '导航数据齐全',
   } as const
   return {
-    kind: 'attention', label: map ? '地图未就绪' : '仅有保存记录',
-    detail: map ? '地图信息不完整，暂不能用于导航。' : '当前地图库中没有这张地图，可在记录中查看存档。',
+    kind: 'attention', label: map ? '地图未就绪' : '仅有存档',
+    detail: map ? '地图数据不完整' : '仅有历史存档',
   } as const
 }
 
@@ -132,13 +132,13 @@ const REASONS: Record<string, string> = {
   artifact_failed: '导航地图生成失败',
   source_failed: '地图源数据处理失败',
   dynamic_filter_failed: '动态点清理失败',
-  snapshot_session_expired: '原建图会话已结束，请重新保存地图。',
-  source_not_saved: '点云尚未存档，请先完成保存。',
-  saved_source_missing: '点云存档文件不可用，请核对保存记录。',
-  job_not_ready: '请等待当前保存任务结束后再重新优化。',
-  patch_bundle_incomplete: '缺少完整的分帧扫描或位姿，无法重新优化。',
-  active_map_conflict: '该地图正在使用，暂时不能重新处理。',
-  pgo_timeout: '几何优化超时，原始点云仍保留。',
+  snapshot_session_expired: '建图会话已结束',
+  source_not_saved: '点云未存档',
+  saved_source_missing: '点云存档缺失',
+  job_not_ready: '当前任务未结束',
+  patch_bundle_incomplete: '扫描数据不完整',
+  active_map_conflict: '地图使用中',
+  pgo_timeout: '优化超时',
   cancelled: '已取消',
   canceled: '已取消',
 }
@@ -205,12 +205,12 @@ export function failedMapSaveStatus(name: string, error: unknown): MapSaveStatus
 export function archivedMapStatus(result: SaveMapResult & { operation_id: string }): MapSaveStatus {
   const operation = result.operation
   if (operation?.state === 'FAILED') return failedMapSaveStatus(
-    result.name, new MapSaveError('查看地图状态了解失败原因', result),
+    result.name, new MapSaveError('处理失败', result),
   )
   return {
     name: result.name, state: 'archived', operation: result,
     detail: operation?.state === 'CAPTURED' ? '点云已保存，等待处理' : '点云已保存，正在处理',
-    summary: '点云已存档，导航地图处理中。',
+    summary: '点云已存档，导航图处理中',
   }
 }
 
@@ -264,8 +264,8 @@ export function formatMapSaveElapsed(ms: number): string {
 function processingReason(step?: MapSaveProcessingStep, debug = false): string {
   const code = step?.reason_code
   if (!code) return ''
-  if (REASONS[code]) return `（${REASONS[code]}）`
-  return debug ? `（处理原因：${code}）` : ''
+  if (REASONS[code]) return `：${REASONS[code]}`
+  return debug ? `：${code}` : ''
 }
 
 export function formatMapSaveProgress(result: SaveMapResult): string {
@@ -287,7 +287,7 @@ export function pendingMapSaveStatus(
   return {
     name: result.name, state: 'pending', operation: result,
     phase: result.operation?.phase ?? undefined,
-    detail: `${reason === 'timeout' ? '本次等待已结束，尚未确认保存完成' : '暂时无法查询保存状态'}。机载任务可能仍在继续，请继续查询同一次保存。`,
+    detail: reason === 'timeout' ? '等待超时，任务可能仍在运行' : '状态查询失败',
     summary: `最近进度：${formatMapSaveProgress(result)}`,
   }
 }
@@ -297,9 +297,9 @@ export function savedMapStatus(result: SaveMapResult): MapSaveStatus {
   const optimized = optimization?.performed === true && optimization.success === true
   const cleaned = cleanup?.success === true && cleanup.performed !== false
   const summary = [
-    optimized ? '优化已完成' : `优化未完成${processingReason(optimization) || '（未收到完成确认）'}`,
-    cleaned ? '动态点清理完成' : `动态点清理未确认${processingReason(cleanup)}`,
-  ].join('；')
+    optimized ? '已优化' : `未优化${processingReason(optimization)}`,
+    cleaned ? '已清理动态点' : `未清理动态点${processingReason(cleanup)}`,
+  ].join(' · ')
   return {
     name: result.name, state: 'saved', phase: 'DONE',
     processing: result.operation?.processing ?? undefined,

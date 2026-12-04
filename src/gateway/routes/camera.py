@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
@@ -13,21 +12,6 @@ from starlette.responses import Response
 from gateway.schemas import GatewayErrorResponse
 from gateway.services.media_status import build_camera_status
 from runtime.registry import auto_select, get
-
-
-def _httpx():
-    client = globals().get("httpx")
-    if client is None:
-        import httpx as client
-
-        globals()["httpx"] = client
-    return client
-
-
-def __getattr__(name: str) -> Any:
-    if name == "httpx":
-        return _httpx()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _error_response(
@@ -103,24 +87,6 @@ def _registered_snapshot_adapter_jpeg() -> bytes | None:
         return bytes(frame)
 
 
-def _go2rtc_snapshot_jpeg(gw: Any | None) -> bytes | None:
-    """Read one fresh JPEG from the configured sidecar without owning the camera."""
-    upstream = str(getattr(gw, "_go2rtc_upstream", "") or "").rstrip("/")
-    if not upstream:
-        return None
-    url = f"{upstream}/api/frame.jpeg?{urlencode({'src': 'cam'})}"
-    try:
-        response = _httpx().get(url, headers={"Accept": "image/jpeg", "Connection": "close"}, timeout=2.0)
-        if response.status_code != 200 or not str(response.headers.get("Content-Type", "")).lower().startswith("image/"):
-            return None
-        data = response.content
-        if len(data) > 8 * 1024 * 1024:
-            return None
-    except Exception:
-        return None
-    return data if 2 <= len(data) <= 8 * 1024 * 1024 and data[:2] == b"\xff\xd8" else None
-
-
 def snapshot_jpeg(gw: Any | None) -> Response:
     frame = _teleop_snapshot_jpeg(gw) or _cached_gateway_jpeg(gw)
     if frame:
@@ -128,14 +94,10 @@ def snapshot_jpeg(gw: Any | None) -> Response:
 
     unavailable = _camera_unavailable(gw)
     if unavailable is not None:
-        data = _go2rtc_snapshot_jpeg(gw)
-        if data:
-            return Response(content=data, media_type="image/jpeg")
         return unavailable
 
     try:
         data = _registered_snapshot_adapter_jpeg()
-        data = data or _go2rtc_snapshot_jpeg(gw)
         if data:
             return Response(content=data, media_type="image/jpeg")
         return _error_response(

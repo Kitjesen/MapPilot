@@ -25,14 +25,14 @@ pytestmark = [pytest.mark.sim]
 
 _OPTIONAL_DRIVER_MODULES = (
     "drivers.sim.mujoco.driver",
-    "drivers.sim.endpoint",
 )
 
-_MOTION_DRIVER_BACKENDS = ("stub", "sim_mujoco", "sim_endpoint")
+_MOTION_DRIVER_BACKENDS = ("stub", "sim_mujoco")
 
 
 def test_python_thunder_motion_driver_is_physically_retired() -> None:
     assert not Path("src/drivers/real/thunder").exists()
+    assert not Path("src/drivers/sim/endpoint.py").exists()
 
 
 def _ensure_drivers_registered() -> None:
@@ -64,7 +64,7 @@ def test_profile_motion_drivers_satisfy_motion_contract():
 
 
 @pytest.mark.sim
-@pytest.mark.parametrize("name", ["sim_mujoco", "sim_endpoint"])
+@pytest.mark.parametrize("name", ["sim_mujoco"])
 def test_sim_drivers_expose_sensors(name):
     cls = _get_driver(name)
     assert is_motion_driver(cls)
@@ -82,11 +82,9 @@ def test_minimal_drivers_expose_motion_only(name):
     )
 
 
-def test_real_lidar_driver_is_sensor_source_not_motion_driver():
-    from drivers.real.lidar import LidarModule
-
-    assert not is_motion_driver(LidarModule)
-    assert is_pointcloud_source(LidarModule) is False
+def test_real_lidar_python_shell_is_retired():
+    assert not Path("src/drivers/real/lidar/module.py").exists()
+    assert not Path("src/drivers/sim/lidar").exists()
 
 
 def test_driver_capabilities_report_shape():

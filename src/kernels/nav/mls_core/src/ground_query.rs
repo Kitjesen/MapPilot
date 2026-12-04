@@ -187,6 +187,16 @@ fn step_and_slope_ok(a: LtMlsPoint, b: LtMlsPoint, config: &LtMlsGroundConfig) -
     run > EPS && (config.max_slope <= 0.0 || rise <= config.max_slope * run + EPS)
 }
 
+fn column_torso_blocked(
+    index: &Index,
+    cx: i32,
+    cy: i32,
+    floor_top_cell: i32,
+    clearance_cells: i32,
+) -> bool {
+    (1..=clearance_cells).any(|dz| index.is_occupied(SurfaceCell::new(cx, cy, floor_top_cell + dz)))
+}
+
 fn line_torso_clear(
     index: &Index,
     a: LtMlsPoint,
@@ -195,20 +205,74 @@ fn line_torso_clear(
     body_height: f64,
 ) -> bool {
     let length = (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z);
-    let step = 0.5 * resolution.max(1e-3);
+    let step = 0.25 * resolution.max(1e-3);
     let samples = (length / step).ceil().max(1.0) as usize;
     let clearance_cells = ((body_height / resolution - 1e-9).ceil() as i32).max(1);
-    let floor_top_cell = (a.z.max(b.z) / resolution).round() as i32 - 1;
-    for i in 1..samples {
+    let a_cx = (a.x / resolution).floor() as i32;
+    let a_cy = (a.y / resolution).floor() as i32;
+    let mut prev_cx = a_cx;
+    let mut prev_cy = a_cy;
+    for i in 1..=samples {
         let t = i as f64 / samples as f64;
         let x = a.x + t * (b.x - a.x);
         let y = a.y + t * (b.y - a.y);
+        let z = a.z + t * (b.z - a.z);
         let cx = (x / resolution).floor() as i32;
         let cy = (y / resolution).floor() as i32;
-        for dz in 1..=clearance_cells {
-            if index.is_occupied(SurfaceCell::new(cx, cy, floor_top_cell + dz)) {
-                return false;
-            }
+        let floor_top_cell = (z / resolution).round() as i32 - 1;
+        if cx != prev_cx
+            && cy != prev_cy
+            && column_torso_blocked(index, prev_cx, cy, floor_top_cell, clearance_cells)
+            && column_torso_blocked(index, cx, prev_cy, floor_top_cell, clearance_cells)
+        {
+            return false;
+        }
+        // Skip the raw endpoint's own cell so fine 0.25*res stepping does not self-block
+        // snaps out of an occupied boundary cell; intermediate walls still fail.
+        if i < samples
+            && (cx != a_cx || cy != a_cy)
+            && column_torso_blocked(index, cx, cy, floor_top_cell, clearance_cells)
+        {
+            return false;
+        }
+        prev_cx = cx;
+        prev_cy = cy;
+    }
+    true
+}
+
+fn endpoint_connector_clear(
+    index: &Index,
+    raw_end: LtMlsPoint,
+    surface_pt: LtMlsPoint,
+    config: &LtMlsGroundConfig,
+    step_cells: i32,
+) -> bool {
+    let res = config.resolution;
+    if !line_torso_clear(index, raw_end, surface_pt, res, config.body_height) {
+        return false;
+    }
+    let dx = surface_pt.x - raw_end.x;
+    let dy = surface_pt.y - raw_end.y;
+    let dz = surface_pt.z - raw_end.z;
+    let run = dx.hypot(dy);
+    let r = config.robot_radius.max(0.0);
+    if run <= r + EPS {
+        return true;
+    }
+    let step = 0.5 * res.max(1e-3);
+    let samples = (run / step).ceil().max(1.0) as usize;
+    for i in 1..samples {
+        let t = i as f64 / samples as f64;
+        if t * run <= r + EPS {
+            continue;
+        }
+        let x = raw_end.x + t * dx;
+        let y = raw_end.y + t * dy;
+        let z = raw_end.z + t * dz;
+        let floor_cz = (z / res).round() as i32 - 1;
+        if !torso_clear_at(index, x, y, floor_cz, config, step_cells) {
+            return false;
         }
     }
     true
@@ -254,14 +318,26 @@ fn smooth_wall_penalty_idx(surface: &query::Surface, idx: usize) -> f64 {
     }
 }
 
-fn torso_clear_at(
+#[derive(Clone, Copy)]
+struct ClearedDisk {
+    x: f64,
+    y: f64,
+    floor_cz: i32,
+    gx0: i32,
+    gx1: i32,
+    gy0: i32,
+    gy1: i32,
+}
+
+fn torso_clear_checked(
     index: &Index,
     x: f64,
     y: f64,
     floor_cz: i32,
     config: &LtMlsGroundConfig,
     step_cells: i32,
-) -> bool {
+    prev: Option<ClearedDisk>,
+) -> Option<ClearedDisk> {
     let res = config.resolution;
     let clearance_cells = ((config.body_height / res - 1e-9).ceil() as i32).max(1);
     let r = config.robot_radius.max(0.0);
@@ -273,23 +349,55 @@ fn torso_clear_at(
     let cx = (x / res).floor() as i32;
     let cy = (y / res).floor() as i32;
     let top_gz = floor_cz + clearance_cells;
-    for gx in gx0..=gx1 {
-        let dx = (gx as f64 * res - x).max(0.0).max(x - (gx + 1) as f64 * res);
-        for gy in gy0..=gy1 {
-            let dy = (gy as f64 * res - y).max(0.0).max(y - (gy + 1) as f64 * res);
-            if dx * dx + dy * dy > r_sq {
+    let reuse = prev.filter(|d| d.floor_cz == floor_cz);
+    // Iterate gy outer, gx inner to match ColumnGrid's row-major (y * width + x) layout.
+    for gy in gy0..=gy1 {
+        let y_lo = gy as f64 * res;
+        let y_hi = (gy + 1) as f64 * res;
+        let dy = (y_lo - y).max(0.0).max(y - y_hi);
+        let dy_sq = dy * dy;
+        let prev_dy_sq = reuse.and_then(|d| {
+            (gy >= d.gy0 && gy <= d.gy1).then(|| {
+                let pdy = (y_lo - d.y).max(0.0).max(d.y - y_hi);
+                pdy * pdy
+            })
+        });
+        for gx in gx0..=gx1 {
+            let x_lo = gx as f64 * res;
+            let x_hi = (gx + 1) as f64 * res;
+            let dx = (x_lo - x).max(0.0).max(x - x_hi);
+            if dx * dx + dy_sq > r_sq {
                 continue;
+            }
+            if let (Some(d), Some(pdy_sq)) = (reuse, prev_dy_sq) {
+                if gx >= d.gx0 && gx <= d.gx1 {
+                    let pdx = (x_lo - d.x).max(0.0).max(d.x - x_hi);
+                    if pdx * pdx + pdy_sq <= r_sq {
+                        continue;
+                    }
+                }
             }
             // Check occupied_levels first: since `local_floor >= floor_cz`, any column
             // with no occupied voxel in `(floor_cz, top_gz]` skips `surface_entries`.
             let Some(occ_levels) = index.occupied_levels(gx, gy) else {
                 continue;
             };
-            if !occ_levels.iter().any(|&gz| gz > floor_cz && gz <= top_gz) {
+            // `occ_levels` is sorted ascending; stop as soon as z exceeds `top_gz`.
+            let mut hit_above_floor = false;
+            for &gz in occ_levels {
+                if gz > top_gz {
+                    break;
+                }
+                if gz > floor_cz {
+                    hit_above_floor = true;
+                    break;
+                }
+            }
+            if !hit_above_floor {
                 continue;
             }
             if gx == cx && gy == cy {
-                return false;
+                return None;
             }
             // Neighboring traversable stair treads within step_cells are floor, not walls.
             let local_floor = index
@@ -302,15 +410,36 @@ fn torso_clear_at(
                         .min_by_key(|&(z, _)| (z - floor_cz).abs())
                 })
                 .map_or(floor_cz, |(nb_cz, _)| nb_cz.max(floor_cz));
-            if occ_levels
-                .iter()
-                .any(|&gz| gz > local_floor && gz <= top_gz)
-            {
-                return false;
+            for &gz in occ_levels {
+                if gz > top_gz {
+                    break;
+                }
+                if gz > local_floor {
+                    return None;
+                }
             }
         }
     }
-    true
+    Some(ClearedDisk {
+        x,
+        y,
+        floor_cz,
+        gx0,
+        gx1,
+        gy0,
+        gy1,
+    })
+}
+
+fn torso_clear_at(
+    index: &Index,
+    x: f64,
+    y: f64,
+    floor_cz: i32,
+    config: &LtMlsGroundConfig,
+    step_cells: i32,
+) -> bool {
+    torso_clear_checked(index, x, y, floor_cz, config, step_cells, None).is_some()
 }
 
 fn chord_metrics(
@@ -379,6 +508,7 @@ fn chord_metrics(
     }
     let mut last_col = (i32::MIN, i32::MIN);
     let mut prev_cz: Option<i32> = None;
+    let mut prev_disk: Option<ClearedDisk> = None;
     let mut cost = 0.0_f64;
     let mut total_rise = 0.0_f64;
     let mut pen = 1.0_f64;
@@ -407,9 +537,9 @@ fn chord_metrics(
             if !pen.is_finite() {
                 return None;
             }
-            if !torso_clear_at(index, p.x, p.y, cell.z, config, step_cells) {
-                return None;
-            }
+            let disk =
+                torso_clear_checked(index, p.x, p.y, cell.z, config, step_cells, prev_disk)?;
+            prev_disk = Some(disk);
         }
         if k > 0 {
             cost += pen * dlen;
@@ -503,32 +633,113 @@ fn string_pull_3d(
         if cancel() {
             return Err(QueryError::Cancelled);
         }
-        let mut best = anchor + 1;
         let a = route[anchor].point;
-        for j in ((anchor + 2)..n).rev() {
+        let chord_ok = |j: usize| -> bool {
             let b = route[j].point;
             let run = (b.x - a.x).hypot(b.y - a.y);
             let dz = (b.z - a.z).abs();
             if config.max_slope > 0.0 && dz > config.max_slope * run + EPS {
-                continue;
+                return false;
             }
             let base_rise = prefix_rise[j] - prefix_rise[anchor];
             if dz > base_rise + res + 1e-3 {
-                continue;
+                return false;
             }
-            if let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) {
-                let base_len = prefix_len[j] - prefix_len[anchor];
-                let base_cost = if prefix_inf_cost[j] > prefix_inf_cost[anchor] {
-                    f64::INFINITY
-                } else {
-                    prefix_cost[j] - prefix_cost[anchor]
-                };
-                if m.len <= base_len + 1e-5
-                    && m.cost <= base_cost + 1e-3
-                    && m.rise <= base_rise + 1e-3
-                {
-                    best = j;
-                    break;
+            let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) else {
+                return false;
+            };
+            let base_len = prefix_len[j] - prefix_len[anchor];
+            let base_cost = if prefix_inf_cost[j] > prefix_inf_cost[anchor] {
+                f64::INFINITY
+            } else {
+                prefix_cost[j] - prefix_cost[anchor]
+            };
+            m.len <= base_len + 1e-5
+                && m.cost <= base_cost + 1e-3
+                && m.rise <= base_rise + 1e-3
+        };
+        let mut best = anchor + 1;
+        if anchor + 2 < n {
+            if chord_ok(n - 1) {
+                best = n - 1;
+            } else if n - anchor <= 12 {
+                for j in ((anchor + 2)..(n - 1)).rev() {
+                    if chord_ok(j) {
+                        best = j;
+                        break;
+                    }
+                }
+            } else {
+                // Exponential gallop + binary search on the visible prefix, followed by a
+                // bounded reverse probe for non-monotone shortcuts around concave bends.
+                let mut lo = anchor + 1;
+                let mut hi = n - 1;
+                let mut step = 1usize;
+                loop {
+                    let cand = anchor + 1 + step;
+                    if cand >= n - 1 {
+                        break;
+                    }
+                    if chord_ok(cand) {
+                        lo = cand;
+                        step = step.saturating_mul(2);
+                    } else {
+                        hi = cand;
+                        break;
+                    }
+                }
+                if lo == anchor + 1 {
+                    for cand in (anchor + 3)..=(anchor + 4).min(n - 2) {
+                        if chord_ok(cand) {
+                            lo = cand;
+                            hi = n - 1;
+                            let mut s = 2usize;
+                            while lo + s < n - 1 {
+                                if chord_ok(lo + s) {
+                                    lo += s;
+                                    s = s.saturating_mul(2);
+                                } else {
+                                    hi = lo + s;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if chord_ok(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                best = lo;
+                if hi + 2 < n - 1 {
+                    let span = (n - 1) - hi;
+                    let stride = (span / 6).max(4);
+                    let mut probe = (n - 1).saturating_sub(stride);
+                    while probe > hi {
+                        if chord_ok(probe) {
+                            let mut plo = probe;
+                            let mut phi = (probe + stride).min(n - 1);
+                            while plo + 1 < phi {
+                                let mid = plo + (phi - plo) / 2;
+                                if chord_ok(mid) {
+                                    plo = mid;
+                                } else {
+                                    phi = mid;
+                                }
+                            }
+                            best = plo;
+                            break;
+                        }
+                        if probe <= hi + stride {
+                            break;
+                        }
+                        probe -= stride;
+                    }
                 }
             }
         }
@@ -538,6 +749,7 @@ fn string_pull_3d(
     Ok(out)
 }
 
+#[cfg(test)]
 fn densify_3d(
     index: &Index,
     surface: &query::Surface,
@@ -545,11 +757,26 @@ fn densify_3d(
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
 ) -> Vec<LtMlsPose> {
+    densify_3d_with_metrics(index, surface, route, config, blocked_regions).0
+}
+
+fn densify_3d_with_metrics(
+    index: &Index,
+    surface: &query::Surface,
+    route: &[LtMlsPose],
+    config: &LtMlsGroundConfig,
+    blocked_regions: &[LtMlsMetricRegion],
+) -> (Vec<LtMlsPose>, Vec<f64>, Vec<f64>) {
     let res = config.resolution;
     let spacing = SMOOTH_SPACING_CELLS * res;
     let (step_tol, _) = step_limits(config);
     let dev_tol = step_tol + 0.5 * res;
     let mut out = Vec::with_capacity(route.len() * 2);
+    let mut costs = Vec::with_capacity(route.len() * 2);
+    let mut lens = Vec::with_capacity(route.len() * 2);
+    let fallback_len = |a: LtMlsPoint, b: LtMlsPoint| {
+        (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z)
+    };
     out.push(route[0]);
     for w in route.windows(2) {
         let (a, b) = (w[0].point, w[1].point);
@@ -557,9 +784,18 @@ fn densify_3d(
         let n = (run / spacing).ceil().max(1.0) as usize;
         if n <= 1 {
             out.push(w[1]);
+            if let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) {
+                costs.push(m.cost);
+                lens.push(m.len);
+            } else {
+                costs.push(f64::INFINITY);
+                lens.push(fallback_len(a, b));
+            }
             continue;
         }
         let mut sub = Vec::with_capacity(n + 1);
+        let mut sub_costs = Vec::with_capacity(n);
+        let mut sub_lens = Vec::with_capacity(n);
         sub.push(w[0]);
         let mut ok = true;
         for k in 1..n {
@@ -584,34 +820,48 @@ fn densify_3d(
                 y: probe.y,
                 z: pt_z,
             };
-            if chord_metrics(index, surface, sub.last().unwrap().point, pt, config, blocked_regions)
-                .is_none()
-            {
+            let Some(m) =
+                chord_metrics(index, surface, sub.last().unwrap().point, pt, config, blocked_regions)
+            else {
                 ok = false;
                 break;
-            }
+            };
+            sub_costs.push(m.cost);
+            sub_lens.push(m.len);
             sub.push(LtMlsPose {
                 point: pt,
                 yaw: 0.0,
                 has_yaw: 0,
             });
         }
-        if ok
-            && chord_metrics(
+        if ok {
+            if let Some(m_last) = chord_metrics(
                 index,
                 surface,
                 sub.last().unwrap().point,
                 b,
                 config,
                 blocked_regions,
-            )
-            .is_some()
-        {
-            out.extend_from_slice(&sub[1..]);
+            ) {
+                out.extend_from_slice(&sub[1..]);
+                out.push(w[1]);
+                costs.extend_from_slice(&sub_costs);
+                costs.push(m_last.cost);
+                lens.extend_from_slice(&sub_lens);
+                lens.push(m_last.len);
+                continue;
+            }
         }
         out.push(w[1]);
+        if let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) {
+            costs.push(m.cost);
+            lens.push(m.len);
+        } else {
+            costs.push(f64::INFINITY);
+            lens.push(fallback_len(a, b));
+        }
     }
-    out
+    (out, costs, lens)
 }
 
 fn elastic_smooth_3d(
@@ -626,24 +876,11 @@ fn elastic_smooth_3d(
         return Ok(route);
     }
     let res = config.resolution;
-    let (step_tol, _) = step_limits(config);
+    let (step_tol, step_cells) = step_limits(config);
     let dev_tol = step_tol + 0.5 * res;
-    let mut pts = densify_3d(index, surface, &route, config, blocked_regions);
-    let mut costs: Vec<f64> = Vec::with_capacity(pts.len() - 1);
-    let mut lens: Vec<f64> = Vec::with_capacity(pts.len() - 1);
-    for w in pts.windows(2) {
-        if let Some(m) = chord_metrics(index, surface, w[0].point, w[1].point, config, blocked_regions)
-        {
-            costs.push(m.cost);
-            lens.push(m.len);
-        } else {
-            let d = (w[1].point.x - w[0].point.x)
-                .hypot(w[1].point.y - w[0].point.y)
-                .hypot(w[1].point.z - w[0].point.z);
-            costs.push(f64::INFINITY);
-            lens.push(d);
-        }
-    }
+    let chord_dev_tol = (res + 0.05).min(dev_tol);
+    let (mut pts, mut costs, mut lens) =
+        densify_3d_with_metrics(index, surface, &route, config, blocked_regions);
 
     let mut dirty = vec![true; pts.len()];
     for _ in 0..SMOOTH_ITERS {
@@ -703,6 +940,20 @@ fn elastic_smooth_3d(
                 y: cand_xy.y,
                 z: nz,
             };
+            // Exact fast reject: `chord_metrics(cand, next)` unconditionally tests `cand`
+            // at k = 0 unless `cand` coincides with `next`.
+            if (next.x - cand.x).hypot(next.y - cand.y) > EPS {
+                let Some((cand_cell, cand_idx)) =
+                    column_ground_surface_indexed(index, cand, res, chord_dev_tol)
+                else {
+                    continue;
+                };
+                if !smooth_wall_penalty_idx(surface, cand_idx).is_finite()
+                    || !torso_clear_at(index, cand.x, cand.y, cand_cell.z, config, step_cells)
+                {
+                    continue;
+                }
+            }
             let Some(m_in) = chord_metrics(index, surface, prev, cand, config, blocked_regions)
             else {
                 continue;
@@ -744,24 +995,30 @@ fn prune_collinear_3d(
         return Ok(route);
     }
     let n = route.len();
-    let seg_cost: Vec<f64> = route
-        .windows(2)
-        .map(|w| {
-            chord_metrics(index, surface, w[0].point, w[1].point, config, blocked_regions)
-                .map_or(f64::INFINITY, |m| m.cost)
-        })
-        .collect();
+    let mut prefix_cost = vec![0.0_f64; n];
+    let mut prefix_inf = vec![0u32; n];
+    for k in 1..n {
+        if let Some(m) =
+            chord_metrics(index, surface, route[k - 1].point, route[k].point, config, blocked_regions)
+        {
+            prefix_cost[k] = prefix_cost[k - 1] + m.cost;
+            prefix_inf[k] = prefix_inf[k - 1];
+        } else {
+            prefix_cost[k] = prefix_cost[k - 1];
+            prefix_inf[k] = prefix_inf[k - 1] + 1;
+        }
+    }
     let mut out = vec![route[0]];
     let mut anchor = 0usize;
     while anchor + 1 < n {
         if cancel() {
             return Err(QueryError::Cancelled);
         }
-        let mut best = anchor + 1;
-        let mut acc_cost = seg_cost[anchor];
         let a = route[anchor].point;
+        // Find the longest collinear span first (pure math), then test chord_metrics
+        // once from the farthest valid endpoint backwards.
+        let mut max_j = anchor + 1;
         for j in (anchor + 2)..n {
-            acc_cost += seg_cost[j - 1];
             let b = route[j].point;
             // Keep smooth curve turns intact; collapse runs that stay within 4 cm of the chord.
             let abx = b.x - a.x;
@@ -784,9 +1041,21 @@ fn prune_collinear_3d(
             if !near_linear {
                 break;
             }
-            if let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) {
+            max_j = j;
+        }
+        let mut best = anchor + 1;
+        for j in ((anchor + 2)..=max_j).rev() {
+            let acc_cost = if prefix_inf[j] > prefix_inf[anchor] {
+                f64::INFINITY
+            } else {
+                prefix_cost[j] - prefix_cost[anchor]
+            };
+            if let Some(m) =
+                chord_metrics(index, surface, a, route[j].point, config, blocked_regions)
+            {
                 if m.cost <= acc_cost + 1e-4 {
                     best = j;
+                    break;
                 }
             }
         }
@@ -997,6 +1266,7 @@ pub(crate) fn query_ground(
     let mut budget = Budget {
         remaining: config.max_iterations as usize,
     };
+    let (_, step_cells) = step_limits(&config);
     let mut stage = QueryStage::None;
     let path = query::plan_budgeted_with_fast_policy(
         state,
@@ -1026,7 +1296,7 @@ pub(crate) fn query_ground(
                                 config.robot_radius,
                                 config.body_height,
                             )
-                            && line_torso_clear(index, start.point, pb, res, config.body_height)
+                            && endpoint_connector_clear(index, start.point, pb, &config, step_cells)
                     }
                 },
                 2 => match goal_on_surface {
@@ -1034,14 +1304,22 @@ pub(crate) fn query_ground(
                     None => {
                         let pa = cell_ground_point(a, res);
                         (pa.z - goal.point.z).abs() <= z_tol + res + EPS
+                            && step_and_slope_ok(pa, goal.point, &config)
+                            && !any_region_blocks(
+                                blocked_regions,
+                                pa,
+                                pa,
+                                config.robot_radius,
+                                config.body_height,
+                            )
                             && !any_region_blocks(
                                 blocked_regions,
                                 pa,
                                 goal.point,
-                                config.robot_radius,
+                                0.0,
                                 config.body_height,
                             )
-                            && line_torso_clear(index, pa, goal.point, res, config.body_height)
+                            && endpoint_connector_clear(index, goal.point, pa, &config, step_cells)
                     }
                 },
                 _ => {
@@ -1744,5 +2022,75 @@ mod tests {
             !qs.has_materialized_adjacency(),
             "disjoint component short-circuit must skip full-map surface_search"
         );
+    }
+
+    // Verifies goals in the robot_radius margin outside a blocked region snap to a safe clear
+    // node, goals inside the region core still fail, and boundary-cell endpoints do not self-block.
+    #[test]
+    fn goal_snap_clears_blocked_margin() {
+        let mut occupied = Vec::new();
+        for x in 0..16 {
+            for y in 0..9 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        // Static wall edge at x = 14, y = 4..=5.
+        for y in 4..=5 {
+            for z in 1..=3 {
+                occupied.push(SurfaceCell::new(14, y, z));
+            }
+        }
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 2,
+                horizontal_hop_cells: 2,
+                ..GraphConfig::default()
+            },
+        );
+        let cfg = LtMlsGroundConfig {
+            resolution: 0.20,
+            robot_radius: 0.48,
+            body_height: 0.80,
+            max_step: 0.25,
+            max_slope: 0.0,
+            z_tolerance: 0.50,
+            max_snap_cells: 6,
+            max_iterations: 50_000,
+            smooth: 1,
+        };
+        let start = pose(0.50, 0.90, 0.20);
+        // Live obstacle box at x in [2.0, 2.4], y in [0.6, 1.0].
+        let live_box = LtMlsMetricRegion {
+            min: pt(2.0, 0.6, 0.0),
+            max: pt(2.4, 1.0, 1.2),
+        };
+        // Goal at x = 1.65 (outside box, inside 0.48 m margin [1.52..2.88]) snaps to a clear node <= 1.52.
+        let snapped = state
+            .query_ground(start, pose(1.65, 0.85, 0.20), cfg, &[live_box], || false)
+            .expect("margin goal outside obstacle core must snap to safe clear node");
+        let end = snapped.last().unwrap().point;
+        assert!(
+            !region_blocks_segment(live_box, end, end, cfg.robot_radius, cfg.body_height),
+            "snapped endpoint {end:?} must stay clear of full robot_radius margin"
+        );
+        // Goal inside the uninflated box core itself must remain rejected.
+        let core_err = state
+            .query_ground(start, pose(2.20, 0.80, 0.20), cfg, &[live_box], || false)
+            .expect_err("goal inside blocked region core must fail");
+        assert_eq!(core_err.error, QueryError::GoalUnreachable);
+        // Goal placed slightly inside static boundary cell (14, 4) (x=2.82) snaps out to clear floor.
+        let wall_snap = state
+            .query_ground(start, pose(2.82, 0.90, 0.20), cfg, &[], || false)
+            .expect("boundary cell goal must not self-block in line_torso_clear");
+        assert!(wall_snap.last().unwrap().point.x < 2.80);
     }
 }

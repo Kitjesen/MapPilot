@@ -230,7 +230,7 @@ LocalPlanner's private failures, and local planning does not rewrite the saved m
 explicit alternative. The execution layer depends on the module interface.
 
 See [runtime conditions and parameters](runtime.md#route-trajectory-and-motion-conditions)
-and the [native navigation interfaces](../src/nav/cpp/README.md).
+and the [native compute kernels](../src/kernels/README.md).
 
 ## Motion authority
 

@@ -1108,3 +1108,28 @@ def test_websocket_rejects_removed_heartbeat_stop_and_resume_protocol(monkeypatc
             assert commands.calls == []
     finally:
         gateway.stop()
+
+
+# Setting _stop_event ends active SSE streams cleanly within graceful shutdown budget.
+def test_sse_stream_exits_on_shutdown(monkeypatch) -> None:
+    monkeypatch.setenv("LINGTU_COMMAND_OUTPUT_MODE", "endpoint_only")
+    gateway = GatewayModule()
+    gateway.setup()
+    try:
+        client = TestClient(gateway._app)
+
+        def _signal_stop() -> None:
+            time.sleep(0.15)
+            gateway._stop_event.set()
+
+        stopper = threading.Thread(target=_signal_stop, daemon=True)
+        stopper.start()
+        started = time.monotonic()
+        with client.stream("GET", "/api/v1/events") as resp:
+            assert resp.status_code == 200
+            chunks = list(resp.iter_lines())
+        elapsed = time.monotonic() - started
+        assert chunks
+        assert elapsed < 2.0
+    finally:
+        gateway.stop()

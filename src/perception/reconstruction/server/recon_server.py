@@ -48,6 +48,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -252,7 +253,7 @@ class ReconServer:
     async def _run_job_async(
         self, job: ReconJob, keyframes: list, options: dict
     ) -> None:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             self._executor, self._run_job_sync, job, keyframes, options
         )
@@ -314,6 +315,17 @@ def create_app(
             "Run: pip install fastapi uvicorn python-multipart"
         ) from exc
 
+    server = ReconServer(
+        backend=backend,
+        output_dir=Path(output_dir),
+        auto_trigger_frames=auto_trigger_frames,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: Any):
+        server.set_event_loop(asyncio.get_running_loop())
+        yield
+
     app = FastAPI(
         title="LingTu Reconstruction Server",
         description=(
@@ -321,17 +333,8 @@ def create_app(
             "3D reconstruction (TSDF, NeRF, Gaussian Splatting)."
         ),
         version="1.0.0",
+        lifespan=lifespan,
     )
-
-    server = ReconServer(
-        backend=backend,
-        output_dir=Path(output_dir),
-        auto_trigger_frames=auto_trigger_frames,
-    )
-
-    @app.on_event("startup")
-    async def _startup():
-        server.set_event_loop(asyncio.get_event_loop())
 
     @app.get("/health")
     async def health():

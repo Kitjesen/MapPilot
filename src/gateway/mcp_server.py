@@ -789,11 +789,14 @@ class MCPServerModule(Module, layer=6):
             return mcp._capabilities_payload()
 
         try:
+            ws_protocols = getattr(getattr(uvicorn, "config", None), "WS_PROTOCOLS", ())
+            ws_impl = "websockets-sansio" if "websockets-sansio" in ws_protocols else "auto"
             config = uvicorn.Config(
                 app,
                 host=self._host,
                 port=self._port,
                 log_level="warning",
+                ws=ws_impl,
             )
             server = uvicorn.Server(config)
             with self._lifecycle_lock:

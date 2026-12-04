@@ -9,9 +9,8 @@ The Go2/NX live result below does not establish that Thunder or G20 is ready.
 The [delivery and acceptance guide](DELIVERY.md) records the supported-source
 matrix, effective device configuration, release procedure and remaining field
 qualification. A source adapter or active service is not a product acceptance.
-For isolated receiver qualification, the [foreground video Gateway](../../../../../gateway/VIDEO_PROBE.md)
-exposes real status and WHEP without starting a navigation Product. It is a
-development test entry point, not a camera-only production deployment mode.
+For isolated receiver qualification, Gateway exposes real status and WHEP
+signalling routes documented in [docs/api.md](../../../../../../docs/api.md).
 
 `lingtu_camera_webrtc` reads existing native color SHM into GStreamer. The
 camera remains the only physical-device owner; perception still receives the
@@ -115,19 +114,13 @@ The DOSO design preview is mock data and does not connect to this service.
 
 ## GStreamer build and playback
 
-Approved development versions are recorded in
-[`video.json`](../../../../../../scripts/build/locks/video.json): GStreamer
-1.28.8 and gst-plugins-rs 0.15.4. `whepserversink` needs GStreamer 1.28.
-System GStreamer 1.24 can compile and run the H.264 reference branch, but cannot
-provide native WHEP.
-
-The isolated 1.28.8/0.15.4 runtime was built and used for actual browser playback
-on 2026-10-17. Rust transitive dependencies are fixed in
-[`video-cargo.lock`](../../../../../../scripts/build/locks/video-cargo.lock);
-the preparation helper uses `cargo cbuild/cinstall --locked`. Source, tools and
-compiler intermediates live under `${XDG_CACHE_HOME:-${HOME}/.cache}/lingtu/video/`,
-so a WSL restart does not discard the build. The installed prefix stays under
-`build/deps/video/prefix/` and does not replace the system GStreamer.
+Native WebRTC video now runs as pure Rust (`lingtu_camera_webrtc`,
+`lingtu_video_enc`, and `lingtu_whep`) under
+[`camera_rt`](../../../../../kernels/media/camera_rt/Cargo.toml) and
+[`whep_server`](../../../../../kernels/media/whep_server/Cargo.toml) with zero
+GStreamer runtime dependency. Historical GStreamer 1.28.8 / gst-plugins-rs
+0.15.4 lockfiles have been retired; build prerequisites are checked by
+[`prepare_camera_video.sh`](../../../../../../scripts/build/prepare_camera_video.sh).
 
 ```bash
 # Isolated dependencies, without replacing the system multimedia stack.
@@ -176,9 +169,8 @@ the signaller's advertised ICE server. The browser's ICE configuration remains
 the Host's `LINGTU_WEBRTC_ICE_SERVERS` setting. STUN does not relay media or
 guarantee connectivity through every NAT.
 
-For GStreamer 1.24, `--output FILE|-` selects Annex-B H.264. The
-[`go2rtc template`](../../../../../../config/go2rtc.yaml) consumes stdout
-without opening `/dev/video*`. This reference uses fixed encoder settings:
+Historically, GStreamer 1.24 `--output FILE|-` selected Annex-B H.264 for a
+go2rtc consumer without opening `/dev/video*`. That reference used fixed encoder settings:
 WebRTC feedback does not control the upstream encoder. Native WHEP leaves raw
 input under the sink's encoder and congestion-control ownership; actual
 adaptation remains a network qualification task. Browser and server both need

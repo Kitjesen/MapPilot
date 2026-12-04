@@ -97,13 +97,14 @@ def test_runtime_uses_role_named_paths() -> None:
     assert (SIM_ROOT / "runtime" / "visual" / "RobotSimUE" / "RobotSimUE.uproject").is_file()
     assert (REPO_ROOT / "src" / "kernels" / "sim" / "sim_adapters" / "Cargo.toml").is_file()
     assert not (SIM_ROOT / "adapters" / "dds").exists()
+    assert not (SIM_ROOT / "adapters" / "gazebo").exists()
 
 
 def test_public_python_surfaces_import() -> None:
     modules = (
         "sim.catalog.importers",
         "sim.compat.engine.mujoco",
-        "sim.adapters.gazebo",
+        "sim.adapters.shm",
         "sim.diagnostics",
         "sim.evaluation.navigation_replay",
         "sim.tools.planning.octoplanner3d_route_viz",
