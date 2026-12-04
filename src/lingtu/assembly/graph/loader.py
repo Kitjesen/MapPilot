@@ -24,6 +24,7 @@ PRODUCT_HOST_CAPABILITIES = frozenset(
         "semantic_planning",
         "inspection_evidence",
         "exploration_adapter",
+        "surface_semantics",
     }
 )
 PRODUCT_HOST_FIELDS = frozenset(
@@ -47,6 +48,8 @@ PRODUCT_HOST_FIELDS = frozenset(
         "person_appearance_margin",
         "inspection_evidence_max_rgb_odom_skew_s",
         "map_artifact_gate_required",
+        "surface_query_topic",
+        "surface_query_timeout_s",
     }
 )
 

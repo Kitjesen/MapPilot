@@ -54,6 +54,7 @@ PRODUCT_MODE_UNITS = (
     "lt-explore.service",
     "lt-camera.service",
     "lt-video.service",
+    "lt-surface.service",
     "lt-host.service",
 )
 
@@ -150,9 +151,9 @@ def test_driver_installation_uses_robot_config_and_the_service_catalog() -> None
     install_all = _read("install_services.sh")
     install_driver = _read("install_driver_service.sh")
 
-    assert '[ "${service}" = "driver" ]' in install_all
+    assert '[ "${svc}" = "driver" ]' in install_all
     assert 'bash "${SCRIPT_DIR}/install_driver_service.sh"' in install_all
-    assert 'bash "${SCRIPT_DIR}/install_catalog_service.sh" "${service}"' in install_all
+    assert 'sudo cp "${SCRIPT_DIR}/${unit}" "${systemd_dir}/${unit}"' in install_all
     assert "load_config" in install_driver
     assert "validate_config" in install_driver
     assert 'install_catalog_service.sh" driver' in install_driver

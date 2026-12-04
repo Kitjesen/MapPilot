@@ -39,8 +39,8 @@ path = "src/bin/lingtu_camera_player.rs"
 
 [dependencies]
 lingtu_recording_core_rs = { path = "../recording_core" }
-lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
-zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream", "shared-memory", "unstable"] }
+lingtu_zenoh_bus = { package = "lingtu_zenoh_bus_core", path = "../../transport/zenoh_bus_core" }
+zenoh = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

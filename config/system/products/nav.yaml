@@ -13,8 +13,8 @@ variants:
     require_map_scene: false
   semantic:
     includes: [camera]
-    processes_add: [camera, video]
-    optional_processes_add: [video]
+    processes_add: [camera, video, surface]
+    optional_processes_add: [video, surface]
     capabilities_add: [camera_preview]
     # RGB-D semantic perception and language planning over native navigation.
     topics_add:
@@ -31,6 +31,7 @@ variants:
         - goal_commands
         - semantic
         - semantic_planning
+        - surface_semantics
       detector: yolo_world
       llm: kimi
       default_classes: person . bottle . cup

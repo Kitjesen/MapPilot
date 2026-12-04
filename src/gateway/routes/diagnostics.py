@@ -205,7 +205,9 @@ def build_active_backend_status(gw: Any) -> dict[str, Any]:
 
 def _build_active_backend_status_impl(gw: Any) -> dict[str, Any]:
     modules: dict[str, Any] = {}
-    for name, module in (getattr(gw, "_all_modules", None) or {}).items():
+    from gateway.services.module_refs import host_modules
+
+    for name, module in host_modules(gw).items():
         try:
             if not hasattr(module, "health"):
                 continue
@@ -908,8 +910,10 @@ def register_diagnostic_routes(app, gw) -> None:
             tar.addfile(info, io.BytesIO(data))
 
         with tarfile.open(tmp_path, "w:gz") as tar:
+            from gateway.services.module_refs import host_modules
+
             modules_info: dict[str, Any] = {}
-            for name, module in (getattr(gw, "_all_modules", None) or {}).items():
+            for name, module in host_modules(gw).items():
                 try:
                     if hasattr(module, "health"):
                         modules_info[name] = module.health()

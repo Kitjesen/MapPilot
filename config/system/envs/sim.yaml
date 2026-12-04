@@ -46,12 +46,14 @@ backends:
       - nav
       - driver
       - camera
+      - surface
       - explore
       - host
     support_processes:
       - mujoco_feeder
     stop_before_start:
       - host_runtime
+      - surface_runtime
       - explore_runtime
       - nav_runtime
       - traversability_runtime
@@ -299,6 +301,27 @@ backends:
             env: {LINGTU_DDS_DOMAIN_ID: "231"}
             artifact: {path: build/nav_endpoint/lingtu_explore_dds}
             readiness: {kind: file, target: explore.status.json}
+            shutdown: {kind: process}
+      surface_runtime:
+        target: surface_runtime
+        lifecycle: mode
+        order: 82
+        timeout_s: 15
+        provides: [surface]
+        platforms:
+          windows:
+            argv: [build/surface-windows/Release/surfaced.exe, --domain-id, "17"]
+            cwd: .
+            env: {LINGTU_DDS_DOMAIN_ID: "17"}
+            artifact: {path: build/surface-windows/Release/surfaced.exe}
+            readiness: {kind: file, target: surface.status.json}
+            shutdown: {kind: process}
+          linux:
+            argv: [build/surface/surfaced, --domain-id, "231"]
+            cwd: .
+            env: {LINGTU_DDS_DOMAIN_ID: "231"}
+            artifact: {path: build/surface/surfaced}
+            readiness: {kind: file, target: surface.status.json}
             shutdown: {kind: process}
       host_runtime:
         target: host_runtime

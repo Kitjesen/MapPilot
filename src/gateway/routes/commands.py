@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from gateway.navigation.commands import (
     CommandBoundaryError,
 )
+from gateway.services.module_refs import get_host_module
 from gateway.schemas import (
     AgentTaskCancelRequest,
     BotProfileRequest,
@@ -266,8 +267,7 @@ def register_command_routes(app, gw) -> None:
         responses=CONTROL_COMMAND_ERROR_RESPONSES,
     )
     async def post_visual_servo(body: VisualServoRequest):
-        modules = getattr(gw, "_all_modules", {}) or {}
-        visual_servo = modules.get("VisualServoModule")
+        visual_servo = get_host_module(gw, "VisualServoModule")
         if visual_servo is None:
             return command_service.rejected_response(
                 "visual_servo",
@@ -283,7 +283,7 @@ def register_command_routes(app, gw) -> None:
             )
 
         if body.mode != "stop":
-            perception = modules.get("PerceptionModule")
+            perception = get_host_module(gw, "PerceptionModule")
             perception_health = (
                 perception.health()
                 if perception is not None and callable(getattr(perception, "health", None))
@@ -489,8 +489,7 @@ def register_command_routes(app, gw) -> None:
         summary="Read one Follow execution",
     )
     async def get_follow_task(follow_task_id: str, product_session_id: str):
-        modules = getattr(gw, "_all_modules", {}) or {}
-        visual_servo = modules.get("VisualServoModule")
+        visual_servo = get_host_module(gw, "VisualServoModule")
         query = getattr(visual_servo, "get_follow_task", None)
         if not callable(query):
             return {
@@ -509,7 +508,7 @@ def register_command_routes(app, gw) -> None:
 
     @app.get("/api/v1/follow/{follow_task_id}/selection", summary="Read the frame and candidates for operator confirmation")
     async def get_follow_selection(follow_task_id: str, product_session_id: str, refresh: bool = False):
-        servo = (getattr(gw, "_all_modules", {}) or {}).get("VisualServoModule")
+        servo = get_host_module(gw, "VisualServoModule")
         if servo is None:
             return {"found": False, "reason": "visual_servo_unavailable"}
         return await asyncio.to_thread(servo.get_follow_selection, follow_task_id, product_session_id, refresh)
@@ -518,7 +517,7 @@ def register_command_routes(app, gw) -> None:
     async def confirm_follow_target(follow_task_id: str, body: FollowTargetConfirmRequest):
         if body.follow_task_id != follow_task_id:
             raise HTTPException(422, detail={"reason": "follow_task_mismatch"})
-        servo = (getattr(gw, "_all_modules", {}) or {}).get("VisualServoModule")
+        servo = get_host_module(gw, "VisualServoModule")
         if servo is None:
             return {"accepted": False, "reason": "visual_servo_unavailable"}
 
@@ -558,8 +557,7 @@ def register_command_routes(app, gw) -> None:
         responses=CONTROL_COMMAND_ERROR_RESPONSES,
     )
     async def cancel_follow_task(follow_task_id: str, body: FollowTaskCancelRequest):
-        modules = getattr(gw, "_all_modules", {}) or {}
-        visual_servo = modules.get("VisualServoModule")
+        visual_servo = get_host_module(gw, "VisualServoModule")
         cancel_follow = getattr(visual_servo, "cancel_follow_task", None)
         if not callable(cancel_follow):
             return command_service.rejected_response(

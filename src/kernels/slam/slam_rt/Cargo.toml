@@ -21,8 +21,8 @@ path = "src/bin/slamd.rs"
 lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_map_opt_core = { path = "../map_opt_core" }
 lingtu_slam_core = { path = "../lidar_frontend" }
-lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
-serde_json = "1.0"
+lingtu_zenoh_bus = { package = "lingtu_zenoh_bus_core", path = "../../transport/zenoh_bus_core" }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

@@ -110,7 +110,8 @@ def test_thunder_service_installer_defaults_to_native_field_cpp_stack() -> None:
     assert "lingtu.real.service_catalog install-modes" in text
     assert 'catalog_services_for_mode "${MODE}"' in text
     assert 'run_catalog_services "${service_text}"' in text
-    assert 'bash "${SCRIPT_DIR}/install_catalog_service.sh" "${service}"' in text
+    assert "from lingtu.real.service_catalog import service_install_unit, service_spec" in text
+    assert 'sudo cp "${SCRIPT_DIR}/${unit}" "${systemd_dir}/${unit}"' in text
     assert 'bash "${SCRIPT_DIR}/install_driver_service.sh"' in text
     assert "PYTHONPATH=" in text
     assert "camera-dds|native-camera|camera" not in text
@@ -384,17 +385,19 @@ def test_thunder_slam_dds_service_runs_cpp_runtime() -> None:
 def test_slam_runtime_uses_persisted_track_seed_before_fallback_seed() -> None:
     text = _read("src/kernels/slam/slam_rt/src/slamd_runtime.rs")
 
-    assert "load_track_seed(&cli.track_against_map_seed_file, &cli.map_path)" in text
+    assert "pub fn load_track_seed(" in text
     assert "save_track_seed(" in text
     assert "track_against_map_initial_pose" in text
-    assert "let mut track_against_map_seed = startup_track_seed;" in text
+    assert "MapTrackingState::new(" in text
+    assert "explicit_pose.or_else(|| load_track_seed(seed_file, &map_path))" in text
     track_request = text.split('if action == "track_against_map" {', 1)[1].split(
         'if action != "load_map"', 1
     )[0]
-    assert "track_against_map_seed = track_seed_for_request(" in track_request
-    assert "&track_against_map_path," in track_request
+    assert "tracking.reset_for_track_request(" in track_request
+    assert "&request.map_path," in track_request
     assert ".has_initial_pose" in track_request
-    assert "track_against_map_path == cli.map_path" in text
+    assert "&cli.track_against_map_seed_file," in track_request
+    assert "load_track_seed(seed_file, target_map)" in text
 
 
 def test_slam_track_against_map_waits_for_inputs_without_disabling() -> None:
@@ -439,7 +442,7 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert "User=" not in unit
     assert "\nRuntimeDirectory=lingtu-mapd\n" in unit
     assert "RuntimeDirectoryMode=0770" in unit
-    assert "UMask=0007" in unit
+    assert "UMask=0002" in unit
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "LINGTU_MAPD_STATE_HZ=" not in unit
     assert "LINGTU_MAPD_STATUS_FILE" in main
@@ -1207,7 +1210,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
     cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
 
-    assert "use lingtu_zenoh_bus::BusSession;" in navd_bin
+    assert "use lingtu_zenoh_bus::BusSession;" in navd_bin or "use lingtu_zenoh_bus::{BusSession" in navd_bin
     assert "topics::CMD_VEL.wire_key" in navd_bin
     assert "topics::CMD_VEL.qos" in navd_bin
     assert "dds_qset_reliability" not in navd_bin
@@ -1314,6 +1317,7 @@ def test_persistent_stack_units_target_lt_stack_without_session_gate() -> None:
         "scripts/deploy/thunder/lt-explore.service",
         "scripts/deploy/thunder/lt-camera.service",
         "scripts/deploy/thunder/lt-video.service",
+        "scripts/deploy/thunder/lt-surface.service",
         "scripts/deploy/thunder/lt-host.service",
     )
     for relative in expected_units:

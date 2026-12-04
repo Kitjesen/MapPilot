@@ -25,7 +25,7 @@ from tools._cdr_codegen import (
 
 PYTHON_OUTPUT = ROOT / "src" / "message" / "topics.py"
 CPP_OUTPUT = ROOT / "src" / "message" / "generated" / "topics.hpp"
-ZENOH_RS_GEN_DIR = ROOT / "src" / "kernels" / "transport" / "zenoh_bus" / "src" / "generated"
+ZENOH_RS_GEN_DIR = ROOT / "src" / "kernels" / "transport" / "zenoh_bus_core" / "src" / "generated"
 IDL_DIR = ROOT / "src" / "message" / "idl"
 IDL_OUTPUT = IDL_DIR / "messages.idl"
 IDL_DOMAINS = (

@@ -6,6 +6,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Final
 
+from gateway.services.module_refs import get_host_module
 from runtime.msgs.nav import NavigationLifecycle
 
 
@@ -176,8 +177,7 @@ def _read_durable_task_record(
 ) -> tuple[Mapping[str, Any] | None, str]:
     goals = getattr(gw, "_goals", None)
     if goals is None:
-        modules = getattr(gw, "_all_modules", None)
-        goals = modules.get("nav.goals") if isinstance(modules, Mapping) else None
+        goals = get_host_module(gw, "nav.goals")
     get_task = getattr(goals, "get_task", None)
     if not callable(get_task):
         return None, ""

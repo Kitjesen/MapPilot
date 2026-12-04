@@ -30,9 +30,11 @@ def test_real_nav_semantic_variant_compiles_the_existing_semantic_stack() -> Non
         "driver",
         "camera",
         "video",
+        "surface",
         "host",
     }
     assert plan.process("video").required is False
+    assert plan.process("surface").required is False
     assert {
         "/camera/color/image_raw",
         "/camera/depth/image_raw",

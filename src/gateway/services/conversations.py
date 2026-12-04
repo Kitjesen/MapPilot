@@ -7,9 +7,11 @@ import json
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from gateway.services.module_refs import get_host_module
+
 
 def owner(gw):
-    agent = (getattr(gw, "_all_modules", {}) or {}).get("AgentPlannerModule")
+    agent = getattr(gw, "_agent", None) or get_host_module(gw, "AgentPlannerModule")
     if agent is None:
         raise HTTPException(503, detail={"reason": "agent_unavailable"})
     return agent

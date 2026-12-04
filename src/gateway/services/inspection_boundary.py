@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from gateway.services.module_refs import get_host_module
+
 
 class InspectionBoundaryError(RuntimeError):
     """Raised when the inspection service is absent or rejects an operation."""
@@ -17,10 +19,7 @@ def inspection_service(gateway: Any) -> Any | None:
     service = getattr(gateway, "_inspection", None)
     if service is not None:
         return service
-    modules = getattr(gateway, "_all_modules", None)
-    if isinstance(modules, dict):
-        return modules.get("nav.inspection")
-    return None
+    return get_host_module(gateway, "nav.inspection")
 
 
 def invoke_inspection(gateway: Any, method: str, **kwargs: Any) -> Any:

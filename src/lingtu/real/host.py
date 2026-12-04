@@ -2,56 +2,50 @@
 
 from __future__ import annotations
 
-import logging
 import os
-import signal
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from lingtu.host_runner import install_stop_signals, run_host_plan
 from lingtu.run_plan import RunPlan
 
-logger = logging.getLogger(__name__)
+
+def _prepare_gateway_before_start(system: Any) -> None:
+    gateway = _module(system, "GatewayModule")
+    if gateway is not None and callable(getattr(gateway, "_run_server", None)):
+        gateway._defer_server = True
+
+
+def _serve_until_stopped(system: Any, event: threading.Event) -> int:
+    gateway = _module(system, "GatewayModule")
+    if gateway is None or not callable(getattr(gateway, "_run_server", None)):
+        event.wait()
+        return 0
+    stopped_cleanly = bool(gateway._run_server(event))
+    return 0 if stopped_cleanly or event.is_set() else 1
 
 
 def run(stop_event: threading.Event | None = None) -> int:
     """Build and run the Host from the RunPlan published by ProductControl."""
-
     event = stop_event if stop_event is not None else threading.Event()
     plan = _load_plan(os.environ)
-    system = plan.build()
-    try:
-        gateway = _module(system, "GatewayModule")
-        if gateway is not None and callable(getattr(gateway, "_run_server", None)):
-            gateway._defer_server = True
-
-        system.start()
-
-        if gateway is None or not callable(getattr(gateway, "_run_server", None)):
-            event.wait()
-            return 0
-
-        stopped_cleanly = bool(gateway._run_server(event))
-        return 0 if stopped_cleanly or event.is_set() else 1
-    finally:
-        failed = sys.exc_info()[0] is not None
-        try:
-            system.stop()
-        except Exception:
-            if not failed:
-                raise
-            logger.exception("Failed to stop Host after an earlier failure")
+    return run_host_plan(
+        plan,
+        stop_event=event,
+        before_start=_prepare_gateway_before_start,
+        run_body=_serve_until_stopped,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the real Host managed by systemd."""
-
     args = tuple(sys.argv[1:] if argv is None else argv)
     if args:
         raise SystemExit("lingtu.real.host does not accept CLI arguments")
     stop_event = threading.Event()
-    _install_signal_handlers(stop_event)
+    install_stop_signals(stop_event)
     return run(stop_event)
 
 
@@ -88,14 +82,6 @@ def _module(system: Any, name: str) -> Any | None:
         return system.get_module(name)
     except (KeyError, AttributeError):
         return None
-
-
-def _install_signal_handlers(stop_event: threading.Event) -> None:
-    def request_stop(_signum: int, _frame: object) -> None:
-        stop_event.set()
-
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, request_stop)
 
 
 if __name__ == "__main__":  # pragma: no cover

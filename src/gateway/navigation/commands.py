@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from gateway.services.module_refs import get_host_module
 from runtime.msgs import NavigationCommandKind, NavigationCommandReceipt
 
 
@@ -24,17 +25,13 @@ def navigation_commands(owner: Any) -> Any | None:
     commands = getattr(owner, "_nav_commands", None)
     if commands is not None:
         return commands
-    modules = getattr(owner, "_all_modules", None)
-    if isinstance(modules, dict):
-        return modules.get("nav.commands")
-    return None
+    return get_host_module(owner, "nav.commands")
 
 
 def _goal_service_operation(owner: Any, method: str) -> Any | None:
     goals = getattr(owner, "_goals", None)
     if goals is None:
-        modules = getattr(owner, "_all_modules", None)
-        goals = modules.get("nav.goals") if isinstance(modules, dict) else None
+        goals = get_host_module(owner, "nav.goals")
     operation = getattr(goals, method, None)
     return operation if callable(operation) else None
 

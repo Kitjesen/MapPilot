@@ -29,6 +29,8 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
+from gateway.services.module_refs import get_host_module
+
 from gateway.maps.locations import upsert_location
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.navigation.status import build_navigation_status
@@ -188,7 +190,7 @@ class MCPServerModule(Module, layer=6):
         self._system_handle = handle
 
     def _capabilities_payload(self) -> dict[str, Any]:
-        gateway = (self._all_modules or {}).get("GatewayModule")
+        gateway = get_host_module(self, "GatewayModule")
         navigation_status = build_navigation_status(gateway) if gateway is not None else None
         tool_names = [tool["name"] for tool in self._tool_list]
         return {
@@ -382,7 +384,7 @@ class MCPServerModule(Module, layer=6):
     )
     def capture_camera(self) -> dict:
         """Capture one robot-camera JPEG through the Gateway camera owner."""
-        gateway = (self._all_modules or {}).get("GatewayModule")
+        gateway = get_host_module(self, "GatewayModule")
         if gateway is None:
             return {"success": False, "error": "camera_gateway_unavailable"}
         return camera_snapshot(gateway)
@@ -394,7 +396,7 @@ class MCPServerModule(Module, layer=6):
     )
     def get_camera_status(self) -> dict:
         """Return camera source and video pipeline status."""
-        gateway = (self._all_modules or {}).get("GatewayModule")
+        gateway = get_host_module(self, "GatewayModule")
         if gateway is None:
             return {"success": False, "error": "camera_gateway_unavailable"}
         return {"success": True, "status": build_camera_status(gateway)}
@@ -510,7 +512,7 @@ class MCPServerModule(Module, layer=6):
     @skill
     def tag_location(self, name: str) -> str:
         """Save the robot's current position under *name* for future navigation."""
-        gateway = (self._all_modules or {}).get("GatewayModule")
+        gateway = get_host_module(self, "GatewayModule")
         if gateway is None:
             return json.dumps({"ok": False, "error": "location_service_unavailable"})
         try:
@@ -568,7 +570,7 @@ class MCPServerModule(Module, layer=6):
             run_id=run_id,
             control_only=control_only,
         )
-        gateway = (self._all_modules or {}).get("GatewayModule")
+        gateway = get_host_module(self, "GatewayModule")
 
         if gateway is None:
             payload = submit_instruction(self, instruction, run_id, control_only)

@@ -10,6 +10,7 @@ from typing import Any
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.schemas import StopRequest
 from gateway.services.control_commands import ControlCommandService
+from gateway.services.module_refs import get_host_module, has_host_module_registry
 from gateway.services.native_control import (
     clear_estop,
     estop,
@@ -25,14 +26,13 @@ logger = logging.getLogger(__name__)
 def cancel_active_tasks_for_estop(gw: Any, *, reason: str = "estop") -> None:
     """Cancel active Agent turns/approvals and VisualServo follow on E-stop."""
 
-    modules = getattr(gw, "_all_modules", None)
-    if not isinstance(modules, Mapping):
+    if not has_host_module_registry(gw):
         return
     for module_name, method_name in (
         ("AgentPlannerModule", "cancel_all_for_estop"),
         ("VisualServoModule", "cancel_for_estop"),
     ):
-        module = modules.get(module_name)
+        module = get_host_module(gw, module_name)
         cancel_fn = getattr(module, method_name, None) if module is not None else None
         if not callable(cancel_fn):
             continue

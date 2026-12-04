@@ -36,6 +36,7 @@ provided_roles:
   - driver
   - camera
   - video
+  - surface
   - explore
   - host
 processes:
@@ -80,6 +81,11 @@ processes:
     lifecycle: mode
     order: 80
     timeout_s: 5
+  surface:
+    target: lt-surface.service
+    lifecycle: mode
+    order: 82
+    timeout_s: 10
   explore:
     target: lt-explore.service
     lifecycle: mode
@@ -97,6 +103,7 @@ stop_before_start:
   # ProductControl confirms zero + driver ACK + odometry stillness before this
   # process plan starts. Keep command producers ahead of nav and driver here.
   - lt-host.service
+  - lt-surface.service
   - lt-explore.service
   - lt-nav.service
   - lt-driver.service

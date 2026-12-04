@@ -11,6 +11,7 @@ use crate::common::{fast_map_with_capacity, FastHashMap};
 pub const TERRAIN_SEMANTICS_FILENAME: &str = "terrain_semantics.bin";
 pub const FILE_MAGIC: [u8; 8] = *b"LTTRSEM1";
 pub const OBS_MAGIC: [u8; 8] = *b"LTSOBSV1";
+pub const RESET_MAGIC: [u8; 8] = *b"LTSRST01";
 pub const SNAP_MAGIC: [u8; 8] = *b"LTTRSNP1";
 pub const FILE_VERSION: u32 = 1;
 pub const DEFAULT_RESOLUTION_M: f32 = 0.15;
@@ -18,6 +19,7 @@ pub const DEFAULT_MIN_OBSERVED: u8 = 32;
 const MAX_RECORD_COUNT: usize = 2_000_000;
 const OBS_HEADER_BYTES: usize = 24;
 const OBS_RECORD_BYTES: usize = 16;
+const RESET_PACKET_BYTES: usize = 16;
 const SNAP_HEADER_BYTES: usize = 32;
 const SNAP_RECORD_BYTES: usize = 16;
 const FILE_HEADER_BYTES: usize = 24;
@@ -239,6 +241,33 @@ impl TerrainSemanticsGrid {
         });
         let removed = before.saturating_sub(self.cells.len());
         if removed > 0 {
+            self.generation = self.generation.saturating_add(1);
+        }
+        removed
+    }
+
+    pub fn decay_observed(&mut self, factor: f32, min_keep: u8) -> usize {
+        if self.cells.is_empty() || !factor.is_finite() || factor >= 1.0 {
+            return 0;
+        }
+        let f = factor.clamp(0.0, 1.0);
+        let keep = min_keep.max(1);
+        let before = self.cells.len();
+        let mut changed = false;
+        self.cells.retain(|_, cell| {
+            let scaled = ((cell.observed as f32) * f).floor().clamp(0.0, 255.0) as u8;
+            if scaled != cell.observed {
+                changed = true;
+            }
+            if scaled < keep {
+                false
+            } else {
+                cell.observed = scaled;
+                true
+            }
+        });
+        let removed = before.saturating_sub(self.cells.len());
+        if changed || removed > 0 {
             self.generation = self.generation.saturating_add(1);
         }
         removed
@@ -484,6 +513,20 @@ impl CombinedTerrainSemantics {
         }
         (penalty, [grad_x, grad_y])
     }
+}
+
+pub fn encode_reset(stamp_ns: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RESET_PACKET_BYTES);
+    out.extend_from_slice(&RESET_MAGIC);
+    out.extend_from_slice(&stamp_ns.to_le_bytes());
+    out
+}
+
+pub fn decode_reset(bytes: &[u8]) -> Option<i64> {
+    if bytes.len() != RESET_PACKET_BYTES || bytes[..8] != RESET_MAGIC {
+        return None;
+    }
+    Some(i64::from_le_bytes(bytes[8..16].try_into().ok()?))
 }
 
 pub fn encode_observation(samples: &[TerrainSample], stamp_ns: i64, voxel_size_m: f32) -> Vec<u8> {
@@ -1063,5 +1106,32 @@ mod tests {
             puddle_cost > 18.0,
             "adjacent unsteppable puddle at 0.45 m must inflate center cost > 18: {puddle_cost}"
         );
+    }
+
+    #[test]
+    fn reset_packet_and_temporal_decay_work() {
+        let pkt = encode_reset(42_000);
+        assert_eq!(decode_reset(&pkt), Some(42_000));
+        assert_eq!(decode_reset(b"SHORT"), None);
+        assert_eq!(decode_reset(&encode_observation(&[], 1, 0.15)), None);
+
+        let mut grid = TerrainSemanticsGrid::new(0.15, 0.5, 100);
+        grid.ingest_samples(&[TerrainSample {
+            x: 0.5,
+            y: 0.5,
+            z: 0.0,
+            risk: 200,
+            steppable: 100,
+            preferred: 0,
+            weight: 80,
+        }]);
+        let gen0 = grid.generation();
+        assert_eq!(grid.decay_observed(0.5, 20), 0);
+        assert!(grid.generation() > gen0);
+        let c = grid.query_ground(0.5, 0.5, 0.0, 0.2, 1).unwrap();
+        assert_eq!(c.observed, 40);
+        let removed = grid.decay_observed(0.25, 20);
+        assert_eq!(removed, 1);
+        assert!(grid.is_empty());
     }
 }

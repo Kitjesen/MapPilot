@@ -1347,7 +1347,7 @@ version = "0.1.0"
 name = "lingtu_gnss_dds"
 version = "0.1.0"
 dependencies = [
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
 ]
 
 [[package]]
@@ -1373,7 +1373,7 @@ dependencies = [
  "libc",
  "lingtu_map_core_rs",
  "lingtu_map_opt_core",
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
  "serde",
  "serde_json",
 ]
@@ -1400,7 +1400,7 @@ dependencies = [
  "lingtu_map_core_rs",
  "lingtu_mls_core",
  "lingtu_nav_core",
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
  "serde",
  "serde_json",
 ]
@@ -1415,7 +1415,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "lingtu_recording_core_rs",
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
  "zenoh",
 ]
 
@@ -1429,7 +1429,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "lingtu_motion_core_rs",
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
  "serde_json",
 ]
 
@@ -1445,8 +1445,25 @@ dependencies = [
  "lingtu_map_core_rs",
  "lingtu_map_opt_core",
  "lingtu_slam_core",
- "lingtu_zenoh_bus",
+ "lingtu_zenoh_bus_core",
  "serde_json",
+]
+
+[[package]]
+name = "lingtu_surface_rt"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "flate2",
+ "libc",
+ "lingtu_map_core_rs",
+ "lingtu_zenoh_bus_core",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1458,6 +1475,14 @@ dependencies = [
 
 [[package]]
 name = "lingtu_zenoh_bus"
+version = "0.1.0"
+dependencies = [
+ "lingtu_zenoh_bus_core",
+ "zenoh",
+]
+
+[[package]]
+name = "lingtu_zenoh_bus_core"
 version = "0.1.0"
 dependencies = [
  "zenoh",

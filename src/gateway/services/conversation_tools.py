@@ -36,6 +36,7 @@ from gateway.schemas import (
 )
 from gateway.services import robot_tools
 from gateway.services.control_commands import ControlCommandService
+from gateway.services.module_refs import get_host_module, has_any_host_module, has_host_module_registry
 from gateway.services.python_analysis import run as run_python
 from gateway.services.telemetry_normalizers import build_locations_response
 from lingtu.mode_controller import MODES, ModeSwitchError
@@ -44,6 +45,20 @@ from lingtu.mode_controller import MODES, ModeSwitchError
 def workbench_tools(gw, *, client_id: str = "web"):
     tools = []
     observations = {}
+    has_host_modules = has_host_module_registry(gw)
+    has_camera = (
+        not has_host_modules
+        or bool(getattr(gw, "_enable_camera", False))
+        or has_any_host_module(gw, ("camera", "CameraJpegRelayModule", "PerceptionModule"))
+    )
+    has_inspection = not has_host_modules or has_any_host_module(
+        gw, ("nav.inspection", "InspectionEvidenceModule")
+    )
+    surface_mod = (
+        getattr(gw, "_surface_semantics", None) or get_host_module(gw, "SurfaceSemanticsModule")
+        if has_host_modules
+        else None
+    )
 
     def bind_agent_task(*, task_id: str = "", request_id: str = "", run_id: str = "",
                         conversation_id: str = "", turn_id: str = "", kind: str) -> None:
@@ -110,14 +125,16 @@ def workbench_tools(gw, *, client_id: str = "web"):
     tool("list_saved_maps", "List saved maps and actual processing/readiness status.", {})
     tool("inspect_saved_map", "Read map metadata and existing navigation regions; no motion.", {"map_id": map_id}, ["map_id"])
     tool("view_saved_map", "Show an interactive 3D saved-map card in the conversation. Use when the operator asks to see, open or rotate a map. Obtain the exact map ID from context or list_saved_maps. Read-only: does not activate, edit or navigate. Geometry is loaded by the viewer, not returned to the model.", {"map_id": map_id}, ["map_id"])
-    tool("list_inspection_routes", "List stored complete inspection routes on the current active map. Read-only; use the returned route ID before starting a route.", {})
+    if has_inspection:
+        tool("list_inspection_routes", "List stored complete inspection routes on the current active map. Read-only; use the returned route ID before starting a route.", {})
     tool("find_inspection_points", "Find named inspection points by name, region name or tag within a map.",
          {"map_id": map_id, "query": {"type": "string"}}, ["map_id"])
-    tool("start_inspection_route", "Start one stored complete inspection route. The route must already exist; this submits the native task and starts its evidence recording. The result confirms submission only, not arrival or inspection completion.",
-         {"route_id": {"type": "string", "minLength": 1},
-          "revision": {"type": "integer", "minimum": 0, "default": 0}}, ["route_id"], writes=True)
-    tool("get_inspection_status", "Read the native lifecycle of one inspection task. Use the exact task_id returned by start_inspection_route until terminal evidence is reported.",
-         {"task_id": {"type": "string", "minLength": 1}}, ["task_id"])
+    if has_inspection:
+        tool("start_inspection_route", "Start one stored complete inspection route. The route must already exist; this submits the native task and starts its evidence recording. The result confirms submission only, not arrival or inspection completion.",
+             {"route_id": {"type": "string", "minLength": 1},
+              "revision": {"type": "integer", "minimum": 0, "default": 0}}, ["route_id"], writes=True)
+        tool("get_inspection_status", "Read the native lifecycle of one inspection task. Use the exact task_id returned by start_inspection_route until terminal evidence is reported.",
+             {"task_id": {"type": "string", "minLength": 1}}, ["task_id"])
     tool("preview_navigation", "Preview a native navigation goal without publishing it. Use exact map-frame coordinates and report the returned feasibility reasons.",
          {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number", "default": 0.0},
           "acceptance_radius_m": {"type": "number", "exclusiveMinimum": 0}}, ["x", "y"])
@@ -149,9 +166,11 @@ def workbench_tools(gw, *, client_id: str = "web"):
     tool("get_robot_capabilities", "Discover the selected robot's observation adapters, fields, units, joint layout and unavailable sensors. Configured is not live. Call before choosing sensors; never guess endpoints or hardware layout.", {})
     tool("read_robot_sensor", "Read one measured IMU, joint, motor or voltage sample through the selected adapter. Preserve source time/clock and missing fields; a joint sample may be partial.",
          {"sensor": {"type": "string", "enum": list(robot_tools.SENSORS)}}, ["sensor"])
-    tool("capture_camera", "Capture the robot camera JPEG for the operator and vision-capable model. May be cached; not a synchronized collision measurement.", {})
+    if has_camera:
+        tool("capture_camera", "Capture the robot camera JPEG for the operator and vision-capable model. May be cached; not a synchronized collision measurement.", {})
     tool("view_robot_card", "Show an expandable live observation card: robot status, joints and faults, IMU and records, or navigation task. Does not start recording or motion.", {"view": {"type": "string", "enum": ["robot", "joints", "imu", "navigation"]}}, ["view"])
-    tool("view_live_camera", "Offer a collapsible live robot-camera card in chat when the operator asks to watch real-time video. The operator clicks to connect; no recording, camera reconfiguration or robot motion. A displayed card does not prove the camera is online.", {})
+    if has_camera:
+        tool("view_live_camera", "Offer a collapsible live robot-camera card in chat when the operator asks to watch real-time video. The operator clicks to connect; no recording, camera reconfiguration or robot motion. A displayed card does not prove the camera is online.", {})
     tool("inspect_lidar", "Read one actual LiDAR viewer scan, with frame, timestamp, bounds and sampled 3D preview. Not an authoritative collision test or contact detector.", {})
     tool("inspect_navigation", "Read native navigation diagnostics to explain planning, stopping and final-control reasons. Do not invent contact or motion permission.", {})
     tool("run_python", "Run trusted operator-approved Host Python analysis (NOT a security sandbox). The data variable contains successful observations captured THIS turn, including sampled LiDAR points. Read sensors first. Standard environment libraries, temporary working directory, 10 second limit. Do not access devices, bypass native navigation/driver, or spawn background work. Print analysis results; files are temporary.",
@@ -197,9 +216,42 @@ def workbench_tools(gw, *, client_id: str = "web"):
         ["mode"],
         writes=True,
     )
+    if surface_mod is not None:
+        tool(
+            "get_surface_semantics",
+            "Read live 3D surface semantic classifications, per-surface traversal rules, operator overrides, and perception status. Read-only.",
+            {},
+        )
+        tool(
+            "set_surface_preference",
+            "Update ground surface traversal rules (e.g. water_puddle, mud, gravel, grass, dirt_path, rock). Use avoid to stay off hazards, prefer for desired paths, allow to permit crossing, instruction for scene guidance, or reset=true to restore defaults; updates take effect immediately on cached keyframes.",
+            {
+                "avoid": {"type": "array", "items": {"type": "string"}, "default": []},
+                "prefer": {"type": "array", "items": {"type": "string"}, "default": []},
+                "allow": {"type": "array", "items": {"type": "string"}, "default": []},
+                "instruction": {"type": ["string", "null"], "default": None},
+                "reset": {"type": "boolean", "default": False},
+            },
+            writes=True,
+        )
 
     async def invoke(name, args, *, run_id: str = "", conversation_id: str = "", turn_id: str = ""):
         try:
+            if name == "get_surface_semantics":
+                if surface_mod is None:
+                    raise ValueError("surface_semantics_unavailable")
+                return await asyncio.to_thread(surface_mod.get_surface_semantics)
+            if name == "set_surface_preference":
+                if surface_mod is None:
+                    raise ValueError("surface_semantics_unavailable")
+                return await asyncio.to_thread(
+                    surface_mod.set_surface_preferences,
+                    avoid=args.get("avoid") or (),
+                    prefer=args.get("prefer") or (),
+                    allow=args.get("allow") or (),
+                    instruction=args.get("instruction"),
+                    reset=bool(args.get("reset", False)),
+                )
             if name == "get_runtime_mode":
                 return ensure_mode_controller(gw).current_mode().to_dict()
             if name == "switch_runtime_mode":

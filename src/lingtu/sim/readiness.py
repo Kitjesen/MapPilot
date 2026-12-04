@@ -21,6 +21,7 @@ NAV_STATUS_SCHEMA = "lingtu.nav.endpoint.status.v1"
 SLAM_STATUS_SCHEMA = "lingtu.slam.status_snapshot.v1"
 MAPD_STATUS_SCHEMA = "lingtu.maps.runtime.v1"
 TRAVERSABILITY_STATUS_SCHEMA = "lingtu.traversability.status.v2"
+SURFACE_STATUS_SCHEMA = "lingtu.surface.status.v1"
 EXPLORE_STATUS_SCHEMA = "lingtu.explore.status.v2"
 
 _SAFE_BASENAME = re.compile(
@@ -93,6 +94,12 @@ _READINESS_CONTRACTS = {
         "lingtu_explore_dds",
         "explore-status-v2",
     ),
+    ("surface_runtime", "surface.status.json"): (
+        "surface_status",
+        SURFACE_STATUS_SCHEMA,
+        "surfaced",
+        "surface-status-v1",
+    ),
 }
 _SIM_FEEDER_ENDPOINTS = (
     {"protocol": "driver-v2", "role": "driver_bridge"},
@@ -114,6 +121,7 @@ _ROTATING_STATUS_ADAPTERS = frozenset(
         "slam_status",
         "mapd_status",
         "traversability_status",
+        "surface_status",
         "explore_status",
     }
 )
@@ -261,6 +269,13 @@ def load_typed_readiness(
         )
     elif expectation.adapter == "traversability_status":
         _validate_traversability_status(
+            payload,
+            expectation=expectation,
+            product_session_id=product_session_id,
+            product=product,
+        )
+    elif expectation.adapter == "surface_status":
+        _validate_surface_status(
             payload,
             expectation=expectation,
             product_session_id=product_session_id,
@@ -450,6 +465,11 @@ def _summary_details(payload: Mapping[str, Any], adapter: str) -> dict[str, Any]
             "reset_epoch": payload["reset_epoch"],
             "observation_sequence": payload["observation_sequence"],
             "processed_observations": payload["processed_observations"],
+        }
+    if adapter == "surface_status":
+        return {
+            "ready": payload["ready"],
+            "runtime": str(payload.get("runtime") or "rust"),
         }
     if adapter == "explore_status":
         map_identity = payload["map"]
@@ -972,6 +992,29 @@ def _validate_traversability_status(
         )
 
 
+def _validate_surface_status(
+    payload: Mapping[str, Any],
+    *,
+    expectation: ReadinessExpectation,
+    product_session_id: str,
+    product: str,
+) -> None:
+    context = "surface readiness"
+    if (
+        payload.get("schema_version") != expectation.schema
+        or payload.get("process") != expectation.role
+    ):
+        raise SimReadinessError(f"{context} identity is invalid")
+    _validate_status_product_identity(
+        payload,
+        product_session_id=product_session_id,
+        product=product,
+        context=context,
+    )
+    if not _require_status_bool(payload, "ready", context=context):
+        raise SimReadinessPending("surface readiness is still starting")
+
+
 def _validate_explore_status(
     payload: Mapping[str, Any],
     *,
@@ -1021,6 +1064,7 @@ __all__ = [
     "NAV_STATUS_SCHEMA",
     "SIM_FEEDER_SCHEMA",
     "SLAM_STATUS_SCHEMA",
+    "SURFACE_STATUS_SCHEMA",
     "TRAVERSABILITY_STATUS_SCHEMA",
     "ReadinessExpectation",
     "SimReadinessError",

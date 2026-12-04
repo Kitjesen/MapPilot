@@ -7,6 +7,7 @@ from typing import Any
 
 from gateway.schemas import AgentTaskCancelRequest, CancelRequest, InstructionRequest
 from gateway.services.control_commands import ControlCommandService
+from gateway.services.module_refs import get_host_module, host_modules
 
 
 def send(gw: Any, body: InstructionRequest):
@@ -19,7 +20,7 @@ def send(gw: Any, body: InstructionRequest):
 
 
 def get_run(gw: Any, run_id: str) -> dict[str, Any]:
-    agent = (getattr(gw, "_all_modules", {}) or {}).get("AgentPlannerModule")
+    agent = getattr(gw, "_agent", None) or get_host_module(gw, "AgentPlannerModule")
     if agent is None:
         return {"found": False, "run_id": run_id, "reason": "agent_unavailable"}
     result = agent.get_agent_status()
@@ -31,7 +32,7 @@ def get_run(gw: Any, run_id: str) -> dict[str, Any]:
 
 def cancel_run(gw: Any, run_id: str, body: AgentTaskCancelRequest):
     commands = ControlCommandService(gw)
-    agent = (getattr(gw, "_all_modules", {}) or {}).get("AgentPlannerModule")
+    agent = getattr(gw, "_agent", None) or get_host_module(gw, "AgentPlannerModule")
     if agent is None:
         return commands.rejected_response(
             "agent_cancel", body, error="agent_unavailable",
@@ -56,7 +57,7 @@ def cancel_run(gw: Any, run_id: str, body: AgentTaskCancelRequest):
 
 def instruction_control(host_adapter: Any, text: str) -> str | None:
     """Ask the task owner to classify controls; Gateway owns no language policy."""
-    agent = (getattr(host_adapter, "_all_modules", {}) or {}).get("AgentPlannerModule")
+    agent = getattr(host_adapter, "_agent", None) or get_host_module(host_adapter, "AgentPlannerModule")
     classify = getattr(agent, "classify_instruction_control", None)
     return classify(text) if callable(classify) else None
 
@@ -65,8 +66,8 @@ def submit_instruction(
     host_adapter: Any, text: str, run_id: str = "", control_only: bool = False,
 ) -> dict[str, Any]:
     """Prefer Agent admission; a Host without Agent keeps its instruction port."""
-    modules = getattr(host_adapter, "_all_modules", {}) or {}
-    agent = modules.get("AgentPlannerModule")
+    modules = host_modules(host_adapter)
+    agent = getattr(host_adapter, "_agent", None) or modules.get("AgentPlannerModule")
     operation = instruction_control(host_adapter, text)
     if control_only and operation is None:
         return {

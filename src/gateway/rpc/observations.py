@@ -5,6 +5,7 @@ import math
 import grpc
 
 from gateway.services.media_status import build_camera_status
+from gateway.services.module_refs import get_host_module
 from gateway.services.telemetry_normalizers import build_scene_graph_response
 from runtime.contracts import CAMERA_ROLE
 
@@ -31,7 +32,7 @@ def joint_sample(event):
 class Observations(Source, rpc.ObservationsServicer):
     def CameraCalibration(self, request, context):
         camera.authorize(context)
-        source = (getattr(self.gw, "_all_modules", {}) or {}).get(CAMERA_ROLE)
+        source = get_host_module(self.gw, CAMERA_ROLE)
         read = getattr(source, "get_camera_intrinsics", None)
         intrinsics = read() if callable(read) else None
         if intrinsics is None:

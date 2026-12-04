@@ -1,7 +1,5 @@
 """Direct-child Host entry point for Product-owned simulation runs."""
 
-
-
 from __future__ import annotations
 
 import os
@@ -28,6 +26,7 @@ def _prepare_direct_script_import_path() -> None:
 
 _prepare_direct_script_import_path()
 
+from lingtu.host_runner import install_stop_signals, run_host_plan
 from lingtu.run_plan import RunPlan
 
 
@@ -51,55 +50,44 @@ def publish_host_readiness(
 
 def run(stop_event: threading.Event | None = None) -> int:
     """Build and run the Host described by the current direct-child RunPlan."""
-
     event = stop_event if stop_event is not None else threading.Event()
     plan, session_root, product_session_id = _load_plan(os.environ)
-    system: Any | None = None
-    published: Path | None = None
-    try:
-        system = plan.build()
-        system.start()
-        published = publish_host_readiness(
+    published: list[Path] = []
+
+    def _run_sim(_system: Any, ev: threading.Event) -> int:
+        ready_path = publish_host_readiness(
             session_root,
             product_session_id=product_session_id,
             product=plan.product,
             process=plan.process("host").name,
         )
-        while not event.wait(0.1):
+        published.append(ready_path)
+        while not ev.wait(0.1):
             pass
         return 0
-    finally:
-        try:
-            if system is not None:
-                system.stop()
-        finally:
-            if published is not None:
-                try:
-                    published.unlink(missing_ok=True)
-                except OSError:
-                    pass
+
+    def _cleanup() -> None:
+        for ready_path in published:
+            try:
+                ready_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return run_host_plan(plan, stop_event=event, run_body=_run_sim, on_cleanup=_cleanup)
+
+
+def _install_signal_handlers(stop_event: threading.Event) -> None:
+    install_stop_signals(stop_event, include_sigbreak=True, signal_module=signal)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the simulation Host direct child."""
-
     args = tuple(sys.argv[1:] if argv is None else argv)
     if args:
         raise SystemExit("lingtu.sim.host does not accept CLI arguments")
     stop_event = threading.Event()
     _install_signal_handlers(stop_event)
     return run(stop_event)
-
-
-def _install_signal_handlers(stop_event: threading.Event) -> None:
-    def request_stop(_signum: int, _frame: object) -> None:
-        stop_event.set()
-
-    signals = [signal.SIGINT, signal.SIGTERM]
-    if hasattr(signal, "SIGBREAK"):
-        signals.append(signal.SIGBREAK)
-    for signum in signals:
-        signal.signal(signum, request_stop)
 
 
 def _required_environment(environment: Mapping[str, str], key: str) -> str:

@@ -1,2 +1,5 @@
 [build]
 target-dir = "build/cargo-target"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/DEBUG:NONE"]

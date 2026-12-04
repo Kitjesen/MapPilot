@@ -1,21 +1,52 @@
-"""Gateway runtime module reference discovery."""
+"""Gateway runtime module reference discovery and safe lookup helpers."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Collection, Mapping
+from typing import TYPE_CHECKING, Any
 
-from gateway.services.teleop import bind_navigation_commands
-from localization.service import RelocalizationService
+if TYPE_CHECKING:
+    from localization.service import RelocalizationService
+
+
+def host_modules(owner: Any) -> dict[str, Any]:
+    """Return a dict snapshot of Host modules attached to *owner* (or empty dict)."""
+    modules = getattr(owner, "_all_modules", None)
+    return dict(modules) if isinstance(modules, Mapping) else {}
+
+
+def has_host_module_registry(owner: Any) -> bool:
+    """True when *owner* carries an assembled Host module map."""
+    return isinstance(getattr(owner, "_all_modules", None), Mapping)
+
+
+def get_host_module(owner: Any, name: str) -> Any | None:
+    """Safely look up one Host module by alias without exposing _all_modules directly."""
+    modules = getattr(owner, "_all_modules", None)
+    if isinstance(modules, Mapping):
+        return modules.get(name)
+    return None
+
+
+def has_any_host_module(owner: Any, names: Collection[str]) -> bool:
+    """True if any alias in *names* exists in *owner*'s Host module registry."""
+    modules = getattr(owner, "_all_modules", None)
+    if not isinstance(modules, Mapping):
+        return False
+    return any(name in modules for name in names)
 
 
 def attach_module_refs(gw: Any, modules: dict[str, Any]) -> None:
     """Attach module references discovered by HostBuilder/System startup."""
+    from gateway.services.teleop import bind_navigation_commands
+
     gw._all_modules = dict(modules)
     gw._goals = modules.get("nav.goals")
     gw._nav_commands = modules.get("nav.commands")
     gw._inspection = modules.get("nav.inspection")
     gw._sensor_control_module = modules.get("sensor.controls")
+    gw._surface_semantics = modules.get("SurfaceSemanticsModule")
+    gw._agent = modules.get("AgentPlannerModule")
     bind_navigation_commands(gw, gw._nav_commands)
     relocalization_backend = next(
         (

@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from gateway.maps.transport import active_map, validate_map_artifacts
+from gateway.services.module_refs import host_modules
 from gateway.services.runtime_status import _runtime_boundary_status
 from message.topics import TOPICS
 
@@ -452,7 +453,7 @@ def _artifact_gate(gw: Any, token: str) -> dict[str, Any]:
 
 
 def _module_items(gw: Any) -> dict[str, Any]:
-    modules = dict(getattr(gw, "_all_modules", {}) or {})
+    modules = host_modules(gw)
     gateway_name = type(gw).__name__
     if gateway_name not in modules:
         modules[gateway_name] = gw

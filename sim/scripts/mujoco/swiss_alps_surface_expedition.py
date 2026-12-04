@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ROAM Swiss Alps ~2.0 km Mountain, Gravel & Cobble Expedition (Live Closed-Loop + Clean HUD).
+"""SURFACE Swiss Alps ~2.0 km Mountain, Gravel & Cobble Expedition (Live Closed-Loop + Clean HUD).
 
-Inspired by ROAM (arXiv:2611.25215: Seealpsee + Zermatt Gornergrat field deployments), this
+Inspired by SURFACE (arXiv:2611.25215: Seealpsee + Zermatt Gornergrat field deployments), this
 end-to-end simulation builds an organic ~2.02 km sweeping alpine valley-to-ridge trail across
 five distinct Swiss Alps environments (`~660 m x 620 m` corridor + `1.7 km x 1.5 km` massif):
 
@@ -15,10 +15,10 @@ Runs real MuJoCo ThunderV4 RL locomotion + native DDS `mapd`/`navd` (OctoPlanner
 Kimi VLM + cloud RTX 5090 SAN-ViT-B/16, using verified PolyHaven CC0 2K PBR textures & HDRI.
 
 Usage (inside worktree d:\\inovxio\\brain\\lingtu\\.claude\\worktrees\\feat-terrain-semantics):
-  python -u sim/scripts/mujoco/roam_swiss_alps_expedition.py --smoke
-  python -u sim/scripts/mujoco/roam_swiss_alps_expedition.py --sanity-hard
-  python -u sim/scripts/mujoco/roam_swiss_alps_expedition.py --run-full
-  python -u sim/scripts/mujoco/roam_swiss_alps_expedition.py --render-only
+  python -u sim/scripts/mujoco/swiss_alps_surface_expedition.py --smoke
+  python -u sim/scripts/mujoco/swiss_alps_surface_expedition.py --sanity-hard
+  python -u sim/scripts/mujoco/swiss_alps_surface_expedition.py --run-full
+  python -u sim/scripts/mujoco/swiss_alps_surface_expedition.py --render-only
 """
 
 from __future__ import annotations
@@ -85,13 +85,13 @@ from message.generated.enums import (  # noqa: E402
     NavigationControlMode,
     NavigationGoalState,
 )
-from perception.roam_terrain import (  # noqa: E402
-    DEFAULT_ROAM_VLM_MODEL,
-    RoamSanClient,
-    RoamSanResult,
-    RoamTerrainPipeline,
-    RoamVlmConfig,
-    RoamVlmLabeler,
+from sim.scripts.mujoco.surface_sim_client import (  # noqa: E402
+    DEFAULT_SURFACE_VLM_MODEL,
+    SurfaceSanClient,
+    SurfaceSanResult,
+    SurfaceTerrainPipeline,
+    SurfaceVlmConfig,
+    SurfaceVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
     TERRAIN_SEMANTICS_FILENAME,
@@ -124,8 +124,8 @@ from sim.scripts.mujoco.blender_photoreal_bridge import (  # noqa: E402
     extract_robot_body_transforms,
 )
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform  # noqa: E402
-from sim.scripts.mujoco.roam_live_acceptance import _puddle_lobe  # noqa: E402
-from sim.scripts.mujoco.roam_multiscene_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.surface_live_acceptance import _puddle_lobe  # noqa: E402
+from sim.scripts.mujoco.surface_multiscene_acceptance import (  # noqa: E402
     MAPCTL_EXE,
     _signed_contour_clearance,
     _write_binary_pcd,
@@ -142,7 +142,7 @@ from sim.scripts.mujoco.terrain_semantics_acceptance import (  # noqa: E402
     _wait_json,
     _yaw_from_quat_xyzw,
 )
-from sim.scripts.mujoco.wilderness_roam_showcase import (  # noqa: E402
+from sim.scripts.mujoco.wilderness_surface_showcase import (  # noqa: E402
     POLYHAVEN_DIR,
     THUNDER_MESH_DIR,
     _PALETTE,
@@ -156,7 +156,7 @@ from sim.scripts.mujoco.wilderness_roam_showcase import (  # noqa: E402
 from transport.zenoh_client import QosProfile, ZenohSession  # noqa: E402
 
 ARTIFACT_DIR_DEFAULT = Path(r"C:\Users\99563\.gemini\antigravity\brain\76ce399c-8d7b-4b05-b760-ab3000aa965d")
-WORK_DIR_DEFAULT = ARTIFACT_DIR_DEFAULT / "scratch" / "roam_alpine_forks"
+WORK_DIR_DEFAULT = ARTIFACT_DIR_DEFAULT / "scratch" / "surface_alpine_forks"
 
 # Two scenic alpine lake basins positioned visibly alongside trail corridors (`d_norm >= 1.15`).
 LAKE_1_CENTER = (195.0, 38.0)
@@ -191,9 +191,9 @@ def _download_file(url: str, dst: Path, timeout_s: float = 25.0, *, min_bytes: i
     return False
 
 
-def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) -> dict[str, Path]:
+def _prepare_surface_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) -> dict[str, Path]:
     """Fetch CC0 PolyHaven 2K sunny alpine HDRI, meadow grass, cliff rock, limestone gravel & cobbles."""
-    pbr_dir = cache_dir.parent / "roam_swiss_alps" / "polyhaven_2k"
+    pbr_dir = cache_dir.parent / "surface_swiss_alps" / "polyhaven_2k"
     pbr_dir.mkdir(parents=True, exist_ok=True)
     hdr = {"User-Agent": "LingTuSim/1.0"}
 
@@ -348,7 +348,7 @@ def _prepare_roam_alps_assets(cache_dir: Path, shared_paths: dict[str, Path]) ->
             out[key_alias[(aid, k)]] = dst if ok else fallback_p
 
     out["gltf_models"] = {}
-    models_dir = cache_dir.parent / "roam_swiss_alps" / "polyhaven_models_1k"
+    models_dir = cache_dir.parent / "surface_swiss_alps" / "polyhaven_models_1k"
     models_dir.mkdir(parents=True, exist_ok=True)
     gltf_ids = (
         "fir_sapling",
@@ -442,7 +442,7 @@ class AlpineFork:
         return self.u_peak * rise * fall
 
 
-class RoamAlpsRoute:
+class SurfaceAlpsRoute:
     """Organic 2.02 km Swiss Alps valley-to-ridge centerline, 4 Y-forks, elevation & hazard specs."""
 
     def __init__(self) -> None:
@@ -888,7 +888,7 @@ class RoamAlpsRoute:
                     env = 1.0 - _smoothstep(0.45, 1.08, d_norm)
                     scree_mask[gate] = np.maximum(scree_mask[gate], 0.90 * env)
 
-        # Biome splat channels across 5 ROAM environments:
+        # Biome splat channels across 5 SURFACE environments:
         z_forest = _smoothstep(380.0, 445.0, s) * (1.0 - _smoothstep(795.0, 860.0, s))
         z_cobble = _smoothstep(935.0, 995.0, s) * (1.0 - _smoothstep(1220.0, 1280.0, s))
         z_talus = _smoothstep(1230.0, 1340.0, s)
@@ -932,12 +932,12 @@ class RoamAlpsRoute:
         return self.z_at(x, y)
 
 
-class RoamAlpsField:
+class SurfaceAlpsField:
     """Adapter exposing `.z_at`, `.hazards`, `.start_xy`, `.goal_xy` for MuJoCo + navd."""
 
-    def __init__(self, route: RoamAlpsRoute, scene_dir: Path, paths: dict[str, Path]) -> None:
-        self.scene_id = "roam_swiss_alps_2km"
-        self.title_cn = "ROAM 阿尔卑斯山地与石子地 2.0 km 穿越"
+    def __init__(self, route: SurfaceAlpsRoute, scene_dir: Path, paths: dict[str, Path]) -> None:
+        self.scene_id = "surface_swiss_alps_2km"
+        self.title_cn = "SURFACE 阿尔卑斯山地与石子地 2.0 km 穿越"
         self.domain_id = 261
         self.route = route
         self.scene_dir = scene_dir
@@ -973,7 +973,7 @@ class RoamAlpsField:
         return self.route.ground_at(x, y)
 
 
-def _eval_alps_backdrop_z(route: RoamAlpsRoute, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+def _eval_alps_backdrop_z(route: SurfaceAlpsRoute, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     """Evaluate open Swiss Alpine valley, lakes, eroded mountain ridges & tangential corridor stitch."""
     slope_y = 0.042 * np.maximum(0.0, ys - 120.0) + 0.018 * np.maximum(0.0, xs - 160.0)
     west_rim = 0.30 * np.maximum(0.0, -35.0 - xs) ** 0.88
@@ -1095,7 +1095,7 @@ def _append_box_mesh(verts: list[tuple[float, float, float]], uvs: list[tuple[fl
 
 def _write_pasture_fence_obj(
     out_obj: Path,
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
     s_start: float,
     s_end: float,
     u_offset: float,
@@ -1346,7 +1346,7 @@ def _write_danger_sign_assets(
 def _write_swiss_fork_signpost_assets(
     scene_dir: Path,
     fk: AlpineFork,
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
 ) -> tuple[Path, Path, Path, tuple[float, float, float]]:
     """Build bright yellow Swiss Wanderweg fork signpost standing cleanly on the Y-split wedge."""
     s_pos = fk.s_split + 8.5
@@ -1692,7 +1692,7 @@ def _write_stone_cairn_obj(scene_dir: Path, tag: str, cx: float, cy: float, z_g:
 
 def _write_puddle_disc_obj(
     out_obj: Path,
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
     cx: float,
     cy: float,
     hs: float,
@@ -1745,7 +1745,7 @@ def _write_puddle_disc_obj(
     out_obj.write_text("".join(lines), encoding="utf-8")
 
 
-def _write_rotated_puddle_water_obj(out_obj: Path, route: RoamAlpsRoute, hz: AlpineHazard) -> None:
+def _write_rotated_puddle_water_obj(out_obj: Path, route: SurfaceAlpsRoute, hz: AlpineHazard) -> None:
     _write_puddle_disc_obj(
         out_obj, route, hz.center_xy[0], hz.center_xy[1], hz.half_su[0], hz.half_su[1], hz.yaw_rad,
         is_pit=(hz.kind == "pit"),
@@ -1753,7 +1753,7 @@ def _write_rotated_puddle_water_obj(out_obj: Path, route: RoamAlpsRoute, hz: Alp
 
 
 def _build_topdown_alps_raster(
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
     width: int = 1024,
     height: int = 980,
 ) -> tuple[np.ndarray, tuple[float, float, float, float]]:
@@ -1794,7 +1794,7 @@ def _build_topdown_alps_raster(
 def _build_minimap_from_raster(
     raster_rgb: np.ndarray,
     bounds: tuple[float, float, float, float],
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     baseline_xy: np.ndarray | None,
     width: int = 308,
     height: int = 192,
@@ -1832,7 +1832,7 @@ def _build_minimap_from_raster(
 
 def _build_blender_alps_assets(
     scene_dir: Path,
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
     paths: dict[str, Path],
 ) -> tuple[Path, Path, dict[str, list[Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     # 1) Corridor `.npz` (`0.20 m` dense around craters/puddles/forks, `0.36 m` features, `1.15 m` straights) with seamless outer-skirt stitch.
@@ -1888,7 +1888,7 @@ def _build_blender_alps_assets(
 
     splat_rgba = np.column_stack([m_cor["splat_r"], m_cor["splat_g"], m_cor["splat_b"], m_cor["splat_a"]]).astype(np.float32)
     detail_rgba = np.column_stack([m_cor["det_r"], m_cor["det_g"], m_cor["det_b"], m_cor["det_a"]]).astype(np.float32)
-    corridor_npz = scene_dir / "roam_alps_corridor.npz"
+    corridor_npz = scene_dir / "surface_alps_corridor.npz"
     np.savez(corridor_npz, verts=verts, faces=faces, splat_rgba=splat_rgba, detail_rgba=detail_rgba)
 
     # 2) High-resolution 385x365 Swiss Alps valley & sculpted mountain peaks (`-600..1360 x -480..1250`).
@@ -1909,7 +1909,7 @@ def _build_blender_alps_assets(
     b_faces = np.column_stack([
         b_idx[:-1, :-1].ravel(), b_idx[:-1, 1:].ravel(), b_idx[1:, 1:].ravel(), b_idx[1:, :-1].ravel(),
     ]).astype(np.int32)
-    backdrop_npz = scene_dir / "roam_alps_backdrop.npz"
+    backdrop_npz = scene_dir / "surface_alps_backdrop.npz"
     np.savez(backdrop_npz, verts=b_verts, faces=b_faces)
 
     # 3) Twin lakes, pasture fences, 4 alpine chalets, Wanderweg signposts, stone cairns & fork props.
@@ -2500,13 +2500,13 @@ def _build_blender_alps_assets(
     )
 
 
-def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsField:
+def build_surface_alps_field(scene_dir: Path, paths: dict[str, Path]) -> SurfaceAlpsField:
     scene_dir.mkdir(parents=True, exist_ok=True)
     hf_dir = scene_dir / "hfields"
     hf_dir.mkdir(parents=True, exist_ok=True)
 
-    route = RoamAlpsRoute()
-    field = RoamAlpsField(route, scene_dir, paths)
+    route = SurfaceAlpsRoute()
+    field = SurfaceAlpsField(route, scene_dir, paths)
 
     root, asset, wb = _make_outdoor_root(
         scene_dir,
@@ -2740,7 +2740,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
 
     field.collider_points = np.vstack(collider_pts) if collider_pts else np.zeros((0, 3), dtype=np.float32)
     field.sudden_collider_points = np.vstack(sudden_pts) if sudden_pts else np.zeros((0, 3), dtype=np.float32)
-    out_xml = scene_dir / "scene_roam_swiss_alps.xml"
+    out_xml = scene_dir / "scene_surface_swiss_alps.xml"
     ET.ElementTree(root).write(out_xml, encoding="utf-8", xml_declaration=True)
     field.xml_path = out_xml
 
@@ -2883,7 +2883,7 @@ def build_roam_alps_field(scene_dir: Path, paths: dict[str, Path]) -> RoamAlpsFi
 
 
 # ---------------------------------------------------------------------------
-# Same-Source Native 3D Map + Live ROAM Perception & Closed-Loop Navigation
+# Same-Source Native 3D Map + Live SURFACE Perception & Closed-Loop Navigation
 # ---------------------------------------------------------------------------
 
 def _bucket_point_cloud(pts: np.ndarray) -> dict[tuple[int, int], np.ndarray]:
@@ -2902,7 +2902,7 @@ def _bucket_point_cloud(pts: np.ndarray) -> dict[tuple[int, int], np.ndarray]:
 
 
 def _prepare_alps_native_map(
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     case_dir: Path,
 ) -> tuple[Path, Path, dict[tuple[int, int], np.ndarray], dict[tuple[int, int], np.ndarray]]:
     map_id = f"{field.scene_id}_map"
@@ -3067,10 +3067,10 @@ def _prepare_alps_native_map(
         str(MAPCTL_EXE), "build", map_id, "--map-root", str(map_root),
         "--resolution", "0.25", "--support-dilation-cells", "0",
         "--free-layers-above", "3", "--free-dilation-cells", "1",
-        "--frame", "map", "--source-profile", "roam_alps_2km",
+        "--frame", "map", "--source-profile", "surface_alps_2km",
         "--data-source", "mujoco", "--slam-source", "none",
         "--localization-source", "mujoco_ground_truth_pose",
-        "--mapping-source", "roam_swiss_alps_expedition",
+        "--mapping-source", "swiss_alps_surface_expedition",
     ]
     res = subprocess.run(cmd, cwd=WT_ROOT, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -3096,19 +3096,19 @@ def _merge_alps_hazards(vlm_labels: dict[str, dict[str, float]]) -> dict[str, di
 
 
 def _process_alps_rgbd(
-    pipe: RoamTerrainPipeline,
+    pipe: SurfaceTerrainPipeline,
     rgb: np.ndarray,
     depth: np.ndarray,
     K: np.ndarray,
     c2w: np.ndarray,
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     *,
     stride: int = 4,
     min_depth: float = 0.45,
     max_depth: float = 12.0,
     depth_far: float = 20.0,
     weight: int = 64,
-) -> tuple[RoamSanResult, list[TerrainSample]]:
+) -> tuple[SurfaceSanResult, list[TerrainSample]]:
     far_clip = min(float(max_depth), float(depth_far) - 0.25)
     d_clean = np.where(np.isfinite(depth) & (depth > 0.05) & (depth < far_clip), depth, 0.0).astype(np.float32)
     dx = np.abs(np.diff(d_clean, axis=1, prepend=d_clean[:, :1]))
@@ -3188,7 +3188,7 @@ def _process_alps_rgbd(
 
 
 def _compute_alps_chase_view(
-    route: RoamAlpsRoute,
+    route: SurfaceAlpsRoute,
     pos: np.ndarray,
     s_cur: float,
     *,
@@ -3257,7 +3257,7 @@ def _compute_alps_chase_view(
 # ---------------------------------------------------------------------------
 
 def run_smoke(
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     out_dir: Path,
     san_url: str,
     vlm_model: str,
@@ -3267,9 +3267,9 @@ def run_smoke(
 ) -> int:
     smoke_dir = out_dir / "smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
-    vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-    san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp, timeout_s=30.0)
-    print(f"[roam_alps_smoke] SAN health: {san.health()}", flush=True)
+    vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+    san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp, timeout_s=30.0)
+    print(f"[surface_alps_smoke] SAN health: {san.health()}", flush=True)
 
     _ensure_blender_scene(blender_client, field)
     engine = _create_alpine_engine(field, pitch_deg=14.0)
@@ -3283,7 +3283,7 @@ def run_smoke(
         ("F3_碎石坡塌方封路分岔", 1090.0),
         ("F4_雪山冰融封路警示牌", 1715.0),
     )
-    rows_vis: list[tuple[str, np.ndarray, np.ndarray, RoamSanResult, dict[str, dict[str, float]], float]] = []
+    rows_vis: list[tuple[str, np.ndarray, np.ndarray, SurfaceSanResult, dict[str, dict[str, float]], float]] = []
     try:
         for title_cn, s_v in landmarks:
             px, py, tx, ty, _, _ = route.pose_at_s(s_v)
@@ -3314,7 +3314,7 @@ def run_smoke(
             _, raw_lbls, vms = vlm.analyze(rgb)
             merged_lbls = _merge_alps_hazards(raw_lbls)
             sr = san.segment(rgb, merged_lbls, softmax_temperature=softmax_temp)
-            print(f"[roam_alps_smoke] {title_cn}: vlm={vms:.0f}ms san={sr.infer_ms:.1f}ms pct={sr.argmax_pct}", flush=True)
+            print(f"[surface_alps_smoke] {title_cn}: vlm={vms:.0f}ms san={sr.infer_ms:.1f}ms pct={sr.argmax_pct}", flush=True)
             rows_vis.append((title_cn, chase_rgb, rgb, sr, merged_lbls, vms))
     finally:
         engine.close()
@@ -3340,10 +3340,10 @@ def run_smoke(
         axs[row, 3].set_title(f"风险图 max={float(sr.risk.max()) / 255.0:.2f}", fontsize=10.5, fontweight="bold")
         axs[row, 3].axis("off")
 
-    out_png = smoke_dir / "smoke_roam_alps.png"
+    out_png = smoke_dir / "smoke_surface_alps.png"
     fig.savefig(out_png)
     plt.close(fig)
-    print(f"[roam_alps_smoke] saved {out_png}", flush=True)
+    print(f"[surface_alps_smoke] saved {out_png}", flush=True)
     return 0
 
 
@@ -3352,7 +3352,7 @@ def run_smoke(
 # ---------------------------------------------------------------------------
 
 def _query_baseline_path(
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     map_root: Path,
     map_pcd: Path,
     cloud_buckets: dict[tuple[int, int], np.ndarray],
@@ -3435,7 +3435,7 @@ def _query_baseline_path(
         _wait_json(navd_status, lambda d: bool(d.get("has_pose")), timeout_s=10.0)
 
         cmd_pub.publish_bytes(NavigationCommandRequest(
-            header=_header("map"), client_id="roam_alps_baseline", task_id="base-global",
+            header=_header("map"), client_id="surface_alps_baseline", task_id="base-global",
             request_id="base-global-1", kind=int(NavigationCommandKind.GOAL),
             goal=Pose(position=Point(x=gx, y=gy, z=gz), orientation=_quat_from_yaw_xyzw(0.0)),
             max_speed_mps=field.max_speed_mps, acceptance_radius_m=0.55,
@@ -3466,7 +3466,7 @@ def _query_baseline_path(
         mapd_log.close()
 
 
-def _pick_rolling_subgoal(cur_s: float, goal_s: float, route: RoamAlpsRoute, horizon_m: float = 160.0) -> float:
+def _pick_rolling_subgoal(cur_s: float, goal_s: float, route: SurfaceAlpsRoute, horizon_m: float = 160.0) -> float:
     """Pick an intermediate sub-goal ~160 m ahead, clear of Y-forks and hazard centers."""
     if goal_s - cur_s <= 205.0:
         return goal_s
@@ -3489,7 +3489,7 @@ def _pick_rolling_subgoal(cur_s: float, goal_s: float, route: RoamAlpsRoute, hor
 
 
 def run_closed_loop(
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     out_dir: Path,
     *,
     goal_s: float,
@@ -3548,9 +3548,9 @@ def run_closed_loop(
         )
 
         cid = engine._cameras["front_camera"]._cam_id
-        vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-        san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp, timeout_s=10.0)
-        pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.25)
+        vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+        san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp, timeout_s=10.0)
+        pipe = SurfaceTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.25)
         init_frame = engine.get_camera_data("front_camera")
         assert init_frame is not None
         init_c2w = camera_optical_transform(engine.data, cid).copy()
@@ -3669,7 +3669,7 @@ def run_closed_loop(
             yaw_g = math.atan2(tdy, tdx)
             req = NavigationCommandRequest(
                 header=_header("map"),
-                client_id="roam_alps",
+                client_id="surface_alps",
                 task_id=f"task-{run_tag}-{seq_idx}",
                 request_id=f"goal-{run_tag}-{seq_idx}",
                 kind=int(NavigationCommandKind.GOAL),
@@ -3696,7 +3696,7 @@ def run_closed_loop(
         last_pending_send = 0.0
 
         pending_lock = threading.Lock()
-        pending_item: tuple[float, float, np.ndarray, RoamSanResult, list[TerrainSample], dict[str, Any]] | None = None
+        pending_item: tuple[float, float, np.ndarray, SurfaceSanResult, list[TerrainSample], dict[str, Any]] | None = None
         labels_lock = threading.Lock()
         pending_vlm_update: tuple[dict[str, dict[str, float]], str, float] | None = None
         last_vlm_launch_s = time.monotonic()
@@ -4028,7 +4028,7 @@ def run_closed_loop(
 # Stage D: Clean-HUD Adaptive-Speed 720p Cycles Showcase, GIF & Analysis Map
 # ---------------------------------------------------------------------------
 
-def _select_adaptive_frame_indices(records: list[dict[str, Any]], route: RoamAlpsRoute) -> tuple[int, np.ndarray]:
+def _select_adaptive_frame_indices(records: list[dict[str, Any]], route: SurfaceAlpsRoute) -> tuple[int, np.ndarray]:
     start_ridx = 0
     for idx_r, r_rec in enumerate(records):
         if float(r_rec["speed"]) >= 0.12 and float(r_rec["s_m"]) >= 12.0 and int(r_rec.get("san_idx", -1)) >= 0:
@@ -4051,7 +4051,7 @@ def _select_adaptive_frame_indices(records: list[dict[str, Any]], route: RoamAlp
 
 
 def render_expedition_visuals(
-    field: RoamAlpsField,
+    field: SurfaceAlpsField,
     bundle_path: Path,
     art_dir: Path,
     blender_client: BlenderPhotorealClient,
@@ -4077,10 +4077,10 @@ def render_expedition_visuals(
     n_vid_frames = len(rec_idxs)
     font_small = _load_font(14, bold=False)
 
-    out_mp4 = art_dir / "roam_alpine_forks_motion.mp4"
-    out_gif = art_dir / "roam_alpine_forks_preview.gif"
-    out_storyboard = art_dir / "roam_alpine_forks_keyframes.png"
-    out_analysis = art_dir / "roam_alpine_forks_analysis.png"
+    out_mp4 = art_dir / "surface_alpine_forks_motion.mp4"
+    out_gif = art_dir / "surface_alpine_forks_preview.gif"
+    out_storyboard = art_dir / "surface_alpine_forks_keyframes.png"
+    out_analysis = art_dir / "surface_alpine_forks_analysis.png"
 
     ff_cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
@@ -4199,7 +4199,7 @@ def render_expedition_visuals(
 
         proc.stdin.close()
         if proc.wait() != 0:
-            raise RuntimeError("ffmpeg encoding failed for roam_swiss_alps_motion.mp4")
+            raise RuntimeError("ffmpeg encoding failed for surface_swiss_alps_motion.mp4")
     finally:
         engine.close()
 
@@ -4216,7 +4216,7 @@ def render_expedition_visuals(
         ax_k[r, c].imshow(im_k)
         ax_k[r, c].set_title(lbl_k, fontsize=11, fontweight="bold")
         ax_k[r, c].axis("off")
-    fig_k.suptitle(f"ROAM 阿尔卑斯草原山地与石子地 2.0 km 穿越关键帧 ({metrics.get('traveled_dist_m', 0):.0f} m, +{metrics.get('climb_m', 0):.1f} m)", fontsize=14.5, fontweight="bold")
+    fig_k.suptitle(f"SURFACE 阿尔卑斯草原山地与石子地 2.0 km 穿越关键帧 ({metrics.get('traveled_dist_m', 0):.0f} m, +{metrics.get('climb_m', 0):.1f} m)", fontsize=14.5, fontweight="bold")
     fig_k.savefig(out_storyboard)
     plt.close(fig_k)
 
@@ -4224,7 +4224,7 @@ def render_expedition_visuals(
     return {"mp4": str(out_mp4), "gif": str(out_gif), "keyframes": str(out_storyboard), "analysis": str(out_analysis)}
 
 
-def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], out_png: Path) -> None:
+def _render_alps_analysis_figure(field: SurfaceAlpsField, bundle: dict[str, Any], out_png: Path) -> None:
     records: list[dict[str, Any]] = bundle["records"]
     san_events: list[dict[str, Any]] = bundle["san_events"]
     baseline_xyz: np.ndarray = bundle["baseline_xyz"]
@@ -4240,7 +4240,7 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
     if len(baseline_xyz) >= 2:
         ax_map.plot(baseline_xyz[:, 0], baseline_xyz[:, 1], "--", color="#fb7185", lw=1.6, alpha=0.85, label="无语义全局规划路线")
     traj = np.array([[r["pos"][0], r["pos"][1], r["pos"][2]] for r in records], dtype=np.float64)
-    ax_map.plot(traj[:, 0], traj[:, 1], color="#22c55e", lw=2.8, label=f"ROAM 实走全长 ({metrics.get('traveled_dist_m', 0):.1f} m)")
+    ax_map.plot(traj[:, 0], traj[:, 1], color="#22c55e", lw=2.8, label=f"SURFACE 实走全长 ({metrics.get('traveled_dist_m', 0):.1f} m)")
     for fk in field.route.forks:
         ax_map.plot(fk.block_poly_xy[:, 0], fk.block_poly_xy[:, 1], color="#facc15", lw=2.0)
         b_px, b_py = field.route.pose_at_s(fk.block_s)[:2]
@@ -4254,7 +4254,7 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
     ax_map.text(LAKE_2_CENTER[0], LAKE_2_CENTER[1], "冰碛湖", color="#e0f2fe", fontsize=8.5, fontweight="bold", ha="center", va="center")
     ax_map.scatter([field.start_xy[0]], [field.start_xy[1]], s=90, color="#22c55e", edgecolors="white", lw=1.5, zorder=6, label="起点")
     ax_map.scatter([field.goal_xy[0]], [field.goal_xy[1]], s=110, marker="*", color="#ef4444", edgecolors="white", lw=1.2, zorder=6, label="山脊终点")
-    ax_map.set_title("2.02 km ROAM 阿尔卑斯草原山地 4 大分岔路口与突发阻断动态改道拓扑", fontsize=12.5, fontweight="bold")
+    ax_map.set_title("2.02 km SURFACE 阿尔卑斯草原山地 4 大分岔路口与突发阻断动态改道拓扑", fontsize=12.5, fontweight="bold")
     ax_map.set_xlabel("World X (m)")
     ax_map.set_ylabel("World Y (m)")
     ax_map.legend(loc="lower right", fontsize=8.5, framealpha=0.92)
@@ -4308,7 +4308,7 @@ def _render_alps_analysis_figure(field: RoamAlpsField, bundle: dict[str, Any], o
     )
     ax_txt.text(0.02, 0.52, summary, va="center", ha="left", fontsize=9.8,
                 bbox=dict(boxstyle="round,pad=0.6", facecolor="#f8fafc", edgecolor="#cbd5e1", lw=1.2))
-    fig.suptitle("LingTu + ROAM 阿尔卑斯草原山地与石子地 2.0 km 全程闭环实测分析", fontsize=14.0, fontweight="bold")
+    fig.suptitle("LingTu + SURFACE 阿尔卑斯草原山地与石子地 2.0 km 全程闭环实测分析", fontsize=14.0, fontweight="bold")
     fig.savefig(out_png)
     plt.close(fig)
 
@@ -4321,8 +4321,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=WORK_DIR_DEFAULT)
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR_DEFAULT)
-    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
-    parser.add_argument("--vlm-model", type=str, default=DEFAULT_ROAM_VLM_MODEL)
+    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_SURFACE_SAN_URL", "http://127.0.0.1:18088"))
+    parser.add_argument("--vlm-model", type=str, default=DEFAULT_SURFACE_VLM_MODEL)
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--blender-exe", type=Path, default=DEFAULT_BLENDER_EXE)
     parser.add_argument("--samples", type=int, default=10)
@@ -4335,8 +4335,8 @@ def main() -> int:
     args.work_dir.mkdir(parents=True, exist_ok=True)
     args.artifact_dir.mkdir(parents=True, exist_ok=True)
     shared_paths = _prepare_shared_assets(args.work_dir.parent / "alpine_2km_expedition" / "shared_assets")
-    paths = _prepare_roam_alps_assets(args.work_dir, shared_paths)
-    field = build_roam_alps_field(args.work_dir / "scene_roam_alps", paths)
+    paths = _prepare_surface_alps_assets(args.work_dir, shared_paths)
+    field = build_surface_alps_field(args.work_dir / "scene_surface_alps", paths)
 
     blender_client: BlenderPhotorealClient | None = None
     try:
@@ -4362,7 +4362,7 @@ def main() -> int:
                 if not (m_seg.get("baseline_forks_branch_a") or {}).get(fork_id, False):
                     raise RuntimeError(f"{seg_tag} static baseline did NOT pick Branch A on {fork_id}: {m_seg}")
                 if not (m_seg.get("forks_taken") or {}).get(fork_id, False):
-                    raise RuntimeError(f"{seg_tag} live ROAM did NOT replan onto Branch B on {fork_id}: {m_seg}")
+                    raise RuntimeError(f"{seg_tag} live SURFACE did NOT replan onto Branch B on {fork_id}: {m_seg}")
                 if m_seg.get("trail_adherence_pct", 0.0) < 75.0:
                     raise RuntimeError(f"{seg_tag} trail adherence below 75%: {m_seg}")
                 print(f"[sanity_hard] {seg_tag} PASSED: {m_seg}", flush=True)

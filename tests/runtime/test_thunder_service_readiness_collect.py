@@ -35,6 +35,7 @@ def test_thunder_service_readiness_collector_is_read_only() -> None:
         "lt-lidar.service",
         "lt-camera.service",
         "lt-video.service",
+        "lt-surface.service",
         "lt-slam.service",
         "lt-maps.service",
         "lt-terrain.service",

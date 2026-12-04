@@ -24,7 +24,8 @@ def gateway(tmp_path, monkeypatch):
     agent._llm_client = SimpleNamespace(config=LLMConfig())
     monkeypatch.setattr(agent, "conversation_available", lambda: True)
     gw = SimpleNamespace(_all_modules={"AgentPlannerModule": agent}, _navigation_state=None,
-                         _command_journal=CommandJournal(), _lease=None)
+                         _command_journal=CommandJournal(), _lease=None,
+                         _agent_task_bindings={}, _agent_request_bindings={})
     gw._state_lock = threading.RLock()
     gw._publish_command_ack = lambda *args, **kwargs: None
     gw.push_event = lambda event: None
@@ -137,7 +138,7 @@ def test_safety_stop_allows_chat_but_blocks_tool_motion(gateway, monkeypatch):
 
     async def runner(text, history, invoke_tool, **kwargs):
         if text == "move":
-            result = json.loads(await invoke_tool("navigate_to", {"x": 1, "y": 2}, "call"))
+            result = json.loads(await invoke_tool("start_navigation", {"x": 1, "y": 2}, "call"))
             assert result["reason"] == "safety_stop"
         return TurnResult("reply", "reply", [*history, {"role": "user", "content": text}])
 
@@ -155,19 +156,18 @@ def test_safety_stop_allows_chat_but_blocks_tool_motion(gateway, monkeypatch):
 def test_full_length_message_id_rechecks_motion_guard_for_each_tool(gateway, monkeypatch):
     calls = []
 
-    async def motion(**kwargs):
-        calls.append(kwargs)
-        kwargs["run"].motion_attempted = kwargs["run"].motion_success = True
-        return "native reached"
+    def fake_start(_gw, body):
+        calls.append(body)
+        return {"ok": True}
 
     async def runner(text, history, invoke_tool, **kwargs):
-        await invoke_tool("navigate_to", {"x": 1, "y": 2}, "first")
+        await invoke_tool("start_navigation", {"x": 1, "y": 2}, "first")
         gateway.gw._navigation_state = {"authority": "estop"}
-        rejected = json.loads(await invoke_tool("navigate_to", {"x": 3, "y": 4}, "second"))
+        rejected = json.loads(await invoke_tool("start_navigation", {"x": 3, "y": 4}, "second"))
         assert rejected["reason"] == "safety_stop"
         return TurnResult("reply", "Stopped.", [])
 
-    monkeypatch.setattr(gateway.agent, "_tool_navigate_to", motion)
+    monkeypatch.setattr("gateway.services.conversation_tools.start_navigation", fake_start)
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
     cid = gateway.client.post("/api/v1/agent/conversations").json()["conversation_id"]
     receipt = gateway.client.post(f"/api/v1/agent/conversations/{cid}/messages", json={
@@ -251,7 +251,7 @@ def test_long_conversation_input_keeps_full_text_and_motion_guard(gateway, monke
 
     async def runner(text, history, invoke_tool, **kwargs):
         seen.append(text)
-        rejection = json.loads(await invoke_tool("navigate_to", {"x": 1, "y": 2}, "call"))
+        rejection = json.loads(await invoke_tool("start_navigation", {"x": 1, "y": 2}, "call"))
         assert rejection["reason"] == "safety_stop"
         return TurnResult("reply", "Stopped.", [])
 
@@ -270,7 +270,7 @@ def test_http_approval_is_scoped_and_rechecks_motion_safety(gateway, monkeypatch
     import time
 
     async def runner(text, history, invoke_tool, **kwargs):
-        result = json.loads(await invoke_tool("navigate_to", {"x": 1, "y": 2}, "motion"))
+        result = json.loads(await invoke_tool("start_navigation", {"x": 1, "y": 2}, "motion"))
         assert result["reason"] == "safety_stop"
         return TurnResult("reply", "Stopped.", [])
 

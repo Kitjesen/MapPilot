@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""2.2 km Compound Alpine Switchback Expedition: Multi-<hfield> MuJoCo + LingTu + ROAM + Blender Cycles.
+"""2.2 km Compound Alpine Switchback Expedition: Multi-<hfield> MuJoCo + LingTu + SURFACE + Blender Cycles.
 
 Features:
   - 6-leg, 5-hairpin mountain switchback road (~2,211 m, +68.5 m climb across 5 alpine biomes).
@@ -79,13 +79,13 @@ from message.generated.enums import (  # noqa: E402
     NavigationControlMode,
     NavigationGoalState,
 )
-from perception.roam_terrain import (  # noqa: E402
-    DEFAULT_ROAM_VLM_MODEL,
-    RoamSanClient,
-    RoamSanResult,
-    RoamTerrainPipeline,
-    RoamVlmConfig,
-    RoamVlmLabeler,
+from sim.scripts.mujoco.surface_sim_client import (  # noqa: E402
+    DEFAULT_SURFACE_VLM_MODEL,
+    SurfaceSanClient,
+    SurfaceSanResult,
+    SurfaceTerrainPipeline,
+    SurfaceVlmConfig,
+    SurfaceVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
     TerrainSample,
@@ -102,8 +102,8 @@ from sim.scripts.mujoco.blender_photoreal_bridge import (  # noqa: E402
     extract_robot_body_transforms,
 )
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform  # noqa: E402
-from sim.scripts.mujoco.roam_live_acceptance import _puddle_lobe  # noqa: E402
-from sim.scripts.mujoco.roam_multiscene_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.surface_live_acceptance import _puddle_lobe  # noqa: E402
+from sim.scripts.mujoco.surface_multiscene_acceptance import (  # noqa: E402
     _contour_xy,
     _signed_contour_clearance,
     _write_binary_pcd,
@@ -120,7 +120,7 @@ from sim.scripts.mujoco.terrain_semantics_acceptance import (  # noqa: E402
     _wait_json,
     _yaw_from_quat_xyzw,
 )
-from sim.scripts.mujoco.wilderness_roam_showcase import (  # noqa: E402
+from sim.scripts.mujoco.wilderness_surface_showcase import (  # noqa: E402
     MAPCTL_EXE,
     THUNDER_MESH_DIR,
     _PALETTE,
@@ -1447,7 +1447,7 @@ def _create_alpine_engine(
 
 
 def _process_alpine_rgbd(
-    pipe: RoamTerrainPipeline,
+    pipe: SurfaceTerrainPipeline,
     rgb: np.ndarray,
     depth: np.ndarray,
     K: np.ndarray,
@@ -1458,7 +1458,7 @@ def _process_alpine_rgbd(
     min_depth: float = 0.45,
     max_depth: float = 10.5,
     weight: int = 220,
-) -> tuple[RoamSanResult, list[TerrainSample]]:
+) -> tuple[SurfaceSanResult, list[TerrainSample]]:
     d_clean = np.where(np.isfinite(depth) & (depth > 0.05), depth, 0.0).astype(np.float32)
     dx = np.abs(np.diff(d_clean, axis=1, prepend=d_clean[:, :1]))
     dy = np.abs(np.diff(d_clean, axis=0, prepend=d_clean[:1, :]))
@@ -1580,8 +1580,8 @@ def run_smoke(
 ) -> int:
     smoke_dir = out_dir / "smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
-    vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-    san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+    vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+    san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
     print(f"[alpine_smoke] SAN health: {san.health()}", flush=True)
 
     _ensure_blender_scene(blender_client, field)
@@ -1635,7 +1635,7 @@ def run_smoke(
     n = len(records)
     fig, axs = plt.subplots(n, 4, figsize=(21.5, 4.2 * n), dpi=150, constrained_layout=True)
     for row, rec in enumerate(records):
-        sr: RoamSanResult = rec["san"]
+        sr: SurfaceSanResult = rec["san"]
         axs[row, 0].imshow(rec["ext_rgb"])
         axs[row, 0].set_title(f"{rec['title']} | Blender Cycles 全景", fontsize=10.5, fontweight="bold")
         axs[row, 0].axis("off")
@@ -1683,7 +1683,7 @@ def _query_baseline_path(
     *,
     start_s: float | None = None,
 ) -> np.ndarray:
-    """Capture true ROAM-OFF OctoPlanner3D global path (`~0.6 s`) for baseline comparison & plan proof."""
+    """Capture true SURFACE-OFF OctoPlanner3D global path (`~0.6 s`) for baseline comparison & plan proof."""
     domain_id = field.domain_id + 10
     navd_stop = case_dir / "base_navd.stop"
     mapd_stop = case_dir / "base_mapd.stop"
@@ -1809,7 +1809,7 @@ def run_closed_loop(
     map_root, map_pcd, cloud_buckets = _prepare_native_map(field, case_dir)
     map_id = f"{field.scene_id}_map"
 
-    # Measure settled height cleanly first so Baseline Proof and ROAM run share identical support height.
+    # Measure settled height cleanly first so Baseline Proof and SURFACE run share identical support height.
     engine = _create_alpine_engine(field, start_s=s_init, max_linear_vel=2.2, pitch_deg=7.0)
     blender_lock = threading.Lock()
     with blender_lock:
@@ -1840,7 +1840,7 @@ def run_closed_loop(
         start_gz = field.z_at(float(st.position[0]), float(st.position[1]))
         settled_rel_z = max(0.32, settled_z - start_gz)
 
-        # Capture Baseline (ROAM OFF) global plan path before starting ROAM.
+        # Capture Baseline (SURFACE OFF) global plan path before starting SURFACE.
         baseline_xyz = _query_baseline_path(field, map_root, map_pcd, cloud_buckets, case_dir, settled_rel_z, goal_s, start_s=s_init)
         if (goal_s - s_init) > 500.0 and len(baseline_xyz) < 10:
             raise RuntimeError("Baseline full 2.2 km OctoPlanner3D route proof failed")
@@ -1852,9 +1852,9 @@ def run_closed_loop(
 
         # Initial VLM + Blender onboard frame.
         cid = engine._cameras["front_camera"]._cam_id
-        vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-        san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
-        pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.20)
+        vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+        san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+        pipe = SurfaceTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0, voxel_size_m=0.20)
         init_frame = engine.get_camera_data("front_camera")
         assert init_frame is not None
         init_c2w = camera_optical_transform(engine.data, cid).copy()
@@ -1975,7 +1975,7 @@ def run_closed_loop(
         goal_bytes = goal_req.encode_cdr()
 
         pending_lock = threading.Lock()
-        pending_item: tuple[float, float, np.ndarray, RoamSanResult, list[TerrainSample], dict[str, Any]] | None = None
+        pending_item: tuple[float, float, np.ndarray, SurfaceSanResult, list[TerrainSample], dict[str, Any]] | None = None
         labels_lock = threading.Lock()
         pending_vlm_update: tuple[dict[str, dict[str, float]], str, float] | None = None
         last_vlm_launch_s = time.monotonic()
@@ -2536,7 +2536,7 @@ def _save_analysis_map(
     if len(baseline_xyz) >= 2:
         ax_map.plot(baseline_xyz[:, 0], baseline_xyz[:, 1], "--", color="#ff6b4a", lw=1.7, alpha=0.88, label="Baseline 无语义全局路网")
     traj = np.array([[r["pos"][0], r["pos"][1]] for r in records], dtype=np.float64)
-    ax_map.plot(traj[:, 0], traj[:, 1], "-", color="#22c55e", lw=2.3, label=f"ROAM 实走全长 ({metrics.get('traveled_dist_m', 0):.1f} m)")
+    ax_map.plot(traj[:, 0], traj[:, 1], "-", color="#22c55e", lw=2.3, label=f"SURFACE 实走全长 ({metrics.get('traveled_dist_m', 0):.1f} m)")
     ax_map.scatter([field.start_xy[0]], [field.start_xy[1]], c="#22c55e", s=70, edgecolor="white", zorder=8, label="起点 (0 m)")
     ax_map.scatter([field.goal_xy[0]], [field.goal_xy[1]], c="#ef4444", s=85, marker="*", edgecolor="white", zorder=8, label="垭口终点 (2.21 km)")
     ax_map.legend(loc="lower right", fontsize=8.5, framealpha=0.88)
@@ -2592,7 +2592,7 @@ def _save_analysis_map(
     )
     ax_txt.text(0.02, 0.55, summary, va="center", ha="left", fontsize=9.8,
                 bbox=dict(boxstyle="round,pad=0.6", facecolor="#f8fafc", edgecolor="#cbd5e1", lw=1.2))
-    fig.suptitle("LingTu + ROAM 2.2 km 复合盘山高原全要素闭环实测分析", fontsize=14.0, fontweight="bold")
+    fig.suptitle("LingTu + SURFACE 2.2 km 复合盘山高原全要素闭环实测分析", fontsize=14.0, fontweight="bold")
     fig.savefig(out_png)
     plt.close(fig)
 
@@ -2605,8 +2605,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=WORK_DIR_DEFAULT)
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR_DEFAULT)
-    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
-    parser.add_argument("--vlm-model", type=str, default=DEFAULT_ROAM_VLM_MODEL)
+    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_SURFACE_SAN_URL", "http://127.0.0.1:18088"))
+    parser.add_argument("--vlm-model", type=str, default=DEFAULT_SURFACE_VLM_MODEL)
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--blender-exe", type=Path, default=DEFAULT_BLENDER_EXE)
     parser.add_argument("--samples", type=int, default=10)

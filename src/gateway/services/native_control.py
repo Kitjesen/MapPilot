@@ -17,6 +17,7 @@ from gateway.navigation.commands import (
     invoke_navigation_command,
     navigation_commands,
 )
+from gateway.services.module_refs import host_modules
 from gateway.services.native_status import read_navigation_status
 from runtime.msgs import NavigationCommandKind
 
@@ -30,14 +31,12 @@ def endpoint_only_enabled(owner: Any | None = None) -> bool:
             getattr(owner, "_compiled_command_output_mode", "") or ""
         ).strip()
         if not command_output_mode:
-            modules = getattr(owner, "_all_modules", None)
-            if isinstance(modules, dict):
-                for module in modules.values():
-                    command_output_mode = str(
-                        getattr(module, "_compiled_command_output_mode", "") or ""
-                    ).strip()
-                    if command_output_mode:
-                        break
+            for module in host_modules(owner).values():
+                command_output_mode = str(
+                    getattr(module, "_compiled_command_output_mode", "") or ""
+                ).strip()
+                if command_output_mode:
+                    break
 
     mode = (
         command_output_mode

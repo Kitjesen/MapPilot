@@ -7,6 +7,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from gateway.services.module_refs import get_host_module
 from runtime.contracts import CAMERA_ROLE
 
 MEDIA_STATUS_SCHEMA_VERSION = 1
@@ -32,8 +33,7 @@ def _int(value: Any, default: int = 0) -> int:
 
 
 def _find_camera(gw: Any) -> Any | None:
-    modules = getattr(gw, "_all_modules", {}) or {}
-    return modules.get(CAMERA_ROLE) or getattr(gw, "_camera_status_probe", None)
+    return get_host_module(gw, CAMERA_ROLE) or getattr(gw, "_camera_status_probe", None)
 
 
 def _safe_health(module: Any) -> tuple[dict[str, Any], str | None]:

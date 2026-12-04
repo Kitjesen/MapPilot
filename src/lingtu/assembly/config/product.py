@@ -97,6 +97,7 @@ _HOST_CAPABILITY_FLAGS = {
     "semantic": "enable_semantic",
     "semantic_planning": "enable_semantic_planning",
     "inspection_evidence": "enable_inspection_evidence",
+    "surface_semantics": "enable_surface_semantics",
 }
 
 @dataclass(frozen=True)

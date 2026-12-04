@@ -15,7 +15,7 @@ use lingtu_map_core_rs::rolling_occupancy::{
     LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
 };
 use lingtu_map_core_rs::terrain_semantics::{
-    decode_observation, encode_snapshot, TerrainSemanticsGrid, DEFAULT_RESOLUTION_M,
+    decode_observation, decode_reset, encode_snapshot, TerrainSemanticsGrid, DEFAULT_RESOLUTION_M,
 };
 use lingtu_map_core_rs::voxel::{
     LtMapVoxelConfig, LtMapVoxelFrameParams, LtMapVoxelSnapshotRequest, VoxelLayer,
@@ -326,6 +326,13 @@ impl LiveMapEngine {
     }
 
     pub fn ingest_terrain_observation(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        if let Some(stamp_ns) = decode_reset(bytes) {
+            self.terrain_live.clear();
+            if stamp_ns > self.last_terrain_stamp_ns {
+                self.last_terrain_stamp_ns = stamp_ns;
+            }
+            return Ok(0);
+        }
         let (stamp_ns, voxel_size_m, samples) = decode_observation(bytes)?;
         if self.terrain_live.is_empty() && (voxel_size_m - self.terrain_live.resolution_m()).abs() > 1e-4 {
             self.terrain_live = TerrainSemanticsGrid::new(voxel_size_m, 0.35, 250_000);
@@ -358,6 +365,10 @@ impl LiveMapEngine {
 
     pub fn terrain_live_generation(&self) -> u64 {
         self.terrain_live.generation()
+    }
+
+    pub fn decay_terrain_live(&mut self, factor: f32, min_keep: u8) -> usize {
+        self.terrain_live.decay_observed(factor, min_keep)
     }
 
     pub fn terrain_live_len(&self) -> usize {
@@ -1028,5 +1039,31 @@ mod tests {
         let cell = grid.query_ground(2.1, 0.4, 0.0, 0.2, 32).unwrap();
         assert_eq!(cell.risk, 240);
         assert!(engine.snapshot_terrain_persistent().is_some());
+
+        // Reset clears live terrain without requiring new samples first.
+        use lingtu_map_core_rs::terrain_semantics::encode_reset;
+        let prev_gen = engine.terrain_live_generation();
+        assert_eq!(engine.ingest_terrain_observation(&encode_reset(6_000_000)).unwrap(), 0);
+        assert_eq!(engine.terrain_live_len(), 0);
+        assert!(engine.terrain_live_generation() > prev_gen);
+
+        // Temporal decay weakens and removes stale live cells.
+        let obs2 = encode_observation(
+            &[TerrainSample {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+                risk: 100,
+                steppable: 200,
+                preferred: 0,
+                weight: 40,
+            }],
+            7_000_000,
+            0.15,
+        );
+        engine.ingest_terrain_observation(&obs2).unwrap();
+        assert_eq!(engine.terrain_live_len(), 1);
+        assert_eq!(engine.decay_terrain_live(0.2, 30), 1);
+        assert_eq!(engine.terrain_live_len(), 0);
     }
 }

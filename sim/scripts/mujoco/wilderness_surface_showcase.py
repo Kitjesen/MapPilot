@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Photorealistic 3D `<hfield>` MuJoCo + LingTu + ROAM showcase with RL policy video recording.
+"""Photorealistic 3D `<hfield>` MuJoCo + LingTu + SURFACE showcase with RL policy video recording.
 
 Supports:
   --smoke         Render onboard RGB + 3rd-person shots & run Kimi VLM + SAN audit.
@@ -83,13 +83,13 @@ from message.generated.enums import (  # noqa: E402
     NavigationControlMode,
     NavigationGoalState,
 )
-from perception.roam_terrain import (  # noqa: E402
-    DEFAULT_ROAM_VLM_MODEL,
-    RoamSanClient,
-    RoamSanResult,
-    RoamTerrainPipeline,
-    RoamVlmConfig,
-    RoamVlmLabeler,
+from sim.scripts.mujoco.surface_sim_client import (  # noqa: E402
+    DEFAULT_SURFACE_VLM_MODEL,
+    SurfaceSanClient,
+    SurfaceSanResult,
+    SurfaceTerrainPipeline,
+    SurfaceVlmConfig,
+    SurfaceVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
     TERRAIN_SEMANTICS_FILENAME,
@@ -109,12 +109,12 @@ from sim.scripts.mujoco.blender_photoreal_bridge import (  # noqa: E402
     extract_robot_body_transforms,
 )
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform  # noqa: E402
-from sim.scripts.mujoco.roam_live_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.surface_live_acceptance import (  # noqa: E402
     _extract_glb_to_obj_and_tex,
     _prepare_pbr_png,
     _puddle_lobe,
 )
-from sim.scripts.mujoco.roam_multiscene_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.surface_multiscene_acceptance import (  # noqa: E402
     _contour_xy,
     _recenter_baked_obj,
     _signed_contour_clearance,
@@ -160,7 +160,7 @@ class HazardZone:
     core_half_xy: tuple[float, float]
     poly_xy: np.ndarray
     depth_m: float
-    expect_roam_avoid: bool = True
+    expect_surface_avoid: bool = True
     expect_baseline_avoid: bool = False
 
 
@@ -2007,7 +2007,7 @@ def _prepare_native_map_from_field(field: TerrainField, case_dir: Path) -> tuple
         "--data-source", "mujoco",
         "--slam-source", "none",
         "--localization-source", "mujoco_ground_truth_pose",
-        "--mapping-source", "wilderness_roam_showcase",
+        "--mapping-source", "wilderness_surface_showcase",
     ]
     res = subprocess.run(cmd, cwd=WT_ROOT, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -2482,7 +2482,7 @@ def _render_motion_video_and_keyframes(
 # ---------------------------------------------------------------------------
 
 def _process_ground_rgbd(
-    pipe: RoamTerrainPipeline,
+    pipe: SurfaceTerrainPipeline,
     rgb: np.ndarray,
     depth: np.ndarray,
     K: np.ndarray,
@@ -2493,7 +2493,7 @@ def _process_ground_rgbd(
     min_depth: float = 0.45,
     max_depth: float = 5.2,
     weight: int = 220,
-) -> tuple[RoamSanResult, list[TerrainSample]]:
+) -> tuple[SurfaceSanResult, list[TerrainSample]]:
     """Run SAN + depth-edge masked, ground-filtered unprojection strictly onto navigable terrain."""
     d_clean = np.where(np.isfinite(depth) & (depth > 0.05), depth, 0.0).astype(np.float32)
     dx = np.abs(np.diff(d_clean, axis=1, prepend=d_clean[:, :1]))
@@ -2544,8 +2544,8 @@ def _run_smoke(
     smoke_dir = out_dir / "smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
     use_blender = renderer_mode == "blender"
-    vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-    san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+    vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+    san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
     print(f"[wilderness_smoke] renderer={renderer_mode} SAN health: {san.health()}", flush=True)
 
     records: list[dict[str, Any]] = []
@@ -2648,7 +2648,7 @@ def _run_smoke(
             eng.close()
 
         desc, labels, vlm_ms = vlm.analyze(rgb)
-        pipe = RoamTerrainPipeline(vlm=vlm, san=san)
+        pipe = SurfaceTerrainPipeline(vlm=vlm, san=san)
         pipe.labels = labels
         san_res, samples = _process_ground_rgbd(
             pipe, rgb, depth, K, cam_to_world, fld, stride=6, min_depth=0.40, max_depth=5.2
@@ -2687,7 +2687,7 @@ def _run_smoke(
         axs = np.asarray([axs])
     for row, rec in enumerate(records):
         fld = rec["field"]
-        san_res: RoamSanResult = rec["san"]
+        san_res: SurfaceSanResult = rec["san"]
         axs[row, 0].imshow(rec["ext_rgb"])
         axs[row, 0].set_title(
             f"{fld.title_cn} | {'Blender Cycles 全景' if use_blender else 'MuJoCo 全景'}",
@@ -2728,7 +2728,7 @@ def _run_closed_loop(
     field: TerrainField,
     out_dir: Path,
     *,
-    enable_roam: bool,
+    enable_surface: bool,
     san_url: str,
     vlm_model: str,
     softmax_temp: float,
@@ -2737,8 +2737,8 @@ def _run_closed_loop(
     blender_state: dict[str, Any] | None = None,
     cycles_samples: int = 16,
 ) -> dict[str, Any]:
-    mode_tag = "roam" if enable_roam else "baseline"
-    domain_id = field.domain_id if enable_roam else (field.domain_id + 10)
+    mode_tag = "surface" if enable_surface else "baseline"
+    domain_id = field.domain_id if enable_surface else (field.domain_id + 10)
     case_dir = out_dir / f"{field.scene_id}_{mode_tag}"
     if case_dir.exists():
         shutil.rmtree(case_dir, ignore_errors=True)
@@ -2764,10 +2764,10 @@ def _run_closed_loop(
     san_thread: threading.Thread | None = None
     vlm_thread: threading.Thread | None = None
     blender_lock = threading.Lock()
-    use_blender_roam = enable_roam and (renderer_mode == "blender")
+    use_blender_surface = enable_surface and (renderer_mode == "blender")
 
     def _capture_onboard_rgb(mj_rgb: np.ndarray, c2w_op: np.ndarray) -> np.ndarray:
-        if not use_blender_roam:
+        if not use_blender_surface:
             return mj_rgb
         assert blender_client is not None
         with blender_lock:
@@ -2785,21 +2785,21 @@ def _run_closed_loop(
         goal_gz = field.z_at(*field.goal_xy)
         goal_xyz = [field.goal_xy[0], field.goal_xy[1], goal_gz + settled_rel_z]
 
-        pipe: RoamTerrainPipeline | None = None
+        pipe: SurfaceTerrainPipeline | None = None
         cid = engine._cameras["front_camera"]._cam_id
         init_frame: Any = None
         init_c2w: np.ndarray | None = None
         init_rgb: np.ndarray | None = None
-        if enable_roam:
-            if use_blender_roam:
+        if enable_surface:
+            if use_blender_surface:
                 assert blender_client is not None and blender_state is not None
                 with blender_lock:
                     _ensure_blender_scene(blender_client, blender_state, field)
             init_frame = engine.get_camera_data("front_camera")
             assert init_frame is not None
-            vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-            san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
-            pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0)
+            vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+            san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+            pipe = SurfaceTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=9999.0)
             init_c2w = camera_optical_transform(engine.data, cid).copy()
             init_rgb = _capture_onboard_rgb(init_frame.rgb, init_c2w)
             init_labels = pipe.refresh_labels(init_rgb)
@@ -2851,7 +2851,7 @@ def _run_closed_loop(
 
         env = os.environ.copy()
         env["LINGTU_DDS_DOMAIN_ID"] = str(domain_id)
-        env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "true" if enable_roam else "false"
+        env["LINGTU_TERRAIN_SEMANTICS_ENABLED"] = "true" if enable_surface else "false"
         env["LINGTU_TERRAIN_SEMANTICS_MIN_OBS"] = "32"
         env["LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M"] = f"{settled_rel_z:.4f}"
 
@@ -2915,7 +2915,7 @@ def _run_closed_loop(
         cmd_vel_sub = session.declare_subscriber("rt/nav/cmd_vel", QosProfile.FINAL_VELOCITY_COMMAND)
         goal_status_sub = session.declare_subscriber("rt/nav/goal/status", QosProfile.COMMAND_ACK)
         global_path_sub = session.declare_subscriber("rt/nav/global_path", QosProfile.GLOBAL_PATH)
-        if enable_roam:
+        if enable_surface:
             terrain_pub = TerrainSemanticsPublisher(domain_id=domain_id, session=session)
 
         def publish_sensors(st_cur: Any, s_idx: int) -> None:
@@ -2984,7 +2984,7 @@ def _run_closed_loop(
 
         san_infer_times: list[float] = []
         last_sem_pub_s = 0.0
-        if enable_roam and pipe is not None and terrain_pub is not None:
+        if enable_surface and pipe is not None and terrain_pub is not None:
             assert init_rgb is not None and init_frame is not None and init_c2w is not None
             init_san_res, init_samples = _process_ground_rgbd(
                 pipe, init_rgb, init_frame.depth, init_frame.K, init_c2w, field, stride=6, min_depth=0.45, max_depth=5.2, weight=220
@@ -3030,7 +3030,7 @@ def _run_closed_loop(
         goal_bytes = goal_req.encode_cdr()
 
         pending_lock = threading.Lock()
-        pending_item: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, RoamSanResult, list[TerrainSample], str, dict[str, Any]] | None = None
+        pending_item: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, SurfaceSanResult, list[TerrainSample], str, dict[str, Any]] | None = None
         labels_lock = threading.Lock()
         pending_vlm_update: tuple[dict[str, dict[str, float]], str, float] | None = None
         last_vlm_launch_s = time.monotonic()
@@ -3117,7 +3117,7 @@ def _run_closed_loop(
 
         while time.monotonic() - t0 < field.timeout_s:
             now_m = time.monotonic()
-            if enable_roam:
+            if enable_surface:
                 _drain_pending()
 
             if not goal_active and now_m - last_goal_send > 0.35:
@@ -3151,9 +3151,9 @@ def _run_closed_loop(
                 )
                 cmd_rx_count += 1
 
-            # Continuous live ROAM semantic scanning across all mountain/park/construction zones.
+            # Continuous live SURFACE semantic scanning across all mountain/park/construction zones.
             if (
-                enable_roam
+                enable_surface
                 and (san_thread is None or not san_thread.is_alive())
                 and len(san_infer_times) < 65
                 and (now_m - last_sem_pub_s >= 0.55)
@@ -3239,7 +3239,7 @@ def _run_closed_loop(
                 "kind": z.kind,
                 "min_clearance_m": round(mc, 3),
                 "crossed": bool(mc < 0.0),
-                "expect_roam_avoid": z.expect_roam_avoid,
+                "expect_surface_avoid": z.expect_surface_avoid,
                 "expect_baseline_avoid": z.expect_baseline_avoid,
             }
 
@@ -3249,7 +3249,7 @@ def _run_closed_loop(
         ] if len(field.trail_ref_xy) > 0 else [0.0]
 
         sem_bin = case_dir / "collected_semantics.bin"
-        if enable_roam and collected_samples:
+        if enable_surface and collected_samples:
             write_terrain_semantics_bin(sem_bin, collected_samples, resolution_m=0.15)
 
         summary = {
@@ -3274,7 +3274,7 @@ def _run_closed_loop(
             "recoveries": int((final_nav_status.get("counters") or {}).get("recoveries", 0)),
             "safety_brakes": int((final_nav_status.get("counters") or {}).get("safety_brakes", 0)),
             "cmd_rx_count": cmd_rx_count,
-            "vlm_model": vlm_model if enable_roam else None,
+            "vlm_model": vlm_model if enable_surface else None,
             "vlm_latency_ms": pipe.last_vlm_latency_ms if pipe is not None else None,
             "vlm_labels": san_events[-1]["vlm_labels"] if san_events else {},
             "trajectory_xyz": traj_xyz,
@@ -3323,18 +3323,18 @@ def _render_multiterrain_analysis(
     if n == 1:
         axs = np.asarray([axs])
 
-    for row, (fld, roam_res, base_res) in enumerate(items):
-        san_evs = roam_res.get("san_events") or []
+    for row, (fld, surface_res, base_res) in enumerate(items):
+        san_evs = surface_res.get("san_events") or []
         best_ev = san_evs[min(len(san_evs) - 1, 1)] if san_evs else None
         if best_ev is not None:
             axs[row, 0].imshow(best_ev["rgb"])
-            san_res: RoamSanResult = best_ev["san_res"]
+            san_res: SurfaceSanResult = best_ev["san_res"]
             axs[row, 1].imshow(best_ev["rgb"])
             im = axs[row, 1].imshow(san_res.risk / 255.0, cmap="jet", vmin=0.0, vmax=1.0, alpha=0.58, interpolation="nearest")
             fig.colorbar(im, ax=axs[row, 1], fraction=0.046, pad=0.02)
             lbl_str = " | ".join(f"{k}:{v['risk']:.1f}" for k, v in list(best_ev["vlm_labels"].items())[:5])
             axs[row, 0].set_title(f"{fld.title_cn} | 前视相机 ({lbl_str})", fontsize=9.8, fontweight="bold")
-            axs[row, 1].set_title(f"ROAM SAN 风险热力图 (voxels={roam_res['navd_live_cells']})", fontsize=9.8, fontweight="bold")
+            axs[row, 1].set_title(f"SURFACE SAN 风险热力图 (voxels={surface_res['navd_live_cells']})", fontsize=9.8, fontweight="bold")
         axs[row, 0].axis("off")
         axs[row, 1].axis("off")
 
@@ -3356,8 +3356,8 @@ def _render_multiterrain_analysis(
         if base_res is not None:
             btr = base_res["trajectory_xyz"]
             ax.plot(btr[:, 0], btr[:, 1], "--", color="#FB7185", lw=2.2, zorder=4, label="无语义基线")
-        rtr = roam_res["trajectory_xyz"]
-        ax.plot(rtr[:, 0], rtr[:, 1], "-", color="#22C55E", lw=2.8, zorder=5, label="ROAM 闭环轨迹")
+        rtr = surface_res["trajectory_xyz"]
+        ax.plot(rtr[:, 0], rtr[:, 1], "-", color="#22C55E", lw=2.8, zorder=5, label="SURFACE 闭环轨迹")
         ax.scatter([fld.start_xy[0]], [fld.start_xy[1]], s=60, color="#22C55E", edgecolor="#064E3B", zorder=6)
         ax.scatter([fld.goal_xy[0]], [fld.goal_xy[1]], s=80, marker="*", color="#EF4444", edgecolor="#7F1D1D", zorder=6)
 
@@ -3365,10 +3365,10 @@ def _render_multiterrain_analysis(
         ys_z = [fld.start_xy[1], fld.goal_xy[1]] + [z.center_xy[1] for z in fld.zones]
         ax.set_ylim(min(ys_z) - 3.6, max(ys_z) + 3.6)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_title(f"实景俯视与基线对比 (err={roam_res['goal_err_m']:.2f}m)", fontsize=10.0, fontweight="bold")
+        ax.set_title(f"实景俯视与基线对比 (err={surface_res['goal_err_m']:.2f}m)", fontsize=10.0, fontweight="bold")
         ax.legend(loc="lower right", fontsize=8.0, framealpha=0.92)
 
-    fig.suptitle("LingTu + ROAM 真实 3D 地形 (<hfield>) 闭环导航与基线对比", fontsize=13.5, fontweight="bold")
+    fig.suptitle("LingTu + SURFACE 真实 3D 地形 (<hfield>) 闭环导航与基线对比", fontsize=13.5, fontweight="bold")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png)
     plt.close(fig)
@@ -3392,8 +3392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--renderer", choices=("blender", "mujoco"), default=default_renderer)
     parser.add_argument("--video-fps", type=int, default=0)
     parser.add_argument("--cycles-samples", type=int, default=14)
-    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", DEFAULT_ROAM_VLM_MODEL))
-    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
+    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_SURFACE_VLM_MODEL", DEFAULT_SURFACE_VLM_MODEL))
+    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_SURFACE_SAN_URL", "http://127.0.0.1:18088"))
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "wilderness_showcase")
     parser.add_argument("--artifact-dir", type=Path, default=None)
@@ -3436,9 +3436,9 @@ def main(argv: list[str] | None = None) -> int:
             base_traj: np.ndarray | None,
         ) -> dict[str, Any]:
             is_flagship = fld.scene_id == "wilderness_mountain_trail"
-            mp4_name = "wilderness_mountain_roam_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
+            mp4_name = "wilderness_mountain_surface_motion.mp4" if is_flagship else f"{fld.scene_id}_motion.mp4"
             mp4_p = args.out_dir / mp4_name
-            gif_p = (args.out_dir / "wilderness_mountain_roam_preview.gif") if is_flagship else None
+            gif_p = (args.out_dir / "wilderness_mountain_surface_preview.gif") if is_flagship else None
             sb_p = (args.out_dir / "wilderness_mountain_keyframes.png") if is_flagship else None
             vid_meta = _render_motion_video_and_keyframes(
                 fld, records, san_events, base_traj, mp4_p, out_gif=gif_p, out_storyboard=sb_p,
@@ -3474,29 +3474,29 @@ def main(argv: list[str] | None = None) -> int:
 
         for fld in fields:
             base_res = _run_closed_loop(
-                fld, args.out_dir, enable_roam=False,
+                fld, args.out_dir, enable_surface=False,
                 san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
                 renderer_mode=args.renderer, blender_client=blender_client, blender_state=blender_state,
                 cycles_samples=args.cycles_samples,
             )
-            roam_res = _run_closed_loop(
-                fld, args.out_dir, enable_roam=True,
+            surface_res = _run_closed_loop(
+                fld, args.out_dir, enable_surface=True,
                 san_url=args.san_url, vlm_model=args.vlm_model, softmax_temp=args.softmax_temp,
                 renderer_mode=args.renderer, blender_client=blender_client, blender_state=blender_state,
                 cycles_samples=args.cycles_samples,
             )
-            analysis_items.append((fld, roam_res, base_res))
+            analysis_items.append((fld, surface_res, base_res))
 
             scene_ok = True
-            if not roam_res["goal_reached"]:
-                failures.append(f"{fld.scene_id}: goal_not_reached ({roam_res['goal_err_m']}m)")
+            if not surface_res["goal_reached"]:
+                failures.append(f"{fld.scene_id}: goal_not_reached ({surface_res['goal_err_m']}m)")
                 scene_ok = False
-            if roam_res["san_frames"] <= 0 or roam_res["navd_live_cells"] <= 0:
-                failures.append(f"{fld.scene_id}: missing live ROAM semantics")
+            if surface_res["san_frames"] <= 0 or surface_res["navd_live_cells"] <= 0:
+                failures.append(f"{fld.scene_id}: missing live SURFACE semantics")
                 scene_ok = False
-            for zid, zinfo in roam_res["zone_clearances"].items():
-                if zinfo["expect_roam_avoid"] and zinfo["crossed"]:
-                    failures.append(f"{fld.scene_id}/{zid}: crossed hazard in ROAM run (clr={zinfo['min_clearance_m']}m)")
+            for zid, zinfo in surface_res["zone_clearances"].items():
+                if zinfo["expect_surface_avoid"] and zinfo["crossed"]:
+                    failures.append(f"{fld.scene_id}/{zid}: crossed hazard in SURFACE run (clr={zinfo['min_clearance_m']}m)")
                     scene_ok = False
 
             if scene_ok:
@@ -3505,8 +3505,8 @@ def main(argv: list[str] | None = None) -> int:
                 with replay_p.open("wb") as f:
                     pickle.dump(
                         {
-                            "records": roam_res["records"],
-                            "san_events": roam_res["san_events"],
+                            "records": surface_res["records"],
+                            "san_events": surface_res["san_events"],
                             "baseline_traj": base_res["trajectory_xyz"],
                         },
                         f,
@@ -3516,22 +3516,22 @@ def main(argv: list[str] | None = None) -> int:
             report_entry: dict[str, Any] = {
                 "scene_id": fld.scene_id,
                 "baseline": _strip_heavy(base_res),
-                "roam": _strip_heavy(roam_res),
+                "surface": _strip_heavy(surface_res),
                 "media": {},
             }
             report_scenes.append(report_entry)
-            scene_runs.append((fld, roam_res, base_res, report_entry, scene_ok))
+            scene_runs.append((fld, surface_res, base_res, report_entry, scene_ok))
 
         if args.record_video:
-            for fld, roam_res, base_res, report_entry, scene_ok in scene_runs:
+            for fld, surface_res, base_res, report_entry, scene_ok in scene_runs:
                 if not scene_ok:
                     print(f"[video] skipping {fld.scene_id} due to failed closed-loop", flush=True)
                     continue
                 report_entry["media"] = _export_video(
-                    fld, roam_res["records"], roam_res["san_events"], base_res["trajectory_xyz"]
+                    fld, surface_res["records"], surface_res["san_events"], base_res["trajectory_xyz"]
                 )
 
-        analysis_png = args.out_dir / "wilderness_roam_multiterrain_analysis.png"
+        analysis_png = args.out_dir / "wilderness_surface_multiterrain_analysis.png"
         _render_multiterrain_analysis(analysis_items, analysis_png)
         if args.artifact_dir is not None:
             args.artifact_dir.mkdir(parents=True, exist_ok=True)

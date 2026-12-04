@@ -9,6 +9,7 @@ from dataclasses import asdict, is_dataclass
 from numbers import Real
 from typing import Any
 
+from gateway.services.module_refs import host_modules
 from gateway.services.safety_status import safety_stop_active, safety_summary
 from message.topics import TOPICS
 
@@ -545,8 +546,7 @@ def _runtime_modules(gw: Any) -> Mapping[str, Any]:
             modules = None
         if isinstance(modules, Mapping):
             return modules
-    modules = getattr(gw, "_all_modules", None)
-    return modules if isinstance(modules, Mapping) else {}
+    return host_modules(gw)
 
 
 def build_readiness_snapshot(

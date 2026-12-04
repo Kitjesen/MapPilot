@@ -563,6 +563,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut next_map = Instant::now();
     let mut next_scene = Instant::now();
     let mut next_terrain = Instant::now();
+    let mut next_terrain_decay = Instant::now() + Duration::from_secs(5);
     let mut commit_handles: Vec<thread::JoinHandle<()>> = Vec::new();
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -664,6 +665,12 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        if now >= next_terrain_decay {
+            if engine.terrain_live_len() > 0 {
+                engine.decay_terrain_live(0.92, 16);
+            }
+            next_terrain_decay = now + Duration::from_secs(5);
+        }
         let gen = engine.stats().generation;
 
         // 3b. Publish live 3D terrain semantics snapshot when changed.

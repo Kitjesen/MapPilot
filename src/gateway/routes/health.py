@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from gateway.schemas import HealthResponse, LivenessResponse, ReadinessResponse
 from gateway.services.health_issues import navigation_health_advisories, navigation_health_issues
 from gateway.services.media_status import build_camera_status
+from gateway.services.module_refs import host_modules
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
 from gateway.services.readiness import build_readiness_snapshot
 from gateway.services.traffic import snapshot as traffic_snapshot
@@ -282,7 +283,7 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
         _sensors: dict[str, Any] = {}
         _ok = 0
         _fail = 0
-        modules = getattr(gw, "_all_modules", None) or {}
+        modules = host_modules(gw)
         for name, mod in modules.items():
             probe_module = details or _health_module_needs_detail(str(name))
             if not probe_module:
@@ -317,8 +318,7 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
         return _summary, _sensors, _ok, _fail
 
     # Run module probing in a thread to avoid blocking SSE/WS heartbeats
-    modules = getattr(gw, "_all_modules", None) or {}
-    if modules:
+    if host_modules(gw):
         module_summary, sensors, modules_ok, modules_fail = (
             await asyncio.get_running_loop().run_in_executor(None, _probe_modules)
         )

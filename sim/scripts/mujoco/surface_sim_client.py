@@ -1,4 +1,4 @@
-"""ROAM (VLM semantic prior + SAN open-vocabulary segmentation) terrain adapter."""
+"""SURFACE (VLM semantic prior + SAN open-vocabulary segmentation) terrain adapter."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ from perception.terrain_semantics import (
     project_semantic_rgbd,
 )
 
-DEFAULT_ROAM_VLM_BASE_URL = "https://api.moonshot.cn/v1"
-DEFAULT_ROAM_VLM_MODEL = "kimi-k3.1-pro"
-DEFAULT_ROAM_SAN_URL = "http://127.0.0.1:18088"
+DEFAULT_SURFACE_VLM_BASE_URL = "https://api.moonshot.cn/v1"
+DEFAULT_SURFACE_VLM_MODEL = "kimi-k3.1-pro"
+DEFAULT_SURFACE_SAN_URL = "http://127.0.0.1:18088"
 _TRANSIENT_HTTP_CODES = {429, 502, 503}
 
-ROAM_NATURE_PROMPT = """Let's play a role play.
+SURFACE_NATURE_PROMPT = """Let's play a role play.
 I give you an image taken by an onboard camera of a robot. Please analyze the image and identify potential hazards and safe paths.
 Focus on ground types (e.g., road, asphalt, concrete, sidewalk, pavement, dirt_path, grass, gravel, sand, mud, water_puddle, pothole, hole, ditch, rock, ice, snow) and obstacles (e.g., wall, fence, barrier, machine, box, crate, tree, bush, person, car).
 
@@ -127,14 +127,14 @@ def parse_vlm_labels_json(raw_text: str) -> tuple[str, dict[str, dict[str, float
 
 
 @dataclass
-class RoamVlmConfig:
-    """Configuration for the ROAM Vision-Language semantic prior client."""
+class SurfaceVlmConfig:
+    """Configuration for the SURFACE Vision-Language semantic prior client."""
 
     base_url: str = field(
-        default_factory=lambda: os.environ.get("LINGTU_ROAM_VLM_BASE_URL", DEFAULT_ROAM_VLM_BASE_URL)
+        default_factory=lambda: os.environ.get("LINGTU_SURFACE_VLM_BASE_URL", DEFAULT_SURFACE_VLM_BASE_URL)
     )
     model: str = field(
-        default_factory=lambda: os.environ.get("LINGTU_ROAM_VLM_MODEL", DEFAULT_ROAM_VLM_MODEL)
+        default_factory=lambda: os.environ.get("LINGTU_SURFACE_VLM_MODEL", DEFAULT_SURFACE_VLM_MODEL)
     )
     api_key: str = ""
     api_key_env: str = "MOONSHOT_API_KEY"
@@ -142,12 +142,12 @@ class RoamVlmConfig:
     max_retries: int = 3
     retry_backoff_s: float = 2.0
     max_tokens: int = 4096
-    prompt: str = ROAM_NATURE_PROMPT
+    prompt: str = SURFACE_NATURE_PROMPT
 
 
 @dataclass
-class RoamSanResult:
-    """Segmented ROAM 3-channel terrain maps (`uint8` `[0, 255]`) plus SAN metadata."""
+class SurfaceSanResult:
+    """Segmented SURFACE 3-channel terrain maps (`uint8` `[0, 255]`) plus SAN metadata."""
 
     risk: np.ndarray
     steppable: np.ndarray
@@ -191,11 +191,11 @@ def _http_json(
     raise RuntimeError(f"HTTP request failed after {attempts} attempts: {url}")
 
 
-class RoamVlmLabeler:
-    """Queries an OpenAI-compatible Vision LLM for ROAM terrain class affordances."""
+class SurfaceVlmLabeler:
+    """Queries an OpenAI-compatible Vision LLM for SURFACE terrain class affordances."""
 
-    def __init__(self, config: RoamVlmConfig | None = None) -> None:
-        self.cfg = config or RoamVlmConfig()
+    def __init__(self, config: SurfaceVlmConfig | None = None) -> None:
+        self.cfg = config or SurfaceVlmConfig()
         self._api_key = self.cfg.api_key or os.environ.get(self.cfg.api_key_env, "")
 
     @property
@@ -256,8 +256,8 @@ class RoamVlmLabeler:
         return desc, labels, round(latency_ms, 1)
 
 
-class RoamSanClient:
-    """HTTP client for the ROAM SAN ViT-B/16 open-vocabulary segmentation backend."""
+class SurfaceSanClient:
+    """HTTP client for the SURFACE SAN ViT-B/16 open-vocabulary segmentation backend."""
 
     def __init__(
         self,
@@ -266,7 +266,7 @@ class RoamSanClient:
         softmax_temperature: float = 0.15,
         timeout_s: float = 15.0,
     ) -> None:
-        self.base_url = (base_url or os.environ.get("LINGTU_ROAM_SAN_URL", DEFAULT_ROAM_SAN_URL)).rstrip("/")
+        self.base_url = (base_url or os.environ.get("LINGTU_SURFACE_SAN_URL", DEFAULT_SURFACE_SAN_URL)).rstrip("/")
         self.softmax_temperature = float(softmax_temperature)
         self.timeout_s = float(timeout_s)
 
@@ -279,7 +279,7 @@ class RoamSanClient:
         labels: dict[str, dict[str, float]],
         *,
         softmax_temperature: float | None = None,
-    ) -> RoamSanResult:
+    ) -> SurfaceSanResult:
         if not labels:
             raise ValueError("labels dictionary must not be empty")
         temp = self.softmax_temperature if softmax_temperature is None else float(softmax_temperature)
@@ -314,7 +314,7 @@ class RoamSanClient:
         ch_arr = np.asarray(Image.open(io.BytesIO(ch_bytes)).convert("RGB"), dtype=np.uint8)
         arg_bytes = base64.b64decode(resp["argmax_png_b64"])
         arg_arr = np.asarray(Image.open(io.BytesIO(arg_bytes)).convert("L"), dtype=np.uint8)
-        return RoamSanResult(
+        return SurfaceSanResult(
             risk=ch_arr[:, :, 0],
             steppable=ch_arr[:, :, 1],
             preferred=ch_arr[:, :, 2],
@@ -326,20 +326,20 @@ class RoamSanClient:
         )
 
 
-class RoamTerrainPipeline:
+class SurfaceTerrainPipeline:
     """Runs VLM prior estimation + SAN segmentation + 3D RGB-D terrain projection."""
 
     def __init__(
         self,
         *,
-        vlm: RoamVlmLabeler | None = None,
-        san: RoamSanClient | None = None,
+        vlm: SurfaceVlmLabeler | None = None,
+        san: SurfaceSanClient | None = None,
         publisher: TerrainSemanticsPublisher | None = None,
         vlm_refresh_s: float = 0.0,
         voxel_size_m: float = DEFAULT_RESOLUTION_M,
     ) -> None:
-        self.vlm = vlm or RoamVlmLabeler()
-        self.san = san or RoamSanClient()
+        self.vlm = vlm or SurfaceVlmLabeler()
+        self.san = san or SurfaceSanClient()
         self.publisher = publisher
         self.vlm_refresh_s = float(vlm_refresh_s)
         self.voxel_size_m = float(voxel_size_m)
@@ -358,7 +358,7 @@ class RoamTerrainPipeline:
         self._last_vlm_ts = time.monotonic()
         return self.labels
 
-    def segment_frame(self, rgb: np.ndarray) -> RoamSanResult:
+    def segment_frame(self, rgb: np.ndarray) -> SurfaceSanResult:
         now = time.monotonic()
         need_refresh = not self.labels or (
             self.vlm_refresh_s > 0.0 and (now - self._last_vlm_ts) >= self.vlm_refresh_s
@@ -381,7 +381,7 @@ class RoamTerrainPipeline:
         z_max: float = 0.45,
         weight: int = 220,
         publish: bool = True,
-    ) -> tuple[RoamSanResult, list[TerrainSample]]:
+    ) -> tuple[SurfaceSanResult, list[TerrainSample]]:
         san_res = self.segment_frame(rgb)
         samples = project_semantic_rgbd(
             san_res.risk,

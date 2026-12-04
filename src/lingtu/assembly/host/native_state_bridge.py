@@ -39,6 +39,50 @@ from runtime.stream import Out
 logger = logging.getLogger(__name__)
 
 
+class _OrderedEventRelay:
+    """Bounded per-boot monotonic-sequence drain and delivery telemetry."""
+
+    def __init__(self, *, drain_limit: int, error_prefix: str = "") -> None:
+        self.drain_limit = drain_limit
+        self.error_prefix = error_prefix
+        self.sequences: dict[str, int] = {}
+        self.received = 0
+        self.discarded = 0
+        self.error = ""
+
+    def drain(self, read_fn: Any, decode_fn: Any, publish_fn: Any) -> None:
+        for _ in range(self.drain_limit):
+            payload = read_fn()
+            if payload is None:
+                return
+            try:
+                boot_id, sequence, event = decode_fn(payload)
+            except (KeyError, TypeError, ValueError) as exc:
+                if not self.error_prefix:
+                    raise
+                self.discarded += 1
+                self.error = f"{self.error_prefix}:{exc}"
+                continue
+            if sequence <= self.sequences.get(boot_id, 0):
+                if self.error_prefix:
+                    self.discarded += 1
+                continue
+            self.sequences[boot_id] = sequence
+            self.received += 1
+            self.error = ""
+            publish_fn(event)
+
+    def snapshot(self, *, required: bool, enabled: bool) -> dict[str, object]:
+        return {
+            "required": required,
+            "enabled": enabled,
+            "received": self.received,
+            "cursors": dict(self.sequences),
+            "discarded": self.discarded,
+            "error": self.error,
+        }
+
+
 class HostBus(Module):
     """Bridge low-rate native product state into the in-process Host graph."""
 
@@ -77,11 +121,8 @@ class HostBus(Module):
             1,
             min(512, int(config.get("inspection_task_event_drain_limit", 128))),
         )
+        self._received = False
         self._inspection_task_events_enabled = False
-        self._inspection_task_event_sequences: dict[str, int] = {}
-        self._inspection_task_event_received = 0
-        self._inspection_task_event_discarded = 0
-        self._inspection_task_event_error = ""
         self._require_exploration_run_events = bool(
             config.get("require_exploration_run_events", False)
         )
@@ -90,10 +131,6 @@ class HostBus(Module):
             min(512, int(config.get("exploration_run_event_drain_limit", 128))),
         )
         self._exploration_run_events_enabled = False
-        self._exploration_run_event_sequences: dict[str, int] = {}
-        self._exploration_run_event_received = 0
-        self._exploration_run_event_discarded = 0
-        self._exploration_run_event_error = ""
         self._map_scene_max_age_s = max(
             0.1,
             min(30.0, float(config.get("map_scene_max_age_s", 2.0))),
@@ -118,8 +155,17 @@ class HostBus(Module):
         self._nav_received_monotonic = 0.0
         self._nav_discarded = 0
         self._nav_error = ""
-        self._goal_status_sequences: dict[str, int] = {}
-        self._received = False
+        self._goal_status_relay = _OrderedEventRelay(
+            drain_limit=self._goal_status_drain_limit,
+        )
+        self._inspection_relay = _OrderedEventRelay(
+            drain_limit=self._inspection_task_event_drain_limit,
+            error_prefix="invalid_native_inspection_task_event",
+        )
+        self._exploration_relay = _OrderedEventRelay(
+            drain_limit=self._exploration_run_event_drain_limit,
+            error_prefix="invalid_native_exploration_run_event",
+        )
         self._scene_cursor: tuple[str, int] | None = None
         self._scene_received_monotonic = 0.0
         self._scene_source_timestamp_s = 0.0
@@ -233,67 +279,41 @@ class HostBus(Module):
 
     def _drain_navigation_goal_status(self) -> None:
         assert self._session is not None
-        for _ in range(self._goal_status_drain_limit):
-            payload = self._session.take_navigation_goal_status()
-            if payload is None:
-                return
-            boot_id = str(payload["boot_id"])
-            sequence = int(payload["sequence"])
-            if sequence <= self._goal_status_sequences.get(boot_id, 0):
-                continue
-            self._goal_status_sequences[boot_id] = sequence
-            status = navigation_goal_status_from_dds(payload)
-            self.navigation_goal_status.publish(status)
+        self._goal_status_relay.drain(
+            self._session.take_navigation_goal_status,
+            lambda payload: (
+                str(payload["boot_id"]),
+                int(payload["sequence"]),
+                navigation_goal_status_from_dds(payload),
+            ),
+            self.navigation_goal_status.publish,
+        )
 
     def _drain_inspection_task_events(self) -> None:
         """Project ordered native inspection facts without deriving task state."""
-
         assert self._session is not None
-        for _ in range(self._inspection_task_event_drain_limit):
-            payload = self._session.take_inspection_task_event()
-            if payload is None:
-                return
-            try:
-                event = inspection_task_event_from_dds(payload)
-            except (KeyError, TypeError, ValueError) as exc:
-                self._inspection_task_event_discarded += 1
-                self._inspection_task_event_error = f"invalid_native_inspection_task_event:{exc}"
-                continue
-            sequence = int(event.event_sequence)
-            boot_id = event.boot_id
-            if sequence <= self._inspection_task_event_sequences.get(boot_id, 0):
-                self._inspection_task_event_discarded += 1
-                continue
-            self._inspection_task_event_sequences[boot_id] = sequence
-            self._inspection_task_event_received += 1
-            self._inspection_task_event_error = ""
-            self.inspection_task_event.publish(event)
+        self._inspection_relay.drain(
+            self._session.take_inspection_task_event,
+            lambda payload: (
+                (event := inspection_task_event_from_dds(payload)).boot_id,
+                int(event.event_sequence),
+                event,
+            ),
+            self.inspection_task_event.publish,
+        )
 
     def _drain_exploration_run_events(self) -> None:
         """Project ordered native Explore facts without inventing task state."""
-
         assert self._session is not None
-        for _ in range(self._exploration_run_event_drain_limit):
-            payload = self._session.take_exploration_run_event()
-            if payload is None:
-                return
-            try:
-                event = exploration_run_event_from_dds(payload)
-            except (KeyError, TypeError, ValueError) as exc:
-                self._exploration_run_event_discarded += 1
-                self._exploration_run_event_error = (
-                    f"invalid_native_exploration_run_event:{exc}"
-                )
-                continue
-            sequence = int(event.event_sequence)
-            boot_id = event.boot_id
-            if sequence <= self._exploration_run_event_sequences.get(boot_id, 0):
-                self._exploration_run_event_discarded += 1
-                continue
-            self._exploration_run_event_sequences[boot_id] = sequence
-            self._exploration_run_event_received += 1
-            self._exploration_run_event_error = ""
-            self.exploration_run_event.publish(event)
+        self._exploration_relay.drain(
+            self._session.take_exploration_run_event,
+            lambda payload: (
+                (event := exploration_run_event_from_dds(payload)).boot_id,
+                int(event.event_sequence),
+                event,
+            ),
+            self.exploration_run_event.publish,
+        )
 
     def _poll_paths(self) -> None:
         assert self._session is not None
@@ -672,22 +692,14 @@ class HostBus(Module):
                 ),
                 "error": self._traversability_error,
             },
-            "inspection_task_events": {
-                "required": self._require_inspection_task_events,
-                "enabled": self._inspection_task_events_enabled,
-                "received": self._inspection_task_event_received,
-                "cursors": dict(self._inspection_task_event_sequences),
-                "discarded": self._inspection_task_event_discarded,
-                "error": self._inspection_task_event_error,
-            },
-            "exploration_run_events": {
-                "required": self._require_exploration_run_events,
-                "enabled": self._exploration_run_events_enabled,
-                "received": self._exploration_run_event_received,
-                "cursors": dict(self._exploration_run_event_sequences),
-                "discarded": self._exploration_run_event_discarded,
-                "error": self._exploration_run_event_error,
-            },
+            "inspection_task_events": self._inspection_relay.snapshot(
+                required=self._require_inspection_task_events,
+                enabled=self._inspection_task_events_enabled,
+            ),
+            "exploration_run_events": self._exploration_relay.snapshot(
+                required=self._require_exploration_run_events,
+                enabled=self._exploration_run_events_enabled,
+            ),
         }
 
     @staticmethod

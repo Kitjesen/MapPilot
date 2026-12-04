@@ -12,6 +12,7 @@ members = [
     "src/kernels/nav/mls_core",
     "src/kernels/nav/nav_core",
     "src/kernels/nav/nav_rt",
+    "src/kernels/perception/surface_rt",
     "src/kernels/perception/vision_core",
     "src/kernels/recording/recording_cli",
     "src/kernels/recording/recording_core",
@@ -21,6 +22,7 @@ members = [
     "src/kernels/slam/map_opt_core",
     "src/kernels/slam/slam_rt",
     "src/kernels/transport/zenoh_bus",
+    "src/kernels/transport/zenoh_bus_core",
 ]
 # Exclude vision_core from default-members: its default pyo3/extension-module
 # feature omits libpython at link time, which breaks `cargo test` binaries.
@@ -36,6 +38,7 @@ default-members = [
     "src/kernels/nav/mls_core",
     "src/kernels/nav/nav_core",
     "src/kernels/nav/nav_rt",
+    "src/kernels/perception/surface_rt",
     "src/kernels/recording/recording_cli",
     "src/kernels/recording/recording_core",
     "src/kernels/sim/sim_adapters",
@@ -44,6 +47,7 @@ default-members = [
     "src/kernels/slam/map_opt_core",
     "src/kernels/slam/slam_rt",
     "src/kernels/transport/zenoh_bus",
+    "src/kernels/transport/zenoh_bus_core",
 ]
 exclude = [
     "sdk/rust",
@@ -60,3 +64,16 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+[workspace.dependencies]
+base64 = "0.22"
+crc32fast = { version = "1.5", default-features = false, features = ["std"] }
+flate2 = "1.1"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+webpki-roots = "1.0"
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream", "shared-memory", "unstable"] }
+zenoh-ext = { version = "1.10.2", default-features = false, features = ["unstable"] }

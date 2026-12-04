@@ -97,13 +97,14 @@ GROUP_ORDER: dict[str, tuple[str, ...]] = {
         "explore",
     ),
     "host": ("gateway", "lingtu"),
-    "hardware": ("camera", "video", "gnss", "brainstem"),
+    "hardware": ("camera", "video", "surface", "gnss", "brainstem"),
 }
 
 RUNTIME_INSTALL_ORDER: tuple[str, ...] = (
     "lidar",
     "camera",
     "video",
+    "surface",
     "slam",
     "maps",
     "traversability",
@@ -220,6 +221,20 @@ def _catalog() -> tuple[ServiceSpec, ...]:
                 ("camera_webrtc", "LINGTU_VIDEO_BIN", "/opt/lingtu/current/bin/lingtu_camera_webrtc"),
             ),
             description="Optional native WebRTC preview consuming the existing color SHM.",
+        ),
+        ServiceSpec(
+            name="surface",
+            role="surface_semantics",
+            units=units["surface"],
+            group="hardware",
+            optional=True,
+            checks=("systemd", "native_binary", "status_file"),
+            files=("/dev/shm/lingtu/surface_status.json",),
+            status_max_age_s=5.0,
+            binaries=(
+                ("surfaced", "LINGTU_SURFACE_BIN", "/opt/lingtu/current/bin/surfaced"),
+            ),
+            description="Optional pure-Rust surface semantics perception daemon.",
         ),
         ServiceSpec(
             name="brainstem",

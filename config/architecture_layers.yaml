@@ -95,6 +95,7 @@ layers:
       - pyproject.toml
       - src/lingtu/assembly/host/plugin_catalog.py
       - src/lingtu/control.py
+      - src/lingtu/host_runner.py
       - src/lingtu/mode_controller.py
       - src/lingtu/operator_drive.py
       - src/lingtu/operator_keyboard.py

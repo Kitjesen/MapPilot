@@ -237,7 +237,7 @@ generate_paper_figures*.py
 mobileclip_blt.ts
 src/mobileclip_blt.ts
 src/yoloe-11l-seg.pt
-web/node_modules
+node_modules/
 
 # ──────────────────────────────────────────────
 # AI tool caches and ephemeral development artifacts

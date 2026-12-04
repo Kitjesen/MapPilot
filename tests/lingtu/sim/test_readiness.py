@@ -17,6 +17,7 @@ from lingtu.sim.readiness import (
     MAPD_STATUS_SCHEMA,
     NAV_STATUS_SCHEMA,
     SLAM_STATUS_SCHEMA,
+    SURFACE_STATUS_SCHEMA,
     TRAVERSABILITY_STATUS_SCHEMA,
     ReadinessExpectation,
     SimReadinessError,
@@ -1439,3 +1440,60 @@ def test_sim_feeder_readiness_is_fail_closed(
 
     with pytest.raises(SimReadinessError):
         _load_feeder(path)
+
+
+def test_surface_status_readiness_contract(tmp_path: Path) -> None:
+    expectation = readiness_expectation_for_process("surface_runtime", "surface.status.json")
+    assert expectation is not None
+    assert expectation.adapter == "surface_status"
+    assert expectation.schema == SURFACE_STATUS_SCHEMA
+    assert expectation.role == "surfaced"
+
+    path = tmp_path / "surface.status.json"
+    base = {
+        "schema_version": SURFACE_STATUS_SCHEMA,
+        "process": "surfaced",
+        "runtime": "rust",
+        "ready": True,
+        "native_product": {
+            "product": "nav",
+            "product_session_id": PRODUCT_SESSION_ID,
+        },
+    }
+    _write_fresh(path, base, started_wall_ns=STARTED_WALL_NS)
+    evidence = load_typed_readiness(
+        path,
+        expectation=expectation,
+        product_session_id=PRODUCT_SESSION_ID,
+        product="nav",
+        process="surface_runtime",
+        started_wall_ns=STARTED_WALL_NS,
+    )
+    assert evidence["ready"] is True
+    assert evidence["details"] == {"ready": True, "runtime": "rust"}
+
+    _write_fresh(path, {**base, "ready": False}, started_wall_ns=STARTED_WALL_NS)
+    with pytest.raises(SimReadinessPending, match="still starting"):
+        load_typed_readiness(
+            path,
+            expectation=expectation,
+            product_session_id=PRODUCT_SESSION_ID,
+            product="nav",
+            process="surface_runtime",
+            started_wall_ns=STARTED_WALL_NS,
+        )
+
+    for bad in (
+        {**base, "schema_version": "wrong"},
+        {**base, "native_product": {"product": "nav", "product_session_id": "1" * 32}},
+    ):
+        _write_fresh(path, bad, started_wall_ns=STARTED_WALL_NS)
+        with pytest.raises(SimReadinessError):
+            load_typed_readiness(
+                path,
+                expectation=expectation,
+                product_session_id=PRODUCT_SESSION_ID,
+                product="nav",
+                process="surface_runtime",
+                started_wall_ns=STARTED_WALL_NS,
+            )

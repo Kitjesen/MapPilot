@@ -299,3 +299,27 @@ def perception(detector: str = "yoloe", **config) -> HostBuilder:
             )
 
     return bp
+
+
+def surface_semantics(**config) -> HostBuilder:
+    """Build the thin Zenoh RPC bridge to native surfaced."""
+    bp = HostBuilder()
+    SurfaceSemanticsModule = optional_stack_module(
+        "perception",
+        "surface_semantics",
+        seed_group="perception",
+        fallback="perception.surface_semantics_module.SurfaceSemanticsModule",
+    )
+    if SurfaceSemanticsModule is None:
+        return bp
+    bp.add(
+        SurfaceSemanticsModule,
+        alias="SurfaceSemanticsModule",
+        domain_id=int(os.environ.get("LINGTU_DDS_DOMAIN_ID", "0") or "0"),
+        query_topic=str(
+            config.get("surface_query_topic", "rt/perception/surface_semantics/query")
+            or "rt/perception/surface_semantics/query"
+        ),
+        query_timeout_s=float(config.get("surface_query_timeout_s", 2.0)),
+    )
+    return bp

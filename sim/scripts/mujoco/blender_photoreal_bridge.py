@@ -6,7 +6,7 @@ Architecture:
     --python blender_photoreal_bridge.py -- --port <port>`) so Cycles OptiX BVH, HDRI,
     and 2K/4K PBR textures remain hot in RTX 5060 VRAM across frames.
   - Exposes `BlenderPhotorealClient` and `extract_robot_body_transforms` for
-    `wilderness_roam_showcase.py` so both onboard camera RGB (fed live to VLM + SAN)
+    `wilderness_surface_showcase.py` so both onboard camera RGB (fed live to VLM + SAN)
     and 720p third-person videos are ray-traced on identical MuJoCo world coordinates.
 """
 

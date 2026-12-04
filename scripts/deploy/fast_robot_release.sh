@@ -100,15 +100,16 @@ run_stage "rust_workspace_unified" \
     -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
     -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
     -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-    -p lingtu_slam_rt -p lingtu_map_opt_core \
+    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_surface_rt \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
     --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds
+    --bin prune --bin surfaced --bin lingtu_recorder --bin lingtu_gnss_dds
 
 stage_all_rust() {
   bash scripts/build/build_nav_endpoint.sh
   bash scripts/build/build_mapd.sh
+  bash scripts/build/build_surfaced.sh
   bash scripts/build/build_slam_core.sh
   bash scripts/build/build_map_opt.sh
   bash scripts/build/build_dds_probe.sh

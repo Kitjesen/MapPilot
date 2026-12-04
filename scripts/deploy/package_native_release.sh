@@ -55,6 +55,9 @@ MAPD_EXECUTABLES=(
 MAP_OPT_EXECUTABLES=(
   build/map_optimization/lt_pgo
 )
+SURFACE_EXECUTABLES=(
+  build/surface/surfaced
+)
 
 write_run_fixture() {
   local kind="$1"
@@ -169,6 +172,7 @@ run_self_test() {
   local mapd_tar_listing
   local mapd_missing_output
   local map_optimization_missing_output
+  local surface_missing_output
   local preflight_output
   local unexpected_root_output
   local fake_control
@@ -365,6 +369,25 @@ PY
   printf '#!/usr/bin/env bash\nprintf "map optimizer fixture\\n"\n' \
     > "${install_prefix}/bin/lt_pgo"
   chmod 0755 "${install_prefix}/bin/lt_pgo"
+
+  install -m 0755 "${SCRIPT_ROOT}/scripts/build/build_surfaced.sh" \
+    "${test_root}/source/scripts/build/build_surfaced.sh"
+  if surface_missing_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-surface-missing" 2>&1
+  )"; then
+    echo "packager accepted a surface release without surfaced" >&2
+    return 1
+  fi
+  grep -Fq \
+    "Standard install prefix is missing executable: ${install_prefix}/bin/surfaced" \
+    <<<"${surface_missing_output}"
+  printf '#!/usr/bin/env bash\nprintf "surface fixture\\n"\n' \
+    > "${install_prefix}/bin/surfaced"
+  chmod 0755 "${install_prefix}/bin/surfaced"
 
   mkdir -p "${install_prefix}/include"
   : > "${install_prefix}/include/internal.hpp"
@@ -577,6 +600,9 @@ PY
   grep -Fq \
     'lingtu-0.0.0-aarch64-native-release/build/map_optimization/lt_pgo' \
     <<<"${tar_listing}"
+  grep -Fq \
+    'lingtu-0.0.0-aarch64-native-release/build/surface/surfaced' \
+    <<<"${tar_listing}"
   if grep -Fq 'lingtu-0.0.0-aarch64-native-release/build/maps/mapd' \
       <<<"${tar_listing}"; then
     echo "mapd must not be inferred when its build entrypoint is absent" >&2
@@ -611,6 +637,11 @@ PY
   cmp "${install_prefix}/bin/lt_pgo" "${extracted_package}/bin/lt_pgo"
   cmp "${install_prefix}/bin/lt_pgo" \
     "${extracted_package}/build/map_optimization/lt_pgo"
+  test -x "${extracted_package}/build/surface/surfaced"
+  test -x "${extracted_package}/bin/surfaced"
+  cmp "${install_prefix}/bin/surfaced" "${extracted_package}/bin/surfaced"
+  cmp "${install_prefix}/bin/surfaced" \
+    "${extracted_package}/build/surface/surfaced"
   bash "${extracted_package}/install_nav.sh" \
     --dry-run \
     --package-dir "${extracted_package}" \
@@ -1282,6 +1313,9 @@ prepare_default_install_prefix() {
   if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
     install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify
   fi
+  if [[ -f "${ROOT}/scripts/build/build_surfaced.sh" ]]; then
+    install_pure_rust_bin_list "${ROOT}/build/surface" surfaced
+  fi
 
   install -m 0755 \
     "${ROOT}/build/dds_probe/lingtu_dds_probe" \
@@ -1422,6 +1456,11 @@ if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
     require_install_executable "$(basename "${relative}")"
   done
 fi
+if [[ -f "${ROOT}/scripts/build/build_surfaced.sh" ]]; then
+  for relative in "${SURFACE_EXECUTABLES[@]}"; do
+    require_install_executable "$(basename "${relative}")"
+  done
+fi
 
 for directory in bin lib etc share; do
   if [[ -d "${INSTALL_PREFIX}/${directory}" ]]; then
@@ -1482,6 +1521,13 @@ stage_legacy_build_layout() {
   fi
   if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
     for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
+      copy_legacy_file \
+        "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
+        "${relative}" 0755
+    done
+  fi
+  if [[ -f "${ROOT}/scripts/build/build_surfaced.sh" ]]; then
+    for relative in "${SURFACE_EXECUTABLES[@]}"; do
       copy_legacy_file \
         "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
         "${relative}" 0755

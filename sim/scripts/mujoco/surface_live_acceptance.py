@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real ROAM (VLM + RTX 5090 SAN) closed-loop MuJoCo verification."""
+"""Real SURFACE (VLM + RTX 5090 SAN) closed-loop MuJoCo verification."""
 
 from __future__ import annotations
 
@@ -62,12 +62,12 @@ from message.generated.enums import (  # noqa: E402
     NavigationControlMode,
     NavigationGoalState,
 )
-from perception.roam_terrain import (  # noqa: E402
-    RoamSanClient,
-    RoamSanResult,
-    RoamTerrainPipeline,
-    RoamVlmConfig,
-    RoamVlmLabeler,
+from sim.scripts.mujoco.surface_sim_client import (  # noqa: E402
+    SurfaceSanClient,
+    SurfaceSanResult,
+    SurfaceTerrainPipeline,
+    SurfaceVlmConfig,
+    SurfaceVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
     TERRAIN_SEMANTICS_FILENAME,
@@ -514,14 +514,14 @@ def _build_textured_scene(case_dir: Path, cache_dir: Path, *, with_puddle: bool 
         },
     )
 
-    out_xml = case_dir / "scene_roam_courtyard.xml"
+    out_xml = case_dir / "scene_surface_courtyard.xml"
     tree.write(out_xml, encoding="utf-8", xml_declaration=True)
     return out_xml
 
 
 def _render_smoke_preview(
     rgb: np.ndarray,
-    san_res: RoamSanResult,
+    san_res: SurfaceSanResult,
     vlm_desc: str,
     labels: dict[str, dict[str, float]],
     out_png: Path,
@@ -572,7 +572,7 @@ def _render_smoke_preview(
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
 
     lbl_summary = ", ".join(f"{k}(r={v['risk']:.1f},p={v['preferred_area']:.1f})" for k, v in labels.items())
-    fig.suptitle(f"ROAM Smoke: {vlm_desc[:90]}\nVLM labels: {lbl_summary}", fontsize=10.5, fontweight="bold")
+    fig.suptitle(f"SURFACE Smoke: {vlm_desc[:90]}\nVLM labels: {lbl_summary}", fontsize=10.5, fontweight="bold")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png)
     plt.close(fig)
@@ -614,8 +614,8 @@ def _run_smoke(out_root: Path, san_url: str, vlm_model: str, softmax_temp: float
     rgb_path = smoke_dir / "smoke_rgb.png"
     Image.fromarray(rgb, mode="RGB").save(rgb_path)
 
-    vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-    san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+    vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+    san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
     health = san.health()
     print(f"[smoke] SAN health: {health}", flush=True)
 
@@ -630,7 +630,7 @@ def _run_smoke(out_root: Path, san_url: str, vlm_model: str, softmax_temp: float
         flush=True,
     )
 
-    pipe = RoamTerrainPipeline(vlm=vlm, san=san)
+    pipe = SurfaceTerrainPipeline(vlm=vlm, san=san)
     pipe.labels = labels
     _, samples = pipe.process_rgbd_frame(
         rgb, depth, K, cam_to_world, stride=6, min_depth=0.30, max_depth=5.2, publish=False
@@ -646,7 +646,7 @@ def _run_smoke(out_root: Path, san_url: str, vlm_model: str, softmax_temp: float
         flush=True,
     )
 
-    preview_png = smoke_dir / "smoke_roam_preview.png"
+    preview_png = smoke_dir / "smoke_surface_preview.png"
     _render_smoke_preview(rgb, san_res, desc, labels, preview_png)
     print(f"[smoke] saved {preview_png}", flush=True)
     return 0
@@ -663,7 +663,7 @@ def _run_closed_loop_case(
     softmax_temp: float,
     persisted_samples: list[TerrainSample] | None = None,
 ) -> tuple[dict[str, Any], list[TerrainSample], dict[str, Any]]:
-    print(f"[roam_e2e] === starting case '{case_name}' (domain={domain_id}) ===", flush=True)
+    print(f"[surface_e2e] === starting case '{case_name}' (domain={domain_id}) ===", flush=True)
     case_dir = out_root / case_name
     if case_dir.exists():
         shutil.rmtree(case_dir, ignore_errors=True)
@@ -674,8 +674,8 @@ def _run_closed_loop_case(
     map_pcd = map_dir / "map.pcd"
     scene_xml = _build_textured_scene(case_dir, out_root / "_asset_cache", with_puddle=True)
 
-    use_camera = case_name == "roam_live_detour"
-    use_mapd = case_name == "roam_live_detour"
+    use_camera = case_name == "surface_live_detour"
+    use_mapd = case_name == "surface_live_detour"
     if persisted_samples:
         write_terrain_semantics_bin(
             map_dir / TERRAIN_SEMANTICS_FILENAME,
@@ -712,7 +712,7 @@ def _run_closed_loop_case(
 
     collected_samples: list[TerrainSample] = []
     viz_capture: dict[str, Any] = {}
-    pipe: RoamTerrainPipeline | None = None
+    pipe: SurfaceTerrainPipeline | None = None
     san_thread: threading.Thread | None = None
 
     try:
@@ -728,12 +728,12 @@ def _run_closed_loop_case(
                 init_state = engine.step(VelocityCommand(0.0, 0.0, 0.0))
             init_frame = engine.get_camera_data("front_camera")
             assert init_frame is not None
-            vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-            san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
-            pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=0.0)
+            vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+            san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+            pipe = SurfaceTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=0.0)
             init_labels = pipe.refresh_labels(init_frame.rgb)
             print(
-                f"[roam_e2e] Start VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
+                f"[surface_e2e] Start VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
                 f"desc={pipe.last_description!r} labels={list(init_labels.keys())}",
                 flush=True,
             )
@@ -876,7 +876,7 @@ def _run_closed_loop_case(
 
         goal_req = NavigationCommandRequest(
             header=_header("map"),
-            client_id="mujoco_roam_acceptance",
+            client_id="mujoco_surface_acceptance",
             task_id=f"task-{case_name}",
             request_id=f"goal-{case_name}-1",
             kind=int(NavigationCommandKind.GOAL),
@@ -908,7 +908,7 @@ def _run_closed_loop_case(
         last_sem_pub_s = 0.0
         best_haz_pct = -1.0
         pending_lock = threading.Lock()
-        pending_result: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, RoamSanResult, list[TerrainSample]] | None = None
+        pending_result: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, SurfaceSanResult, list[TerrainSample]] | None = None
 
         def _san_worker(
             trig_x: float,
@@ -956,7 +956,7 @@ def _run_closed_loop_case(
             if live_trigger_x is None:
                 live_trigger_x = trig_x
                 print(
-                    f"[roam_e2e] First live SAN ({san_res.infer_ms:.1f}ms) at x={trig_x:.2f}m: "
+                    f"[surface_e2e] First live SAN ({san_res.infer_ms:.1f}ms) at x={trig_x:.2f}m: "
                     f"vocab={san_res.vocab}, pct={san_res.argmax_pct}, samples={len(ground_samples)}",
                     flush=True,
                 )
@@ -1094,7 +1094,7 @@ def _run_closed_loop_case(
             "live_trigger_x_m": round(live_trigger_x, 3) if live_trigger_x is not None else None,
             "san_frames": len(san_infer_times),
             "san_mean_ms": round(float(np.mean(san_infer_times)), 2) if san_infer_times else None,
-            "total_roam_samples": len(collected_samples),
+            "total_surface_samples": len(collected_samples),
             "navd_static_cells": int(final_nav_status.get("terrain_semantics_static_cells", 0)),
             "navd_live_cells": int(final_nav_status.get("terrain_semantics_live_cells", 0)),
             "mapd_live_cells": int(final_map_status.get("terrain_live_cells", 0)),
@@ -1105,7 +1105,7 @@ def _run_closed_loop_case(
             "vlm_labels": viz_capture.get("vlm_labels"),
         }
         print(
-            f"[roam_e2e] '{case_name}' done: reached={res['goal_reached']} err={res['goal_err_m']}m "
+            f"[surface_e2e] '{case_name}' done: reached={res['goal_reached']} err={res['goal_err_m']}m "
             f"crossed={res['crossed_hazard']} min_clr={res['min_center_clearance_m']}m "
             f"lat={res['max_lateral_offset_m']}m static={res['navd_static_cells']} "
             f"live={res['navd_live_cells']} san_frames={res['san_frames']}",
@@ -1142,7 +1142,7 @@ def _render_e2e_figure(
     res_m, voxels = read_terrain_semantics_bin(persisted_bin)
     by_case = {r["case"]: r for r in results}
     rgb = viz["rgb"]
-    san_res: RoamSanResult = viz["san_res"]
+    san_res: SurfaceSanResult = viz["san_res"]
     vlm_labels: dict[str, dict[str, float]] = viz["vlm_labels"]
 
     fig, axes = plt.subplots(2, 3, figsize=(18.0, 10.2), dpi=180, constrained_layout=True)
@@ -1156,7 +1156,7 @@ def _render_e2e_figure(
     )
     ax.text(
         0.02, 0.97,
-        f"VLM ({by_case['roam_live_detour']['vlm_model']}, {viz['vlm_latency_ms']:.0f} ms):\n{lbl_lines}",
+        f"VLM ({by_case['surface_live_detour']['vlm_model']}, {viz['vlm_latency_ms']:.0f} ms):\n{lbl_lines}",
         transform=ax.transAxes, va="top", ha="left", fontsize=7.5,
         bbox=dict(boxstyle="round,pad=0.35", facecolor="white", alpha=0.90, edgecolor="#94A3B8"),
     )
@@ -1238,8 +1238,8 @@ def _render_e2e_figure(
     # (f) Real closed-loop trajectories
     ax = axes[1, 2]
     ax.set_facecolor("#F8FAFC")
-    r_live = by_case["roam_live_detour"]
-    r_pers = by_case["roam_persisted_reload"]
+    r_live = by_case["surface_live_detour"]
+    r_pers = by_case["surface_persisted_reload"]
     tr_live = np.asarray(r_live["trajectory_xy"], dtype=np.float64)
     tr_pers = np.asarray(r_pers["trajectory_xy"], dtype=np.float64)
     gp_pers = np.asarray(r_pers["global_path_xy"], dtype=np.float64)
@@ -1270,13 +1270,13 @@ def _render_e2e_figure(
     ax.set_xlim(21.5, 32.5)
     ax.set_ylim(y_lo, y_hi)
     ax.set_aspect("equal", adjustable="box")
-    ax.set_title("(f) 真实 ROAM (VLM + SAN) -> OctoPlanner3D + SCAN 轨迹", fontsize=11, fontweight="bold")
+    ax.set_title("(f) 真实 SURFACE (VLM + SAN) -> OctoPlanner3D + SCAN 轨迹", fontsize=11, fontweight="bold")
     ax.set_xlabel("世界 X (m)")
     ax.set_ylabel("世界 Y (m)")
     ax.legend(loc="lower right", fontsize=7.0, framealpha=0.92, ncol=2)
 
     fig.suptitle(
-        "LingTu + 真实 ROAM (Kimi VLM + RTX 5090 SAN ViT-B/16) MuJoCo 闭环全流程验证",
+        "LingTu + 真实 SURFACE (Kimi VLM + RTX 5090 SAN ViT-B/16) MuJoCo 闭环全流程验证",
         fontsize=13.5,
         fontweight="bold",
     )
@@ -1287,10 +1287,10 @@ def _render_e2e_figure(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "roam_live_acceptance")
+    parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "surface_live_acceptance")
     parser.add_argument("--artifact-copy", type=Path, default=None)
-    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
-    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", "kimi-k3.1-pro"))
+    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_SURFACE_SAN_URL", "http://127.0.0.1:18088"))
+    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_SURFACE_VLM_MODEL", "kimi-k3.1-pro"))
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--timeout-s", type=float, default=75.0)
     parser.add_argument("--base-domain", type=int, default=231)
@@ -1301,7 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_smoke(args.out_dir, args.san_url, args.vlm_model, args.softmax_temp)
 
     live_res, live_samples, viz = _run_closed_loop_case(
-        "roam_live_detour",
+        "surface_live_detour",
         args.base_domain,
         args.out_dir,
         args.timeout_s,
@@ -1309,11 +1309,11 @@ def main(argv: list[str] | None = None) -> int:
         vlm_model=args.vlm_model,
         softmax_temp=args.softmax_temp,
     )
-    persisted_bin = args.out_dir / "roam_persisted_from_live.bin"
+    persisted_bin = args.out_dir / "surface_persisted_from_live.bin"
     write_terrain_semantics_bin(persisted_bin, live_samples, resolution_m=0.15)
 
     pers_res, _, _ = _run_closed_loop_case(
-        "roam_persisted_reload",
+        "surface_persisted_reload",
         args.base_domain + 1,
         args.out_dir,
         args.timeout_s,
@@ -1331,11 +1331,11 @@ def main(argv: list[str] | None = None) -> int:
         if r["crossed_hazard"] or r["min_center_clearance_m"] <= 0.0:
             failures.append(f"{r['case']}: did_not_clear_puddle ({r['min_center_clearance_m']})")
     if live_res["san_frames"] <= 0 or live_res["navd_live_cells"] <= 0 or live_res["mapd_live_cells"] <= 0:
-        failures.append("roam_live_detour: live SAN->mapd->navd pipeline did not populate cells")
+        failures.append("surface_live_detour: live SAN->mapd->navd pipeline did not populate cells")
     if pers_res["navd_static_cells"] <= 0:
-        failures.append("roam_persisted_reload: navd_static_cells == 0")
+        failures.append("surface_persisted_reload: navd_static_cells == 0")
 
-    plot_path = args.out_dir / "mujoco_roam_real_e2e.png"
+    plot_path = args.out_dir / "mujoco_surface_real_e2e.png"
     _render_e2e_figure(viz, persisted_bin, results, plot_path)
     if args.artifact_copy is not None:
         args.artifact_copy.parent.mkdir(parents=True, exist_ok=True)
@@ -1343,7 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {"ok": len(failures) == 0, "failures": failures, "cases": results, "plot": str(plot_path)}
     (args.out_dir / "report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"[roam_e2e] ok={summary['ok']} failures={failures} plot={plot_path}", flush=True)
+    print(f"[surface_e2e] ok={summary['ok']} failures={failures} plot={plot_path}", flush=True)
     return 0 if summary["ok"] else 1
 
 

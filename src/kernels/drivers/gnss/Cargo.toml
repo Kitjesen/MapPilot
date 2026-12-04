@@ -14,4 +14,4 @@ name = "lingtu_gnss_dds"
 path = "src/main.rs"
 
 [dependencies]
-lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+lingtu_zenoh_bus = { package = "lingtu_zenoh_bus_core", path = "../../transport/zenoh_bus_core" }

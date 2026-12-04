@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any
 
+from gateway.services.module_refs import get_host_module
+
 logger = logging.getLogger(__name__)
 
 
@@ -480,7 +482,7 @@ def _publish_bound_activity(
     payload = None
     conversation_id = str(binding.get("conversation_id") or "")
     turn_id = str(binding.get("turn_id") or "")
-    agent = (getattr(gw, "_all_modules", {}) or {}).get("AgentPlannerModule")
+    agent = getattr(gw, "_agent", None) or get_host_module(gw, "AgentPlannerModule")
     store = getattr(agent, "_conversation_store", None) if agent is not None else None
     if conversation_id and turn_id and callable(store):
         try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-scene photorealistic MuJoCo closed-loop acceptance for LingTu + ROAM."""
+"""Multi-scene photorealistic MuJoCo closed-loop acceptance for LingTu + SURFACE."""
 
 from __future__ import annotations
 
@@ -71,13 +71,13 @@ from message.generated.enums import (  # noqa: E402
     NavigationControlMode,
     NavigationGoalState,
 )
-from perception.roam_terrain import (  # noqa: E402
-    DEFAULT_ROAM_VLM_MODEL,
-    RoamSanClient,
-    RoamSanResult,
-    RoamTerrainPipeline,
-    RoamVlmConfig,
-    RoamVlmLabeler,
+from sim.scripts.mujoco.surface_sim_client import (  # noqa: E402
+    DEFAULT_SURFACE_VLM_MODEL,
+    SurfaceSanClient,
+    SurfaceSanResult,
+    SurfaceTerrainPipeline,
+    SurfaceVlmConfig,
+    SurfaceVlmLabeler,
 )
 from perception.terrain_semantics import (  # noqa: E402
     TERRAIN_SEMANTICS_FILENAME,
@@ -92,7 +92,7 @@ from sim.compat.engine.core.sensor import CameraConfig, LidarConfig  # noqa: E40
 from sim.compat.engine.core.world import WorldConfig  # noqa: E402
 from sim.compat.engine.mujoco.engine import MuJoCoEngine  # noqa: E402
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform  # noqa: E402
-from sim.scripts.mujoco.roam_live_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.surface_live_acceptance import (  # noqa: E402
     _extract_glb_to_obj_and_tex,
     _prepare_pbr_png,
     _puddle_lobe,
@@ -704,7 +704,7 @@ def _prepare_native_map(spec: SceneSpec, case_dir: Path) -> tuple[Path, Path]:
         "--frame",
         "map",
         "--source-profile",
-        f"roam_{spec.scene_id}",
+        f"surface_{spec.scene_id}",
         "--data-source",
         "mujoco",
         "--slam-source",
@@ -712,7 +712,7 @@ def _prepare_native_map(spec: SceneSpec, case_dir: Path) -> tuple[Path, Path]:
         "--localization-source",
         "mujoco_ground_truth_pose",
         "--mapping-source",
-        "roam_multiscene_acceptance",
+        "surface_multiscene_acceptance",
     ]
     res = subprocess.run(cmd, cwd=WT_ROOT, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -778,13 +778,13 @@ def _build_campus_multi_xml(out_dir: Path, paths: dict[str, Path]) -> Path:
         {"name": "visual_freight_barrel", "type": "mesh", "mesh": "mesh_campus_barrel", "material": "mat_campus_barrel", "pos": "47.8 76.4 0.02", "group": "2", "contype": "0", "conaffinity": "0"},
     )
 
-    out_xml = out_dir / "campus_roam_multi.xml"
+    out_xml = out_dir / "campus_surface_multi.xml"
     tree.write(out_xml, encoding="utf-8", xml_declaration=True)
     return out_xml
 
 
 def _make_standalone_root(paths: dict[str, Path], sky_rgb1: str, sky_rgb2: str, ground_mat: str) -> tuple[ET.Element, ET.Element, ET.Element]:
-    root = ET.Element("mujoco", {"model": "lingtu_roam_scene"})
+    root = ET.Element("mujoco", {"model": "lingtu_surface_scene"})
     ET.SubElement(root, "compiler", {"angle": "radian", "autolimits": "true"})
     ET.SubElement(root, "option", {"gravity": "0 0 -9.81", "timestep": "0.005", "integrator": "Euler", "solver": "Newton", "iterations": "100"})
     vis = ET.SubElement(root, "visual")
@@ -940,8 +940,8 @@ def _run_smoke_all(
     smoke_dir.mkdir(parents=True, exist_ok=True)
     paths = _prepare_all_assets(out_dir / "_asset_cache")
 
-    vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-    san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+    vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+    san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
     print(f"[smoke_multi] SAN health: {san.health()}", flush=True)
 
     campus_eng: MuJoCoEngine | None = None
@@ -986,7 +986,7 @@ def _run_smoke_all(
 
             desc, labels, vlm_ms = vlm.analyze(rgb)
             san_res = san.segment(rgb, labels, softmax_temperature=softmax_temp)
-            pipe = RoamTerrainPipeline(vlm=vlm, san=san)
+            pipe = SurfaceTerrainPipeline(vlm=vlm, san=san)
             pipe.labels = labels
             _, samples = pipe.process_rgbd_frame(
                 rgb, depth, K, cam_to_world, stride=6, min_depth=0.35, max_depth=5.5,
@@ -1057,7 +1057,7 @@ def _run_scene_closed_loop(
     timeout_s: float,
     shared_campus_engine: MuJoCoEngine | None,
 ) -> tuple[dict[str, Any], dict[str, Any], Path]:
-    print(f"[roam_multi] === starting '{spec.scene_id}' (domain={spec.domain_id}) ===", flush=True)
+    print(f"[surface_multi] === starting '{spec.scene_id}' (domain={spec.domain_id}) ===", flush=True)
     case_dir = out_dir / spec.scene_id
     if case_dir.exists():
         shutil.rmtree(case_dir, ignore_errors=True)
@@ -1103,12 +1103,12 @@ def _run_scene_closed_loop(
         init_frame = engine.get_camera_data("front_camera")
         assert init_frame is not None
 
-        vlm = RoamVlmLabeler(RoamVlmConfig(model=vlm_model))
-        san = RoamSanClient(base_url=san_url, softmax_temperature=softmax_temp)
-        pipe = RoamTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=0.0)
+        vlm = SurfaceVlmLabeler(SurfaceVlmConfig(model=vlm_model))
+        san = SurfaceSanClient(base_url=san_url, softmax_temperature=softmax_temp)
+        pipe = SurfaceTerrainPipeline(vlm=vlm, san=san, publisher=None, vlm_refresh_s=0.0)
         init_labels = pipe.refresh_labels(init_frame.rgb)
         print(
-            f"[roam_multi] [{spec.scene_id}] Start VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
+            f"[surface_multi] [{spec.scene_id}] Start VLM ({vlm_model}, {pipe.last_vlm_latency_ms:.0f}ms) "
             f"desc={pipe.last_description!r} labels={list(init_labels.keys())}",
             flush=True,
         )
@@ -1238,7 +1238,7 @@ def _run_scene_closed_loop(
 
         goal_req = NavigationCommandRequest(
             header=_header("map"),
-            client_id="mujoco_roam_multi",
+            client_id="mujoco_surface_multi",
             task_id=f"task-{spec.scene_id}",
             request_id=f"goal-{spec.scene_id}-1",
             kind=int(NavigationCommandKind.GOAL),
@@ -1267,7 +1267,7 @@ def _run_scene_closed_loop(
         last_sem_pub_s = 0.0
         best_haz_pct = -1.0
         pending_lock = threading.Lock()
-        pending_result: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, RoamSanResult, list[TerrainSample]] | None = None
+        pending_result: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, SurfaceSanResult, list[TerrainSample]] | None = None
 
         def _san_worker(trig_x: float, w_rgb: np.ndarray, w_depth: np.ndarray, w_K: np.ndarray, w_c2w: np.ndarray) -> None:
             nonlocal pending_result
@@ -1298,7 +1298,7 @@ def _run_scene_closed_loop(
             if live_trigger_x is None:
                 live_trigger_x = trig_x
                 print(
-                    f"[roam_multi] [{spec.scene_id}] First live SAN ({san_res.infer_ms:.1f}ms) at x={trig_x:.2f}m: "
+                    f"[surface_multi] [{spec.scene_id}] First live SAN ({san_res.infer_ms:.1f}ms) at x={trig_x:.2f}m: "
                     f"pct={san_res.argmax_pct} samples={len(ground_samples)}",
                     flush=True,
                 )
@@ -1435,7 +1435,7 @@ def _run_scene_closed_loop(
             "live_trigger_x_m": round(live_trigger_x, 3) if live_trigger_x is not None else None,
             "san_frames": len(san_infer_times),
             "san_mean_ms": round(float(np.mean(san_infer_times)), 2) if san_infer_times else None,
-            "total_roam_samples": len(collected_samples),
+            "total_surface_samples": len(collected_samples),
             "navd_live_cells": int(final_nav_status.get("terrain_semantics_live_cells", 0)),
             "mapd_live_cells": int(final_map_status.get("terrain_live_cells", 0)),
             "safety_brakes": int((final_nav_status.get("counters") or {}).get("safety_brakes", 0)),
@@ -1445,7 +1445,7 @@ def _run_scene_closed_loop(
             "vlm_labels": viz_capture.get("vlm_labels", pipe.labels),
         }
         print(
-            f"[roam_multi] '{spec.scene_id}' done: reached={res['goal_reached']} err={res['goal_err_m']}m "
+            f"[surface_multi] '{spec.scene_id}' done: reached={res['goal_reached']} err={res['goal_err_m']}m "
             f"crossed={res['crossed_hazard']} min_clr={res['min_center_clearance_m']}m "
             f"lat={res['max_lateral_offset_m']}m live={res['navd_live_cells']} san={res['san_frames']}",
             flush=True,
@@ -1507,7 +1507,7 @@ def _draw_trajectory(ax: Any, spec: SceneSpec, res: dict[str, Any], poly: np.nda
     ax.add_patch(patches.Rectangle((spec.start_xy[0] - 1.0, y_lo), 12.0, y_hi - y_lo, facecolor="#E2E8F0", edgecolor="#CBD5E1", lw=0.8, zorder=1))
     ax.add_patch(patches.Polygon(poly, closed=True, facecolor="#EF4444", alpha=0.28, edgecolor="#DC2626", lw=1.6, zorder=2, label=spec.hazard_cn))
     ax.plot([spec.start_xy[0], spec.goal_xy[0]], [spec.start_xy[1], spec.goal_xy[1]], ":", color="#64748B", lw=1.6, zorder=3, label="无语义直线")
-    ax.plot(tr[:, 0], tr[:, 1], "-", color="#059669", lw=2.5, zorder=5, label=f"ROAM 实走 (clr={res['min_center_clearance_m']:.2f}m)")
+    ax.plot(tr[:, 0], tr[:, 1], "-", color="#059669", lw=2.5, zorder=5, label=f"SURFACE 实走 (clr={res['min_center_clearance_m']:.2f}m)")
     if res.get("live_trigger_x_m") is not None:
         idx = int(np.argmin(np.abs(tr[:, 0] - float(res["live_trigger_x_m"]))))
         ax.scatter([tr[idx, 0]], [tr[idx, 1]], s=65, marker="^", color="#F59E0B", edgecolor="#111827", zorder=6, label="SAN 触发点")
@@ -1521,7 +1521,7 @@ def _draw_trajectory(ax: Any, spec: SceneSpec, res: dict[str, Any], poly: np.nda
 def _render_scene_6panel(spec: SceneSpec, viz: dict[str, Any], sem_bin: Path, res: dict[str, Any], out_png: Path) -> None:
     res_m, voxels = read_terrain_semantics_bin(sem_bin)
     rgb = viz["rgb"]
-    san_res: RoamSanResult = viz["san_res"]
+    san_res: SurfaceSanResult = viz["san_res"]
     vlm_labels: dict[str, dict[str, float]] = viz["vlm_labels"]
     poly = _contour_xy(spec.hazard_xy[0], spec.hazard_xy[1], spec.hazard_half_xy[0], spec.hazard_half_xy[1])
 
@@ -1562,12 +1562,12 @@ def _render_scene_6panel(spec: SceneSpec, viz: dict[str, Any], sem_bin: Path, re
 
     ax = axes[1, 2]
     _draw_trajectory(ax, spec, res, poly)
-    ax.set_title("(f) 真实 ROAM -> OctoPlanner3D + SCAN 避障轨迹", fontsize=10.8, fontweight="bold")
+    ax.set_title("(f) 真实 SURFACE -> OctoPlanner3D + SCAN 避障轨迹", fontsize=10.8, fontweight="bold")
     ax.set_xlabel("世界 X (m)")
     ax.set_ylabel("世界 Y (m)")
     ax.legend(loc="lower right", fontsize=7.2, framealpha=0.92, ncol=2)
 
-    fig.suptitle(f"{spec.title_cn} | ROAM ({res['vlm_model']} + RTX 5090 SAN) 闭环验证", fontsize=13.0, fontweight="bold")
+    fig.suptitle(f"{spec.title_cn} | SURFACE ({res['vlm_model']} + RTX 5090 SAN) 闭环验证", fontsize=13.0, fontweight="bold")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png)
     plt.close(fig)
@@ -1581,7 +1581,7 @@ def _render_showcase(entries: list[tuple[SceneSpec, dict[str, Any], Path, dict[s
 
     for row, (spec, viz, sem_bin, res) in enumerate(entries):
         rgb = viz["rgb"]
-        san_res: RoamSanResult = viz["san_res"]
+        san_res: SurfaceSanResult = viz["san_res"]
         vlm_labels: dict[str, dict[str, float]] = viz["vlm_labels"]
         res_m, voxels = read_terrain_semantics_bin(sem_bin)
         poly = _contour_xy(spec.hazard_xy[0], spec.hazard_xy[1], spec.hazard_half_xy[0], spec.hazard_half_xy[1])
@@ -1612,7 +1612,7 @@ def _render_showcase(entries: list[tuple[SceneSpec, dict[str, Any], Path, dict[s
         axs[row, 3].legend(loc="lower right", fontsize=6.6, framealpha=0.90)
 
     fig.suptitle(
-        "LingTu + 真实 ROAM (Kimi 3.1 + RTX 5090 SAN ViT-B/16) 多场景多区域 MuJoCo 闭环全景验证",
+        "LingTu + 真实 SURFACE (Kimi 3.1 + RTX 5090 SAN ViT-B/16) 多场景多区域 MuJoCo 闭环全景验证",
         fontsize=14.0,
         fontweight="bold",
     )
@@ -1625,11 +1625,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenes", type=str, default="all", help="Comma-separated scene IDs or 'all'")
     parser.add_argument("--smoke-only", action="store_true")
-    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_ROAM_VLM_MODEL", DEFAULT_ROAM_VLM_MODEL))
-    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_ROAM_SAN_URL", "http://127.0.0.1:18088"))
+    parser.add_argument("--vlm-model", type=str, default=os.environ.get("LINGTU_SURFACE_VLM_MODEL", DEFAULT_SURFACE_VLM_MODEL))
+    parser.add_argument("--san-url", type=str, default=os.environ.get("LINGTU_SURFACE_SAN_URL", "http://127.0.0.1:18088"))
     parser.add_argument("--softmax-temp", type=float, default=0.15)
     parser.add_argument("--timeout-s", type=float, default=135.0)
-    parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "roam_multiscene")
+    parser.add_argument("--out-dir", type=Path, default=WT_ROOT / "build" / "surface_multiscene")
     parser.add_argument("--artifact-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -1679,27 +1679,27 @@ def main(argv: list[str] | None = None) -> int:
             results.append(res)
             if args.artifact_dir is not None:
                 args.artifact_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(scene_png, args.artifact_dir / f"mujoco_roam_{spec.scene_id}.png")
+                shutil.copy2(scene_png, args.artifact_dir / f"mujoco_surface_{spec.scene_id}.png")
 
             if not res["goal_reached"]:
                 failures.append(f"{spec.scene_id}: goal_not_reached ({res['goal_err_m']}m)")
             if res["crossed_hazard"] or res["min_center_clearance_m"] <= 0.0:
                 failures.append(f"{spec.scene_id}: crossed_hazard (min_clr={res['min_center_clearance_m']}m)")
             if res["san_frames"] <= 0 or res["navd_live_cells"] <= 0 or res["mapd_live_cells"] <= 0:
-                failures.append(f"{spec.scene_id}: missing live ROAM semantics (san={res['san_frames']}, live={res['navd_live_cells']})")
+                failures.append(f"{spec.scene_id}: missing live SURFACE semantics (san={res['san_frames']}, live={res['navd_live_cells']})")
     finally:
         if campus_eng is not None:
             campus_eng.close()
 
-    showcase_png = args.out_dir / "mujoco_roam_multiscene_showcase.png"
+    showcase_png = args.out_dir / "mujoco_surface_multiscene_showcase.png"
     _render_showcase(entries, showcase_png)
     if args.artifact_dir is not None:
         args.artifact_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(showcase_png, args.artifact_dir / "mujoco_roam_multiscene_showcase.png")
+        shutil.copy2(showcase_png, args.artifact_dir / "mujoco_surface_multiscene_showcase.png")
 
     summary = {"ok": len(failures) == 0, "failures": failures, "showcase_plot": str(showcase_png), "scenes": results}
     (args.out_dir / "report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"[roam_multi] ok={summary['ok']} failures={failures} showcase={showcase_png}", flush=True)
+    print(f"[surface_multi] ok={summary['ok']} failures={failures} showcase={showcase_png}", flush=True)
     return 0 if summary["ok"] else 1
 
 

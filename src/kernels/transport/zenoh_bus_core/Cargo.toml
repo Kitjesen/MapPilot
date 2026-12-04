@@ -1,0 +1,13 @@
+[package]
+name = "lingtu_zenoh_bus_core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust rlib core for LingTu Zenoh 1.x + SHM + OMG XCDR1 transport"
+
+[lib]
+name = "lingtu_zenoh_bus_core"
+crate-type = ["rlib"]
+
+[dependencies]
+zenoh = { workspace = true }
+zenoh-ext = { workspace = true }

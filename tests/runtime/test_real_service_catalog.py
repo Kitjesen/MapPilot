@@ -59,7 +59,7 @@ def test_real_catalog_exposes_only_the_native_slam_runtime():
         "explore",
     ]
     assert groups["host"] == ["gateway", "lingtu"]
-    assert groups["hardware"] == ["camera", "video", "gnss", "brainstem"]
+    assert groups["hardware"] == ["camera", "video", "surface", "gnss", "brainstem"]
     assert "nav_dds" not in groups["native_dds"]
 
     metadata = service_metadata()
@@ -80,6 +80,8 @@ def test_real_catalog_exposes_only_the_native_slam_runtime():
     ]
     assert metadata["driver"]["status_max_age_s"] == 3.0
     assert metadata["camera"]["optional"] is True
+    assert metadata["surface"]["optional"] is True
+    assert metadata["surface"]["role"] == "surface_semantics"
     assert metadata["gnss"]["optional"] is True
     assert metadata["gnss"]["role"] == "sensor_input"
     assert metadata["brainstem"]["role"] == "hardware_bridge"
@@ -274,6 +276,7 @@ def test_install_services_and_runtime_order():
         "lidar",
         "camera",
         "video",
+        "surface",
         "slam",
         "maps",
         "traversability",
@@ -286,6 +289,7 @@ def test_install_services_and_runtime_order():
         "lidar",
         "camera",
         "video",
+        "surface",
         "slam",
         "maps",
         "traversability",
@@ -298,6 +302,7 @@ def test_install_services_and_runtime_order():
         "lt-lidar.service",
         "lt-camera.service",
         "lt-video.service",
+        "lt-surface.service",
         "lt-slam.service",
         "lt-maps.service",
         "lt-terrain.service",
@@ -309,6 +314,7 @@ def test_install_services_and_runtime_order():
     assert runtime_status_files() == {
         "camera": "/dev/shm/lingtu/camera_status.json",
         "video": "/dev/shm/lingtu/video_status.json",
+        "surface": "/dev/shm/lingtu/surface_status.json",
         "slam": "/tmp/lingtu_slam_status.json",
         "maps": "/dev/shm/lingtu/mapd_status.json",
         "traversability": "/dev/shm/lingtu/traversability_status.json",
@@ -336,6 +342,11 @@ def test_install_services_and_runtime_order():
             "service": "video",
             "env": "LINGTU_VIDEO_BIN",
             "path": "/opt/lingtu/current/bin/lingtu_camera_webrtc",
+        },
+        "surfaced": {
+            "service": "surface",
+            "env": "LINGTU_SURFACE_BIN",
+            "path": "/opt/lingtu/current/bin/surfaced",
         },
         "slam_dds": {
             "service": "slam",
@@ -456,6 +467,7 @@ def test_real_catalog_cli_exports_installer_commands(capsys):
         "lidar",
         "camera",
         "video",
+        "surface",
         "slam",
         "maps",
         "traversability",
@@ -488,6 +500,7 @@ def test_real_catalog_cli_exports_installer_commands(capsys):
         "maps",
         "nav",
         "slam",
+        "surface",
         "traversability",
         "video",
     ):

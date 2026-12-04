@@ -43,11 +43,11 @@ build-rust:
 	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
 	    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
 	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-	    -p lingtu_slam_rt -p lingtu_map_opt_core \
+	    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_surface_rt \
 	    --lib \
 	    --bin lingtu_dds_probe --bin slamd --bin slamctl \
 	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-	    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds; \
+	    --bin prune --bin surfaced --bin lingtu_recorder --bin lingtu_gnss_dds; \
 	fi
 
 build:
@@ -57,6 +57,7 @@ build:
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh
 	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_mapd.sh; fi
 	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_map_opt.sh; fi
+	@if [ -f scripts/build/build_surfaced.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_surfaced.sh; fi
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_dds_probe.sh
 	@case "$(LINGTU_CAMERA_DRIVER)" in \
 	  orbbec_native) \

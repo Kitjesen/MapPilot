@@ -684,8 +684,8 @@ def optional_process_roles(spec: Mapping[str, Any], *, product: str) -> frozense
     selected = set(_process_names(spec.get("processes"), product=product))
     if not roles <= selected:
         raise ValueError(f"Product {product} optional_processes must be selected process roles")
-    if roles - {"video"}:
-        raise ValueError(f"Product {product} only video preview may be optional")
+    if roles - {"video", "surface"}:
+        raise ValueError(f"Product {product} only video or surface roles may be optional")
     return roles
 
 

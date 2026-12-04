@@ -1,20 +1,10 @@
-//! LingTu Zenoh 1.x + SHM + OMG XCDR1 transport core.
-//!
-//! Provides:
-//! - Native Rust API (`BusSession`, `BusPublisher`, `BusSubscriber`, `TypedPublisher<T>`, `TypedSubscriber<T>`)
-//! - Generated OMG XCDR1 message codecs (`generated::messages`, `generated::topics`, `generated::enums`)
-//! - Zero-external-dependency C ABI (`ffi`, header `include/lingtu_zenoh_bus.h`) for C++ services.
+//! LingTu Zenoh 1.x + SHM + OMG XCDR1 transport core (Rust C ABI + probe surface).
 
-pub mod cdr;
-pub mod ffi;
-pub mod generated;
-pub mod qos;
-pub mod session;
-
-pub use cdr::{CdrDecode, CdrEncode, CdrError, CdrReader, CdrResult, CdrWriter};
-pub use qos::{QosProfile, QosSpec};
-pub use session::{
-    BusLivelinessToken, BusPublisher, BusQuerier, BusQueryable, BusSession, BusSubscriber,
-    ConnectivityInfo, LinkInfo, PublisherStats, ReceivedSample, SubscriberStats, TypedPublisher,
-    TypedSubscriber,
+pub use lingtu_zenoh_bus_core::{
+    cdr, generated, qos, session, BusLivelinessToken, BusPublisher, BusQuerier, BusQueryable,
+    BusSession, BusSubscriber, CdrDecode, CdrEncode, CdrError, CdrReader, CdrResult, CdrWriter,
+    ConnectivityInfo, LinkInfo, PublisherStats, QosProfile, QosSpec, ReceivedSample,
+    SubscriberStats, TypedPublisher, TypedSubscriber,
 };
+
+pub mod ffi;

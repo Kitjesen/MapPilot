@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from gateway.maps.transport import mapd_request
 from gateway.navigation.commands import navigation_commands
+from gateway.services.module_refs import get_host_module
 from gateway.services.stop import is_estop_active
 
 if TYPE_CHECKING:
@@ -66,8 +67,7 @@ def _stop_gateway_exploration(gw: Any, reason: str) -> None:
 
 
 def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
-    modules = getattr(gw, "_all_modules", None)
-    servo = modules.get("VisualServoModule") if isinstance(modules, Mapping) else None
+    servo = get_host_module(gw, "VisualServoModule")
     cancel_fn = getattr(servo, "cancel_for_mode_switch", None)
     if callable(cancel_fn):
         cancel_fn(reason)

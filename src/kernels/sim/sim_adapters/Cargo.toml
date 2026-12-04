@@ -39,10 +39,10 @@ path = "src/bin/sensor_topic_rate_probe.rs"
 
 [dependencies]
 lingtu_motion_core_rs = { path = "../../drivers/motion_core" }
-lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+lingtu_zenoh_bus = { package = "lingtu_zenoh_bus_core", path = "../../transport/zenoh_bus_core" }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
-serde_json = "1.0"
+serde_json = { workspace = true }
