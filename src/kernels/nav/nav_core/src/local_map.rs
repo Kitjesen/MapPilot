@@ -10,37 +10,196 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::body::{LtNavAabb, LtNavVec3, NavTerrain};
 
-// Zero-dependency multiplicative hash for u32 physical voxel indices.
-// Mixes both low bits (bucket) and top 7 bits (SwissTable h2 tag).
-#[derive(Default)]
-struct FxHasher {
-    hash: u64,
+const HIT_SCAN_MASK: u32 = (1u32 << 26) - 1;
+const HIT_FREE_SHIFT: u32 = 26;
+const HIT_SCAN_REBASE_AT: u64 = 60_000_000;
+const HIT_SCAN_REBASE_STEP: u64 = 30_000_000;
+
+#[inline(always)]
+fn hit_hash(phys: u32) -> u32 {
+    let h = phys.wrapping_mul(0x9e37_79b1);
+    h ^ (h >> 16)
 }
 
-impl Hasher for FxHasher {
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.hash = (self.hash.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+#[inline(always)]
+fn hit_meta_pack(phys: u32, scan_and_mask: u32) -> u64 {
+    ((phys as u64) << 32) | (scan_and_mask as u64)
+}
+
+#[inline(always)]
+fn hit_meta_phys(meta: u64) -> u32 {
+    (meta >> 32) as u32
+}
+
+#[inline(always)]
+fn hit_meta_scan_off(meta: u64) -> u32 {
+    (meta as u32) & HIT_SCAN_MASK
+}
+
+#[inline(always)]
+fn hit_meta_free_mask(meta: u64) -> u8 {
+    ((meta as u32) >> HIT_FREE_SHIFT) as u8
+}
+
+// Compact SoA open-addressed map keyed by physical voxel index `u32`.
+// Separates 8-byte `meta` (`(phys << 32) | scan_and_mask`) from 24-byte `bounds`
+// so ghost/prune passes scan 4x less memory, while 4-byte tagged slots stay L2-hot.
+struct HitBoundsMap {
+    meta: Vec<u64>,
+    bounds: Vec<[f32; 6]>,
+    // 0 = empty; else (hash_tag8 << 24) | (entry_idx + 1).
+    slots: Vec<u32>,
+}
+
+impl HitBoundsMap {
+    fn with_capacity(min_entries: usize) -> Self {
+        let cap = (min_entries.saturating_mul(10) / 6 + 2)
+            .next_power_of_two()
+            .max(16_384);
+        Self {
+            meta: Vec::with_capacity(min_entries),
+            bounds: Vec::with_capacity(min_entries),
+            slots: vec![0; cap],
         }
     }
 
     #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.hash = (self.hash.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    fn len(&self) -> usize {
+        self.meta.len()
     }
 
     #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.hash
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.bounds.clear();
+        self.slots.fill(0);
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        self.slots.clear();
+        self.slots.resize(new_cap, 0);
+        let mask = new_cap - 1;
+        for (idx, &m) in self.meta.iter().enumerate() {
+            let phys = hit_meta_phys(m);
+            let h = hit_hash(phys);
+            let val = (h & 0xFF00_0000) | ((idx as u32) + 1);
+            let mut s = (h as usize) & mask;
+            while self.slots[s] != 0 {
+                s = (s + 1) & mask;
+            }
+            self.slots[s] = val;
+        }
+    }
+
+    #[inline(always)]
+    fn upsert(&mut self, phys: u32, pb: [f32; 6], scan_off: u32) {
+        if (self.meta.len() + 1) * 10 >= self.slots.len() * 6 {
+            self.rehash(self.slots.len() * 2);
+        }
+        let h = hit_hash(phys);
+        let tag = h & 0xFF00_0000;
+        let mask = self.slots.len() - 1;
+        let mut s = (h as usize) & mask;
+        loop {
+            let sv = self.slots[s];
+            if sv == 0 {
+                let idx = self.meta.len();
+                if idx >= 0x00FF_FFFF {
+                    return;
+                }
+                self.meta.push(hit_meta_pack(phys, scan_off & HIT_SCAN_MASK));
+                self.bounds.push(pb);
+                self.slots[s] = tag | ((idx as u32) + 1);
+                return;
+            }
+            if (sv & 0xFF00_0000) == tag {
+                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
+                if hit_meta_phys(self.meta[idx]) == phys {
+                    self.meta[idx] = hit_meta_pack(phys, scan_off & HIT_SCAN_MASK);
+                    let b = &mut self.bounds[idx];
+                    if pb[0] < b[0] { b[0] = pb[0]; }
+                    if pb[1] < b[1] { b[1] = pb[1]; }
+                    if pb[2] < b[2] { b[2] = pb[2]; }
+                    if pb[3] > b[3] { b[3] = pb[3]; }
+                    if pb[4] > b[4] { b[4] = pb[4]; }
+                    if pb[5] > b[5] { b[5] = pb[5]; }
+                    return;
+                }
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, phys: u32) {
+        if self.meta.is_empty() {
+            return;
+        }
+        let h = hit_hash(phys);
+        let tag = h & 0xFF00_0000;
+        let mask = self.slots.len() - 1;
+        let mut s = (h as usize) & mask;
+        loop {
+            let sv = self.slots[s];
+            if sv == 0 {
+                return;
+            }
+            if (sv & 0xFF00_0000) == tag {
+                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
+                if hit_meta_phys(self.meta[idx]) == phys {
+                    // Linear-probing backshift deletion (zero tombstones).
+                    let mut hole = s;
+                    let mut cur = (hole + 1) & mask;
+                    loop {
+                        let cs = self.slots[cur];
+                        if cs == 0 {
+                            break;
+                        }
+                        let c_idx = ((cs & 0x00FF_FFFF) - 1) as usize;
+                        let c_phys = hit_meta_phys(self.meta[c_idx]);
+                        let home = (hit_hash(c_phys) as usize) & mask;
+                        if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                            self.slots[hole] = cs;
+                            hole = cur;
+                        }
+                        cur = (cur + 1) & mask;
+                    }
+                    self.slots[hole] = 0;
+
+                    let last = self.meta.len() - 1;
+                    self.meta.swap_remove(idx);
+                    self.bounds.swap_remove(idx);
+                    if idx < last {
+                        let moved_phys = hit_meta_phys(self.meta[idx]);
+                        let mh = hit_hash(moved_phys);
+                        let mtag = mh & 0xFF00_0000;
+                        let old_val = mtag | ((last as u32) + 1);
+                        let new_val = mtag | ((idx as u32) + 1);
+                        let mut ms = (mh as usize) & mask;
+                        loop {
+                            let msv = self.slots[ms];
+                            if msv == old_val {
+                                self.slots[ms] = new_val;
+                                break;
+                            }
+                            debug_assert!(msv != 0);
+                            ms = (ms + 1) & mask;
+                        }
+                    }
+                    return;
+                }
+            }
+            s = (s + 1) & mask;
+        }
     }
 }
-
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 // Quantized log-odds (scale = 20, 1 byte/cell = 4 MB for 200x200x100 vs 16 MB for f32).
 // Asymmetric hysteresis: 1 hit blocks immediately, a fresh wall hit (0 -> +35) survives
@@ -124,54 +283,7 @@ struct RayTarget {
     lz: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct RayDedupSlot {
-    key: u64,
-    out_idx: u32,
-    gen: u32,
-}
 
-#[derive(Clone, Copy, Debug)]
-struct HitCell {
-    bounds: [f32; 6],
-    // Low 26 bits: scan_seq offset from scan_epoch_base; top 6 bits: post-hit free neighbor mask.
-    scan_and_mask: u32,
-}
-
-const HIT_SCAN_MASK: u32 = (1u32 << 26) - 1;
-const HIT_FREE_SHIFT: u32 = 26;
-const HIT_SCAN_REBASE_AT: u64 = 60_000_000;
-const HIT_SCAN_REBASE_STEP: u64 = 30_000_000;
-
-impl HitCell {
-    #[inline(always)]
-    fn new(bounds: [f32; 6], scan_off: u32) -> Self {
-        Self {
-            bounds,
-            scan_and_mask: scan_off & HIT_SCAN_MASK,
-        }
-    }
-
-    #[inline(always)]
-    fn scan_off(self) -> u32 {
-        self.scan_and_mask & HIT_SCAN_MASK
-    }
-
-    #[inline(always)]
-    fn free_mask(self) -> u8 {
-        (self.scan_and_mask >> HIT_FREE_SHIFT) as u8
-    }
-
-    #[inline(always)]
-    fn set_free_mask(&mut self, mask: u8) {
-        self.scan_and_mask = (self.scan_and_mask & HIT_SCAN_MASK) | ((mask as u32) << HIT_FREE_SHIFT);
-    }
-
-    #[inline(always)]
-    fn set_hit(&mut self, scan_off: u32) {
-        self.scan_and_mask = scan_off & HIT_SCAN_MASK;
-    }
-}
 
 // Fast unsigned integer division by constant runtime divisor via 64-bit reciprocal.
 #[derive(Clone, Copy, Debug)]
@@ -204,46 +316,59 @@ impl FastDiv {
     }
 }
 
-// Compact inflation refcount buffer: u8 halves memory (3.2 MB vs 6.4 MB for 200x200x80)
-// whenever the kernel area/height is <= 255; u16 handles arbitrarily large kernels safely.
-enum CountStorage {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
+// Precomputed horizontal symmetric shift-OR step (`dst = src | (src << d) | (src >> d)`).
+#[derive(Clone, Copy, Debug)]
+struct DilateStep {
+    src: usize,
+    dst: usize,
+    d: u32,
 }
 
-impl CountStorage {
-    fn new(len: usize, max_possible: usize) -> Self {
-        if max_possible <= (u8::MAX as usize) {
-            Self::U8(vec![0; len])
-        } else {
-            Self::U16(vec![0; len])
-        }
-    }
+// Build minimal boundary-exact symmetric shift-OR chain covering every span half-width.
+// Invariant: each step uses `1 <= d <= min(src_radius + 1, 63)` so boundary-clipped bits
+// at `0` and `sx - 1` never create interior gaps on subsequent inward shifts.
+fn build_dilate_plan(spans: &[InflationSpan]) -> (Vec<DilateStep>, Vec<(i32, usize)>, usize) {
+    let mut needed: Vec<usize> = spans.iter().map(|s| s.x_max.max(0) as usize).collect();
+    needed.sort_unstable();
+    needed.dedup();
 
-    #[inline]
-    fn fill_zero(&mut self) {
-        match self {
-            Self::U8(v) => v.fill(0),
-            Self::U16(v) => v.fill(0),
+    let mut radii: Vec<usize> = vec![0];
+    let mut plan: Vec<DilateStep> = Vec::new();
+    for target in needed {
+        while !radii.contains(&target) {
+            if let Some(src) = radii
+                .iter()
+                .position(|&r| r < target && target - r <= (r + 1).min(63))
+            {
+                let dst = radii.len();
+                plan.push(DilateStep {
+                    src,
+                    dst,
+                    d: (target - radii[src]) as u32,
+                });
+                radii.push(target);
+            } else {
+                let src = radii.len() - 1;
+                let step = (radii[src] + 1).min(63).min(target - radii[src]);
+                let dst = radii.len();
+                plan.push(DilateStep {
+                    src,
+                    dst,
+                    d: step as u32,
+                });
+                radii.push(radii[src] + step);
+            }
         }
     }
-
-    #[inline(always)]
-    fn fill_range_zero(&mut self, start: usize, len: usize) {
-        match self {
-            Self::U8(v) => v[start..start + len].fill(0),
-            Self::U16(v) => v[start..start + len].fill(0),
-        }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn get(&self, idx: usize) -> u16 {
-        match self {
-            Self::U8(v) => v[idx] as u16,
-            Self::U16(v) => v[idx],
-        }
-    }
+    let span_slots: Vec<(i32, usize)> = spans
+        .iter()
+        .map(|s| {
+            let h = s.x_max.max(0) as usize;
+            let slot = radii.iter().position(|&r| r == h).unwrap_or(0);
+            (s.dy, slot)
+        })
+        .collect();
+    (plan, span_slots, radii.len())
 }
 
 pub struct LocalObstacleMap {
@@ -253,6 +378,10 @@ pub struct LocalObstacleMap {
     sy: usize,
     sz: usize,
     plane_xy: usize,
+    row_words: usize,
+    row_tail_mask: u64,
+    plane_words_padded: usize,
+    pack_cached: bool,
     div_plane: FastDiv,
     div_sx: FastDiv,
     bitmap_bytes: usize,
@@ -263,14 +392,15 @@ pub struct LocalObstacleMap {
     scan_seq: u64,
     scan_epoch_base: u64,
     occupied_count: usize,
-    z_inflated_count: usize,
     inflated_count: usize,
     known_free_count: usize,
-    inflate_xy_cells: i32,
     dz_min: i32,
     dz_max: i32,
     roll_threshold_cells: i32,
     spans: Vec<InflationSpan>,
+    dilate_plan: Vec<DilateStep>,
+    span_slots: Vec<(i32, usize)>,
+    dilate_slots: usize,
 
     // Physical-indexed ring storage: phys = (pz * sy + py) * sx + px
     log_odds: Vec<i8>,
@@ -278,15 +408,26 @@ pub struct LocalObstacleMap {
     known_free_bits: Vec<u64>,
     // Bit p is 1 iff log_odds[p] == L_MIN (guarantees !occupied && known_free).
     saturated_free_bits: Vec<u64>,
-    // Separable Z-then-XY inflation: z_inflated_* tracks per-column vertical
-    // support count/mask; inflated_* tracks 2D XY disks of Z-inflated cells.
-    z_inflated_counts: CountStorage,
-    z_inflated_bits: Vec<u64>,
-    inflated_counts: CountStorage,
-    inflated_bits: Vec<u64>,
-    // Per-occupied-cell actual LiDAR hit AABB [min_x, min_y, min_z, max_x, max_y, max_z],
-    // last-hit scan sequence, and 6-neighbor post-hit free mask (28 bytes total).
-    hit_bounds: FxHashMap<u32, HitCell>,
+    // Per-physical-Z occupied counts and conservative known-free flags (skip empty slices).
+    z_occ_counts: Vec<u32>,
+    z_has_kf: Vec<bool>,
+
+    // Logical row-aligned bitset caches `[lz][ly][row_words]` and byte-packed snapshots
+    // maintained incrementally per dirty Z-slice via bit-parallel SWAR 2D cylinder dilation.
+    measured_row_bits: Vec<u64>,
+    measured_slice_nonempty: Vec<bool>,
+    inflated_row_bits: Vec<u64>,
+    z_inf_counts: Vec<u32>,
+    measured_packed: Vec<u8>,
+    inflated_packed: Vec<u8>,
+    occ_z_dirty: Vec<u64>,
+    inf_z_dirty: Vec<u64>,
+    all_slices_dirty: bool,
+    tmp_z_plane: Vec<u64>,
+    dilate_scratch: Vec<u64>,
+
+    // Per-occupied-cell actual LiDAR hit AABB, last-hit scan sequence, and 6-neighbor free mask.
+    hit_bounds: HitBoundsMap,
 
     // Reusable per-scan scratch (zero allocations after first scan)
     // ray_seen_mask (physical-indexed, power-of-2 len for bounds-check-free masked writes)
@@ -297,13 +438,11 @@ pub struct LocalObstacleMap {
     hit_cells: Vec<u32>,
     ray_targets: Vec<RayTarget>,
     far_targets: Vec<RayTarget>,
-    dedup_slots: Vec<RayDedupSlot>,
-    dedup_gen: u32,
+    // Packed 8-byte coarse dedup slots: (gen: u16 << 48) | (key30 << 18) | out_idx18.
+    dedup_slots: Vec<u64>,
+    dedup_gen: u16,
     dedup_ray_targets: Vec<RayTarget>,
     dedup_ray_dists: Vec<f32>,
-    // Deferred per-Z-slice inflation transition scratch (keeps XY disk ops L2-hot).
-    z_dirty_slices: Vec<Vec<(u32, u32)>>,
-    z_emit_scratch: Vec<(u32, u32, i8)>,
 
     // Reusable scratch for overlay_negative_obstacles (lazy-sized, zero alloc per frame).
     neg_floor_z: Vec<i16>,
@@ -311,6 +450,7 @@ pub struct LocalObstacleMap {
     neg_dilated_z: Vec<i16>,
     neg_raw: Vec<u8>,
     neg_confirmed: Vec<u8>,
+    neg_cand_bits: Vec<u64>,
     neg_inflated_2d: Vec<u64>,
     neg_list: Vec<(usize, usize)>,
     neg_shadow: Vec<(usize, usize)>,
@@ -447,218 +587,350 @@ fn clear_bit_range(words: &mut [u64], start: usize, len: usize) -> usize {
     removed
 }
 
-trait InflateCount: Copy {
-    fn is_zero(self) -> bool;
-    fn is_one(self) -> bool;
-    fn sat_inc(self) -> Self;
-    fn sat_dec(self) -> Self;
-}
-
-impl InflateCount for u8 {
-    #[inline(always)]
-    fn is_zero(self) -> bool {
-        self == 0
-    }
-    #[inline(always)]
-    fn is_one(self) -> bool {
-        self == 1
-    }
-    #[inline(always)]
-    fn sat_inc(self) -> Self {
-        self.saturating_add(1)
-    }
-    #[inline(always)]
-    fn sat_dec(self) -> Self {
-        self.saturating_sub(1)
-    }
-}
-
-impl InflateCount for u16 {
-    #[inline(always)]
-    fn is_zero(self) -> bool {
-        self == 0
-    }
-    #[inline(always)]
-    fn is_one(self) -> bool {
-        self == 1
-    }
-    #[inline(always)]
-    fn sat_inc(self) -> Self {
-        self.saturating_add(1)
-    }
-    #[inline(always)]
-    fn sat_dec(self) -> Self {
-        self.saturating_sub(1)
-    }
-}
-
-#[inline(always)]
-fn add_count_run<T: InflateCount>(
-    counts: &mut [T],
-    bits: &mut [u64],
-    start: usize,
-    len: usize,
-    inf_count: &mut usize,
-) {
-    let mut pos = start;
-    let end = start + len;
-    while pos < end {
-        let wi = pos >> 6;
-        let chunk_end = end.min((wi + 1) << 6);
-        let chunk_len = chunk_end - pos;
-        let range_mask = if chunk_len == 64 {
-            u64::MAX
-        } else {
-            ((1u64 << chunk_len) - 1) << (pos & 63)
-        };
-        if (bits[wi] & range_mask) == range_mask {
-            for c in &mut counts[pos..chunk_end] {
-                *c = c.sat_inc();
+// Bit-parallel SWAR 2D disk dilation on a logical row-aligned Z-slice (`sy * row_words`).
+// Returns exact count of inflated bits set in `dst`.
+#[allow(clippy::too_many_arguments)]
+fn dilate_plane_2d(
+    src: &[u64],
+    dst: &mut [u64],
+    sy: usize,
+    row_words: usize,
+    tail_mask: u64,
+    plan: &[DilateStep],
+    span_slots: &[(i32, usize)],
+    num_slots: usize,
+    scratch: &mut Vec<u64>,
+) -> usize {
+    dst.fill(0);
+    if row_words == 4 && num_slots <= 16 {
+        let mut sbuf = [[0u64; 4]; 16];
+        for ly in 0..sy {
+            let r = ly * 4;
+            let (w0, w1, w2, w3) = (src[r], src[r + 1], src[r + 2], src[r + 3]);
+            if (w0 | w1 | w2 | w3) == 0 {
+                continue;
             }
-        } else {
-            let mut mask = 0u64;
-            let mut bit = 1u64 << (pos & 63);
-            for c in &mut counts[pos..chunk_end] {
-                let prev = *c;
-                if prev.is_zero() {
-                    mask |= bit;
+            sbuf[0] = [w0, w1, w2, w3];
+            for step in plan {
+                let [a0, a1, a2, a3] = sbuf[step.src];
+                let d = step.d;
+                let sh = 64 - d;
+                sbuf[step.dst] = [
+                    a0 | (a0 << d) | (a0 >> d) | (a1 << sh),
+                    a1 | (a1 << d) | (a0 >> sh) | (a1 >> d) | (a2 << sh),
+                    a2 | (a2 << d) | (a1 >> sh) | (a2 >> d) | (a3 << sh),
+                    (a3 | (a3 << d) | (a2 >> sh) | (a3 >> d)) & tail_mask,
+                ];
+            }
+            let ly_i = ly as i32;
+            let sy_u = sy as u32;
+            for &(dy, slot) in span_slots {
+                let ny = ly_i + dy;
+                if (ny as u32) < sy_u {
+                    let base = (ny as usize) * 4;
+                    let [b0, b1, b2, b3] = sbuf[slot];
+                    dst[base] |= b0;
+                    dst[base + 1] |= b1;
+                    dst[base + 2] |= b2;
+                    dst[base + 3] |= b3;
                 }
-                *c = prev.sat_inc();
-                bit <<= 1;
-            }
-            if mask != 0 {
-                bits[wi] |= mask;
-                *inf_count += mask.count_ones() as usize;
             }
         }
-        pos = chunk_end;
+    } else if row_words == 1 && num_slots <= 16 {
+        let mut sbuf = [0u64; 16];
+        for ly in 0..sy {
+            let w0 = src[ly];
+            if w0 == 0 {
+                continue;
+            }
+            sbuf[0] = w0;
+            for step in plan {
+                let a = sbuf[step.src];
+                let d = step.d;
+                sbuf[step.dst] = (a | (a << d) | (a >> d)) & tail_mask;
+            }
+            let ly_i = ly as i32;
+            let sy_u = sy as u32;
+            for &(dy, slot) in span_slots {
+                let ny = ly_i + dy;
+                if (ny as u32) < sy_u {
+                    dst[ny as usize] |= sbuf[slot];
+                }
+            }
+        }
+    } else {
+        let needed = num_slots * row_words;
+        if scratch.len() < needed {
+            scratch.resize(needed, 0);
+        }
+        let sbuf = &mut scratch[..needed];
+        for ly in 0..sy {
+            let r = ly * row_words;
+            let src_row = &src[r..r + row_words];
+            if src_row.iter().all(|&w| w == 0) {
+                continue;
+            }
+            sbuf[..row_words].copy_from_slice(src_row);
+            for step in plan {
+                let s0 = step.src * row_words;
+                let d0 = step.dst * row_words;
+                let d = step.d;
+                let sh = 64 - d;
+                if row_words == 1 {
+                    let a = sbuf[s0];
+                    sbuf[d0] = (a | (a << d) | (a >> d)) & tail_mask;
+                } else {
+                    sbuf[d0] = sbuf[s0]
+                        | (sbuf[s0] << d)
+                        | (sbuf[s0] >> d)
+                        | (sbuf[s0 + 1] << sh);
+                    for k in 1..row_words - 1 {
+                        let a = sbuf[s0 + k];
+                        sbuf[d0 + k] = a
+                            | (a << d)
+                            | (sbuf[s0 + k - 1] >> sh)
+                            | (a >> d)
+                            | (sbuf[s0 + k + 1] << sh);
+                    }
+                    let last = row_words - 1;
+                    let a = sbuf[s0 + last];
+                    sbuf[d0 + last] =
+                        (a | (a << d) | (sbuf[s0 + last - 1] >> sh) | (a >> d)) & tail_mask;
+                }
+            }
+            let ly_i = ly as i32;
+            let sy_u = sy as u32;
+            for &(dy, slot) in span_slots {
+                let ny = ly_i + dy;
+                if (ny as u32) < sy_u {
+                    let s0 = slot * row_words;
+                    let base = (ny as usize) * row_words;
+                    for k in 0..row_words {
+                        dst[base + k] |= sbuf[s0 + k];
+                    }
+                }
+            }
+        }
     }
+    let mut count = 0usize;
+    for &w in dst.iter() {
+        count += w.count_ones() as usize;
+    }
+    count
 }
 
-#[inline(always)]
-fn sub_count_run<T: InflateCount>(
-    counts: &mut [T],
-    bits: &mut [u64],
-    start: usize,
-    len: usize,
-    inf_count: &mut usize,
-) {
-    let mut pos = start;
-    let end = start + len;
-    while pos < end {
-        let wi = pos >> 6;
-        let chunk_end = end.min((wi + 1) << 6);
-        let mut mask = 0u64;
-        let mut bit = 1u64 << (pos & 63);
-        for c in &mut counts[pos..chunk_end] {
-            let prev = *c;
-            if prev.is_one() {
-                mask |= bit;
-            }
-            *c = prev.sat_dec();
-            bit <<= 1;
-        }
-        if mask != 0 {
-            bits[wi] &= !mask;
-            *inf_count -= mask.count_ones() as usize;
-        }
-        pos = chunk_end;
-    }
-}
-
+// Unpack one physical Z-slice from ring-wrapped `bits` into logical row-aligned `u64` words.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn apply_xy_disk_typed<T: InflateCount, const ADD: bool>(
-    spans: &[InflationSpan],
+fn unpack_phys_slice_to_rows(
+    bits: &[u64],
+    p_plane: usize,
     sx: usize,
     sy: usize,
-    plane: usize,
     rx: usize,
     ry: usize,
-    counts: &mut [T],
-    bits: &mut [u64],
-    inf_count: &mut usize,
-    lx: usize,
-    ly: usize,
-    pz: usize,
-    clip_x: (i32, i32),
-    clip_y: (i32, i32),
+    row_words: usize,
+    tail_mask: u64,
+    dst_rows: &mut [u64],
 ) {
-    let lxi = lx as i32;
-    let lyi = ly as i32;
-    let z_base = pz * plane;
-    for span in spans {
-        let ny = lyi + span.dy;
-        if ny < clip_y.0 || ny > clip_y.1 {
-            continue;
+    let y_split = sy - ry;
+    if sx == 200 {
+        let k = rx >> 6;
+        let sh = (rx & 63) as u32;
+        let unpack_200 = |p_row: usize, out: &mut [u64]| {
+            let wi = p_row >> 6;
+            let bo = (p_row & 63) as u32;
+            let w = &bits[wi..wi + 4];
+            let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+            if (w0 | w1 | w2 | w3) == 0 {
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+                out[3] = 0;
+                return;
+            }
+            let r0 = shrd64(w0, w1, bo);
+            let r1 = shrd64(w1, w2, bo);
+            let r2 = shrd64(w2, w3, bo);
+            let r3 = (w3 >> bo) & 0xFF;
+            let dup = [
+                r0,
+                r1,
+                r2,
+                r3 | (r0 << 8),
+                (r0 >> 56) | (r1 << 8),
+                (r1 >> 56) | (r2 << 8),
+                (r2 >> 56) | (r3 << 8),
+                0,
+            ];
+            out[0] = shrd64(dup[k], dup[k + 1], sh);
+            out[1] = shrd64(dup[k + 1], dup[k + 2], sh);
+            out[2] = shrd64(dup[k + 2], dup[k + 3], sh);
+            out[3] = shrd64(dup[k + 3], dup[k + 4], sh) & 0xFF;
+        };
+        for ly in 0..y_split {
+            unpack_200(p_plane + (ry + ly) * 200, &mut dst_rows[ly * 4..ly * 4 + 4]);
         }
-        let x0 = (lxi + span.x_min).max(clip_x.0);
-        let x1 = (lxi + span.x_max).min(clip_x.1);
-        if x0 > x1 {
-            continue;
+        for py in 0..ry {
+            let ly = y_split + py;
+            unpack_200(p_plane + py * 200, &mut dst_rows[ly * 4..ly * 4 + 4]);
         }
-        let py = wrap_add(ry, ny as usize, sy);
-        let base = z_base + py * sx;
-        let px_start = wrap_add(rx, x0 as usize, sx);
-        let run = (x1 - x0 + 1) as usize;
-        let first = run.min(sx - px_start);
-        let second = run - first;
+        return;
+    }
 
-        if ADD {
-            add_count_run(counts, bits, base + px_start, first, inf_count);
-            if second > 0 {
-                add_count_run(counts, bits, base, second, inf_count);
+    let first_x = sx - rx;
+    let unpack_row = |p_row: usize, out: &mut [u64]| {
+        for (wk, dst) in out.iter_mut().enumerate().take(row_words) {
+            let b = wk << 6;
+            let mut val = if b + 64 <= first_x {
+                read_u64_shrd(bits, p_row + rx + b)
+            } else if b >= first_x {
+                read_u64_shrd(bits, p_row + (b - first_x))
+            } else {
+                let n1 = first_x - b;
+                let mask1 = (1u64 << n1) - 1;
+                (read_u64_shrd(bits, p_row + rx + b) & mask1)
+                    | (read_u64_shrd(bits, p_row) << n1)
+            };
+            if wk + 1 == row_words {
+                val &= tail_mask;
             }
-        } else {
-            sub_count_run(counts, bits, base + px_start, first, inf_count);
-            if second > 0 {
-                sub_count_run(counts, bits, base, second, inf_count);
-            }
+            *dst = val;
         }
+    };
+    for ly in 0..y_split {
+        let off = ly * row_words;
+        unpack_row(p_plane + (ry + ly) * sx, &mut dst_rows[off..off + row_words]);
+    }
+    for py in 0..ry {
+        let off = (y_split + py) * row_words;
+        unpack_row(p_plane + py * sx, &mut dst_rows[off..off + row_words]);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn apply_xy_disk<const ADD: bool>(
-    spans: &[InflationSpan],
+// Pack one logical row-aligned Z-slice into byte-packed `out_slice` (precondition: `(sx*sy)&7 == 0`).
+fn pack_rows_slice_to_bytes(
+    rows: &[u64],
     sx: usize,
     sy: usize,
-    plane: usize,
-    rx: usize,
-    ry: usize,
-    counts: &mut CountStorage,
-    bits: &mut [u64],
-    inf_count: &mut usize,
-    lx: usize,
-    ly: usize,
-    pz: usize,
-    clip_x: (i32, i32),
-    clip_y: (i32, i32),
+    row_words: usize,
+    out_slice: &mut [u8],
 ) {
-    match counts {
-        CountStorage::U8(c) => apply_xy_disk_typed::<u8, ADD>(
-            spans, sx, sy, plane, rx, ry, c, bits, inf_count, lx, ly, pz, clip_x, clip_y,
-        ),
-        CountStorage::U16(c) => apply_xy_disk_typed::<u16, ADD>(
-            spans, sx, sy, plane, rx, ry, c, bits, inf_count, lx, ly, pz, clip_x, clip_y,
-        ),
+    if sx == 200 {
+        for ly in 0..sy {
+            let r = ly * 4;
+            let o = ly * 25;
+            out_slice[o..o + 8].copy_from_slice(&rows[r].to_le_bytes());
+            out_slice[o + 8..o + 16].copy_from_slice(&rows[r + 1].to_le_bytes());
+            out_slice[o + 16..o + 24].copy_from_slice(&rows[r + 2].to_le_bytes());
+            out_slice[o + 24] = rows[r + 3] as u8;
+        }
+        return;
+    }
+    if (sx & 7) == 0 {
+        let row_bytes = sx >> 3;
+        let full_w = row_bytes >> 3;
+        let rem_b = row_bytes & 7;
+        for ly in 0..sy {
+            let r = ly * row_words;
+            let o = ly * row_bytes;
+            for k in 0..full_w {
+                out_slice[o + k * 8..o + k * 8 + 8].copy_from_slice(&rows[r + k].to_le_bytes());
+            }
+            if rem_b > 0 {
+                let bytes = rows[r + full_w].to_le_bytes();
+                out_slice[o + full_w * 8..o + row_bytes].copy_from_slice(&bytes[..rem_b]);
+            }
+        }
+        return;
+    }
+    let full_w = sx >> 6;
+    let tail_bits = (sx & 63) as u32;
+    let mut acc = 0u64;
+    let mut acc_bits = 0u32;
+    let mut out_byte = 0usize;
+    for ly in 0..sy {
+        let r = ly * row_words;
+        for k in 0..full_w {
+            let chunk = rows[r + k];
+            let ab = acc_bits;
+            let combined = acc | (chunk << ab);
+            out_slice[out_byte..out_byte + 8].copy_from_slice(&combined.to_le_bytes());
+            out_byte += 8;
+            acc = if ab == 0 { 0 } else { chunk >> (64 - ab) };
+        }
+        if tail_bits > 0 {
+            let chunk = rows[r + full_w];
+            let ab = acc_bits;
+            let combined = acc | (chunk << ab);
+            let total = ab + tail_bits;
+            if total >= 64 {
+                out_slice[out_byte..out_byte + 8].copy_from_slice(&combined.to_le_bytes());
+                out_byte += 8;
+                acc = if ab == 0 { 0 } else { chunk >> (64 - ab) };
+                acc_bits = total - 64;
+            } else {
+                acc = combined;
+                acc_bits = total;
+            }
+        }
+    }
+    if out_byte < out_slice.len() {
+        let bytes = acc.to_le_bytes();
+        let rem = out_slice.len() - out_byte;
+        out_slice[out_byte..].copy_from_slice(&bytes[..rem]);
+    }
+}
+
+// Stream all logical row-aligned slices into `out` when `(sx*sy) % 8 != 0`.
+fn pack_all_rows_to_bytes(
+    rows: &[u64],
+    sx: usize,
+    sy: usize,
+    sz: usize,
+    row_words: usize,
+    out: &mut [u8],
+) {
+    let full_w = sx >> 6;
+    let tail_bits = (sx & 63) as u32;
+    let mut acc = 0u64;
+    let mut acc_bits = 0u32;
+    let mut out_byte = 0usize;
+    for row_idx in 0..(sz * sy) {
+        let r = row_idx * row_words;
+        for k in 0..full_w {
+            let chunk = rows[r + k];
+            let ab = acc_bits;
+            let combined = acc | (chunk << ab);
+            out[out_byte..out_byte + 8].copy_from_slice(&combined.to_le_bytes());
+            out_byte += 8;
+            acc = if ab == 0 { 0 } else { chunk >> (64 - ab) };
+        }
+        if tail_bits > 0 {
+            let chunk = rows[r + full_w];
+            let ab = acc_bits;
+            let combined = acc | (chunk << ab);
+            let total = ab + tail_bits;
+            if total >= 64 {
+                out[out_byte..out_byte + 8].copy_from_slice(&combined.to_le_bytes());
+                out_byte += 8;
+                acc = if ab == 0 { 0 } else { chunk >> (64 - ab) };
+                acc_bits = total - 64;
+            } else {
+                acc = combined;
+                acc_bits = total;
+            }
+        }
+    }
+    if out_byte < out.len() {
+        let bytes = acc.to_le_bytes();
+        let rem = out.len() - out_byte;
+        out[out_byte..].copy_from_slice(&bytes[..rem]);
     }
 }
 
 #[inline(always)]
-fn flush_hit_bounds(hit_bounds: &mut FxHashMap<u32, HitCell>, phys: u32, pb: [f32; 6], scan_off: u32) {
-    hit_bounds
-        .entry(phys)
-        .and_modify(|cell| {
-            cell.set_hit(scan_off);
-            let b = &mut cell.bounds;
-            for i in 0..3 {
-                if pb[i] < b[i] { b[i] = pb[i]; }
-                if pb[i + 3] > b[i + 3] { b[i + 3] = pb[i + 3]; }
-            }
-        })
-        .or_insert_with(|| HitCell::new(pb, scan_off));
+fn flush_hit_bounds(hit_bounds: &mut HitBoundsMap, phys: u32, pb: [f32; 6], scan_off: u32) {
+    hit_bounds.upsert(phys, pb, scan_off);
 }
 
 #[inline(always)]
@@ -851,9 +1123,7 @@ fn push_bits_to_stream(
 const EPS_Q: i64 = 256; // 4 * f64::EPSILON * 2^58
 const INF_Q: i64 = 1i64 << 62;
 
-// Branchless 1.58 fixed-point 3D DDA: replaces unpredictable `t_max_x < t_max_y`
-// branches and f64 arithmetic with 1-cycle integer min/cmov steps while preserving
-// exact 4*f64::EPSILON diagonal-tie semantics.
+// Branchless 1.58 fixed-point 3D DDA with t_stop elimination on 99.99% of rays.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn trace_ray_fast(
@@ -972,6 +1242,53 @@ fn trace_ray_fast(
         } else {
             (INF_Q, 0, INF_Q)
         };
+
+        // When every axis's exit crossing strictly exceeds every axis's last entry crossing
+        // by > EPS_Q, no finished axis can fire before `p == p_end`, eliminating t_stop checks.
+        let t_enter_max = (if rem_x > 0 { tx_stop - tdx } else { 0 })
+            .max(if rem_y > 0 { ty_stop - tdy } else { 0 })
+            .max(if rem_z > 0 { tz_stop - tdz } else { 0 });
+        let t_exit_min = tx_stop.min(ty_stop).min(tz_stop);
+        let no_stop = t_exit_min > t_enter_max + EPS_Q;
+
+        if !wrap_x && !wrap_y && !wrap_z {
+            if no_stop {
+                while p != p_end {
+                    mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
+                    let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                    let thresh = tx.min(ty).min(tz) + EPS_Q;
+                    let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                    p = p.wrapping_add_signed(
+                        (if hx { dp_x } else { 0 })
+                            + (if hy { dp_y } else { 0 })
+                            + (if hz { dp_z } else { 0 }),
+                    );
+                    tx = if hx { nx } else { tx };
+                    ty = if hy { ny } else { ty };
+                    tz = if hz { nz } else { tz };
+                }
+            } else {
+                while p != p_end {
+                    mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
+                    let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                    let thresh = tx.min(ty).min(tz) + EPS_Q;
+                    let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                    p = p.wrapping_add_signed(
+                        (if hx { dp_x } else { 0 })
+                            + (if hy { dp_y } else { 0 })
+                            + (if hz { dp_z } else { 0 }),
+                    );
+                    tx = if !hx { tx } else if nx == tx_stop { INF_Q } else { nx };
+                    ty = if !hy { ty } else if ny == ty_stop { INF_Q } else { ny };
+                    tz = if !hz { tz } else if nz == tz_stop { INF_Q } else { nz };
+                }
+            }
+            if !stop_before_end {
+                mask[(p_end >> 6) & wi_mask] |= 1u64 << (p_end & 63);
+            }
+            return;
+        }
+
         let (tx_wrap, wrap_dp_x) = if wrap_x {
             let steps = if step_x > 0 { sx - 1 - start_px } else { start_px } as i64;
             let wdp = if step_x > 0 { -(sx as isize - 1) } else { sx as isize - 1 };
@@ -998,22 +1315,38 @@ fn trace_ray_fast(
             (INF_Q, dp_z)
         };
 
-        // One branchless step per voxel: every axis within EPS_Q of the earliest crossing
-        // advances, wraps exactly once (t == wrap), and stops after its rem steps.
-        while p != p_end {
-            mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
-            let thresh = tx.min(ty).min(tz) + EPS_Q;
-            let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
-            let ddx = if tx == tx_wrap { wrap_dp_x } else { dp_x };
-            let ddy = if ty == ty_wrap { wrap_dp_y } else { dp_y };
-            let ddz = if tz == tz_wrap { wrap_dp_z } else { dp_z };
-            p = p.wrapping_add_signed(
-                (if hx { ddx } else { 0 }) + (if hy { ddy } else { 0 }) + (if hz { ddz } else { 0 }),
-            );
-            let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
-            tx = if !hx { tx } else if nx == tx_stop { INF_Q } else { nx };
-            ty = if !hy { ty } else if ny == ty_stop { INF_Q } else { ny };
-            tz = if !hz { tz } else if nz == tz_stop { INF_Q } else { nz };
+        if no_stop {
+            while p != p_end {
+                mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
+                let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                let thresh = tx.min(ty).min(tz) + EPS_Q;
+                let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                let ddx = if tx == tx_wrap { wrap_dp_x } else { dp_x };
+                let ddy = if ty == ty_wrap { wrap_dp_y } else { dp_y };
+                let ddz = if tz == tz_wrap { wrap_dp_z } else { dp_z };
+                p = p.wrapping_add_signed(
+                    (if hx { ddx } else { 0 }) + (if hy { ddy } else { 0 }) + (if hz { ddz } else { 0 }),
+                );
+                tx = if hx { nx } else { tx };
+                ty = if hy { ny } else { ty };
+                tz = if hz { nz } else { tz };
+            }
+        } else {
+            while p != p_end {
+                mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
+                let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                let thresh = tx.min(ty).min(tz) + EPS_Q;
+                let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                let ddx = if tx == tx_wrap { wrap_dp_x } else { dp_x };
+                let ddy = if ty == ty_wrap { wrap_dp_y } else { dp_y };
+                let ddz = if tz == tz_wrap { wrap_dp_z } else { dp_z };
+                p = p.wrapping_add_signed(
+                    (if hx { ddx } else { 0 }) + (if hy { ddy } else { 0 }) + (if hz { ddz } else { 0 }),
+                );
+                tx = if !hx { tx } else if nx == tx_stop { INF_Q } else { nx };
+                ty = if !hy { ty } else if ny == ty_stop { INF_Q } else { ny };
+                tz = if !hz { tz } else if nz == tz_stop { INF_Q } else { nz };
+            }
         }
         if !stop_before_end {
             mask[(p_end >> 6) & wi_mask] |= 1u64 << (p_end & 63);
@@ -1070,15 +1403,15 @@ fn trace_ray_fast(
 }
 
 // Compact dense clearing rays to one farthest endpoint per 2x2x2 coarse voxel bucket
-// (10 cm at 5 cm grid) using a generation-cleared scratch table (zero per-frame alloc).
+// (10 cm at 5 cm grid) using an 8-byte generation-cleared scratch table (L2-resident).
 #[allow(clippy::too_many_arguments)]
 fn dedup_rays_by_coarse_bucket(
     ox: f64,
     oy: f64,
     oz: f64,
     src: &[RayTarget],
-    slots: &mut Vec<RayDedupSlot>,
-    gen: &mut u32,
+    slots: &mut Vec<u64>,
+    gen: &mut u16,
     out: &mut Vec<RayTarget>,
     out_dists: &mut Vec<f32>,
 ) {
@@ -1087,43 +1420,44 @@ fn dedup_rays_by_coarse_bucket(
     if src.is_empty() {
         return;
     }
-    let needed = src.len().saturating_mul(2).next_power_of_two().max(4096);
+    let needed = (src.len().saturating_mul(10) / 7 + 1)
+        .next_power_of_two()
+        .max(4096);
     if slots.len() < needed {
-        slots.resize(needed, RayDedupSlot::default());
+        slots.resize(needed, 0);
     }
     *gen = gen.wrapping_add(1);
     if *gen == 0 {
-        slots.fill(RayDedupSlot::default());
+        slots.fill(0);
         *gen = 1;
     }
     let mask = slots.len() - 1;
-    let cur_gen = *gen;
+    let gen_hi = (*gen as u64) << 48;
+    const GEN_KEY_MASK: u64 = !((1u64 << 18) - 1);
+    const IDX_MASK: u64 = (1u64 << 18) - 1;
     for &t in src {
-        let bx = (t.lx as u32 >> 1) as u64;
-        let by = (t.ly as u32 >> 1) as u64;
-        let bz = (t.lz as u32 >> 1) as u64;
-        let key = (bz << 42) | (by << 21) | bx;
+        let bx = ((t.lx as u32) >> 1) as u64;
+        let by = ((t.ly as u32) >> 1) as u64;
+        let bz = ((t.lz as u32) >> 1) as u64;
+        let key30 = (bz << 20) | (by << 10) | bx;
+        let gen_key = gen_hi | (key30 << 18);
         let dx = t.ex - ox;
         let dy = t.ey - oy;
         let dz = t.ez - oz;
         let dist_sq = (dx * dx + dy * dy + dz * dz) as f32;
-        let mut idx =
-            (((key ^ (key >> 27)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize) & mask;
+        let h = (key30 as u32).wrapping_mul(0x9e37_79b1);
+        let mut idx = ((h ^ (h >> 16)) as usize) & mask;
         loop {
-            let s = &mut slots[idx];
-            if s.gen != cur_gen {
-                let out_idx = out.len() as u32;
-                *s = RayDedupSlot {
-                    key,
-                    out_idx,
-                    gen: cur_gen,
-                };
+            let sv = slots[idx];
+            if (sv >> 48) != (*gen as u64) {
+                let out_idx = out.len() as u64;
+                slots[idx] = gen_key | out_idx;
                 out.push(t);
                 out_dists.push(dist_sq);
                 break;
             }
-            if s.key == key {
-                let oi = s.out_idx as usize;
+            if (sv & GEN_KEY_MASK) == gen_key {
+                let oi = (sv & IDX_MASK) as usize;
                 if dist_sq > out_dists[oi] {
                     out_dists[oi] = dist_sq;
                     out[oi] = t;
@@ -1370,11 +1704,19 @@ impl LocalObstacleMap {
             });
         }
 
-        let disk_area: usize = spans.iter().map(|s| (s.x_max - s.x_min + 1) as usize).sum();
+        let (dilate_plan, span_slots, dilate_slots) = build_dilate_plan(&spans);
+        let row_words = (sx + 63) / 64;
+        let row_tail_mask = if (sx & 63) == 0 {
+            u64::MAX
+        } else {
+            (1u64 << (sx & 63)) - 1
+        };
+        let plane_words_padded = sy * row_words;
+        let pack_cached = (plane_xy & 7) == 0;
+        let z_words = (sz + 63) / 64;
 
         let dz_min = ((cfg.inflate_z_min_m / res) + 1e-9).floor() as i32;
         let dz_max = ((cfg.inflate_z_max_m / res) - 1e-9).ceil() as i32;
-        let z_kernel_len = (dz_max - dz_min + 1).max(0) as usize;
         let roll_threshold_cells = if cfg.roll_slide_m <= 0.0 {
             1
         } else {
@@ -1388,6 +1730,10 @@ impl LocalObstacleMap {
             sy,
             sz,
             plane_xy,
+            row_words,
+            row_tail_mask,
+            plane_words_padded,
+            pack_cached,
             div_plane: FastDiv::new(plane_xy),
             div_sx: FastDiv::new(sx),
             bitmap_bytes,
@@ -1398,27 +1744,37 @@ impl LocalObstacleMap {
             scan_seq: 0,
             scan_epoch_base: 0,
             occupied_count: 0,
-            z_inflated_count: 0,
             inflated_count: 0,
             known_free_count: 0,
-            inflate_xy_cells: r_cells,
             dz_min,
             dz_max,
             roll_threshold_cells,
             spans,
+            dilate_plan,
+            span_slots,
+            dilate_slots,
             log_odds: vec![0; total_cells],
             // +2 trailing sentinel words allow branchless 4-word row loads across every row.
             occupied_bits: vec![0; words + 2],
             known_free_bits: vec![0; words + 2],
             saturated_free_bits: vec![0; words + 2],
-            z_inflated_counts: CountStorage::new(total_cells, z_kernel_len),
-            z_inflated_bits: vec![0; words + 2],
-            inflated_counts: CountStorage::new(total_cells, disk_area),
-            inflated_bits: vec![0; words + 2],
-            hit_bounds: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
+            z_occ_counts: vec![0; sz],
+            z_has_kf: vec![false; sz],
+            measured_row_bits: vec![0; sz * plane_words_padded],
+            measured_slice_nonempty: vec![false; sz],
+            inflated_row_bits: vec![0; sz * plane_words_padded],
+            z_inf_counts: vec![0; sz],
+            measured_packed: if pack_cached { vec![0; bitmap_bytes] } else { Vec::new() },
+            inflated_packed: if pack_cached { vec![0; bitmap_bytes] } else { Vec::new() },
+            occ_z_dirty: vec![0; z_words],
+            inf_z_dirty: vec![0; z_words],
+            all_slices_dirty: false,
+            tmp_z_plane: vec![0; plane_words_padded],
+            dilate_scratch: Vec::new(),
+            hit_bounds: HitBoundsMap::with_capacity(8192),
             ray_seen_words: words,
             ray_seen_mask: vec![0; words.next_power_of_two()],
-            ray_z_dirty: vec![0; (sz + 63) / 64],
+            ray_z_dirty: vec![0; z_words],
             hit_cells: Vec::with_capacity(4096),
             ray_targets: Vec::with_capacity(4096),
             far_targets: Vec::with_capacity(512),
@@ -1426,13 +1782,12 @@ impl LocalObstacleMap {
             dedup_gen: 0,
             dedup_ray_targets: Vec::new(),
             dedup_ray_dists: Vec::new(),
-            z_dirty_slices: (0..sz).map(|_| Vec::new()).collect(),
-            z_emit_scratch: Vec::new(),
             neg_floor_z: Vec::new(),
             neg_horiz_z: Vec::new(),
             neg_dilated_z: Vec::new(),
             neg_raw: Vec::new(),
             neg_confirmed: Vec::new(),
+            neg_cand_bits: Vec::new(),
             neg_inflated_2d: Vec::new(),
             neg_list: Vec::new(),
             neg_shadow: Vec::new(),
@@ -1444,10 +1799,17 @@ impl LocalObstacleMap {
         self.occupied_bits.fill(0);
         self.known_free_bits.fill(0);
         self.saturated_free_bits.fill(0);
-        self.z_inflated_counts.fill_zero();
-        self.z_inflated_bits.fill(0);
-        self.inflated_counts.fill_zero();
-        self.inflated_bits.fill(0);
+        self.z_occ_counts.fill(0);
+        self.z_has_kf.fill(false);
+        self.measured_row_bits.fill(0);
+        self.measured_slice_nonempty.fill(false);
+        self.inflated_row_bits.fill(0);
+        self.z_inf_counts.fill(0);
+        self.measured_packed.fill(0);
+        self.inflated_packed.fill(0);
+        self.occ_z_dirty.fill(0);
+        self.inf_z_dirty.fill(0);
+        self.all_slices_dirty = false;
         self.hit_bounds.clear();
         self.origin_cell = [0, 0, 0];
         self.ring = [0, 0, 0];
@@ -1455,7 +1817,6 @@ impl LocalObstacleMap {
         self.scan_seq = 0;
         self.scan_epoch_base = 0;
         self.occupied_count = 0;
-        self.z_inflated_count = 0;
         self.inflated_count = 0;
         self.known_free_count = 0;
     }
@@ -1482,7 +1843,12 @@ impl LocalObstacleMap {
         }
         let mut cleared = 0usize;
         for lz in z0 as usize..=z1 as usize {
-            let z_base = wrap_add(self.ring[2], lz, self.sz) * self.plane_xy;
+            let pz = wrap_add(self.ring[2], lz, self.sz);
+            if self.z_occ_counts[pz] == 0 {
+                continue;
+            }
+            let z_base = pz * self.plane_xy;
+            let mut slice_cleared = 0usize;
             for ly in y0 as usize..=y1 as usize {
                 let row = z_base + wrap_add(self.ring[1], ly, self.sy) * self.sx;
                 for lx in x0 as usize..=x1 as usize {
@@ -1494,18 +1860,22 @@ impl LocalObstacleMap {
                     if was_occ {
                         clear_bit(&mut self.occupied_bits, p);
                         self.occupied_count -= 1;
-                        self.hit_bounds.remove(&(p as u32));
-                        self.queue_z_inflation(lx, ly, lz, -1);
+                        self.z_occ_counts[pz] -= 1;
+                        self.hit_bounds.remove(p as u32);
                         self.log_odds[p] = 0;
                         cleared += 1;
+                        slice_cleared += 1;
                     } else if self.log_odds[p] > 0 {
                         self.log_odds[p] = 0;
                     }
                 }
             }
+            if slice_cleared > 0 {
+                set_bit(&mut self.occ_z_dirty, lz);
+            }
         }
         if cleared > 0 {
-            self.flush_deferred_inflation();
+            self.flush_inflation();
             self.generation = self.generation.wrapping_add(1);
         }
         cleared
@@ -1516,9 +1886,9 @@ impl LocalObstacleMap {
     }
 
     pub fn for_each_hit_bounds<F: FnMut([f32; 6])>(&self, mut f: F) {
-        for (&phys, cell) in &self.hit_bounds {
-            if test_bit(&self.occupied_bits, phys as usize) {
-                f(cell.bounds);
+        for (&m, &b) in self.hit_bounds.meta.iter().zip(self.hit_bounds.bounds.iter()) {
+            if test_bit(&self.occupied_bits, hit_meta_phys(m) as usize) {
+                f(b);
             }
         }
     }
@@ -1586,180 +1956,182 @@ impl LocalObstacleMap {
         Some((lx as usize, ly as usize, lz as usize))
     }
 
-    // Deferred Z-count update: adjusts z_inflated_counts immediately and queues any
-    // 0 <-> 1 transition candidate into z_dirty_slices[pz] so flush_deferred_inflation
-    // cancels opposing transitions and sweeps each Z-slice L2-hot.
-    #[inline(always)]
-    fn queue_z_inflation(&mut self, lx: usize, ly: usize, lz: usize, delta: i32) {
-        let z0 = (lz as i32 + self.dz_min).max(0);
-        let z1 = (lz as i32 + self.dz_max).min(self.sz as i32 - 1);
-        if z0 > z1 {
+    // Rebuild logical measured/inflated caches ONLY for dirty Z-slices via SWAR 2D dilation.
+    fn flush_inflation(&mut self) {
+        if !self.all_slices_dirty && self.occ_z_dirty.iter().all(|&w| w == 0) {
             return;
         }
         let sx = self.sx;
         let sy = self.sy;
         let sz = self.sz;
-        let rz = self.ring[2];
-        let plane = self.plane_xy;
-        let px = wrap_add(self.ring[0], lx, sx);
-        let py = wrap_add(self.ring[1], ly, sy);
-        let xy_off = py * sx + px;
-        let lxu = lx as u32;
-        let lyu = ly as u32;
-
-        #[inline(always)]
-        fn step_z<T: InflateCount>(
-            zc: &mut [T],
-            dirty: &mut [Vec<(u32, u32)>],
-            z0: i32,
-            z1: i32,
-            rz: usize,
-            sz: usize,
-            plane: usize,
-            xy_off: usize,
-            lxu: u32,
-            lyu: u32,
-            add: bool,
-        ) {
-            if add {
-                for nz in z0..=z1 {
-                    let pz = wrap_add(rz, nz as usize, sz);
-                    let p_z = pz * plane + xy_off;
-                    let prev = zc[p_z];
-                    zc[p_z] = prev.sat_inc();
-                    if prev.is_zero() {
-                        dirty[pz].push((lxu, lyu));
-                    }
-                }
-            } else {
-                for nz in z0..=z1 {
-                    let pz = wrap_add(rz, nz as usize, sz);
-                    let p_z = pz * plane + xy_off;
-                    let prev = zc[p_z];
-                    if prev.is_one() {
-                        zc[p_z] = prev.sat_dec();
-                        dirty[pz].push((lxu, lyu));
-                    } else if !prev.is_zero() {
-                        zc[p_z] = prev.sat_dec();
-                    }
-                }
-            }
-        }
-
-        match &mut self.z_inflated_counts {
-            CountStorage::U8(zc) => step_z(
-                zc,
-                &mut self.z_dirty_slices,
-                z0,
-                z1,
-                rz,
-                sz,
-                plane,
-                xy_off,
-                lxu,
-                lyu,
-                delta > 0,
-            ),
-            CountStorage::U16(zc) => step_z(
-                zc,
-                &mut self.z_dirty_slices,
-                z0,
-                z1,
-                rz,
-                sz,
-                plane,
-                xy_off,
-                lxu,
-                lyu,
-                delta > 0,
-            ),
-        }
-    }
-
-    fn flush_deferred_inflation(&mut self) {
-        let sx = self.sx;
-        let sy = self.sy;
-        let sz = self.sz;
         let rx = self.ring[0];
         let ry = self.ring[1];
+        let rz = self.ring[2];
         let plane = self.plane_xy;
-        let clip_x = (0, sx as i32 - 1);
-        let clip_y = (0, sy as i32 - 1);
+        let row_words = self.row_words;
+        let tail_mask = self.row_tail_mask;
+        let pwp = self.plane_words_padded;
+        let pack_cached = self.pack_cached;
+        let slice_bytes = plane >> 3;
+        let full_rebuild = self.all_slices_dirty;
 
-        for pz in 0..sz {
-            if self.z_dirty_slices[pz].is_empty() {
-                continue;
+        let refresh_measured = |lz: usize,
+                                pz: usize,
+                                occ_bits: &[u64],
+                                z_occ: &[u32],
+                                meas_rows: &mut [u64],
+                                meas_nonempty: &mut [bool],
+                                meas_packed: &mut [u8]| {
+            let dst = &mut meas_rows[lz * pwp..(lz + 1) * pwp];
+            if z_occ[pz] == 0 {
+                if meas_nonempty[lz] {
+                    dst.fill(0);
+                    if pack_cached {
+                        meas_packed[lz * slice_bytes..(lz + 1) * slice_bytes].fill(0);
+                    }
+                    meas_nonempty[lz] = false;
+                }
+            } else {
+                unpack_phys_slice_to_rows(
+                    occ_bits,
+                    pz * plane,
+                    sx,
+                    sy,
+                    rx,
+                    ry,
+                    row_words,
+                    tail_mask,
+                    dst,
+                );
+                if pack_cached {
+                    pack_rows_slice_to_bytes(
+                        dst,
+                        sx,
+                        sy,
+                        row_words,
+                        &mut meas_packed[lz * slice_bytes..(lz + 1) * slice_bytes],
+                    );
+                }
+                meas_nonempty[lz] = true;
             }
-            let z_base = pz * plane;
-            self.z_emit_scratch.clear();
-            for &(lxu, lyu) in &self.z_dirty_slices[pz] {
-                let lx = lxu as usize;
-                let ly = lyu as usize;
-                let px = wrap_add(rx, lx, sx);
-                let py = wrap_add(ry, ly, sy);
-                let p_z = z_base + py * sx + px;
-                let now_on = match &self.z_inflated_counts {
-                    CountStorage::U8(zc) => zc[p_z] > 0,
-                    CountStorage::U16(zc) => zc[p_z] > 0,
-                };
-                let was_on = test_bit(&self.z_inflated_bits, p_z);
-                if now_on == was_on {
+        };
+
+        if full_rebuild {
+            for lz in 0..sz {
+                let pz = wrap_add(rz, lz, sz);
+                refresh_measured(
+                    lz,
+                    pz,
+                    &self.occupied_bits,
+                    &self.z_occ_counts,
+                    &mut self.measured_row_bits,
+                    &mut self.measured_slice_nonempty,
+                    &mut self.measured_packed,
+                );
+            }
+            self.all_slices_dirty = false;
+            self.occ_z_dirty.fill(0);
+        } else {
+            self.inf_z_dirty.fill(0);
+            for wi in 0..self.occ_z_dirty.len() {
+                let mut w = self.occ_z_dirty[wi];
+                if w == 0 {
                     continue;
                 }
-                if now_on {
-                    set_bit(&mut self.z_inflated_bits, p_z);
-                    self.z_inflated_count += 1;
-                    self.z_emit_scratch.push((lxu, lyu, 1));
-                } else {
-                    clear_bit(&mut self.z_inflated_bits, p_z);
-                    self.z_inflated_count -= 1;
-                    self.z_emit_scratch.push((lxu, lyu, -1));
+                self.occ_z_dirty[wi] = 0;
+                while w != 0 {
+                    let lz = (wi << 6) + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let pz = wrap_add(rz, lz, sz);
+                    refresh_measured(
+                        lz,
+                        pz,
+                        &self.occupied_bits,
+                        &self.z_occ_counts,
+                        &mut self.measured_row_bits,
+                        &mut self.measured_slice_nonempty,
+                        &mut self.measured_packed,
+                    );
+                    let nz0 = (lz as i32 + self.dz_min).max(0);
+                    let nz1 = (lz as i32 + self.dz_max).min(sz as i32 - 1);
+                    if nz0 <= nz1 {
+                        for nz in nz0 as usize..=nz1 as usize {
+                            set_bit(&mut self.inf_z_dirty, nz);
+                        }
+                    }
                 }
             }
-            self.z_dirty_slices[pz].clear();
+        }
 
-            if self.z_emit_scratch.is_empty() {
+        let dz_min = self.dz_min;
+        let dz_max = self.dz_max;
+        for nz in 0..sz {
+            if !full_rebuild && !test_bit(&self.inf_z_dirty, nz) {
                 continue;
             }
-
-            let spans = &self.spans;
-            let bits = &mut self.inflated_bits;
-            let inf_count = &mut self.inflated_count;
-            match &mut self.inflated_counts {
-                CountStorage::U8(counts) => {
-                    for &(lxu, lyu, delta) in &self.z_emit_scratch {
-                        let lx = lxu as usize;
-                        let ly = lyu as usize;
-                        if delta > 0 {
-                            apply_xy_disk_typed::<u8, true>(
-                                spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly,
-                                pz, clip_x, clip_y,
-                            );
-                        } else {
-                            apply_xy_disk_typed::<u8, false>(
-                                spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly,
-                                pz, clip_x, clip_y,
-                            );
+            let lo_i = (nz as i32 - dz_max).max(0);
+            let hi_i = (nz as i32 - dz_min).min(sz as i32 - 1);
+            let mut active_cnt = 0usize;
+            let mut first_lz = 0usize;
+            if lo_i <= hi_i {
+                for lz in lo_i as usize..=hi_i as usize {
+                    if self.measured_slice_nonempty[lz] {
+                        if active_cnt == 0 {
+                            first_lz = lz;
                         }
+                        active_cnt += 1;
                     }
                 }
-                CountStorage::U16(counts) => {
-                    for &(lxu, lyu, delta) in &self.z_emit_scratch {
-                        let lx = lxu as usize;
-                        let ly = lyu as usize;
-                        if delta > 0 {
-                            apply_xy_disk_typed::<u16, true>(
-                                spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly,
-                                pz, clip_x, clip_y,
-                            );
-                        } else {
-                            apply_xy_disk_typed::<u16, false>(
-                                spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly,
-                                pz, clip_x, clip_y,
-                            );
-                        }
+            }
+            if active_cnt == 0 {
+                if self.z_inf_counts[nz] > 0 {
+                    self.inflated_count -= self.z_inf_counts[nz] as usize;
+                    self.z_inf_counts[nz] = 0;
+                    self.inflated_row_bits[nz * pwp..(nz + 1) * pwp].fill(0);
+                    if pack_cached {
+                        self.inflated_packed[nz * slice_bytes..(nz + 1) * slice_bytes].fill(0);
                     }
                 }
+                continue;
+            }
+            let src_2d: &[u64] = if active_cnt == 1 {
+                &self.measured_row_bits[first_lz * pwp..(first_lz + 1) * pwp]
+            } else {
+                self.tmp_z_plane
+                    .copy_from_slice(&self.measured_row_bits[first_lz * pwp..(first_lz + 1) * pwp]);
+                for lz in (first_lz + 1)..=(hi_i as usize) {
+                    if !self.measured_slice_nonempty[lz] {
+                        continue;
+                    }
+                    let slice = &self.measured_row_bits[lz * pwp..(lz + 1) * pwp];
+                    for (dst, &s) in self.tmp_z_plane.iter_mut().zip(slice.iter()) {
+                        *dst |= s;
+                    }
+                }
+                &self.tmp_z_plane
+            };
+            let dst_slice = &mut self.inflated_row_bits[nz * pwp..(nz + 1) * pwp];
+            let new_cnt = dilate_plane_2d(
+                src_2d,
+                dst_slice,
+                sy,
+                row_words,
+                tail_mask,
+                &self.dilate_plan,
+                &self.span_slots,
+                self.dilate_slots,
+                &mut self.dilate_scratch,
+            );
+            self.inflated_count = self.inflated_count - self.z_inf_counts[nz] as usize + new_cnt;
+            self.z_inf_counts[nz] = new_cnt as u32;
+            if pack_cached {
+                pack_rows_slice_to_bytes(
+                    dst_slice,
+                    sx,
+                    sy,
+                    row_words,
+                    &mut self.inflated_packed[nz * slice_bytes..(nz + 1) * slice_bytes],
+                );
             }
         }
     }
@@ -1771,20 +2143,10 @@ impl LocalObstacleMap {
         (px, py, pz)
     }
 
-    #[inline(always)]
-    fn phys_to_logical(&self, p: usize) -> (usize, usize, usize) {
-        let (px, py, pz) = self.phys_to_coords(p);
-        (
-            unwrap_sub(px, self.ring[0], self.sx),
-            unwrap_sub(py, self.ring[1], self.sy),
-            unwrap_sub(pz, self.ring[2], self.sz),
-        )
-    }
-
     // A measured endpoint blocks immediately even when prior free-space log-odds
     // dominate; only a subsequent ray passing through the cell resolves it.
     #[inline(always)]
-    fn apply_hit_phys_deferred(&mut self, p: usize, lx: usize, ly: usize, lz: usize) {
+    fn apply_hit_phys_deferred(&mut self, p: usize, lz: usize) {
         let cur = self.log_odds[p];
         // Saturated L_MAX cells are guaranteed occupied, non-free, and non-saturated-free.
         if cur == L_MAX {
@@ -1798,7 +2160,9 @@ impl LocalObstacleMap {
         if !test_bit(&self.occupied_bits, p) {
             set_bit(&mut self.occupied_bits, p);
             self.occupied_count += 1;
-            self.queue_z_inflation(lx, ly, lz, 1);
+            let pz = wrap_add(self.ring[2], lz, self.sz);
+            self.z_occ_counts[pz] += 1;
+            set_bit(&mut self.occ_z_dirty, lz);
         }
         if test_bit(&self.known_free_bits, p) {
             clear_bit(&mut self.known_free_bits, p);
@@ -1816,28 +2180,24 @@ impl LocalObstacleMap {
         if next == L_MIN {
             set_bit(&mut self.saturated_free_bits, p);
         }
+        let (pz, _) = self.div_plane.div_rem(p);
         if test_bit(&self.occupied_bits, p) {
             clear_bit(&mut self.occupied_bits, p);
             self.occupied_count -= 1;
-            self.hit_bounds.remove(&(p as u32));
-            let (lx, ly, lz) = self.phys_to_logical(p);
-            self.queue_z_inflation(lx, ly, lz, -1);
+            self.z_occ_counts[pz] -= 1;
+            self.hit_bounds.remove(p as u32);
+            let lz = unwrap_sub(pz, self.ring[2], self.sz);
+            set_bit(&mut self.occ_z_dirty, lz);
         }
         if !test_bit(&self.known_free_bits, p) {
             set_bit(&mut self.known_free_bits, p);
             self.known_free_count += 1;
+            self.z_has_kf[pz] = true;
         }
     }
 
     #[inline(always)]
-    fn evict_row_range(
-        &mut self,
-        row_base: usize,
-        run_start: usize,
-        run_len: usize,
-        py: usize,
-        pz: usize,
-    ) {
+    fn evict_row_range(&mut self, run_start: usize, run_len: usize, pz: usize) {
         if run_len == 0 {
             return;
         }
@@ -1855,26 +2215,22 @@ impl LocalObstacleMap {
         if first_wi == last_wi {
             let mask = start_mask & end_mask;
             let mut had_any = false;
-            if self.occupied_count > 0 {
+            if self.z_occ_counts[pz] > 0 {
                 let mut w = self.occupied_bits[first_wi] & mask;
                 if w != 0 {
                     had_any = true;
                     self.occupied_bits[first_wi] &= !w;
-                    let rx = self.ring[0];
-                    let sx = self.sx;
-                    let ly = unwrap_sub(py, self.ring[1], self.sy);
-                    let lz = unwrap_sub(pz, self.ring[2], self.sz);
+                    let cnt = w.count_ones() as usize;
+                    self.occupied_count -= cnt;
+                    self.z_occ_counts[pz] -= cnt as u32;
                     while w != 0 {
                         let p = (first_wi << 6) + w.trailing_zeros() as usize;
                         w &= w - 1;
-                        self.occupied_count -= 1;
-                        self.hit_bounds.remove(&(p as u32));
-                        let lx = unwrap_sub(p - row_base, rx, sx);
-                        self.queue_z_inflation(lx, ly, lz, -1);
+                        self.hit_bounds.remove(p as u32);
                     }
                 }
             }
-            if self.known_free_count > 0 {
+            if self.z_has_kf[pz] {
                 let kf = self.known_free_bits[first_wi] & mask;
                 if kf != 0 {
                     had_any = true;
@@ -1891,11 +2247,7 @@ impl LocalObstacleMap {
         }
 
         let mut had_any = false;
-        if self.occupied_count > 0 {
-            let rx = self.ring[0];
-            let sx = self.sx;
-            let ly = unwrap_sub(py, self.ring[1], self.sy);
-            let lz = unwrap_sub(pz, self.ring[2], self.sz);
+        if self.z_occ_counts[pz] > 0 {
             let mut wi = first_wi;
             loop {
                 let mut mask = u64::MAX;
@@ -1909,13 +2261,13 @@ impl LocalObstacleMap {
                 if w != 0 {
                     had_any = true;
                     self.occupied_bits[wi] &= !w;
+                    let cnt = w.count_ones() as usize;
+                    self.occupied_count -= cnt;
+                    self.z_occ_counts[pz] -= cnt as u32;
                     while w != 0 {
                         let p = (wi << 6) + w.trailing_zeros() as usize;
                         w &= w - 1;
-                        self.occupied_count -= 1;
-                        self.hit_bounds.remove(&(p as u32));
-                        let lx = unwrap_sub(p - row_base, rx, sx);
-                        self.queue_z_inflation(lx, ly, lz, -1);
+                        self.hit_bounds.remove(p as u32);
                     }
                 }
                 if wi == last_wi {
@@ -1924,7 +2276,7 @@ impl LocalObstacleMap {
                 wi += 1;
             }
         }
-        if self.known_free_count > 0 {
+        if self.z_has_kf[pz] {
             let removed = clear_bit_range(&mut self.known_free_bits, run_start, run_len);
             if removed > 0 {
                 had_any = true;
@@ -1934,15 +2286,6 @@ impl LocalObstacleMap {
         }
         if had_any {
             self.log_odds[run_start..end].fill(0);
-        }
-    }
-
-    #[inline(always)]
-    fn clear_inflated_range(&mut self, start: usize, len: usize) {
-        let removed = clear_bit_range(&mut self.inflated_bits, start, len);
-        if removed > 0 {
-            self.inflated_count -= removed;
-            self.inflated_counts.fill_range_zero(start, len);
         }
     }
 
@@ -1969,7 +2312,6 @@ impl LocalObstacleMap {
             return;
         }
 
-        // Roll axis-by-axis so boundary re-inflation stays exact and simple.
         if dx != 0 {
             self.roll_axis_x(dx);
         }
@@ -1979,6 +2321,7 @@ impl LocalObstacleMap {
         if dz != 0 {
             self.roll_axis_z(dz);
         }
+        self.all_slices_dirty = true;
     }
 
     fn roll_axis_x(&mut self, dx: i32) {
@@ -1987,93 +2330,26 @@ impl LocalObstacleMap {
         let sy = self.sy;
         let sz = self.sz;
         let plane = self.plane_xy;
-        let ry = self.ring[1];
         let evict_start = if dx > 0 { 0 } else { sx - count };
         let px_start = wrap_add(self.ring[0], evict_start, sx);
         let first = count.min(sx - px_start);
         let second = count - first;
 
-        // Traverse in physical order so bitset/log_odds streams stay hardware-prefetched.
         for pz in 0..sz {
+            if self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
+                continue;
+            }
             let z_base = pz * plane;
             for py in 0..sy {
                 let row = z_base + py * sx;
-                self.evict_row_range(row, row + px_start, first, py, pz);
+                self.evict_row_range(row + px_start, first, pz);
                 if second > 0 {
-                    self.evict_row_range(row, row, second, py, pz);
+                    self.evict_row_range(row, second, pz);
                 }
             }
         }
-        self.flush_deferred_inflation();
         self.origin_cell[0] += dx;
-        let rx = ((self.ring[0] as isize + dx as isize).rem_euclid(sx as isize)) as usize;
-        self.ring[0] = rx;
-
-        // Newly entered slab occupies the exact same physical X slots as the evicted slab.
-        // Its z_inflated_* entries are already 0 because every column in the slab was evicted.
-        if self.inflated_count > 0 {
-            for pz in 0..sz {
-                let z_base = pz * plane;
-                for py in 0..sy {
-                    let row = z_base + py * sx;
-                    self.clear_inflated_range(row + px_start, first);
-                    if second > 0 {
-                        self.clear_inflated_range(row, second);
-                    }
-                }
-            }
-        }
-
-        // Project 2D XY disks from surviving Z-inflated border cells into the newly entered X slab.
-        let r = self.inflate_xy_cells as usize;
-        if r == 0 || self.z_inflated_count == 0 {
-            return;
-        }
-        let (new_start, new_end) = if dx > 0 { (sx - count, sx) } else { (0, count) };
-        let (b_start, b_end) = if dx > 0 {
-            (new_start.saturating_sub(r), new_start)
-        } else {
-            (new_end, (new_end + r).min(sx))
-        };
-        let b_len = b_end - b_start;
-        if b_len == 0 {
-            return;
-        }
-        let b_px_start = wrap_add(rx, b_start, sx);
-        let b_first = b_len.min(sx - b_px_start);
-        let b_second = b_len - b_first;
-        let clip_x = (new_start as i32, new_end as i32 - 1);
-        let clip_y = (0, sy as i32 - 1);
-
-        let spans = &self.spans;
-        let z_bits = &self.z_inflated_bits;
-        let counts = &mut self.inflated_counts;
-        let bits = &mut self.inflated_bits;
-        let inf_count = &mut self.inflated_count;
-        for pz in 0..sz {
-            let z_base = pz * plane;
-            for py in 0..sy {
-                let row = z_base + py * sx;
-                for_each_set_bit(z_bits, row + b_px_start, b_first, |p| {
-                    let lx = unwrap_sub(p - row, rx, sx);
-                    let ly = unwrap_sub(py, ry, sy);
-                    apply_xy_disk::<true>(
-                        spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly, pz, clip_x,
-                        clip_y,
-                    );
-                });
-                if b_second > 0 {
-                    for_each_set_bit(z_bits, row, b_second, |p| {
-                        let lx = unwrap_sub(p - row, rx, sx);
-                        let ly = unwrap_sub(py, ry, sy);
-                        apply_xy_disk::<true>(
-                            spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly, pz,
-                            clip_x, clip_y,
-                        );
-                    });
-                }
-            }
-        }
+        self.ring[0] = ((self.ring[0] as isize + dx as isize).rem_euclid(sx as isize)) as usize;
     }
 
     fn roll_axis_y(&mut self, dy: i32) {
@@ -2082,220 +2358,43 @@ impl LocalObstacleMap {
         let sy = self.sy;
         let sz = self.sz;
         let plane = self.plane_xy;
-        let rx = self.ring[0];
         let ry_old = self.ring[1];
         let (evict_start, evict_end) = if dy > 0 { (0, count) } else { (sy - count, sy) };
 
         for pz in 0..sz {
+            if self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
+                continue;
+            }
             let z_base = pz * plane;
             for ly in evict_start..evict_end {
                 let py = wrap_add(ry_old, ly, sy);
                 let row = z_base + py * sx;
-                self.evict_row_range(row, row, sx, py, pz);
+                self.evict_row_range(row, sx, pz);
             }
         }
-        self.flush_deferred_inflation();
         self.origin_cell[1] += dy;
-        let ry = ((ry_old as isize + dy as isize).rem_euclid(sy as isize)) as usize;
-        self.ring[1] = ry;
-
-        let (new_start, new_end) = if dy > 0 { (sy - count, sy) } else { (0, count) };
-        let py_start = wrap_add(ry, new_start, sy);
-        let y_first = count.min(sy - py_start);
-        let y_second = count - y_first;
-        if self.inflated_count > 0 {
-            for pz in 0..sz {
-                let z_base = pz * plane;
-                self.clear_inflated_range(z_base + py_start * sx, y_first * sx);
-                if y_second > 0 {
-                    self.clear_inflated_range(z_base, y_second * sx);
-                }
-            }
-        }
-
-        let r = self.inflate_xy_cells as usize;
-        if r == 0 || self.z_inflated_count == 0 {
-            return;
-        }
-        let (b_start, b_end) = if dy > 0 {
-            (new_start.saturating_sub(r), new_start)
-        } else {
-            (new_end, (new_end + r).min(sy))
-        };
-        let clip_x = (0, sx as i32 - 1);
-        let clip_y = (new_start as i32, new_end as i32 - 1);
-
-        let spans = &self.spans;
-        let z_bits = &self.z_inflated_bits;
-        let counts = &mut self.inflated_counts;
-        let bits = &mut self.inflated_bits;
-        let inf_count = &mut self.inflated_count;
-        for pz in 0..sz {
-            let z_base = pz * plane;
-            for ly in b_start..b_end {
-                let row = z_base + wrap_add(ry, ly, sy) * sx;
-                for_each_set_bit(z_bits, row, sx, |p| {
-                    let lx = unwrap_sub(p - row, rx, sx);
-                    apply_xy_disk::<true>(
-                        spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly, pz, clip_x,
-                        clip_y,
-                    );
-                });
-            }
-        }
+        self.ring[1] = ((ry_old as isize + dy as isize).rem_euclid(sy as isize)) as usize;
     }
 
     fn roll_axis_z(&mut self, dz: i32) {
         let count = dz.unsigned_abs() as usize;
-        let sx = self.sx;
-        let sy = self.sy;
         let sz = self.sz;
         let plane = self.plane_xy;
-        let rx = self.ring[0];
-        let ry = self.ring[1];
         let rz_old = self.ring[2];
         let (evict_start, evict_end) = if dz > 0 { (0, count) } else { (sz - count, sz) };
 
         for lz in evict_start..evict_end {
-            let slice_start = wrap_add(rz_old, lz, sz) * plane;
-            if self.occupied_count > 0 {
-                let end = slice_start + plane;
-                let first_wi = slice_start >> 6;
-                let last_wi = (end - 1) >> 6;
-                let start_mask = u64::MAX << (slice_start & 63);
-                let end_off = end & 63;
-                let end_mask = if end_off == 0 {
-                    u64::MAX
-                } else {
-                    (1u64 << end_off) - 1
-                };
-                let mut wi = first_wi;
-                loop {
-                    let mut mask = u64::MAX;
-                    if wi == first_wi {
-                        mask &= start_mask;
-                    }
-                    if wi == last_wi {
-                        mask &= end_mask;
-                    }
-                    let mut w = self.occupied_bits[wi] & mask;
-                    if w != 0 {
-                        self.occupied_bits[wi] &= !w;
-                        while w != 0 {
-                            let p = (wi << 6) + w.trailing_zeros() as usize;
-                            w &= w - 1;
-                            self.occupied_count -= 1;
-                            self.hit_bounds.remove(&(p as u32));
-                            let off = p - slice_start;
-                            let py = off / sx;
-                            let px = off - py * sx;
-                            let lx = unwrap_sub(px, rx, sx);
-                            let ly = unwrap_sub(py, ry, sy);
-                            self.queue_z_inflation(lx, ly, lz, -1);
-                        }
-                    }
-                    if wi == last_wi {
-                        break;
-                    }
-                    wi += 1;
-                }
-            }
-            if self.known_free_count > 0 {
-                let removed = clear_bit_range(&mut self.known_free_bits, slice_start, plane);
-                if removed > 0 {
-                    self.known_free_count -= removed;
-                    clear_bit_range(&mut self.saturated_free_bits, slice_start, plane);
-                }
-            }
-            self.log_odds[slice_start..slice_start + plane].fill(0);
-        }
-        self.flush_deferred_inflation();
-        self.origin_cell[2] += dz;
-        let rz = ((rz_old as isize + dz as isize).rem_euclid(sz as isize)) as usize;
-        self.ring[2] = rz;
-
-        // Unlike X/Y rolls, surviving occupied cells can leave stale z_inflated_*
-        // entries inside evicted Z slices, so clear both z_inflated_* and inflated_*.
-        let (new_start, new_end) = if dz > 0 { (sz - count, sz) } else { (0, count) };
-        for lz in new_start..new_end {
-            let slice_start = wrap_add(rz, lz, sz) * plane;
-            let z_rem = clear_bit_range(&mut self.z_inflated_bits, slice_start, plane);
-            if z_rem > 0 {
-                self.z_inflated_count -= z_rem;
-                self.z_inflated_counts.fill_range_zero(slice_start, plane);
-            }
-            self.clear_inflated_range(slice_start, plane);
-        }
-
-        if self.occupied_count == 0 {
-            return;
-        }
-        // Any surviving occupied cell whose vertical kernel [lz + dz_min, lz + dz_max]
-        // overlaps [new_start, new_end - 1] must inflate into the newly entered Z slab.
-        let (b_start, b_end) = if dz > 0 {
-            let lo = (new_start as i32 - self.dz_max).clamp(0, new_start as i32) as usize;
-            let hi = (new_end as i32 - 1 - self.dz_min + 1).clamp(0, new_start as i32) as usize;
-            (lo, hi)
-        } else {
-            let lo = (new_start as i32 - self.dz_max).clamp(new_end as i32, sz as i32) as usize;
-            let hi = (new_end as i32 - 1 - self.dz_min + 1).clamp(new_end as i32, sz as i32) as usize;
-            (lo, hi)
-        };
-        if b_start >= b_end {
-            return;
-        }
-        let clip_x = (0, sx as i32 - 1);
-        let clip_y = (0, sy as i32 - 1);
-        let dz_min = self.dz_min;
-        let dz_max = self.dz_max;
-
-        let occ_bits = &self.occupied_bits;
-        let spans = &self.spans;
-        let z_counts = &mut self.z_inflated_counts;
-        let z_bits = &mut self.z_inflated_bits;
-        let z_inf_count = &mut self.z_inflated_count;
-        let counts = &mut self.inflated_counts;
-        let bits = &mut self.inflated_bits;
-        let inf_count = &mut self.inflated_count;
-        for lz in b_start..b_end {
-            let z0 = (lz as i32 + dz_min).max(new_start as i32);
-            let z1 = (lz as i32 + dz_max).min(new_end as i32 - 1);
-            if z0 > z1 {
+            let pz = wrap_add(rz_old, lz, sz);
+            if self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
                 continue;
             }
-            let slice_start = wrap_add(rz, lz, sz) * plane;
-            for_each_set_bit(occ_bits, slice_start, plane, |p| {
-                let off = p - slice_start;
-                let py = off / sx;
-                let px = off - py * sx;
-                let lx = unwrap_sub(px, rx, sx);
-                let ly = unwrap_sub(py, ry, sy);
-                for nz in z0..=z1 {
-                    let pz_nz = wrap_add(rz, nz as usize, sz);
-                    let p_z = pz_nz * plane + off;
-                    let became_on = match &mut *z_counts {
-                        CountStorage::U8(zc) => {
-                            let prev = zc[p_z];
-                            zc[p_z] = prev.saturating_add(1);
-                            prev == 0
-                        }
-                        CountStorage::U16(zc) => {
-                            let prev = zc[p_z];
-                            zc[p_z] = prev.saturating_add(1);
-                            prev == 0
-                        }
-                    };
-                    if became_on {
-                        set_bit(z_bits, p_z);
-                        *z_inf_count += 1;
-                        apply_xy_disk::<true>(
-                            spans, sx, sy, plane, rx, ry, counts, bits, inf_count, lx, ly, pz_nz,
-                            clip_x, clip_y,
-                        );
-                    }
-                }
-            });
+            let slice_start = pz * plane;
+            self.evict_row_range(slice_start, plane, pz);
+            self.z_occ_counts[pz] = 0;
+            self.z_has_kf[pz] = false;
         }
+        self.origin_cell[2] += dz;
+        self.ring[2] = ((rz_old as isize + dz as isize).rem_euclid(sz as isize)) as usize;
     }
 
     pub fn update(&mut self, sensor_origin: [f64; 3], points_xyzh: &[f32]) -> LocalMapMeta {
@@ -2392,10 +2491,11 @@ impl LocalObstacleMap {
 
         let next_scan = self.scan_seq + 1;
         if next_scan - self.scan_epoch_base >= HIT_SCAN_REBASE_AT {
-            for cell in self.hit_bounds.values_mut() {
-                let off = cell.scan_off().saturating_sub(HIT_SCAN_REBASE_STEP as u32);
-                let mask = cell.free_mask();
-                cell.scan_and_mask = off | ((mask as u32) << HIT_FREE_SHIFT);
+            for m in &mut self.hit_bounds.meta {
+                let phys = hit_meta_phys(*m);
+                let off = hit_meta_scan_off(*m).saturating_sub(HIT_SCAN_REBASE_STEP as u32);
+                let mask = hit_meta_free_mask(*m);
+                *m = hit_meta_pack(phys, off | ((mask as u32) << HIT_FREE_SHIFT));
             }
             self.scan_epoch_base += HIT_SCAN_REBASE_STEP;
         }
@@ -2541,12 +2641,18 @@ impl LocalObstacleMap {
             flush_hit_bounds(&mut self.hit_bounds, prev_phys, prev_b, next_scan_off);
         }
 
-        if self.far_targets.len() > 1 {
+        let dedup_rays = self.ray_targets.len() + self.far_targets.len() > 1500
+            && sx <= 2048
+            && sy <= 2048
+            && sz <= 2048
+            && self.ray_targets.len() <= 262_140
+            && self.far_targets.len() <= 262_140;
+        if !dedup_rays && self.far_targets.len() > 1 {
             self.far_targets.sort_unstable_by_key(|t| t.p);
             self.far_targets.dedup_by_key(|t| t.p);
         }
 
-        // Phase 1: L2-hot bitset ray marking with branchless Q58 + span-accelerated 3D DDA.
+        // Phase 1: L2-hot bitset ray marking with branchless Q58 3D DDA.
         self.ray_z_dirty.fill(0);
         let traced_rays =
             if let Some((start_lx, start_ly, start_lz)) = self.world_to_logical(ox, oy, oz) {
@@ -2572,7 +2678,6 @@ impl LocalObstacleMap {
                 // On dense scans (>1500 rays), deduplicate clearing rays to one farthest
                 // endpoint per 2x2x2 coarse bucket while keeping 100% of 5 cm hit endpoints
                 // in `self.ray_targets` for `apply_hit_phys_deferred`.
-                let dedup_rays = self.ray_targets.len() + self.far_targets.len() > 1500;
                 let near_targets: &[RayTarget] = if dedup_rays {
                     dedup_rays_by_coarse_bucket(
                         ox,
@@ -2700,6 +2805,13 @@ impl LocalObstacleMap {
                         if newly_free != 0 {
                             self.known_free_bits[wi] = kf_w | newly_free;
                             self.known_free_count += newly_free.count_ones() as usize;
+                            if base < pz * plane && pz > 0 {
+                                self.z_has_kf[pz - 1] = true;
+                            }
+                            self.z_has_kf[pz] = true;
+                            if base + 64 > (pz + 1) * plane && pz + 1 < sz {
+                                self.z_has_kf[pz + 1] = true;
+                            }
                         }
                         let mut sat_set = 0u64;
                         if w == u64::MAX && base + 64 <= total_cells {
@@ -2755,12 +2867,13 @@ impl LocalObstacleMap {
             let rx_last = if rx == 0 { sx - 1 } else { rx - 1 };
             let ry_last = if ry == 0 { sy - 1 } else { ry - 1 };
             let rz_last = if rz == 0 { sz - 1 } else { rz - 1 };
-            for (&phys_u32, cell) in &mut self.hit_bounds {
-                let mut m = cell.free_mask();
-                if cell.scan_off() == next_scan_off || m == 0b0011_1111 {
+            for meta_slot in &mut self.hit_bounds.meta {
+                let mv = *meta_slot;
+                let mut m = hit_meta_free_mask(mv);
+                if hit_meta_scan_off(mv) == next_scan_off || m == 0b0011_1111 {
                     continue;
                 }
-                let p = phys_u32 as usize;
+                let p = hit_meta_phys(mv) as usize;
                 let (pz, rem) = div_plane.div_rem(p);
                 let z_cur_dirty = test_bit(ray_z_dirty, pz);
                 let z_dn_dirty =
@@ -2809,7 +2922,7 @@ impl LocalObstacleMap {
                         m |= 32;
                     }
                 }
-                cell.set_free_mask(m);
+                *meta_slot = (mv & !((0x3Fu64) << HIT_FREE_SHIFT)) | ((m as u64) << HIT_FREE_SHIFT);
             }
             let mut clear_prev = 0usize;
             for pz in 0..sz {
@@ -2825,9 +2938,9 @@ impl LocalObstacleMap {
 
         for i in 0..self.ray_targets.len() {
             let t = self.ray_targets[i];
-            self.apply_hit_phys_deferred(t.p as usize, t.lx as usize, t.ly as usize, t.lz as usize);
+            self.apply_hit_phys_deferred(t.p as usize, t.lz as usize);
         }
-        self.flush_deferred_inflation();
+        self.flush_inflation();
 
         self.scan_seq = next_scan;
         self.generation += 1;
@@ -3015,11 +3128,35 @@ impl LocalObstacleMap {
     }
 
     pub fn pack_inflated(&self, out: &mut [u8]) {
-        self.pack_bitset(&self.inflated_bits, out);
+        let out = &mut out[..self.bitmap_bytes];
+        if self.pack_cached {
+            out.copy_from_slice(&self.inflated_packed);
+        } else {
+            pack_all_rows_to_bytes(
+                &self.inflated_row_bits,
+                self.sx,
+                self.sy,
+                self.sz,
+                self.row_words,
+                out,
+            );
+        }
     }
 
     pub fn pack_measured(&self, out: &mut [u8]) {
-        self.pack_bitset(&self.occupied_bits, out);
+        let out = &mut out[..self.bitmap_bytes];
+        if self.pack_cached {
+            out.copy_from_slice(&self.measured_packed);
+        } else {
+            pack_all_rows_to_bytes(
+                &self.measured_row_bits,
+                self.sx,
+                self.sy,
+                self.sz,
+                self.row_words,
+                out,
+            );
+        }
     }
 
     pub fn pack_known_free(&self, out: &mut [u8]) {
@@ -3033,11 +3170,10 @@ impl LocalObstacleMap {
             return None;
         }
         let mut samples = Vec::with_capacity(self.hit_bounds.len());
-        for (&phys, cell) in &self.hit_bounds {
-            if !test_bit(&self.occupied_bits, phys as usize) {
+        for (&mv, b) in self.hit_bounds.meta.iter().zip(self.hit_bounds.bounds.iter()) {
+            if !test_bit(&self.occupied_bits, hit_meta_phys(mv) as usize) {
                 continue;
             }
-            let b = &cell.bounds;
             let min_x = b[0] as f64;
             let min_y = b[1] as f64;
             let min_z = b[2] as f64;
@@ -3150,6 +3286,25 @@ impl LocalObstacleMap {
         if drop_z0 > drop_z1 || bar_z < 0 || bar_z >= sz as i32 {
             return 0;
         }
+        // Fast exact early-exit for live mode on flat floors: when no sub-ground Z slice has
+        // any measured occupancy or qualifying known-free rays, zero negative obstacles exist.
+        if known_free.is_none() {
+            let ground_drop_z = ground_z - 0.30;
+            let rz = self.ring[2];
+            let mut any_sub_evidence = false;
+            for lz in drop_z0..=drop_z1 {
+                let pz = wrap_add(rz, lz, sz);
+                if self.measured_slice_nonempty[lz]
+                    || (self.z_has_kf[pz] && (min_z + (lz as f64 + 0.5) * res) <= ground_drop_z)
+                {
+                    any_sub_evidence = true;
+                    break;
+                }
+            }
+            if !any_sub_evidence {
+                return 0;
+            }
+        }
 
         // Restrict scan and 3x3 floor dilation to the 3.0 m braking/local horizon
         // around robot_xy (+1 cell halo for 3x3 dilation).
@@ -3182,8 +3337,12 @@ impl LocalObstacleMap {
         let floor_z = &mut self.neg_floor_z[..bplane];
         floor_z.fill(i16::MIN);
 
-        // Pass 1: sparse byte-skipping scan of highest measured ground-band Z per column.
+        // Pass 1: word-accelerated scan of highest measured ground-band Z per column.
+        let live_mode = known_free.is_none();
         for lz in drop_z0..=sup_z1 {
+            if live_mode && !self.measured_slice_nonempty[lz] {
+                continue;
+            }
             let z_val = lz as i16;
             let z_off = lz * plane;
             for ly in by0..=by1 {
@@ -3193,26 +3352,43 @@ impl LocalObstacleMap {
                 let last_bit = row_lin + bx1;
                 let first_byte = first_bit >> 3;
                 let last_byte = last_bit >> 3;
-                for byte_i in first_byte..=last_byte {
-                    let mut b = measured_out[byte_i];
-                    if b == 0 {
+                let mut byte_i = first_byte;
+                while byte_i <= last_byte {
+                    if byte_i > first_byte && byte_i + 8 <= last_byte {
+                        let w = u64::from_le_bytes(
+                            measured_out[byte_i..byte_i + 8].try_into().unwrap(),
+                        );
+                        if w != 0 {
+                            let mut rem = w;
+                            while rem != 0 {
+                                let tz = rem.trailing_zeros() as usize;
+                                rem &= rem - 1;
+                                let lx = (byte_i << 3) + tz - row_lin;
+                                floor_z[sub_row + (lx - bx0)] = z_val;
+                            }
+                        }
+                        byte_i += 8;
                         continue;
                     }
-                    if byte_i == first_byte {
-                        b &= 0xFFu8 << (first_bit & 7);
-                    }
-                    if byte_i == last_byte {
-                        let end_off = last_bit & 7;
-                        if end_off < 7 {
-                            b &= (1u8 << (end_off + 1)) - 1;
+                    let mut b = measured_out[byte_i];
+                    if b != 0 {
+                        if byte_i == first_byte {
+                            b &= 0xFFu8 << (first_bit & 7);
+                        }
+                        if byte_i == last_byte {
+                            let end_off = last_bit & 7;
+                            if end_off < 7 {
+                                b &= (1u8 << (end_off + 1)) - 1;
+                            }
+                        }
+                        while b != 0 {
+                            let tz = b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            let lx = (byte_i << 3) + tz - row_lin;
+                            floor_z[sub_row + (lx - bx0)] = z_val;
                         }
                     }
-                    while b != 0 {
-                        let tz = b.trailing_zeros() as usize;
-                        b &= b - 1;
-                        let lx = (byte_i << 3) + tz - row_lin;
-                        floor_z[sub_row + (lx - bx0)] = z_val;
-                    }
+                    byte_i += 1;
                 }
             }
         }
@@ -3283,6 +3459,52 @@ impl LocalObstacleMap {
         }
         let dilated_z = &self.neg_dilated_z[..bplane];
 
+        // Pre-Pass 3: build 2D candidate mask of unsupported columns inside [MIN, MAX] range.
+        // On continuous flat floors (< 3 candidates), skip all sub-ground Z slices immediately.
+        let cand_rw = (bw + 63) / 64;
+        let cand_words = bh * cand_rw;
+        if self.neg_cand_bits.len() < cand_words {
+            self.neg_cand_bits.resize(cand_words, 0);
+        }
+        let cand_bits = &mut self.neg_cand_bits[..cand_words];
+        cand_bits.fill(0);
+        let mut cand_count = 0usize;
+        let flat_support_z = ground_z - 0.25;
+        for r in 0..bh {
+            let cy = min_y + ((by0 + r) as f64 + 0.5) * res;
+            let dy = cy - robot_xy[1];
+            if dy.abs() > MAX_NEG_RANGE_M {
+                continue;
+            }
+            let dy_sq = dy * dy;
+            let row = r * bw;
+            let cw_row = r * cand_rw;
+            for c in 0..bw {
+                let cx = min_x + ((bx0 + c) as f64 + 0.5) * res;
+                let dx = cx - robot_xy[0];
+                let d2 = dx * dx + dy_sq;
+                if !(MIN_NEG_RANGE_SQ..=MAX_NEG_RANGE_SQ).contains(&d2) {
+                    continue;
+                }
+                let dz_i = dilated_z[row + c];
+                if dz_i != i16::MIN {
+                    let support_min_z = if has_near_floor {
+                        flat_support_z
+                    } else {
+                        flat_support_z - 0.28 * (d2.sqrt() - 0.5).max(0.0)
+                    };
+                    if (min_z + (dz_i as f64 + 0.5) * res) >= support_min_z {
+                        continue;
+                    }
+                }
+                cand_bits[cw_row + (c >> 6)] |= 1u64 << (c & 63);
+                cand_count += 1;
+            }
+        }
+        if cand_count < 3 {
+            return 0;
+        }
+
         // Pass 3: sparse scan for sub-ground drop-off evidence (0 = unchecked,
         // 1 = raw drop, 2 = suppressed continuous descending stair/steep ramp).
         let raw_drop = &mut self.neg_raw[..bplane];
@@ -3295,70 +3517,62 @@ impl LocalObstacleMap {
         let kf_bits = &self.known_free_bits;
         let px0 = wrap_add(rx, bx0, sx);
         let first_run = bw.min(sx - px0);
-        let second_run = bw - first_run;
 
-        for lz in drop_z0..=drop_z1 {
+        'z_drop: for lz in drop_z0..=drop_z1 {
             let z_center = min_z + (lz as f64 + 0.5) * res;
             let free_ok = z_center <= ground_drop_z;
+            let pz = wrap_add(rz, lz, sz);
+            if live_mode && !self.measured_slice_nonempty[lz] && (!free_ok || !self.z_has_kf[pz]) {
+                continue;
+            }
             let z_off = lz * plane;
-            let pz_base = wrap_add(rz, lz, sz) * plane;
+            let pz_base = pz * plane;
             for ly in by0..=by1 {
-                let cy = min_y + (ly as f64 + 0.5) * res;
-                let dy = cy - robot_xy[1];
-                if dy.abs() > MAX_NEG_RANGE_M {
+                let r = ly - by0;
+                let cw_row = r * cand_rw;
+                if cand_bits[cw_row..cw_row + cand_rw].iter().all(|&w| w == 0) {
                     continue;
                 }
+                let cy = min_y + (ly as f64 + 0.5) * res;
+                let dy = cy - robot_xy[1];
                 let dy_sq = dy * dy;
                 let row_lin = z_off + ly * sx;
-                let sub_row = (ly - by0) * bw;
+                let sub_row = r * bw;
                 let first_bit = row_lin + bx0;
                 let last_bit = row_lin + bx1;
                 let first_byte = first_bit >> 3;
                 let last_byte = last_bit >> 3;
 
-                let mut eval_cell = |lx: usize, sub_xy: usize, is_free: bool, is_occ: bool| {
+                let mut eval_cell = |c: usize, is_free: bool, is_occ: bool| -> bool {
+                    let sub_xy = sub_row + c;
                     if raw_drop[sub_xy] != 0 {
-                        return;
+                        return false;
                     }
+                    let lx = bx0 + c;
                     let cx = min_x + (lx as f64 + 0.5) * res;
                     let dx = cx - robot_xy[0];
-                    let dist_sq = dx * dx + dy_sq;
-                    if !(MIN_NEG_RANGE_SQ..=MAX_NEG_RANGE_SQ).contains(&dist_sq) {
-                        return;
-                    }
-                    let dist = dist_sq.sqrt();
-                    // When the sensor observes near-field deck floor (`has_near_floor`), use a
-                    // flat drop threshold so 0.5 m pits are caught across the full 3 m horizon
-                    // (continuous downhill stairs/ramps are cleared by `walkable_descent_support_z`).
-                    // With a level-mounted LiDAR blind zone (`!has_near_floor`), retain the ~15 deg
-                    // ramp cone so unmeasured intermediate downhill steps do not emit false cliffs.
-                    let support_min_z = if has_near_floor {
-                        ground_z - 0.25
-                    } else {
-                        ground_z - 0.25 - 0.28 * (dist - 0.5).max(0.0)
-                    };
-                    let dz_i = dilated_z[sub_xy];
-                    if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= support_min_z {
-                        return;
-                    }
+                    let dist = (dx * dx + dy_sq).sqrt();
                     let drop_thresh_z = if has_near_floor {
                         ground_z - 0.28
                     } else {
-                        support_min_z
+                        flat_support_z - 0.28 * (dist - 0.5).max(0.0)
                     };
                     if z_center < drop_thresh_z && ((is_free && free_ok) || is_occ) {
+                        let dz_i = dilated_z[sub_xy];
                         if let Some(support_z) = walkable_descent_support_z(
                             dilated_z, bx0, by0, bw, bh, min_x, min_y, min_z, res, robot_xy,
                             ground_z, cx, cy, dist,
                         ) {
                             if dz_i != i16::MIN || z_center >= support_z - 0.15 {
                                 raw_drop[sub_xy] = 2;
-                                return;
+                                return true;
                             }
                         }
                         raw_drop[sub_xy] = 1;
                         raw_count += 1;
+                        return true;
                     }
+                    false
                 };
 
                 if let Some(kf) = known_free {
@@ -3381,47 +3595,87 @@ impl LocalObstacleMap {
                         while m != 0 {
                             let tz = m.trailing_zeros() as usize;
                             m &= m - 1;
-                            let lx = (byte_i << 3) + tz - row_lin;
+                            let c = (byte_i << 3) + tz - row_lin - bx0;
+                            let w_idx = cw_row + (c >> 6);
+                            let cbit = 1u64 << (c & 63);
+                            if (cand_bits[w_idx] & cbit) == 0 {
+                                continue;
+                            }
                             let bit = 1u8 << tz;
-                            eval_cell(lx, sub_row + (lx - bx0), (fb & bit) != 0, (ob & bit) != 0);
+                            if eval_cell(c, (fb & bit) != 0, (ob & bit) != 0) {
+                                cand_bits[w_idx] &= !cbit;
+                                cand_count -= 1;
+                            }
                         }
                     }
                 } else {
                     if free_ok {
                         let p_row = pz_base + wrap_add(ry, ly, sy) * sx;
-                        let p_start1 = p_row + px0;
-                        for_each_set_bit(kf_bits, p_start1, first_run, |p| {
-                            let off = p - p_start1;
-                            eval_cell(bx0 + off, sub_row + off, true, false);
-                        });
-                        if second_run > 0 {
-                            for_each_set_bit(kf_bits, p_row, second_run, |p| {
-                                let off = first_run + (p - p_row);
-                                eval_cell(bx0 + off, sub_row + off, true, false);
-                            });
-                        }
-                    }
-                    for byte_i in first_byte..=last_byte {
-                        let mut ob = measured_out[byte_i];
-                        if ob == 0 {
-                            continue;
-                        }
-                        if byte_i == first_byte {
-                            ob &= 0xFFu8 << (first_bit & 7);
-                        }
-                        if byte_i == last_byte {
-                            let end_off = last_bit & 7;
-                            if end_off < 7 {
-                                ob &= (1u8 << (end_off + 1)) - 1;
+                        for wk in 0..cand_rw {
+                            let cw = cand_bits[cw_row + wk];
+                            if cw == 0 {
+                                continue;
+                            }
+                            let c0 = wk << 6;
+                            let kf_w = if c0 + 64 <= first_run {
+                                read_u64_shrd(kf_bits, p_row + px0 + c0)
+                            } else if c0 >= first_run {
+                                read_u64_shrd(kf_bits, p_row + (c0 - first_run))
+                            } else {
+                                let n1 = first_run - c0;
+                                let m1 = (1u64 << n1) - 1;
+                                (read_u64_shrd(kf_bits, p_row + px0 + c0) & m1)
+                                    | (read_u64_shrd(kf_bits, p_row) << n1)
+                            };
+                            let mut hit = kf_w & cw;
+                            let mut cleared = 0u64;
+                            while hit != 0 {
+                                let tz = hit.trailing_zeros() as usize;
+                                hit &= hit - 1;
+                                if eval_cell(c0 + tz, true, false) {
+                                    cleared |= 1u64 << tz;
+                                }
+                            }
+                            if cleared != 0 {
+                                cand_bits[cw_row + wk] &= !cleared;
+                                cand_count -= cleared.count_ones() as usize;
                             }
                         }
-                        while ob != 0 {
-                            let tz = ob.trailing_zeros() as usize;
-                            ob &= ob - 1;
-                            let lx = (byte_i << 3) + tz - row_lin;
-                            eval_cell(lx, sub_row + (lx - bx0), false, true);
+                    }
+                    if cand_bits[cw_row..cw_row + cand_rw].iter().any(|&w| w != 0) {
+                        for byte_i in first_byte..=last_byte {
+                            let mut ob = measured_out[byte_i];
+                            if ob == 0 {
+                                continue;
+                            }
+                            if byte_i == first_byte {
+                                ob &= 0xFFu8 << (first_bit & 7);
+                            }
+                            if byte_i == last_byte {
+                                let end_off = last_bit & 7;
+                                if end_off < 7 {
+                                    ob &= (1u8 << (end_off + 1)) - 1;
+                                }
+                            }
+                            while ob != 0 {
+                                let tz = ob.trailing_zeros() as usize;
+                                ob &= ob - 1;
+                                let c = (byte_i << 3) + tz - row_lin - bx0;
+                                let w_idx = cw_row + (c >> 6);
+                                let cbit = 1u64 << (c & 63);
+                                if (cand_bits[w_idx] & cbit) == 0 {
+                                    continue;
+                                }
+                                if eval_cell(c, false, true) {
+                                    cand_bits[w_idx] &= !cbit;
+                                    cand_count -= 1;
+                                }
+                            }
                         }
                     }
+                }
+                if cand_count == 0 {
+                    break 'z_drop;
                 }
             }
         }
@@ -3655,13 +3909,13 @@ impl LocalObstacleMap {
         let x_wrap = sx - 1;
         let mut to_clear: Vec<(usize, usize, usize, usize)> = Vec::new();
 
-        for (&phys_u32, cell) in &self.hit_bounds {
-            let m = cell.free_mask();
-            let last_scan = self.scan_epoch_base + (cell.scan_off() as u64);
+        for &mv in &self.hit_bounds.meta {
+            let m = hit_meta_free_mask(mv);
+            let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
             if m.count_ones() < 2 || self.scan_seq.saturating_sub(last_scan) < min_age_scans {
                 continue;
             }
-            let p = phys_u32 as usize;
+            let p = hit_meta_phys(mv) as usize;
             if !test_bit(&self.occupied_bits, p) {
                 continue;
             }
@@ -3714,17 +3968,19 @@ impl LocalObstacleMap {
         if to_clear.is_empty() {
             return 0;
         }
-        for &(lx, ly, lz, p) in &to_clear {
+        for &(_lx, _ly, lz, p) in &to_clear {
             if test_bit(&self.occupied_bits, p) {
                 clear_bit(&mut self.occupied_bits, p);
                 self.occupied_count -= 1;
-                self.hit_bounds.remove(&(p as u32));
-                self.queue_z_inflation(lx, ly, lz, -1);
+                let pz = wrap_add(self.ring[2], lz, self.sz);
+                self.z_occ_counts[pz] -= 1;
+                self.hit_bounds.remove(p as u32);
+                set_bit(&mut self.occ_z_dirty, lz);
             }
             // Return pruned cells to unknown instead of known-free so pruning cannot cascade.
             self.log_odds[p] = 0;
         }
-        self.flush_deferred_inflation();
+        self.flush_inflation();
         self.generation = self.generation.wrapping_add(1);
         to_clear.len()
     }
@@ -3898,7 +4154,6 @@ impl LocalObstacleMap {
         let sx = self.sx;
         let sy = self.sy;
         let sz = self.sz;
-        let plane = self.plane_xy;
         struct LiveCol {
             obs_cnt: u32,
             obs_min_z: f64,
@@ -3913,22 +4168,19 @@ impl LocalObstacleMap {
         // Exclude unrefreshed transient trails from global pre-blocking while keeping them in
         // LocalObstacleMap for local collision avoidance.
         const MAX_LIVE_OBS_AGE_SCANS: u64 = 30;
-        for (&phys_u32, cell) in &self.hit_bounds {
-            let p = phys_u32 as usize;
+        for &mv in &self.hit_bounds.meta {
+            let p = hit_meta_phys(mv) as usize;
             if !test_bit(&self.occupied_bits, p) {
                 continue;
             }
-            let last_scan = self.scan_epoch_base + (cell.scan_off() as u64);
+            let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
             if self.scan_seq.saturating_sub(last_scan) > MAX_LIVE_OBS_AGE_SCANS {
                 continue;
             }
-            let pz = p / plane;
-            let rem = p - pz * plane;
-            let py = rem / sx;
-            let px = rem - py * sx;
-            let lx = (px + sx - self.ring[0]) % sx;
-            let ly = (py + sy - self.ring[1]) % sy;
-            let lz = (pz + sz - self.ring[2]) % sz;
+            let (px, py, pz) = self.phys_to_coords(p);
+            let lx = unwrap_sub(px, self.ring[0], sx);
+            let ly = unwrap_sub(py, self.ring[1], sy);
+            let lz = unwrap_sub(pz, self.ring[2], sz);
             let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
             let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
             let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
@@ -4011,9 +4263,15 @@ impl LocalObstacleMap {
             .collect()
     }
 
+    #[inline(always)]
+    fn logical_inflated_bit(&self, lx: usize, ly: usize, lz: usize) -> bool {
+        let off = lz * self.plane_words_padded + ly * self.row_words + (lx >> 6);
+        (self.inflated_row_bits[off] & (1u64 << (lx & 63))) != 0
+    }
+
     pub fn is_inflated_at(&self, x: f64, y: f64, z: f64) -> bool {
         self.world_to_logical(x, y, z)
-            .map(|(lx, ly, lz)| test_bit(&self.inflated_bits, self.phys_index(lx, ly, lz)))
+            .map(|(lx, ly, lz)| self.logical_inflated_bit(lx, ly, lz))
             .unwrap_or(false)
     }
 
@@ -4053,23 +4311,26 @@ mod tests {
 
     fn verify_exact_inflation_invariant(map: &LocalObstacleMap) {
         let total = map.sx * map.sy * map.sz;
-        let mut expected_z = vec![0u16; total];
-        let mut expected_xy = vec![0u16; total];
-        let mut expected_3d = vec![0u16; total];
+        let mut expected_3d = vec![false; total];
         let mut occ_cells = 0usize;
+        let mut expected_z_occ = vec![0u32; map.sz];
         for lz in 0..map.sz {
+            let pz = wrap_add(map.ring[2], lz, map.sz);
             for ly in 0..map.sy {
                 for lx in 0..map.sx {
-                    if !test_bit(&map.occupied_bits, map.phys_index(lx, ly, lz)) {
+                    let is_occ = test_bit(&map.occupied_bits, map.phys_index(lx, ly, lz));
+                    let row_bit = (map.measured_row_bits
+                        [lz * map.plane_words_padded + ly * map.row_words + (lx >> 6)]
+                        & (1u64 << (lx & 63)))
+                        != 0;
+                    assert_eq!(row_bit, is_occ, "measured_row_bits mismatch at ({lx},{ly},{lz})");
+                    if !is_occ {
                         continue;
                     }
                     occ_cells += 1;
+                    expected_z_occ[pz] += 1;
                     let z0 = (lz as i32 + map.dz_min).max(0);
                     let z1 = (lz as i32 + map.dz_max).min(map.sz as i32 - 1);
-                    for nz in z0..=z1 {
-                        let p_z = map.phys_index(lx, ly, nz as usize);
-                        expected_z[p_z] += 1;
-                    }
                     for span in &map.spans {
                         let ny = ly as i32 + span.dy;
                         if ny < 0 || ny >= map.sy as i32 {
@@ -4079,8 +4340,8 @@ mod tests {
                         let x1 = (lx as i32 + span.x_max).min(map.sx as i32 - 1);
                         for nz in z0..=z1 {
                             for nx in x0..=x1 {
-                                let p = map.phys_index(nx as usize, ny as usize, nz as usize);
-                                expected_3d[p] += 1;
+                                let lin = map.logical_index(nx as usize, ny as usize, nz as usize);
+                                expected_3d[lin] = true;
                             }
                         }
                     }
@@ -4088,49 +4349,25 @@ mod tests {
             }
         }
         assert_eq!(occ_cells, map.occupied_count);
-        let mut exp_z_inf = 0usize;
+        assert_eq!(expected_z_occ, map.z_occ_counts);
+        let mut exp_inf = 0usize;
         for lz in 0..map.sz {
+            let mut slice_inf = 0u32;
             for ly in 0..map.sy {
                 for lx in 0..map.sx {
-                    let p_z = map.phys_index(lx, ly, lz);
+                    let lin = map.logical_index(lx, ly, lz);
+                    let bit = map.logical_inflated_bit(lx, ly, lz);
                     assert_eq!(
-                        map.z_inflated_counts.get(p_z), expected_z[p_z],
-                        "z_inflated_counts mismatch at ({lx},{ly},{lz}) phys={p_z}"
+                        bit, expected_3d[lin],
+                        "3D inflation bit mismatch at ({lx},{ly},{lz})"
                     );
-                    assert_eq!(
-                        test_bit(&map.z_inflated_bits, p_z),
-                        expected_z[p_z] > 0,
-                        "z_inflated_bits mismatch at ({lx},{ly},{lz}) phys={p_z}"
-                    );
-                    if expected_z[p_z] == 0 {
-                        continue;
-                    }
-                    exp_z_inf += 1;
-                    for span in &map.spans {
-                        let ny = ly as i32 + span.dy;
-                        if ny < 0 || ny >= map.sy as i32 {
-                            continue;
-                        }
-                        let x0 = (lx as i32 + span.x_min).max(0);
-                        let x1 = (lx as i32 + span.x_max).min(map.sx as i32 - 1);
-                        for nx in x0..=x1 {
-                            let p = map.phys_index(nx as usize, ny as usize, lz);
-                            expected_xy[p] += 1;
-                        }
+                    if bit {
+                        exp_inf += 1;
+                        slice_inf += 1;
                     }
                 }
             }
-        }
-        assert_eq!(exp_z_inf, map.z_inflated_count);
-        let mut exp_inf = 0usize;
-        for p in 0..total {
-            assert_eq!(map.inflated_counts.get(p), expected_xy[p], "xy count mismatch at phys={p}");
-            let bit = test_bit(&map.inflated_bits, p);
-            assert_eq!(bit, expected_xy[p] > 0, "xy bit mismatch at phys={p}");
-            assert_eq!(bit, expected_3d[p] > 0, "3D equivalence bit mismatch at phys={p}");
-            if bit {
-                exp_inf += 1;
-            }
+            assert_eq!(slice_inf, map.z_inf_counts[lz], "z_inf_counts mismatch at lz={lz}");
         }
         assert_eq!(exp_inf, map.inflated_count);
     }
@@ -4340,8 +4577,8 @@ mod tests {
                 for lx in 0..map.sx {
                     let lin = map.logical_index(lx, ly, lz);
                     let packed_bit = (packed[lin >> 3] & (1u8 << (lin & 7))) != 0;
-                    let phys_bit = test_bit(&map.inflated_bits, map.phys_index(lx, ly, lz));
-                    assert_eq!(packed_bit, phys_bit, "pack mismatch at ({lx},{ly},{lz})");
+                    let log_bit = map.logical_inflated_bit(lx, ly, lz);
+                    assert_eq!(packed_bit, log_bit, "pack mismatch at ({lx},{ly},{lz})");
                     let wx = meta.min_xyz[0] + (lx as f64 + 0.5) * meta.resolution_m;
                     let wy = meta.min_xyz[1] + (ly as f64 + 0.5) * meta.resolution_m;
                     let wz = meta.min_xyz[2] + (lz as f64 + 0.5) * meta.resolution_m;
@@ -4671,7 +4908,7 @@ mod tests {
             verify_exact_inflation_invariant(&map);
         }
 
-        // Verify u16 z_inflated_counts never overflows when Z kernel height > 255.
+        // Verify tall Z kernels (> 255 slices) stay exact and clear cleanly to zero.
         let tall_cfg = LocalMapConfig {
             resolution_m: 0.10,
             size_x: 8,
@@ -4692,11 +4929,9 @@ mod tests {
         tall.update([0.05, 0.05, 0.05], &col);
         verify_exact_inflation_invariant(&tall);
         let (mid_lx, mid_ly, _) = tall.world_to_logical(0.25, 0.05, 0.05).unwrap();
-        let p_mid = tall.phys_index(mid_lx, mid_ly, 135);
         assert!(
-            tall.z_inflated_counts.get(p_mid) > 255,
-            "z_inflated_counts={} must exceed u8::MAX cleanly",
-            tall.z_inflated_counts.get(p_mid)
+            tall.logical_inflated_bit(mid_lx, mid_ly, 135),
+            "mid-column slice must be inflated cleanly across 265-cell Z kernel"
         );
         tall.clear_occupied_box([0.20, 0.0, -14.0], [0.30, 0.10, 14.0]);
         verify_exact_inflation_invariant(&tall);
@@ -4724,7 +4959,7 @@ mod tests {
                         let bit = 1u8 << (lin & 7);
                         assert_eq!(
                             (inf[lin >> 3] & bit) != 0,
-                            test_bit(&map.inflated_bits, p),
+                            map.logical_inflated_bit(lx, ly, lz),
                             "inf mismatch at ({lx},{ly},{lz}) ring={:?}",
                             map.ring
                         );
@@ -5743,6 +5978,40 @@ mod tests {
         assert!(
             confirmed > 8,
             "0.55 m pit must still be detected at 10 cm resolution, got {confirmed}"
+        );
+    }
+
+    // Level-LiDAR downhill staircase at 10 cm resolution must also stay free of false cliffs.
+    #[test]
+    fn neg_overlay_level_lidar_stairs_10cm_grid() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.10,
+            size_x: 80,
+            size_y: 60,
+            size_z: 40,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        for ix in 22..=28 {
+            for iy in -6..=6 {
+                push_pt(&mut cloud, ix as f64 * 0.10, iy as f64 * 0.10, 0.36);
+            }
+        }
+        let meta = map.update([0.0, 0.0, 1.32], &cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        let confirmed = map.overlay_negative_obstacles_live(0.72, [0.0, 0.0], &mut inf, &mut meas);
+        assert_eq!(
+            confirmed, 0,
+            "gentle downhill landing behind blind zone at 10 cm must not trigger false cliff"
         );
     }
 }

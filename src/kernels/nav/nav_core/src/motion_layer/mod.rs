@@ -420,6 +420,8 @@ pub struct MotionLayer {
     current_hit_overflow: Vec<VoxelKey>,
     ray_scratch: Vec<[f64; 4]>,
     hit_dilated_grid: LocalBitGrid3D,
+    hit_raw_words: Vec<u64>,
+    hit_tmp_plane: Vec<u64>,
     free_seen_grid: LocalBitGrid3D,
     free_keys_scratch: Vec<VoxelKey>,
     current_dynamic_keys: FlatVoxelSet,
@@ -465,6 +467,8 @@ impl MotionLayer {
             current_hit_overflow: Vec::new(),
             ray_scratch: Vec::new(),
             hit_dilated_grid: LocalBitGrid3D::default(),
+            hit_raw_words: Vec::new(),
+            hit_tmp_plane: Vec::new(),
             free_seen_grid: LocalBitGrid3D::default(),
             free_keys_scratch: Vec::new(),
             current_dynamic_keys: FlatVoxelSet::default(),
@@ -960,48 +964,21 @@ impl MotionLayer {
 
                 let row_words = self.hit_dilated_grid.row_words;
                 let sy_u = self.hit_dilated_grid.sy as usize;
+                let sz_u = self.hit_dilated_grid.sz as usize;
                 let plane_words = row_words * sy_u;
-                let stamp_hit = |words: &mut [u64], hk: VoxelKey| {
-                    if hk.x > win_x0
-                        && hk.x < win_x1
-                        && hk.y > win_y0
-                        && hk.y < win_y1
-                        && hk.z > win_z0
-                        && hk.z < win_z1
-                    {
-                        let bx0 = (hk.x - 1 - win_x0) as usize;
-                        let wx = bx0 >> 6;
-                        let bo = (bx0 & 63) as u32;
-                        let m0 = 0b111u64 << bo;
-                        let base = ((hk.z - 1 - win_z0) as usize) * plane_words
-                            + ((hk.y - 1 - win_y0) as usize) * row_words
-                            + wx;
-                        if bo <= 61 {
-                            let b0 = base;
-                            let b1 = base + plane_words;
-                            let b2 = b1 + plane_words;
-                            words[b0] |= m0;
-                            words[b0 + row_words] |= m0;
-                            words[b0 + 2 * row_words] |= m0;
-                            words[b1] |= m0;
-                            words[b1 + row_words] |= m0;
-                            words[b1 + 2 * row_words] |= m0;
-                            words[b2] |= m0;
-                            words[b2 + row_words] |= m0;
-                            words[b2 + 2 * row_words] |= m0;
-                        } else {
-                            let m1 = 0b111u64 >> (64 - bo);
-                            for dz in 0..3 {
-                                let z_w = base + dz * plane_words;
-                                for dy in 0..3 {
-                                    let w = z_w + dy * row_words;
-                                    words[w] |= m0;
-                                    words[w + 1] |= m1;
-                                }
-                            }
-                        }
-                        return;
-                    }
+                let total_words = plane_words * sz_u;
+                if self.hit_raw_words.len() < total_words {
+                    self.hit_raw_words.resize(total_words, 0);
+                }
+                let raw_words = &mut self.hit_raw_words[..total_words];
+                raw_words.fill(0);
+                if self.hit_tmp_plane.len() < plane_words {
+                    self.hit_tmp_plane.resize(plane_words, 0);
+                }
+                let mut z_has_raw = [0u64; 2];
+                debug_assert!(sz_u <= 128);
+
+                let stamp_halo = |words: &mut [u64], hk: VoxelKey| {
                     let dx0 = (win_x0 as i64).max((hk.x as i64) - 1);
                     let dx1 = (win_x1 as i64).min((hk.x as i64) + 1);
                     if dx0 > dx1 {
@@ -1037,11 +1014,99 @@ impl MotionLayer {
                 };
 
                 let dilated_words = self.hit_dilated_grid.words.as_mut_slice();
+                let sx_u64 = self.hit_dilated_grid.sx as u64;
+                let sy_u64 = sy_u as u64;
+                let sz_u64 = sz_u as u64;
                 for &packed in &self.current_hit_packed {
-                    stamp_hit(dilated_words, unpack_key(packed));
+                    let hk = unpack_key(packed);
+                    let lx = (hk.x as i64 - win_x0 as i64) as u64;
+                    let ly = (hk.y as i64 - win_y0 as i64) as u64;
+                    let lz = (hk.z as i64 - win_z0 as i64) as u64;
+                    if lx < sx_u64 && ly < sy_u64 && lz < sz_u64 {
+                        let lxu = lx as usize;
+                        let lzu = lz as usize;
+                        raw_words[lzu * plane_words + (ly as usize) * row_words + (lxu >> 6)] |=
+                            1u64 << (lxu & 63);
+                        z_has_raw[lzu >> 6] |= 1u64 << (lzu & 63);
+                    } else {
+                        stamp_halo(dilated_words, hk);
+                    }
                 }
-                for &overflow_key in &self.current_hit_overflow {
-                    stamp_hit(dilated_words, overflow_key);
+                for &hk in &self.current_hit_overflow {
+                    let lx = (hk.x as i64 - win_x0 as i64) as u64;
+                    let ly = (hk.y as i64 - win_y0 as i64) as u64;
+                    let lz = (hk.z as i64 - win_z0 as i64) as u64;
+                    if lx < sx_u64 && ly < sy_u64 && lz < sz_u64 {
+                        let lxu = lx as usize;
+                        let lzu = lz as usize;
+                        raw_words[lzu * plane_words + (ly as usize) * row_words + (lxu >> 6)] |=
+                            1u64 << (lxu & 63);
+                        z_has_raw[lzu >> 6] |= 1u64 << (lzu & 63);
+                    } else {
+                        stamp_halo(dilated_words, hk);
+                    }
+                }
+
+                // Word-level SWAR 3x3x3 dilation over non-empty Z slices (~9x fewer RMWs).
+                let tmp_plane = &mut self.hit_tmp_plane[..plane_words];
+                for z_wi in 0..2 {
+                    let mut zm = z_has_raw[z_wi];
+                    while zm != 0 {
+                        let lz = (z_wi << 6) + zm.trailing_zeros() as usize;
+                        zm &= zm - 1;
+                        let src_slice = &raw_words[lz * plane_words..(lz + 1) * plane_words];
+                        if row_words == 2 {
+                            for ly in 0..sy_u {
+                                let r = ly * 2;
+                                let a0 = src_slice[r];
+                                let a1 = src_slice[r + 1];
+                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (a1 << 63);
+                                tmp_plane[r + 1] = a1 | (a1 << 1) | (a0 >> 63) | (a1 >> 1);
+                            }
+                        } else if row_words == 1 {
+                            for ly in 0..sy_u {
+                                let a0 = src_slice[ly];
+                                tmp_plane[ly] = a0 | (a0 << 1) | (a0 >> 1);
+                            }
+                        } else {
+                            for ly in 0..sy_u {
+                                let r = ly * row_words;
+                                let a0 = src_slice[r];
+                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (src_slice[r + 1] << 63);
+                                for k in 1..row_words - 1 {
+                                    let a = src_slice[r + k];
+                                    tmp_plane[r + k] = a
+                                        | (a << 1)
+                                        | (src_slice[r + k - 1] >> 63)
+                                        | (a >> 1)
+                                        | (src_slice[r + k + 1] << 63);
+                                }
+                                let last = row_words - 1;
+                                let a = src_slice[r + last];
+                                tmp_plane[r + last] =
+                                    a | (a << 1) | (src_slice[r + last - 1] >> 63) | (a >> 1);
+                            }
+                        }
+                        let nz0 = lz.saturating_sub(1);
+                        let nz1 = (lz + 1).min(sz_u - 1);
+                        for ly in 0..sy_u {
+                            let r = ly * row_words;
+                            for k in 0..row_words {
+                                let mut v = tmp_plane[r + k];
+                                if ly > 0 {
+                                    v |= tmp_plane[r - row_words + k];
+                                }
+                                if ly + 1 < sy_u {
+                                    v |= tmp_plane[r + row_words + k];
+                                }
+                                if v != 0 {
+                                    for nz in nz0..=nz1 {
+                                        dilated_words[nz * plane_words + r + k] |= v;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1063,6 +1128,8 @@ impl MotionLayer {
             let win_sz_lim = (self.free_seen_grid.sz as f64) - 1e-4;
             let stride_y = self.free_seen_grid.stride_y;
             let stride_z = self.free_seen_grid.stride_z;
+            let sz_grid = self.free_seen_grid.sz.max(0) as usize;
+            let mut free_z_dirty = [0u64; 2];
 
             for ri in 0..ray_count {
                 let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
@@ -1116,6 +1183,15 @@ impl MotionLayer {
                             fy_q += dfy_q;
                             fz_q += dfz_q;
                         }
+                        if sz_grid > 0 {
+                            let za = (sz0 as usize).min(sz_grid - 1);
+                            let zb = (ez as usize).min(sz_grid - 1);
+                            let klo = za.min(zb).saturating_sub(1);
+                            let khi = (za.max(zb) + 1).min(sz_grid - 1);
+                            for kz in klo..=khi {
+                                free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -1143,6 +1219,8 @@ impl MotionLayer {
                     if use_window && self.free_seen_grid.contains(kx, ky, kz) {
                         let bit = self.free_seen_grid.bit_index(kx, ky, kz);
                         self.free_seen_grid.set(bit);
+                        let rel_z = (kz - self.free_seen_grid.z0) as usize;
+                        free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
                     } else {
                         self.free_keys_scratch.push(VoxelKey {
                             x: kx,
@@ -1184,8 +1262,13 @@ impl MotionLayer {
                 let y0 = self.free_seen_grid.y0;
                 let z0 = self.free_seen_grid.z0;
                 let stamp_id = self.free_cells.begin_frame_stamp(stamp_s);
+                let plane_w = sy_u * row_words;
                 let mut wi = 0usize;
                 for kz in 0..sz_u {
+                    if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                        wi += plane_w;
+                        continue;
+                    }
                     let gz = z0 + kz as i32;
                     for ky in 0..sy_u {
                         let gy = y0 + ky as i32;
@@ -1331,6 +1414,8 @@ impl MotionLayer {
         self.current_hit_overflow.clear();
         self.ray_scratch.clear();
         self.hit_dilated_grid.clear();
+        self.hit_raw_words.clear();
+        self.hit_tmp_plane.clear();
         self.free_seen_grid.clear();
         self.free_keys_scratch.clear();
         self.current_dynamic_keys.clear();
