@@ -2,15 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
-  if [[ "${LINGTU_WSL_KEEP_WIN_PATH:-0}" != "1" ]]; then
-    PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep -vE '^/mnt/[A-Za-z]/' | paste -sd: -)"
-    export PATH
-  fi
-  if [[ "$ROOT" == /mnt/* ]]; then
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/lingtu-cargo-target}"
-  fi
-fi
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_NAV_ENDPOINT_BUILD_DIR:-$ROOT/build/nav_endpoint}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 RUN_TESTS="${LINGTU_NAV_ENDPOINT_RUN_TESTS:-${LINGTU_NAV_CPP_BUILD_TESTS:-ON}}"
@@ -63,13 +56,14 @@ case "$(uname -s)" in
 esac
 
 if [[ -z "$BIN_EXT" ]]; then
-  (
-    cd "$ROOT"
-    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_nav_rt --bin navd --lib "${CARGO_PROFILE_ARGS[@]}"
-    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_inspection_core_rs --lib "${CARGO_PROFILE_ARGS[@]}"
-  )
+  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    (
+      cd "$ROOT"
+      CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+        cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs \
+          "${CARGO_PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" --bin navd --lib
+    )
+  fi
   SRC_NAVD="$OUT_DIR/navd"
   if [[ ! -f "$SRC_NAVD" ]]; then
     echo "ERROR: pure-Rust navigation binary missing: $SRC_NAVD" >&2
@@ -84,11 +78,14 @@ if [[ -z "$BIN_EXT" ]]; then
     ln -f "$BUILD_DIR/navd" "$BUILD_DIR/${bin_name}"
   done
 else
-  (
-    cd "$ROOT"
-    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-      cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs --bins --lib "${CARGO_PROFILE_ARGS[@]}"
-  )
+  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    (
+      cd "$ROOT"
+      CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+        cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs \
+          "${CARGO_PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" --bins --lib
+    )
+  fi
   for bin_name in \
     navd \
     lingtu_traversability_dds \
@@ -124,14 +121,10 @@ fi
 install -m "$LIB_MODE" "$INSP_LIB" "$BUILD_DIR/inspection/${LIB_PREFIX}lingtu_inspection${LIB_EXT}"
 
 if [[ -z "$BIN_EXT" ]] && command -v ldd >/dev/null 2>&1; then
+  # Hardlink aliases (lingtu_*, liblingtu_inspection_evidence_bridge.so) share these verified inodes.
   for artifact in \
     "$BUILD_DIR/navd" \
-    "$BUILD_DIR/lingtu_traversability_dds" \
-    "$BUILD_DIR/lingtu_explore_dds" \
-    "$BUILD_DIR/lingtu_nav_control" \
-    "$BUILD_DIR/lingtu_motion_mock_dds" \
     "$BUILD_DIR/liblingtu_nav_client.so" \
-    "$BUILD_DIR/liblingtu_inspection_evidence_bridge.so" \
     "$BUILD_DIR/inspection/liblingtu_inspection.so"; do
     if ldd "$artifact" | grep -Eq 'libddsc|libpcl_|libvtk'; then
       echo "ERROR: pure-Rust navigation artifact must not link CycloneDDS/PCL/VTK: $artifact" >&2

@@ -54,6 +54,20 @@ jobs:
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo and ccache artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/cargo-target
+            ~/.ccache
+            build/deps/orbbec-sdk
+          key: native-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            native-release-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Determine release metadata
         id: version
         env:
@@ -96,14 +110,11 @@ jobs:
             ccache \
             cmake \
             curl \
-            libeigen3-dev \
             libgrpc++-dev \
-            libgtest-dev \
-            liboctomap-dev \
-            libpcl-dev \
             libprotobuf-dev \
-            libyaml-cpp-dev \
+            lld \
             ninja-build \
+            pigz \
             pkg-config \
             protobuf-compiler \
             protobuf-compiler-grpc \
@@ -115,7 +126,7 @@ jobs:
       - name: Build and install DOSO SDK
         run: |
           sdk_prefix="${RUNNER_TEMP}/doso-sdk"
-          cmake -S build/deps/doso-sdk -B build/deps/doso-sdk-build \
+          cmake -G Ninja -S build/deps/doso-sdk -B build/deps/doso-sdk-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF
           cmake --build build/deps/doso-sdk-build --parallel "${LINGTU_BUILD_JOBS}"
@@ -124,11 +135,6 @@ jobs:
 
       - name: Test native release packager
         run: bash scripts/deploy/package_native_release.sh --self-test
-
-      - name: Prepare the locked GTSAM CPU SDK
-        run: |
-          LINGTU_GTSAM_PREFIX="${RUNNER_TEMP}/gtsam" bash scripts/build/prepare_gtsam.sh
-          echo "CMAKE_PREFIX_PATH=${RUNNER_TEMP}/gtsam" >> "${GITHUB_ENV}"
 
       - name: Build native product artifacts
         env:

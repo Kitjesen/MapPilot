@@ -5,6 +5,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${LINGTU_MAP_OPT_OUT_DIR:-${ROOT}/build/map_optimization}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 BUILD_TESTS="${LINGTU_MAP_OPT_BUILD_TESTS:-ON}"
@@ -43,11 +45,14 @@ esac
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 mkdir -p "${OUT_DIR}"
 
-(
-  cd "${ROOT}"
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${PROFILE_ARGS[@]}" -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify
-)
+if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" \
+        -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify
+  )
+fi
 
 PGO_BIN="${OUT_DIR}/lt_pgo${EXT}"
 LOOP_VERIFY_BIN="${OUT_DIR}/lt_loop_verify${EXT}"

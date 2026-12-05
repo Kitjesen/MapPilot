@@ -7,11 +7,13 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
 import tarfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SOURCE_EXCLUDE_PREFIXES = (
@@ -136,14 +138,28 @@ def _build_ssh_base(args: argparse.Namespace) -> list[str]:
     return cmd
 
 
+def _hash_local_files(local_files: dict[str, Path]) -> dict[str, tuple[int, str]]:
+    if not local_files:
+        return {}
+    workers = min(8, os.cpu_count() or 4)
+
+    def _one(item: tuple[str, Path]) -> tuple[str, tuple[int, str]]:
+        rel, full = item
+        return rel, (full.stat().st_size, _sha1_file(full))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(_one, local_files.items()))
+
+
 def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs: bool) -> dict[str, list]:
     script = (
-        "import hashlib, json, os, pathlib, sys; "
-        "root = pathlib.Path(sys.argv[1]); "
-        "skip = set(json.loads(sys.argv[2])); "
-        "skip_repo = bool(int(sys.argv[3])); "
-        "out = {}; "
-        "\nif root.is_dir():\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "import hashlib, json, os, pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[1])\n"
+        "skip = set(json.loads(sys.argv[2]))\n"
+        "skip_repo = bool(int(sys.argv[3]))\n"
+        "paths = []\n"
+        "if root.is_dir():\n"
         "  for dp, dns, fns in os.walk(root):\n"
         "    rel_dir = pathlib.Path(dp).relative_to(root).as_posix()\n"
         "    if skip_repo and rel_dir == '.':\n"
@@ -158,12 +174,16 @@ def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs:
         "      dns[:] = [d for d in dns if d not in {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules', 'target'}]\n"
         "    for fn in fns:\n"
         "      p = pathlib.Path(dp) / fn\n"
-        "      if not p.is_file(): continue\n"
-        "      h = hashlib.sha1()\n"
-        "      with p.open('rb') as fh:\n"
-        "        for c in iter(lambda: fh.read(65536), b''): h.update(c)\n"
-        "      out[p.relative_to(root).as_posix()] = [p.stat().st_size, h.hexdigest()]\n"
-        "print(json.dumps(out))"
+        "      if p.is_file(): paths.append(p)\n"
+        "def hash_one(p):\n"
+        "  h = hashlib.sha1()\n"
+        "  with p.open('rb') as fh:\n"
+        "    for c in iter(lambda: fh.read(262144), b''): h.update(c)\n"
+        "  return p.relative_to(root).as_posix(), [p.stat().st_size, h.hexdigest()]\n"
+        "workers = min(8, os.cpu_count() or 4)\n"
+        "with ThreadPoolExecutor(max_workers=workers) as pool:\n"
+        "  out = dict(pool.map(hash_one, paths))\n"
+        "print(json.dumps(out))\n"
     )
     skip = sorted(REMOTE_SKIP_DIRS) if skip_repo_dirs else []
     remote_cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(remote_dir)} {shlex.quote(json.dumps(skip))} {1 if skip_repo_dirs else 0}"
@@ -176,9 +196,10 @@ def _stream_delta_tar(
     remote_dir: str,
     changed: list[tuple[str, Path]],
     executable_mode_fn,
+    inline_deletes: list[str] | None = None,
 ) -> float:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=3) as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
         for rel, full in changed:
             ti = tf.gettarinfo(str(full), arcname=rel)
             ti.mode = executable_mode_fn(rel)
@@ -186,6 +207,16 @@ def _stream_delta_tar(
                 tf.addfile(ti, fh)
     payload = buf.getvalue()
     remote_cmd = f"mkdir -p {shlex.quote(remote_dir)} && tar -xzf - -C {shlex.quote(remote_dir)}"
+    if inline_deletes:
+        del_script = (
+            "import json, pathlib, sys; "
+            "root = pathlib.Path(sys.argv[1]); "
+            "[ (root / r).unlink(missing_ok=True) for r in json.loads(sys.argv[2]) ]"
+        )
+        remote_cmd += (
+            f" && python3 -c {shlex.quote(del_script)} "
+            f"{shlex.quote(remote_dir)} {shlex.quote(json.dumps(inline_deletes))}"
+        )
     subprocess.run([*ssh_base, remote_cmd], input=payload, check=True)
     return len(payload) / 1024.0
 
@@ -203,6 +234,30 @@ def _delete_remote_files(ssh_base: list[str], remote_dir: str, rels: list[str]) 
     subprocess.run([*ssh_base, remote_cmd], input=json.dumps(rels), text=True, check=True)
 
 
+def _compute_delta(
+    local_manifest: dict[str, tuple[int, str]],
+    remote_manifest: dict[str, list],
+    candidate_deletes: set[str],
+    delete_extraneous: bool,
+    prune_prefixes: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    changed_rels = [
+        rel
+        for rel, (size, digest) in sorted(local_manifest.items())
+        if (meta := remote_manifest.get(rel)) is None or meta[0] != size or meta[1] != digest
+    ]
+    if delete_extraneous:
+        to_delete = sorted(set(remote_manifest.keys()) - set(local_manifest.keys()))
+    else:
+        stale_in_prefixes = {
+            rel
+            for rel in remote_manifest
+            if rel not in local_manifest and any(rel.startswith(prefix) for prefix in prune_prefixes)
+        }
+        to_delete = sorted((candidate_deletes & set(remote_manifest.keys())) | stale_in_prefixes)
+    return changed_rels, to_delete
+
+
 def _sync_tree(
     ssh_base: list[str],
     local_files: dict[str, Path],
@@ -215,27 +270,36 @@ def _sync_tree(
     prune_prefixes: tuple[str, ...] = (),
 ) -> tuple[int, float]:
     t0 = time.monotonic()
-    remote_manifest = _query_remote_manifest(ssh_base, remote_dir, skip_repo_dirs)
-    changed: list[tuple[str, Path]] = []
-    for rel, full in sorted(local_files.items()):
-        meta = remote_manifest.get(rel)
-        if meta is None or meta[0] != full.stat().st_size or meta[1] != _sha1_file(full):
-            changed.append((rel, full))
+    # Overlap remote parallel manifest scan with local parallel SHA1 hashing.
+    with ThreadPoolExecutor(max_workers=2) as overlap:
+        remote_fut = overlap.submit(_query_remote_manifest, ssh_base, remote_dir, skip_repo_dirs)
+        local_fut = overlap.submit(_hash_local_files, local_files)
+        remote_manifest = remote_fut.result()
+        local_manifest = local_fut.result()
 
-    if delete_extraneous:
-        to_delete = sorted(set(remote_manifest.keys()) - set(local_files.keys()))
-    else:
-        stale_in_prefixes = {
-            rel
-            for rel in remote_manifest
-            if rel not in local_files and any(rel.startswith(prefix) for prefix in prune_prefixes)
-        }
-        to_delete = sorted((candidate_deletes & set(remote_manifest.keys())) | stale_in_prefixes)
+    changed_rels, to_delete = _compute_delta(
+        local_manifest,
+        remote_manifest,
+        candidate_deletes,
+        delete_extraneous,
+        prune_prefixes,
+    )
+    changed = [(rel, local_files[rel]) for rel in changed_rels]
 
     delta_kb = 0.0
     if changed:
-        delta_kb = _stream_delta_tar(ssh_base, remote_dir, changed, mode_fn)
-    if to_delete:
+        # Fuse small delete lists into the tar-extract SSH call to save a round-trip.
+        fuse_deletes = bool(to_delete) and len(to_delete) <= 100 and sum(len(r) for r in to_delete) < 8192
+        delta_kb = _stream_delta_tar(
+            ssh_base,
+            remote_dir,
+            changed,
+            mode_fn,
+            inline_deletes=to_delete if fuse_deletes else None,
+        )
+        if to_delete and not fuse_deletes:
+            _delete_remote_files(ssh_base, remote_dir, to_delete)
+    elif to_delete:
         _delete_remote_files(ssh_base, remote_dir, to_delete)
     elapsed = time.monotonic() - t0
     print(
@@ -245,21 +309,28 @@ def _sync_tree(
     return len(changed), elapsed
 
 
-def _repack_remote_web_tar(ssh_base: list[str], remote_web_dir: str, remote_web_tar: str) -> float:
+def _repack_remote_web_tar(
+    ssh_base: list[str],
+    remote_web_dir: str,
+    remote_web_tar: str,
+    force: bool = True,
+) -> tuple[bool, float]:
     t0 = time.monotonic()
     q_dir = shlex.quote(remote_web_dir)
     q_tar = shlex.quote(remote_web_tar)
     q_parent = shlex.quote(str(Path(remote_web_tar).parent.as_posix()))
+    guard = "" if force else f"if [ -s {q_tar} ]; then echo SKIPPED; exit 0; fi; "
     remote_cmd = (
-        f"mkdir -p {q_parent} && "
+        f"{guard}mkdir -p {q_parent} && "
         f"if command -v pigz >/dev/null 2>&1; then "
         f"  tar -C {q_dir} -cf - . | pigz -n -1 > {q_tar}; "
         f"else "
         f"  tar -C {q_dir} -czf {q_tar} .; "
         f"fi && ls -lh {q_tar}"
     )
-    subprocess.run([*ssh_base, remote_cmd], check=True)
-    return time.monotonic() - t0
+    res = subprocess.run([*ssh_base, remote_cmd], capture_output=True, text=True, check=True)
+    repacked = "SKIPPED" not in (res.stdout or "")
+    return repacked, time.monotonic() - t0
 
 
 def main() -> int:
@@ -315,9 +386,15 @@ def main() -> int:
             skip_repo_dirs=False,
             label="web",
         )
-        if args.remote_web_tar and (changed > 0 or True):
-            dt = _repack_remote_web_tar(ssh_base, args.remote_web_dir, args.remote_web_tar)
-            print(f"WEB_TAR_REPACK_S={dt:.2f} PATH={args.remote_web_tar}")
+        if args.remote_web_tar:
+            repacked, dt = _repack_remote_web_tar(
+                ssh_base,
+                args.remote_web_dir,
+                args.remote_web_tar,
+                force=changed > 0,
+            )
+            status = "REPACKED" if repacked else "UP_TO_DATE"
+            print(f"WEB_TAR_STATUS={status} WEB_TAR_REPACK_S={dt:.2f} PATH={args.remote_web_tar}")
 
     return 0
 

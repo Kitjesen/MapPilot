@@ -39,25 +39,33 @@ help:
 build-rust:
 	@if command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ]; then \
 	  echo "Pre-building unified Rust workspace into $${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}..."; \
-	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
-	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
-	    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
-	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-	    -p lingtu_slam_rt -p lingtu_map_opt_core \
-	    --lib \
-	    --bin lingtu_dds_probe --bin slamd --bin slamctl \
-	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-	    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds; \
+	  bash -c ' \
+	    set -euo pipefail; \
+	    source scripts/build/cargo_fast.sh; \
+	    lingtu_cargo_fast_env; \
+	    pkgs=(-p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
+	          -p lingtu_motion_core_rs -p lingtu_inspection_core_rs -p lingtu_nav_rt \
+	          -p lingtu_map_core_rs -p lingtu_maps_rt -p lingtu_recording_cli \
+	          -p lingtu_gnss_dds -p lingtu_slam_rt -p lingtu_map_opt_core); \
+	    bins=(--bin lingtu_dds_probe --bin slamd --bin lt_pgo --bin lt_loop_verify \
+	          --bin navd --bin mapd --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds); \
+	    if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then \
+	      pkgs+=(-p lingtu_whep); bins+=(--bin lingtu_whep); \
+	    fi; \
+	    CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" \
+	      cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
+	        "$${LINGTU_CARGO_COMMON_ARGS[@]}" "$${pkgs[@]}" --lib "$${bins[@]}" \
+	  '; \
 	fi
 
 build:
 	@echo "Building native field Product ($(BUILD_TYPE))..."
 	@$(MAKE) build-rust BUILD_TYPE="$(BUILD_TYPE)"
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS=ON bash scripts/build/build_livox_sdk2_stream.sh
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh
-	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_mapd.sh; fi
-	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_map_opt.sh; fi
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_dds_probe.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh
+	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_mapd.sh; fi
+	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_map_opt.sh; fi
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_dds_probe.sh
 	@case "$(LINGTU_CAMERA_DRIVER)" in \
 	  orbbec_native) \
 	    if [ ! -d build/deps/orbbec-sdk/include/libobsensor ]; then bash scripts/build/fetch_orbbec_sdk.sh; fi; \
@@ -66,12 +74,12 @@ build:
 	  *) echo "Unsupported camera driver: $(LINGTU_CAMERA_DRIVER)" >&2; exit 2 ;; \
 	esac
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_dds.sh
-	@if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_video.sh; fi
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_gnss_dds.sh
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_nav_endpoint.sh
+	@if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_camera_video.sh; fi
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_gnss_dds.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_nav_endpoint.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_driver.sh
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_RECORDING_BUILD_DDS=ON bash scripts/build/build_native_recording.sh
-	@bash scripts/build/build_python_kernels.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_SKIP_CARGO_BUILD=1 LINGTU_RECORDING_BUILD_DDS=ON bash scripts/build/build_native_recording.sh
+	@LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_python_kernels.sh
 	@echo "Native field Product build complete."
 
 build-web:

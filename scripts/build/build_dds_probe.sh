@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "$ROOT/scripts/build/cmake_fast.sh"
+source "$ROOT/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_DDS_PROBE_BUILD_DIR:-$ROOT/build/dds_probe}"
 ZENOH_CRATE_DIR="$ROOT/src/kernels/transport/zenoh_bus"
 ZENOH_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-$ROOT/build/cargo-target}"
@@ -17,11 +18,13 @@ fi
 
 mkdir -p "$BUILD_DIR"
 
-(
-  cd "$ROOT"
-  CARGO_TARGET_DIR="$ZENOH_TARGET_DIR" \
-    cargo build --release -p lingtu_zenoh_bus --bin lingtu_dds_probe
-)
+if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  (
+    cd "$ROOT"
+    CARGO_TARGET_DIR="$ZENOH_TARGET_DIR" \
+      cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_zenoh_bus --bin lingtu_dds_probe
+  )
+fi
 
 BIN="$ZENOH_TARGET_DIR/release/lingtu_dds_probe"
 if [ ! -x "$BIN" ]; then

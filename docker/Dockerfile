@@ -28,17 +28,13 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
+    ccache \
     cmake \
     curl \
-    libeigen3-dev \
     libgrpc++-dev \
     libgtest-dev \
-    liboctomap-dev \
-    libopencv-dev \
-    libpcl-dev \
     libprotobuf-dev \
-    libtbb-dev \
-    libyaml-cpp-dev \
+    lld \
     ninja-build \
     pkg-config \
     protobuf-compiler \
@@ -67,9 +63,6 @@ ENV CMAKE_BUILD_TYPE=Release \
     LINGTU_SLAM_BUILD_DDS_RUNTIME=ON \
     LINGTU_SLAM_BUILD_TESTS=ON
 
-ENV LINGTU_GTSAM_PREFIX=/opt/gtsam \
-    CMAKE_PREFIX_PATH=/opt/gtsam
-RUN bash scripts/build/prepare_gtsam.sh
 RUN make build PYTHON=python3
 
 FROM ubuntu:${UBUNTU_VERSION} AS runtime
@@ -91,10 +84,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     libgrpc++-dev \
-    liboctomap-dev \
-    libpcl-dev \
     libprotobuf-dev \
-    libyaml-cpp-dev \
     python3 \
     python3-pip \
     && rm -rf /var/lib/apt/lists/*
@@ -102,14 +92,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . .
 COPY --from=build /app/build /app/build
-COPY --from=build /opt/gtsam/lib /opt/gtsam/lib
 
 RUN python3 -c "import sys; assert sys.version_info[:2] == (3, 10), sys.version" \
     && uv sync --locked --python /usr/bin/python3 --no-editable --extra gateway --no-cache
 
 ENV PYTHONPATH=/app/src:/app \
     PATH=/app/build/nav_endpoint:/app/build/slam_core:/app/build/maps:/app/build/dds_probe:/app/build/driver:/app/build/livox_sdk2_stream:${PATH} \
-    LD_LIBRARY_PATH=/opt/gtsam/lib:/app/build/nav_endpoint:/app/build/slam_core:/app/build/maps:/app/build/driver:/app/build/livox_sdk2_stream:/usr/local/lib
+    LD_LIBRARY_PATH=/app/build/nav_endpoint:/app/build/slam_core:/app/build/maps:/app/build/driver:/app/build/livox_sdk2_stream:/usr/local/lib
 
 FROM runtime AS test
 

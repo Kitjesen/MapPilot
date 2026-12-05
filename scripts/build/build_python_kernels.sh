@@ -3,7 +3,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "${ROOT}/scripts/build/cmake_fast.sh"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${LINGTU_PYTHON_KERNELS_OUT_DIR:-${ROOT}/build/kernels}"
 CARGO_TARGET_BASE="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 
@@ -15,14 +16,16 @@ fi
 mkdir -p "${OUT_DIR}"
 
 target_dir="${CARGO_TARGET_BASE}"
-(
-  cd "${ROOT}"
-  CARGO_TARGET_DIR="${target_dir}" \
-    cargo build --release --lib \
-      -p lingtu_pointcloud_codec \
-      -p lingtu_vision_core \
-      -p lingtu_zenoh_bus
-)
+if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${target_dir}" \
+      cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" --lib \
+        -p lingtu_pointcloud_codec \
+        -p lingtu_vision_core \
+        -p lingtu_zenoh_bus
+  )
+fi
 
 for crate_name in pointcloud_codec vision_core zenoh_bus; do
   for lib_file in \

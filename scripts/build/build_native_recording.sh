@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "$ROOT/scripts/build/cmake_fast.sh"
+source "$ROOT/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_NATIVE_RECORDING_BUILD_DIR:-$ROOT/build/native-recording}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 BUILD_TESTS="${LINGTU_RECORDING_BUILD_TESTS:-ON}"
@@ -29,18 +30,20 @@ esac
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/build/cargo-target}"
 mkdir -p "$BUILD_DIR"
-if [[ -z "$EXT" ]]; then
-  (
-    cd "$ROOT"
-    CARGO_TARGET_DIR="$TARGET_DIR" \
-      cargo build "${PROFILE_ARGS[@]}" -p lingtu_recording_cli --bin lingtu_recorder
-  )
-else
-  (
-    cd "$ROOT"
-    CARGO_TARGET_DIR="$TARGET_DIR" \
-      cargo build "${PROFILE_ARGS[@]}" -p lingtu_recording_cli --bins
-  )
+if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if [[ -z "$EXT" ]]; then
+    (
+      cd "$ROOT"
+      CARGO_TARGET_DIR="$TARGET_DIR" \
+        cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_recording_cli --bin lingtu_recorder
+    )
+  else
+    (
+      cd "$ROOT"
+      CARGO_TARGET_DIR="$TARGET_DIR" \
+        cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_recording_cli --bins
+    )
+  fi
 fi
 
 if [[ "$BUILD_TESTS" == "ON" ]]; then

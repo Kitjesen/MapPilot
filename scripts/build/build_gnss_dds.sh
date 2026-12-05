@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "${ROOT}/scripts/build/cmake_fast.sh"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_GNSS_DDS_BUILD_DIR:-${ROOT}/build/gnss_dds}"
 CRATE_MANIFEST="${ROOT}/src/kernels/drivers/gnss/Cargo.toml"
 TARGET_DIR="${LINGTU_GNSS_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}}"
@@ -29,11 +30,13 @@ mkdir -p "${BUILD_DIR}"
   cd "${ROOT}"
   if [[ "${LINGTU_GNSS_RUN_TESTS:-0}" == "1" || "${BUILD_TESTING:-OFF}" == "ON" ]]; then
     CARGO_TARGET_DIR="${TARGET_DIR}" \
-      cargo test "${PROFILE_ARGS[@]}" -p lingtu_gnss_dds
+      cargo test "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_gnss_dds
   fi
 
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${PROFILE_ARGS[@]}" -p lingtu_gnss_dds --bin lingtu_gnss_dds
+  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_gnss_dds --bin lingtu_gnss_dds
+  fi
 )
 
 BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_gnss_dds"

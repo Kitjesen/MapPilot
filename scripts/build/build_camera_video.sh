@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${ROOT}/scripts/build/cmake_fast.sh"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${ROOT}/build/camera_video"
 BUILD_DIR="${LINGTU_CAMERA_VIDEO_BUILD_DIR:-$(lingtu_wsl_ext4_build_dir camera_video "${OUT_DIR}")}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
@@ -19,11 +21,9 @@ fi
 cmake --build "${BUILD_DIR}" --target lingtu_camera_webrtc lingtu_video_enc lingtu_camera_video \
   --parallel "${JOBS}"
 
-CARGO_FLAGS=()
-if [[ "${LINGTU_CARGO_OFFLINE:-0}" == "1" ]]; then
-  CARGO_FLAGS+=(--offline)
+if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_whep --bin lingtu_whep --manifest-path "${ROOT}/Cargo.toml"
 fi
-cargo build --release "${CARGO_FLAGS[@]}" -p lingtu_whep --bin lingtu_whep --manifest-path "${ROOT}/Cargo.toml"
 WHEP_BIN="${CARGO_TARGET_DIR}/release/lingtu_whep"
 if [[ ! -x "${WHEP_BIN}" ]]; then
   echo "ERROR: built lingtu_whep binary missing: ${WHEP_BIN}" >&2

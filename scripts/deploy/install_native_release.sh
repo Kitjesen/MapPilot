@@ -114,27 +114,38 @@ for raw in manifest:
     digest, rel = line.split(maxsplit=1)
     entries.append((digest.lower(), rel.lstrip("*")))
 
-def check_one(item):
-    expected, rel = item
+# Deduplicate hardlinked paths by (st_dev, st_ino) so multi-call/legacy aliases
+# hash each underlying inode once while still verifying every manifest line.
+failures = []
+inode_groups: dict[tuple[int, int], list[tuple[str, str]]] = {}
+for expected, rel in entries:
     p = Path(rel)
     if not p.is_file():
-        return (rel, f"MISSING: {rel}")
+        failures.append((rel, f"MISSING: {rel}"))
+        continue
+    st = p.stat()
+    inode_groups.setdefault((st.st_dev, st.st_ino), []).append((expected, rel))
+
+def check_inode(group: list[tuple[str, str]]):
     h = hashlib.sha256()
-    with p.open("rb") as fh:
+    with Path(group[0][1]).open("rb") as fh:
         for chunk in iter(lambda: fh.read(262144), b""):
             h.update(chunk)
     actual = h.hexdigest()
-    if actual != expected:
-        return (rel, f"FAILED: {rel}")
-    return None
+    return [(rel, f"FAILED: {rel}") for expected, rel in group if actual != expected]
 
 with ThreadPoolExecutor(max_workers=jobs) as pool:
-    failures = [err for err in pool.map(check_one, entries) if err is not None]
+    for group_errors in pool.map(check_inode, inode_groups.values()):
+        failures.extend(group_errors)
+
 if failures:
     for _, msg in failures:
         print(msg, file=sys.stderr)
     raise SystemExit(1)
-print(f"Verified {len(entries)} release artifact checksums ({jobs} workers): OK")
+print(
+    f"Verified {len(entries)} release artifact checksums "
+    f"({len(inode_groups)} unique inodes, {jobs} workers): OK"
+)
 PY
   )
 }
