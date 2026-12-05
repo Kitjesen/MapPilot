@@ -139,13 +139,13 @@ pub fn compute_bounds_and_scale(xyz: &[f32], min_scale: f64) -> Result<(f64, f64
     if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite() {
         return Err(-5);
     }
+    let mut finite_acc = 0.0f32;
     for pt in xyz.chunks_exact(3).skip(1) {
         let x = pt[0];
         let y = pt[1];
         let z = pt[2];
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(-5);
-        }
+        // Branchless NaN/Inf check: (v - v) is NaN iff v is NaN or +/-Inf.
+        finite_acc += (x - x) + (y - y) + (z - z);
         if x < min_x {
             min_x = x;
         }
@@ -165,6 +165,9 @@ pub fn compute_bounds_and_scale(xyz: &[f32], min_scale: f64) -> Result<(f64, f64
             max_z = z;
         }
     }
+    if finite_acc.is_nan() {
+        return Err(-5);
+    }
     let bmin_x = min_x as f64;
     let bmin_y = min_y as f64;
     let bmin_z = min_z as f64;
@@ -179,6 +182,18 @@ pub fn compute_bounds_and_scale(xyz: &[f32], min_scale: f64) -> Result<(f64, f64
     Ok((ox, oy, oz, effective_scale))
 }
 
+#[inline]
+fn round_i16_ties_even(v: f64) -> Option<i16> {
+    // IEEE-754 ties-to-even without libm calls: adding 1.5 * 2^52 aligns unit LSB
+    // to bit 0 with constant exponent across [-32768.5, 32767.5).
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    if (-32768.5..32767.5).contains(&v) {
+        Some((v + MAGIC).to_bits() as i32 as i16)
+    } else {
+        None
+    }
+}
+
 pub fn quantize_positions(
     xyz: &[f32],
     ox: f64,
@@ -188,18 +203,19 @@ pub fn quantize_positions(
     pos_dst: &mut [u8],
 ) -> Result<(), i32> {
     for (pt, dst6) in xyz.chunks_exact(3).zip(pos_dst.chunks_exact_mut(6)) {
-        let qx = (((pt[0] as f64) - ox) / effective_scale).round_ties_even();
-        let qy = (((pt[1] as f64) - oy) / effective_scale).round_ties_even();
-        let qz = (((pt[2] as f64) - oz) / effective_scale).round_ties_even();
-        if !((-32768.0..=32767.0).contains(&qx)
-            && (-32768.0..=32767.0).contains(&qy)
-            && (-32768.0..=32767.0).contains(&qz))
-        {
+        let vx = ((pt[0] as f64) - ox) / effective_scale;
+        let vy = ((pt[1] as f64) - oy) / effective_scale;
+        let vz = ((pt[2] as f64) - oz) / effective_scale;
+        let (Some(qx), Some(qy), Some(qz)) = (
+            round_i16_ties_even(vx),
+            round_i16_ties_even(vy),
+            round_i16_ties_even(vz),
+        ) else {
             return Err(-6);
-        }
-        dst6[0..2].copy_from_slice(&(qx as i16).to_le_bytes());
-        dst6[2..4].copy_from_slice(&(qy as i16).to_le_bytes());
-        dst6[4..6].copy_from_slice(&(qz as i16).to_le_bytes());
+        };
+        dst6[0..2].copy_from_slice(&qx.to_le_bytes());
+        dst6[2..4].copy_from_slice(&qy.to_le_bytes());
+        dst6[4..6].copy_from_slice(&qz.to_le_bytes());
     }
     Ok(())
 }
@@ -521,5 +537,42 @@ pub fn decode_payload(
     if let Some(rgb_dst) = out_rgb {
         let col_offset = layout.payload_offset + layout.pos_bytes;
         rgb_dst.copy_from_slice(&buf[col_offset..col_offset + layout.color_bytes]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_i16_matches_ties_even() {
+        let cases = [
+            -32768.5000001,
+            -32768.5,
+            -32767.5,
+            -2.5,
+            -1.5,
+            -0.5,
+            -0.0,
+            0.0,
+            0.5,
+            1.5,
+            2.5,
+            32766.5,
+            f64::from_bits(32767.5f64.to_bits() - 1),
+            32767.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for v in cases {
+            let ref_r = v.round_ties_even();
+            let expected = if (-32768.0..=32767.0).contains(&ref_r) {
+                Some(ref_r as i16)
+            } else {
+                None
+            };
+            assert_eq!(round_i16_ties_even(v), expected, "v={v}");
+        }
     }
 }

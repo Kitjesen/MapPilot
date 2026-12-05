@@ -448,11 +448,23 @@ class CloudSceneCache:
     def frames_seen(self) -> int:
         return self._map_cloud_count
 
+    def has_points_unlocked(self) -> bool:
+        if self._native_handle is not None and self._native_lib is not None:
+            return self._has_points_array
+        return self._py_map_points is not None
+
+    def point_count_unlocked(self) -> int:
+        if self._native_handle is not None and self._native_lib is not None:
+            return self._native_count if self._has_points_array else 0
+        return len(self._py_map_points) if self._py_map_points is not None else 0
+
+    def has_points(self) -> bool:
+        with self._map_cloud_lock:
+            return self.has_points_unlocked()
+
     def point_count(self) -> int:
         with self._map_cloud_lock:
-            if self._native_handle is not None and self._native_lib is not None:
-                return self._native_count if self._has_points_array else 0
-            return len(self._py_map_points) if self._py_map_points is not None else 0
+            return self.point_count_unlocked()
 
     def snapshot_points(self) -> np.ndarray | None:
         with self._map_cloud_lock:
@@ -462,7 +474,7 @@ class CloudSceneCache:
                 if self._cached_points is not None:
                     return self._cached_points.copy()
                 return self._fetch_native_points()
-            return None if self._py_map_points is None else np.asarray(self._py_map_points, dtype=np.float32).copy()
+            return None if self._py_map_points is None else np.array(self._py_map_points, dtype=np.float32, copy=True)
 
     def clear(self) -> None:
         with self._map_cloud_lock:
@@ -614,7 +626,17 @@ class CloudSceneCache:
 
     def _native_ingest(self, pts_xyz: np.ndarray, mode: int) -> int:
         assert self._native_handle is not None and self._native_lib is not None
-        arr = np.ascontiguousarray(pts_xyz[:, :3], dtype=np.float32) if len(pts_xyz) > 0 else None
+        if len(pts_xyz) == 0:
+            arr = None
+        elif (
+            pts_xyz.ndim == 2
+            and pts_xyz.shape[1] == 3
+            and pts_xyz.dtype == np.float32
+            and pts_xyz.flags.c_contiguous
+        ):
+            arr = pts_xyz
+        else:
+            arr = np.ascontiguousarray(pts_xyz[:, :3], dtype=np.float32)
         ptr = 0 if arr is None else arr.ctypes.data
         cnt = 0 if arr is None else int(arr.shape[0])
         out_cnt = ctypes.c_uint32(0)
@@ -673,10 +695,8 @@ class CloudSceneCache:
             self._map_stale = np.zeros(len(self._py_map_points), dtype=np.int32)
 
         old_keys = self._map_keys
-        pos = np.searchsorted(u_new_keys, old_keys)
-        in_bounds = pos < len(u_new_keys)
-        matched = np.zeros(len(old_keys), dtype=bool)
-        matched[in_bounds] = u_new_keys[pos[in_bounds]] == old_keys[in_bounds]
+        pos = np.minimum(np.searchsorted(u_new_keys, old_keys), len(u_new_keys) - 1)
+        matched = u_new_keys[pos] == old_keys
 
         if matched.any():
             self._py_map_points[matched] = pts_xyz[u_new_idx[pos[matched]]]
@@ -694,10 +714,8 @@ class CloudSceneCache:
             u_new_xy = xy_sorted
 
         old_xy = old_keys[unmatched_idx] >> 21
-        xy_pos = np.searchsorted(u_new_xy, old_xy)
-        xy_in = xy_pos < len(u_new_xy)
-        in_new_xy = np.zeros(len(unmatched_idx), dtype=bool)
-        in_new_xy[xy_in] = u_new_xy[xy_pos[xy_in]] == old_xy[xy_in]
+        xy_pos = np.minimum(np.searchsorted(u_new_xy, old_xy), len(u_new_xy) - 1)
+        in_new_xy = u_new_xy[xy_pos] == old_xy
 
         stale_idx = unmatched_idx[in_new_xy]
         if len(stale_idx) == 0:
@@ -763,11 +781,8 @@ class CloudSceneCache:
         if len(sorted_keys) == 0:
             is_new = np.ones(len(u_new_keys), dtype=bool)
         else:
-            pos = np.searchsorted(sorted_keys, u_new_keys)
-            in_b = pos < len(sorted_keys)
-            exists = np.zeros(len(u_new_keys), dtype=bool)
-            exists[in_b] = sorted_keys[pos[in_b]] == u_new_keys[in_b]
-            is_new = ~exists
+            pos = np.minimum(np.searchsorted(sorted_keys, u_new_keys), len(sorted_keys) - 1)
+            is_new = sorted_keys[pos] != u_new_keys
 
         if not is_new.any():
             return
@@ -830,10 +845,8 @@ class CloudSceneCache:
             self._hit_counts = np.ones(len(u_new_keys), dtype=np.int32)
             cur_hits = self._hit_counts
         else:
-            pos = np.searchsorted(self._hit_keys, u_new_keys)
-            in_b = pos < len(self._hit_keys)
-            matched = np.zeros(len(u_new_keys), dtype=bool)
-            matched[in_b] = self._hit_keys[pos[in_b]] == u_new_keys[in_b]
+            pos = np.minimum(np.searchsorted(self._hit_keys, u_new_keys), len(self._hit_keys) - 1)
+            matched = self._hit_keys[pos] == u_new_keys
             cur_hits = np.ones(len(u_new_keys), dtype=np.int32)
             if matched.any():
                 self._hit_counts[pos[matched]] += 1
@@ -862,11 +875,8 @@ class CloudSceneCache:
         if len(sorted_keys) == 0:
             is_new = np.ones(len(cand_keys), dtype=bool)
         else:
-            pos = np.searchsorted(sorted_keys, cand_keys)
-            in_b = pos < len(sorted_keys)
-            exists = np.zeros(len(cand_keys), dtype=bool)
-            exists[in_b] = sorted_keys[pos[in_b]] == cand_keys[in_b]
-            is_new = ~exists
+            pos = np.minimum(np.searchsorted(sorted_keys, cand_keys), len(sorted_keys) - 1)
+            is_new = sorted_keys[pos] != cand_keys
 
         if is_new.any():
             added_keys = cand_keys[is_new]
@@ -935,10 +945,8 @@ class CloudSceneCache:
             self._hit_keys = frame_keys
             self._hit_counts = np.ones(len(frame_keys), dtype=np.int32)
         else:
-            pos = np.searchsorted(self._hit_keys, frame_keys)
-            in_b = pos < len(self._hit_keys)
-            matched = np.zeros(len(frame_keys), dtype=bool)
-            matched[in_b] = self._hit_keys[pos[in_b]] == frame_keys[in_b]
+            pos = np.minimum(np.searchsorted(self._hit_keys, frame_keys), len(self._hit_keys) - 1)
+            matched = self._hit_keys[pos] == frame_keys
             if matched.any():
                 self._hit_counts[pos[matched]] += 1
             new_keys = frame_keys[~matched]

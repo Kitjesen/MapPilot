@@ -1025,6 +1025,21 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _filter_valid_xyz(points: np.ndarray, abs_limit_m: float) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return finite, in-bounds (N, 3) float32 points without copying clean clouds."""
+    if points.ndim == 2 and points.shape[1] == 3 and points.dtype == np.float32:
+        raw_pts = points
+    else:
+        raw_pts = np.asarray(points[:, :3], dtype=np.float32)
+    if len(raw_pts) == 0:
+        return raw_pts, None
+    # NumPy min/max propagate NaN/Inf, so both comparisons fail if any value is non-finite or out of range.
+    if float(raw_pts.min()) > -abs_limit_m and float(raw_pts.max()) < abs_limit_m:
+        return raw_pts, None
+    valid = (np.abs(raw_pts) < abs_limit_m).all(axis=1)
+    return raw_pts[valid], valid
+
+
 class CloudViewerService:
     """Owns live point-cloud viewer state independent of GatewayModule."""
 
@@ -1178,13 +1193,21 @@ class CloudViewerService:
         self._observation_sequence = 0
         self._last_observation_mono = 0.0
         self._stale_observation_drops = 0
-
-    def viewer_scan_allowed_frames(self) -> set[str]:
-        frames = runtime_topic_allowed_frame_ids(None).get(
+        allowed = runtime_topic_allowed_frame_ids(None).get(
             TOPICS.map_cloud,
             (topic_default_frame_id(TOPICS.map_cloud), topic_default_frame_id(TOPICS.odometry)),
         )
-        return {frame for frame in (normalize_frame_id(item) for item in frames) if frame}
+        self._allowed_scan_frames = frozenset(
+            frame for frame in (normalize_frame_id(item) for item in allowed) if frame
+        )
+
+    def viewer_scan_allowed_frames(self) -> set[str]:
+        return set(self._allowed_scan_frames)
+
+    def _is_scan_frame_id_compatible(self, frame_id: str | None) -> bool:
+        if frame_id is None or frame_id not in self._allowed_scan_frames:
+            return False
+        return self._viewer_frame_id is None or frame_id == self._viewer_frame_id
 
     def _next_wire_sequence(self, stream_kind: str) -> int:
         if stream_kind == "scan":
@@ -1195,13 +1218,11 @@ class CloudViewerService:
 
     def is_viewer_scan_frame_compatible(self, cloud: PointCloud2) -> bool:
         frame_id = normalize_frame_id(getattr(cloud, "frame_id", None))
-        if frame_id is None or frame_id not in self.viewer_scan_allowed_frames():
-            return False
-        return self._viewer_frame_id is None or frame_id == self._viewer_frame_id
+        return self._is_scan_frame_id_compatible(frame_id)
 
     def _accept_map_frame(self, cloud: PointCloud2) -> bool:
         frame_id = normalize_frame_id(getattr(cloud, "frame_id", None))
-        if frame_id is None or frame_id not in self.viewer_scan_allowed_frames():
+        if frame_id is None or frame_id not in self._allowed_scan_frames:
             self._map_incompatible_frame_drops += 1
             self._last_incompatible_map_frame_id = frame_id
             return False
@@ -1262,15 +1283,23 @@ class CloudViewerService:
             self._last_observation_mono = time.monotonic()
             if not self._scan_ws.has_subscribers():
                 return
-            # The input coordinates are in sensor_frame_id (normally body), not map.
-            cloud = PointCloud2(
-                points=frame.map_points(), frame_id=frame.frame_id, ts=frame.ts,
-            )
-            if not self.is_viewer_scan_frame_compatible(cloud):
+            frame_id = normalize_frame_id(frame.frame_id)
+            if not self._is_scan_frame_id_compatible(frame_id):
                 self._scan_incompatible_frame_drops += 1
-                self._last_incompatible_scan_frame_id = cloud.frame_id
+                self._last_incompatible_scan_frame_id = frame_id
                 return
-            self._handle_scan_cloud_locked(cloud, source="registered_scan", observation=frame)
+            now = time.time()
+            if now - self._last_scan_publish_ts < self._scan_viewer_min_interval_s:
+                return
+            # The input coordinates are in sensor_frame_id (normally body), not map.
+            self._handle_scan_points_locked(
+                frame.map_points(),
+                frame_id=frame_id,
+                raw_ts=frame.ts,
+                source="registered_scan",
+                observation=frame,
+                now=now,
+            )
 
     def _on_map_scene_locked(self, frame: Any) -> None:
         now = time.time()
@@ -1487,17 +1516,30 @@ class CloudViewerService:
         observation: MapObservationFrame | None = None,
     ) -> None:
         now = time.time()
-        min_interval_s = self._scan_viewer_min_interval_s
-        if now - self._last_scan_publish_ts < min_interval_s:
+        if now - self._last_scan_publish_ts < self._scan_viewer_min_interval_s:
             return
+        self._handle_scan_points_locked(
+            cloud.points,
+            frame_id=normalize_frame_id(getattr(cloud, "frame_id", None)),
+            raw_ts=getattr(cloud, "ts", 0.0),
+            source=source,
+            observation=observation,
+            now=now,
+        )
 
-        pts = cloud.points
+    def _handle_scan_points_locked(
+        self,
+        pts: np.ndarray | None,
+        *,
+        frame_id: str | None,
+        raw_ts: Any,
+        source: str,
+        observation: MapObservationFrame | None,
+        now: float,
+    ) -> None:
         if pts is None or len(pts) == 0:
             return
-        pts = pts[:, :3].astype(np.float32)
-        finite = np.isfinite(pts).all(axis=1)
-        bounded = (np.abs(pts) < self._cloud_abs_limit_m).all(axis=1)
-        pts = pts[finite & bounded]
+        pts, _ = _filter_valid_xyz(pts, self._cloud_abs_limit_m)
         if len(pts) == 0:
             return
 
@@ -1514,21 +1556,17 @@ class CloudViewerService:
             return
 
         z_values = scan_pts[:, 2]
-        frame_id = (
-            normalize_frame_id(getattr(cloud, "frame_id", None))
-            or self._viewer_frame_id
-            or topic_default_frame_id(TOPICS.map_cloud)
-        )
+        resolved_frame = frame_id or self._viewer_frame_id or topic_default_frame_id(TOPICS.map_cloud)
         try:
-            stamp_s = float(getattr(cloud, "ts", 0.0) or now)
+            stamp_s = float(raw_ts or now)
         except (TypeError, ValueError):
             stamp_s = now
         if not np.isfinite(stamp_s):
             stamp_s = now
         wire_sequence = self._next_wire_sequence("scan")
         buf = encode_pointcloud(
-            scan_pts[:, :3],
-            frame_id=frame_id,
+            scan_pts,
+            frame_id=resolved_frame,
             epoch=self._scene_epoch,
             stamp_s=stamp_s,
             sequence=wire_sequence,
@@ -1539,7 +1577,7 @@ class CloudViewerService:
             metadata={
                 "point_count": int(len(scan_pts)),
                 "source": source,
-                "frame_id": frame_id,
+                "frame_id": resolved_frame,
                 "epoch": self._scene_epoch,
                 "wire_sequence": wire_sequence,
                 "stamp_s": stamp_s,
@@ -1587,44 +1625,46 @@ class CloudViewerService:
         cloud_points = cloud.points
         if cloud_points is None or (len(cloud_points) == 0 and not replace_snapshot):
             return
-        raw_pts = cloud_points[:, :3].astype(np.float32)
-        finite = np.isfinite(raw_pts).all(axis=1)
-        bounded = (np.abs(raw_pts) < self._cloud_abs_limit_m).all(axis=1)
-        valid = finite & bounded
-        pts = raw_pts[valid]
-        if len(pts) == 0 and (len(raw_pts) > 0 or not replace_snapshot):
+        raw_count = len(cloud_points)
+        pts, valid_mask = _filter_valid_xyz(cloud_points, self._cloud_abs_limit_m)
+        if len(pts) == 0 and (raw_count > 0 or not replace_snapshot):
             return
         point_colors: np.ndarray | None = None
-        if colors is not None and len(colors) == len(raw_pts):
-            colors = np.asarray(colors, dtype=np.uint8)
-            point_colors = colors[valid]
+        if colors is not None and len(colors) == raw_count:
+            colors_u8 = np.asarray(colors, dtype=np.uint8)
+            point_colors = colors_u8 if valid_mask is None else colors_u8[valid_mask]
         mode = self._session_mode()
         aligned_color_points: np.ndarray | None = None
         aligned_colors: np.ndarray | None = None
         with self._map_cloud_lock:
+            has_cache = self._map_cache.has_points_unlocked()
             if authoritative:
                 if replace_snapshot:
                     # Native mapd snapshots already have their own voxel resolution.
                     # Preserve their surfaces independently of the scan cache voxel size.
-                    clean_indices = (
-                        np.linspace(0, len(pts) - 1, self._map_viewer_max_points, dtype=np.int64)
-                        if len(pts) > self._map_viewer_max_points
-                        else np.arange(len(pts))
-                    )
-                    clean_pts = pts[clean_indices]
+                    if len(pts) > self._map_viewer_max_points:
+                        clean_indices: np.ndarray | None = np.linspace(
+                            0, len(pts) - 1, self._map_viewer_max_points, dtype=np.int64,
+                        )
+                        clean_pts = pts[clean_indices]
+                    else:
+                        clean_indices = None
+                        clean_pts = pts
                 else:
                     clean_pts, clean_indices = self.voxel_downsample_with_indices(
                         pts,
                         self._map_voxel_size,
                     )
-                if replace_snapshot or mode == "navigating" or self._map_points is None:
+                if replace_snapshot or mode == "navigating" or not has_cache:
                     self.replace_map_points(clean_pts)
                     if point_colors is not None:
                         aligned_color_points = clean_pts
-                        aligned_colors = point_colors[clean_indices]
+                        aligned_colors = (
+                            point_colors if clean_indices is None else point_colors[clean_indices]
+                        )
                 else:
                     self.merge_map_points_incremental(clean_pts, replace_xy_columns=True)
-            elif mode == "navigating" or self._map_points is None:
+            elif mode == "navigating" or not has_cache:
                 sampled_pts, sampled_indices = self.voxel_downsample_with_indices(
                     pts,
                     self._map_voxel_size,
@@ -1646,9 +1686,9 @@ class CloudViewerService:
             return
 
         with self._map_cloud_lock:
-            if self._map_cache._map_points is None:
+            if not self._map_cache.has_points_unlocked():
                 return
-            cache_point_count = int(len(self._map_cache._map_points))
+            cache_point_count = self._map_cache.point_count_unlocked()
 
         publish_ts = time.time()
         if not (replace_snapshot and cache_point_count == 0) and not self.should_publish_view_cloud(
@@ -1701,7 +1741,7 @@ class CloudViewerService:
         stamp_s = self._map_source_stamp_s
         wire_sequence = self._next_wire_sequence("map")
         buf = encode_pointcloud(
-            pts_send[:, :3],
+            pts_send,
             colors=send_colors,
             frame_id=frame_id,
             epoch=self._scene_epoch,
@@ -1972,6 +2012,7 @@ class CloudViewerService:
             idx = np.linspace(0, len(pts) - 1, limit, dtype=np.int64)
             pts = pts[idx]
 
+        xyz = pts if (pts.ndim == 2 and pts.shape[1] == 3) else pts[:, :3]
         return {
             "schema_version": 1,
             "protocol_version": 2,
@@ -1984,11 +2025,11 @@ class CloudViewerService:
             "stream_kind": "map",
             "source": "live_map_cloud",
             "bounds": {
-                "x": [float(pts[:, 0].min()), float(pts[:, 0].max())],
-                "y": [float(pts[:, 1].min()), float(pts[:, 1].max())],
-                "z": [float(pts[:, 2].min()), float(pts[:, 2].max())],
+                "x": [float(xyz[:, 0].min()), float(xyz[:, 0].max())],
+                "y": [float(xyz[:, 1].min()), float(xyz[:, 1].max())],
+                "z": [float(xyz[:, 2].min()), float(xyz[:, 2].max())],
             },
-            "points": pts[:, :3].tolist(),
+            "points": xyz.tolist(),
             "ts": snapshot_ts,
         }
 

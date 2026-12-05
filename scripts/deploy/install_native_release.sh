@@ -302,6 +302,28 @@ else
   verify_release_checksums "${STAGE_DIR}"
 fi
 
+install_gateway_sidecar_entrypoints() {
+  local stage_root="$1"
+  local thunder_dir="${stage_root}/scripts/deploy/thunder"
+  local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
+  local launcher
+  for launcher in run_gateway_rust.sh run_agent_sidecar.sh; do
+    if [[ -f "${thunder_dir}/${launcher}" ]]; then
+      chmod 0755 "${thunder_dir}/${launcher}"
+    fi
+  done
+  if [[ -f "${thunder_dir}/lt-agent.service" ]]; then
+    chmod 0644 "${thunder_dir}/lt-agent.service"
+    if [[ "${TEST_MODE}" != "1" && -d "${systemd_dir}" && -f "${systemd_dir}/lt-host.service" ]]; then
+      install -o root -g root -m 0644 \
+        "${thunder_dir}/lt-agent.service" \
+        "${systemd_dir}/lt-agent.service"
+    fi
+  fi
+}
+
+install_gateway_sidecar_entrypoints "${STAGE_DIR}"
+
 OLD_TARGET=""
 if [[ -L "${CURRENT_LINK}" ]]; then
   OLD_TARGET="$(readlink -f "${CURRENT_LINK}")"

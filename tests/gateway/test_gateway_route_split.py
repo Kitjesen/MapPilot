@@ -4,10 +4,8 @@ import asyncio
 import io
 import json
 import os
-import shutil
 import tarfile
 import threading
-import uuid
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -524,7 +522,7 @@ def test_navigation_routes_own_commands_and_queries_once():
     assert all(route.endpoint.__module__ == "gateway.navigation.routes" for route in app.routes if route.path in paths)
 
 
-def test_diagnostic_routes_export_tarball(monkeypatch):
+def test_diagnostic_routes_export_tarball(monkeypatch, tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -532,72 +530,69 @@ def test_diagnostic_routes_export_tarball(monkeypatch):
     from gateway.routes import diagnostics
     from gateway.routes.diagnostics import register_diagnostic_routes
 
-    temp_root = Path.cwd() / ".tmp" / "test_gateway_route_split" / uuid.uuid4().hex
-    temp_root.mkdir(parents=True, exist_ok=False)
+    temp_root = tmp_path / "diag_export"
+    temp_root.mkdir()
     monkeypatch.setattr(diagnostics.tempfile, "gettempdir", lambda: str(temp_root))
 
     class HealthyModule:
         def health(self):
             return {"ok": True}
 
-    try:
-        gateway = GatewayModule()
-        gateway._all_modules = {"healthy": HealthyModule()}
-        app = FastAPI()
-        register_diagnostic_routes(app, gateway)
+    gateway = GatewayModule()
+    gateway._all_modules = {"healthy": HealthyModule()}
+    app = FastAPI()
+    register_diagnostic_routes(app, gateway)
 
-        response = TestClient(app).get("/api/v1/diagnostic_pack")
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/gzip")
+    response = TestClient(app).get("/api/v1/diagnostic_pack")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/gzip")
 
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
-            names = set(tar.getnames())
-            assert "diag/modules.json" in names
-            assert "diag/health.json" in names
-            assert "diag/app_web_snapshots.json" in names
-            assert "diag/app_web/readiness.json" in names
-            assert "diag/app_web/state.json" in names
-            assert "diag/app_web/bootstrap.json" in names
-            assert "diag/app_web/capabilities.json" in names
-            assert "diag/app_web/traffic.json" in names
-            assert "diag/app_web/media.json" in names
-            assert "diag/app_web/session.json" in names
-            assert "diag/app_web/maps.json" in names
-            assert "diag/app_web/commands.json" in names
-            assert "diag/app_web/routecheck.json" in names
-            assert "diag/app_web/real_runtime_evidence.json" in names
-            assert "diag/app_web/frame_contract.json" in names
-            assert "diag/app_web/runtime_contract.json" in names
-            assert "diag/runtime_contract.json" in names
-            modules_file = tar.extractfile("diag/modules.json")
-            assert modules_file is not None
-            modules = json.loads(modules_file.read().decode("utf-8"))
-            assert modules["healthy"] == {"ok": True}
-            readiness_file = tar.extractfile("diag/app_web/readiness.json")
-            assert readiness_file is not None
-            readiness = json.loads(readiness_file.read().decode("utf-8"))
-            assert readiness["ok"] is True
-            assert readiness["data"]["schema_version"] == 1
-            assert readiness["data"]["status"] in {"ready", "degraded", "not_started"}
-            runtime_contract_file = tar.extractfile("diag/runtime_contract.json")
-            assert runtime_contract_file is not None
-            runtime_contract = json.loads(runtime_contract_file.read().decode("utf-8"))
-            assert runtime_contract["manifest"]["schema_version"] == ("lingtu.runtime_interface.v1")
-            assert runtime_contract["manifest"]["frame_links"]["map_to_odom"] == {
-                "parent": "map",
-                "child": "odom",
-                "required": True,
-            }
-            frame_contract_file = tar.extractfile("diag/app_web/frame_contract.json")
-            assert frame_contract_file is not None
-            frame_contract = json.loads(frame_contract_file.read().decode("utf-8"))
-            assert "runtime_boundary" in frame_contract["data"]
-        assert list(temp_root.glob("diag_*.tar.gz")) == []
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
+        names = set(tar.getnames())
+        assert "diag/modules.json" in names
+        assert "diag/health.json" in names
+        assert "diag/app_web_snapshots.json" in names
+        assert "diag/app_web/readiness.json" in names
+        assert "diag/app_web/state.json" in names
+        assert "diag/app_web/bootstrap.json" in names
+        assert "diag/app_web/capabilities.json" in names
+        assert "diag/app_web/traffic.json" in names
+        assert "diag/app_web/media.json" in names
+        assert "diag/app_web/session.json" in names
+        assert "diag/app_web/maps.json" in names
+        assert "diag/app_web/commands.json" in names
+        assert "diag/app_web/routecheck.json" in names
+        assert "diag/app_web/real_runtime_evidence.json" in names
+        assert "diag/app_web/frame_contract.json" in names
+        assert "diag/app_web/runtime_contract.json" in names
+        assert "diag/runtime_contract.json" in names
+        modules_file = tar.extractfile("diag/modules.json")
+        assert modules_file is not None
+        modules = json.loads(modules_file.read().decode("utf-8"))
+        assert modules["healthy"] == {"ok": True}
+        readiness_file = tar.extractfile("diag/app_web/readiness.json")
+        assert readiness_file is not None
+        readiness = json.loads(readiness_file.read().decode("utf-8"))
+        assert readiness["ok"] is True
+        assert readiness["data"]["schema_version"] == 1
+        assert readiness["data"]["status"] in {"ready", "degraded", "not_started"}
+        runtime_contract_file = tar.extractfile("diag/runtime_contract.json")
+        assert runtime_contract_file is not None
+        runtime_contract = json.loads(runtime_contract_file.read().decode("utf-8"))
+        assert runtime_contract["manifest"]["schema_version"] == ("lingtu.runtime_interface.v1")
+        assert runtime_contract["manifest"]["frame_links"]["map_to_odom"] == {
+            "parent": "map",
+            "child": "odom",
+            "required": True,
+        }
+        frame_contract_file = tar.extractfile("diag/app_web/frame_contract.json")
+        assert frame_contract_file is not None
+        frame_contract = json.loads(frame_contract_file.read().decode("utf-8"))
+        assert "runtime_boundary" in frame_contract["data"]
+    assert list(temp_root.glob("diag_*.tar.gz")) == []
 
 
-def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch):
+def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch, tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -605,29 +600,26 @@ def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch):
     from gateway.routes import diagnostics
     from gateway.routes.diagnostics import register_diagnostic_routes
 
-    temp_root = Path.cwd() / ".tmp" / "test_gateway_route_split" / uuid.uuid4().hex
-    temp_root.mkdir(parents=True, exist_ok=False)
+    temp_root = tmp_path / "diag_missing_inventory"
+    temp_root.mkdir()
     monkeypatch.setattr(diagnostics.tempfile, "gettempdir", lambda: str(temp_root))
 
-    try:
-        gateway = GatewayModule()
-        gateway.setup()
-        del gateway._all_modules
-        app = FastAPI()
-        register_diagnostic_routes(app, gateway)
+    gateway = GatewayModule()
+    gateway.setup()
+    del gateway._all_modules
+    app = FastAPI()
+    register_diagnostic_routes(app, gateway)
 
-        response = TestClient(app).get("/api/v1/diagnostic_pack")
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/gzip")
+    response = TestClient(app).get("/api/v1/diagnostic_pack")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/gzip")
 
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
-            modules_file = tar.extractfile("diag/modules.json")
-            assert modules_file is not None
-            modules = json.loads(modules_file.read().decode("utf-8"))
-            assert modules == {}
-        assert list(temp_root.glob("diag_*.tar.gz")) == []
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
+        modules_file = tar.extractfile("diag/modules.json")
+        assert modules_file is not None
+        modules = json.loads(modules_file.read().decode("utf-8"))
+        assert modules == {}
+    assert list(temp_root.glob("diag_*.tar.gz")) == []
 
 
 def test_diagnostic_app_web_snapshots_cover_client_startup_surfaces():

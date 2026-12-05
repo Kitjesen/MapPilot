@@ -114,23 +114,3 @@ def test_resolve_path_validates_membership_and_directory_presence(repository: Pa
     with pytest.raises(WorkspaceError) as gone_err:
         store.resolve_path(workspace["workspace_id"])
     assert gone_err.value.reason == "workspace_path_missing"
-
-
-def test_environment_routes_keep_remote_state_explicit(repository: Path):
-    store = AgentWorkspaceStore(repository)
-    app = FastAPI()
-    gateway = SimpleNamespace(_agent_workspace_store=store)
-    register_agent_workspace_routes(app, gateway)
-    with TestClient(app) as client:
-        listed = client.get("/api/v1/agent/environments")
-        assert listed.status_code == 200
-        assert listed.json()["environments"][0]["status"] == "ready"
-        created = client.post("/api/v1/agent/environments", json={
-            "name": "build host", "endpoint": "ssh://builder", "cwd": "/workspace/lingtu",
-            "capabilities": ["git", "terminal"],
-        })
-        assert created.status_code == 201
-        environment = created.json()
-        assert environment["status"] == "configured"
-        assert client.delete(f"/api/v1/agent/environments/{environment['environment_id']}").status_code == 200
-        assert client.delete("/api/v1/agent/environments/local").status_code == 409

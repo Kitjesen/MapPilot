@@ -1,5 +1,5 @@
 [Unit]
-Description=LingTu native camera WebRTC preview
+Description=LingTu pure-Rust camera WebRTC preview (lingtu_camera_webrtc + lingtu_video_enc + lingtu_whep)
 After=network-online.target
 Wants=network-online.target
 PartOf=lt-stack.target

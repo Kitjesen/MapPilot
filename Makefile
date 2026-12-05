@@ -51,20 +51,28 @@ help:
 
 build-rust:
 	@if command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ]; then \
-	  echo "Pre-building unified Rust workspace into $${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}..."; \
-	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
+	  target_dir="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}"; \
+	  echo "Pre-building unified Rust workspace into $${target_dir}..."; \
+	  extra_bins=""; \
+	  if [ "$$(uname -s 2>/dev/null)" != "Linux" ]; then \
+	    extra_bins="$$extra_bins --bin lingtu_explore_dds --bin lingtu_traversability_dds --bin lingtu_nav_control"; \
+	  fi; \
+	  video_args=""; \
+	  if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then \
+	    video_args="-p lingtu_whep --bin lingtu_whep --bin lingtu_video_enc --bin lingtu_camera_webrtc"; \
+	  fi; \
+	  CARGO_TARGET_DIR="$${target_dir}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
 	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
 	    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt \
 	    -p lingtu_map_core_rs -p lingtu_maps_rt -p lingtu_recording_cli \
 	    -p lingtu_gnss_dds -p lingtu_livox_lidar -p lingtu_motion_core_rs \
-	    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_whep -p lingtu_camera_rt \
+	    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_camera_rt -p lingtu_gateway \
 	    --lib \
 	    --bin lingtu_dds_probe --bin slamd --bin slamctl \
-	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin lingtu_explore_dds \
-	    --bin lingtu_traversability_dds --bin lingtu_nav_control --bin lingtu_operator_keyboard \
+	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin lingtu_operator_keyboard \
 	    --bin mapd --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds \
-	    --bin livox_sdk2_stream --bin lingtu_driver --bin lingtu_whep \
-	    --bin lingtu_camera_dds --bin lingtu_video_enc --bin lingtu_camera_webrtc; \
+	    --bin livox_sdk2_stream --bin lingtu_driver \
+	    --bin lingtu_camera_dds --bin lingtu_gateway $$extra_bins $$video_args; \
 	fi
 
 build:
@@ -75,6 +83,7 @@ build:
 	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_mapd.sh; fi
 	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_map_opt.sh; fi
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_dds_probe.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_gateway_rt.sh
 	@case "$(LINGTU_CAMERA_DRIVER)" in \
 	  orbbec_native) \
 	    if [ ! -d build/deps/orbbec-sdk/include/libobsensor ]; then bash scripts/build/fetch_orbbec_sdk.sh; fi; \

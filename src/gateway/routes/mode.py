@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from fastapi import Request as HttpRequest
 from fastapi.responses import JSONResponse
 
-from gateway.maps.transport import mapd_request
+from gateway.maps.transport import map_management_available, mapd_request
 from gateway.navigation.commands import navigation_commands
 from gateway.services.stop import is_estop_active
 
@@ -33,16 +33,31 @@ _MODE_CONTROLLER_INIT_LOCK = threading.Lock()
 def _assert_gateway_map_save_idle(gw: Any) -> None:
     """Check mapd SaveMap operations in-process without loopback HTTP."""
 
+    require_mapd = (
+        map_management_available(gw)
+        or getattr(gw, "_map_client", None) is not None
+        or str(getattr(gw, "_compiled_env", "") or "").strip().lower() == "real"
+    )
+    if not require_mapd:
+        return
+
+    from lingtu.mode_controller import ModeSwitchError
+
     try:
         response = mapd_request(gw, {"action": "list_operations", "limit": 1000})
-    except Exception:
-        # When maps.service is absent in a unit test or minimal sim, do not block teleop switches.
-        return
-    if not isinstance(response, Mapping):
-        return
-    operations = response.get("operations")
-    if not isinstance(operations, list):
-        return
+    except Exception as exc:
+        raise ModeSwitchError(
+            "map_save_status_unavailable",
+            f"Failed to verify active SaveMap operations: {exc}",
+            status_code=503,
+        ) from exc
+    if not isinstance(response, Mapping) or not isinstance(response.get("operations"), list):
+        raise ModeSwitchError(
+            "map_save_status_unavailable",
+            "mapd returned invalid SaveMap operation listing",
+            status_code=503,
+        )
+    operations = response["operations"]
     active: list[str] = []
     for op in operations:
         if not isinstance(op, Mapping):

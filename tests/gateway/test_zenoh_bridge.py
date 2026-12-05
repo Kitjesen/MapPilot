@@ -36,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 
 
 class _FakeNav:
-    def stop_motion(self, reason: str = "stop") -> bool:
+    def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
         return True
 
     def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
@@ -159,6 +159,7 @@ def test_gateway_zenoh_bridge() -> None:
 
 
 # Zenoh mode_switch enforces control lease and E-STOP identically to HTTP /api/v1/mode/switch.
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
 def test_zenoh_mode_switch_guards() -> None:
     from gateway.services.commands import ControlLease
     from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA

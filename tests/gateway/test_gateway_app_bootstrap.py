@@ -461,8 +461,6 @@ def test_app_capabilities_keep_all_real_operator_products_available():
         "map",
         "explore",
         "nav",
-        "tracking",
-        "inspection",
     } == {name for name, item in products.items() if item["available"] is True}
 
 

@@ -1,0 +1,51 @@
+[Unit]
+Description=LingTu optional Python semantic AI sidecar
+After=network-online.target lt-host.service
+Wants=network-online.target
+PartOf=lt-stack.target
+
+[Service]
+Type=simple
+User=lingtu
+Group=lingtu
+# Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
+LimitMEMLOCK=256M
+SupplementaryGroups=video render
+WorkingDirectory=/opt/lingtu/current
+Environment=HOME=/var/lib/lingtu
+Environment=LINGTU_REPO=/opt/lingtu/current
+Environment=LINGTU_SYSTEMD_UNIT=lt-agent.service
+Environment=LINGTU_ENV=real
+Environment=LINGTU_MODULE_TRANSPORT=local
+Environment=LINGTU_TELEOP_BRIDGE_ADDR=
+Environment=LINGTU_NAV_CLIENT_LIB=/opt/lingtu/current/lib/liblingtu_nav_client.so
+Environment=LINGTU_INSPECTION_LIBRARY=/opt/lingtu/current/lib/liblingtu_inspection.so
+Environment=LINGTU_INSPECTION_DIR=/var/lib/lingtu/inspection
+Environment=LINGTU_INSPECTION_EVIDENCE_BRIDGE_LIBRARY=/opt/lingtu/current/lib/liblingtu_inspection_evidence_bridge.so
+Environment=LINGTU_INSPECTION_EVIDENCE_DIR=/var/lib/lingtu/inspection_evidence
+Environment=LINGTU_INSPECTION_EVIDENCE_STATUS_FILE=/dev/shm/lingtu/inspection_evidence_status.json
+Environment=LINGTU_DDS_DOMAIN_ID=0
+Environment=LINGTU_PROFILE=standard
+Environment=LINGTU_ENABLE_AGENT_SIDECAR=0
+Environment=LINGTU_AGENT_SIDECAR=1
+Environment=LINGTU_AGENT_HOST=127.0.0.1
+Environment=LINGTU_AGENT_PORT=5051
+Environment=LINGTU_GATEWAY_HOST=127.0.0.1
+Environment=LINGTU_GATEWAY_PORT=5051
+Environment=LINGTU_GATEWAY_GRPC_PORT=5053
+Environment=LINGTU_YUNZHUO_AVOID_BRIDGE=0
+Environment=LINGTU_DRIFT_WATCHDOG=0
+Environment=LINGTU_BLACKBOX_ENABLED=0
+Environment=LINGTU_VOICE_AUDIO_URL=
+EnvironmentFile=-/etc/lingtu/models.env
+EnvironmentFile=-/etc/lingtu/gateway.env
+EnvironmentFile=-/etc/lingtu/map-client.env
+EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/doso/robot-cloud/agent/agent.env
+ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_agent_sidecar.sh
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=20

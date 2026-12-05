@@ -1,0 +1,1538 @@
+//! Direct Zenoh + NavClient + Camera SHM runtime bridge and deterministic offline mock backend.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lingtu_camera_rt::shm::{unix_time_ns, ColorFrame, ColorReader};
+use lingtu_nav_client::client::{
+    make_request_id, now_header, now_unix_ns, quat_from_yaw, yaw_from_quat, NavClient,
+};
+use lingtu_pointcloud_codec::sim_pack::unpack_pointcloud2_xyz_strided;
+use lingtu_recording_core_rs::recording_catalog::{
+    inspect_recording_catalog, recording_state_is_active,
+};
+use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
+use lingtu_zenoh_bus::{BusSession, TypedPublisher};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+use crate::http_util::unix_now_s;
+use crate::state::{
+    CommandOutcome, GatewayState, GoalDispatch, ImuSample, LiveTelemetry, MapActivationOp,
+    PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome,
+};
+
+/// Recorded teleop sample for deterministic offline verification.
+#[derive(Debug, Clone)]
+pub struct RecordedVelocity {
+    pub source_id: String,
+    pub vx: f64,
+    pub vy: f64,
+    pub wz: f64,
+    pub deadman: bool,
+    pub manual_mode: bool,
+}
+
+#[derive(Debug, Default)]
+struct MockState {
+    goals: Vec<GoalDispatch>,
+    nav_commands: Vec<(i32, String)>,
+    velocities: Vec<RecordedVelocity>,
+    operator_controls: Vec<(String, i32, String)>,
+    explore_commands: Vec<(i32, String, String)>,
+    directed_targets: Vec<Option<(f64, f64, f64)>>,
+    inspection_commands: Vec<(i32, String, String)>,
+    slam_actions: Vec<(String, String)>,
+    map_activations: Vec<(MapActivationOp, String)>,
+    active_save_job: Option<String>,
+    active_recording: Option<String>,
+    fail_slam_action: Option<String>,
+    fail_nav_configure: bool,
+    fail_stop: bool,
+    stop_confirmed: bool,
+    camera_jpeg: Option<(Vec<u8>, u32, u32)>,
+}
+
+/// Deterministic zero-network backend used by `--no-zenoh` and integration tests.
+#[derive(Default)]
+pub struct OfflineMockBackend {
+    inner: Mutex<MockState>,
+}
+
+impl OfflineMockBackend {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_active_save_job(&self, job: Option<String>) {
+        self.inner.lock().active_save_job = job;
+    }
+
+    pub fn set_active_recording(&self, state: Option<String>) {
+        self.inner.lock().active_recording = state;
+    }
+
+    pub fn set_fail_slam_action(&self, action: Option<String>) {
+        self.inner.lock().fail_slam_action = action;
+    }
+
+    pub fn set_fail_nav_configure(&self, fail: bool) {
+        self.inner.lock().fail_nav_configure = fail;
+    }
+
+    pub fn set_fail_stop(&self, fail: bool) {
+        self.inner.lock().fail_stop = fail;
+    }
+
+    pub fn set_stop_confirmed(&self, confirmed: bool) {
+        self.inner.lock().stop_confirmed = confirmed;
+    }
+
+    pub fn set_camera_jpeg(&self, jpeg: Vec<u8>, width: u32, height: u32) {
+        self.inner.lock().camera_jpeg = Some((jpeg, width, height));
+    }
+
+    pub fn recorded_velocities(&self) -> Vec<RecordedVelocity> {
+        self.inner.lock().velocities.clone()
+    }
+
+    pub fn recorded_operator_controls(&self) -> Vec<(String, i32, String)> {
+        self.inner.lock().operator_controls.clone()
+    }
+
+    pub fn recorded_directed_targets(&self) -> Vec<Option<(f64, f64, f64)>> {
+        self.inner.lock().directed_targets.clone()
+    }
+
+    pub fn recorded_inspection_commands(&self) -> Vec<(i32, String, String)> {
+        self.inner.lock().inspection_commands.clone()
+    }
+
+    pub fn recorded_nav_commands(&self) -> Vec<(i32, String)> {
+        self.inner.lock().nav_commands.clone()
+    }
+
+    pub fn recorded_slam_actions(&self) -> Vec<(String, String)> {
+        self.inner.lock().slam_actions.clone()
+    }
+
+    pub fn recorded_map_activations(&self) -> Vec<(MapActivationOp, String)> {
+        self.inner.lock().map_activations.clone()
+    }
+}
+
+impl RuntimeBackend for OfflineMockBackend {
+    fn is_live_zenoh(&self) -> bool {
+        false
+    }
+
+    fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
+        if self.inner.lock().stop_confirmed {
+            Ok(())
+        } else {
+            Err(format!("no simulated stop confirmation for '{request_id}'"))
+        }
+    }
+
+    fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
+        self.inner.lock().goals.push(req.clone());
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-goal"),
+            task_id: req.task_id.clone(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_nav_simple(
+        &self,
+        kind: i32,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard.nav_commands.push((kind, reason.to_owned()));
+        if kind == enums::NavigationCommandKind::STOP && guard.fail_stop {
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: make_request_id("mock-nav"),
+                task_id: task_id.to_owned(),
+                reason: "injected STOP rejection".to_owned(),
+            });
+        }
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-nav"),
+            task_id: task_id.to_owned(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn configure_nav_mode(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard.nav_commands.push((
+            enums::NavigationCommandKind::CONFIGURE_MODE,
+            format!(
+                "mode={control_mode}:avoid={teleop_local_planner}:map={map_id}:path={map_path}:{reason}"
+            ),
+        ));
+        if guard.fail_nav_configure && !reason.starts_with("mode_switch_fallback") {
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: make_request_id("mock-cfg"),
+                task_id: String::new(),
+                reason: "injected navd configure failure".to_owned(),
+            });
+        }
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-cfg"),
+            task_id: String::new(),
+            reason: "configured (offline mock)".to_owned(),
+        })
+    }
+
+    fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.lock().nav_commands.push((
+            enums::NavigationCommandKind::TASK_SPEED_LIMIT,
+            format!("speed={max_speed_mps}:{reason}"),
+        ));
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-spd"),
+            task_id: String::new(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.lock().nav_commands.push((
+            enums::NavigationCommandKind::SWITCH_PROFILE,
+            format!("profile={profile}:{reason}"),
+        ));
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-prof"),
+            task_id: String::new(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_operator_control(
+        &self,
+        source_id: &str,
+        _epoch: u64,
+        _seq: u64,
+        action: i32,
+        _ttl_ms: u32,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .lock()
+            .operator_controls
+            .push((source_id.to_owned(), action, reason.to_owned()));
+        Ok(())
+    }
+
+    fn send_operator_sample(
+        &self,
+        source_id: &str,
+        _epoch: u64,
+        _seq: u64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        deadman: bool,
+        manual_mode: bool,
+        _freshness_ms: u32,
+    ) -> Result<(), String> {
+        self.inner.lock().velocities.push(RecordedVelocity {
+            source_id: source_id.to_owned(),
+            vx,
+            vy,
+            wz,
+            deadman,
+            manual_mode,
+        });
+        Ok(())
+    }
+
+    fn send_explore_command(
+        &self,
+        kind: i32,
+        route: &str,
+        map_id: &str,
+        _reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner
+            .lock()
+            .explore_commands
+            .push((kind, route.to_owned(), map_id.to_owned()));
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-exp"),
+            task_id: String::new(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_slam_relocalization(
+        &self,
+        action: &str,
+        map_path: &str,
+        _initial_pose: Option<[f64; 4]>,
+        _timeout_s: f64,
+    ) -> Result<SlamRelocOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard
+            .slam_actions
+            .push((action.to_owned(), map_path.to_owned()));
+        if guard.fail_slam_action.as_deref() == Some(action) {
+            return Ok(SlamRelocOutcome {
+                success: false,
+                action: action.to_owned(),
+                state: "FAILED".to_owned(),
+                message: format!("injected slam failure on {action}"),
+                quality: 0.0,
+                map_loaded: false,
+                track_against_map_supported: true,
+                track_against_map_enabled: false,
+            });
+        }
+        let state_label = match action {
+            "start-mapping" | "restore-mapping" => "MAPPING",
+            "start-localization" | "relocalize" | "initial-pose" => "LOCALIZED",
+            "reset" => "RESET",
+            _ => "ODOMETRY",
+        };
+        Ok(SlamRelocOutcome {
+            success: true,
+            action: action.to_owned(),
+            state: state_label.to_owned(),
+            message: format!("mock slam {action} ok"),
+            quality: if state_label == "LOCALIZED" { 0.92 } else { 0.0 },
+            map_loaded: !map_path.is_empty(),
+            track_against_map_supported: true,
+            track_against_map_enabled: state_label == "LOCALIZED",
+        })
+    }
+
+    fn mapd_query(&self, _request: Value) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    fn map_activation(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        _reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner
+            .lock()
+            .map_activations
+            .push((op, map_id.to_owned()));
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-map"),
+            task_id: String::new(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn clear_cloud(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.inner.lock().camera_jpeg.clone()
+    }
+
+    fn active_save_map_job(&self) -> Option<String> {
+        self.inner.lock().active_save_job.clone()
+    }
+
+    fn active_recording_state(&self) -> Option<String> {
+        self.inner.lock().active_recording.clone()
+    }
+
+    fn send_plan_preview(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        _acceptance_radius_m: f64,
+        _timeout_s: f64,
+    ) -> Result<PlanPreviewOutcome, String> {
+        Ok(PlanPreviewOutcome {
+            feasible: true,
+            start_valid: true,
+            reason: "preview_ok (offline mock)".to_owned(),
+            elapsed_ms: 0.4,
+            planner: "octoplanner3d_mock".to_owned(),
+            start: [0.0, 0.0, 0.0],
+            goal: [x, y, z],
+            path: vec![[0.0, 0.0, 0.0], [x * 0.5, y * 0.5, z * 0.5], [x, y, z]],
+        })
+    }
+
+    fn send_directed_exploration(
+        &self,
+        target: Option<(f64, f64, f64)>,
+        _reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.lock().directed_targets.push(target);
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-dir"),
+            task_id: String::new(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_inspection_command(
+        &self,
+        kind: i32,
+        task_id: &str,
+        route_id: &str,
+        _route_revision: u64,
+        _reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.lock().inspection_commands.push((
+            kind,
+            task_id.to_owned(),
+            route_id.to_owned(),
+        ));
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-insp"),
+            task_id: task_id.to_owned(),
+            reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+}
+
+/// Live Zenoh + NavClient + Camera SHM backend with persistent high-rate operator publishers.
+pub struct ZenohRuntimeBackend {
+    session: BusSession,
+    nav: NavClient,
+    op_ctrl_pub: TypedPublisher<msg::OperatorMotionControl>,
+    op_sample_pub: TypedPublisher<msg::OperatorMotionSample>,
+    camera_shm_name: String,
+    recording_root: PathBuf,
+    nav_status_file: PathBuf,
+    stop: Arc<AtomicBool>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ZenohRuntimeBackend {
+    pub fn open(
+        domain_id: u32,
+        camera_shm_name: String,
+        recording_root: PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        let session = BusSession::open(domain_id as i32, None)?;
+        let nav = NavClient::open(domain_id, "lingtu_gateway")?;
+        let op_ctrl_pub = session.declare_typed_publisher::<msg::OperatorMotionControl>(
+            topics::OPERATOR_MOTION_CONTROL.wire_key,
+            topics::OPERATOR_MOTION_CONTROL.qos,
+        )?;
+        let op_sample_pub = session.declare_typed_publisher::<msg::OperatorMotionSample>(
+            topics::OPERATOR_MOTION_SAMPLE.wire_key,
+            topics::OPERATOR_MOTION_SAMPLE.qos,
+        )?;
+        Ok(Arc::new(Self {
+            session,
+            nav,
+            op_ctrl_pub,
+            op_sample_pub,
+            camera_shm_name,
+            recording_root,
+            nav_status_file: nav_status_file(),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        }))
+    }
+
+    /// Starts background telemetry & point-cloud subscription loop updating `state`.
+    pub fn start_subscriptions(self: &Arc<Self>, state: Arc<GatewayState>) {
+        let stop = Arc::clone(&self.stop);
+        let domain_id = self.session.domain_id();
+        let handle = thread::Builder::new()
+            .name("gateway-zenoh-sub".to_owned())
+            .spawn(move || {
+                run_subscription_loop(domain_id, stop, state);
+            })
+            .ok();
+        *self.worker.lock() = handle;
+    }
+}
+
+impl RuntimeBackend for ZenohRuntimeBackend {
+    fn is_live_zenoh(&self) -> bool {
+        true
+    }
+
+    fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
+        wait_for_nav_stop(&self.nav_status_file, request_id, Duration::from_secs(4))
+    }
+
+    fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
+        let ack = self.nav.send_goal_with_options(
+            req.x,
+            req.y,
+            req.z,
+            req.yaw,
+            &req.task_id,
+            "",
+            req.continue_motion,
+            req.acceptance_radius_m,
+            req.max_speed_mps,
+            Duration::from_secs(5),
+        )?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_nav_simple(
+        &self,
+        kind: i32,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let ack = self
+            .nav
+            .send_simple(kind, task_id, reason, "", Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn configure_nav_mode(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut req = msg::NavigationCommandRequest::default();
+        req.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
+        req.control_mode = control_mode;
+        req.teleop_local_planner = teleop_local_planner;
+        req.map_id = map_id.to_owned();
+        req.map_path = map_path.to_owned();
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_nav_command(req, Duration::from_secs(5))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
+        let mut req = msg::NavigationCommandRequest::default();
+        req.kind = enums::NavigationCommandKind::TASK_SPEED_LIMIT;
+        req.max_speed_mps = max_speed_mps;
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_nav_command(req, Duration::from_secs(3))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
+        let mut req = msg::NavigationCommandRequest::default();
+        req.kind = enums::NavigationCommandKind::SWITCH_PROFILE;
+        req.profile_name = profile.to_owned();
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_nav_command(req, Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_operator_control(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        action: i32,
+        ttl_ms: u32,
+        reason: &str,
+    ) -> Result<(), String> {
+        let ctrl = msg::OperatorMotionControl {
+            header: now_header("base_link"),
+            source_id: source_id.to_owned(),
+            source_epoch: epoch,
+            source_sequence: seq,
+            request_id: make_request_id("gw-op"),
+            action,
+            lease_ttl_ms: ttl_ms,
+            reason: reason.to_owned(),
+        };
+        self.op_ctrl_pub.publish(&ctrl)
+    }
+
+    fn send_operator_sample(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        deadman: bool,
+        manual_mode: bool,
+        freshness_ms: u32,
+    ) -> Result<(), String> {
+        let sample = msg::OperatorMotionSample {
+            header: now_header("base_link"),
+            source_id: source_id.to_owned(),
+            source_epoch: epoch,
+            source_sequence: seq,
+            request_id: format!("gw-vel-{seq}"),
+            deadman,
+            manual_mode,
+            velocity: msg::Twist {
+                linear: msg::Vector3 { x: vx, y: vy, z: 0.0 },
+                angular: msg::Vector3 { x: 0.0, y: 0.0, z: wz },
+            },
+            freshness_budget_ms: freshness_ms,
+            source_stamp_ns: now_unix_ns(),
+        };
+        self.op_sample_pub.publish(&sample)
+    }
+
+    fn send_explore_command(
+        &self,
+        kind: i32,
+        route: &str,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut req = msg::ExplorationCommandRequest::default();
+        req.kind = kind;
+        req.route = route.to_owned();
+        req.map_id = map_id.to_owned();
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_explore_command(req, Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.exploration_run_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_slam_relocalization(
+        &self,
+        action: &str,
+        map_path: &str,
+        initial_pose: Option<[f64; 4]>,
+        timeout_s: f64,
+    ) -> Result<SlamRelocOutcome, String> {
+        let request_id = make_request_id("gw-slam");
+        let (has_initial_pose, pose) = match initial_pose {
+            Some([x, y, z, yaw]) => (
+                true,
+                msg::Pose {
+                    position: msg::Point { x, y, z },
+                    orientation: quat_from_yaw(yaw),
+                },
+            ),
+            None => (false, msg::Pose::default()),
+        };
+
+        let req = msg::RelocalizationRequest {
+            request_id: request_id.clone(),
+            action: action.to_owned(),
+            engine: String::new(),
+            map_path: map_path.to_owned(),
+            has_initial_pose,
+            initial_pose: pose,
+            timeout_s,
+        };
+
+        let pub_ = self
+            .session
+            .declare_typed_publisher::<msg::RelocalizationRequest>(
+                topics::SLAM_RELOCALIZATION_REQUEST.wire_key,
+                topics::SLAM_RELOCALIZATION_REQUEST.qos,
+            )?;
+        let sub = self
+            .session
+            .declare_typed_subscriber::<msg::RelocalizationResponse>(
+                topics::SLAM_RELOCALIZATION_RESPONSE.wire_key,
+                topics::SLAM_RELOCALIZATION_RESPONSE.qos,
+            )?;
+
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.5, 30.0));
+        let mut next_pub = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_pub {
+                pub_.publish(&req)?;
+                next_pub = Instant::now() + Duration::from_millis(150);
+            }
+            if let Some((resp, _)) = sub.wait_take(Duration::from_millis(30))? {
+                if resp.request_id == request_id {
+                    return Ok(SlamRelocOutcome {
+                        success: resp.success,
+                        action: resp.action,
+                        state: resp.state,
+                        message: resp.message,
+                        quality: resp.quality,
+                        map_loaded: resp.map_loaded,
+                        track_against_map_supported: resp.track_against_map_supported,
+                        track_against_map_enabled: resp.track_against_map_enabled,
+                    });
+                }
+            }
+        }
+        Err(format!("slamd relocalization '{action}' timed out"))
+    }
+
+    fn mapd_query(&self, request: Value) -> Result<Option<Value>, String> {
+        let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+        let Some(reply) = self.session.get("rt/maps/query", &payload, 3000)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_slice::<Value>(&reply)
+            .map_err(|e| format!("invalid mapd reply JSON: {e}"))?;
+        Ok(Some(parsed))
+    }
+
+    fn map_activation(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let request_id = make_request_id("gw-map");
+        let operation = match op {
+            MapActivationOp::Stage => msg::MapActivationOperation::MapActivationStage,
+            MapActivationOp::Restore => msg::MapActivationOperation::MapActivationRestore,
+            MapActivationOp::Verify => msg::MapActivationOperation::MapActivationVerify,
+            MapActivationOp::Clear => msg::MapActivationOperation::MapActivationClear,
+        };
+        let target = msg::MapIdentity {
+            present: !map_id.is_empty(),
+            map_id: map_id.to_owned(),
+            content_epoch: 0,
+            frame_id: "map".to_owned(),
+            artifacts: Vec::new(),
+        };
+        let req = msg::MapActivationRequest {
+            request_id: request_id.clone(),
+            operation,
+            target,
+            previous: msg::MapIdentity::default(),
+            caller: "lingtu_gateway".to_owned(),
+            reason: reason.to_owned(),
+        };
+
+        let pub_ = self
+            .session
+            .declare_typed_publisher::<msg::MapActivationRequest>(
+                topics::MAPS_ACTIVATION_REQUEST.wire_key,
+                topics::MAPS_ACTIVATION_REQUEST.qos,
+            )?;
+        let sub = self
+            .session
+            .declare_typed_subscriber::<msg::MapActivationAck>(
+                topics::MAPS_ACTIVATION_ACK.wire_key,
+                topics::MAPS_ACTIVATION_ACK.qos,
+            )?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut next_pub = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_pub {
+                pub_.publish(&req)?;
+                next_pub = Instant::now() + Duration::from_millis(150);
+            }
+            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(30))? {
+                if ack.request_id == request_id {
+                    return Ok(CommandOutcome {
+                        accepted: ack.accepted,
+                        request_id: ack.request_id,
+                        task_id: ack.active.map_id,
+                        reason: ack.message,
+                    });
+                }
+            }
+        }
+        Err("mapd activation timed out".to_owned())
+    }
+
+    fn clear_cloud(&self) -> Result<(), String> {
+        self.nav.publish_clear("cloud")
+    }
+
+    fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let mut reader = ColorReader::new(&self.camera_shm_name).ok()?;
+        let mut frame = ColorFrame::default();
+        let max_age_ns = 3_000_000_000u64;
+        if reader
+            .read_latest(&mut frame, unix_time_ns(), max_age_ns)
+            .ok()?
+        {
+            if frame.encoding.eq_ignore_ascii_case("jpeg")
+                || frame.encoding.eq_ignore_ascii_case("mjpeg")
+                || frame.payload.starts_with(&[0xFF, 0xD8])
+            {
+                return Some((frame.payload, frame.width, frame.height));
+            }
+        }
+        None
+    }
+
+    fn active_save_map_job(&self) -> Option<String> {
+        let reply = self
+            .mapd_query(json!({"action": "list_save_map_jobs"}))
+            .ok()
+            .flatten()?;
+        extract_active_save_map_job(&reply)
+    }
+
+    fn active_recording_state(&self) -> Option<String> {
+        check_recording_catalog_active(&self.recording_root)
+    }
+
+    fn send_plan_preview(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        acceptance_radius_m: f64,
+        timeout_s: f64,
+    ) -> Result<PlanPreviewOutcome, String> {
+        let request_id = make_request_id("gw-plan");
+        let req = msg::PlanRequest {
+            header: now_header("map"),
+            request_id: request_id.clone(),
+            goal: msg::Point { x, y, z },
+            acceptance_radius_m: acceptance_radius_m.max(0.0),
+        };
+        let pub_ = self.session.declare_typed_publisher::<msg::PlanRequest>(
+            topics::PLAN_REQUEST.wire_key,
+            topics::PLAN_REQUEST.qos,
+        )?;
+        let sub = self.session.declare_typed_subscriber::<msg::PlanResult>(
+            topics::PLAN_RESULT.wire_key,
+            topics::PLAN_RESULT.qos,
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.5, 15.0));
+        let mut next_pub = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_pub {
+                pub_.publish(&req)?;
+                next_pub = Instant::now() + Duration::from_millis(150);
+            }
+            if let Some((res, _)) = sub.wait_take(Duration::from_millis(30))? {
+                if res.request_id == request_id {
+                    return Ok(PlanPreviewOutcome {
+                        feasible: res.feasible,
+                        start_valid: res.start_valid,
+                        reason: res.reason,
+                        elapsed_ms: res.elapsed_ms,
+                        planner: res.planner,
+                        start: [res.start.x, res.start.y, res.start.z],
+                        goal: [res.goal.x, res.goal.y, res.goal.z],
+                        path: res.path.into_iter().map(|p| [p.x, p.y, p.z]).collect(),
+                    });
+                }
+            }
+        }
+        Err("navd plan preview timed out".to_owned())
+    }
+
+    fn send_directed_exploration(
+        &self,
+        target: Option<(f64, f64, f64)>,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut req = msg::ExplorationCommandRequest::default();
+        match target {
+            Some((x, y, ttl_s)) => {
+                req.kind = enums::ExplorationCommandKind::SET_DIRECTED_TARGET;
+                req.has_directed_target = true;
+                req.directed_target_x = x;
+                req.directed_target_y = y;
+                req.directed_target_ttl_s = ttl_s;
+            }
+            None => {
+                req.kind = enums::ExplorationCommandKind::CLEAR_DIRECTED_TARGET;
+                req.has_directed_target = false;
+            }
+        }
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_explore_command(req, Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.exploration_run_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_inspection_command(
+        &self,
+        kind: i32,
+        task_id: &str,
+        route_id: &str,
+        route_revision: u64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let request_id = make_request_id("gw-insp");
+        let req = msg::InspectionTaskRequest {
+            header: now_header("map"),
+            task_id: task_id.to_owned(),
+            request_id: request_id.clone(),
+            kind,
+            route_id: route_id.to_owned(),
+            route_revision,
+            reason: reason.to_owned(),
+        };
+        let pub_ = self
+            .session
+            .declare_typed_publisher::<msg::InspectionTaskRequest>(
+                topics::INSPECTION_TASK_REQUEST.wire_key,
+                topics::INSPECTION_TASK_REQUEST.qos,
+            )?;
+        let sub = self
+            .session
+            .declare_typed_subscriber::<msg::InspectionTaskAck>(
+                topics::INSPECTION_TASK_ACK.wire_key,
+                topics::INSPECTION_TASK_ACK.qos,
+            )?;
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut next_pub = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_pub {
+                pub_.publish(&req)?;
+                next_pub = Instant::now() + Duration::from_millis(120);
+            }
+            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(25))? {
+                if ack.request_id == request_id {
+                    return Ok(CommandOutcome {
+                        accepted: ack.accepted,
+                        request_id: ack.request_id,
+                        task_id: ack.task_id,
+                        reason: ack.reason,
+                    });
+                }
+            }
+        }
+        Err("inspection task command timed out".to_owned())
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Parses `mapd` `list_save_map_jobs` JSON (handling `state` from `SaveJob::to_status_json`
+/// as well as legacy `status`, and `operation_id`/`job_id`).
+pub fn extract_active_save_map_job(reply: &Value) -> Option<String> {
+    let jobs = reply.get("jobs").and_then(Value::as_array)?;
+    for job in jobs {
+        let state = job
+            .get("state")
+            .or_else(|| job.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING") {
+            return Some(
+                job.get("operation_id")
+                    .or_else(|| job.get("job_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("active")
+                    .to_owned(),
+            );
+        }
+    }
+    None
+}
+
+pub fn nav_status_file() -> PathBuf {
+    let configured = std::env::var("LINGTU_NAV_STATUS_FILE").unwrap_or_default();
+    if !configured.trim().is_empty() {
+        return PathBuf::from(configured.trim());
+    }
+    if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
+        let root = std::env::var("LINGTU_SESSION_ROOT").unwrap_or_default();
+        if !root.trim().is_empty() {
+            return Path::new(root.trim()).join("nav.status.json");
+        }
+    }
+    PathBuf::from("/dev/shm/lingtu/nav_endpoint_status.json")
+}
+
+pub fn traversability_status_file() -> PathBuf {
+    let configured = std::env::var("LINGTU_TRAVERSABILITY_STATUS_FILE").unwrap_or_default();
+    if !configured.trim().is_empty() {
+        return PathBuf::from(configured.trim());
+    }
+    if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
+        let root = std::env::var("LINGTU_SESSION_ROOT").unwrap_or_default();
+        if !root.trim().is_empty() {
+            return Path::new(root.trim()).join("traversability.status.json");
+        }
+    }
+    PathBuf::from("/dev/shm/lingtu/traversability_status.json")
+}
+
+fn wait_for_nav_stop(path: &Path, request_id: &str, timeout: Duration) -> Result<(), String> {
+    if request_id.is_empty() {
+        return Err("navd STOP acknowledgement is missing request_id".to_owned());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut detail = String::from("no matching stop evidence");
+    loop {
+        if let Some(status) = std::fs::read(path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        {
+            let stop = &status["motion_stop_evidence"];
+            let fresh = status["stamp_s"]
+                .as_f64()
+                .is_some_and(|stamp| (0.0..=1.0).contains(&(unix_now_s() - stamp)));
+            if fresh && stop["request_id"].as_str() == Some(request_id) {
+                if stop["state"] == "CONFIRMED" {
+                    return Ok(());
+                }
+                if let Some(reason) = stop["reason"].as_str() {
+                    detail = reason.to_owned();
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("navd STOP '{request_id}' not confirmed: {detail}"));
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_stop_evidence_matches() {
+        let path = std::env::temp_dir().join(format!("{}.json", make_request_id("nav-stop")));
+        let snapshot = |stamp_s, request_id, state| {
+            json!({
+                "stamp_s": stamp_s,
+                "motion_stop_evidence": {"request_id": request_id, "state": state},
+            })
+        };
+        for status in [
+            snapshot(unix_now_s(), "old-request", "CONFIRMED"),
+            snapshot(unix_now_s() - 2.0, "current-request", "CONFIRMED"),
+            snapshot(unix_now_s(), "current-request", "PENDING"),
+        ] {
+            std::fs::write(&path, status.to_string()).unwrap();
+            assert!(wait_for_nav_stop(&path, "current-request", Duration::ZERO).is_err());
+        }
+
+        let current = snapshot(unix_now_s(), "current-request", "CONFIRMED");
+        std::fs::write(&path, current.to_string()).unwrap();
+        assert!(wait_for_nav_stop(&path, "current-request", Duration::ZERO).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+pub fn resolve_recording_root() -> PathBuf {
+    if let Ok(raw) = std::env::var("LINGTU_RECORDING_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match home {
+        Some(h) => PathBuf::from(h).join("data").join("lingtu").join("recordings"),
+        None => PathBuf::from("data/lingtu/recordings"),
+    }
+}
+
+/// Inspects the `lingtu_recorder` catalog via `lingtu_recording_core_rs`.
+/// Fails closed if any active session exists or if multiple active sessions are reported.
+pub fn check_recording_catalog_active(root: &Path) -> Option<String> {
+    match inspect_recording_catalog(root, 256, 2048) {
+        Ok(snap) => snap.selected.and_then(|sel| {
+            recording_state_is_active(&sel.state).then_some(sel.state)
+        }),
+        Err(err) if err.catalog_code() == Some("multiple_recordings_active") => {
+            Some("multiple_recordings_active".to_owned())
+        }
+        Err(err) => {
+            tracing::warn!(
+                code = ?err.catalog_code(),
+                message = %err.message(),
+                "recording catalog check failed"
+            );
+            None
+        }
+    }
+}
+
+/// Applies an incoming `navd` `NavigationState` to telemetry, including syncing external E-stop.
+pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::NavigationState) {
+    let external_estop = nav.hold_reason == "estop_latched";
+    tel.nav.control_mode = nav.control_mode;
+    tel.nav.teleop_local_planner = nav.teleop_local_planner;
+    tel.nav.lifecycle_state = nav.lifecycle_state;
+    tel.nav.active_task_id = nav.active_task_id;
+    tel.nav.active_request_id = nav.active_request_id;
+    tel.nav.map_id = nav.map_id;
+    tel.nav.planning_state = nav.planning_state;
+    tel.nav.execution_state = nav.execution_state;
+    tel.nav.recovery_state = nav.recovery_state;
+    tel.nav.progress = nav.progress;
+    tel.nav.authority = nav.authority;
+    tel.nav.hold_reason = nav.hold_reason;
+    tel.nav.failure_code = nav.failure_code;
+    tel.nav.updated_at = Some(Instant::now());
+
+    if external_estop {
+        tel.safety.estop_latched = true;
+        tel.safety.estop_reason = "estop_latched".to_owned();
+        if tel.safety.estop_source.is_empty() {
+            tel.safety.estop_source = "navd".to_owned();
+        }
+        tel.safety.zero_output = true;
+        tel.safety.updated_at = Some(Instant::now());
+    } else if tel.safety.estop_latched && tel.safety.estop_source == "navd" {
+        tel.safety.estop_latched = false;
+        tel.safety.estop_reason.clear();
+        tel.safety.estop_source.clear();
+        tel.safety.updated_at = Some(Instant::now());
+    }
+}
+
+fn extract_pointcloud2_xyz(cloud: &msg::PointCloud2) -> Vec<[f32; 3]> {
+    let step = cloud.point_step as usize;
+    if step == 0 || cloud.data.is_empty() {
+        return Vec::new();
+    }
+    let mut off_x = None;
+    let mut off_y = None;
+    let mut off_z = None;
+    for f in &cloud.fields {
+        match f.name.as_str() {
+            "x" => off_x = Some(f.offset as usize),
+            "y" => off_y = Some(f.offset as usize),
+            "z" => off_z = Some(f.offset as usize),
+            _ => {}
+        }
+    }
+    let (Some(ox), Some(oy), Some(oz)) = (off_x, off_y, off_z) else {
+        return Vec::new();
+    };
+    let count = (cloud.width as usize)
+        .saturating_mul((cloud.height as usize).max(1))
+        .min(cloud.data.len() / step);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut flat = vec![0.0f32; count * 3];
+    let Ok(kept) = unpack_pointcloud2_xyz_strided(
+        &cloud.data,
+        count,
+        step,
+        ox,
+        oy,
+        oz,
+        true,
+        &mut flat,
+    ) else {
+        return Vec::new();
+    };
+    flat[..kept * 3]
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect()
+}
+
+fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<GatewayState>) {
+    let session = match BusSession::open(domain_id, None) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(error = %err, "gateway zenoh subscription session failed");
+            return;
+        }
+    };
+
+    let odom_sub = session
+        .declare_typed_subscriber::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos)
+        .ok();
+    let nav_sub = session
+        .declare_typed_subscriber::<msg::NavigationState>(
+            topics::NAV_STATE.wire_key,
+            topics::NAV_STATE.qos,
+        )
+        .ok();
+    let driver_sub = session
+        .declare_typed_subscriber::<msg::DriverControlState>(
+            topics::DRIVER_CONTROL_STATE.wire_key,
+            topics::DRIVER_CONTROL_STATE.qos,
+        )
+        .ok();
+    let loc_health_sub = session
+        .declare_typed_subscriber::<msg::Text>(
+            topics::LOCALIZATION_HEALTH.wire_key,
+            topics::LOCALIZATION_HEALTH.qos,
+        )
+        .ok();
+    let loc_qual_sub = session
+        .declare_typed_subscriber::<msg::Float32>(
+            topics::LOCALIZATION_QUALITY.wire_key,
+            topics::LOCALIZATION_QUALITY.qos,
+        )
+        .ok();
+    let exp_evt_sub = session
+        .declare_typed_subscriber::<msg::ExplorationRunEvent>(
+            topics::EXPLORATION_RUN_EVENT.wire_key,
+            topics::EXPLORATION_RUN_EVENT.qos,
+        )
+        .ok();
+    let global_path_sub = session
+        .declare_typed_subscriber::<msg::Path>(
+            topics::GLOBAL_PATH.wire_key,
+            topics::GLOBAL_PATH.qos,
+        )
+        .ok();
+    let local_path_sub = session
+        .declare_typed_subscriber::<msg::Path>(topics::LOCAL_PATH.wire_key, topics::LOCAL_PATH.qos)
+        .ok();
+    let map_state_sub = session
+        .declare_typed_subscriber::<msg::MapRuntimeState>(
+            topics::MAPS_STATE.wire_key,
+            topics::MAPS_STATE.qos,
+        )
+        .ok();
+    let map_cloud_sub = session
+        .declare_typed_subscriber::<msg::PointCloud2>(
+            topics::MAP_CLOUD.wire_key,
+            topics::MAP_CLOUD.qos,
+        )
+        .ok();
+    let reg_cloud_sub = session
+        .declare_typed_subscriber::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .ok();
+    let imu_body_sub = session
+        .declare_typed_subscriber::<msg::Imu>(topics::IMU_BODY.wire_key, topics::IMU_BODY.qos)
+        .ok();
+    let imu_raw_sub = session
+        .declare_typed_subscriber::<msg::Imu>(topics::IMU.wire_key, topics::IMU.qos)
+        .ok();
+    let joints_sub = session
+        .declare_typed_subscriber::<msg::JointState>(
+            topics::ROBOT_JOINT_STATES.wire_key,
+            topics::ROBOT_JOINT_STATES.qos,
+        )
+        .ok();
+    let insp_status_sub = session
+        .declare_typed_subscriber::<msg::InspectionStatus>(
+            topics::INSPECTION_STATUS.wire_key,
+            topics::INSPECTION_STATUS.qos,
+        )
+        .ok();
+
+    let mut last_sse_emit = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut dirty = false;
+
+        if let Some(sub) = &odom_sub {
+            if let Ok(Some((odom, _, _))) = sub.take_latest() {
+                let yaw = yaw_from_quat(&odom.pose.pose.orientation);
+                let mut tel = state.telemetry.write();
+                tel.odom.x = odom.pose.pose.position.x;
+                tel.odom.y = odom.pose.pose.position.y;
+                tel.odom.z = odom.pose.pose.position.z;
+                tel.odom.yaw = yaw;
+                tel.odom.vx = odom.twist.twist.linear.x;
+                tel.odom.vy = odom.twist.twist.linear.y;
+                tel.odom.wz = odom.twist.twist.angular.z;
+                tel.odom.frame_id = odom.header.frame_id;
+                tel.odom.stamp_s =
+                    odom.header.stamp.sec as f64 + (odom.header.stamp.nanosec as f64) * 1e-9;
+                tel.odom.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &nav_sub {
+            if let Ok(Some((nav, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                apply_nav_state_to_telemetry(&mut tel, nav);
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &driver_sub {
+            if let Ok(Some((drv, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.safety.driver_connected = drv.connected;
+                tel.safety.driver_ready = drv.ready;
+                tel.safety.motors_enabled = drv.motors_enabled;
+                tel.safety.critical_fault = drv.critical_fault;
+                tel.safety.zero_output = drv.zero_output;
+                if !drv.fsm.is_empty() {
+                    tel.safety.fsm = drv.fsm;
+                }
+                tel.safety.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &loc_health_sub {
+            if let Ok(Some((txt, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                if let Ok(v) = serde_json::from_str::<Value>(&txt.data) {
+                    if let Some(s) = v.get("state").and_then(Value::as_str) {
+                        tel.localization.state = s.to_owned();
+                    }
+                    if let Some(q) = v.get("quality").and_then(Value::as_f64) {
+                        tel.localization.quality = q;
+                    }
+                    if let Some(m) = v.get("message").and_then(Value::as_str) {
+                        tel.localization.message = m.to_owned();
+                    }
+                    if let Some(l) = v.get("map_loaded").and_then(Value::as_bool) {
+                        tel.localization.map_loaded = l;
+                    }
+                } else if !txt.data.is_empty() {
+                    tel.localization.state = txt.data;
+                }
+                tel.localization.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &loc_qual_sub {
+            if let Ok(Some((q, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.localization.quality = q.data as f64;
+                tel.localization.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &exp_evt_sub {
+            if let Ok(Some((evt, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.exploration.run_id = evt.exploration_run_id;
+                tel.exploration.route = evt.route;
+                tel.exploration.map_id = evt.map_id;
+                tel.exploration.reason = evt.reason;
+                tel.exploration.active = matches!(
+                    evt.state,
+                    enums::ExplorationRunState::ADMITTED
+                        | enums::ExplorationRunState::RUNNING
+                        | enums::ExplorationRunState::PAUSING
+                );
+                tel.exploration.state = match evt.state {
+                    enums::ExplorationRunState::ADMITTED => "admitted",
+                    enums::ExplorationRunState::RUNNING => "running",
+                    enums::ExplorationRunState::PAUSED => "paused",
+                    enums::ExplorationRunState::COMPLETED => "completed",
+                    enums::ExplorationRunState::CANCELLED => "cancelled",
+                    enums::ExplorationRunState::FAILED => "failed",
+                    _ => "idle",
+                }
+                .to_owned();
+                tel.exploration.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &global_path_sub {
+            if let Ok(Some((path, _, _))) = sub.take_latest() {
+                let pts = path
+                    .poses
+                    .iter()
+                    .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
+                    .collect();
+                state.telemetry.write().nav.global_path = pts;
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &local_path_sub {
+            if let Ok(Some((path, _, _))) = sub.take_latest() {
+                let pts = path
+                    .poses
+                    .iter()
+                    .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
+                    .collect();
+                state.telemetry.write().nav.local_path = pts;
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &map_state_sub {
+            if let Ok(Some((ms, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.map_runtime.running = ms.running;
+                tel.map_runtime.live = ms.live;
+                tel.map_runtime.active_map_id = if ms.active_map.present {
+                    Some(ms.active_map.map_id)
+                } else {
+                    None
+                };
+                tel.map_runtime.active_map_epoch = ms.active_map.content_epoch;
+                tel.map_runtime.reset_epoch = ms.reset_epoch;
+                tel.map_runtime.observation_sequence = ms.observation_sequence;
+                tel.map_runtime.generation = ms.generation;
+                tel.map_runtime.live_points = ms.live_points;
+                tel.map_runtime.voxel_points = ms.voxel_points;
+                tel.map_runtime.updated_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &map_cloud_sub {
+            if let Ok(Some((cloud, _, _))) = sub.take_latest() {
+                let pts = extract_pointcloud2_xyz(&cloud);
+                if !pts.is_empty() {
+                    let fid = if cloud.header.frame_id.is_empty() {
+                        "map"
+                    } else {
+                        &cloud.header.frame_id
+                    };
+                    let _ = state.ingest_points_pcld_v2(1, fid, &pts, false);
+                }
+            }
+        }
+
+        if let Some(sub) = &reg_cloud_sub {
+            if let Ok(Some((cloud, _, _))) = sub.take_latest() {
+                let pts = extract_pointcloud2_xyz(&cloud);
+                if !pts.is_empty() {
+                    let fid = if cloud.header.frame_id.is_empty() {
+                        "map"
+                    } else {
+                        &cloud.header.frame_id
+                    };
+                    let _ = state.ingest_points_pcld_v2(2, fid, &pts, true);
+                }
+            }
+        }
+
+        let imu_msg = imu_body_sub
+            .as_ref()
+            .and_then(|s| s.take_latest().ok().flatten())
+            .or_else(|| imu_raw_sub.as_ref().and_then(|s| s.take_latest().ok().flatten()));
+        if let Some((imu, _, _)) = imu_msg {
+            let stamp_s =
+                imu.header.stamp.sec as f64 + (imu.header.stamp.nanosec as f64) * 1e-9;
+            state.telemetry.write().imu.push(ImuSample {
+                seq: 0,
+                stamp_s,
+                frame_id: if imu.header.frame_id.is_empty() {
+                    "base_link".to_owned()
+                } else {
+                    imu.header.frame_id
+                },
+                orientation: [
+                    imu.orientation.x,
+                    imu.orientation.y,
+                    imu.orientation.z,
+                    imu.orientation.w,
+                ],
+                angular_velocity: [
+                    imu.angular_velocity.x,
+                    imu.angular_velocity.y,
+                    imu.angular_velocity.z,
+                ],
+                linear_acceleration: [
+                    imu.linear_acceleration.x,
+                    imu.linear_acceleration.y,
+                    imu.linear_acceleration.z,
+                ],
+            });
+        }
+
+        if let Some(sub) = &joints_sub {
+            if let Ok(Some((js, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.joints.robot_model = js.robot_model;
+                tel.joints.names = js.names;
+                tel.joints.position = js.position;
+                tel.joints.velocity = js.velocity;
+                tel.joints.effort = js.effort;
+                tel.joints.stamp_s =
+                    js.header.stamp.sec as f64 + (js.header.stamp.nanosec as f64) * 1e-9;
+                tel.joints.updated_at = Some(Instant::now());
+            }
+        }
+
+        if let Some(sub) = &insp_status_sub {
+            if let Ok(Some((ist, _, _))) = sub.take_latest() {
+                let mut tel = state.telemetry.write();
+                tel.inspection.state = ist.state;
+                tel.inspection.task_id = ist.task_id;
+                tel.inspection.route_id = ist.route_id;
+                tel.inspection.route_revision = ist.route_revision;
+                tel.inspection.point_index = ist.point_index;
+                tel.inspection.point_count = ist.point_count;
+                tel.inspection.loop_index = ist.loop_index;
+                tel.inspection.retry_count = ist.retry_count;
+                tel.inspection.action = ist.action;
+                tel.inspection.evidence_id = ist.evidence_id;
+                tel.inspection.reason = ist.reason;
+                tel.inspection.updated_at = Some(Instant::now());
+            }
+        }
+
+        if dirty && last_sse_emit.elapsed() >= Duration::from_millis(100) {
+            state.emit_event("state", state.snapshot_json());
+            last_sse_emit = Instant::now();
+        }
+
+        thread::sleep(Duration::from_millis(20));
+    }
+}

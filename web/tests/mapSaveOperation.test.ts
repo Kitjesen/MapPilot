@@ -672,3 +672,77 @@ test('map save pipeline maps live phases, failures, and completion processing no
   assert.equal(saved[1].note, '已优化')
   assert.equal(saved[2].note, '已清理')
 })
+
+test('shared SaveMap contract: WAITING_SNAPSHOT 202 polls to SUCCEEDED and snapshot_timeout rejects', async () => {
+  const waitingAdmission: SaveMapResult = {
+    schema_version: 1,
+    ok: true,
+    success: null,
+    accepted: true,
+    operation_id: 'save-42',
+    name: 'live_site',
+    operation: {
+      operation_id: 'save-42',
+      state: 'WAITING_SNAPSHOT',
+      phase: 'CAPTURE',
+      source_saved: false,
+    },
+    ts: 100,
+  }
+  const pollReplies: SaveMapResult[] = [
+    {
+      schema_version: 1,
+      ok: true,
+      success: true,
+      operation_id: 'save-42',
+      operation: { operation_id: 'save-42', state: 'RUNNING', phase: 'BUILD_ARTIFACTS', source_saved: true },
+      ts: 101,
+    },
+    {
+      schema_version: 1,
+      ok: true,
+      success: true,
+      operation_id: 'save-42',
+      operation: {
+        operation_id: 'save-42',
+        state: 'SUCCEEDED',
+        phase: 'DONE',
+        source_saved: true,
+        processing: {
+          optimization: { performed: true, reason_code: 'optimized' },
+          cleanup: { performed: true, success: true, reason_code: 'cleaned' },
+        },
+      },
+      ts: 102,
+    },
+  ]
+  globalThis.fetch = async () => new Response(JSON.stringify(pollReplies.shift()), { status: 200 })
+
+  const done = await waitForMapSaveOperation(waitingAdmission, {
+    timeoutMs: 1_000,
+    pollIntervalMs: 0,
+  })
+  assert.equal(done.state, 'saved')
+  assert.equal(done.result.operation?.state, 'SUCCEEDED')
+  assert.equal(done.result.operation?.processing?.cleanup?.reason_code, 'cleaned')
+
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    schema_version: 1,
+    ok: true,
+    success: true,
+    operation_id: 'save-42',
+    operation: {
+      operation_id: 'save-42',
+      state: 'FAILED',
+      phase: 'CAPTURE',
+      reason_code: 'snapshot_timeout',
+      message: 'Map save timed out waiting for snapshot.',
+    },
+    ts: 103,
+  }), { status: 200 })
+
+  await assert.rejects(
+    waitForMapSaveOperation(waitingAdmission, { timeoutMs: 1_000, pollIntervalMs: 0 }),
+    error => error instanceof MapSaveError && error.message.includes('timed out'),
+  )
+})

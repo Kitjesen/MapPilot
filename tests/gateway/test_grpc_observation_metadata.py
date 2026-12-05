@@ -35,14 +35,35 @@ def development_policy(monkeypatch):
 
 
 def test_calibration_preserves_source_optics_without_jpeg():
-    from drivers.real.camera.module import OrbbecNativeCameraModule
+    from drivers.real.camera.dds_module import DdsCameraModule
+    from runtime.transport.camera_shm import FrameSnapshot, StreamKind
 
-    source = OrbbecNativeCameraModule(rotate=0, frame_id="source_color")
-    source._publish_intrinsics({
-        "width": 640, "height": 480, "fx": 410., "fy": 411., "cx": 319.5, "cy": 239.5,
-        "depth_scale": .001, "dist_k1": .1, "dist_k2": .2,
-        "dist_p1": .003, "dist_p2": .004, "dist_k3": .5,
-    })
+    source = DdsCameraModule(rotate=0)
+    source._publish_frame(
+        "info",
+        FrameSnapshot(
+            schema_version=1,
+            sequence=1,
+            timestamp_ns=1_000_000_000,
+            stream_kind=StreamKind.INFO,
+            width=640,
+            height=480,
+            stride=0,
+            encoding="camera_info",
+            frame_id="source_color",
+            payload=b"",
+            fx=410.0,
+            fy=411.0,
+            cx=319.5,
+            cy=239.5,
+            depth_scale=0.001,
+            dist_k1=0.1,
+            dist_k2=0.2,
+            dist_p1=0.003,
+            dist_p2=0.004,
+            dist_k3=0.5,
+        ),
+    )
     with endpoint(source) as stub:
         reply = stub.CameraCalibration(common_pb.Empty(), timeout=2)
     assert (reply.width_px, reply.height_px) == (640, 480)
@@ -110,13 +131,20 @@ def test_calibration_obeys_media_authorization(monkeypatch):
     (270, (480, 640, 411., 410., 200., 539.)),
 ])
 def test_source_intrinsics_rotate_pixel_centers(rotation, expected):
-    from drivers.real.camera.module import OrbbecNativeCameraModule
+    from drivers.real.camera._rotation import rotate_camera_intrinsics
 
-    source = OrbbecNativeCameraModule(rotate=rotation, frame_id="source_color")
-    source._publish_intrinsics({
-        "width": 640, "height": 480, "fx": 410., "fy": 411., "cx": 100., "cy": 200.,
-        "depth_scale": .001,
-    })
-    intrinsics = source.get_camera_intrinsics()
+    intrinsics = rotate_camera_intrinsics(
+        CameraIntrinsics(
+            width=640,
+            height=480,
+            fx=410.0,
+            fy=411.0,
+            cx=100.0,
+            cy=200.0,
+            depth_scale=0.001,
+            frame_id="source_color",
+        ),
+        rotation,
+    )
     assert (intrinsics.width, intrinsics.height, intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy) == expected
     assert intrinsics.frame_id == "source_color"

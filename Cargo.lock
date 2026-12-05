@@ -231,6 +231,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -239,6 +241,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1814,6 +1817,44 @@ dependencies = [
 [[package]]
 name = "lingtu_explore_core_rs"
 version = "0.1.0"
+
+[[package]]
+name = "lingtu_gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "lingtu_camera_rt",
+ "lingtu_inspection_core_rs",
+ "lingtu_map_core_rs",
+ "lingtu_nav_client",
+ "lingtu_pointcloud_codec",
+ "lingtu_recording_core_rs",
+ "lingtu_zenoh_bus",
+ "mime",
+ "parking_lot",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "lingtu_gnss_dds"

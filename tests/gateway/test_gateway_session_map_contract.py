@@ -8,7 +8,6 @@ import struct
 import subprocess
 import sys
 import threading
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -782,7 +781,7 @@ def test_session_snapshot_does_not_claim_invalid_map_activation(maps):
     assert "error" not in snapshot
 
 
-def test_map_routes_validate_json_contracts(monkeypatch):
+def test_map_routes_validate_json_contracts(monkeypatch, tmp_path: Path):
     from fastapi.testclient import TestClient
 
     from gateway.gateway_module import GatewayModule
@@ -793,93 +792,89 @@ def test_map_routes_validate_json_contracts(monkeypatch):
     )
     from runtime.endpoints.mapd import ArtifactHandle
 
-    root = Path.cwd() / ".tmp_gateway_tests" / uuid.uuid4().hex
-    try:
-        map_dir = root / "maps"
-        demo = map_dir / "demo"
-        demo.mkdir(parents=True)
-        _write_binary_xyz_pcd(demo / "map.pcd")
-        (demo / "octomap.ot").write_bytes(b"octomap")
-        (demo / "metadata.json").write_text(
-            '{"state":"READY","frame_id":"odom"}',
-            encoding="utf-8",
-        )
-        (map_dir / "active_map.txt").write_text("demo\n", encoding="utf-8")
-        monkeypatch.setenv("NAV_MAP_DIR", str(map_dir))
+    map_dir = tmp_path / "maps"
+    demo = map_dir / "demo"
+    demo.mkdir(parents=True)
+    _write_binary_xyz_pcd(demo / "map.pcd")
+    (demo / "octomap.ot").write_bytes(b"octomap")
+    (demo / "metadata.json").write_text(
+        '{"state":"READY","frame_id":"odom"}',
+        encoding="utf-8",
+    )
+    (map_dir / "active_map.txt").write_text("demo\n", encoding="utf-8")
+    monkeypatch.setenv("NAV_MAP_DIR", str(map_dir))
 
-        gateway = GatewayModule()
-        gateway.setup()
-        service = _attach_test_map_client(gateway, map_dir)
+    gateway = GatewayModule()
+    gateway.setup()
+    service = _attach_test_map_client(gateway, map_dir)
 
-        class MapClient:
-            def __init__(self) -> None:
-                self.calls: list[tuple[str, str]] = []
+    class MapClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
 
-            def service(self, action: str, **arguments):
-                return service.service(action, **arguments)
+        def service(self, action: str, **arguments):
+            return service.service(action, **arguments)
 
-            def open_artifact(self, map_id: str, capability: str) -> ArtifactHandle:
-                self.calls.append((map_id, capability))
-                descriptor = os.open(demo / "map.pcd", os.O_RDONLY)
-                return ArtifactHandle(
-                    metadata={"success": True, "map_id": map_id},
-                    size_bytes=os.fstat(descriptor).st_size,
-                    filename="map.pcd",
-                    _descriptor=descriptor,
-                )
+        def open_artifact(self, map_id: str, capability: str) -> ArtifactHandle:
+            self.calls.append((map_id, capability))
+            descriptor = os.open(demo / "map.pcd", os.O_RDONLY)
+            return ArtifactHandle(
+                metadata={"success": True, "map_id": map_id},
+                size_bytes=os.fstat(descriptor).st_size,
+                filename="map.pcd",
+                _descriptor=descriptor,
+            )
 
-        map_client = MapClient()
-        gateway._map_client = map_client
+    map_client = MapClient()
+    gateway._map_client = map_client
 
-        maps_payload = asyncio.run(_endpoint(gateway, "/api/v1/slam/maps")())
-        with TestClient(gateway._app) as client:
-            live_points_payload = client.get("/api/v1/map/points").json()
-        saved_points_payload = asyncio.run(_endpoint(gateway, "/api/v1/maps/{name}/points")("demo"))
-        pcd_response = asyncio.run(_endpoint(gateway, "/api/v1/maps/{name}/pcd")("demo"))
-        pcd_body = asyncio.run(_stream_body(pcd_response))
-        reset_payload = asyncio.run(_endpoint(gateway, "/api/v1/map_cloud/reset")())
-        maps = MapListResponse.model_validate(maps_payload)
-        live_points = MapPointsResponse.model_validate(live_points_payload)
-        saved_points = MapPointsResponse.model_validate(saved_points_payload)
-        reset = MapLifecycleResponse.model_validate(reset_payload)
+    maps_payload = asyncio.run(_endpoint(gateway, "/api/v1/slam/maps")())
+    with TestClient(gateway._app) as client:
+        live_points_payload = client.get("/api/v1/map/points").json()
+    saved_points_payload = asyncio.run(_endpoint(gateway, "/api/v1/maps/{name}/points")("demo"))
+    pcd_response = asyncio.run(_endpoint(gateway, "/api/v1/maps/{name}/pcd")("demo"))
+    pcd_body = asyncio.run(_stream_body(pcd_response))
+    reset_payload = asyncio.run(_endpoint(gateway, "/api/v1/map_cloud/reset")())
+    maps = MapListResponse.model_validate(maps_payload)
+    live_points = MapPointsResponse.model_validate(live_points_payload)
+    saved_points = MapPointsResponse.model_validate(saved_points_payload)
+    reset = MapLifecycleResponse.model_validate(reset_payload)
 
-        assert [item.name for item in maps.maps] == ["demo"]
-        assert maps.schema_version == 1
-        assert maps.count == 1
-        assert maps.ts > 0
-        assert maps.maps[0].has_pcd is True
-        assert maps.maps[0].has_octomap is True
-        assert maps.maps[0].can_activate is True
-        assert maps.maps[0].state == "READY"
-        assert live_points.schema_version == 1
-        assert live_points.count == 0
-        assert live_points.layout == "xyz_rows"
-        assert live_points.frame_id == "map"
-        assert live_points.source == "live_map_cloud"
-        assert live_points.ts > 0
-        assert live_points.points == []
-        assert saved_points.schema_version == 1
-        assert saved_points.count == 2
-        assert saved_points.layout == "xyz_rows"
-        assert saved_points.protocol_version == 2
-        assert saved_points.frame_id == "odom"
-        assert saved_points.epoch == 2
-        assert saved_points.sequence >= 1
-        assert saved_points.stream_kind == "map"
-        assert saved_points.source == "mapd"
-        assert saved_points.name == "demo"
-        assert saved_points.content_epoch == 1
-        assert saved_points.ts > 0
-        assert saved_points.points == [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]
-        assert pcd_body == (demo / "map.pcd").read_bytes()
-        assert pcd_response.headers["content-disposition"] == 'attachment; filename="map.pcd"'
-        assert map_client.calls == [("demo", "source_pointcloud")]
-        assert reset.schema_version == 1
-        assert reset.ok is True
-        assert reset.success is True
-        assert reset.ts > 0
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    assert [item.name for item in maps.maps] == ["demo"]
+    assert maps.schema_version == 1
+    assert maps.count == 1
+    assert maps.ts > 0
+    assert maps.maps[0].has_pcd is True
+    assert maps.maps[0].has_octomap is True
+    assert maps.maps[0].can_activate is True
+    assert maps.maps[0].state == "READY"
+    assert live_points.schema_version == 1
+    assert live_points.count == 0
+    assert live_points.layout == "xyz_rows"
+    assert live_points.frame_id == "map"
+    assert live_points.source == "live_map_cloud"
+    assert live_points.ts > 0
+    assert live_points.points == []
+    assert saved_points.schema_version == 1
+    assert saved_points.count == 2
+    assert saved_points.layout == "xyz_rows"
+    assert saved_points.protocol_version == 2
+    assert saved_points.frame_id == "odom"
+    assert saved_points.epoch == 2
+    assert saved_points.sequence >= 1
+    assert saved_points.stream_kind == "map"
+    assert saved_points.source == "mapd"
+    assert saved_points.name == "demo"
+    assert saved_points.content_epoch == 1
+    assert saved_points.ts > 0
+    assert saved_points.points == [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]
+    assert pcd_body == (demo / "map.pcd").read_bytes()
+    assert pcd_response.headers["content-disposition"] == 'attachment; filename="map.pcd"'
+    assert map_client.calls == [("demo", "source_pointcloud")]
+    assert reset.schema_version == 1
+    assert reset.ok is True
+    assert reset.success is True
+    assert reset.ts > 0
 
 
 def test_saved_map_points_require_stable_authoritative_active_scene(monkeypatch, tmp_path):

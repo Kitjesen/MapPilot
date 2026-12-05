@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -11,12 +12,14 @@ from gateway.routes.mode import register_mode_routes
 from lingtu.mode_controller import RuntimeModeController
 from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
 
+pytestmark = pytest.mark.usefixtures("mock_nav_stop_confirmation")
+
 
 class _FakeNav:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    def stop_motion(self, reason: str = "stop") -> bool:
+    def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
         self.calls.append(("stop_motion", {"reason": reason}))
         return True
 
@@ -446,5 +449,45 @@ def test_localizing_state_maps_to_relocalizing():
     assert status["state"] == "relocalizing"
     assert status["ready"] is False
     assert "relocalization_pending" in status["reasons"]
+
+
+def test_mode_switch_fails_closed_when_mapd_unavailable(monkeypatch):
+    from threading import RLock
+
+    from gateway.routes import mode as mode_routes
+    from gateway.routes.mode import ensure_mode_controller
+
+    class _DownMapClient:
+        def service(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("mapd socket refused")
+
+    class _RealGateway:
+        def __init__(self) -> None:
+            self._state_lock = RLock()
+            self._mode_controller = None
+            self._compiled_env = "real"
+            self._compiled_product = ""
+            self._compiled_product_session_id = "persistent"
+            self._exploring = False
+            self._all_modules = {"nav.commands": _FakeNav()}
+            self._map_client = _DownMapClient()
+            self.events: list[dict[str, Any]] = []
+
+        def push_event(self, event: dict[str, Any]) -> None:
+            self.events.append(event)
+
+    gw = _RealGateway()
+    ctrl = ensure_mode_controller(gw)
+    ctrl._map_activator = _fake_map_activator
+    ctrl._environment = {"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""}
+    app = FastAPI()
+    register_mode_routes(app, gw)
+    client = TestClient(app)
+
+    monkeypatch.setattr(mode_routes, "mapd_request", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("mapd down")))
+    resp = client.post("/api/v1/mode/switch", json={"mode": "map"})
+    assert resp.status_code == 503
+    payload = resp.json()
+    assert payload["error"] == "map_save_status_unavailable"
 
 

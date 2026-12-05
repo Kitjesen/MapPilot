@@ -30,19 +30,35 @@ PYTHON_BIN="$(resolve_lingtu_python)"
 export LINGTU_PYTHON="${PYTHON_BIN}"
 
 cd "${REPO}"
-read -r configured_backend configured_camera_driver < <(
+# Update before resolving RobotConfig / build scripts so real deployments build
+# from the same revision they activate; plan-only remains strictly read-only.
+if [ "${LINGTU_DEPLOY_PLAN_ONLY:-0}" != "1" ]; then
+    if [ "${LINGTU_DEPLOY_UPDATE:-0}" = "1" ]; then
+        echo "[1/5] Updating repository with git pull --ff-only..."
+        git fetch origin
+        git pull --ff-only
+        echo "  revision: $(git log --oneline -1)"
+    else
+        echo "[1/5] Repository update skipped (set LINGTU_DEPLOY_UPDATE=1 to enable)."
+        echo "  revision: $(git log --oneline -1 2>/dev/null || echo unknown)"
+    fi
+fi
+
+read -r ROBOT configured_backend configured_camera_driver < <(
     PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from runtime.config import load_config
-config = load_config()
-print(config.driver.backend, config.camera.capture_driver)
+import os, sys
+from lingtu.assembly.config.product import resolve_env_spec
+
+robot_arg = (os.environ.get("LINGTU_DEPLOY_ROBOT") or os.environ.get("LINGTU_ROBOT") or "").strip()
+if not robot_arg:
+    sys.stderr.write("ERROR: specify LINGTU_DEPLOY_ROBOT (or LINGTU_ROBOT), e.g. unitree/go2.\n")
+    sys.exit(64)
+spec = resolve_env_spec("real", robot=robot_arg)
+cfg = spec.robot_config
+print(spec.robot, cfg.driver.backend, cfg.camera.capture_driver)
 PY
 )
 export LINGTU_CAMERA_DRIVER="${configured_camera_driver}"
-ROBOT="${LINGTU_DEPLOY_ROBOT:-$(PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from lingtu.assembly.config.product import resolve_env_spec
-print(resolve_env_spec("real").robot)
-PY
-)}"
 BACKEND="${LINGTU_DRIVER_BACKEND:-${configured_backend}}"
 if [ "${BACKEND}" != "${configured_backend}" ]; then
     echo "ERROR: LINGTU_DRIVER_BACKEND=${BACKEND} disagrees with RobotConfig (${configured_backend})." >&2
@@ -88,23 +104,14 @@ if [ "${LINGTU_DEPLOY_PLAN_ONLY:-0}" = "1" ]; then
     exit 0
 fi
 
-if [ "${LINGTU_DEPLOY_UPDATE:-0}" = "1" ]; then
-    echo "[1/5] Updating repository with git pull --ff-only..."
-    git fetch origin
-    git pull --ff-only
-    echo "  revision: $(git log --oneline -1)"
-else
-    echo "[1/5] Repository update skipped (set LINGTU_DEPLOY_UPDATE=1 to enable)."
-    echo "  revision: $(git log --oneline -1 2>/dev/null || echo unknown)"
-fi
-
 echo "[2/5] Provisioning the robot-facing network..."
 if [ "${BACKEND}" = "go2" ]; then
     read -r GO2_INTERFACE GO2_ADDRESS GO2_PROBE_IP < <(
-        PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from runtime.config import load_config
+        PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - "${ROBOT}" <<'PY'
+import sys
+from lingtu.assembly.config.product import resolve_env_spec
 
-driver = load_config().driver
+driver = resolve_env_spec("real", robot=sys.argv[1]).robot_config.driver
 print(driver.network_interface, driver.network_address, driver.probe_ip)
 PY
     )
@@ -118,14 +125,12 @@ echo "[3/5] Building native runtimes selected by the Product..."
 if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}"
     export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
-    export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
     export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
     export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
     if [ -f "${REPO}/scripts/build/rust_env.sh" ]; then
         # shellcheck source=scripts/build/rust_env.sh
         source "${REPO}/scripts/build/rust_env.sh"
     fi
-    echo "  mode: pure-rust=${LINGTU_PURE_RUST} (set LINGTU_PURE_RUST=0 for legacy CMake)"
     for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
         echo "  -> ${build_script}"
         if [ "${build_script}" = "scripts/build/build_driver.sh" ]; then

@@ -522,23 +522,6 @@ class AgentWorkspaceCheckpointRequest(BaseModel):
         return value
 
 
-class AgentEnvironmentCreateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(min_length=1, max_length=80)
-    endpoint: str = Field(min_length=1, max_length=512)
-    cwd: str = Field(min_length=1, max_length=512)
-    capabilities: list[str] = Field(default_factory=list, max_length=16)
-
-    @field_validator("name", "endpoint", "cwd")
-    @classmethod
-    def environment_text_not_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value or "\n" in value or "\r" in value:
-            raise ValueError("must be a non-empty single line")
-        return value
-
-
 class SafetyEstopRequest(BaseModel):
     """Emergency-stop activation request."""
 

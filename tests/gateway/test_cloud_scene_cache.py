@@ -197,3 +197,116 @@ def test_throttled_publish_skips_downsample(monkeypatch: pytest.MonkeyPatch) -> 
     svc.handle_view_cloud(PointCloud2(points=inc_pts, frame_id="map"), source="mapd", authoritative=True)
     assert snapshot_calls == 1
     assert svc.cloud_published_frames() == 2
+
+
+# Throttled replace_snapshot must not call _fetch_native_points or snapshot_points.
+def test_throttled_replace_skips_native_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    svc = CloudViewerService(
+        queue_put_latest=lambda q, d, l, r: q.put_nowait(d),
+        current_loop=lambda: None,
+        push_event=lambda e: None,
+        session_mode=lambda: "mapping",
+        active_session_map=lambda: None,
+        saved_active_map=lambda: None,
+    )
+    svc.configure(cloud_viewer_min_interval_s=10.0)
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]], dtype=np.float32)
+    cloud = PointCloud2(points=pts, frame_id="map", ts=100.0)
+    svc._handle_view_cloud_locked(cloud, source="maps.voxel_cloud", authoritative=True, replace_snapshot=True)
+    assert svc.cloud_published_frames() == 1
+
+    fetch_calls = 0
+    orig_fetch = svc._map_cache._fetch_native_points
+
+    def counted_fetch():
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return orig_fetch()
+
+    monkeypatch.setattr(svc._map_cache, "_fetch_native_points", counted_fetch)
+    clock[0] += 0.1
+    svc._handle_view_cloud_locked(cloud, source="maps.voxel_cloud", authoritative=True, replace_snapshot=True)
+    assert fetch_calls == 0
+    assert svc.cloud_published_frames() == 1
+
+
+# Throttled on_map_observation skips map_points() transform while preserving freshness tracking.
+def test_throttled_obs_skips_transform(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    from runtime.msgs.geometry import Pose, Quaternion, Transform, Vector3
+    from runtime.msgs.map import MapObservationFrame
+
+    clock = [100.0]
+    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    svc = CloudViewerService(
+        queue_put_latest=lambda q, d, l, r: q.put_nowait(d),
+        current_loop=lambda: None,
+        push_event=lambda e: None,
+        session_mode=lambda: "navigating",
+        active_session_map=lambda: None,
+        saved_active_map=lambda: None,
+    )
+    svc.configure(scan_viewer_min_interval_s=1.0)
+    svc.scan_subscribe()
+
+    tr = Transform(Vector3(1.0, 2.0, 0.0), Quaternion.from_euler(0.0, 0.0, math.pi / 2), frame_id="map", child_frame_id="body", ts=100.0)
+    obs1 = MapObservationFrame(
+        points=np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        sequence=1,
+        reset_epoch=1,
+        ts=100.0,
+        frame_id="map",
+        sensor_frame_id="body",
+        sensor_origin=tr.translation,
+        map_sensor_pose=Pose(tr.translation, tr.rotation),
+        map_sensor_transform=tr,
+    )
+    svc.on_map_observation(obs1)
+    assert svc.scan_published_frames() == 1
+
+    obs2 = MapObservationFrame(
+        points=np.array([[2.0, 0.0, 0.0]], dtype=np.float32),
+        sequence=2,
+        reset_epoch=1,
+        ts=100.05,
+        frame_id="map",
+        sensor_frame_id="body",
+        sensor_origin=tr.translation,
+        map_sensor_pose=Pose(tr.translation, tr.rotation),
+        map_sensor_transform=tr,
+    )
+    transform_calls = 0
+
+    def fail_if_called():
+        nonlocal transform_calls
+        transform_calls += 1
+        raise AssertionError("throttled observation must not call map_points()")
+
+    monkeypatch.setattr(obs2, "map_points", fail_if_called)
+    clock[0] += 0.05
+    svc.on_map_observation(obs2)
+    assert transform_calls == 0
+    assert svc._observation_sequence == 2
+    assert svc.scan_published_frames() == 1
+
+
+# Clean float32 (N, 3) clouds pass through _filter_valid_xyz with zero copy; NaN/Inf/outliers filter out.
+def test_filter_valid_xyz_zero_copy() -> None:
+    from gateway.services.cloud_viewer import _filter_valid_xyz
+
+    clean = np.array([[1.0, 2.0, 3.0], [-4.0, 5.0, -6.0]], dtype=np.float32)
+    out, mask = _filter_valid_xyz(clean, 1000.0)
+    assert out is clean
+    assert mask is None
+
+    dirty = np.array(
+        [[1.0, 2.0, 3.0], [np.nan, 0.0, 0.0], [np.inf, 0.0, 0.0], [1500.0, 0.0, 0.0], [-2.0, 0.5, 1.0]],
+        dtype=np.float32,
+    )
+    filtered, mask2 = _filter_valid_xyz(dirty, 1000.0)
+    assert mask2 is not None
+    assert filtered.shape == (2, 3)
+    np.testing.assert_array_equal(filtered, [[1.0, 2.0, 3.0], [-2.0, 0.5, 1.0]])

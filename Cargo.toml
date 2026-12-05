@@ -6,6 +6,7 @@ members = [
     "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",
     "src/kernels/explore/explore_core",
+    "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
     "src/kernels/maps/maps_rt",
@@ -33,6 +34,7 @@ default-members = [
     "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",
     "src/kernels/explore/explore_core",
+    "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
     "src/kernels/maps/maps_rt",
@@ -60,6 +62,7 @@ opt-level = 3
 # ThinLTO on ARM64 Zenoh+tokio adds 3-8 min per target; opt in with CARGO_PROFILE_RELEASE_LTO=thin.
 lto = false
 codegen-units = 16
+strip = "symbols"
 
 [profile.dev]
 debug = 0
