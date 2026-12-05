@@ -216,9 +216,9 @@ def test_go2_standing_height_reaches_native_planner() -> None:
     assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in compiled.environment
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"] == "0.25"
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"] == "0.19"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"] == "0.15"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.15"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"] == "0.15"
+    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"] == "0.5"
+    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
+    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"] == "0.75"
 
 
 @pytest.mark.parametrize("tolerance", [0.25, 0.45])
@@ -468,7 +468,7 @@ def test_scan_octoplanner_radius_follows_the_collision_cylinder(
     ("robot", "radius", "below", "above"),
     [
         ("unitree/go2", 0.25, 0.10, 0.24),
-        ("doso/thunder_v4", 0.32, 0.05, 0.35),
+        ("doso/thunder_v4", 0.31, 0.05, 0.35),
     ],
 )
 def test_scan_global_corridor_uses_robot_width_and_vertical_clearance(

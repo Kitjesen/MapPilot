@@ -1331,7 +1331,7 @@ fn incremental_graph_repairs_edges_inside_window() {
         ..GraphConfig::default()
     };
     let mut graph = IncrementalGraph::from_cells(&cells, config);
-    let original_edge_ids = graph.edges.keys().copied().collect::<HashSet<_>>();
+    let original_edge_ids = graph.edge_ids().collect::<HashSet<_>>();
     let mut updated = cells.clone();
     updated.retain(|cell| cell.x != 5 || cell.y != 1);
     let report = graph.update(&updated, RegionBounds::new(5, 5, 1, 1, 0, 0), config);
@@ -1340,8 +1340,8 @@ fn incremental_graph_repairs_edges_inside_window() {
     assert!(report.invalidated_edges > 0);
     assert!(graph.cells.contains(&SurfaceCell::new(4, 1, 0)));
     assert!(!graph.cells.contains(&SurfaceCell::new(5, 1, 0)));
-    assert!(graph.edges.keys().any(|id| original_edge_ids.contains(id)));
-    assert!(graph.edges.values().all(|edge| edge.id
+    assert!(graph.edge_ids().any(|id| original_edge_ids.contains(&id)));
+    assert!(graph.edges_iter().all(|edge| edge.id
         == crate::stable_graph::edge_id(edge.from, edge.to)
         && !edge.corridor.is_empty()));
 }
@@ -1358,19 +1358,16 @@ fn incremental_graph_preserves_unchanged_node_cells() {
     };
     let mut graph = IncrementalGraph::from_cells(&cells, config);
     let original_ids = graph
-        .nodes
-        .values()
+        .nodes_iter()
         .map(|node| (node.cell, node.id))
         .collect::<HashMap<_, _>>();
     let original_nodes = graph
-        .nodes
-        .iter()
-        .map(|(&id, node)| (id, node.cell))
+        .nodes_iter()
+        .map(|node| (node.id, node.cell))
         .collect::<HashMap<_, _>>();
     let outside_edges = graph
-        .edges
-        .iter()
-        .filter(|(_, edge)| {
+        .edges_iter()
+        .filter(|edge| {
             let Some(&from) = original_nodes.get(&edge.from) else {
                 return false;
             };
@@ -1379,20 +1376,20 @@ fn incremental_graph_preserves_unchanged_node_cells() {
             };
             from.x.max(to.x) <= 5 || from.x.min(to.x) >= 17
         })
-        .map(|(&id, edge)| (id, edge.clone()))
+        .map(|edge| (edge.id, edge))
         .collect::<Vec<_>>();
     let mut updated = cells.clone();
     updated.retain(|cell| !(cell.x == 11 && cell.y == 1));
     graph.update(&updated, RegionBounds::new(11, 11, 1, 1, 0, 0), config);
-    for node in graph.nodes.values() {
+    for node in graph.nodes_iter() {
         if let Some(&id) = original_ids.get(&node.cell) {
             assert_eq!(node.id, id, "regional repair changed a stable node id");
         }
     }
     for (id, edge) in outside_edges {
         assert_eq!(
-            graph.edges.get(&id),
-            Some(&edge),
+            graph.edge(id),
+            Some(edge),
             "regional repair changed an outside edge"
         );
     }
@@ -1423,8 +1420,8 @@ fn incremental_graph_falls_back_when_update_removes_the_local_graph() {
     let report = graph.update(&[], RegionBounds::new(0, 3, 0, 0, 0, 0), config);
     assert!(report.global_fallback);
     assert!(!report.local_repair);
-    assert!(graph.nodes.is_empty());
-    assert!(graph.edges.is_empty());
+    assert!(graph.nodes_empty());
+    assert!(graph.edges_empty());
 }
 
 #[test]
@@ -2305,6 +2302,70 @@ fn clear_observed_unlocks_door() {
     assert!(route.len() >= 2);
 }
 
+// Regression: when clear_min_z drops onto the static floor layer (e.g. grounded/crouched pose)
+// with floor_z == i32::MIN, clearing must never erase the floor voxel itself.
+#[test]
+fn clear_observed_preserves_floor_voxel() {
+    let mut occupied = Vec::new();
+    for x in 0..=8 {
+        for y in 0..=8 {
+            occupied.push(SurfaceCell::new(x, y, -3));
+        }
+    }
+    let surface_cfg = SurfaceConfig {
+        clearance_cells: 4,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let graph_cfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 2,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.0,
+        step_penalty_weight: 0.0,
+        max_slope: 0.0,
+        max_step_cells: 1,
+        horizontal_hop_cells: 1,
+    };
+    let mut state = PlannerState::new(occupied, Vec::new(), surface_cfg, graph_cfg);
+
+    let cols: Vec<_> = (2..=6)
+        .flat_map(|x| (2..=6).map(move |y| (x, y, i32::MIN, -3, 1)))
+        .collect();
+    let (cleared, report) = state
+        .clear_observed_columns(&cols)
+        .expect("floor-level clear");
+    assert_eq!(cleared, 0, "static floor voxel must not be cleared");
+    assert!(report.is_none());
+
+    let q_cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.20,
+        body_height: 0.80,
+        max_step: 0.25,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 2,
+        max_iterations: 20_000,
+        smooth: 0,
+    };
+    let start = LtMlsPose {
+        point: LtMlsPoint { x: 0.5, y: 0.8, z: -0.40 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let goal = LtMlsPose {
+        point: LtMlsPoint { x: 1.3, y: 0.8, z: -0.40 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let route = state
+        .query_ground(start, goal, q_cfg, &[], || false)
+        .expect("floor remains routable");
+    assert!(route.len() >= 2);
+}
+
 // --- Regression suites migrated from retired C++ test_mls_backend,
 //     test_grid_and_geometry, and test_route_smoothing ---
 
@@ -2939,4 +3000,311 @@ fn smoothing_stairs_ramps_and_terrain() {
 
     // Invalid original edge returns empty.
     assert!(smoothing::smooth_route(&stair_turn, |_, _| false, Some(|p: LtMlsPose| Some(p.point.z)), || false, no_cost).is_empty());
+}
+
+// Verifies solid body-height pillars set cardinal wall=0 while keeping diagonal & doorway wall >= 1.
+#[test]
+fn solid_pillar_wall_clearance() {
+    let mut occupied = Vec::new();
+    for x in -4_i32..=12 {
+        for y in -4_i32..=4 {
+            let is_pillar = x == 0 && y == 0;
+            let is_door_wall = x == 8 && y.abs() > 1;
+            if is_pillar || is_door_wall {
+                for z in 1..=3 {
+                    occupied.push(SurfaceCell::new(x, y, z));
+                }
+            } else {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+    }
+    let state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            wall_clearance_cells: 1,
+            wall_buffer_cells: 2,
+            ..GraphConfig::default()
+        },
+    );
+    let qs = state.query_surface.get().expect("query_surface initialized");
+    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        assert_eq!(
+            qs.wall_dist(SurfaceCell::new(dx, dy, 0)),
+            Some(0.0),
+            "cardinal floor neighbor ({dx}, {dy}) of solid pillar must have wall=0"
+        );
+    }
+    for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+        let wall = qs.wall_dist(SurfaceCell::new(dx, dy, 0)).unwrap_or(0.0);
+        assert!(
+            wall >= 1.0,
+            "diagonal floor neighbor ({dx}, {dy}) of isolated pillar must keep wall >= 1.0, got {wall}"
+        );
+    }
+    let door_wall = qs.wall_dist(SurfaceCell::new(8, 0, 0)).unwrap_or(0.0);
+    assert!(
+        door_wall >= 1.0,
+        "3-cell doorway center must keep wall >= 1.0, got {door_wall}"
+    );
+}
+
+// Verifies off-surface endpoint snap cannot tunnel a diagonal wall seam or graze beyond robot_radius.
+#[test]
+fn snap_blocks_diagonal_wall_tunnel() {
+    let mut occupied = Vec::new();
+    for x in 0..=8 {
+        for y in 0..=8 {
+            if x + y <= 7 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            } else if x + y == 8 {
+                for z in 1..=3 {
+                    occupied.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            wall_clearance_cells: 0,
+            max_step_cells: 2,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        },
+    );
+    let cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.20,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 20_000,
+        smooth: 1,
+    };
+    let start = pt_pose(0.30, 0.30, 0.20);
+    // Goal at off-surface cell (4, 5) sits behind diagonal wall seam (4, 4)-(3, 5).
+    let diag_err = state
+        .query_ground(start, pt_pose(0.90, 1.10, 0.20), cfg, &[], || false)
+        .expect_err("endpoint snap must not tunnel diagonal wall seam");
+    assert!(matches!(
+        diag_err.error,
+        QueryError::GoalUnreachable | QueryError::Exhausted
+    ));
+
+    // Straight wall barrier: goal placed 1 cell behind wall (1.30, 0.90) must fail snap clearance.
+    let mut flat_wall = Vec::new();
+    for x in 0..=7 {
+        for y in 0..=8 {
+            if x <= 4 {
+                flat_wall.push(SurfaceCell::new(x, y, 0));
+            } else if x == 5 {
+                for z in 1..=3 {
+                    flat_wall.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let flat_state = PlannerState::new(
+        flat_wall,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            wall_clearance_cells: 0,
+            max_step_cells: 2,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        },
+    );
+    let wall_err = flat_state
+        .query_ground(start, pt_pose(1.30, 0.90, 0.20), cfg, &[], || false)
+        .expect_err("endpoint snap must not punch through straight wall");
+    assert!(matches!(
+        wall_err.error,
+        QueryError::GoalUnreachable | QueryError::Exhausted
+    ));
+}
+
+// Verifies Thunder V4 geometry (radius 0.31, offset 0.17) clears a 1.0 m doorway and tight live edge.
+#[test]
+fn thunder_doorway_plan_route() {
+    let mut occupied = Vec::new();
+    for x in -6_i32..=6 {
+        for y in -4_i32..=4 {
+            if x == 0 && y.abs() > 2 {
+                for z in 1..=3 {
+                    occupied.push(SurfaceCell::new(x, y, z));
+                }
+            } else {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+    }
+    let mut cfg = session::default_planner_config();
+    cfg.body_collision = 0;
+    cfg.robot_radius = 0.31;
+    cfg.body_offset_m = 0.17;
+    cfg.support_height_m = 0.35;
+    cfg.body_clearance_above_m = 0.35;
+    cfg.body_clearance_below_m = 0.05;
+
+    let (state, bounds) = planner_state_from_cells(occupied, Vec::new(), &cfg, 0.20);
+    let ext = [planner::LtMlsExternalBlockedRegion {
+        center: LtMlsPoint { x: 0.10, y: 0.55, z: 0.45 },
+        radius_xy_m: 0.10,
+        min_z: 0.25,
+        max_z: 0.85,
+    }];
+    let (route, meta) = planner::plan_route(
+        &state,
+        &cfg,
+        0.20,
+        bounds,
+        pt_pose(-0.90, 0.10, 0.55),
+        pt_pose(0.90, 0.10, 0.55),
+        &[],
+        &ext,
+        || false,
+    )
+    .expect("plan_route succeeds");
+    assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND, "doorway route must succeed");
+    assert!(route.len() >= 2);
+}
+
+// Verifies incremental wall patching on a large floor matches a full rebuild within the
+// clearance+buffer band across both obstacle insertion and removal while keeping adjacency lazy.
+#[test]
+fn wall_patch_matches_full_rebuild() {
+    let mut occupied = Vec::new();
+    for x in 0..80 {
+        for y in 0..80 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        ..SurfaceConfig::default()
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 2,
+        wall_clearance_cells: 2,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+        ..GraphConfig::default()
+    };
+    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
+    // Insert a 2x2 pillar in the center, then remove part of it via two consecutive updates.
+    let reg = RegionBounds::new(40, 41, 40, 41, 0, 3);
+    let mut pillar = Vec::new();
+    for x in 40..=41 {
+        for y in 40..=41 {
+            for z in 0..=3 {
+                pillar.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    state.update_region(reg, &pillar, &[]).expect("insert pillar");
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.25,
+        body_height: 0.60,
+        ..LtMlsGroundConfig::default()
+    };
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("route around inserted pillar");
+    let qs_after_add = state.query_surface.get().expect("patched surface");
+    assert!(
+        !qs_after_add.has_materialized_adjacency(),
+        "incremental wall patch must keep CSR adjacency lazy"
+    );
+    let full_after_add = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
+    let qs_full_add = full_after_add.query_surface.get().unwrap();
+    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
+    for x in 0..80 {
+        for y in 0..80 {
+            let c = SurfaceCell::new(x, y, 0);
+            let got = qs_after_add.wall_dist(c);
+            let exp = qs_full_add.wall_dist(c);
+            assert_eq!(got.is_some(), exp.is_some(), "surface presence mismatch at {c:?}");
+            if let (Some(g), Some(e)) = (got, exp) {
+                if e <= band + 1e-3 || g <= band + 1e-3 {
+                    assert!(
+                        (g - e).abs() < 1e-4,
+                        "wall distance mismatch at {c:?}: patched={g}, full={e}"
+                    );
+                }
+            }
+        }
+    }
+    // Remove pillar and verify wall distances clear back to match a fresh rebuild.
+    let floor_only = vec![
+        SurfaceCell::new(40, 40, 0),
+        SurfaceCell::new(40, 41, 0),
+        SurfaceCell::new(41, 40, 0),
+        SurfaceCell::new(41, 41, 0),
+    ];
+    state
+        .update_region(reg, &floor_only, &[])
+        .expect("remove pillar");
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("route after removing pillar");
+    let qs_after_rm = state.query_surface.get().expect("re-patched surface");
+    assert!(!qs_after_rm.has_materialized_adjacency());
+    let full_after_rm = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
+    let qs_full_rm = full_after_rm.query_surface.get().unwrap();
+    for x in 0..80 {
+        for y in 0..80 {
+            let c = SurfaceCell::new(x, y, 0);
+            if let (Some(g), Some(e)) = (qs_after_rm.wall_dist(c), qs_full_rm.wall_dist(c)) {
+                if e <= band + 1e-3 || g <= band + 1e-3 {
+                    assert!(
+                        (g - e).abs() < 1e-4,
+                        "wall distance mismatch after removal at {c:?}: patched={g}, full={e}"
+                    );
+                }
+            }
+        }
+    }
 }

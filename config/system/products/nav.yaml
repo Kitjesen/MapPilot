@@ -85,11 +85,6 @@ native_nav:
   waypoint_reached_m: 0.2
   # Match SCAN's upstream 100 Hz FSM and closed-loop controller cadence.
   tick_hz: 100.0
-  global:
-    # This Product's clicked-goal tolerance is stricter than other global users.
-    terminal_tolerance_m: 0.15
-    terminal_xy_tolerance_m: 0.15
-    terminal_z_tolerance_m: 0.15
   local_planner: scan
   local_planners: [scan]
   use_traversability_cost: false

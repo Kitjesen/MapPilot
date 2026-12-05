@@ -124,6 +124,13 @@ struct DeferredBlockage {
     center: [f64; 3],
     desired_radius_m: f64,
     obstacle_generation: u64,
+    recorded_at_s: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrackedBlockage {
+    region: LtNavFsmBlockedRegion,
+    recorded_at_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +193,9 @@ pub struct NavFsm {
     recoveries: i32,
     replans_at_anchor: i32,
     anchor: Option<[f64; 3]>,
+    stuck_poses: Vec<[f64; 2]>,
+    corridor_origin: Option<[f64; 2]>,
+    corridor_max_dist_m: f64,
 
     task_id: String,
     request_id: String,
@@ -197,7 +207,7 @@ pub struct NavFsm {
     reason: String,
 
     blocked_goal: Option<GoalReplanIdentity>,
-    blocked_regions: Vec<LtNavFsmBlockedRegion>,
+    blocked_regions: Vec<TrackedBlockage>,
     blocked_obstacle_generation: u64,
     deferred_blockage: Option<DeferredBlockage>,
     overlay_revision: u64,
@@ -219,6 +229,9 @@ impl NavFsm {
             recoveries: 0,
             replans_at_anchor: 0,
             anchor: None,
+            stuck_poses: Vec::new(),
+            corridor_origin: None,
+            corridor_max_dist_m: 0.0,
             task_id: String::new(),
             request_id: String::new(),
             active_goal_epoch: 0,
@@ -341,9 +354,33 @@ impl NavFsm {
         self.recoveries = 0;
         self.replans_at_anchor = 0;
         self.anchor = None;
+        self.stuck_poses.clear();
+        self.corridor_origin = None;
+        self.corridor_max_dist_m = 0.0;
         self.deadline_s = 0.0;
         self.blocked_goal = None;
         self.clear_blockages();
+    }
+
+    fn record_stuck_pose(&mut self, pos: Option<[f64; 3]>) {
+        let Some(p) = pos.filter(|p| p[0].is_finite() && p[1].is_finite()) else {
+            return;
+        };
+        let xy = [p[0], p[1]];
+        if self.corridor_origin.is_none() {
+            self.corridor_origin = Some(xy);
+        }
+        if self
+            .stuck_poses
+            .iter()
+            .any(|s| (xy[0] - s[0]).hypot(xy[1] - s[1]) < 0.25)
+        {
+            return;
+        }
+        if self.stuck_poses.len() >= 4 {
+            self.stuck_poses.remove(0);
+        }
+        self.stuck_poses.push(xy);
     }
 
     fn cancel_attempt(&mut self, reason: &str) {
@@ -475,10 +512,19 @@ impl NavFsm {
         let Some(anchor) = self.anchor else {
             return;
         };
-        if (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.config.progress_reset_m {
+        let cleared_anchor =
+            (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.config.progress_reset_m;
+        let cleared_stuck = self
+            .stuck_poses
+            .iter()
+            .all(|s| (pos[0] - s[0]).hypot(pos[1] - s[1]) >= self.config.progress_reset_m);
+        if cleared_anchor && cleared_stuck {
             self.recoveries = 0;
             self.replans_at_anchor = 0;
             self.anchor = None;
+            self.stuck_poses.clear();
+            self.corridor_origin = None;
+            self.corridor_max_dist_m = 0.0;
             // Retain blocked_regions while detouring for the active goal/map.
         }
     }
@@ -505,8 +551,41 @@ impl NavFsm {
             } else {
                 0.0
             };
+            let moved_from_anchor_m = self
+                .anchor
+                .zip(pos)
+                .filter(|(_, p)| p[0].is_finite() && p[1].is_finite())
+                .map_or(0.0, |(a, p)| (p[0] - a[0]).hypot(p[1] - a[1]));
+            let dist_origin = self
+                .corridor_origin
+                .zip(pos)
+                .filter(|(_, p)| p[0].is_finite() && p[1].is_finite())
+                .map_or(0.0, |(o, p)| (p[0] - o[0]).hypot(p[1] - o[1]));
+            // Keep dead-end backup re-anchoring and reject short recovery ping-pong; reset
+            // only on genuine multi-meter monotonic escape along a narrow corridor.
+            let near_anchor_blockage = self.deferred_blockage.is_some()
+                || self.anchor.is_some_and(|a| {
+                    self.blocked_regions.iter().any(|b| {
+                        (b.region.center_x - a[0]).hypot(b.region.center_y - a[1])
+                            <= b.region.radius_xy_m + 1.5
+                    })
+                });
+            let monotonic_corridor = dist_origin >= self.corridor_max_dist_m + 1.5;
+            let reset_budget = trigger_reason == "escape_recovery_done"
+                && moved_from_anchor_m >= self.config.progress_reset_m.max(2.0)
+                && !near_anchor_blockage
+                && monotonic_corridor;
+            if reset_budget {
+                self.corridor_max_dist_m = dist_origin;
+                self.recoveries = 0;
+                self.replans_at_anchor = 0;
+                self.anchor = None;
+            }
             let armed = self.arm_replan(goal, now_s, stop_confirmed, min_backoff);
-            if armed.action == LT_NAV_ACTION_HOLD && armed.reason == "backoff_pending" {
+            if !reset_budget
+                && armed.action == LT_NAV_ACTION_HOLD
+                && armed.reason == "backoff_pending"
+            {
                 if let Some(p) = pos {
                     if p[0].is_finite() && p[1].is_finite() {
                         self.anchor = Some(p);
@@ -563,6 +642,7 @@ impl NavFsm {
             self.cancel_attempt("unlocated_blockage");
             return self.decision(LT_NAV_ACTION_FAIL);
         }
+        self.record_stuck_pose(pos);
         self.start_recovery_or_fail("recovery_retries_exhausted")
     }
 
@@ -681,6 +761,7 @@ impl NavFsm {
             return self.decision(LT_NAV_ACTION_NONE);
         }
         if self.config.max_recoveries > 0 {
+            self.record_stuck_pose(self.anchor);
             return self.start_recovery_or_fail("recovery_retries_exhausted");
         }
         let armed = self.arm_replan(goal, now_s, true, 0.0);
@@ -760,11 +841,13 @@ impl NavFsm {
         }
 
         let reach = robot_radius_m + body_offset_m;
-        let insert_region = |regions: &mut Vec<LtNavFsmBlockedRegion>,
+        let recorded_at = self.last_time_s;
+        let insert_region = |regions: &mut Vec<TrackedBlockage>,
                              gen_out: &mut u64,
                              point: [f64; 3],
                              desired: f64,
-                             obs_gen: u64|
+                             obs_gen: u64,
+                             stamp_s: Option<f64>|
          -> bool {
             let clearance =
                 (point[0] - robot_pos[0]).hypot(point[1] - robot_pos[1]) - reach - START_MARGIN_M;
@@ -784,17 +867,24 @@ impl NavFsm {
                 max_z: point[2] + BLOCK_HALF_HEIGHT_M,
             };
             for existing in regions.iter_mut() {
-                if (existing.center_x - candidate.center_x)
-                    .hypot(existing.center_y - candidate.center_y)
+                if (existing.region.center_x - candidate.center_x)
+                    .hypot(existing.region.center_y - candidate.center_y)
                     <= MERGE_DISTANCE_M
                 {
-                    existing.radius_xy_m = existing.radius_xy_m.max(candidate.radius_xy_m);
-                    existing.min_z = existing.min_z.min(candidate.min_z);
-                    existing.max_z = existing.max_z.max(candidate.max_z);
+                    existing.region.radius_xy_m =
+                        existing.region.radius_xy_m.max(candidate.radius_xy_m);
+                    existing.region.min_z = existing.region.min_z.min(candidate.min_z);
+                    existing.region.max_z = existing.region.max_z.max(candidate.max_z);
+                    if stamp_s.is_some() {
+                        existing.recorded_at_s = stamp_s;
+                    }
                     return true;
                 }
             }
-            regions.push(candidate);
+            regions.push(TrackedBlockage {
+                region: candidate,
+                recorded_at_s: stamp_s,
+            });
             true
         };
 
@@ -805,6 +895,7 @@ impl NavFsm {
                 def.center,
                 def.desired_radius_m,
                 def.obstacle_generation,
+                def.recorded_at_s.or(recorded_at),
             ) {
                 self.deferred_blockage = None;
             }
@@ -825,13 +916,65 @@ impl NavFsm {
             point,
             desired,
             obstacle_generation,
+            recorded_at,
         ) {
             self.deferred_blockage = Some(DeferredBlockage {
                 center: point,
                 desired_radius_m: desired,
                 obstacle_generation,
+                recorded_at_s: recorded_at,
             });
         }
+    }
+
+    pub fn has_blockages(&self) -> bool {
+        !self.blocked_regions.is_empty() || self.deferred_blockage.is_some()
+    }
+
+    /// Expire out-of-sight temporary blockages older than `ttl_s`.
+    pub fn prune_expired_blockages(&mut self, now_s: f64, ttl_s: f64) -> usize {
+        if !now_s.is_finite() || !ttl_s.is_finite() || ttl_s <= 0.0 {
+            return 0;
+        }
+        let before = self.blocked_regions.len();
+        self.blocked_regions
+            .retain(|b| b.recorded_at_s.is_none_or(|t| now_s - t < ttl_s));
+        let mut removed = before - self.blocked_regions.len();
+        if let Some(ref def) = self.deferred_blockage {
+            if def.recorded_at_s.is_some_and(|t| now_s - t >= ttl_s) {
+                self.deferred_blockage = None;
+                removed += 1;
+            }
+        }
+        if self.blocked_regions.is_empty() {
+            self.blocked_obstacle_generation = 0;
+        }
+        removed
+    }
+
+    /// Retain only temporary blockages still corroborated by live 3D evidence.
+    pub fn prune_blockages<F: FnMut(&LtNavFsmBlockedRegion) -> bool>(&mut self, mut keep: F) -> usize {
+        let before = self.blocked_regions.len();
+        self.blocked_regions.retain(|b| keep(&b.region));
+        let mut removed = before - self.blocked_regions.len();
+        if let Some(ref def) = self.deferred_blockage {
+            let probe = LtNavFsmBlockedRegion {
+                center_x: def.center[0],
+                center_y: def.center[1],
+                center_z: def.center[2],
+                radius_xy_m: def.desired_radius_m,
+                min_z: def.center[2] - BLOCK_HALF_HEIGHT_M,
+                max_z: def.center[2] + BLOCK_HALF_HEIGHT_M,
+            };
+            if !keep(&probe) {
+                self.deferred_blockage = None;
+                removed += 1;
+            }
+        }
+        if self.blocked_regions.is_empty() {
+            self.blocked_obstacle_generation = 0;
+        }
+        removed
     }
 
     pub fn build_overlay(&mut self, frame_epoch: u64, obstacle_generation: u64) -> NavOverlay {
@@ -853,7 +996,7 @@ impl NavFsm {
             revision: self.overlay_revision,
             frame_epoch,
             obstacle_generation: effective_gen,
-            blocked_regions: self.blocked_regions.clone(),
+            blocked_regions: self.blocked_regions.iter().map(|b| b.region).collect(),
         }
     }
 }
@@ -963,5 +1106,195 @@ mod tests {
         assert_eq!(d2.action, LT_NAV_ACTION_HOLD);
         assert_eq!(fsm.tick_planning(&g, 3.8).action, LT_NAV_ACTION_HOLD);
         assert_eq!(fsm.tick_planning(&g, 4.05).action, LT_NAV_ACTION_START_REPLAN);
+    }
+
+    // Ray-cleared dynamic obstacles drop out of temporary blockages while real ones stay.
+    #[test]
+    fn prune_blockages_drops_cleared_ghosts() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        let tid = trigger_id("t3", 1);
+        fsm.record_blockage(&tid, Some([2.0, 0.0, 0.0]), Some(0.30), 1, [0.0; 3], 0.30, 0.15);
+        fsm.record_blockage(&tid, Some([3.0, 1.0, 0.0]), Some(0.30), 2, [0.0; 3], 0.30, 0.15);
+        assert_eq!(fsm.build_overlay(1, 2).blocked_regions.len(), 2);
+
+        let removed = fsm.prune_blockages(|r| (r.center_x - 2.0).abs() > 0.11);
+        assert_eq!(removed, 1);
+        let ov = fsm.build_overlay(2, 3);
+        assert_eq!(ov.blocked_regions.len(), 1);
+        assert!((ov.blocked_regions[0].center_x - 3.0).abs() < 1e-6);
+
+        // Out-of-sight blockages also expire cleanly after TTL.
+        let g = goal("t3", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 10.0).action, LT_NAV_ACTION_NONE);
+        fsm.record_blockage(&tid, Some([5.0, 0.0, 0.0]), Some(0.30), 4, [0.0; 3], 0.30, 0.15);
+        assert_eq!(fsm.prune_expired_blockages(20.0, 25.0), 0);
+        assert_eq!(fsm.prune_expired_blockages(36.0, 25.0), 1);
+        assert!(!fsm.has_blockages());
+    }
+
+    // Multi-leg narrow-corridor escape progress resets recovery retries instead of aborting.
+    #[test]
+    fn corridor_escape_resets_budget() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("corridor", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        // 4 consecutive 3.0 m escape legs (> max_recoveries = 3) must all succeed without abort.
+        let mut t = 2.0;
+        for leg in 0..4 {
+            let start = [-(leg as f64) * 3.0, 0.0, 0.0];
+            let end = [-((leg + 1) as f64) * 3.0, 0.0, 0.0];
+            let d_rec = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(start), t, true, "local_stuck");
+            assert_eq!(d_rec.action, LT_NAV_ACTION_START_RECOVERY, "leg {leg} must enter recovery");
+            assert_eq!(fsm.snapshot().recoveries, 1);
+
+            let d_done = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some(end), t + 5.0, true, "escape_recovery_done");
+            assert_eq!(d_done.action, LT_NAV_ACTION_HOLD);
+            assert_eq!(fsm.snapshot().recoveries, 0, "leg {leg} progress must reset recoveries");
+            assert_eq!(fsm.tick_planning(&g, t + 5.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, t + 5.7, true).action, LT_NAV_ACTION_NONE);
+            t += 6.0;
+        }
+
+        // Zero-progress retries at the same pose must still exhaust max_recoveries.
+        let stuck = [-12.0, 0.0, 0.0];
+        for _ in 0..3 {
+            let d = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(stuck), t, true, "local_stuck");
+            assert_eq!(d.action, LT_NAV_ACTION_START_RECOVERY);
+            let _ = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some(stuck), t + 1.0, true, "escape_recovery_done");
+            assert_eq!(fsm.tick_planning(&g, t + 1.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, t + 1.7, true).action, LT_NAV_ACTION_NONE);
+            t += 2.0;
+        }
+        let d_fail = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(stuck), t, true, "local_stuck");
+        assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
+        assert_eq!(d_fail.reason, "recovery_retries_exhausted");
+    }
+
+    // Short backups plus returning to the stuck pose must not reset recovery retries endlessly.
+    #[test]
+    fn short_backup_pingpong_fails() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("pingpong", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        let stuck = [0.0, 0.0, 0.0];
+        let backed = [-0.60, 0.0, 0.0];
+        let mut t = 2.0;
+        for (attempt, reason) in [
+            (1, "escape_recovery_done"),
+            (2, "recovery_escaped_done"),
+            (3, "escape_recovery_done"),
+        ] {
+            let d_rec = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(stuck), t, true, "local_stuck");
+            assert_eq!(d_rec.action, LT_NAV_ACTION_START_RECOVERY);
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+
+            let d_done = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some(backed), t + 1.0, true, reason);
+            assert_eq!(d_done.action, LT_NAV_ACTION_HOLD);
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            assert_eq!(fsm.tick_planning(&g, t + 1.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, t + 1.7, true).action, LT_NAV_ACTION_NONE);
+
+            // Driving back to the stuck pose must NOT reset recoveries even though >= 0.5 m from anchor.
+            fsm.observe_progress(stuck);
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            t += 3.0;
+        }
+
+        let d_fail = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(stuck), t, true, "local_stuck");
+        assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
+        assert_eq!(d_fail.reason, "recovery_retries_exhausted");
+    }
+
+    // Lateral detour clearing both anchor and all recorded stuck poses resets retry budget while keeping regions.
+    #[test]
+    fn detour_clears_stuck_resets_budget() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("detour", 1, 1);
+        let tid = trigger_id("detour", 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        fsm.record_blockage(&tid, Some([1.2, 0.0, 0.0]), Some(0.35), 1, [0.0; 3], 0.31, 0.17);
+        for (i, pose) in [(1, [0.0, 0.0, 0.0]), (2, [-0.45, 0.0, 0.0])] {
+            let d = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some(pose), (i * 3) as f64, true, "stuck");
+            assert_eq!(d.action, LT_NAV_ACTION_START_RECOVERY);
+            assert_eq!(fsm.snapshot().recoveries, i);
+            let _ = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some(pose), (i * 3) as f64 + 1.0, true, "rotate_recovery_done");
+            assert_eq!(fsm.tick_planning(&g, (i * 3) as f64 + 1.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, (i * 3) as f64 + 1.7, true).action, LT_NAV_ACTION_NONE);
+        }
+
+        // Still within 0.5 m of one stuck pose -> retries must remain non-zero.
+        fsm.observe_progress([-0.40, 0.10, 0.0]);
+        assert_eq!(fsm.snapshot().recoveries, 2);
+
+        // Moving cleanly out of every stuck pose (>= 0.5 m) resets retries and retains blocked_regions.
+        fsm.observe_progress([0.0, -1.2, 0.0]);
+        assert_eq!(fsm.snapshot().recoveries, 0);
+        assert_eq!(fsm.build_overlay(1, 1).blocked_regions.len(), 1);
+    }
+
+    // Backing > 2 m once resets monotonically, but oscillating back and repeating > 2 m hits exhaustion.
+    #[test]
+    fn corridor_pingpong_exhausts_budget() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("osc", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        // First 2.2 m monotonic escape resets recoveries.
+        assert_eq!(
+            fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([0.0, 0.0, 0.0]), 2.0, true, "stuck").action,
+            LT_NAV_ACTION_START_RECOVERY
+        );
+        assert_eq!(
+            fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some([-2.2, 0.0, 0.0]), 4.0, true, "escape_recovery_done").action,
+            LT_NAV_ACTION_HOLD
+        );
+        assert_eq!(fsm.snapshot().recoveries, 0);
+        assert_eq!(fsm.tick_planning(&g, 4.6).action, LT_NAV_ACTION_START_REPLAN);
+        assert_eq!(fsm.on_plan_done(&g, 4.7, true).action, LT_NAV_ACTION_NONE);
+
+        // Returning to same backed corridor distance without monotonic net growth exhausts budget.
+        let mut t = 6.0;
+        for attempt in 1..=3 {
+            assert_eq!(
+                fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([-0.1, 0.0, 0.0]), t, true, "stuck").action,
+                LT_NAV_ACTION_START_RECOVERY
+            );
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            let _ = fsm.on_trigger(&g, LT_TRIGGER_RECOVERY_DONE, Some([-2.2, 0.0, 0.0]), t + 2.0, true, "escape_recovery_done");
+            assert_eq!(fsm.snapshot().recoveries, attempt);
+            assert_eq!(fsm.tick_planning(&g, t + 2.6).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(fsm.on_plan_done(&g, t + 2.7, true).action, LT_NAV_ACTION_NONE);
+            t += 4.0;
+        }
+        let d_fail = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([-0.1, 0.0, 0.0]), t, true, "stuck");
+        assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
+        assert_eq!(d_fail.reason, "recovery_retries_exhausted");
     }
 }

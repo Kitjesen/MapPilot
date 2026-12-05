@@ -1375,7 +1375,7 @@ pub fn evaluate_final_safety_with_grid(
         && input.params.manual_mode == 0
         && input.params.is_scan_backend != 0
         && (input.params.check_obstacle != 0 || input.params.has_no_go_regions != 0)
-        && linear_speed(decision.cmd) > 1e-6
+        && (linear_speed(decision.cmd) > 1e-6 || decision.cmd.wz.abs() > 1e-6)
     {
         needs_braking = true;
     }
@@ -1386,8 +1386,14 @@ pub fn evaluate_final_safety_with_grid(
         apply_braking_scale(&mut decision, true, 0.0);
         return decision;
     };
+    const MEASURED_SWAY_LINEAR_MPS: f64 = 0.06;
+    const MEASURED_SWAY_YAW_RPS: f64 = 0.12;
+    let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
+        || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
     let measured_blocked = input.has_pose == 0
+        || g.cylinder_occupancy(input.pose_pos, input.pose_yaw) != 0
         || (input.measured_velocity_valid != 0
+            && measured_moving
             && g.braking_occupancy(
                 input.pose_pos,
                 input.pose_yaw,
@@ -1418,6 +1424,38 @@ pub fn evaluate_final_safety_with_grid(
         {
             return escaped;
         }
+    }
+    let cmd_linear = linear_speed(decision.cmd);
+    let min_lin = input.base_safety.min_motion_speed_mps.max(0.03);
+    if !measured_blocked
+        && cmd_linear > 1e-6
+        && braking_scale < 1.0
+        && (braking_scale <= 0.0 || cmd_linear * braking_scale < min_lin)
+    {
+        if decision.cmd.wz.abs() > 0.05 {
+            let turn_scale = g.braking_scale(
+                input.pose_pos,
+                input.pose_yaw,
+                0.0,
+                0.0,
+                decision.cmd.wz,
+                reaction,
+                deceleration,
+                input.yaw_decel,
+            );
+            if turn_scale > 0.0 {
+                decision.cmd.vx = 0.0;
+                decision.cmd.vy = 0.0;
+                decision.cmd.wz *= turn_scale;
+                decision.stopped = 0;
+                decision.slowed = 1;
+                decision.limited = 1;
+                decision.reason_code = LT_SAFETY_REASON_CMD_LIMITED;
+                return decision;
+            }
+        }
+        apply_braking_scale(&mut decision, false, 0.0);
+        return decision;
     }
     apply_braking_scale(&mut decision, measured_blocked, braking_scale);
     decision
@@ -1608,5 +1646,250 @@ mod tests {
         assert_eq!(d_nan.cmd.vx, 0.0);
         assert_eq!(d_nan.cmd.vy, 0.0);
         assert_eq!(d_nan.cmd.wz, 0.0);
+    }
+
+    // Pure-yaw recovery commands brake against dynamic obstacle predictions.
+    #[test]
+    fn recovery_yaw_brakes_prediction() {
+        use crate::scan_grid::{LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid};
+
+        let (sx, sy, sz, res) = (40, 40, 20, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let pred = LtScanPrediction {
+            start_x: 0.05,
+            start_y: 0.55,
+            end_x: 0.05,
+            end_y: 0.45,
+            radius: 0.45,
+            min_z: 0.1,
+            max_z: 1.0,
+        };
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.23,
+            cylinder_radius: 0.32,
+            clearance_below: 0.25,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.0, 0.0, 0.5],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 1.0,
+            size_x: sx,
+            size_y: sy,
+            size_z: sz,
+            resolution: res,
+            aabb_min: [-1.0, -1.0, 0.0],
+            aabb_max: [1.0, 1.0, 1.0],
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: inf.as_ptr(),
+            inflated_bytes: inf.len(),
+            measured_bits: meas.as_ptr(),
+            measured_bytes: meas.len(),
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), vec![pred], None, None);
+        let view = grid.view(bits);
+
+        let inp = LtNavFinalEvalInput {
+            params: LtNavFinalSafetyParams {
+                active_max_speed_mps: 0.8,
+                teleop_cmd_max_age_s: 0.25,
+                tick_hz: 20.0,
+                smoother_x_decel: 2.0,
+                smoother_y_decel: 2.0,
+                is_autonomy: 1,
+                has_route: 1,
+                is_scan_backend: 1,
+                check_obstacle: 1,
+                teleop_local_planner: 1,
+                ..LtNavFinalSafetyParams::default()
+            },
+            base_safety: LtNavCmdSafetyConfig {
+                max_speed_mps: 0.8,
+                max_yaw_rate: 0.8,
+                min_motion_speed_mps: 0.03,
+                max_vx_mps: 0.8,
+                max_vy_mps: 0.4,
+            },
+            command: LtNavTwist {
+                vx: 0.0,
+                vy: 0.0,
+                wz: 0.8,
+            },
+            pose_pos: [0.0, 0.0, 0.5],
+            pose_yaw: 0.0,
+            yaw_decel: 2.0,
+            has_pose: 1,
+            recovery_escaping: 1,
+            ..LtNavFinalEvalInput::default()
+        };
+        let dec = evaluate_final_safety_with_grid(&inp, Some(&view));
+        assert!(
+            dec.stopped != 0 || dec.cmd.wz.abs() < 0.8,
+            "pure-yaw recovery must brake for dynamic prediction: {dec:?}"
+        );
+    }
+
+    // Tiny quadruped gait sway does not block turning away, while real forward momentum
+    // stops and blocked linear+yaw commands safely fall back to pure in-place rotation.
+    #[test]
+    fn sway_deadband_and_turn_fallback() {
+        use crate::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
+
+        let (sx, sy, sz, res) = (40, 40, 20, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        for iz in 2..16 {
+            for iy in 12..28 {
+                for ix in 25..34 {
+                    let lin = ((iz * sy + iy) * sx + ix) as usize;
+                    inf[lin >> 3] |= 1u8 << (lin & 7);
+                }
+                for ix in 31..34 {
+                    // Measured wall starts at x = 0.55 m; robot at x = 0.075 has 0.005 m front clearance to x = 0.25 m inflated boundary.
+                    let lin = ((iz * sy + iy) * sx + ix) as usize;
+                    meas[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.25,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.075, 0.0, 0.5],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: sx,
+            size_y: sy,
+            size_z: sz,
+            resolution: res,
+            aabb_min: [-1.0, -1.0, 0.0],
+            aabb_max: [1.0, 1.0, 1.0],
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: inf.as_ptr(),
+            inflated_bytes: inf.len(),
+            measured_bits: meas.as_ptr(),
+            measured_bytes: meas.len(),
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(bits);
+
+        let mk_input = |command: LtNavTwist, measured: LtNavTwist| LtNavFinalEvalInput {
+            params: LtNavFinalSafetyParams {
+                active_max_speed_mps: 0.8,
+                teleop_cmd_max_age_s: 0.25,
+                tick_hz: 20.0,
+                smoother_x_decel: 2.0,
+                smoother_y_decel: 2.0,
+                is_scan_backend: 1,
+                check_obstacle: 1,
+                teleop_local_planner: 1,
+                ..LtNavFinalSafetyParams::default()
+            },
+            base_safety: LtNavCmdSafetyConfig {
+                max_speed_mps: 0.8,
+                max_yaw_rate: 1.0,
+                min_motion_speed_mps: 0.03,
+                max_vx_mps: 0.8,
+                max_vy_mps: 0.4,
+            },
+            command,
+            measured,
+            measured_velocity_valid: 1,
+            pose_pos: [0.075, 0.0, 0.5],
+            pose_yaw: 0.0,
+            yaw_decel: 2.0,
+            has_pose: 1,
+            ..LtNavFinalEvalInput::default()
+        };
+
+        // 0.04 m/s sway near obstacle allows pure turn-away instead of locking in brake_blocked.
+        let turn_sway = evaluate_final_safety_with_grid(
+            &mk_input(
+                LtNavTwist { vx: 0.0, vy: 0.0, wz: 0.6 },
+                LtNavTwist { vx: 0.04, vy: 0.0, wz: 0.0 },
+            ),
+            Some(&view),
+        );
+        assert_eq!(turn_sway.stopped, 0, "sway must not block pure turn: {turn_sway:?}");
+        assert!(turn_sway.cmd.wz > 0.2);
+
+        // Same tiny sway still blocks linear drive straight into the obstacle.
+        let fwd_sway = evaluate_final_safety_with_grid(
+            &mk_input(
+                LtNavTwist { vx: 0.4, vy: 0.0, wz: 0.0 },
+                LtNavTwist { vx: 0.04, vy: 0.0, wz: 0.0 },
+            ),
+            Some(&view),
+        );
+        assert_eq!(fwd_sway.stopped, 1, "forward into obstacle must still stop");
+
+        // Real 0.25 m/s forward momentum toward obstacle triggers measured brake stop even with wz.
+        let real_momentum = evaluate_final_safety_with_grid(
+            &mk_input(
+                LtNavTwist { vx: 0.0, vy: 0.0, wz: 0.6 },
+                LtNavTwist { vx: 0.25, vy: 0.0, wz: 0.0 },
+            ),
+            Some(&view),
+        );
+        assert_eq!(real_momentum.stopped, 1, "real momentum into wall must brake");
+
+        // Stationary robot commanding forward+turn falls back cleanly to pure in-place turn.
+        let arc_fallback = evaluate_final_safety_with_grid(
+            &mk_input(
+                LtNavTwist { vx: 0.4, vy: 0.0, wz: 0.6 },
+                LtNavTwist::default(),
+            ),
+            Some(&view),
+        );
+        assert_eq!(arc_fallback.stopped, 0, "expected pure-turn fallback: {arc_fallback:?}");
+        assert_eq!(arc_fallback.cmd.vx, 0.0);
+        assert_eq!(arc_fallback.cmd.vy, 0.0);
+        assert!(arc_fallback.cmd.wz > 0.2);
     }
 }

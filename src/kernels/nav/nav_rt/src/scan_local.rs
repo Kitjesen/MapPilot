@@ -38,8 +38,8 @@ const COLLISION_CHECK_PERIOD_S: f64 = 0.05; // 20 Hz upstream SCAN schedule
 const REPLAN_COOLDOWN_S: f64 = 0.25;
 const PLANNING_HORIZON_M: f64 = 3.5;
 const CTRL_PT_DIST_M: f64 = 0.20;
-const REPLAN_DISTANCE_M: f64 = 1.0;
-const CLEARANCE_M: f64 = 0.20;
+const REPLAN_DISTANCE_M: f64 = 0.60;
+const CLEARANCE_M: f64 = 0.12;
 const HEADING_PREVIEW_S: f64 = 0.80;
 const MAX_JERK_MPS3: f64 = 4.0;
 const SETTLE_SPEED_MPS: f64 = 0.10;
@@ -122,7 +122,8 @@ pub struct ScanPlanWorker {
 }
 
 impl ScanPlanWorker {
-    pub fn spawn(voxel_resolution_m: f64) -> Self {
+    pub fn spawn(voxel_resolution_m: f64, clearance_m: f64) -> Self {
+        let clearance_m = clearance_m.clamp(0.05, 0.50);
         let (job_tx, job_rx) = mpsc::channel::<ScanPlanJob>();
         let (rep_tx, rep_rx) = mpsc::channel::<ScanPlanReply>();
         let pool_size = search_pool_size(voxel_resolution_m.clamp(0.04, 0.20));
@@ -138,6 +139,7 @@ impl ScanPlanWorker {
                         let outcome = match plan_scan_spline_core(
                             &mut opt_ws,
                             &mut dyn_astar,
+                            clearance_m,
                             req.replan_failures,
                             req.handoff,
                             req.pos,
@@ -309,6 +311,37 @@ impl ScanLocalPlanner {
         self.controller.has_trajectory() && self.pos_cols > DEGREE && self.duration_s > 0.0
     }
 
+    /// Sample the remaining unexecuted spline tail `[last_exec_time_s ..= duration_s]`
+    /// so UI visualization tracks robot progress in real time.
+    pub fn sample_remaining_path(&self) -> Vec<[f64; 3]> {
+        if !self.has_trajectory() {
+            return Vec::new();
+        }
+        let last_knot = self.pos_cols + DEGREE;
+        let t_start = self.last_exec_time_s.clamp(0.0, self.duration_s);
+        let rem = (self.duration_s - t_start).max(0.0);
+        if rem <= 1e-3 {
+            return Vec::new();
+        }
+        let u0 = self.pos_knots[DEGREE] + t_start;
+        let steps = ((rem / 0.12).ceil() as usize).clamp(2, 128);
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let u = u0 + rem * (i as f64 / steps as f64);
+            pts.push(evaluate_de_boor_3d(
+                &self.pos_controls,
+                self.pos_cols,
+                DEGREE,
+                last_knot,
+                &self.pos_knots,
+                true,
+                self.interval_s,
+                u,
+            ));
+        }
+        pts
+    }
+
     #[inline]
     pub fn splines_planned(&self) -> u64 {
         self.splines_planned
@@ -440,6 +473,7 @@ impl ScanLocalPlanner {
         match plan_scan_spline_core(
             &mut self.opt_ws,
             astar,
+            CLEARANCE_M,
             self.replan_failures,
             handoff,
             pos,
@@ -636,8 +670,8 @@ impl ScanLocalPlanner {
 
         let remaining_s = (self.duration_s - out.execution_time_s).max(0.0);
         let traveled_xy = (pos[0] - self.start_pos[0]).hypot(pos[1] - self.start_pos[1]);
-        let needs_replan = (!self.is_final_segment
-            && (remaining_s < 1.0 || traveled_xy >= REPLAN_DISTANCE_M))
+        let needs_replan = (traveled_xy >= REPLAN_DISTANCE_M && d_goal_xy > 0.60)
+            || (!self.is_final_segment && remaining_s < 1.0)
             || (out.finished != 0 && d_goal_xy > self.acceptance_radius_m)
             || (out.position_error_m > CTRL_PT_DIST_M);
 
@@ -733,6 +767,7 @@ impl ScanLocalPlanner {
 fn plan_scan_spline_core(
     opt_ws: &mut OptWorkspace,
     astar: &mut DynAStar,
+    clearance_m: f64,
     replan_failures: u64,
     handoff: ScanHandoffState,
     pos: [f64; 3],
@@ -755,9 +790,18 @@ fn plan_scan_spline_core(
 
     let (target_pt, target_dir, is_final, truncated_at_obstacle, ref_total_len) =
         select_local_target(pos, reference_path, goal_xyz, grid);
+    if truncated_at_obstacle
+        && !grid.pose_clear(target_pt, target_dir[1].atan2(target_dir[0]))
+        && !grid.pose_clear(target_pt, yaw)
+    {
+        return Err("local_target_blocked");
+    }
     let dist_xy = (target_pt[0] - pos[0]).hypot(target_pt[1] - pos[1]);
     if !dist_xy.is_finite() || dist_xy < 0.30 {
-        return Ok(None);
+        if is_final {
+            return Ok(None);
+        }
+        return Err("local_target_blocked");
     }
 
     let dist_to_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
@@ -770,26 +814,50 @@ fn plan_scan_spline_core(
     };
 
     let sq3 = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let sanitize_vel =
+        |p: [f64; 3], v: [f64; 3], a: [f64; 3], pres: bool| -> ([f64; 3], [f64; 3], bool, bool) {
+            let chord_dir = unit_xy_dir(p, target_pt);
+            let v_par = v[0] * chord_dir[0] + v[1] * chord_dir[1];
+            let v_perp = (v[0] * chord_dir[1] - v[1] * chord_dir[0]).abs();
+            let v_xy = v[0].hypot(v[1]);
+            // Misaligned or oversized lateral handoff velocity whips short cubic B-splines sideways.
+            let misaligned = v_xy > 1e-3
+                && (v_par < 0.0
+                    || v_perp > 0.25
+                    || (dist_xy < 1.2 && (v_perp > 0.12 || v_xy > 0.45 * dist_xy)));
+            if misaligned {
+                ([0.0; 3], [0.0; 3], false, true)
+            } else {
+                (v, a, pres, false)
+            }
+        };
+    let (h_vel, h_acc, h_pres, h_stripped) = sanitize_vel(
+        handoff.start_pt,
+        handoff.start_vel,
+        handoff.start_acc,
+        handoff.preserve,
+    );
+    let h_pt = if h_stripped { pos } else { handoff.start_pt };
     let calc_preserve = |hp: bool, sv: [f64; 3], sa: [f64; 3], tv: [f64; 3]| -> bool {
         hp || dist_xy <= CTRL_PT_DIST_M
             || sq3(sv).sqrt() > max_vel
             || (sq3(sv) == 0.0 && sq3(sa) == 0.0 && sq3(tv) == 0.0)
     };
-    let preserve_boundary =
-        calc_preserve(handoff.preserve, handoff.start_vel, handoff.start_acc, target_vel);
+    let preserve_boundary = calc_preserve(h_pres, h_vel, h_acc, target_vel);
 
-    let mut from_spline_used = handoff.from_spline;
+    let mut from_spline_used = handoff.from_spline && !h_stripped;
     let mut solved = solve_and_retime(
         opt_ws,
-        handoff.start_pt,
-        handoff.start_vel,
-        handoff.start_acc,
+        h_pt,
+        h_vel,
+        h_acc,
         target_pt,
         target_vel,
         preserve_boundary,
         false,
         0.5,
         0,
+        clearance_m,
         max_vel,
         max_acc,
         yaw,
@@ -802,23 +870,19 @@ fn plan_scan_spline_core(
         && sq3(target_vel) > 0.0
         && plan_started.elapsed().as_millis() < RETRY_BUDGET_MS
     {
-        let p_zero = calc_preserve(
-            handoff.preserve,
-            handoff.start_vel,
-            handoff.start_acc,
-            [0.0; 3],
-        );
+        let p_zero = calc_preserve(h_pres, h_vel, h_acc, [0.0; 3]);
         solved = solve_and_retime(
             opt_ws,
-            handoff.start_pt,
-            handoff.start_vel,
-            handoff.start_acc,
+            h_pt,
+            h_vel,
+            h_acc,
             target_pt,
             [0.0; 3],
             p_zero,
             false,
             0.5,
             0,
+            clearance_m,
             max_vel,
             max_acc,
             yaw,
@@ -829,18 +893,16 @@ fn plan_scan_spline_core(
     }
 
     let meas = if solved.is_err() {
-        Some(ScanLocalPlanner::measured_handoff_state(
-            pos,
-            yaw,
-            measured_body_vel,
-            max_vel,
-        ))
+        let (mp, raw_mv, raw_ma, raw_pres) =
+            ScanLocalPlanner::measured_handoff_state(pos, yaw, measured_body_vel, max_vel);
+        let (mv, ma, mp_pres, _) = sanitize_vel(mp, raw_mv, raw_ma, raw_pres);
+        Some((mp, mv, ma, mp_pres))
     } else {
         None
     };
 
     if solved.is_err()
-        && handoff.from_spline
+        && (from_spline_used || sq3(h_vel) > 0.0)
         && plan_started.elapsed().as_millis() < RETRY_BUDGET_MS
     {
         if let Some((mp, mv, ma, mp_pres)) = meas {
@@ -856,6 +918,7 @@ fn plan_scan_spline_core(
                 false,
                 0.5,
                 0,
+                clearance_m,
                 max_vel,
                 max_acc,
                 yaw,
@@ -870,6 +933,7 @@ fn plan_scan_spline_core(
     }
 
     if matches!(solved, Err(r) if r != "reference_deadend_retreat")
+        && dist_xy >= 0.85
         && plan_started.elapsed().as_millis() < RETRY_BUDGET_MS
     {
         if let Some((mp, mv, _, mp_pres)) = meas {
@@ -886,6 +950,7 @@ fn plan_scan_spline_core(
                 true,
                 rand_h,
                 1,
+                clearance_m,
                 max_vel,
                 max_acc,
                 yaw,
@@ -899,7 +964,7 @@ fn plan_scan_spline_core(
         }
     }
 
-    let (pos_controls, pos_cols, interval_s, pos_knots) = solved?;
+    let (pos_controls, pos_cols, interval_s, pos_knots, local_path) = solved?;
     let vel_cols = pos_cols - 1;
     let mut vel_controls = vec![0.0_f64; 3 * vel_cols];
     derivative_control_points(
@@ -915,7 +980,6 @@ fn plan_scan_spline_core(
     if !duration_s.is_finite() || duration_s <= 1e-4 {
         return Err("degenerate_spline");
     }
-    let local_path = sample_spline_path(&pos_controls, pos_cols, &pos_knots, interval_s);
     let goal_yaw_f = goal_yaw.filter(|y| y.is_finite());
 
     Ok(Some(PlannedSpline {
@@ -952,13 +1016,14 @@ fn solve_and_retime(
     random_poly: bool,
     rand_h: f64,
     continuous_failures: i32,
+    clearance_m: f64,
     max_vel: f64,
     max_acc: f64,
     yaw: f64,
     reference_path: &[[f64; 3]],
     grid: &ScanGridView<'_>,
     astar: &mut DynAStar,
-) -> Result<(Vec<f64>, usize, f64, Vec<f64>), &'static str> {
+) -> Result<(Vec<f64>, usize, f64, Vec<f64>, Vec<[f64; 3]>), &'static str> {
     let poly_in = LtScanReboundPolySeedInput {
         start_pt,
         start_vel,
@@ -1039,7 +1104,7 @@ fn solve_and_retime(
         cols,
         DEGREE,
         ts,
-        CLEARANCE_M,
+        clearance_m,
         max_vel,
         max_acc,
         1.0,
@@ -1137,7 +1202,120 @@ fn solve_and_retime(
         return Err("reference_deadend_retreat");
     }
 
-    Ok((final_controls, final_cols, final_ts, final_knots))
+    let local_path = sample_spline_path(&final_controls, final_cols, &final_knots, final_ts);
+    if is_spline_flyaway(&local_path, start_pt, target_pt, reference_path) {
+        return Err("local_spline_flyaway");
+    }
+
+    Ok((final_controls, final_cols, final_ts, final_knots, local_path))
+}
+
+fn point_to_segment_xy(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > 1e-12 {
+        (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - (a[0] + t * abx)).hypot(p[1] - (a[1] + t * aby))
+}
+
+fn project_arc_xy(p: [f64; 3], path: &[[f64; 3]]) -> Option<(f64, f64)> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut best_d = f64::INFINITY;
+    let mut best_s = 0.0;
+    let mut cum_s = 0.0;
+    for w in path.windows(2) {
+        let abx = w[1][0] - w[0][0];
+        let aby = w[1][1] - w[0][1];
+        let seg_len = abx.hypot(aby);
+        let t = if seg_len > 1e-9 {
+            (((p[0] - w[0][0]) * abx + (p[1] - w[0][1]) * aby) / (seg_len * seg_len))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = (p[0] - (w[0][0] + t * abx)).hypot(p[1] - (w[0][1] + t * aby));
+        if d < best_d {
+            best_d = d;
+            best_s = cum_s + t * seg_len;
+        }
+        cum_s += seg_len;
+    }
+    Some((best_s, best_d))
+}
+
+// Reject splines that whip sideways, loop, or blow up in Z relative to the local corridor.
+fn is_spline_flyaway(
+    samples: &[[f64; 3]],
+    start_pt: [f64; 3],
+    target_pt: [f64; 3],
+    reference_path: &[[f64; 3]],
+) -> bool {
+    if samples.len() < 2 {
+        return true;
+    }
+    let dist_xy = (target_pt[0] - start_pt[0]).hypot(target_pt[1] - start_pt[1]);
+    let ref_arc_xy = match (
+        project_arc_xy(start_pt, reference_path),
+        project_arc_xy(target_pt, reference_path),
+    ) {
+        (Some((s0, d0)), Some((s1, d1))) if d0 <= 0.8 && d1 <= 0.8 => (s1 - s0).abs(),
+        _ => dist_xy,
+    };
+    let span_xy = dist_xy.max(ref_arc_xy);
+    let lat_limit = (0.50 * span_xy + 0.25).clamp(0.45, 1.25);
+
+    let mut z_min = start_pt[2].min(target_pt[2]);
+    let mut z_max = start_pt[2].max(target_pt[2]);
+    for p in reference_path {
+        if p[2].is_finite() {
+            z_min = z_min.min(p[2]);
+            z_max = z_max.max(p[2]);
+        }
+    }
+    let z_lo = z_min - 0.50;
+    let z_hi = z_max + 0.50;
+
+    let mut arc_xy = 0.0;
+    for (idx, &p) in samples.iter().enumerate() {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return true;
+        }
+        if p[2] < z_lo || p[2] > z_hi {
+            return true;
+        }
+        let d_chord = point_to_segment_xy(p, start_pt, target_pt);
+        let d_ref = if reference_path.len() >= 2 {
+            reference_path
+                .windows(2)
+                .map(|w| point_to_segment_xy(p, w[0], w[1]))
+                .fold(d_chord, f64::min)
+        } else {
+            d_chord
+        };
+        if d_ref > lat_limit {
+            return true;
+        }
+        if idx > 0 {
+            arc_xy += (p[0] - samples[idx - 1][0]).hypot(p[1] - samples[idx - 1][1]);
+        }
+    }
+
+    let arc_limit = (2.1 * span_xy.max(0.30) + 0.75).max(1.8);
+    if span_xy < 1.5 && arc_xy > arc_limit {
+        return true;
+    }
+    let ref_bound = if reference_path.len() >= 2 {
+        arc_limit.max(PLANNING_HORIZON_M * 1.8)
+    } else {
+        arc_limit
+    };
+    arc_xy > ref_bound
 }
 
 fn build_uniform_cubic_knots(cols: usize, interval: f64) -> Vec<f64> {
@@ -1586,13 +1764,14 @@ mod tests {
         let mut scene = ObstacleScene3D::new(&cfg);
         let geofence = GeofenceStore::new(None);
         let mut wall = Vec::new();
+        // Wall right ahead of default front cylinder (x=0.048 + offset 0.15 = 0.198, inflated wall starts at x=0.20).
         for iy in -4..=4 {
             for iz in 3..=7 {
-                wall.push([0.55_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+                wall.push([0.48_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
             }
         }
         let cloud = make_cloud(&wall, 1.0);
-        scene.ingest_cloud([0.04, 0.0, 0.45], &cloud, 1.0, 1.0);
+        scene.ingest_cloud([0.048, 0.0, 0.45], &cloud, 1.0, 1.0);
 
         let raw_cmd = LtNavTwist { vx: 0.8, vy: 0.0, wz: 0.8 };
         let eval_in = build_final_eval_input(
@@ -1605,7 +1784,7 @@ mod tests {
             raw_cmd,
             LtNavTwist::default(),
             true,
-            Some(([0.04, 0.0, 0.45], 0.0)),
+            Some(([0.048, 0.0, 0.45], 0.0)),
             None,
             false,
         );
@@ -1723,7 +1902,7 @@ mod tests {
         }
         scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
 
-        let worker = ScanPlanWorker::spawn(0.05);
+        let worker = ScanPlanWorker::spawn(0.05, CLEARANCE_M);
         let mut planner = ScanLocalPlanner::new();
         let handoff = planner.prepare_handoff_state(pos, 0.0, LtNavTwist::default(), 1.0);
         let grid_snapshot = scene.snapshot_scan_grid(pos, 0.0, &geofence, 1.0);
@@ -2133,6 +2312,93 @@ mod tests {
         assert_eq!(planner.replan_failures(), 2);
         planner.reset();
         assert_eq!(planner.replan_failures(), 0);
+    }
+
+    // Flyaway guard rejects sideways whips on short approaches while allowing clean pillar detours.
+    #[test]
+    fn flyaway_guard_rejects_sideways_whip() {
+        let start = [0.0, 0.0, 0.0];
+        let short_goal = [0.8, 0.0, 0.0];
+        let short_ref = vec![start, short_goal];
+        let whip = vec![
+            [0.0, 0.0, 0.0],
+            [0.2, 0.75, 0.0],
+            [0.5, 0.85, 0.0],
+            [0.8, 0.0, 0.0],
+        ];
+        assert!(is_spline_flyaway(&whip, start, short_goal, &short_ref));
+
+        let clean_short = vec![
+            [0.0, 0.0, 0.0],
+            [0.25, 0.08, 0.0],
+            [0.55, 0.05, 0.0],
+            [0.8, 0.0, 0.0],
+        ];
+        assert!(!is_spline_flyaway(&clean_short, start, short_goal, &short_ref));
+
+        let long_goal = [3.5, 0.0, 0.0];
+        let long_ref = vec![start, long_goal];
+        let pillar_detour = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.55, 0.0],
+            [1.75, 0.85, 0.0],
+            [2.6, 0.45, 0.0],
+            [3.5, 0.0, 0.0],
+        ];
+        assert!(!is_spline_flyaway(&pillar_detour, start, long_goal, &long_ref));
+
+        // U-turn around a thin partition has a short straight chord (< 1.5 m) but long reference arc.
+        let uturn_goal = [0.3, 0.8, 0.0];
+        let uturn_ref = vec![[0.0, 0.0, 0.0], [1.6, 0.0, 0.0], [1.6, 0.8, 0.0], uturn_goal];
+        let uturn_spline = vec![
+            [0.0, 0.0, 0.0],
+            [0.9, 0.05, 0.0],
+            [1.65, 0.4, 0.0],
+            [1.0, 0.82, 0.0],
+            uturn_goal,
+        ];
+        assert!(!is_spline_flyaway(&uturn_spline, start, uturn_goal, &uturn_ref));
+    }
+
+    // Remaining path sampler trims the already-traversed head as execution advances.
+    #[test]
+    fn remaining_path_trims_traversed_head() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let geofence = GeofenceStore::new(None);
+        let mut planner = ScanLocalPlanner::new();
+        let cloud = make_cloud(&[[6.0, 0.0, 0.3]], 1.0);
+        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
+        let ref_path = vec![[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]];
+        let outcome = scene.plan_scan_spline(
+            &mut planner,
+            [0.0, 0.0, 0.0],
+            0.0,
+            LtNavTwist::default(),
+            &ref_path,
+            [2.4, 0.0, 0.0],
+            None,
+            false,
+            0.25,
+            0.5,
+            0.8,
+            0.8,
+            1.0,
+            &geofence,
+        );
+        assert!(matches!(outcome, ScanPlanOutcome::Ready { .. }));
+        let full = planner.sample_remaining_path();
+        assert!(full.len() >= 3);
+        let full_start_x = full[0][0];
+
+        planner.last_exec_time_s = planner.duration_s * 0.5;
+        let tail = planner.sample_remaining_path();
+        assert!(tail.len() >= 2);
+        assert!(
+            tail[0][0] > full_start_x + 0.5,
+            "expected trimmed head to advance past start (full_x={full_start_x}, tail_x={})",
+            tail[0][0]
+        );
     }
 }
 

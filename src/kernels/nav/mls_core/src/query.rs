@@ -7,7 +7,7 @@ use crate::corridor::OrderedF32;
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
-use crate::{edges, graph_cells, nodes, GraphConfig, PlannerState, SurfaceCell, SurfaceGraph};
+use crate::{edges, nodes, GraphConfig, PlannerState, SurfaceCell, SurfaceGraph};
 
 const REVERSE_BIT: u32 = 1u32 << 31;
 const EDGE_MASK: u32 = !REVERSE_BIT;
@@ -296,10 +296,55 @@ impl Surface {
     }
 
     pub(crate) fn new(state: &PlannerState) -> Self {
-        let mut cells = graph_cells(&state.artifact.surface);
-        cells.sort_unstable();
-        cells.dedup();
+        let cells = crate::state::sorted_graph_cells(&state.artifact.surface);
         let columns = Arc::new(ColumnGrid::from_sorted_indexed(&cells));
+        if let Some(base) = &state.wall_patch_base {
+            let patched_wall = if base.dirty.is_empty() {
+                let has_overlay = !base.overlay.is_empty();
+                let mut wall = Vec::with_capacity(cells.len());
+                let mut all_found = true;
+                for &cell in &cells {
+                    if let Some(pi) = base.columns.find_index(cell) {
+                        wall.push(base.wall[pi]);
+                    } else if has_overlay {
+                        if let Some(&w) = base.overlay.get(&cell) {
+                            wall.push(w);
+                        } else {
+                            all_found = false;
+                            break;
+                        }
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                all_found.then_some(wall)
+            } else {
+                nodes::patch_wall_distances(
+                    &cells,
+                    &columns,
+                    &base.columns,
+                    &base.wall,
+                    &base.dirty,
+                    state.graph_config,
+                    &state.occupied,
+                    state.surface_config.clearance_cells,
+                )
+            };
+            if let Some(wall) = patched_wall {
+                return Self::from_built(
+                    edges::BuiltGraphCache {
+                        cells,
+                        columns,
+                        adjacency: None,
+                        wall,
+                    },
+                    &state.artifact.graph,
+                    state.graph_config,
+                    !state.surface_source,
+                );
+            }
+        }
         let adjacency =
             adjacency::build_adjacency_with_columns(&cells, &columns, state.graph_config);
         let occupied_grid =
@@ -324,6 +369,10 @@ impl Surface {
             state.graph_config,
             !state.surface_source,
         )
+    }
+
+    pub(crate) fn into_wall_base(self) -> (Arc<ColumnGrid<(i32, u32)>>, Vec<f32>) {
+        (self.columns, self.wall)
     }
 
     #[inline]

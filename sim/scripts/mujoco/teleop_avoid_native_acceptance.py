@@ -50,6 +50,8 @@ DEFAULT_SCENARIOS = (
 OPTIONAL_SCENARIOS = (
     "terrain_soft_injected",
     "terrain_hard_injected",
+    "wide_desk",
+    "ultra_wide_desk",
 )
 TERRAIN_PRODUCER_CONTRACT: dict[str, Any] = {
     "source": "height_plus_slope_step_roughness",
@@ -316,6 +318,26 @@ _SCENE_GEOMS: dict[str, dict[str, str]] = {
         "conaffinity": "15",
         "group": "0",
         "rgba": "0.75 0.10 0.75 1",
+    },
+    "wide_desk": {
+        "name": "acceptance_wide_desk",
+        "type": "box",
+        "pos": "2.00 0.00 0.45",
+        "size": "0.30 0.90 0.45",
+        "contype": "1",
+        "conaffinity": "15",
+        "group": "0",
+        "rgba": "0.85 0.42 0.12 1",
+    },
+    "ultra_wide_desk": {
+        "name": "acceptance_ultra_wide_desk",
+        "type": "box",
+        "pos": "2.20 0.00 0.45",
+        "size": "0.30 1.40 0.45",
+        "contype": "1",
+        "conaffinity": "15",
+        "group": "0",
+        "rgba": "0.85 0.25 0.12 1",
     },
 }
 
