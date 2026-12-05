@@ -1,8 +1,8 @@
 # ============================================================
-# LingTu .gitignore 鈥?2026-05-31 cleaned
+# LingTu .gitignore
 # ============================================================
 
-# 鈹€鈹€ Third-party reference code (local only, not tracked) 鈹€鈹€
+# -- Third-party reference code (local only, not tracked) --
 third_party/
 
 # Build artifacts
@@ -11,12 +11,12 @@ install/
 log/
 !scripts/build/
 
-# 鈹€鈹€ ROS bag files 鈹€鈹€
+# -- ROS bag files --
 *.bag
 *.db3
 *.mcap
 
-# 鈹€鈹€ Runtime state 鈹€鈹€
+# -- Runtime state --
 .lingtu/
 .local/
 .vite/
@@ -32,7 +32,7 @@ MUJOCO_LOG.TXT
 status.out
 .tmp_*
 
-# 鈹€鈹€ Python 鈹€鈹€
+# -- Python --
 __pycache__/
 *.pyc
 *.py[cod]
@@ -41,6 +41,7 @@ __pycache__/
 venv/
 env/
 .venv/
+.venv-*/
 .pytest_cache/
 .pytest-*/
 .pytest_tmp*/
@@ -52,6 +53,7 @@ env/
 .tmp_gateway_tests/
 .lingtu_deploy_tmp/
 pytest_tmp/
+pytest_native_runtime_endpoint_cases/
 
 # Local agent/test caches and Windows native build outputs
 .omc/
@@ -59,7 +61,7 @@ pytest_tmp/
 src/_nav_core*.pyd
 src/libc++.dll
 
-# 鈹€鈹€ C/C++ build artifacts 鈹€鈹€
+# -- C/C++ build artifacts --
 *.o
 *.so
 *.pyd
@@ -115,7 +117,7 @@ src/nav/services/plan/**/CMakeFiles/
 !/tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/
 /tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/*
 !/tools/calibration/lidar_imu/LiDAR_IMU_Init/Log/plot.py
-# 鈹€鈹€ Model weights (large binaries 鈥?distribute via release-models.yml) 鈹€鈹€
+# -- Model weights (large binaries -- distribute via release-models.yml) --
 *.pt
 *.pth
 *.onnx
@@ -130,7 +132,7 @@ src/nav/services/plan/**/CMakeFiles/
 *.hbm
 mobileclip2_b.ts
 
-# 鈹€鈹€ Large data / media files 鈹€鈹€
+# -- Large data / media files --
 assets/media/*.mp4
 *.tar
 *.tar.gz
@@ -140,9 +142,10 @@ assets/media/*.mp4
 *.bagol*
 *.part
 
-# 鈹€鈹€ Maps & 3D assets (keep example files) 鈹€鈹€
+# -- Maps & 3D assets (keep example files) --
 maps/*.pcd
-# 鈹€鈹€ IDE / editor / tooling 鈹€鈹€
+
+# -- IDE / editor / tooling --
 .vscode/
 .idea/
 .cursor/
@@ -153,7 +156,7 @@ maps/*.pcd
 *~
 .DS_Store
 
-# 鈹€鈹€ AI agent / OMC state 鈹€鈹€
+# -- AI agent / OMC state --
 **/.omc/
 **/.omx/
 .hermes/
@@ -162,24 +165,24 @@ maps/*.pcd
 CLAUDE.md
 .chat_history
 
-# 鈹€鈹€ Temporary files 鈹€鈹€
+# -- Temporary files --
 *.tmp
 *.temp
 *.test
 *.log
 *.bak
 
-# 鈹€鈹€ Keys / credentials 鈥?NEVER commit 鈹€鈹€
+# -- Keys / credentials -- NEVER commit --
 keys/
 *.pem
 !/tests/lingtu/sdk/fixtures/tls/ca.pem
 !/tests/lingtu/sdk/fixtures/tls/server.pem
 
-# 鈹€鈹€ Build / dist artifacts 鈹€鈹€
+# -- Build / dist artifacts --
 dist/
 **/target/
 
-# 鈹€鈹€ Flutter client 鈹€鈹€
+# -- Flutter client --
 client/flutter_monitor/.dart_tool/
 client/flutter_monitor/.flutter-plugins
 client/flutter_monitor/.flutter-plugins-dependencies
@@ -198,7 +201,7 @@ third_party/install/
 third_party/deb-cache/
 third_party/sysroot/
 
-# 鈹€鈹€ Generated test/paper output 鈹€鈹€
+# -- Generated test/paper output --
 paper_figures/
 pipeline_videos/
 functional_test_output/
@@ -209,10 +212,10 @@ src/semantic_perception/test_results/
 det_*.jpg
 det_*.png
 
-# 鈹€鈹€ Sim output (videos, benchmarks 鈥?too large for git) 鈹€鈹€
+# -- Sim output (videos, benchmarks -- too large for git) --
 sim/output/
 
-# 鈹€鈹€ Sim datasets (too large for git) 鈹€鈹€
+# -- Sim datasets (too large for git) --
 sim/evaluation/data/legkilo_all/
 
 # Downloaded public SLAM data stays local; keep the location/provenance index.
@@ -228,10 +231,10 @@ sim/evaluation/data/legkilo_all/
 /sim/.imports/external_robots/
 /.codex_audit.txt
 
-# 鈹€鈹€ MuJoCo temp XML 鈹€鈹€
+# -- MuJoCo temp XML --
 sim/packages/robots/**/tmp*.xml
 
-# 鈹€鈹€ Misc generated 鈹€鈹€
+# -- Misc generated --
 generate_paper_figures*.py
 .claude/worktrees/
 mobileclip_blt.ts

@@ -69,36 +69,41 @@ capabilities and process roles live in
 Public environment values are exactly `real` and `sim`. A Product is
 independent of the environment; ProductControl is the single entry that
 resolves the selected mode, robot, and environment before starting anything.
-Select the actual profile under `config/robots/<vendor>/<model>/robot.yaml`.
-That profile supplies geometry, devices, network interfaces, and calibration.
+Select the robot configuration under `config/robots/<vendor>/<model>/robot.yaml`.
+It supplies geometry, devices, network interfaces, and calibration.
 The examples use `doso/thunder_v4` in simulation and `unitree/go2` on a robot;
-they do not establish qualification for every profile or narrow support to Go2.
+they do not establish qualification for every robot or narrow support to Go2.
 Internal assembly and the execution snapshot need no separate operator action.
 
-## Preview a Product
+## Preview startup
 
-Resolve both workflow Products before starting processes:
+Resolve the simulation startup plan before starting any processes:
 
 ```bash
-uv run --locked python -m lingtu.control switch map \
-  --robot doso/thunder_v4 --env sim --dry-run --json
-uv run --locked python -m lingtu.control switch nav \
-  --robot doso/thunder_v4 --env sim --map MAP_NAME --dry-run --json
+uv run --locked python -m lingtu.control up \
+  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
 ```
 
-A dry run validates the selected declarations and request parameters without
-starting processes. In simulation, map loading is deferred to the actual
-switch. It does not prove that the saved map can be loaded, that a process can
-start, that localization is valid, or that motion is safe.
+This previews the `standard` assembly and its initial `teleop_avoid` mode.
+The `mode` commands below send requests to the running Gateway.
 
 ## Run in simulation
 
 Follow [Simulation](simulation.md) to install its extras and build the required
-native roles before starting. Its first interactive mapping command is:
+native roles. Start the stack with the MuJoCo viewer, then enter mapping mode:
 
 ```bash
-uv run --locked python -m lingtu.control switch map \
-  --robot doso/thunder_v4 --env sim --backend mujoco --viewer
+uv run --locked python -m lingtu.control up \
+  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --viewer
+uv run --locked python -m lingtu.control mode map
+```
+
+The `standard` profile exposes the local Gateway at `http://127.0.0.1:5050`.
+If the simulation uses another address, pass `--gateway URL` to `mode`.
+After saving a map, replace `MAP_NAME` with its name to enter navigation mode:
+
+```bash
+uv run --locked python -m lingtu.control mode nav --map MAP_NAME
 ```
 
 Use the simulation guide for save/reload, goal submission, stop, and the
@@ -159,11 +164,8 @@ The deployed machine configuration owns addresses, ports, and credentials.
 For operational Web controls, continue with
 [Web mapping and navigation switches](operations.md#web-mapping-and-navigation-switches).
 
-For a local simulation, `python -m lingtu.control serve --robot doso/thunder_v4
---env sim --backend mujoco` uses public port `15050` and forwards runtime HTTP
-to the existing sim Host port `5050`. `--public-port` and `--gateway-port` select
-concrete endpoints for a different local layout. Use the public port in the
-Web/SDK address when testing stop, query and restart.
+For the local simulation startup and Gateway address, see
+[Run in simulation](#run-in-simulation).
 
 ## Continue with the first session
 

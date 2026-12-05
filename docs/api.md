@@ -822,9 +822,6 @@ Each source file has one complete table; the rows are the route contract.
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
-| `GET /api/v1/agent/environments` | — | `—` | `list_agent_environments` |
-| `POST /api/v1/agent/environments` | — | `—` | `create_agent_environment` |
-| `DELETE /api/v1/agent/environments/{environment_id}` | — | `—` | `delete_agent_environment` |
 | `GET /api/v1/agent/workspaces` | — | `—` | `list_agent_workspaces` |
 | `POST /api/v1/agent/workspaces` | — | `—` | `create_agent_workspace` |
 | `DELETE /api/v1/agent/workspaces/{workspace_id}` | — | `—` | `delete_agent_workspace` |
