@@ -657,3 +657,66 @@ fn adaptive_fov_persistent_void_and_wafer_guard() {
         "wide 1-voxel horizontal ground wafer must be rejected"
     );
 }
+
+// Confirmed fast mover retains track association across a curved 0.1 s step exceeding the
+// base match distance by modest curvature slack, while unconfirmed candidates stay strictly gated.
+#[test]
+fn confirmed_track_keeps_curved_match() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 512;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_match_distance_m = 0.20;
+    cfg.dynamic_max_speed_mps = 3.5;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.8, valid: 1 };
+
+    let mut clear_rays = Vec::new();
+    for iy in -24..=0 {
+        let y = iy as f32 * 0.08;
+        for iz in [0.40_f32, 0.56, 0.72, 0.88] {
+            clear_rays.extend_from_slice(&[5.5, y, iz, iz]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dz in [0.40_f32, 0.56, 0.72, 0.88] {
+                pts.extend_from_slice(&[cx + dx, cy, dz, dz]);
+            }
+        }
+        pts
+    };
+    // Confirm at 1.6 m/s in +Y, then curve sideways by 0.22 m (> 0.20 m base gate, < 0.24 m confirmed slack).
+    let path = [
+        (3.0_f32, -1.20_f32),
+        (3.0, -1.04),
+        (3.0, -0.88),
+        (3.0, -0.72),
+        (3.22, -0.56),
+    ];
+    let mut confirmed_id = None;
+    for (k, &(x, y)) in path.iter().enumerate() {
+        let t = 0.4 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_box(x, y), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+        if k == 3 {
+            let cs = layer.observed_dynamic_clusters();
+            assert_eq!(cs.len(), 1);
+            confirmed_id = Some(cs[0].id);
+        }
+    }
+    let clusters = layer.observed_dynamic_clusters();
+    assert_eq!(clusters.len(), 1, "confirmed curving mover must keep its track");
+    assert_eq!(
+        Some(clusters[0].id),
+        confirmed_id,
+        "confirmed continuity gate must preserve track ID across modest curve drift"
+    );
+}

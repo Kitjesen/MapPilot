@@ -1365,16 +1365,24 @@ impl MotionLayer {
                 let dy = cluster.y - (trk.y + trk.vy * predict_dt);
                 let dz = cluster.z - (trk.z + trk.vz * predict_dt);
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                if dist < best_distance {
+                // Confirmed moving tracks tolerate modest curvature/occlusion drift during
+                // association while unconfirmed candidates keep the strict match gate.
+                let gate = if trk.confirmed {
+                    let trk_speed = trk.vx.hypot(trk.vy);
+                    let curve_slack = (predict_dt * trk_speed * 0.25)
+                        .min(0.35 * self.config.dynamic_match_distance_m);
+                    self.config.dynamic_match_distance_m + curve_slack
+                } else {
+                    self.config.dynamic_match_distance_m
+                };
+                if dist <= gate && dist < best_distance {
                     best_distance = dist;
                     best_index = i;
                 }
             }
 
             let mut track = ClusterTrack::default();
-            if best_index < self.cluster_tracks.len()
-                && best_distance <= self.config.dynamic_match_distance_m
-            {
+            if best_index < self.cluster_tracks.len() {
                 let previous = &self.cluster_tracks[best_index];
                 matched[best_index] = true;
                 let dt = (cur_stamp - previous.last_seen_s).max(1e-3);
@@ -1489,9 +1497,12 @@ impl MotionLayer {
                 let win_min_free_req = ((0.05 * avg_cells).ceil() as usize).max(2);
                 let has_free_evidence =
                     has_free_evidence_single || (plausible_motion && win_free >= win_min_free_req);
+                // `win_strong` sums strong-free voxels across all `win_len` frames, so scale its
+                // confirmation density threshold against `win_total` (not single-frame `avg_cells`).
+                let win_min_strong_req = ((0.05 * (win_total as f64)).ceil() as usize).max(4);
                 let strong_void_ok = self.config.free_min_frames < 2
                     || previous.confirmed
-                    || win_strong >= win_min_free_req.max(4);
+                    || win_strong >= win_min_strong_req;
                 let leading_free_ratio = if candidate.prior_free_cells > 0 {
                     let win_ratio = (win_free as f64) / (win_total.max(1) as f64);
                     curr_free_ratio.max(win_ratio)
