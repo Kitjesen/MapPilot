@@ -271,7 +271,7 @@ impl<V: Clone> FlatVoxelMap<V> {
         if !self.slots.is_empty() && self.entries.len() > 64 {
             let mask = self.slots.len() - 1;
             let gen_u64 = self.gen as u64;
-            let limit = (self.entries.len() / 3).max(16);
+            let limit = (self.entries.len() / 16).clamp(16, 1024);
             let mut erased = 0usize;
             let mut i = 0usize;
             let mut fallback = false;
@@ -859,13 +859,59 @@ impl FreeVoxelMap {
         }
     }
 
+    /// Zero out cells scrolled past the trailing edge of the rolling 3D ring without
+    /// spilling out-of-range voxels into the slow HashMap overflow.
+    fn discard_box(
+        &mut self,
+        lx0: usize,
+        lx1: usize,
+        ly0: usize,
+        ly1: usize,
+        lz0: usize,
+        lz1: usize,
+    ) {
+        let mut any_zero = false;
+        let mut removed = 0usize;
+        for lz in lz0..lz1 {
+            let pz = ring_wrap_add(self.ring_off[2], lz, self.sz);
+            let z_base = pz * self.plane_xy;
+            for ly in ly0..ly1 {
+                let py = ring_wrap_add(self.ring_off[1], ly, self.sy);
+                let row = z_base + py * self.sx;
+                for lx in lx0..lx1 {
+                    let px = ring_wrap_add(self.ring_off[0], lx, self.sx);
+                    let p = row + px;
+                    let raw = self.cells[p];
+                    if raw != 0 {
+                        self.cells[p] = 0;
+                        let id = (raw & 0xFFFF) as usize;
+                        if self.stamp_alive[id] {
+                            self.stamp_counts[id] -= 1;
+                            if self.stamp_counts[id] == 0 {
+                                any_zero = true;
+                            }
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.ring_live_size -= removed;
+        if any_zero {
+            self.note_stamp_freed();
+        }
+    }
+
     /// Ensure the 3D free ring covers the active ray-clearing window around `center`.
     pub(super) fn prepare_ring(&mut self, center: VoxelKey, cap_xy: i32, cap_z: i32) {
-        let want_xy = ((cap_xy * 2 + 16) as usize).clamp(32, 176);
-        let want_z = ((cap_z * 2 + 8) as usize).clamp(16, 64);
+        let want_xy = ((cap_xy * 2 + 16) as usize).clamp(32, 400);
+        let wide_range = cap_xy > 88;
+        let max_z = if wide_range { 80 } else { 64 };
+        let want_z = ((cap_z * 2 + 8) as usize).clamp(16, max_z);
         // Asymmetric Z bias: [-16, +47] at want_z=64 ([-1.28 m, +3.76 m] at 8 cm)
-        // matches Mid-360 -7/+52 deg upward FoV without increasing ring memory.
-        let z_below = (want_z as i32 / 4).min(16);
+        // matches Mid-360 -7/+52 deg upward FoV without increasing ring memory;
+        // wide-range outdoor sensors (>88 xy) allow deeper downward rays (`z_below <= 24`).
+        let z_below = (want_z as i32 / 4).min(if wide_range { 24 } else { 16 });
         let target_origin = [
             center.x - (want_xy as i32) / 2,
             center.y - (want_xy as i32) / 2,
@@ -895,7 +941,16 @@ impl FreeVoxelMap {
             || (dy.unsigned_abs() as usize) >= self.sy
             || (dz.unsigned_abs() as usize) >= self.sz
         {
-            self.evict_all_to_overflow();
+            self.cells.fill(0);
+            for id in self.oldest_alive.max(1)..self.stamps.len() {
+                if self.stamp_alive[id] {
+                    self.stamp_alive[id] = false;
+                    self.stamp_counts[id] = 0;
+                }
+            }
+            self.ring_live_size = 0;
+            self.note_stamp_freed();
+            self.advance_oldest_alive();
             self.origin = target_origin;
             self.ring_off = [0, 0, 0];
             return;
@@ -903,7 +958,7 @@ impl FreeVoxelMap {
         if dx != 0 {
             let count = dx.unsigned_abs() as usize;
             let (e0, e1) = if dx > 0 { (0, count) } else { (self.sx - count, self.sx) };
-            self.evict_box_to_overflow(e0, e1, 0, self.sy, 0, self.sz);
+            self.discard_box(e0, e1, 0, self.sy, 0, self.sz);
             self.origin[0] += dx;
             self.ring_off[0] =
                 ((self.ring_off[0] as isize + dx as isize).rem_euclid(self.sx as isize)) as usize;
@@ -911,7 +966,7 @@ impl FreeVoxelMap {
         if dy != 0 {
             let count = dy.unsigned_abs() as usize;
             let (e0, e1) = if dy > 0 { (0, count) } else { (self.sy - count, self.sy) };
-            self.evict_box_to_overflow(0, self.sx, e0, e1, 0, self.sz);
+            self.discard_box(0, self.sx, e0, e1, 0, self.sz);
             self.origin[1] += dy;
             self.ring_off[1] =
                 ((self.ring_off[1] as isize + dy as isize).rem_euclid(self.sy as isize)) as usize;
@@ -919,7 +974,7 @@ impl FreeVoxelMap {
         if dz != 0 {
             let count = dz.unsigned_abs() as usize;
             let (e0, e1) = if dz > 0 { (0, count) } else { (self.sz - count, self.sz) };
-            self.evict_box_to_overflow(0, self.sx, 0, self.sy, e0, e1);
+            self.discard_box(0, self.sx, 0, self.sy, e0, e1);
             self.origin[2] += dz;
             self.ring_off[2] =
                 ((self.ring_off[2] as isize + dz as isize).rem_euclid(self.sz as isize)) as usize;

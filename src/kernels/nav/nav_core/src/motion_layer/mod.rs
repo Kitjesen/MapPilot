@@ -30,9 +30,9 @@ pub const MAX_DYNAMIC_PREDICTION_POINTS: usize = 800;
 const PREDICTION_STEP_S: f64 = 0.25;
 const MAX_PREDICTED_CLUSTERS: usize = 32;
 const PI: f64 = 3.14159265358979323846;
-const MAX_RAY_WINDOW_HALF_XY: i32 = 80;
-const MAX_RAY_WINDOW_HALF_Z: i32 = 40;
-const MAX_CAND_GRID_XY: i32 = 160;
+const MAX_RAY_WINDOW_HALF_XY: i32 = 192;
+const MAX_RAY_WINDOW_HALF_Z: i32 = 48;
+const MAX_CAND_GRID_XY: i32 = 256;
 const MAX_CAND_GRID_Z: i32 = 80;
 const SAFE_WINDOW_COORD_LIMIT: i32 = 1_000_000;
 const PRUNE_INTERVAL_S: f64 = 0.05;
@@ -272,6 +272,7 @@ struct Cell {
     free_frames: u32,
     state: CellState,
     had_free_obs: bool,
+    strong_free_obs: bool,
     entered_free_on_last_hit: bool,
 }
 
@@ -290,6 +291,7 @@ impl Default for Cell {
             free_frames: 0,
             state: CellState::Free,
             had_free_obs: false,
+            strong_free_obs: false,
             entered_free_on_last_hit: false,
         }
     }
@@ -347,6 +349,7 @@ struct ClusterTrack {
     moving_frames: u32,
     free_evidence_frames: u32,
     free_hist_cells: [usize; 3],
+    free_hist_strong: [usize; 3],
     free_hist_total: [usize; 3],
     free_hist_len: u8,
     confirmed: bool,
@@ -373,6 +376,7 @@ struct CandidateNode {
     z: f32,
     dynamic_height: f32,
     next_in_col: u32,
+    strong_free: bool,
     entered_free_this_frame: bool,
     visited: bool,
     in_grid: bool,
@@ -446,6 +450,11 @@ pub struct MotionLayer {
     last_observed_clusters: Vec<LtDynamicCluster>,
     last_cluster_update_s: f64,
     next_cluster_id: u32,
+    scan_frame_count: usize,
+    sensor_min_elev_rad: f64,
+    sensor_max_elev_rad: f64,
+    observed_min_elev_rad: f64,
+    observed_max_elev_rad: f64,
     last_sensor_origin: LtSensorOrigin,
     pub(crate) last_points_scratch: Vec<f32>,
     pub(crate) last_clusters_scratch: Vec<LtDynamicCluster>,
@@ -494,6 +503,11 @@ impl MotionLayer {
             last_observed_clusters: Vec::new(),
             last_cluster_update_s: -1.0,
             next_cluster_id: 1,
+            scan_frame_count: 0,
+            sensor_min_elev_rad: -7.0 * PI / 180.0,
+            sensor_max_elev_rad: 52.0 * PI / 180.0,
+            observed_min_elev_rad: f64::INFINITY,
+            observed_max_elev_rad: f64::NEG_INFINITY,
             last_sensor_origin: LtSensorOrigin::default(),
             last_points_scratch: Vec::new(),
             last_clusters_scratch: Vec::new(),
@@ -587,11 +601,19 @@ impl MotionLayer {
         dyn_h: f32,
         stamp_s: f64,
         static_min_frames: u32,
+        decay_s: f64,
     ) -> bool {
         if let Some(prior) = prior_free {
             cell.last_free_s = prior.last_free_s;
             cell.free_frames = prior.free_frames;
-            cell.had_free_obs = prior.free_frames > 0;
+            // Fresh void (<= decay_s) keeps 1-frame voxel recall; long-lived void (> decay_s)
+            // requires >=2 clearing frames. Track multi-frame strong void separately so cluster
+            // confirmation rejects stray single-ray foliage/wall noise without shrinking objects.
+            let fresh_void = decay_s <= 0.0
+                || prior.last_free_s < 0.0
+                || (stamp_s - prior.last_free_s) <= decay_s;
+            cell.had_free_obs = prior.free_frames >= if fresh_void { 1 } else { 2 };
+            cell.strong_free_obs = prior.free_frames >= 2;
             cell.state = CellState::Free;
         }
         let new_hit_frame = !same_frame(cell.last_hit_s, stamp_s);
@@ -655,6 +677,7 @@ impl MotionLayer {
             dyn_h,
             stamp_s,
             self.config.static_min_frames,
+            self.config.decay_s,
         ) {
             self.current_hit_packed.push(packed);
         }
@@ -689,6 +712,7 @@ impl MotionLayer {
             dyn_h,
             stamp_s,
             self.config.static_min_frames,
+            self.config.decay_s,
         ) {
             self.current_hit_overflow.push(key);
         }
@@ -710,18 +734,25 @@ impl MotionLayer {
         stamp_s: f64,
     ) {
         let had_obstacle = is_obstacle(cell.state);
-        if !same_frame(cell.last_free_s, stamp_s) {
-            cell.free_frames = (cell.free_frames + 1).min(1_000_000);
-            cell.had_free_obs = true;
-        }
-        cell.last_free_s = stamp_s;
         if cell.hits <= 0 {
+            if !same_frame(cell.last_free_s, stamp_s) {
+                cell.free_frames = (cell.free_frames + 1).min(1_000_000);
+                cell.had_free_obs = true;
+                if cell.free_frames >= 2 {
+                    cell.strong_free_obs = true;
+                }
+            }
+            cell.last_free_s = stamp_s;
             cell.state = CellState::Free;
             return;
         }
         if same_frame(cell.last_hit_s, stamp_s) {
             return;
         }
+        if !same_frame(cell.last_free_s, stamp_s) {
+            cell.free_frames = (cell.free_frames + 1).min(1_000_000);
+        }
+        cell.last_free_s = stamp_s;
         let required_free = if cell.state == CellState::Static {
             config.static_free_min_frames
         } else {
@@ -729,8 +760,17 @@ impl MotionLayer {
         };
         if cell.free_frames >= required_free && cell.last_free_s >= cell.last_hit_s {
             cell.state = CellState::Cleared;
+            cell.had_free_obs = true;
+            if cell.free_frames >= 2 {
+                cell.strong_free_obs = true;
+            }
             if had_obstacle {
                 stats.ray_cleared_cells += 1;
+            }
+        } else if !had_obstacle {
+            cell.had_free_obs = true;
+            if cell.free_frames >= 2 {
+                cell.strong_free_obs = true;
             }
         }
     }
@@ -783,9 +823,9 @@ impl MotionLayer {
                 .reserve(self.hit_cells.entries.len() + est_new);
         }
         let inv_voxel = self.inv_voxel_size;
-        // 6 KB L1-resident direct-mapped cache + 1-register run-length check coalesce
+        // 24 KB L1-resident direct-mapped cache + 1-register run-length check coalesce
         // repeated points hitting recent voxels without probing the main hash table.
-        const CACHE_SIZE: usize = 512;
+        const CACHE_SIZE: usize = 2048;
         const CACHE_MASK: usize = CACHE_SIZE - 1;
         let mut cache_keys = [u64::MAX; CACHE_SIZE];
         let mut cache_idx = [0u32; CACHE_SIZE];
@@ -919,8 +959,14 @@ impl MotionLayer {
             let mut min_rz = origin_key.z;
             let mut max_rz = origin_key.z;
 
-            // Single scan over clearing rays: validate, normalize once, and cache unit directions.
-            let mut i = 0usize;
+            // Single scan over clearing rays: rotate start phase across frames when strided so
+            // dense 64-beam clouds sweep all azimuth/elevation beams across the 3D free-space ring.
+            self.scan_frame_count = self.scan_frame_count.wrapping_add(1);
+            let mut i = if ray_stride > 1 {
+                self.scan_frame_count % ray_stride
+            } else {
+                0
+            };
             while i < count {
                 let base = i * 4;
                 let ex = xyzh[base];
@@ -942,14 +988,39 @@ impl MotionLayer {
                 if !range.is_finite() || range <= voxel_size {
                     continue;
                 }
-                let clear_range = max_range.min(range - voxel_size);
-                if clear_range <= 0.0 {
-                    continue;
-                }
                 let inv_range = 1.0 / range;
                 let ux = dx * inv_range;
                 let uy = dy * inv_range;
                 let uz = dz * inv_range;
+                // Adapt observed sensor vertical FoV envelope beyond Mid-360 defaults (-7/+52 deg)
+                // so downward-scanning LiDARs (Velodyne/Ouster/Hesai -25 deg) do not misclassify
+                // mid-FoV actors at -4..-10 deg as lower-FoV-edge phantoms.
+                let elev = uz.clamp(-1.0, 1.0).asin();
+                if elev < self.sensor_min_elev_rad {
+                    self.sensor_min_elev_rad = elev;
+                } else if elev > self.sensor_max_elev_rad {
+                    self.sensor_max_elev_rad = elev;
+                }
+                if elev < self.observed_min_elev_rad {
+                    self.observed_min_elev_rad = elev;
+                }
+                if elev > self.observed_max_elev_rad {
+                    self.observed_max_elev_rad = elev;
+                }
+                // Back off shallow descending ground/sidewalk rays so they stop ~1.5 voxels
+                // vertically above the ground plane instead of clearing inter-ring road gaps.
+                let backoff = if (eh as f64) < 0.60 && dz < -0.50 && uz < -0.04 && range > 3.0 {
+                    (1.5 * voxel_size / (-uz))
+                        .min(0.35 * range)
+                        .min(2.5)
+                        .max(voxel_size)
+                } else {
+                    voxel_size
+                };
+                let clear_range = max_range.min(range - backoff);
+                if clear_range <= 0.0 {
+                    continue;
+                }
                 if use_window {
                     let fk_x = fast_floor_i32((origin.x + ux * clear_range) * inv_voxel);
                     let fk_y = fast_floor_i32((origin.y + uy * clear_range) * inv_voxel);
@@ -1087,6 +1158,16 @@ impl MotionLayer {
                         } else {
                             for ly in 0..sy_u {
                                 let r = ly * row_words;
+                                let mut any = 0u64;
+                                for k in 0..row_words {
+                                    any |= src_slice[r + k];
+                                }
+                                if any == 0 {
+                                    for k in 0..row_words {
+                                        tmp_plane[r + k] = 0;
+                                    }
+                                    continue;
+                                }
                                 let a0 = src_slice[r];
                                 tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (src_slice[r + 1] << 63);
                                 for k in 1..row_words - 1 {
@@ -1148,15 +1229,20 @@ impl MotionLayer {
             let mut free_z_dirty = [0u64; 2];
 
             let threads = worker_pool::worker_threads();
-            if use_window && ray_count >= 1024 && threads > 1 {
+            let ray_threads = if self.free_seen_grid.words.len() > 32_768 {
+                threads.min(4)
+            } else {
+                threads
+            };
+            if use_window && ray_count >= 1024 && ray_threads > 1 {
                 let words_len = self.free_seen_grid.words.len();
                 let plane_words =
                     self.free_seen_grid.row_words * (self.free_seen_grid.sy.max(0) as usize);
-                if self.free_seen_lanes.len() < threads {
-                    self.free_seen_lanes.resize_with(threads, Vec::new);
+                if self.free_seen_lanes.len() < ray_threads {
+                    self.free_seen_lanes.resize_with(ray_threads, Vec::new);
                 }
                 self.free_seen_lanes[0] = std::mem::take(&mut self.free_seen_grid.words);
-                for lane in &mut self.free_seen_lanes[1..threads] {
+                for lane in &mut self.free_seen_lanes[1..ray_threads] {
                     if lane.len() < words_len {
                         lane.resize(words_len, 0);
                     }
@@ -1173,7 +1259,7 @@ impl MotionLayer {
                 let overflow_mu: Mutex<Vec<VoxelKey>> = Mutex::new(Vec::new());
                 const RAY_CHUNK: usize = 64;
 
-                let lanes = &mut self.free_seen_lanes[..threads];
+                let lanes = &mut self.free_seen_lanes[..ray_threads];
                 worker_pool::parallel_for_lanes(lanes, |_, _, lane_words| {
                     let words = lane_words.as_mut_slice();
                     let mut local_z = [0u64; 2];
@@ -1559,7 +1645,10 @@ impl MotionLayer {
             return;
         }
         let decay_s = self.config.decay_s;
-        self.free_cells.prune(now_s, decay_s);
+        // Retain verified free-space void evidence longer than short obstacle decay (DUFOMap/
+        // Dynablox principle) so objects entering previously cleared air are recalled reliably.
+        let free_decay_s = (decay_s * 5.0).max(2.5);
+        self.free_cells.prune(now_s, free_decay_s);
         let mut s = LtMotionLayerStats {
             raycast_rays: self.stats.raycast_rays,
             raycast_voxels: self.stats.raycast_voxels,
@@ -1616,9 +1705,10 @@ impl MotionLayer {
             };
         }
         if let Some(free_cell) = self.free_cells.find(key) {
+            let free_decay_s = (self.config.decay_s * 5.0).max(2.5);
             if self.config.decay_s > 0.0
                 && free_cell.last_free_s >= 0.0
-                && now_s - free_cell.last_free_s > self.config.decay_s
+                && now_s - free_cell.last_free_s > free_decay_s
             {
                 return LtMotionCellQuery::default();
             }
@@ -1677,6 +1767,11 @@ impl MotionLayer {
         self.current_stamp_repeated = false;
         self.last_cluster_update_s = -1.0;
         self.next_cluster_id = 1;
+        self.scan_frame_count = 0;
+        self.sensor_min_elev_rad = -7.0 * PI / 180.0;
+        self.sensor_max_elev_rad = 52.0 * PI / 180.0;
+        self.observed_min_elev_rad = f64::INFINITY;
+        self.observed_max_elev_rad = f64::NEG_INFINITY;
         self.last_sensor_origin = LtSensorOrigin::default();
         self.stats = LtMotionLayerStats::default();
     }
