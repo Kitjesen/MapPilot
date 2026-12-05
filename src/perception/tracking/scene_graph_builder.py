@@ -104,6 +104,18 @@ class SceneGraphBuilder:
         positions = np.array([o.position[:3] for o in objs], dtype=np.float64)
         extents = np.array([o.extent[:3] for o in objs], dtype=np.float64)
 
+        if _compute_spatial_relations_objects is not None:
+            return _compute_spatial_relations_objects(
+                object_ids,
+                positions,
+                extents,
+                RELATION_NEAR_THRESHOLD,
+                RELATION_ON_THRESHOLD,
+                self.SPATIAL_HASH_CELL_SIZE,
+                self.SPATIAL_HASH_THRESHOLD,
+                strat,
+            )
+
         raw = _compute_spatial_relations_3d(
             object_ids,
             positions,
@@ -115,7 +127,7 @@ class SceneGraphBuilder:
             strat,
         )
         return [
-            SpatialRelation(subject_id=sid, relation=rel, object_id=oid, distance=dist)
+            SpatialRelation(sid, rel, oid, dist)
             for sid, rel, oid, dist in raw
         ]
 
@@ -811,7 +823,8 @@ def _compute_spatial_relations_3d(
         return []
 
     max_relation_dist = near_threshold * 3.0
-    if use_hash and cell_size > 0.0:
+    # A containing box can reach beyond the normal centre-cell neighbourhood.
+    if use_hash and cell_size > 0.0 and ext.max() <= max_relation_dist:
         buckets: dict[tuple[int, int, int], list[int]] = {}
         cell_of: list[tuple[int, int, int]] = []
         for idx in range(n):
@@ -864,6 +877,13 @@ def _compute_spatial_relations_3d(
         if bbox_gap_3d < near_threshold:
             relations.append((id_a, "near", id_b, round(dist_3d, 2)))
 
+        ex, ey, ez = ext[j] - ext[i]
+        if abs(dx) <= ex and abs(dy) <= ey and abs(dz) <= ez:
+            if ex > 0 or ey > 0 or ez > 0:
+                relations.append((id_a, "inside", id_b, 0.0))
+        elif abs(dx) <= -ex and abs(dy) <= -ey and abs(dz) <= -ez:
+            relations.append((id_b, "inside", id_a, 0.0))
+
         if horizontal_overlap:
             a_bottom = float(pos[i, 2] - ext[i, 2])
             a_top = float(pos[i, 2] + ext[i, 2])
@@ -903,4 +923,7 @@ _py_compute_spatial_relations_3d = _compute_spatial_relations_3d
 _dbscan_regions_3d = load_vision_fn("dbscan_regions_3d", _py_dbscan_regions_3d)
 _compute_spatial_relations_3d = load_vision_fn(
     "compute_spatial_relations_3d", _py_compute_spatial_relations_3d
+)
+_compute_spatial_relations_objects = load_vision_fn(
+    "compute_spatial_relations_objects", None
 )

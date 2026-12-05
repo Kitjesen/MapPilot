@@ -1,14 +1,19 @@
 //! 2D-to-3D mask projection and robust person-depth sampling kernels.
 
 #[cfg(feature = "extension-module")]
+use pyo3::buffer::{ElementType, PyUntypedBuffer, ReadOnlyCell};
+#[cfg(feature = "extension-module")]
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 #[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "extension-module")]
-use pyo3::types::{PyByteArray, PyBytes};
+use pyo3::types::PyByteArray;
 
 #[cfg(feature = "extension-module")]
-use crate::py_array::{ensure_array, make_f64_array2, numpy, read_f64_vec, slice_2d};
+use crate::py_array::{
+    ensure_array, make_f64_array1, make_f64_array2, mask_u8_buffer, numpy, read_f32_vec,
+    read_f64_vec, read_i64_vec, slice_2d,
+};
 
 #[cfg(feature = "extension-module")]
 const POINTCLOUD_MAX_POINTS: i64 = 512;
@@ -37,6 +42,317 @@ const PERSON_DEPTH_SHOULDER_MIN_FRACTION: f64 = 0.15;
 pub enum HistogramError {
     NonFiniteSpan,
     TooManyBins,
+}
+
+/// Median of the valid ROI samples, with NumPy float32 scaling and inclusive bounds.
+pub fn roi_stats(raw: Vec<f32>, scale: f32, low: f32, high: f32) -> Option<(f32, usize)> {
+    let mut values = raw;
+    values.retain_mut(|v| {
+        *v *= scale;
+        v.is_finite() && *v > 0.0 && *v >= low && *v <= high
+    });
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let (lower, mid, _) = values.select_nth_unstable_by(n / 2, f32::total_cmp);
+    let median = if n % 2 == 0 {
+        (*mid + lower.iter().copied().fold(f32::NEG_INFINITY, f32::max)) * 0.5
+    } else {
+        *mid
+    };
+    Some((median, n))
+}
+
+/// Exact inclusive u16 bounds matching `v_f32 = (v as f32) * scale; v_f32 > 0 && low <= v_f32 <= high`.
+#[inline]
+fn u16_valid_bounds(scale: f32, low: f32, high: f32) -> Option<(u16, u16)> {
+    let mut u_lo = (low / scale).floor().clamp(1.0, 65535.0) as u32;
+    while u_lo > 1 && ((u_lo - 1) as f32) * scale >= low && ((u_lo - 1) as f32) * scale > 0.0 {
+        u_lo -= 1;
+    }
+    while u_lo <= 65535 && !((u_lo as f32) * scale >= low && (u_lo as f32) * scale > 0.0) {
+        u_lo += 1;
+    }
+    let mut u_hi = (high / scale).ceil().clamp(0.0, 65535.0) as u32;
+    while u_hi < 65535 && ((u_hi + 1) as f32) * scale <= high {
+        u_hi += 1;
+    }
+    while u_hi > 0 && !((u_hi as f32) * scale <= high) {
+        u_hi -= 1;
+    }
+    if u_lo > u_hi || u_lo > 65535 {
+        None
+    } else {
+        Some((u_lo as u16, u_hi as u16))
+    }
+}
+
+/// Shared 2-level 256-bin radix histogram median over any u16 source.
+#[inline]
+fn roi_stats_u16_with<V: Fn(&mut dyn FnMut(u16))>(
+    visit: V,
+    scale: f32,
+    low: f32,
+    high: f32,
+) -> Option<(f32, usize)> {
+    if !(scale.is_finite() && scale > 0.0 && low.is_finite() && high.is_finite() && low <= high) {
+        let mut vals = Vec::new();
+        visit(&mut |v| vals.push(v as f32));
+        return roi_stats(vals, scale, low, high);
+    }
+
+    let (lo_u16, hi_u16) = u16_valid_bounds(scale, low, high)?;
+    let mut coarse = [0u32; 256];
+    let mut n = 0usize;
+    visit(&mut |v| {
+        if v >= lo_u16 && v <= hi_u16 {
+            coarse[(v >> 8) as usize] += 1;
+            n += 1;
+        }
+    });
+    if n == 0 {
+        return None;
+    }
+
+    let rank_lo = (n - 1) / 2;
+    let rank_hi = n / 2;
+    let mut acc = 0usize;
+    let mut b_lo = 0usize;
+    let mut pref_lo = 0usize;
+    let mut b_hi = 0usize;
+    let mut pref_hi = 0usize;
+    let mut found_lo = false;
+    for (b, &cnt) in coarse.iter().enumerate() {
+        let next = acc + cnt as usize;
+        if !found_lo && rank_lo < next {
+            b_lo = b;
+            pref_lo = acc;
+            found_lo = true;
+        }
+        if rank_hi < next {
+            b_hi = b;
+            pref_hi = acc;
+            break;
+        }
+        acc = next;
+    }
+
+    let mut fine_lo = [0u32; 256];
+    let mut fine_hi = [0u32; 256];
+    let b_lo_u16 = b_lo as u16;
+    let b_hi_u16 = b_hi as u16;
+    if b_lo == b_hi {
+        visit(&mut |v| {
+            if v >= lo_u16 && v <= hi_u16 && (v >> 8) == b_lo_u16 {
+                fine_lo[(v & 0xFF) as usize] += 1;
+            }
+        });
+    } else {
+        visit(&mut |v| {
+            if v >= lo_u16 && v <= hi_u16 {
+                let hi = v >> 8;
+                if hi == b_lo_u16 {
+                    fine_lo[(v & 0xFF) as usize] += 1;
+                } else if hi == b_hi_u16 {
+                    fine_hi[(v & 0xFF) as usize] += 1;
+                }
+            }
+        });
+    }
+
+    let pick = |fine: &[u32; 256], target_offset: usize, bucket: usize| -> u16 {
+        let mut s = 0usize;
+        for (i, &c) in fine.iter().enumerate() {
+            s += c as usize;
+            if target_offset < s {
+                return ((bucket as u16) << 8) | (i as u16);
+            }
+        }
+        ((bucket as u16) << 8) | 255
+    };
+
+    let v_lo = pick(&fine_lo, rank_lo - pref_lo, b_lo);
+    if rank_lo == rank_hi {
+        return Some(((v_lo as f32) * scale, n));
+    }
+    let v_hi = if b_lo == b_hi {
+        pick(&fine_lo, rank_hi - pref_hi, b_hi)
+    } else {
+        pick(&fine_hi, rank_hi - pref_hi, b_hi)
+    };
+    Some((((v_lo as f32) * scale + (v_hi as f32) * scale) * 0.5, n))
+}
+
+/// Exact bit-identical O(N) 2-level radix median for uint16 depth ROIs.
+pub fn roi_stats_u16(raw: &[u16], scale: f32, low: f32, high: f32) -> Option<(f32, usize)> {
+    roi_stats_u16_with(
+        |cb| {
+            for &v in raw {
+                cb(v);
+            }
+        },
+        scale,
+        low,
+        high,
+    )
+}
+
+/// Exact u16 ROI median directly over a 2D slice of a contiguous `ReadOnlyCell<u16>` frame.
+#[cfg(feature = "extension-module")]
+#[allow(clippy::too_many_arguments)]
+fn roi_stats_u16_window(
+    frame: &[ReadOnlyCell<u16>],
+    img_w: usize,
+    y1: usize,
+    y2: usize,
+    x1: usize,
+    x2: usize,
+    scale: f32,
+    low: f32,
+    high: f32,
+) -> Option<(f32, usize)> {
+    roi_stats_u16_with(
+        |cb| {
+            for r in y1..y2 {
+                for cell in &frame[r * img_w + x1..r * img_w + x2] {
+                    cb(cell.get());
+                }
+            }
+        },
+        scale,
+        low,
+        high,
+    )
+}
+
+/// Fused zero-copy bbox median depth + pinhole back-projection + world transform.
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn bbox_depth_project(
+    py: Python<'_>,
+    depth_image: &Bound<'_, PyAny>,
+    y1: usize,
+    y2: usize,
+    x1: usize,
+    x2: usize,
+    px: f64,
+    py_coord: f64,
+    bbox_w_px: f64,
+    bbox_h_px: f64,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    tf_camera_to_world: &Bound<'_, PyAny>,
+    depth_scale: f32,
+    min_depth: f32,
+    max_depth: f32,
+    min_valid_pixels: usize,
+) -> PyResult<Option<(Py<PyAny>, f64, f64, f64, f64)>> {
+    if y2 <= y1 || x2 <= x1 {
+        return Ok(None);
+    }
+    let total_pixels = (y2 - y1) * (x2 - x1);
+
+    let mut stats: Option<(f32, usize)> = None;
+    let mut computed = false;
+    if let Ok(untyped) = PyUntypedBuffer::get(depth_image) {
+        if untyped.dimensions() == 2
+            && ElementType::from_format(untyped.format()) == (ElementType::UnsignedInteger { bytes: 2 })
+        {
+            let shape = untyped.shape();
+            let (img_h, img_w) = (shape[0], shape[1]);
+            if y2 <= img_h && x2 <= img_w {
+                if let Ok(buf) = untyped.into_typed::<u16>() {
+                    #[allow(deprecated)]
+                    if let Some(slice) = buf.as_slice(py) {
+                        stats = roi_stats_u16_window(
+                            slice,
+                            img_w,
+                            y1,
+                            y2,
+                            x1,
+                            x2,
+                            depth_scale,
+                            min_depth,
+                            max_depth,
+                        );
+                        computed = true;
+                    }
+                }
+            }
+        }
+    }
+    if !computed {
+        let roi = slice_2d(py, depth_image, y1, y2, x1, x2)?;
+        stats = bbox_depth_stats(py, &roi, depth_scale, min_depth, max_depth)?;
+    }
+
+    let Some((d_med_f32, count)) = stats else {
+        return Ok(None);
+    };
+    if count < min_valid_pixels {
+        return Ok(None);
+    }
+    if !(fx.is_finite() && fy.is_finite() && fx > 0.0 && fy > 0.0) {
+        return Err(PyValueError::new_err(
+            "camera focal lengths must be finite and positive",
+        ));
+    }
+
+    let d_median = d_med_f32 as f64;
+    let confidence_3d = (count as f64) / (total_pixels as f64);
+    let xc = (px - cx) * d_median / fx;
+    let yc = (py_coord - cy) * d_median / fy;
+    let zc = d_median;
+
+    let tf_vals = read_f64_vec(tf_camera_to_world)?;
+    let p_world = if tf_vals.len() >= 12 {
+        [
+            tf_vals[0] * xc + tf_vals[1] * yc + tf_vals[2] * zc + tf_vals[3],
+            tf_vals[4] * xc + tf_vals[5] * yc + tf_vals[6] * zc + tf_vals[7],
+            tf_vals[8] * xc + tf_vals[9] * yc + tf_vals[10] * zc + tf_vals[11],
+        ]
+    } else {
+        return Err(PyIndexError::new_err(
+            "tf_camera_to_world must have at least 3x4 elements",
+        ));
+    };
+
+    let width_3d = bbox_w_px * d_median / fx;
+    let height_3d = bbox_h_px * d_median / fy;
+    let pos_arr = make_f64_array1(py, &p_world)?;
+    Ok(Some((pos_arr, d_median, confidence_3d, width_3d, height_3d)))
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+pub fn bbox_depth_stats(
+    py: Python<'_>,
+    roi: &Bound<'_, PyAny>,
+    scale: f32,
+    low: f32,
+    high: f32,
+) -> PyResult<Option<(f32, usize)>> {
+    if let Ok(untyped) = PyUntypedBuffer::get(roi) {
+        match ElementType::from_format(untyped.format()) {
+            ElementType::UnsignedInteger { bytes: 2 } => {
+                if let Ok(buf) = untyped.into_typed::<u16>() {
+                    let vals = buf.to_vec(py)?;
+                    return Ok(roi_stats_u16(&vals, scale, low, high));
+                }
+            }
+            ElementType::Float { bytes: 4 } => {
+                if let Ok(buf) = untyped.into_typed::<f32>() {
+                    return Ok(roi_stats(buf.to_vec(py)?, scale, low, high));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(roi_stats(read_f32_vec(roi)?, scale, low, high))
 }
 
 /// Exact median matching `numpy.median` on finite slices.
@@ -166,7 +482,7 @@ pub fn voxel_downsample_first(
     m_rows: usize,
     vox_size: f64,
 ) -> Vec<[f64; 3]> {
-    let mut keys: Vec<(i32, i32, i32, u32)> = Vec::with_capacity(world_pts.len());
+    let mut keys: Vec<([i32; 3], usize)> = Vec::with_capacity(world_pts.len());
     for (i, p) in world_pts.iter().enumerate() {
         let q0 = (p[0] / vox_size).floor() as i32;
         let q1 = if m_rows > 1 {
@@ -179,21 +495,21 @@ pub fn voxel_downsample_first(
         } else {
             0
         };
-        keys.push((q0, q1, q2, i as u32));
+        keys.push(([q0, q1, q2], i));
     }
-    keys.sort_unstable();
-    keys.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
-    keys.into_iter().map(|k| world_pts[k.3 as usize]).collect()
+    crate::geometry::first_in_voxels(keys)
+        .map(|i| world_pts[i])
+        .collect()
 }
 
 #[cfg(feature = "extension-module")]
-fn random_choice_indices(py: Python<'_>, n: usize, k: usize) -> PyResult<Vec<usize>> {
+pub(crate) fn random_choice_indices(py: Python<'_>, n: usize, k: usize) -> PyResult<Vec<usize>> {
     let np = numpy(py)?;
     let rng_mod = np.getattr("random")?;
     let kwargs = pyo3::types::PyDict::new(py);
     kwargs.set_item("replace", false)?;
     let idx_arr = rng_mod.call_method("choice", (n, k), Some(&kwargs))?;
-    let idx_vals = read_f64_vec(&idx_arr)?;
+    let idx_vals = read_i64_vec(&idx_arr)?;
     Ok(idx_vals.into_iter().map(|v| v as usize).collect())
 }
 
@@ -245,6 +561,156 @@ fn maybe_undistort(
 }
 
 #[cfg(feature = "extension-module")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_mask_u8_depth_cells<T: Copy + pyo3::buffer::Element, F: Fn(T) -> f64>(
+    mask: &[u8],
+    depth: &[ReadOnlyCell<T>],
+    h: usize,
+    w: usize,
+    min_depth: f64,
+    max_depth: f64,
+    to_depth: F,
+    us: &mut Vec<f64>,
+    vs: &mut Vec<f64>,
+    depths: &mut Vec<f64>,
+) -> usize {
+    let mut masked_total = 0usize;
+    let w32 = w & !31;
+    let w8 = w & !7;
+    for r in 0..h {
+        let row_off = r * w;
+        let m_row = &mask[row_off..row_off + w];
+        let d_row = &depth[row_off..row_off + w];
+        let r_f = r as f64;
+        let mut c = 0usize;
+        // 32-byte word-parallel zero-skip (LLVM widens to AVX2/NEON); touches depth only on active pixels.
+        while c < w32 {
+            let w0 = u64::from_ne_bytes(m_row[c..c + 8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(m_row[c + 8..c + 16].try_into().unwrap());
+            let w2 = u64::from_ne_bytes(m_row[c + 16..c + 24].try_into().unwrap());
+            let w3 = u64::from_ne_bytes(m_row[c + 24..c + 32].try_into().unwrap());
+            if (w0 | w1 | w2 | w3) != 0 {
+                for (sub, &word) in [w0, w1, w2, w3].iter().enumerate() {
+                    if word != 0 {
+                        let base = c + sub * 8;
+                        for k in 0..8 {
+                            let col = base + k;
+                            if m_row[col] != 0 {
+                                masked_total += 1;
+                                let d = to_depth(d_row[col].get());
+                                if d.is_finite() && d > min_depth && d < max_depth {
+                                    us.push(col as f64);
+                                    vs.push(r_f);
+                                    depths.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            c += 32;
+        }
+        while c < w8 {
+            let word = u64::from_ne_bytes(m_row[c..c + 8].try_into().unwrap());
+            if word != 0 {
+                for k in 0..8 {
+                    let col = c + k;
+                    if m_row[col] != 0 {
+                        masked_total += 1;
+                        let d = to_depth(d_row[col].get());
+                        if d.is_finite() && d > min_depth && d < max_depth {
+                            us.push(col as f64);
+                            vs.push(r_f);
+                            depths.push(d);
+                        }
+                    }
+                }
+            }
+            c += 8;
+        }
+        while c < w {
+            if m_row[c] != 0 {
+                masked_total += 1;
+                let d = to_depth(d_row[c].get());
+                if d.is_finite() && d > min_depth && d < max_depth {
+                    us.push(c as f64);
+                    vs.push(r_f);
+                    depths.push(d);
+                }
+            }
+            c += 1;
+        }
+    }
+    masked_total
+}
+
+#[cfg(feature = "extension-module")]
+#[inline]
+fn scan_mask_rows_slice<T: Copy, F: Fn(T) -> f64>(
+    mask: &[u8],
+    depth: &[T],
+    h: usize,
+    w: usize,
+    min_depth: f64,
+    max_depth: f64,
+    to_depth: F,
+    us: &mut Vec<f64>,
+    vs: &mut Vec<f64>,
+    depths: &mut Vec<f64>,
+) -> usize {
+    let mut masked_total = 0usize;
+    let w_chunks = w & !7;
+    for r in 0..h {
+        let row_off = r * w;
+        let m_row = &mask[row_off..row_off + w];
+        let d_row = &depth[row_off..row_off + w];
+        let r_f = r as f64;
+        let mut c = 0usize;
+        while c < w_chunks {
+            let chunk = u64::from_ne_bytes([
+                m_row[c],
+                m_row[c + 1],
+                m_row[c + 2],
+                m_row[c + 3],
+                m_row[c + 4],
+                m_row[c + 5],
+                m_row[c + 6],
+                m_row[c + 7],
+            ]);
+            if chunk != 0 {
+                for k in 0..8 {
+                    let col = c + k;
+                    if m_row[col] != 0 {
+                        masked_total += 1;
+                        let d = to_depth(d_row[col]);
+                        if d.is_finite() && d > min_depth && d < max_depth {
+                            us.push(col as f64);
+                            vs.push(r_f);
+                            depths.push(d);
+                        }
+                    }
+                }
+            }
+            c += 8;
+        }
+        while c < w {
+            if m_row[c] != 0 {
+                masked_total += 1;
+                let d = to_depth(d_row[c]);
+                if d.is_finite() && d > min_depth && d < max_depth {
+                    us.push(c as f64);
+                    vs.push(r_f);
+                    depths.push(d);
+                }
+            }
+            c += 1;
+        }
+    }
+    masked_total
+}
+
+#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (mask, depth_image, intrinsics, tf_camera_to_world, depth_scale = 0.001, min_depth = 0.3, max_depth = 6.0, max_points = None, voxel_size = None, K = None, D = None))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
@@ -291,75 +757,111 @@ pub fn mask_to_pointcloud(
         return Ok(py.None());
     }
 
-    let mask_dtype: String = mask.getattr("dtype")?.getattr("str")?.extract()?;
-    let mask_b_obj = if mask_dtype == "|b1" {
-        mask.call_method0("tobytes")?
-    } else {
-        mask.call_method1("astype", ("bool",))?
-            .call_method0("tobytes")?
-    };
-    let mask_pb: Bound<'_, PyBytes> = mask_b_obj.extract()?;
-    let mask_bytes = mask_pb.as_bytes();
-    if mask_bytes.len() < total_px {
+    let mask_buf = mask_u8_buffer(mask)?;
+    if mask_buf.item_count() < total_px {
         return Ok(py.None());
     }
 
-    let masked_total = mask_bytes[..total_px].iter().filter(|&&b| b != 0).count();
-    if masked_total < POINTCLOUD_MIN_POINTS {
-        return Ok(py.None());
+    let init_cap = (max_pts.max(256) as usize).min(total_px);
+    let mut us = Vec::with_capacity(init_cap);
+    let mut vs = Vec::with_capacity(init_cap);
+    let mut depths = Vec::with_capacity(init_cap);
+
+    let mut scanned = false;
+    let mut masked_total = 0usize;
+
+    // Copy mask via single C memcpy so LLVM vectorizes 32-byte zero-skipping on &[u8],
+    // while keeping the 2x larger depth frame zero-copy (read only at active mask pixels).
+    let mask_vec = mask_buf.to_vec(py)?;
+    if depth_shape.len() == 2 {
+        #[allow(deprecated)]
+        if let Ok(untyped_d) = PyUntypedBuffer::get(depth_image) {
+            match ElementType::from_format(untyped_d.format()) {
+                ElementType::UnsignedInteger { bytes: 2 } => {
+                    if let Ok(d_buf) = untyped_d.into_typed::<u16>() {
+                        if let Some(d_slice) = d_buf.as_slice(py) {
+                            if d_slice.len() >= total_px {
+                                masked_total = scan_mask_u8_depth_cells(
+                                    &mask_vec,
+                                    d_slice,
+                                    h,
+                                    w,
+                                    min_depth,
+                                    max_depth,
+                                    |raw| (raw as f64) * depth_scale,
+                                    &mut us,
+                                    &mut vs,
+                                    &mut depths,
+                                );
+                                scanned = true;
+                            }
+                        }
+                    }
+                }
+                ElementType::Float { bytes: 4 } => {
+                    if let Ok(d_buf) = untyped_d.into_typed::<f32>() {
+                        if let Some(d_slice) = d_buf.as_slice(py) {
+                            if d_slice.len() >= total_px {
+                                masked_total = scan_mask_u8_depth_cells(
+                                    &mask_vec,
+                                    d_slice,
+                                    h,
+                                    w,
+                                    min_depth,
+                                    max_depth,
+                                    |raw| (raw as f64) * depth_scale,
+                                    &mut us,
+                                    &mut vs,
+                                    &mut depths,
+                                );
+                                scanned = true;
+                            }
+                        }
+                    }
+                }
+                ElementType::Float { bytes: 8 } => {
+                    if let Ok(d_buf) = untyped_d.into_typed::<f64>() {
+                        if let Some(d_slice) = d_buf.as_slice(py) {
+                            if d_slice.len() >= total_px {
+                                masked_total = scan_mask_u8_depth_cells(
+                                    &mask_vec,
+                                    d_slice,
+                                    h,
+                                    w,
+                                    min_depth,
+                                    max_depth,
+                                    |raw| raw * depth_scale,
+                                    &mut us,
+                                    &mut vs,
+                                    &mut depths,
+                                );
+                                scanned = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    let depth_dtype: String = depth_image.getattr("dtype")?.getattr("str")?.extract()?;
-    let mut us = Vec::with_capacity(masked_total);
-    let mut vs = Vec::with_capacity(masked_total);
-    let mut depths = Vec::with_capacity(masked_total);
-
-    if depth_dtype == "<u2" && depth_shape.len() == 2 {
-        let db_obj = depth_image.call_method0("tobytes")?;
-        let db_pb: Bound<'_, PyBytes> = db_obj.extract()?;
-        let db = db_pb.as_bytes();
-        for (idx, &m) in mask_bytes[..total_px].iter().enumerate() {
-            if m != 0 {
-                let raw_u16 = u16::from_le_bytes([db[idx * 2], db[idx * 2 + 1]]);
-                let d = (raw_u16 as f64) * depth_scale;
-                if d.is_finite() && d > min_depth && d < max_depth {
-                    us.push((idx % w) as f64);
-                    vs.push((idx / w) as f64);
-                    depths.push(d);
-                }
-            }
-        }
-    } else if depth_dtype == "<f4" && depth_shape.len() == 2 {
-        let db_obj = depth_image.call_method0("tobytes")?;
-        let db_pb: Bound<'_, PyBytes> = db_obj.extract()?;
-        let db = db_pb.as_bytes();
-        for (idx, &m) in mask_bytes[..total_px].iter().enumerate() {
-            if m != 0 {
-                let o = idx * 4;
-                let raw_f32 = f32::from_le_bytes([db[o], db[o + 1], db[o + 2], db[o + 3]]);
-                let d = (raw_f32 as f64) * depth_scale;
-                if d.is_finite() && d > min_depth && d < max_depth {
-                    us.push((idx % w) as f64);
-                    vs.push((idx / w) as f64);
-                    depths.push(d);
-                }
-            }
-        }
-    } else {
+    if !scanned {
         let depth_vals = read_f64_vec(depth_image)?;
-        for (idx, &m) in mask_bytes[..total_px].iter().enumerate() {
-            if m != 0 {
-                let d = depth_vals[idx] * depth_scale;
-                if d.is_finite() && d > min_depth && d < max_depth {
-                    us.push((idx % w) as f64);
-                    vs.push((idx / w) as f64);
-                    depths.push(d);
-                }
-            }
-        }
+        masked_total = scan_mask_rows_slice(
+            &mask_vec,
+            &depth_vals,
+            h,
+            w,
+            min_depth,
+            max_depth,
+            |raw| raw * depth_scale,
+            &mut us,
+            &mut vs,
+            &mut depths,
+        );
     }
 
-    if depths.len() < POINTCLOUD_MIN_POINTS {
+    if masked_total < POINTCLOUD_MIN_POINTS || depths.len() < POINTCLOUD_MIN_POINTS {
         return Ok(py.None());
     }
 
@@ -548,16 +1050,7 @@ pub fn person_depth_sample(
             return Ok(None);
         }
         let mask_roi = slice_2d(py, &mask_arr, y1, y2, x1, x2)?;
-        let mask_dtype: String = mask_roi.getattr("dtype")?.getattr("str")?.extract()?;
-        let mask_b_obj = if mask_dtype == "|b1" {
-            mask_roi.call_method0("tobytes")?
-        } else {
-            mask_roi
-                .call_method1("astype", ("bool",))?
-                .call_method0("tobytes")?
-        };
-        let mask_pb: Bound<'_, PyBytes> = mask_b_obj.extract()?;
-        let mask_bytes = mask_pb.as_bytes();
+        let mask_bytes = mask_u8_buffer(&mask_roi)?.to_vec(py)?;
         let total_true = mask_bytes.iter().filter(|&&b| b != 0).count();
         if total_true < PERSON_DEPTH_MIN_PIXELS {
             return Ok(None);
@@ -739,6 +1232,38 @@ pub fn person_depth_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_roi_median() {
+        assert_eq!(roi_stats(vec![0., 1., 2., 3., 4., f32::NAN], 0.5, 1., 1.5), Some((1.25, 2)));
+    }
+
+    #[test]
+    fn roi_stats_u16_matches_f32_exact() {
+        let raw: Vec<u16> = (0u16..5000).map(|i| i.wrapping_mul(37) % 6500).collect();
+        for &(scale, low, high) in &[
+            (0.001f32, 0.3f32, 6.0f32),
+            (0.001, 0.8, 3.5),
+            (0.0005, 0.25, 1.75),
+            (0.001, 9.0, 12.0),
+            (0.0, 0.3, 6.0),
+        ] {
+            let expected = roi_stats(raw.iter().map(|&v| v as f32).collect(), scale, low, high);
+            let got = roi_stats_u16(&raw, scale, low, high);
+            assert_eq!(got, expected, "mismatch for scale={scale} [{low}, {high}]");
+        }
+        // Odd count + cross-coarse-bucket even count
+        let split = [255u16, 256, 511, 512];
+        assert_eq!(
+            roi_stats_u16(&split, 0.001, 0.1, 1.0),
+            roi_stats(split.iter().map(|&v| v as f32).collect(), 0.001, 0.1, 1.0)
+        );
+        let odd = [300u16, 1200, 900];
+        assert_eq!(
+            roi_stats_u16(&odd, 0.001, 0.1, 2.0),
+            roi_stats(odd.iter().map(|&v| v as f32).collect(), 0.001, 0.1, 2.0)
+        );
+    }
 
     #[test]
     fn median_handles_odd_and_even_slices() {

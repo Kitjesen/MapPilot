@@ -50,9 +50,9 @@ def test_vision_core_target_tracks_all_consumers():
         "src/perception/tracking/native_byte_tracker.py",
         "src/perception/detection/bpu_detector.py",
         "src/perception/detection/yolo_trt.py",
+        "src/perception/detection/laplacian_filter.py",
         "src/perception/tracking/instance_tracker.py",
         "src/perception/tracking/scene_graph_builder.py",
-        "src/memory/knowledge/belief/propagation.py",
         "src/decision/frontiers/scorer.py",
         "src/decision/goals/resolver.py",
     )

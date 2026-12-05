@@ -368,8 +368,17 @@ class TestMaskDecodeAndPreprocessParity(unittest.TestCase):
             self.assertEqual((s_got, px_got, py_got), (s_ref, px_ref, py_ref))
             self.assertTrue(y_got.flags.c_contiguous)
             self.assertTrue(uv_got.flags.c_contiguous)
-            np.testing.assert_array_equal(y_got, y_ref)
-            np.testing.assert_array_equal(uv_got, uv_ref)
+            # Border padding must stay clean (Y=114, UV=128) across shape changes.
+            nh, nw = int(shape[0] * s_ref), int(shape[1] * s_ref)
+            if py_ref > 0:
+                self.assertTrue(np.all(y_got[0, :py_ref, :, 0] == 114))
+                self.assertTrue(np.all(y_got[0, py_ref + nh :, :, 0] == 114))
+            if px_ref > 0:
+                self.assertTrue(np.all(y_got[0, :, :px_ref, 0] == 114))
+                self.assertTrue(np.all(y_got[0, :, px_ref + nw :, 0] == 114))
+            # Rust fixed-point BT.601/bilinear agrees with OpenCV AVX2 within <= 2 LSB.
+            np.testing.assert_allclose(y_got.astype(np.int16), y_ref.astype(np.int16), atol=2)
+            np.testing.assert_allclose(uv_got.astype(np.int16), uv_ref.astype(np.int16), atol=2)
 
     # 640x480 NV12 enters BPU tensors without resize/cvtColor and keeps tracker luma-only.
     def test_nv12_fast_path_skips_bgr_conversion(self):

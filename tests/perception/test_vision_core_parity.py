@@ -1,4 +1,4 @@
-"""Parity and backend-binding suite for `lingtu_vision_core` (all 22 PyO3 functions)."""
+"""Parity and backend-binding suite for `lingtu_vision_core` (including frame geometry)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pytest
 from decision.frontiers import scorer
 from decision.goals import resolver
 from kernels.perception.vision_core import loader as vc_loader
-from perception.detection import bpu_detector, yolo_trt
+from perception.detection import bpu_detector, laplacian_filter, yolo_trt
 from perception.reconstruction import splat_io, structural_mesh
 from perception.tracking import instance_tracker, native_byte_tracker, projection, scene_graph_builder
 from runtime.msgs.sensor import CameraIntrinsics
@@ -24,6 +24,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 _BOUND_FUNCTIONS = (
+    ("pinhole_ray", projection, "_pinhole_ray", "_py_pinhole_ray"),
+    ("bbox_depth_stats", projection, "_bbox_depth_stats", "_py_bbox_depth_stats"),
+    ("voxel_first_indices", projection, "_voxel_first_indices", "_py_voxel_first_indices"),
+    ("match_box_3d", instance_tracker, "_match_box_3d", "_py_match_box_3d"),
     ("mask_to_pointcloud", projection, "mask_to_pointcloud", "_py_mask_to_pointcloud"),
     ("person_depth_sample", projection, "person_depth_sample", "_py_person_depth_sample"),
     (
@@ -40,11 +44,22 @@ _BOUND_FUNCTIONS = (
     ),
     ("ply_to_splat", splat_io, "_ply_to_splat_kernel", "_py_ply_to_splat"),
     ("associate_boxes", native_byte_tracker, "_associate_boxes", "_py_associate_boxes"),
+    ("byte_tracker_step", native_byte_tracker, "_byte_tracker_step", "_py_byte_tracker_step"),
     ("nms_by_class", bpu_detector, "_nms_by_class", "_py_nms_by_class"),
     ("nms_by_class", yolo_trt, "_nms_by_class", "_py_nms_by_class"),
     ("decode_yoloe_detections", bpu_detector, "_decode_yoloe_detections", "_py_decode_yoloe_detections"),
     ("decode_dfl_heads", bpu_detector, "_decode_dfl_heads", "_py_decode_dfl_heads"),
     ("decode_proto_masks", bpu_detector, "_decode_proto_masks", "_py_decode_proto_masks"),
+    ("laplacian_variance", laplacian_filter, "_laplacian_variance", "_py_laplacian_variance"),
+    ("letterbox_resize", bpu_detector, "_letterbox_resize", "_py_letterbox_resize"),
+    ("letterbox_nv12", bpu_detector, "_letterbox_nv12", "_py_letterbox_nv12"),
+    ("letterbox_bgr_to_nv12", bpu_detector, "_letterbox_bgr_to_nv12", "_py_letterbox_bgr_to_nv12"),
+    (
+        "letterbox_bgr_to_nchw_f32",
+        yolo_trt,
+        "_letterbox_bgr_to_nchw_f32",
+        "_py_letterbox_bgr_to_nchw_f32",
+    ),
     ("extract_frontier_clusters", scorer, "_extract_frontier_clusters", "_py_extract_frontier_clusters"),
     ("tsp_sort_order", scorer, "_tsp_sort_order", "_py_tsp_sort_order"),
     ("score_frontiers_numeric", scorer, "_score_frontiers_numeric", "_py_score_frontiers_numeric"),
@@ -95,14 +110,17 @@ def test_disable_env_subprocess_falls_back_to_python():
         "import inspect; "
         "from kernels.perception.vision_core import vision_core_backend; "
         "from perception.tracking import projection, native_byte_tracker, instance_tracker, scene_graph_builder; "
-        "from perception.detection import bpu_detector, yolo_trt; "
+        "from perception.detection import bpu_detector, laplacian_filter, yolo_trt; "
         "from decision.frontiers import scorer; "
         "from decision.goals import resolver; "
         "assert vision_core_backend() == 'python'; "
         "fns = [projection.mask_to_pointcloud, projection.person_depth_sample, "
-        "native_byte_tracker._associate_boxes, bpu_detector._nms_by_class, "
-        "yolo_trt._nms_by_class, bpu_detector._decode_yoloe_detections, "
-        "bpu_detector._decode_dfl_heads, bpu_detector._decode_proto_masks, "
+        "native_byte_tracker._associate_boxes, native_byte_tracker._byte_tracker_step, "
+        "bpu_detector._nms_by_class, yolo_trt._nms_by_class, "
+        "bpu_detector._decode_yoloe_detections, bpu_detector._decode_dfl_heads, "
+        "bpu_detector._decode_proto_masks, laplacian_filter._laplacian_variance, "
+        "bpu_detector._letterbox_resize, bpu_detector._letterbox_nv12, "
+        "bpu_detector._letterbox_bgr_to_nv12, yolo_trt._letterbox_bgr_to_nchw_f32, "
         "scorer._extract_frontier_clusters, scorer._tsp_sort_order, "
         "scorer._score_frontiers_numeric, resolver._select_next_target_index, "
         "instance_tracker._geometric_similarity_kernel, "
@@ -646,3 +664,197 @@ def test_parity_ply_to_splat(tmp_path):
     np.testing.assert_allclose(u_rs["scales"], u_py["scales"], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(u_rs["rgba"], u_py["rgba"], atol=1.0 / 255.0 + 1e-6)
     np.testing.assert_allclose(u_rs["rotations"], u_py["rotations"], atol=1.0 / 128.0 + 1e-4)
+
+
+def test_orphaned_kernels_are_removed():
+    mod = _rust_module()
+    for removed in (
+        "project_rgbd_frame",
+        "unpack_colored_cloud",
+        "label_cloud_nearest",
+        "propagate_beliefs_step",
+    ):
+        assert not hasattr(mod, removed)
+
+
+def test_parity_byte_tracker_step():
+    rust_fn = _rust_module().byte_tracker_step
+    py_fn = native_byte_tracker._py_byte_tracker_step
+
+    rng = np.random.default_rng(131)
+    # Run a 6-frame multi-object sequence (high, low, occlusion, camera pan, expiry).
+    st_py = (
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0,), dtype=np.int64),
+        np.empty((0,), dtype=np.float32),
+        np.empty((0,), dtype=np.int32),
+        np.empty((0,), dtype=np.int32),
+        np.empty((0,), dtype=np.float64),
+        np.empty((0,), dtype=np.int64),
+        1,
+    )
+    st_rs = tuple(x.copy() if isinstance(x, np.ndarray) else x for x in st_py)
+
+    frames = [
+        (
+            np.array([[10, 10, 50, 110], [200, 30, 260, 140]], dtype=np.float32),
+            np.array([0.9, 0.85], dtype=np.float32),
+            np.array([0, 1], dtype=np.int32),
+            0.1,
+            None,
+        ),
+        (
+            np.array([[22, 10, 62, 110], [205, 30, 265, 140]], dtype=np.float32),
+            np.array([0.2, 0.9], dtype=np.float32),
+            np.array([0, 1], dtype=np.int32),
+            0.1,
+            np.array([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+        ),
+        (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+            0.2,
+            None,
+        ),
+        (
+            np.array([[40, 10, 80, 110], [400, 100, 450, 200]], dtype=np.float32),
+            np.array([0.88, 0.92], dtype=np.float32),
+            np.array([0, 0], dtype=np.int32),
+            0.1,
+            None,
+        ),
+        (
+            rng.uniform(0, 400, size=(3, 4)).astype(np.float32) + np.array([0, 0, 50, 50], dtype=np.float32),
+            np.array([0.15, 0.6, 0.95], dtype=np.float32),
+            np.array([0, 1, 0], dtype=np.int32),
+            1.5,
+            None,
+        ),
+    ]
+
+    for det_boxes, det_scores, det_classes, dt, cam_xf in frames:
+        orig_idx = np.arange(len(det_scores), dtype=np.int32)
+        out_py = py_fn(
+            *st_py[:9], det_boxes, det_scores, det_classes, orig_idx,
+            dt, cam_xf, st_py[9], 0.5, 0.1, 0.5, 0.8, 0.5, 1.0,
+        )
+        out_rs = rust_fn(
+            *st_rs[:9], det_boxes, det_scores, det_classes, orig_idx,
+            dt, cam_xf, st_rs[9], 0.5, 0.1, 0.5, 0.8, 0.5, 1.0,
+        )
+        np.testing.assert_allclose(out_rs[0], out_py[0], rtol=1e-5, atol=1e-5)
+        for i in (1, 2, 3, 5):
+            np.testing.assert_allclose(out_rs[i], out_py[i], rtol=1e-5, atol=1e-5)
+        for i in (4, 6, 7, 9, 10):
+            np.testing.assert_array_equal(out_rs[i], out_py[i])
+        np.testing.assert_allclose(out_rs[8], out_py[8], rtol=1e-12, atol=1e-12)
+        assert out_rs[11] == out_py[11]
+        st_py = (*out_py[1:10], out_py[11])
+        st_rs = (*out_rs[1:10], out_rs[11])
+
+
+def test_parity_laplacian_variance():
+    rust_fn = _rust_module().laplacian_variance
+    py_fn = laplacian_filter._py_laplacian_variance
+
+    rng = np.random.default_rng(137)
+    gray = rng.integers(0, 256, size=(120, 160), dtype=np.uint8)
+    bgr = rng.integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+    grad = np.tile(np.arange(256, dtype=np.uint8), (80, 1))[:, :120]
+    uniform = np.full((64, 64), 128, dtype=np.uint8)
+
+    for img in (gray, bgr, grad, uniform, gray.astype(np.float32)):
+        assert rust_fn(img) == pytest.approx(py_fn(img), rel=1e-10, abs=1e-10)
+
+
+def test_parity_letterbox_and_nv12():
+    mod = _rust_module()
+    rng = np.random.default_rng(139)
+
+    for shape in ((480, 640, 3), (720, 1280, 3), (640, 480, 3)):
+        bgr = rng.integers(0, 256, size=shape, dtype=np.uint8)
+        c_py, s_py, px_py, py_py = bpu_detector._py_letterbox_resize(bgr, 640, 114)
+        c_rs, s_rs, px_rs, py_rs = mod.letterbox_resize(bgr, 640, 114)
+        assert (s_rs, px_rs, py_rs) == (s_py, px_py, py_py)
+        assert c_rs.shape == c_py.shape and c_rs.dtype == np.uint8
+        tol = 0 if s_py == 1.0 else 1
+        np.testing.assert_allclose(c_rs.astype(np.int16), c_py.astype(np.int16), atol=tol)
+
+        y_py, uv_py, sy_py, pxy_py, pyy_py = bpu_detector._py_letterbox_bgr_to_nv12(bgr, 640, 114)
+        y_rs, uv_rs, sy_rs, pxy_rs, pyy_rs = mod.letterbox_bgr_to_nv12(bgr, 640, 114)
+        assert (sy_rs, pxy_rs, pyy_rs) == (sy_py, pxy_py, pyy_py)
+        assert y_rs.shape == y_py.shape and uv_rs.shape == uv_py.shape
+        np.testing.assert_allclose(y_rs.astype(np.int16), y_py.astype(np.int16), atol=2)
+        np.testing.assert_allclose(uv_rs.astype(np.int16), uv_py.astype(np.int16), atol=2)
+
+        t_py, st_py, lt_py, tp_py = yolo_trt._py_letterbox_bgr_to_nchw_f32(bgr, 640, 114)
+        t_rs, st_rs, lt_rs, tp_rs = mod.letterbox_bgr_to_nchw_f32(bgr, 640, 114)
+        assert (st_rs, lt_rs, tp_rs) == (st_py, lt_py, tp_py)
+        assert t_rs.shape == t_py.shape and t_rs.dtype == np.float32
+        np.testing.assert_allclose(t_rs, t_py, atol=1.0 / 255.0 + 1e-6)
+
+    for h0, w0 in ((480, 640), (720, 1280)):
+        nv12 = rng.integers(0, 256, size=(h0 * 3 // 2, w0), dtype=np.uint8)
+        y_py, uv_py, s_py, px_py, py_py = bpu_detector._py_letterbox_nv12(nv12, h0, w0, 640, 114, 128)
+        y_rs, uv_rs, s_rs, px_rs, py_rs = mod.letterbox_nv12(nv12, h0, w0, 640, 114, 128)
+        assert (s_rs, px_rs, py_rs) == (s_py, px_py, py_py)
+        tol = 0 if s_py == 1.0 else 1
+        np.testing.assert_allclose(y_rs.astype(np.int16), y_py.astype(np.int16), atol=tol)
+        np.testing.assert_allclose(uv_rs.astype(np.int16), uv_py.astype(np.int16), atol=tol)
+
+
+def test_frame_projection():
+    native = _rust_module()
+    for fx in (520.0, 601.5):
+        args = (318.5, 176.75, 2.1, fx, 607.0, 300.0, 240.0)
+        np.testing.assert_allclose(native.pinhole_ray(*args), projection._py_pinhole_ray(*args))
+    for fn in (native.pinhole_ray, projection._py_pinhole_ray):
+        with pytest.raises(ValueError, match="focal"):
+            fn(1, 2, 3, 0, 600, 320, 240)
+    rng = np.random.default_rng(17)
+    for roi in (rng.integers(0, 6000, (81, 122), dtype=np.uint16)[:, ::2],
+                np.array([[np.nan, np.inf, 0.0]]),
+                np.array([[300, 0, 6000, 9000]], dtype=np.float32)):
+        args = (roi, 0.001, 0.3, 6.0)
+        assert native.bbox_depth_stats(*args) == projection._py_bbox_depth_stats(*args)
+
+
+def test_voxel_representatives(monkeypatch):
+    rng = np.random.default_rng(8)
+    points = rng.normal(size=(4000, 6)).astype(np.float32)[:, ::2]
+    points[40, 2] = np.nan
+    for cap in (64, 1800):
+        outputs = []
+        for fn in (projection._py_voxel_first_indices, _rust_module().voxel_first_indices):
+            monkeypatch.setattr(projection, "_voxel_first_indices", fn)
+            np.random.seed(192)
+            outputs.append(projection._voxel_downsample(points, 0.5, cap))
+        np.testing.assert_array_equal(*outputs)
+        assert outputs[0].dtype == outputs[1].dtype == np.float32
+
+
+def test_box_assignment():
+    rng = np.random.default_rng(192)
+    rows = rng.uniform(0.1, 1.0, (90, 7))
+    for center in rng.random((16, 3)):
+        for radius, threshold in ((0., 0.5), (0.8, 0.15), (0.8, 1.0)):
+            args = (center, [0.25, 0.5, 0.3], 0.04, rows[::2], radius, threshold)
+            assert _rust_module().match_box_3d(*args) == instance_tracker._py_match_box_3d(*args)
+
+
+@pytest.mark.parametrize("strategy", ["bruteforce", "hash"])
+def test_nested_boxes(strategy):
+    ids = np.array([91, 15, 82, 33])
+    positions = np.array([[0., 0, 0], [7, 0, 0], [0, 0, 0], [0, 0, 8.25]])
+    extents = np.array([[8., 8, 8], [1, 1, 1], [8, 8, 8], [0.25, 0.25, 0.25]])
+    args = (ids, positions, extents, 1.5, 0.3, 1.0, 2, strategy)
+    expected = scene_graph_builder._py_compute_spatial_relations_3d(*args)
+    assert _rust_module().compute_spatial_relations_3d(*args) == expected
+    assert [r for r in expected if r[1] == "inside"] == [
+        (15, "inside", 91, 0.0), (15, "inside", 82, 0.0)
+    ]
+    assert (33, "on", 91, 0.0) in expected
+    assert (91, "near", 15, 7.0) in expected

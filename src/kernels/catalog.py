@@ -87,20 +87,24 @@ POINTCLOUD_CODEC_NOTES = (
 )
 
 VISION_CORE_NOTES = (
-    "Safe (`#![forbid(unsafe_code)]`) Rust PyO3 (`abi3-py310`) extension "
-    "(`lingtu_vision_core`) consolidating 22 hot perception, tracking, BPU/TRT "
-    "post-processing, belief-propagation, scene-graph, structural-mesh, "
-    "3DGS splat packing, semantic cloud labeling, goal-selection, and frontier "
-    "compute kernels (`mask_to_pointcloud`, `person_depth_sample`, "
-    "`project_rgbd_frame`, `unpack_colored_cloud`, `build_structural_glb`, "
-    "`build_structural_glb_from_pcd`, `ply_to_splat`, `label_cloud_nearest`, "
-    "`associate_boxes`, `nms_by_class`, `decode_yoloe_detections`, "
-    "`decode_dfl_heads`, `decode_proto_masks`, `extract_frontier_clusters`, "
-    "`tsp_sort_order`, `score_frontiers_numeric`, `select_next_target_index`, "
-    "`propagate_beliefs_step`, `geometric_similarity`, `match_detections_3d`, "
-    "`dbscan_regions_3d`, `compute_spatial_relations_3d`), discovered via "
-    "`kernels.perception.vision_core.loader` with `LINGTU_VISION_CORE_DISABLE=1` "
-    "pure-Python fallback."
+    "Safe (`#![forbid(unsafe_code)]`) Rust PyO3 zero-copy `PyBuffer` extension "
+    "(`lingtu_vision_core`) consolidating 31 hot perception, tracking, "
+    "image-preprocessing, BPU/TRT post-processing, scene-graph, structural-mesh, "
+    "3DGS splat packing, goal-selection, and frontier compute kernels "
+    "(`pinhole_ray`, `voxel_first_indices`, `voxel_downsample_points`, "
+    "`match_box_3d`, `match_box_objects`, `mask_to_pointcloud`, "
+    "`bbox_depth_stats`, `bbox_depth_project`, `person_depth_sample`, "
+    "`build_structural_glb`, `build_structural_glb_from_pcd`, `ply_to_splat`, "
+    "`associate_boxes`, `byte_tracker_step`, `nms_by_class`, "
+    "`decode_yoloe_detections`, `decode_dfl_heads`, `decode_proto_masks`, "
+    "`laplacian_variance`, `letterbox_resize`, `letterbox_nv12`, "
+    "`letterbox_bgr_to_nv12`, `letterbox_bgr_to_nchw_f32`, "
+    "`extract_frontier_clusters`, `tsp_sort_order`, `score_frontiers_numeric`, "
+    "`select_next_target_index`, `geometric_similarity`, `match_detections_3d`, "
+    "`dbscan_regions_3d`, `compute_spatial_relations_3d`, "
+    "`compute_spatial_relations_objects`, plus `SpatialRelation`), discovered "
+    "via `kernels.perception.vision_core.loader` with "
+    "`LINGTU_VISION_CORE_DISABLE=1` pure-Python fallback."
 )
 
 
@@ -135,7 +139,7 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
     _target(
         "vision_core",
         "L4 capability modules",
-        "Accelerate perception projection, RGB-D coloring, ByteTrack/3D Hungarian/DBSCAN/spatial-relations, BPU/TRT NMS+DFL+proto masks, belief propagation, goal selection, and frontier scoring/TSP",
+        "Accelerate perception projection, ByteTrack predict/match/update, 3D Hungarian/DBSCAN/spatial-relations, Laplacian blur, letterbox/NV12 resize, BPU/TRT NMS+DFL+proto masks, goal selection, and frontier scoring/TSP",
         (
             "src/perception/tracking/projection.py",
             "src/perception/reconstruction/splat_io.py",
@@ -143,9 +147,9 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
             "src/perception/tracking/native_byte_tracker.py",
             "src/perception/detection/bpu_detector.py",
             "src/perception/detection/yolo_trt.py",
+            "src/perception/detection/laplacian_filter.py",
             "src/perception/tracking/instance_tracker.py",
             "src/perception/tracking/scene_graph_builder.py",
-            "src/memory/knowledge/belief/propagation.py",
             "src/decision/frontiers/scorer.py",
             "src/decision/goals/resolver.py",
         ),

@@ -498,6 +498,98 @@ def _decode_proto_masks(
     return out
 
 
+def _py_letterbox_resize(
+    image: np.ndarray,
+    target_size: int,
+    pad_value: int = 114,
+) -> tuple[np.ndarray, float, int, int]:
+    """Pure-Python/OpenCV reference for bilinear letterbox resize."""
+    cv2 = _require_cv2()
+    arr = np.asarray(image, dtype=np.uint8)
+    h0, w0 = arr.shape[:2]
+    sz = int(target_size)
+    scale = min(sz / h0, sz / w0)
+    nh, nw = max(1, min(sz, int(h0 * scale))), max(1, min(sz, int(w0 * scale)))
+    pad_x, pad_y = (sz - nw) // 2, (sz - nh) // 2
+    out_shape = (sz, sz) if arr.ndim == 2 else (sz, sz, arr.shape[2])
+    canvas = np.full(out_shape, int(pad_value), dtype=np.uint8)
+    resized = arr if (nw == w0 and nh == h0) else cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+    return canvas, scale, pad_x, pad_y
+
+
+def _py_letterbox_nv12(
+    nv12_arr: np.ndarray,
+    h0: int,
+    w0: int,
+    target_size: int,
+    pad_y_val: int = 114,
+    pad_uv_val: int = 128,
+) -> tuple[np.ndarray, np.ndarray, float, int, int]:
+    """Pure-Python/OpenCV reference for packed NV12 letterbox resize."""
+    sz = int(target_size)
+    half = sz // 2
+    scale = min(sz / h0, sz / w0)
+    nw = max(2, int(w0 * scale) & ~1)
+    nh = max(2, int(h0 * scale) & ~1)
+    pad_x = ((sz - nw) // 2) & ~1
+    pad_y = ((sz - nh) // 2) & ~1
+
+    y_buf = np.full((1, sz, sz, 1), int(pad_y_val), dtype=np.uint8)
+    uv_buf = np.full((1, half, half, 2), int(pad_uv_val), dtype=np.uint8)
+
+    y_src = nv12_arr[:h0, :w0]
+    uv_src = nv12_arr[h0 : h0 + h0 // 2, :w0].reshape(h0 // 2, w0 // 2, 2)
+    if nw == w0 and nh == h0:
+        y_buf[0, pad_y : pad_y + nh, pad_x : pad_x + nw, 0] = y_src
+        uv_buf[
+            0,
+            pad_y // 2 : pad_y // 2 + nh // 2,
+            pad_x // 2 : pad_x // 2 + nw // 2,
+            :,
+        ] = uv_src
+    else:
+        cv2 = _require_cv2()
+        cv2.resize(
+            y_src,
+            (nw, nh),
+            dst=y_buf[0, pad_y : pad_y + nh, pad_x : pad_x + nw, 0],
+            interpolation=cv2.INTER_LINEAR,
+        )
+        cv2.resize(
+            uv_src,
+            (nw // 2, nh // 2),
+            dst=uv_buf[
+                0,
+                pad_y // 2 : pad_y // 2 + nh // 2,
+                pad_x // 2 : pad_x // 2 + nw // 2,
+                :,
+            ],
+            interpolation=cv2.INTER_LINEAR,
+        )
+    return y_buf, uv_buf, scale, pad_x, pad_y
+
+
+def _py_letterbox_bgr_to_nv12(
+    bgr: np.ndarray,
+    target_size: int,
+    pad_value: int = 114,
+) -> tuple[np.ndarray, np.ndarray, float, int, int]:
+    """Pure-Python/OpenCV reference for BGR letterbox + BT.601 I420->NV12."""
+    cv2 = _require_cv2()
+    sz = int(target_size)
+    canvas, scale, pad_x, pad_y = _py_letterbox_resize(bgr, sz, pad_value)
+    yuv = cv2.cvtColor(canvas, cv2.COLOR_BGR2YUV_I420)
+    y_plane = np.ascontiguousarray(yuv[:sz, :].reshape(1, sz, sz, 1))
+    half = sz // 2
+    u = yuv[sz : sz + sz // 4, :].reshape(half, half)
+    v = yuv[sz + sz // 4 :, :].reshape(half, half)
+    uv_buf = np.empty((1, half, half, 2), dtype=np.uint8)
+    uv_buf[0, :, :, 0] = u
+    uv_buf[0, :, :, 1] = v
+    return y_plane, uv_buf, scale, pad_x, pad_y
+
+
 class BPUDetector(DetectorBase):
     """D-Robotics Nash BPU YOLO detector adapter.
     Supports COCO-class detection, optional segmentation masks, and prompt to
@@ -968,6 +1060,8 @@ class BPUDetector(DetectorBase):
     # ================================================================
 
     def _preprocess(self, bgr):
+        if _letterbox_bgr_to_nv12 is not _py_letterbox_bgr_to_nv12:
+            return _letterbox_bgr_to_nv12(bgr, self.INPUT_SIZE, 114)
         cv2 = _require_cv2()
         h0, w0 = bgr.shape[:2]
         sz = self.INPUT_SIZE
@@ -1013,6 +1107,8 @@ class BPUDetector(DetectorBase):
         )
 
     def _preprocess_nv12(self, nv12_arr: np.ndarray, h0: int, w0: int):
+        if _letterbox_nv12 is not _py_letterbox_nv12:
+            return _letterbox_nv12(nv12_arr, h0, w0, self.INPUT_SIZE, 114, 128)
         sz = self.INPUT_SIZE
         half = sz // 2
         scale = min(sz / h0, sz / w0)
@@ -1201,3 +1297,6 @@ _nms_by_class = load_vision_fn("nms_by_class", _py_nms_by_class)
 _decode_yoloe_detections = load_vision_fn("decode_yoloe_detections", _py_decode_yoloe_detections)
 _decode_dfl_heads = load_vision_fn("decode_dfl_heads", _py_decode_dfl_heads)
 _decode_proto_masks = load_vision_fn("decode_proto_masks", _py_decode_proto_masks)
+_letterbox_resize = load_vision_fn("letterbox_resize", _py_letterbox_resize)
+_letterbox_nv12 = load_vision_fn("letterbox_nv12", _py_letterbox_nv12)
+_letterbox_bgr_to_nv12 = load_vision_fn("letterbox_bgr_to_nv12", _py_letterbox_bgr_to_nv12)

@@ -6,7 +6,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 #[cfg(feature = "extension-module")]
 use pyo3::exceptions::PyValueError;
 #[cfg(feature = "extension-module")]
+use pyo3::intern;
+#[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
+#[cfg(feature = "extension-module")]
+use pyo3::types::{PyList, PyString};
 
 #[cfg(feature = "extension-module")]
 use crate::py_array::{ensure_array, read_f64_vec, read_i64_vec};
@@ -244,6 +248,17 @@ fn emit_pair_relations(
         out.push((id_a, "near", id_b, round2(dist_3d)));
     }
 
+    let offset = [abs_dx, abs_dy, abs_dz];
+    let contains = |outer: &[f64], inner: &[f64]| {
+        (0..3).all(|k| offset[k] <= outer[k] - inner[k])
+            && (0..3).any(|k| inner[k] < outer[k])
+    };
+    if contains(ext_b, ext_a) {
+        out.push((id_a, "inside", id_b, 0.0));
+    } else if contains(ext_a, ext_b) {
+        out.push((id_b, "inside", id_a, 0.0));
+    }
+
     if horizontal_overlap {
         let a_bottom = pos_a[2] - ext_a[2];
         let a_top = pos_a[2] + ext_a[2];
@@ -313,6 +328,7 @@ pub fn compute_spatial_relations_3d_core(
     let mut relations: Vec<SpatialRelationTuple> = Vec::with_capacity(n.min(256) * 4);
     let max_relation_dist = near_threshold * 3.0;
     let can_hash = use_hash
+        && extents[..n * 3].iter().all(|&e| e <= max_relation_dist)
         && cell_size > 0.0
         && cell_size.is_finite()
         && positions[..n * 3]
@@ -495,6 +511,187 @@ pub fn compute_spatial_relations_3d(
     .map_err(PyValueError::new_err)
 }
 
+#[cfg(feature = "extension-module")]
+#[pyclass(name = "SpatialRelation", module = "lingtu_vision_core")]
+#[derive(Clone, Debug)]
+pub struct PySpatialRelation {
+    #[pyo3(get, set)]
+    pub subject_id: i64,
+    rel_static: Option<&'static str>,
+    rel_owned: String,
+    #[pyo3(get, set)]
+    pub object_id: i64,
+    #[pyo3(get, set)]
+    pub distance: f64,
+}
+
+#[cfg(feature = "extension-module")]
+impl PySpatialRelation {
+    #[inline]
+    fn relation_str(&self) -> &str {
+        self.rel_static.unwrap_or(self.rel_owned.as_str())
+    }
+}
+
+#[cfg(feature = "extension-module")]
+#[pymethods]
+impl PySpatialRelation {
+    #[new]
+    #[pyo3(signature = (subject_id=-1, relation="", object_id=-1, distance=0.0))]
+    fn new(subject_id: i64, relation: &str, object_id: i64, distance: f64) -> Self {
+        let rel_static = match relation {
+            "" => Some(""),
+            "near" => Some("near"),
+            "inside" => Some("inside"),
+            "on" => Some("on"),
+            "above" => Some("above"),
+            "below" => Some("below"),
+            "left_of" => Some("left_of"),
+            "right_of" => Some("right_of"),
+            "in_front_of" => Some("in_front_of"),
+            "behind" => Some("behind"),
+            _ => None,
+        };
+        let rel_owned = if rel_static.is_some() {
+            String::new()
+        } else {
+            relation.to_owned()
+        };
+        Self {
+            subject_id,
+            rel_static,
+            rel_owned,
+            object_id,
+            distance,
+        }
+    }
+
+    #[getter]
+    fn relation<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        match self.rel_static {
+            Some("") => intern!(py, "").clone(),
+            Some("near") => intern!(py, "near").clone(),
+            Some("inside") => intern!(py, "inside").clone(),
+            Some("on") => intern!(py, "on").clone(),
+            Some("above") => intern!(py, "above").clone(),
+            Some("below") => intern!(py, "below").clone(),
+            Some("left_of") => intern!(py, "left_of").clone(),
+            Some("right_of") => intern!(py, "right_of").clone(),
+            Some("in_front_of") => intern!(py, "in_front_of").clone(),
+            Some("behind") => intern!(py, "behind").clone(),
+            Some(s) => PyString::new(py, s),
+            None => PyString::new(py, &self.rel_owned),
+        }
+    }
+
+    #[setter]
+    fn set_relation(&mut self, value: String) {
+        self.rel_static = None;
+        self.rel_owned = value;
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Ok(rhs) = other.extract::<PyRef<'_, PySpatialRelation>>() {
+            return Ok(self.subject_id == rhs.subject_id
+                && self.object_id == rhs.object_id
+                && self.distance == rhs.distance
+                && self.relation_str() == rhs.relation_str());
+        }
+        let Ok(sid) = other.getattr("subject_id").and_then(|v| v.extract::<i64>()) else {
+            return Ok(false);
+        };
+        let Ok(oid) = other.getattr("object_id").and_then(|v| v.extract::<i64>()) else {
+            return Ok(false);
+        };
+        let Ok(dist) = other.getattr("distance").and_then(|v| v.extract::<f64>()) else {
+            return Ok(false);
+        };
+        let Ok(rel) = other.getattr("relation").and_then(|v| v.extract::<String>()) else {
+            return Ok(false);
+        };
+        Ok(self.subject_id == sid
+            && self.object_id == oid
+            && self.distance == dist
+            && self.relation_str() == rel)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SpatialRelation(subject_id={}, relation='{}', object_id={}, distance={})",
+            self.subject_id,
+            self.relation_str(),
+            self.object_id,
+            self.distance
+        )
+    }
+
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (i64, String, i64, f64))> {
+        let cls = py.get_type::<Self>().into_any().unbind();
+        Ok((
+            cls,
+            (
+                self.subject_id,
+                self.relation_str().to_owned(),
+                self.object_id,
+                self.distance,
+            ),
+        ))
+    }
+}
+
+/// Build an eager Python `list[SpatialRelation]` directly in Rust without intermediate tuples.
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (object_ids, positions, extents, near_threshold=1.5, on_threshold=0.3, cell_size=2.5, hash_threshold=100, strategy="auto"))]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_spatial_relations_objects(
+    py: Python<'_>,
+    object_ids: &Bound<'_, PyAny>,
+    positions: &Bound<'_, PyAny>,
+    extents: &Bound<'_, PyAny>,
+    near_threshold: f64,
+    on_threshold: f64,
+    cell_size: f64,
+    hash_threshold: usize,
+    strategy: &str,
+) -> PyResult<Py<PyList>> {
+    let raw = compute_spatial_relations_3d(
+        py,
+        object_ids,
+        positions,
+        extents,
+        near_threshold,
+        on_threshold,
+        cell_size,
+        hash_threshold,
+        strategy,
+    )?;
+    let items: Vec<Py<PySpatialRelation>> = raw
+        .into_iter()
+        .map(|(subject_id, rel, object_id, distance)| {
+            Py::new(
+                py,
+                PySpatialRelation {
+                    subject_id,
+                    rel_static: Some(rel),
+                    rel_owned: String::new(),
+                    object_id,
+                    distance,
+                },
+            )
+        })
+        .collect::<PyResult<_>>()?;
+    Ok(PyList::new(py, items)?.unbind())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +705,18 @@ mod tests {
         let pts_3d = [0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 5.5];
         let labels_3d = dbscan_regions_3d_core(&pts_3d, 3, 3, 1.0, 1);
         assert_eq!(labels_3d, vec![0, 1, 1]);
+    }
+
+    #[test]
+    fn contained_boxes() {
+        let ids = [9, 4, 7];
+        let pos = [0.,0.,0., 7.,0.,0., 0.,0.,0.];
+        let ext = [8.,8.,8., 1.,1.,1., 8.,8.,8.];
+        let relations = compute_spatial_relations_3d_core(
+            &ids, &pos, &ext, 1.5, 0.3, 1., 2, "hash",
+        ).unwrap();
+        let inside: Vec<_> = relations.into_iter().filter(|r| r.1 == "inside").collect();
+        assert_eq!(inside, [(4,"inside",9,0.), (4,"inside",7,0.)]);
     }
 
     #[test]

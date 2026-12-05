@@ -32,9 +32,10 @@ import numpy as np
 
 from memory.spatial.room_inferencer import RoomInferencer
 from runtime.config import get_config
+from runtime.msgs.scene import BELIEF_SIGMA_BASE, BELIEF_SIGMA_DEPTH_COEFF
 from runtime.tf.frames import map_frame_id
 
-from .projection import Detection3D
+from .projection import Detection3D, box_half_extent
 from .scene_graph_builder import SceneGraphBuilder
 from .tracker_knowledge import TrackerKnowledgeEnrichment
 from .tracker_queries import InstanceTrackerQueries
@@ -356,6 +357,9 @@ class InstanceTracker(BeliefPropagationMixin):
                         features=det.features.copy() if det.features.size > 0 else np.array([]),
                         points=init_points,
                     )
+                    extent = box_half_extent(det, intrinsics_fx)
+                    if extent is not None:
+                        obj.extent = extent
                     self._knowledge.enrich_from_kg(obj)
                     self._objects[self._next_id] = obj
                     claimed_object_ids.add(obj.object_id)
@@ -514,6 +518,9 @@ class InstanceTracker(BeliefPropagationMixin):
         )
         cand_radius = max(self.CANDIDATE_RADIUS, eff_merge_dist)
 
+        if not det_has_points and not det.features.size:
+            return self._match_label_box(det, self._objects.values(), excluded_object_ids, eff_merge_dist)
+
         # 空间预过滤: 只考虑 CANDIDATE_RADIUS 内的候选 (USS-Nav 用 ikd-tree 2m 半径)
         candidates = []
         for obj in self._objects.values():
@@ -575,17 +582,41 @@ class InstanceTracker(BeliefPropagationMixin):
                 return best_geo_match
 
         # ── Fallback: 同类别 + 空间距离 (无点云时的降级路径) ──
-        best_fallback: TrackedObject | None = None
-        best_dist = eff_merge_dist
+        return self._match_label_box(det, (obj for obj, _ in candidates), excluded_object_ids, eff_merge_dist)
 
-        for obj, dist in candidates:
-            if obj.label.lower() != det.label.lower():
-                continue
-            if dist < best_dist:
-                best_dist = dist
-                best_fallback = obj
-
-        return best_fallback
+    def _match_label_box(self, det, tracks, excluded, radius):
+        label = det.label.lower()
+        half = box_half_extent(det, getattr(det, "_intrinsics_fx", 0.0))
+        if _match_box_objects is not None:
+            obs_var = (BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * det.depth) ** 2
+            return _match_box_objects(
+                det.position,
+                half,
+                obs_var,
+                tracks,
+                label,
+                excluded,
+                radius,
+                self.iou_threshold,
+            )
+        eligible = [obj for obj in tracks if obj.object_id not in excluded and obj.label.lower() == label]
+        if not eligible:
+            return None
+        if half is None:
+            best = None
+            for obj in eligible:
+                dist = float(np.linalg.norm(obj.position - det.position))
+                if dist < radius:
+                    best, radius = obj, dist
+            return best
+        rows = np.column_stack((
+            [obj.position for obj in eligible],
+            [obj.extent for obj in eligible],
+            [obj.position_variance for obj in eligible],
+        ))
+        obs_var = (BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * det.depth) ** 2
+        index = _match_box_3d(det.position, half, obs_var, rows, radius, self.iou_threshold)
+        return None if index is None else eligible[index]
 
     # ════════════════════════════════════════════════════════════
     #  Stage 1a: Hungarian global-optimal matching (gated)
@@ -1241,7 +1272,29 @@ def _match_detections_3d(
     return [(int(i), int(j)) for i, j in zip(row_ind, col_ind) if cost[i, j] < INVALID]
 
 
+def _py_match_box_3d(center, half, obs_var, tracks, radius, min_iou):
+    """Rank overlapping same-label candidates using the tracker's isotropic variance."""
+    half = np.asarray(half)
+    delta = np.abs(tracks[:, :3] - center)
+    d2 = np.sum(delta * delta, axis=1)
+    valid = np.sqrt(d2) < radius
+    if not np.any(valid):
+        return None
+    extent = tracks[:, 3:6]
+    sides = np.maximum(0, np.minimum(half + extent - delta, 2 * np.minimum(half, extent)))
+    intersection = sides.prod(axis=1)
+    union = 8 * (half.prod() + extent.prod(axis=1)) - intersection
+    overlaps = valid & (intersection > 0) & (intersection >= min_iou * union)
+    if np.any(overlaps):
+        error = d2 / (obs_var + tracks[:, 6])
+        return int(np.argmin(np.where(overlaps, error, np.inf)))
+    return int(np.argmin(np.where(valid, d2, np.inf)))
+
+
 from kernels.perception.vision_core.loader import load_vision_fn
+
+_match_box_3d = load_vision_fn("match_box_3d", _py_match_box_3d)
+_match_box_objects = load_vision_fn("match_box_objects", None)
 
 _py_geometric_similarity = _geometric_similarity_kernel
 _py_match_detections_3d = _match_detections_3d
