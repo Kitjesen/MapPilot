@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -159,12 +160,15 @@ class LLMModule(Module, layer=4):
 
         # Resolve defaults per backend
         defaults = {
+            "doso_gateway": {"model": "nav_plan", "api_key_env": ""},
             "moonshot": {"api_key_env": "MOONSHOT_API_KEY"},
             "openai": {"model": "gpt-4o-mini", "api_key_env": "OPENAI_API_KEY"},
             "claude": {"model": "claude-3-5-sonnet-20241022", "api_key_env": "ANTHROPIC_API_KEY"},
             "qwen": {"model": "qwen-turbo", "api_key_env": "DASHSCOPE_API_KEY"},
             "mock": {"model": "mock", "api_key_env": ""},
         }
+        if backend == "auto" and os.environ.get("DOSO_VOICE_GATEWAY_URL", "").strip():
+            backend = "doso_gateway"
         canonical = resolve_llm_backend(backend)
         d = defaults.get(backend, defaults.get(canonical, {}))
 
