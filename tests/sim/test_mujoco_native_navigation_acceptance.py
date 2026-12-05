@@ -4053,11 +4053,15 @@ def test_industrial_park_navigation_matches_global_and_local_clearance_contracts
     navd_core = (
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
     ).read_text(encoding="utf-8")
-    assert "cylinder_radius_m: cfg.collision_cylinder_radius_m" in navd_core
-    assert "cylinder_offset_m: cfg.collision_cylinder_offset_m" in navd_core
-    assert "evaluate_final_safety_with_grid(" in navd_core
+    navd_scene = (
+        ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd" / "scene.rs"
+    ).read_text(encoding="utf-8")
+    assert "cylinder_radius_m: cfg.collision_cylinder_radius_m" in navd_scene
+    assert "cylinder_offset_m: cfg.collision_cylinder_offset_m" in navd_scene
+    assert "evaluate_final_safety_with_grid(" in navd_scene
     assert "build_final_eval_input(" in navd_bin
     assert "footprintPadding" not in navd_core
+    assert "footprintPadding" not in navd_scene
 
 
 def test_video_capture_uses_live_telemetry_rate_instead_of_encoder_fps():
@@ -6366,15 +6370,15 @@ def test_evidence_treats_small_future_tf_age_as_fresh(tmp_path):
 
 
 def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only():
-    client = (ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "client.rs").read_text(
+    client = (ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "client.rs").read_text(
         encoding="utf-8"
     )
     navd_bin = (
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
     ).read_text(encoding="utf-8")
-    executor = (ROOT / "src" / "nav" / "cpp" / "navigation" / "executor.cpp").read_text(
-        encoding="utf-8"
-    )
+    autonomy_step = (
+        ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd" / "autonomy_step.rs"
+    ).read_text(encoding="utf-8")
 
     send_start = client.index("pub fn send_nav_command(")
     send_end = client.index("pub fn send_goal(", send_start)
@@ -6390,13 +6394,17 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     assert "local_path_pub.publish(&build_path_msg(" in navd_bin
     assert "drainLocalPath" not in navd_bin
     assert "topics::LOCAL_PATH" in navd_bin
+    assert "declare_typed_subscriber::<msg::Path>" not in navd_bin
 
-    route_tick_start = executor.index("ExecutionOutput Executor::tickRoute(")
-    route_tick_end = executor.index("ExecutionOutput Executor::tickRecovery(", route_tick_start)
-    route_tick = executor[route_tick_start:route_tick_end]
-    planner_index = route_tick.index("local_planner_.plan(")
-    follower_index = route_tick.index("follower_.follow(plan,", planner_index)
-    assert planner_index < follower_index
+    # Pure-Rust autonomy computes local control in-process and only publishes
+    # local_path as telemetry before feeding raw_cmd into final safety.
+    mppi_step_index = autonomy_step.index("mppi_local.step(")
+    local_path_pub_index = autonomy_step.index("local_path_pub", mppi_step_index)
+    assert mppi_step_index < local_path_pub_index
+    autonomy_call_index = navd_bin.index("self.step_autonomy_motion(")
+    eval_input_index = navd_bin.index("build_final_eval_input(", autonomy_call_index)
+    eval_safety_index = navd_bin.index("self.scene.evaluate_safety(", eval_input_index)
+    assert autonomy_call_index < eval_input_index < eval_safety_index
 
 def test_policy_cpu_threads_are_bounded_and_reported(monkeypatch):
     state = {"cpu": 8, "interop": 8}

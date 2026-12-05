@@ -26,7 +26,7 @@ from diagnostics.runtime_contract import (
     topic_formats,
 )
 from message.topics import TOPICS
-from runtime.adapters.topics import ADAPTER_TOPIC_ALIASES, adapter_remappings
+from runtime.adapters.topics import ADAPTER_TOPIC_ALIASES, adapter_aliases
 from runtime.tf.frames import (
     FRAMES,
     REAL_RUNTIME_REQUIRED_TOPIC_FRAME_IDS,
@@ -366,11 +366,12 @@ def test_native_motion_driver_uses_the_body_frame_contract():
 
 def test_adapter_aliases_use_runtime_contract_topics():
     assert not (REPO_ROOT / "src/localization/native_factories.py").exists()
-    assert adapter_remappings("ltlio")["/cloud_registered"] == TOPICS.registered_cloud
-    assert adapter_remappings("ltlio")["/cloud_map"] == TOPICS.map_cloud
-    assert adapter_remappings("ltlio")["/Odometry"] == TOPICS.odometry
+    ltlio = {alias.source: alias.target for alias in adapter_aliases("ltlio")}
+    assert ltlio["/cloud_registered"] == TOPICS.registered_cloud
+    assert ltlio["/cloud_map"] == TOPICS.map_cloud
+    assert ltlio["/Odometry"] == TOPICS.odometry
     assert "localizer" not in ADAPTER_TOPIC_ALIASES
-    assert ADAPTER_TOPIC_ALIASES["tare"][0].target == TOPICS.map_cloud
+    assert "tare" not in ADAPTER_TOPIC_ALIASES
 
 
 def test_slam_runtime_defaults_keep_genz_frame_contract_available():

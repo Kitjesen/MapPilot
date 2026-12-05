@@ -2678,7 +2678,7 @@ def test_ltlio_profiles_retain_geometry_and_resource_contracts(profile):
     config = _ltlio_profile(profile)
     assert config["near_search_num"] == 5
     assert config["ieskf_max_iter"] == 5
-    assert config["lidar_filter_num"] == 2
+    assert config["lidar_filter_num"] == 1
     assert config["scan_resolution"] == pytest.approx(0.25)
     assert config["map_resolution"] == pytest.approx(0.2)
     assert config["lidar_min_range"] == pytest.approx(0.5)

@@ -14,7 +14,7 @@ the interfaces in `sim/runtime/`; protocol conversion belongs in
 | --- | --- |
 | `core/` | Engine abstractions: `SimEngine` (ABC), `SimWorld`, `WorldConfig`, `RobotConfig`, sensor configs (`CameraConfig`, `LidarConfig`, `IMUConfig`), and data types (`RobotState`, `CameraData`, `VelocityCommand`). |
 | `mujoco/` | MuJoCo engine implementation: `MuJoCoEngine` (physics stepping, ONNX policy to joint control), `MuJoCoCamera`, `MuJoCoLidar`, `HistoryPolicy`. |
-| `worlds/` | `WorldRegistry` scene XML lookup, alias registration, empty-world fallback. |
+| `worlds/` | Direct-engine MJCF scene XMLs used by MuJoCo development harnesses. |
 
 ## Usage
 
@@ -25,7 +25,6 @@ import sys; sys.path.insert(0, "src")
 
 from sim.compat.engine.core import SimEngine, WorldConfig, RobotConfig
 from sim.compat.engine.mujoco import MuJoCoEngine
-from sim.compat.engine.worlds import WorldRegistry
 ```
 
 ### Full navigation smoke
@@ -67,24 +66,11 @@ code does not own MuJoCo physics or LiDAR ray-casting internals.
 
 ## Bridge Architecture
 
-Simulation output can enter LingTu through two families of adapters:
-
-- native-DDS adapters used by the current real-equivalent MuJoCo gates;
-- ROS/GZ compatibility bridges used by legacy or delivery-demo gates.
-
-Native-DDS acceptance uses `sim/scripts/mujoco/native_dds_sensors.py`,
-`native_navigation_acceptance.py`, and related manifest-driven C++ processes.
+Simulation output enters LingTu through native-DDS adapters used by the
+current real-equivalent MuJoCo gates (`sim/scripts/mujoco/native_dds_sensors.py`,
+`native_navigation_acceptance.py`, and related manifest-driven processes).
 Those paths publish LingTu-owned DDS types and must stay disconnected from
 physical hardware command subscribers.
-
-Compatibility bridges convert simulation engine output into ROS/GZ topics
-for gates that explicitly require them:
-
-| Bridge | Backend | Topics |
-| --- | --- | --- |
-| `GazeboBridgeConfig` | Gazebo/GZ | Topic name mapping for `ros_gz_bridge` |
-| `GazeboRuntimeAdapter` | Gazebo ROS | `/lingtu/gazebo/raw/*` to `/nav/*` normalization |
-| `GazeboCmdVelAdapter` | Gazebo | `TwistStamped` to `Twist` conversion for Gazebo diff-drive |
 
 ## Entrypoints
 

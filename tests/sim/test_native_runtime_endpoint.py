@@ -3,7 +3,6 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
 import socket
 import struct
 import time
@@ -29,7 +28,6 @@ from sim.scripts.mujoco.native_runtime_endpoint import (
 _PRODUCT_SESSION_ID = "a" * 32
 _SECRET = bytes.fromhex("b" * 64)
 _NONCE = _SECRET.hex()
-_CASE_TMP_ROOT = Path("pytest_native_runtime_endpoint_cases").resolve()
 
 
 def _stored_secret(secret: bytes) -> bytes:
@@ -106,15 +104,8 @@ def _write_readiness(
 
 
 @pytest.fixture
-def case_tmp_path(request: pytest.FixtureRequest) -> Iterator[Path]:
-    path = (_CASE_TMP_ROOT / request.node.name).resolve()
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True)
-    try:
-        yield path
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
+def case_tmp_path(tmp_path: Path) -> Path:
+    return tmp_path.resolve()
 
 
 def test_world_readable_readiness_contains_no_plaintext_secret(

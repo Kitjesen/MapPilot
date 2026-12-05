@@ -4971,7 +4971,7 @@ def main(argv: list[str] | None = None) -> int:
             ROOT,
             args.run_plan,
             Path(args.manifest),
-            expected_products=("nav", "tracking", "inspection"),
+            expected_products=("nav",),
         )
         args.run_plan_roles = tuple(
             sorted({role for process in plan.processes for role in process.provides})

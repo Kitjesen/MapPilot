@@ -440,8 +440,6 @@ def test_mujoco_backend_catalogs_all_products_without_legacy_flat_acceptance() -
         "teleop_avoid",
         "map",
         "nav",
-        "tracking",
-        "inspection",
         "explore",
     ]
     assert "acceptance" not in backend
