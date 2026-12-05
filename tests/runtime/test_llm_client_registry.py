@@ -13,10 +13,13 @@ from runtime.registry import list_plugins, register, restore, snapshot
 
 
 def test_llm_client_registry_names_and_aliases_are_visible():
-    assert {"openai", "claude", "qwen", "moonshot", "mock"} <= set(list_plugins("llm_client"))
+    assert {"doso_gateway", "openai", "claude", "qwen", "moonshot", "mock"} <= set(list_plugins("llm_client"))
     assert resolve_llm_backend("kimi") == "moonshot"
     assert resolve_llm_backend("offline") == "mock"
+    assert resolve_llm_backend("doso") == "doso_gateway"
+    assert resolve_llm_backend("doso-gateway") == "doso_gateway"
     assert "kimi" in available_llm_backends()
+    assert "doso_gateway" in available_llm_backends()
 
 
 def test_create_llm_client_uses_registered_provider():

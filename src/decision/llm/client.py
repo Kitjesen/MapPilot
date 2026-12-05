@@ -37,7 +37,7 @@ class LLMClientBase(ABC):
     def __init__(self, config: LLMConfig):
         self.config = config
         self._api_key = os.environ.get(config.api_key_env, "")
-        if not self._api_key and resolve_llm_backend(config.backend) != "acp":
+        if not self._api_key and resolve_llm_backend(config.backend) not in {"acp", "doso_gateway"}:
             logger.warning(
                 "API key not found in env var '%s'. Set it before making LLM calls.",
                 config.api_key_env,
@@ -718,6 +718,10 @@ _BACKEND_ALIASES = {
     "acp": "acp",
     "t3": "acp",
     "t3code": "acp",
+    "doso_gateway": "doso_gateway",
+    "doso-gateway": "doso_gateway",
+    "doso": "doso_gateway",
+    "gateway": "doso_gateway",
 }
 
 
@@ -763,6 +767,15 @@ class _AcpClientProvider:
         from decision.llm.acp import AcpClient
 
         return AcpClient(config)
+
+
+@register("llm_client", "doso_gateway", description="Unified DOSO cloud AI gateway client (zero on-robot vendor keys)")
+class _DosoGatewayClientProvider:
+    @staticmethod
+    def create(config: LLMConfig) -> LLMClientBase:
+        from decision.llm.doso_gateway import DosoGatewayClient
+
+        return DosoGatewayClient(config)
 
 
 def resolve_llm_backend(name: str) -> str:
