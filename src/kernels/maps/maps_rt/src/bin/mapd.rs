@@ -68,6 +68,7 @@ struct Options {
     cloud_hz: f64,
     map_hz: f64,
     scene_hz: f64,
+    snapshot_timeout_s: u64,
     query_enabled: bool,
     engine_cfg: LiveEngineConfig,
 }
@@ -114,6 +115,14 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let snapshot_timeout_raw: u64 = env_or("LINGTU_MAPD_SNAPSHOT_TIMEOUT_S", "300")
+        .parse()
+        .map_err(|_| "LINGTU_MAPD_SNAPSHOT_TIMEOUT_S is invalid".to_owned())?;
+    let snapshot_timeout_s = if snapshot_timeout_raw == 0 {
+        0
+    } else {
+        snapshot_timeout_raw.max(5)
+    };
     let mut opts = Options {
         domain_id,
         map_root: resolve_map_root(),
@@ -125,6 +134,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
         cloud_hz: 10.0,
         map_hz: 2.0,
         scene_hz: 1.0,
+        snapshot_timeout_s,
         query_enabled: true,
         engine_cfg: LiveEngineConfig::default(),
     };
@@ -152,6 +162,7 @@ mapd [options]
   --map-hz HZ          accumulated/occupancy/elevation/esdf rate (default: 2.0)
   --scene-hz HZ        coherent /maps/scene publish rate (default: 1.0)
   --max-range M        occupancy ray max range in meters (default: 12.0)
+  --snapshot-timeout-s S snapshot capture timeout seconds (default: 300; 0 disables)
   --disable-query      disable rt/maps/query Zenoh Queryable"
                 );
                 return Ok(None);
@@ -227,6 +238,12 @@ mapd [options]
                 let _: u64 = next(&mut i)?
                     .parse()
                     .map_err(|_| format!("{a} is invalid"))?;
+            }
+            "--snapshot-timeout-s" => {
+                let v: u64 = next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--snapshot-timeout-s is invalid".to_owned())?;
+                opts.snapshot_timeout_s = if v == 0 { 0 } else { v.max(5) };
             }
             "--disable-query" => opts.query_enabled = false,
             "--query-socket"
@@ -398,6 +415,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             product: opts.product.clone(),
             product_session_id: opts.product_session_id.clone(),
             save_patches: true,
+            snapshot_timeout_ms: opts.snapshot_timeout_s.saturating_mul(1000),
         },
     )));
     let service = Arc::new(MapsService::new(store));
@@ -569,10 +587,15 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         let mut pending_commits = Vec::new();
         {
             let mut sc = save_coord.lock().unwrap_or_else(|e| e.into_inner());
+            sc.expire_timed_out_snapshots();
             for req in sc.drain_outbound_requests() {
                 write_attempts += 1;
-                if snap_req_pub.publish(&req).is_err() {
+                if let Err(err) = snap_req_pub.publish(&req) {
                     write_failures += 1;
+                    sc.fail_outbound_request(
+                        &req.request_id,
+                        &format!("failed to publish SLAM snapshot request: {err}"),
+                    );
                 }
             }
             pending_commits.extend(sc.drain_pending_commits());

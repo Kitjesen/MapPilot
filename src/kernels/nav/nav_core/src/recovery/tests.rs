@@ -164,6 +164,94 @@ fn gate_escalation() {
     assert_eq!(gate.step(&inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
 }
 
+// A bystander pedestrian 3 m off to the side must not reset static blockage escalation,
+// while a pedestrian intersecting the upcoming corridor still pauses escalation.
+#[test]
+fn bystander_pred_keeps_static_timer() {
+    let (sx, sy, sz, res) = (80, 80, 20, 0.05);
+    let bytes = ((sx * sy * sz) as usize + 7) / 8;
+    let inf = vec![0u8; bytes];
+    let meas = vec![0u8; bytes];
+    let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+    let route = [0.0, 0.0, 0.5, 3.0, 0.0, 0.5];
+
+    let g_side = make_grid_with_predictions(
+        &inf,
+        &meas,
+        sx,
+        sy,
+        sz,
+        res,
+        [0.0, 0.0, 0.5],
+        0.0,
+        vec![LtScanPrediction {
+            start_x: 1.0,
+            start_y: 3.0,
+            end_x: 2.0,
+            end_y: 3.0,
+            radius: 0.40,
+            min_z: 0.0,
+            max_z: 1.8,
+        }],
+    );
+    let view_side = g_side.view(bits);
+    let mut gate = BlockageGate::default();
+    let mut inp = LtNavBlockageGateInput {
+        timestamp_s: 1.0,
+        local_block_replan_timeout_s: 1.0,
+        recovery_check_step: 0.25,
+        heading_error_threshold: 0.5,
+        robot_pos: [0.0, 0.0, 0.5],
+        plan_status: LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP,
+        local_plan_failed: 1,
+        near_field_stop: 1,
+        stair_ordinary: 1,
+        prediction_count: 1,
+        ..LtNavBlockageGateInput::default()
+    };
+    assert_eq!(
+        gate.step(&inp, Some(&view_side), Some(&view_side), &route).action,
+        LT_BLOCKAGE_ACTION_CONTINUE
+    );
+    inp.timestamp_s = 2.2;
+    assert_eq!(
+        gate.step(&inp, Some(&view_side), Some(&view_side), &route).action,
+        LT_BLOCKAGE_ACTION_REPLAN_STUCK
+    );
+
+    // Pedestrian directly in the doorway corridor must pause escalation.
+    let g_block = make_grid_with_predictions(
+        &inf,
+        &meas,
+        sx,
+        sy,
+        sz,
+        res,
+        [0.0, 0.0, 0.5],
+        0.0,
+        vec![LtScanPrediction {
+            start_x: 1.0,
+            start_y: 0.0,
+            end_x: 1.0,
+            end_y: 0.4,
+            radius: 0.45,
+            min_z: 0.0,
+            max_z: 1.8,
+        }],
+    );
+    let view_block = g_block.view(bits);
+    inp.timestamp_s = 3.0;
+    assert_eq!(
+        gate.step(&inp, Some(&view_block), Some(&view_block), &route).action,
+        LT_BLOCKAGE_ACTION_CONTINUE
+    );
+    inp.timestamp_s = 5.0;
+    assert_eq!(
+        gate.step(&inp, Some(&view_block), Some(&view_block), &route).action,
+        LT_BLOCKAGE_ACTION_CONTINUE
+    );
+}
+
 // Transient narrow-corridor occlusion dwells briefly before failing and resumes escape once clear.
 #[test]
 fn surrounded_dwell_recovery() {
@@ -894,4 +982,102 @@ fn stair_blockage_escalates_instead_of_deadlocking() {
     assert_eq!(gate.step(&inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
     inp.timestamp_s = 2.6;
     assert_eq!(gate.step(&inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+}
+
+// Distant bystanders must not pause blockage timers; segment projection must catch mid-segment pedestrians.
+#[test]
+fn corridor_dynamic_vs_bystander() {
+    let dims = (120, 120, 20, 0.05);
+    let bytes = ((dims.0 * dims.1 * dims.2) as usize + 7) / 8;
+    let inf = vec![0u8; bytes];
+    let meas = vec![0u8; bytes];
+    let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+    // (a) Bystander 2.0 m off to the side must not pause static escalation or turn-blocked timer.
+    let bystander = [LtScanPrediction {
+        start_x: 1.0,
+        start_y: 2.0,
+        end_x: 1.5,
+        end_y: 2.0,
+        radius: 0.30,
+        min_z: 0.0,
+        max_z: 1.2,
+    }];
+    let g_side = make_grid_with_predictions(
+        &inf, &meas, dims.0, dims.1, dims.2, dims.3, [0.0, 0.0, 0.5], 0.0, bystander.to_vec(),
+    );
+    let route_short = [0.0, 0.0, 0.5, 3.0, 0.0, 0.5];
+    let mut gate = BlockageGate::default();
+    let mut inp = LtNavBlockageGateInput {
+        timestamp_s: 1.0,
+        local_block_replan_timeout_s: 0.4,
+        plan_status: LT_LOCAL_PLAN_STATUS_BLOCKED,
+        plan_ready: 0,
+        local_plan_failed: 1,
+        stair_ordinary: 1,
+        prediction_count: 1,
+        robot_pos: [0.0, 0.0, 0.5],
+        ..LtNavBlockageGateInput::default()
+    };
+    assert_eq!(gate.step(&inp, None, Some(&g_side.view(bits)), &route_short).action, LT_BLOCKAGE_ACTION_CONTINUE);
+    inp.timestamp_s = 1.5;
+    assert_eq!(gate.step(&inp, None, Some(&g_side.view(bits)), &route_short).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+
+    let mut turn_gate = BlockageGate::default();
+    let mut turn_inp = LtNavBlockageGateInput {
+        timestamp_s: 1.0,
+        local_block_replan_timeout_s: 0.4,
+        plan_status: LT_LOCAL_PLAN_STATUS_READY,
+        plan_ready: 1,
+        stair_ordinary: 1,
+        execution_frozen: 1,
+        cmd_wz: 0.8,
+        prediction_count: 1,
+        robot_pos: [0.0, 0.0, 0.5],
+        ..LtNavBlockageGateInput::default()
+    };
+    assert_eq!(
+        turn_gate.step_turn_blocked_with_grid(&turn_inp, Some(&g_side.view(bits)), &route_short).action,
+        LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP
+    );
+    turn_inp.timestamp_s = 1.5;
+    assert_eq!(
+        turn_gate.step_turn_blocked_with_grid(&turn_inp, Some(&g_side.view(bits)), &route_short).action,
+        LT_BLOCKAGE_ACTION_REPLAN_STUCK
+    );
+
+    // (b) 2-point route [-2..4] with robot at x = 2.0 (closer to end vertex) and pedestrian ahead
+    // at x = 2.8 must pause escalation via segment projection instead of skipping the final leg.
+    let ahead_ped = [LtScanPrediction {
+        start_x: 2.8,
+        start_y: 0.0,
+        end_x: 2.5,
+        end_y: 0.0,
+        radius: 0.35,
+        min_z: 0.0,
+        max_z: 1.2,
+    }];
+    let g_ahead = make_grid_with_predictions(
+        &inf, &meas, dims.0, dims.1, dims.2, dims.3, [2.0, 0.0, 0.5], 0.0, ahead_ped.to_vec(),
+    );
+    let route_two_pt = [-2.0, 0.0, 0.5, 4.0, 0.0, 0.5];
+    let mut gate2 = BlockageGate::default();
+    let mut inp2 = LtNavBlockageGateInput {
+        timestamp_s: 1.0,
+        local_block_replan_timeout_s: 0.4,
+        plan_status: LT_LOCAL_PLAN_STATUS_BLOCKED,
+        plan_ready: 0,
+        local_plan_failed: 1,
+        stair_ordinary: 1,
+        prediction_count: 1,
+        robot_pos: [2.0, 0.0, 0.5],
+        ..LtNavBlockageGateInput::default()
+    };
+    assert_eq!(gate2.step(&inp2, None, Some(&g_ahead.view(bits)), &route_two_pt).action, LT_BLOCKAGE_ACTION_CONTINUE);
+    inp2.timestamp_s = 2.0;
+    assert_eq!(
+        gate2.step(&inp2, None, Some(&g_ahead.view(bits)), &route_two_pt).action,
+        LT_BLOCKAGE_ACTION_CONTINUE,
+        "pedestrian on remaining 2 m of 2-point route must pause static escalation"
+    );
 }

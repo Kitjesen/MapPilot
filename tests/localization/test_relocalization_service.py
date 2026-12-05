@@ -54,6 +54,7 @@ def _capture_native_call(monkeypatch, result: str):
         calls.append((args, kwargs))
         return subprocess.CompletedProcess(args, 0, stdout=result, stderr="")
 
+    monkeypatch.delenv("LINGTU_NAV_CLIENT_LIB", raising=False)
     monkeypatch.setattr(
         "localization.adapters.relocalization.subprocess.run",
         fake_run,
@@ -165,6 +166,7 @@ def test_native_global_status_uses_typed_control_binary(monkeypatch, tmp_path) -
 
 
 def test_dds_deadline_reports_unknown_outcome_not_algorithm_rejection(monkeypatch, tmp_path):
+    monkeypatch.delenv("LINGTU_NAV_CLIENT_LIB", raising=False)
     monkeypatch.setenv("LINGTU_SLAM_CONTROL", str(tmp_path / "slamctl"))
     monkeypatch.setattr(
         "localization.adapters.relocalization.subprocess.run",
@@ -199,3 +201,158 @@ def test_native_track_against_map_uses_current_tracking_state(monkeypatch, tmp_p
         "6",
     ]
     assert kwargs["timeout"] == 11.0
+
+
+# Native nav_client handles all four relocalization commands with zero subprocesses.
+def test_native_client_dispatch(monkeypatch) -> None:
+    calls: list[tuple[str, tuple[float, ...] | None, int]] = []
+
+    class FakeClient:
+        def slam_command(
+            self,
+            action: str,
+            *,
+            map_path: str = "",
+            initial_pose: tuple[float, ...] | None = None,
+            timeout_ms: int = 20000,
+            request_id: str = "",
+        ) -> dict[str, object]:
+            calls.append((action, initial_pose, timeout_ms))
+            return {
+                "success": True,
+                "map_loaded": True,
+                "action": action,
+                "message": f"ok:{action}",
+                "quality": 0.85,
+            }
+
+    def forbid_subprocess(*_args, **_kwargs):
+        raise AssertionError("subprocess.run must not be invoked when nav_client is available")
+
+    monkeypatch.setenv("LINGTU_SLAM_CONTROL", "/should/not/run/slamctl")
+    monkeypatch.setattr("localization.adapters.relocalization.subprocess.run", forbid_subprocess)
+    service = NativeSlamRelocalizationService(nav_client=FakeClient())
+
+    assert service.available() is True
+    seeded = service.relocalize_saved_map("factory", 1.0, 2.0, 0.3, z=0.45, timeout_s=12.0)
+    global_res = service.trigger_global_relocalize(timeout_s=9.0)
+    status_res = service.query_global_relocalize_status(timeout_s=4.0)
+    track_res = service.track_against_map(timeout_s=6.0)
+
+    assert seeded.success and seeded.quality == 0.85 and seeded.message == "ok:relocalize"
+    assert global_res.success and global_res.message == "ok:global_relocalize"
+    assert status_res.success and status_res.message == "ok:query_status"
+    assert track_res.success and track_res.message == "ok:track_against_map"
+    assert calls == [
+        ("relocalize", (1.0, 2.0, 0.45, 0.3), 12000),
+        ("global_relocalize", None, 9000),
+        ("query_status", None, 4000),
+        ("track_against_map", None, 6000),
+    ]
+
+
+# Native client timeout error maps to timed_out=True without marking algorithm failure.
+def test_native_client_timeout(monkeypatch) -> None:
+    from nav.adapters.native.abi import NativeCommandClientError
+
+    class TimeoutClient:
+        def slam_command(self, *_args, **_kwargs):
+            raise NativeCommandClientError("slam command timed out (request_id=slam-1)")
+
+    monkeypatch.setattr(
+        "localization.adapters.relocalization._native_slam_client",
+        lambda _client=None: TimeoutClient(),
+    )
+    result = NativeSlamRelocalizationService().trigger_global_relocalize(timeout_s=5.0)
+
+    assert result.success is False
+    assert result.timed_out is True
+    assert "结果尚未确认" in result.message
+
+
+# Without nav_client or explicit LINGTU_SLAM_CONTROL, availability stays False without PATH scan.
+def test_no_implicit_slamctl_fallback(monkeypatch) -> None:
+    monkeypatch.delenv("LINGTU_NAV_CLIENT_LIB", raising=False)
+    monkeypatch.delenv("LINGTU_SLAM_CONTROL", raising=False)
+    monkeypatch.setattr(
+        "localization.slam_control.slam_control_binary",
+        lambda: "/usr/bin/slamctl",
+    )
+
+    service = NativeSlamRelocalizationService()
+    assert service.available() is False
+    result = service.trigger_global_relocalize()
+    assert result.success is False
+    assert "LINGTU_NAV_CLIENT_LIB" in result.message
+
+
+# NativeSlamRelocalizationService dispatches through NativeCommandSession's C ABI symbol.
+def test_native_abi_dispatch(monkeypatch) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    from nav.adapters.native.abi import (
+        NATIVE_COMMAND_ABI_VERSION,
+        NativeCommandSession,
+        _NativeSlamCommandResponse,
+    )
+
+    recorded: list[tuple[bytes, int, float, float, float, float, int]] = []
+
+    def abi_version() -> int:
+        return NATIVE_COMMAND_ABI_VERSION
+
+    def create(_domain_id: int) -> int:
+        return 101
+
+    def destroy(_handle: int) -> None:
+        return None
+
+    def last_error(_handle: int) -> bytes:
+        return b""
+
+    def slam_command(
+        _handle: int,
+        action: bytes,
+        _map_path: bytes,
+        has_pose: int,
+        x: float,
+        y: float,
+        z: float,
+        yaw: float,
+        timeout_ms: int,
+        _request_id: bytes,
+        response_ptr: object,
+    ) -> int:
+        recorded.append((action, has_pose, x, y, z, yaw, timeout_ms))
+        resp = ctypes.cast(response_ptr, ctypes.POINTER(_NativeSlamCommandResponse)).contents
+        resp.success = 1
+        resp.map_loaded = 1
+        resp.action = action
+        resp.message = b"aligned"
+        resp.quality = 0.92
+        return 0
+
+    fake_library = SimpleNamespace(
+        lingtu_nav_client_abi_version=abi_version,
+        lingtu_nav_client_create=create,
+        lingtu_nav_client_destroy=destroy,
+        lingtu_nav_client_last_error=last_error,
+        lingtu_nav_client_slam_command=slam_command,
+    )
+    session = NativeCommandSession("fake_nav_client.so", library=fake_library)
+    try:
+        monkeypatch.setattr(
+            "localization.adapters.relocalization._native_slam_client",
+            lambda _client=None: session,
+        )
+        result = NativeSlamRelocalizationService().relocalize_saved_map(
+            "factory", 1.5, -2.0, 0.75, z=0.25, timeout_s=8.0
+        )
+    finally:
+        session.close()
+
+    assert result.success is True
+    assert result.message == "aligned"
+    assert result.quality == 0.92
+    assert recorded == [(b"relocalize", 1, 1.5, -2.0, 0.25, 0.75, 8000)]

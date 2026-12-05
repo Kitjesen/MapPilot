@@ -804,22 +804,31 @@ impl LtlioFrontend {
         }
 
         // Downsample selected points into mapping and estimation subsets.
-        let mut mapping_pts = vec![LtSlamPoint::default(); selected.len()];
+        let scale_aware = self.cfg.scale_aware_sampling_enabled;
+        let mut mapping_buffer = if scale_aware {
+            vec![LtSlamPoint::default(); selected.len()]
+        } else {
+            Vec::new()
+        };
         let mut est_pts = vec![LtSlamPoint::default(); selected.len()];
-        let (sampling_leaf_size_m, sampling_scale_m) = if self.cfg.scale_aware_sampling_enabled {
+        let (mapping_pts, sampling_leaf_size_m, sampling_scale_m) = if scale_aware {
             let stats = self
                 .scale_voxelizer
                 .process_points(
                     &selected,
                     scan_end_s,
                     self.cfg.blind_m,
-                    &mut mapping_pts,
+                    &mut mapping_buffer,
                     &mut est_pts,
                 )
                 .map_err(|e| format!("scale_voxel_failed: {e}"))?;
-            mapping_pts.truncate(stats.mapping_count);
+            mapping_buffer.truncate(stats.mapping_count);
             est_pts.truncate(stats.estimation_count);
-            (stats.leaf_size, stats.scale_indicator)
+            (
+                mapping_buffer.as_slice(),
+                stats.leaf_size,
+                stats.scale_indicator,
+            )
         } else {
             let leaf = if self.cfg.scan_resolution > 0.0 {
                 self.cfg.scan_resolution
@@ -830,13 +839,11 @@ impl LtlioFrontend {
                 voxel_centroid_filter(&selected, leaf, self.cfg.blind_m, &mut est_pts)
                     .map_err(|e| format!("voxel_filter_failed: {e}"))?;
             est_pts.truncate(n_filtered);
-            mapping_pts.clear();
-            mapping_pts.extend_from_slice(&est_pts);
             if self.cfg.scan_resolution <= 0.0 {
                 self.adaptive_voxel_size =
                     adaptive_voxel_step(self.adaptive_voxel_size, n_filtered, &self.cfg.adaptive_voxel);
             }
-            (leaf, 0.0)
+            (est_pts.as_slice(), leaf, 0.0)
         };
 
         let mut diag = LtlioLidarUpdateDiagnostics {
@@ -860,7 +867,7 @@ impl LtlioFrontend {
         let mut effective_ratio = 0.0_f64;
 
         if !self.map_ready {
-            self.insert_into_map(&mapping_pts, &prior);
+            self.insert_into_map(mapping_pts, &prior);
             self.init_frames_accumulated += 1;
             let min_map_pts = (self.cfg.knn.max(4) as usize).max(10);
             if self.init_frames_accumulated >= self.cfg.init_lidar_accum_frames.max(1)
@@ -1118,12 +1125,12 @@ impl LtlioFrontend {
                 if exit_from_elevator {
                     self.last_insert_pos = None;
                     self.last_insert_q = None;
-                    self.insert_into_map(&mapping_pts, &final_state);
+                    self.insert_into_map(mapping_pts, &final_state);
                 } else if final_state.in_elevator == 0
                     && !(localizability.detected != 0 && !converged)
                     && self.should_insert_map(&final_state)
                 {
-                    self.insert_into_map(&mapping_pts, &final_state);
+                    self.insert_into_map(mapping_pts, &final_state);
                 }
             }
         }

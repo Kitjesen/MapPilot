@@ -45,6 +45,7 @@ use lingtu_nav_core::scan_grid::{
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
+use crate::depth_supplement::{DepthConfig, DepthFrame, DepthIntrinsics, DepthStats};
 use crate::geofence::GeofenceStore;
 use crate::scan_local::{ScanLocalPlanner, ScanPlanOutcome};
 use crate::traversability::RigidTransform;
@@ -136,7 +137,10 @@ pub struct NavdConfig {
     pub localization_health_max_age_s: f64,
     pub driver_control_max_age_s: f64,
     pub require_localization_health: Option<bool>,
+    pub control_loop_deadline_miss_ratio_limit: f64,
+    pub control_loop_p95_utilization_limit: f64,
     pub local_map_debug_points: usize,
+    pub depth_supplement: DepthConfig,
     pub octo_options: LtMlsPlannerConfig,
 }
 
@@ -211,7 +215,10 @@ impl Default for NavdConfig {
             localization_health_max_age_s: 2.0,
             driver_control_max_age_s: 1.0,
             require_localization_health: None,
+            control_loop_deadline_miss_ratio_limit: 0.05,
+            control_loop_p95_utilization_limit: 0.85,
             local_map_debug_points: 0,
+            depth_supplement: DepthConfig::default(),
             octo_options: default_planner_config(),
         }
     }
@@ -227,6 +234,24 @@ fn parse_bool(raw: &str, name: &str) -> Result<bool, String> {
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("{name} expects true/false or 1/0")),
     }
+}
+
+fn parse_csv_pose6(raw: &str, name: &str) -> Result<[f64; 6], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 6 {
+        return Err(format!("{name} expects 6 comma-separated floats (x,y,z,roll,pitch,yaw)"));
+    }
+    let mut out = [0.0f64; 6];
+    for (idx, tok) in parts.iter().enumerate() {
+        let v: f64 = tok
+            .parse()
+            .map_err(|_| format!("invalid {name} component"))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite value in {name}"));
+        }
+        out[idx] = v;
+    }
+    Ok(out)
 }
 
 pub fn parse_control_mode(raw: &str) -> Result<i32, String> {
@@ -449,6 +474,54 @@ impl NavdConfig {
             cfg.require_localization_health =
                 Some(parse_bool(&v, "LINGTU_NAV_REQUIRE_LOCALIZATION_HEALTH")?);
         }
+        if let Some(v) = env_f64("LINGTU_NAV_CONTROL_LOOP_DEADLINE_MISS_RATIO_LIMIT")? {
+            cfg.control_loop_deadline_miss_ratio_limit = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_CONTROL_LOOP_P95_UTILIZATION_LIMIT")? {
+            cfg.control_loop_p95_utilization_limit = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED") {
+            cfg.depth_supplement.enabled =
+                parse_bool(&v, "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
+            cfg.depth_supplement.camera_to_body =
+                parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
+            cfg.depth_supplement.extrinsic_set = true;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DEPTH_SCALE")? {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("invalid LINGTU_NAV_DEPTH_SCALE".to_owned());
+            }
+            cfg.depth_supplement.depth_scale = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DEPTH_MIN_RANGE_M")? {
+            cfg.depth_supplement.min_range_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DEPTH_MAX_RANGE_M")? {
+            cfg.depth_supplement.max_range_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DEPTH_MAX_HZ")? {
+            cfg.depth_supplement.max_hz = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_DEPTH_STRIDE") {
+            cfg.depth_supplement.pixel_stride = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_DEPTH_STRIDE")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_DEPTH_CONFIRM_FRAMES") {
+            cfg.depth_supplement.confirm_frames = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_DEPTH_CONFIRM_FRAMES")?;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_DEPTH_TTL_S")? {
+            cfg.depth_supplement.ttl_s = v;
+        }
+        if let Some(v) =
+            env_opt("LINGTU_NAV_DEPTH_SHM").or_else(|| env_opt("LINGTU_CAMERA_DEPTH_SHM"))
+        {
+            cfg.depth_supplement.shm_name = Some(v);
+        }
         if let Some(v) = env_f64("LINGTU_NAV_LOCAL_BLOCK_REPLAN_TIMEOUT_S")? {
             cfg.local_block_replan_timeout_s = v;
         }
@@ -584,6 +657,9 @@ impl NavdConfig {
                 }
                 "--teleop-local-planner" => {
                     cfg.teleop_local_planner = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--depth-supplement" => {
+                    cfg.depth_supplement.enabled = parse_bool(&next(&mut i)?, a)?;
                 }
                 "--mppi-local" => {
                     cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
@@ -756,12 +832,16 @@ impl NavdConfig {
                 "--use-traversability-cost" | "--live-obstacle-ray-clearing" => {
                     let _ = parse_bool(&next(&mut i)?, a)?;
                 }
+                "--control-loop-deadline-miss-ratio-limit" => {
+                    cfg.control_loop_deadline_miss_ratio_limit = parse_f64(&mut i, a)?;
+                }
+                "--control-loop-p95-utilization-limit" => {
+                    cfg.control_loop_p95_utilization_limit = parse_f64(&mut i, a)?;
+                }
                 "--corridor-lookahead-m"
                 | "--segment-max-waypoints"
                 | "--segment-max-grid-cells"
                 | "--segment-risk-resume"
-                | "--control-loop-deadline-miss-ratio-limit"
-                | "--control-loop-p95-utilization-limit"
                 | "--stop-confirmation-timeout-s"
                 | "--max-obstacle-points"
                 | "--local-planner-threads"
@@ -799,7 +879,20 @@ impl NavdConfig {
         cfg.max_speed_mps = cfg.max_speed_mps.max(0.05);
         cfg.max_accel_mps2 = cfg.max_accel_mps2.max(0.1);
         cfg.max_yaw_rate_rad_s = cfg.max_yaw_rate_rad_s.max(0.1);
+        cfg.control_loop_deadline_miss_ratio_limit =
+            cfg.control_loop_deadline_miss_ratio_limit.clamp(0.0, 1.0);
+        cfg.control_loop_p95_utilization_limit =
+            cfg.control_loop_p95_utilization_limit.clamp(0.05, 10.0);
         cfg.obstacle_voxel_size_m = cfg.obstacle_voxel_size_m.clamp(0.03, 0.25);
+        cfg.depth_supplement.min_range_m = cfg.depth_supplement.min_range_m.clamp(0.10, 2.0);
+        cfg.depth_supplement.max_range_m = cfg
+            .depth_supplement
+            .max_range_m
+            .clamp(cfg.depth_supplement.min_range_m + 0.20, 5.0);
+        cfg.depth_supplement.max_hz = cfg.depth_supplement.max_hz.clamp(1.0, 30.0);
+        cfg.depth_supplement.pixel_stride = cfg.depth_supplement.pixel_stride.clamp(1, 16);
+        cfg.depth_supplement.confirm_frames = cfg.depth_supplement.confirm_frames.clamp(1, 5);
+        cfg.depth_supplement.ttl_s = cfg.depth_supplement.ttl_s.clamp(0.10, 2.0);
         cfg.octo_options.robot_radius = cfg.collision_cylinder_radius_m.max(0.10);
         cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
         cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);

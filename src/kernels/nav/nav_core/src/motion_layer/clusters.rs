@@ -114,15 +114,271 @@ impl MotionLayer {
 
         let voxel_size_m = self.config.voxel_size_m;
         let inv_voxel = self.inv_voxel_size;
+        const MAX_DENSE_OUT_CELLS: usize = 1_048_576;
+
+        // Compute obstacle bounding box directly from packed keys (zero float floor ops) to
+        // use L2-hot direct array indexing instead of ~230k hash probes during 2D disk inflation.
+        let mut min_kx = i32::MAX;
+        let mut max_kx = i32::MIN;
+        let mut min_ky = i32::MAX;
+        let mut max_ky = i32::MIN;
+        let mut min_kz = i32::MAX;
+        let mut max_kz = i32::MIN;
+        let mut obs_count = 0usize;
+        if self.hit_cells.overflow.is_empty() {
+            for entry in &self.hit_cells.entries {
+                let cell = &entry.value;
+                if is_obstacle(cell.state) && cell.hits >= min_hits {
+                    let k = unpack_key(entry.packed);
+                    if k.x < min_kx { min_kx = k.x; }
+                    if k.x > max_kx { max_kx = k.x; }
+                    if k.y < min_ky { min_ky = k.y; }
+                    if k.y > max_ky { max_ky = k.y; }
+                    if k.z < min_kz { min_kz = k.z; }
+                    if k.z > max_kz { max_kz = k.z; }
+                    obs_count += 1;
+                }
+            }
+            if obs_count == 0 {
+                return 0;
+            }
+        }
+
+        let steps = self.inflation_steps;
+        let dense_dims = if obs_count > 0 {
+            let gx0 = min_kx.saturating_sub(steps);
+            let gx1 = max_kx.saturating_add(steps);
+            let gy0 = min_ky.saturating_sub(steps);
+            let gy1 = max_ky.saturating_add(steps);
+            let sx = (gx1 as i64 - gx0 as i64 + 1) as usize;
+            let sy = (gy1 as i64 - gy0 as i64 + 1) as usize;
+            let sz = (max_kz as i64 - min_kz as i64 + 1) as usize;
+            sx.checked_mul(sy)
+                .and_then(|xy| xy.checked_mul(sz))
+                .filter(|&tot| tot <= MAX_DENSE_OUT_CELLS)
+                .map(|tot| (gx0, gy0, min_kz, sx, sy, sx * sy, tot))
+        } else {
+            None
+        };
+
+        if let Some((gx0, gy0, gz0, stride_x, _sy, stride_z, total_grid)) = dense_dims {
+            let gen = self.out_grid_scratch.prepare(total_grid);
+            self.out_pts_scratch.clear();
+            self.out_pts_scratch.reserve(obs_count * 2);
+            let mut lin_offs: [(isize, f64, f64); 64] = [(0, 0.0, 0.0); 64];
+            let lin_offs_vec: Vec<(isize, f64, f64)>;
+            let offs_slice: &[(isize, f64, f64)] = if self.inflation_offsets.len() <= 64 {
+                for (i, off) in self.inflation_offsets.iter().enumerate() {
+                    lin_offs[i] = (
+                        (off.iy as isize) * (stride_x as isize) + (off.ix as isize),
+                        off.dx_m,
+                        off.dy_m,
+                    );
+                }
+                &lin_offs[..self.inflation_offsets.len()]
+            } else {
+                lin_offs_vec = self
+                    .inflation_offsets
+                    .iter()
+                    .map(|off| {
+                        (
+                            (off.iy as isize) * (stride_x as isize) + (off.ix as isize),
+                            off.dx_m,
+                            off.dy_m,
+                        )
+                    })
+                    .collect();
+                &lin_offs_vec
+            };
+
+            let grid_slots = &mut self.out_grid_scratch.slots[..total_grid];
+            let out_pts = &mut self.out_pts_scratch;
+            for entry in &self.hit_cells.entries {
+                let cell = &entry.value;
+                if !is_obstacle(cell.state) || cell.hits < min_hits {
+                    continue;
+                }
+                let k = unpack_key(entry.packed);
+                let center = (((k.z - gz0) as usize) * stride_z
+                    + ((k.y - gy0) as usize) * stride_x
+                    + ((k.x - gx0) as usize)) as isize;
+                let bx = cell.x as f64;
+                let by = cell.y as f64;
+                let cz = cell.z;
+                let ch = cell.height;
+                for &(lin_off, dx_m, dy_m) in offs_slice {
+                    let gidx = (center + lin_off) as usize;
+                    let slot = &mut grid_slots[gidx];
+                    if slot.gen != gen {
+                        slot.gen = gen;
+                        slot.idx = out_pts.len() as u32;
+                        slot.height = ch;
+                        out_pts.push(OutputPoint {
+                            x: (bx + dx_m) as f32,
+                            y: (by + dy_m) as f32,
+                            z: cz,
+                            height: ch,
+                        });
+                    } else if ch > slot.height {
+                        slot.height = ch;
+                        out_pts[slot.idx as usize] = OutputPoint {
+                            x: (bx + dx_m) as f32,
+                            y: (by + dy_m) as f32,
+                            z: cz,
+                            height: ch,
+                        };
+                    }
+                }
+            }
+
+            if out_pts.is_empty() {
+                return 0;
+            }
+
+            if max_points > 0 && out_pts.len() > max_points {
+                // Exact 3D volumetric cbrt initial step matches C++ MotionLayer coverage;
+                // early-abort attempts 0..7 once unique coarse cells exceed max_points.
+                let initial_ratio =
+                    ((out_pts.len() as f64) / (max_points as f64)).cbrt();
+                let mut coarse_size = voxel_size_m * initial_ratio.max(1.0);
+                let min_x_m = (gx0 as f64 - 1.0) * voxel_size_m;
+                let max_x_m = ((max_kx + steps + 2) as f64) * voxel_size_m;
+                let min_y_m = (gy0 as f64 - 1.0) * voxel_size_m;
+                let max_y_m = ((max_ky + steps + 2) as f64) * voxel_size_m;
+                let min_z_m = (min_kz as f64 - 1.0) * voxel_size_m;
+                let max_z_m = ((max_kz + 2) as f64) * voxel_size_m;
+                for attempt in 0..8 {
+                    let inv_cs = 1.0 / coarse_size;
+                    let cx0 = (min_x_m * inv_cs).floor() as i32;
+                    let cx1 = (max_x_m * inv_cs).ceil() as i32;
+                    let cy0 = (min_y_m * inv_cs).floor() as i32;
+                    let cy1 = (max_y_m * inv_cs).ceil() as i32;
+                    let cz0 = (min_z_m * inv_cs).floor() as i32;
+                    let cz1 = (max_z_m * inv_cs).ceil() as i32;
+                    let csx = (cx1 as i64 - cx0 as i64 + 1).max(1) as usize;
+                    let csy = (cy1 as i64 - cy0 as i64 + 1).max(1) as usize;
+                    let csz = (cz1 as i64 - cz0 as i64 + 1).max(1) as usize;
+                    let c_total = csx.checked_mul(csy).and_then(|xy| xy.checked_mul(csz));
+                    if let Some(ctot) = c_total.filter(|&t| t <= MAX_DENSE_OUT_CELLS) {
+                        let rgen = self.red_grid_scratch.prepare(ctot);
+                        let rslots = &mut self.red_grid_scratch.slots[..ctot];
+                        self.red_pts_scratch.clear();
+                        self.red_pts_scratch.reserve(max_points.min(out_pts.len()));
+                        let c_stride_z = csx * csy;
+                        let mut overflowed = false;
+                        let mut exceeded = false;
+                        for &pt in out_pts.iter() {
+                            let kx = ((pt.x as f64) * inv_cs).floor() as i32;
+                            let ky = ((pt.y as f64) * inv_cs).floor() as i32;
+                            let kz = ((pt.z as f64) * inv_cs).floor() as i32;
+                            if kx < cx0 || kx > cx1 || ky < cy0 || ky > cy1 || kz < cz0 || kz > cz1
+                            {
+                                overflowed = true;
+                                break;
+                            }
+                            let gidx = ((kz - cz0) as usize) * c_stride_z
+                                + ((ky - cy0) as usize) * csx
+                                + ((kx - cx0) as usize);
+                            let slot = &mut rslots[gidx];
+                            if slot.gen != rgen {
+                                if attempt < 7 && self.red_pts_scratch.len() >= max_points {
+                                    exceeded = true;
+                                    break;
+                                }
+                                slot.gen = rgen;
+                                slot.idx = self.red_pts_scratch.len() as u32;
+                                self.red_pts_scratch.push(pt);
+                            } else {
+                                let existing = &mut self.red_pts_scratch[slot.idx as usize];
+                                let cand_d = point_distance_sq(pt.x, pt.y, pt.z);
+                                let ret_d = point_distance_sq(existing.x, existing.y, existing.z);
+                                if cand_d < ret_d || (cand_d == ret_d && pt.height > existing.height)
+                                {
+                                    *existing = pt;
+                                }
+                            }
+                        }
+                        if !overflowed && !exceeded && self.red_pts_scratch.len() <= max_points {
+                            std::mem::swap(out_pts, &mut self.red_pts_scratch);
+                            break;
+                        }
+                        if !overflowed {
+                            coarse_size *= 1.25;
+                            continue;
+                        }
+                    }
+                    // Fallback hash coarsening if points fell outside estimated box.
+                    self.reduced_cells_scratch.clear();
+                    self.reduced_cells_scratch
+                        .reserve(out_pts.len().min(max_points * 2));
+                    for &pt in out_pts.iter() {
+                        let key = make_key_for_inv(pt.x, pt.y, pt.z, inv_cs);
+                        let (slot, inserted) = self.reduced_cells_scratch.emplace(key, pt);
+                        if !inserted {
+                            let cand_dist = point_distance_sq(pt.x, pt.y, pt.z);
+                            let ret_dist = point_distance_sq(slot.x, slot.y, slot.z);
+                            if cand_dist < ret_dist
+                                || (cand_dist == ret_dist && pt.height > slot.height)
+                            {
+                                *slot = pt;
+                            }
+                        }
+                    }
+                    if self.reduced_cells_scratch.size() <= max_points {
+                        out_pts.clear();
+                        out_pts.extend(self.reduced_cells_scratch.entries.iter().map(|e| e.value));
+                        out_pts.extend(self.reduced_cells_scratch.overflow.values().copied());
+                        break;
+                    }
+                    coarse_size *= 1.25;
+                }
+            }
+
+            let total_out = out_pts.len();
+            let keep = if max_points == 0 {
+                total_out
+            } else {
+                max_points.min(total_out)
+            };
+            if max_points > 0 && total_out > max_points {
+                self.ranked_scratch.clear();
+                self.ranked_scratch.reserve(total_out);
+                for &pt in out_pts.iter() {
+                    self.ranked_scratch.push(RankedPoint {
+                        pt,
+                        distance_squared: point_distance_sq(pt.x, pt.y, pt.z),
+                    });
+                }
+                self.ranked_scratch.select_nth_unstable_by(keep - 1, |a, b| {
+                    a.distance_squared.total_cmp(&b.distance_squared)
+                });
+                self.ranked_scratch[..keep]
+                    .sort_by(|a, b| a.distance_squared.total_cmp(&b.distance_squared));
+                self.last_points_scratch.reserve(keep * 4);
+                for item in &self.ranked_scratch[..keep] {
+                    self.last_points_scratch.extend_from_slice(&[
+                        item.pt.x,
+                        item.pt.y,
+                        item.pt.z,
+                        item.pt.height,
+                    ]);
+                }
+                return keep;
+            }
+            self.last_points_scratch.reserve(keep * 4);
+            for &pt in out_pts.iter().take(keep) {
+                self.last_points_scratch
+                    .extend_from_slice(&[pt.x, pt.y, pt.z, pt.height]);
+            }
+            return keep;
+        }
+
         self.output_cells_scratch.clear();
-        self.output_cells_scratch.reserve(self.hit_cells.size());
+        self.output_cells_scratch.reserve(self.hit_cells.size() * 2);
         let inflate_cell = |out_map: &mut FlatVoxelMap<OutputPoint>,
                             offsets: &[InflationOffset],
+                            base_key: VoxelKey,
                             cell: &Cell| {
-            if !is_obstacle(cell.state) || cell.hits < min_hits {
-                return;
-            }
-            let base_key = make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel);
             let base_x = cell.x as f64;
             let base_y = cell.y as f64;
             for off in offsets {
@@ -145,18 +401,25 @@ impl MotionLayer {
         };
 
         for entry in &self.hit_cells.entries {
-            inflate_cell(
-                &mut self.output_cells_scratch,
-                &self.inflation_offsets,
-                &entry.value,
-            );
+            if is_obstacle(entry.value.state) && entry.value.hits >= min_hits {
+                inflate_cell(
+                    &mut self.output_cells_scratch,
+                    &self.inflation_offsets,
+                    unpack_key(entry.packed),
+                    &entry.value,
+                );
+            }
         }
         for cell in self.hit_cells.overflow.values() {
-            inflate_cell(
-                &mut self.output_cells_scratch,
-                &self.inflation_offsets,
-                cell,
-            );
+            if is_obstacle(cell.state) && cell.hits >= min_hits {
+                let bk = make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel);
+                inflate_cell(
+                    &mut self.output_cells_scratch,
+                    &self.inflation_offsets,
+                    bk,
+                    cell,
+                );
+            }
         }
         if self.output_cells_scratch.is_empty() {
             return 0;
@@ -451,27 +714,51 @@ impl MotionLayer {
         let cur_hit_count = self.current_hit_packed.len() + self.current_hit_overflow.len();
         self.candidate_nodes_scratch.clear();
         self.candidate_nodes_scratch.reserve(cur_hit_count);
-        self.candidate_index_scratch.clear();
-        self.candidate_index_scratch.reserve(cur_hit_count);
         self.cluster_members_scratch.clear();
 
         let cur_stamp = self.current_stamp_s;
         let dyn_min_h = self.config.dynamic_min_height_m;
         let dyn_max_h = self.config.dynamic_max_height_m;
 
-        for &packed in &self.current_hit_packed {
-            if let Some(cell) = self.hit_cells.find_packed(packed) {
+        // Each packed/overflow entry in current_hit_* is guaranteed unique per frame by `mark_hit`.
+        if !self.hit_entries_compacted
+            && self.current_hit_indices.len() == self.current_hit_packed.len()
+        {
+            for (&packed, &eidx) in self
+                .current_hit_packed
+                .iter()
+                .zip(self.current_hit_indices.iter())
+            {
+                let cell = &self.hit_cells.entries[eidx as usize].value;
                 let dh = cell.dynamic_height as f64;
                 if is_obstacle(cell.state)
                     && same_frame(cell.last_hit_s, cur_stamp)
                     && dh >= dyn_min_h
                     && dh <= dyn_max_h
                 {
-                    let key = unpack_key(packed);
-                    let node_idx = self.candidate_nodes_scratch.len() as u32;
-                    if self.candidate_index_scratch.emplace_packed(packed, node_idx).1 {
+                    self.candidate_nodes_scratch.push(CandidateNode {
+                        key: unpack_key(packed),
+                        x: cell.x,
+                        y: cell.y,
+                        z: cell.z,
+                        dynamic_height: cell.dynamic_height,
+                        entered_free_this_frame: same_frame(cell.entered_free_space_s, cur_stamp),
+                        visited: false,
+                        in_grid: false,
+                    });
+                }
+            }
+        } else {
+            for &packed in &self.current_hit_packed {
+                if let Some(cell) = self.hit_cells.find_packed(packed) {
+                    let dh = cell.dynamic_height as f64;
+                    if is_obstacle(cell.state)
+                        && same_frame(cell.last_hit_s, cur_stamp)
+                        && dh >= dyn_min_h
+                        && dh <= dyn_max_h
+                    {
                         self.candidate_nodes_scratch.push(CandidateNode {
-                            key,
+                            key: unpack_key(packed),
                             x: cell.x,
                             y: cell.y,
                             z: cell.z,
@@ -495,22 +782,16 @@ impl MotionLayer {
                     && dh >= dyn_min_h
                     && dh <= dyn_max_h
                 {
-                    let node_idx = self.candidate_nodes_scratch.len() as u32;
-                    if self.candidate_index_scratch.emplace(key, node_idx).1 {
-                        self.candidate_nodes_scratch.push(CandidateNode {
-                            key,
-                            x: cell.x,
-                            y: cell.y,
-                            z: cell.z,
-                            dynamic_height: cell.dynamic_height,
-                            entered_free_this_frame: same_frame(
-                                cell.entered_free_space_s,
-                                cur_stamp,
-                            ),
-                            visited: false,
-                            in_grid: false,
-                        });
-                    }
+                    self.candidate_nodes_scratch.push(CandidateNode {
+                        key,
+                        x: cell.x,
+                        y: cell.y,
+                        z: cell.z,
+                        dynamic_height: cell.dynamic_height,
+                        entered_free_this_frame: same_frame(cell.entered_free_space_s, cur_stamp),
+                        visited: false,
+                        in_grid: false,
+                    });
                 }
             }
         }
@@ -584,16 +865,36 @@ impl MotionLayer {
                 gz0 = min_z.max(cz - MAX_CAND_GRID_Z / 2);
                 gz1 = max_z.min(gz0 + MAX_CAND_GRID_Z - 1);
             }
+            let mut use_node_grid = false;
             if use_grid {
                 self.candidate_grid.reset(gx0, gx1, gy0, gy1, gz0, gz1);
-                for node in &mut self.candidate_nodes_scratch {
+                let total_grid_cells =
+                    self.candidate_grid.stride_z * (self.candidate_grid.sz as usize);
+                if total_grid_cells <= 1_048_576 {
+                    if self.cand_node_grid.len() < total_grid_cells {
+                        self.cand_node_grid.resize(total_grid_cells, u32::MAX);
+                    }
+                    use_node_grid = true;
+                }
+                for (ni, node) in self.candidate_nodes_scratch.iter_mut().enumerate() {
                     if self.candidate_grid.contains(node.key.x, node.key.y, node.key.z) {
                         let bit = self
                             .candidate_grid
                             .bit_index(node.key.x, node.key.y, node.key.z);
                         self.candidate_grid.set(bit);
+                        if use_node_grid {
+                            self.cand_node_grid[bit] = ni as u32;
+                        }
                         node.in_grid = true;
                     }
+                }
+            }
+            if !all_in_grid || !use_node_grid {
+                self.candidate_index_scratch.clear();
+                self.candidate_index_scratch
+                    .reserve(self.candidate_nodes_scratch.len());
+                for (ni, node) in self.candidate_nodes_scratch.iter().enumerate() {
+                    self.candidate_index_scratch.emplace(node.key, ni as u32);
                 }
             }
 
@@ -651,15 +952,21 @@ impl MotionLayer {
                                     while mask != 0 {
                                         let bit = mask.trailing_zeros();
                                         mask &= mask - 1;
-                                        self.candidate_grid.clear_bit(base_bit + (bit as usize));
-                                        let next = VoxelKey {
-                                            x: nx0 + (bit as i32),
-                                            y: ny,
-                                            z: nz,
+                                        let nbit = base_bit + (bit as usize);
+                                        self.candidate_grid.clear_bit(nbit);
+                                        let v_opt = if use_node_grid {
+                                            Some(self.cand_node_grid[nbit])
+                                        } else {
+                                            let next = VoxelKey {
+                                                x: nx0 + (bit as i32),
+                                                y: ny,
+                                                z: nz,
+                                            };
+                                            self.candidate_index_scratch
+                                                .find_packed(pack_key(next))
+                                                .copied()
                                         };
-                                        if let Some(&v_u32) =
-                                            self.candidate_index_scratch.find_packed(pack_key(next))
-                                        {
+                                        if let Some(v_u32) = v_opt {
                                             let v = v_u32 as usize;
                                             if !self.candidate_nodes_scratch[v].visited {
                                                 self.candidate_nodes_scratch[v].visited = true;

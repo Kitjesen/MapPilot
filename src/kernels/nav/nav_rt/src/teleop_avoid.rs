@@ -63,6 +63,8 @@ pub struct TeleopAvoidPlanner {
     active_target: [f64; 3],
     active_target_is_center: bool,
     last_detour_plan_s: f64,
+    last_detour_failed: bool,
+    detour_retry_count: usize,
     last_rejoin_probe_s: f64,
     last_avoid_s: f64,
     rejoin_blocked_until_s: Option<f64>,
@@ -77,6 +79,8 @@ impl TeleopAvoidPlanner {
         self.clear_detour();
         self.esdf.invalidate();
         self.last_detour_plan_s = -10.0;
+        self.last_detour_failed = false;
+        self.detour_retry_count = 0;
         self.last_rejoin_probe_s = -10.0;
         self.last_avoid_s = -10.0;
         self.rejoin_blocked_until_s = None;
@@ -111,15 +115,37 @@ impl TeleopAvoidPlanner {
         mono_s: f64,
     ) -> bool {
         self.last_detour_plan_s = mono_s;
+        let has_side_carrot = !only_center && carrots.iter().any(|&(_, is_c)| !is_c);
+        let center_count = carrots.iter().filter(|&&(_, is_c)| is_c).count();
+        // Rotate which center candidate gets the first A* slot across consecutive failed
+        // retries so a reachable shorter center target is never starved by a blocked far one.
+        let active_center_slot = if !only_center && has_side_carrot && center_count > 1 {
+            self.detour_retry_count % center_count
+        } else {
+            0
+        };
         let mut tries = 0usize;
+        let mut center_seen = 0usize;
+        let mut center_tries = 0usize;
         for &(target, is_center) in carrots {
             if only_center && !is_center {
                 continue;
+            }
+            if is_center {
+                let idx = center_seen;
+                center_seen += 1;
+                if !only_center && has_side_carrot && (idx != active_center_slot || center_tries >= 1)
+                {
+                    continue;
+                }
             }
             if tries >= MAX_ASTAR_TRIES_PER_PLAN {
                 break;
             }
             tries += 1;
+            if is_center {
+                center_tries += 1;
+            }
             let Some(raw_path) = scene.plan_local_detour_at(pos, yaw, target, geofence, mono_s)
             else {
                 continue;
@@ -133,8 +159,14 @@ impl TeleopAvoidPlanner {
             self.active_path = raw_path;
             self.active_target = target;
             self.active_target_is_center = is_center;
+            self.last_detour_failed = false;
+            self.detour_retry_count = 0;
             self.mppi.on_new_path();
             return true;
+        }
+        if !only_center {
+            self.last_detour_failed = true;
+            self.detour_retry_count = self.detour_retry_count.wrapping_add(1);
         }
         false
     }
@@ -190,6 +222,8 @@ impl TeleopAvoidPlanner {
             self.anchor_pos = None;
             self.rejoin_blocked_until_s = None;
             self.rejoin_miss_count = 0;
+            self.last_detour_failed = false;
+            self.detour_retry_count = 0;
             self.clear_detour();
         }
 
@@ -309,6 +343,7 @@ impl TeleopAvoidPlanner {
             let on_corridor = lat_err.abs() <= CORRIDOR_REJOIN_TOL_M;
             if !straight_blocked && anchor_clear && aligned_with_anchor && (on_corridor || !rejoin_clear) {
                 self.clear_detour();
+                self.last_detour_failed = false;
                 self.anchor_yaw = None;
                 self.anchor_pos = None;
                 self.rejoin_blocked_until_s = None;
@@ -431,6 +466,7 @@ impl TeleopAvoidPlanner {
             }
         } else if !straight_blocked {
             self.clear_detour();
+            self.last_detour_failed = false;
             self.anchor_pos = None;
             self.rejoin_blocked_until_s = None;
             self.rejoin_miss_count = 0;
@@ -454,7 +490,7 @@ impl TeleopAvoidPlanner {
             && scene.path_segment_blocked_at(pos, yaw, &self.active_path, 0, 1.4, geofence, mono_s);
         let need_refresh = self.active_path.len() < 2 || target_dist < 0.55 || path_blocked;
         let can_astar = (mono_s - self.last_detour_plan_s) >= MIN_DETOUR_REPLAN_S
-            || self.active_path.len() < 2;
+            || (self.active_path.len() < 2 && !self.last_detour_failed);
         let rejoin_probe = !need_refresh
             && !self.active_target_is_center
             && rejoin_clear

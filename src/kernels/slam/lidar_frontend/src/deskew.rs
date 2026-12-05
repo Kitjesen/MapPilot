@@ -132,7 +132,62 @@ pub fn select_timed_points(
         return Ok(0);
     }
 
-    for pt in &raw[start_idx..] {
+    let slice = &raw[start_idx..];
+    if stride == 1 && !check_tag {
+        for pt in slice {
+            let range_sq_f32 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+            let range_sq = range_sq_f32 as f64;
+            if range_sq > blind_sq && range_sq <= max_sq {
+                if written >= out.len() {
+                    return Err("output capacity too small for selected points");
+                }
+                out[written] = LtSlamPoint {
+                    x: pt.x,
+                    y: pt.y,
+                    z: pt.z,
+                    intensity: pt.intensity,
+                    normal_x: 0.0,
+                    normal_y: 0.0,
+                    normal_z: 0.0,
+                    curvature: (pt.offset_ns as f32) / 1.0e6_f32,
+                };
+                written += 1;
+            }
+        }
+        return Ok(written);
+    }
+    if stride == 1 {
+        for pt in slice {
+            if pt.line >= 6
+                || (pt.tag & 0x30) >= 0x20
+                || (pt.tag & 0x0C) >= 0x08
+                || (pt.tag & 0x03) >= 0x02
+            {
+                continue;
+            }
+            let range_sq_f32 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+            let range_sq = range_sq_f32 as f64;
+            if range_sq > blind_sq && range_sq <= max_sq {
+                if written >= out.len() {
+                    return Err("output capacity too small for selected points");
+                }
+                out[written] = LtSlamPoint {
+                    x: pt.x,
+                    y: pt.y,
+                    z: pt.z,
+                    intensity: pt.intensity,
+                    normal_x: 0.0,
+                    normal_y: 0.0,
+                    normal_z: 0.0,
+                    curvature: (pt.offset_ns as f32) / 1.0e6_f32,
+                };
+                written += 1;
+            }
+        }
+        return Ok(written);
+    }
+
+    for pt in slice {
         if check_tag {
             // Keep high (0) and medium (1) confidence across bits [5:4], [3:2], [1:0];
             // reject low (2) and reserved (3) hardware noise flags (Mid-360 §1.2.1.3.4).
@@ -177,6 +232,10 @@ struct IntervalKinematics {
     head_offset: f64,
     tail_offset_limit: f64,
     r_le_imu: [[f64; 3]; 3],
+    r_le_l: [[f64; 3]; 3],
+    t_le_l: [f64; 3],
+    axis_le: [f64; 3],
+    fused_rot: bool,
     pos_le: [f64; 3],
     vel_le: [f64; 3],
     half_acc_le: [f64; 3],
@@ -185,9 +244,28 @@ struct IntervalKinematics {
     r_axis: [f64; 3],
 }
 
+#[inline]
+fn is_proper_rotation(m: &[[f64; 3]; 3]) -> bool {
+    for r in 0..3 {
+        for c in r..3 {
+            let dot = m[0][r] * m[0][c] + m[1][r] * m[1][c] + m[2][r] * m[2][c];
+            let target = if r == c { 1.0 } else { 0.0 };
+            if (dot - target).abs() > 1.0e-9 {
+                return false;
+            }
+        }
+    }
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    det > 0.999
+}
+
 impl IntervalKinematics {
     #[inline]
     fn from_pair(
+        r_il: &[[f64; 3]; 3],
+        t_il: [f64; 3],
         r_le_w: &[[f64; 3]; 3],
         t_le_w: [f64; 3],
         head: &LtSlamImuPose,
@@ -210,18 +288,23 @@ impl IntervalKinematics {
         let gyr_norm = norm3(tail.gyr);
         let has_rot = gyr_norm >= 1.0e-7;
         let r_axis = if has_rot {
-            [
-                tail.gyr[0] / gyr_norm,
-                tail.gyr[1] / gyr_norm,
-                tail.gyr[2] / gyr_norm,
-            ]
+            let inv_g = 1.0 / gyr_norm;
+            [tail.gyr[0] * inv_g, tail.gyr[1] * inv_g, tail.gyr[2] * inv_g]
         } else {
             [0.0, 0.0, 0.0]
         };
+        let r_le_l = mat3_mul(&r_le_imu, r_il);
+        let t_le_l = mat3_vec(&r_le_imu, t_il);
+        let axis_le = mat3_vec(&r_le_imu, r_axis);
+        let fused_rot = is_proper_rotation(&r_le_imu);
         Ok(Self {
             head_offset: head.offset_time,
             tail_offset_limit: tail.offset_time + 1.0e-6,
             r_le_imu,
+            r_le_l,
+            t_le_l,
+            axis_le,
+            fused_rot,
             pos_le,
             vel_le,
             half_acc_le,
@@ -231,7 +314,7 @@ impl IntervalKinematics {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn deskew_point(
         &self,
         r_il: &[[f64; 3]; 3],
@@ -243,19 +326,54 @@ impl IntervalKinematics {
     ) -> [f32; 3] {
         let dt = point_time_s - self.head_offset;
         let p_l = [px as f64, py as f64, pz as f64];
-        let p_i = add3(mat3_vec(r_il, p_l), t_il);
-        let mut p_rot = p_i;
-        if self.has_rot {
-            let r_ang = self.gyr_norm * dt;
-            let (s_ang, c_ang) = r_ang.sin_cos();
-            let c1 = cross3(self.r_axis, p_i);
-            let c2 = cross3(self.r_axis, c1);
-            let omc = 1.0 - c_ang;
-            p_rot[0] += s_ang * c1[0] + omc * c2[0];
-            p_rot[1] += s_ang * c1[1] + omc * c2[1];
-            p_rot[2] += s_ang * c1[2] + omc * c2[2];
-        }
-        let rot_imu = mat3_vec(&self.r_le_imu, p_rot);
+        let rot_imu = if self.fused_rot {
+            // Because `R_le_imu` is in SO(3), `R(u x v) = (Ru) x (Rv)`, fusing both
+            // 3x3 transforms `R_le_imu * R_il` into one per-point matrix-vector multiply.
+            let p_base = add3(mat3_vec(&self.r_le_l, p_l), self.t_le_l);
+            if self.has_rot {
+                let r_ang = self.gyr_norm * dt;
+                let (s_ang, omc) = if r_ang.abs() <= 0.15 {
+                    let x2 = r_ang * r_ang;
+                    let s = r_ang
+                        * (1.0
+                            + x2 * (-1.0 / 6.0
+                                + x2 * (1.0 / 120.0
+                                    + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362_880.0)))));
+                    let omc = x2
+                        * (0.5
+                            + x2 * (-1.0 / 24.0
+                                + x2 * (1.0 / 720.0
+                                    + x2 * (-1.0 / 40_320.0 + x2 * (1.0 / 3_628_800.0)))));
+                    (s, omc)
+                } else {
+                    let (s, c) = r_ang.sin_cos();
+                    (s, 1.0 - c)
+                };
+                let c1 = cross3(self.axis_le, p_base);
+                let c2 = cross3(self.axis_le, c1);
+                [
+                    p_base[0] + s_ang * c1[0] + omc * c2[0],
+                    p_base[1] + s_ang * c1[1] + omc * c2[1],
+                    p_base[2] + s_ang * c1[2] + omc * c2[2],
+                ]
+            } else {
+                p_base
+            }
+        } else {
+            let p_i = add3(mat3_vec(r_il, p_l), t_il);
+            let mut p_rot = p_i;
+            if self.has_rot {
+                let r_ang = self.gyr_norm * dt;
+                let (s_ang, c_ang) = r_ang.sin_cos();
+                let c1 = cross3(self.r_axis, p_i);
+                let c2 = cross3(self.r_axis, c1);
+                let omc = 1.0 - c_ang;
+                p_rot[0] += s_ang * c1[0] + omc * c2[0];
+                p_rot[1] += s_ang * c1[1] + omc * c2[1];
+                p_rot[2] += s_ang * c1[2] + omc * c2[2];
+            }
+            mat3_vec(&self.r_le_imu, p_rot)
+        };
         let p_le_x = rot_imu[0] + self.pos_le[0] + dt * (self.vel_le[0] + dt * self.half_acc_le[0]);
         let p_le_y = rot_imu[1] + self.pos_le[1] + dt * (self.vel_le[1] + dt * self.half_acc_le[1]);
         let p_le_z = rot_imu[2] + self.pos_le[2] + dt * (self.vel_le[2] + dt * self.half_acc_le[2]);
@@ -307,10 +425,10 @@ pub fn undistort_scan_points(
     let mut pt_idx = 0usize;
     let n_pts = points.len();
     for pair in imu_poses.windows(2) {
-        let kin = IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?;
+        let kin = IntervalKinematics::from_pair(&r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1])?;
         while pt_idx < n_pts {
             let pt = &mut points[pt_idx];
-            let point_time = (pt.curvature as f64) / 1000.0;
+            let point_time = (pt.curvature as f64) * 1.0e-3;
             if point_time > kin.tail_offset_limit {
                 break;
             }
@@ -358,10 +476,10 @@ pub fn undistort_scan_strided(
 
     let mut pt_idx = 0usize;
     for pair in imu_poses.windows(2) {
-        let kin = IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?;
+        let kin = IntervalKinematics::from_pair(&r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1])?;
         while pt_idx < point_count {
             let base = pt_idx * stride_floats;
-            let point_time = (buf[base + curvature_offset] as f64) / 1000.0;
+            let point_time = (buf[base + curvature_offset] as f64) * 1.0e-3;
             if point_time > kin.tail_offset_limit {
                 break;
             }
@@ -424,7 +542,9 @@ pub fn undistort_scan_raw(
     // Precompute interval kinematics once across the ~20 IMU intervals in a 10 Hz scan.
     let mut intervals = Vec::with_capacity(imu_poses.len().saturating_sub(1));
     for pair in imu_poses.windows(2) {
-        intervals.push(IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?);
+        intervals.push(IntervalKinematics::from_pair(
+            &r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1],
+        )?);
     }
 
     let mut valid_num: u32 = 0;

@@ -1,6 +1,7 @@
 //! 3D local obstacle scene, scan grid cache, and async global/scene workers.
 
 use super::*;
+use crate::depth_supplement::DepthSupplementFilter;
 
 // ============================================================================
 // 3D Local Obstacle Scene & SCAN Safety Gate
@@ -132,10 +133,13 @@ impl ScanGridSnapshot {
 pub struct ObstacleScene3D {
     local_map: LocalObstacleMap,
     motion_layer: MotionLayer,
+    depth_filter: DepthSupplementFilter,
+    depth_rev: u64,
     dynamic_cluster_count: usize,
     pub(super) grid: SceneGridCache,
     initialized: bool,
     pub last_cloud_at_s: f64,
+    pub last_cloud_mono_s: Option<f64>,
     pub cloud_count: u64,
     scratch_xyzh: Vec<f32>,
     scratch_static_xyzh: Vec<f32>,
@@ -267,14 +271,18 @@ impl ObstacleScene3D {
         motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
         motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
+        let depth_filter = DepthSupplementFilter::new(cfg.depth_supplement.clone(), res);
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
         Self {
             local_map,
             motion_layer,
+            depth_filter,
+            depth_rev: 0,
             dynamic_cluster_count: 0,
             grid,
             initialized: false,
             last_cloud_at_s: 0.0,
+            last_cloud_mono_s: None,
             cloud_count: 0,
             scratch_xyzh: Vec::new(),
             scratch_static_xyzh: Vec::new(),
@@ -314,10 +322,13 @@ impl ObstacleScene3D {
     pub fn clear(&mut self) {
         self.local_map.clear();
         self.motion_layer.clear();
+        self.depth_filter.clear();
+        self.depth_rev = self.depth_rev.wrapping_add(1);
         self.dynamic_cluster_count = 0;
         self.grid.last_motion_stamp_s = -1.0;
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
         self.last_cloud_at_s = 0.0;
+        self.last_cloud_mono_s = None;
         self.cloud_count = 0;
         self.initialized = false;
         self.prev_dynamic_boxes.clear();
@@ -502,10 +513,49 @@ impl ObstacleScene3D {
                 sensor_origin,
             );
         }
+        let _ = self.prune_depth(mono_s);
 
         self.initialized = true;
         self.last_cloud_at_s = now_s;
+        self.last_cloud_mono_s = Some(mono_s);
         self.cloud_count += 1;
+    }
+
+    pub fn ingest_depth_frame(
+        &mut self,
+        frame: &DepthFrame,
+        intr: &DepthIntrinsics,
+        map_body: &RigidTransform,
+        mono_s: f64,
+    ) -> bool {
+        self.ensure_initialized([map_body.tx, map_body.ty, map_body.tz]);
+        if self.cloud_count == 0 {
+            self.last_ground_z = map_body.tz - self.support_height_m;
+            self.last_robot_xy = [map_body.tx, map_body.ty];
+        }
+        let changed = self.depth_filter.ingest_frame(
+            frame,
+            intr,
+            map_body,
+            self.support_height_m,
+            mono_s,
+        );
+        if changed {
+            self.depth_rev = self.depth_rev.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn prune_depth(&mut self, mono_s: f64) -> bool {
+        let changed = self.depth_filter.prune(mono_s);
+        if changed {
+            self.depth_rev = self.depth_rev.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn depth_stats(&self) -> DepthStats {
+        self.depth_filter.stats().clone()
     }
 
     pub fn extract_observed_clear_columns(
@@ -534,17 +584,28 @@ impl ObstacleScene3D {
     }
 
     pub fn live_obstacle_columns(&self) -> Vec<[f64; 4]> {
-        if !self.initialized || self.cloud_count == 0 {
+        if !self.initialized {
             return Vec::new();
         }
         let body_height = (self.support_height_m + self.grid.clearance_above_m).max(0.55);
-        self.local_map.extract_live_obstacle_columns(
-            0.20,
-            self.last_sensor_origin,
-            self.max_ray_range_m.min(5.0),
-            self.last_ground_z,
-            body_height,
-        )
+        let mut cols = if self.cloud_count > 0 {
+            self.local_map.extract_live_obstacle_columns(
+                0.20,
+                self.last_sensor_origin,
+                self.max_ray_range_m.min(5.0),
+                self.last_ground_z,
+                body_height,
+            )
+        } else {
+            Vec::new()
+        };
+        let depth_cols = self
+            .depth_filter
+            .live_obstacle_columns(self.last_ground_z, body_height, 0.20);
+        if !depth_cols.is_empty() {
+            cols.extend(depth_cols);
+        }
+        cols
     }
 
     pub fn dynamic_cluster_count(&self) -> usize {
@@ -582,6 +643,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.plan_scan_spline(
             meta,
@@ -619,6 +682,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid
             .snapshot_scan_grid(meta, Some(pack), pos, yaw, geofence, now_s)
@@ -641,6 +706,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid
             .check_scan_spline_collision(meta, Some(pack), planner, pos, yaw, now_s, geofence)
@@ -662,7 +729,9 @@ impl ObstacleScene3D {
         let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;
         let ox = sensor_origin[0] as f32;
         let oy = sensor_origin[1] as f32;
-        let mut pts: Vec<([f32; 4], f32)> = Vec::with_capacity(self.local_map.hit_bounds_count());
+        let mut pts: Vec<([f32; 4], f32)> = Vec::with_capacity(
+            self.local_map.hit_bounds_count() + self.depth_filter.confirmed_points().len(),
+        );
         self.local_map.for_each_hit_bounds(|b| {
             let cx = 0.5 * (b[0] + b[3]);
             let cy = 0.5 * (b[1] + b[4]);
@@ -673,6 +742,16 @@ impl ObstacleScene3D {
                 pts.push(([cx, cy, cz, (cz - ground_z).max(0.0)], dx * dx + dy * dy));
             }
         });
+        for p in self.depth_filter.confirmed_points() {
+            let cx = p[0] as f32;
+            let cy = p[1] as f32;
+            let cz = p[2] as f32;
+            if cx.is_finite() && cy.is_finite() && cz.is_finite() {
+                let dx = cx - ox;
+                let dy = cy - oy;
+                pts.push(([cx, cy, cz, (cz - ground_z).max(0.0)], dx * dx + dy * dy));
+            }
+        }
         if pts.len() > max_points {
             pts.select_nth_unstable_by(max_points, |a, b| a.1.total_cmp(&b.1));
             pts.truncate(max_points);
@@ -705,6 +784,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.with_grid_view(
             meta,
@@ -737,6 +818,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.with_grid_view(
             meta,
@@ -770,6 +853,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.path_segment_blocked(
             meta,
@@ -804,6 +889,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.path_segment_blocked(
             meta,
@@ -836,6 +923,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.plan_local_detour(
             meta,
@@ -866,6 +955,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.plan_local_detour(
             meta,
@@ -895,6 +986,8 @@ impl ObstacleScene3D {
             robot_xy: self.last_robot_xy,
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            depth_points: self.depth_filter.confirmed_points(),
+            depth_rev: self.depth_rev,
         };
         self.grid.evaluate_safety(
             meta,
@@ -1345,8 +1438,11 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) robot_xy: [f64; 2],
     pub(crate) mapped_path: &'a [[f64; 3]],
     pub(crate) support_height_m: f64,
+    pub(crate) depth_points: &'a [[f64; 3]],
+    pub(crate) depth_rev: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_local_map_with_negatives(
     local_map: &mut LocalObstacleMap,
     cloud_count: u64,
@@ -1354,6 +1450,7 @@ fn pack_local_map_with_negatives(
     robot_xy: [f64; 2],
     mapped_path: &[[f64; 3]],
     support_height_m: f64,
+    depth_points: &[[f64; 3]],
     inf: &mut [u8],
     meas: &mut [u8],
     known_free: &mut Vec<u8>,
@@ -1372,6 +1469,9 @@ fn pack_local_map_with_negatives(
             meas,
             known_free,
         );
+    }
+    if !depth_points.is_empty() {
+        let _ = local_map.overlay_points(depth_points, inf, meas);
     }
 }
 
@@ -1393,6 +1493,7 @@ pub(crate) struct SceneGridCache {
     pub(crate) dyn_astar: DynAStar,
     pub(crate) last_map_gen: u64,
     pub(crate) last_geofence_rev: u64,
+    pub(crate) last_depth_rev: u64,
 }
 
 impl SceneGridCache {
@@ -1418,6 +1519,7 @@ impl SceneGridCache {
             dyn_astar,
             last_map_gen: u64::MAX,
             last_geofence_rev: u64::MAX,
+            last_depth_rev: u64::MAX,
         }
     }
 
@@ -1434,6 +1536,7 @@ impl SceneGridCache {
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
         self.last_geofence_rev = u64::MAX;
+        self.last_depth_rev = u64::MAX;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1449,6 +1552,7 @@ impl SceneGridCache {
         mono_s: f64,
     ) {
         let gf_rev = geofence.revision();
+        let depth_rev = pack_source.as_ref().map_or(self.last_depth_rev, |s| s.depth_rev);
         let pred_age = if include_predictions && !self.predictions.is_empty() {
             (mono_s - self.last_prediction_mono_s).max(0.0)
         } else {
@@ -1471,6 +1575,7 @@ impl SceneGridCache {
         if self.cached_grid.is_some()
             && self.last_map_gen == meta.generation
             && self.last_geofence_rev == gf_rev
+            && self.last_depth_rev == depth_rev
         {
             if let Some(grid) = self.cached_grid.as_mut() {
                 grid.update_dynamic_state(
@@ -1497,6 +1602,7 @@ impl SceneGridCache {
                 src.robot_xy,
                 src.mapped_path,
                 src.support_height_m,
+                src.depth_points,
                 inf,
                 meas,
                 &mut self.known_free_bits,
@@ -1534,6 +1640,7 @@ impl SceneGridCache {
         self.cached_grid = Some(grid);
         self.last_map_gen = meta.generation;
         self.last_geofence_rev = gf_rev;
+        self.last_depth_rev = depth_rev;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1961,11 +2068,20 @@ struct CloudIngestJob {
     mono_s: f64,
 }
 
+struct DepthIngestJob {
+    frame: DepthFrame,
+    intr: DepthIntrinsics,
+    map_body: RigidTransform,
+    mono_s: f64,
+}
+
 struct SceneWorkerInput {
     shutdown: bool,
     clear_epoch: u64,
     init_pos: Option<[f64; 3]>,
     latest_cloud: Option<CloudIngestJob>,
+    latest_depth: Option<DepthIngestJob>,
+    prune_depth_mono_s: Option<f64>,
     mapped_support_path: Option<Arc<Vec<[f64; 3]>>>,
     want_clear_columns: bool,
     clear_sensor_origin: [f64; 3],
@@ -1976,6 +2092,7 @@ struct LiveSceneSnapshot {
     reset_epoch: u64,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     predictions: Vec<LtScanPrediction>,
     last_prediction_mono_s: f64,
@@ -1987,6 +2104,7 @@ struct LiveSceneSnapshot {
 
 struct SceneWorkerOutput {
     latest_snap: Option<LiveSceneSnapshot>,
+    latest_depth_stats: Option<(u64, DepthStats)>,
     pending_clear_cols: Option<(u64, Vec<ObservedClearColumn>)>,
 }
 
@@ -2000,11 +2118,14 @@ pub struct AsyncObstacleScene {
     initialized: bool,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
     debug_points: Vec<[f32; 4]>,
     last_submitted_path: Vec<[f64; 3]>,
+    depth_stats: DepthStats,
+    depth_ttl_s: f64,
     pub(super) grid: SceneGridCache,
 }
 
@@ -2012,6 +2133,8 @@ impl AsyncObstacleScene {
     pub fn new(cfg: &NavdConfig) -> Self {
         let mut worker_scene = ObstacleScene3D::new(cfg);
         let init_meta = worker_scene.local_map.meta();
+        let init_depth_stats = worker_scene.depth_stats();
+        let depth_ttl_s = cfg.depth_supplement.ttl_s;
         let debug_points_limit = cfg.local_map_debug_points;
         let input = Arc::new((
             Mutex::new(SceneWorkerInput {
@@ -2019,6 +2142,8 @@ impl AsyncObstacleScene {
                 clear_epoch: 0,
                 init_pos: None,
                 latest_cloud: None,
+                latest_depth: None,
+                prune_depth_mono_s: None,
                 mapped_support_path: None,
                 want_clear_columns: false,
                 clear_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
@@ -2028,6 +2153,7 @@ impl AsyncObstacleScene {
         ));
         let output = Arc::new(Mutex::new(SceneWorkerOutput {
             latest_snap: None,
+            latest_depth_stats: None,
             pending_clear_cols: None,
         }));
         let input_bg = Arc::clone(&input);
@@ -2037,13 +2163,25 @@ impl AsyncObstacleScene {
             let mut worker_clear_epoch = 0u64;
             let mut worker_known_free = Vec::new();
             loop {
-                let (clear_ep, init_pos, cloud_job, mapped_path, want_clear, clear_origin, clear_ground_z) = {
+                let (
+                    clear_ep,
+                    init_pos,
+                    cloud_job,
+                    depth_job,
+                    prune_depth_mono_s,
+                    mapped_path,
+                    want_clear,
+                    clear_origin,
+                    clear_ground_z,
+                ) = {
                     let (lock, cvar) = &*input_bg;
                     let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !slot.shutdown
                         && slot.clear_epoch == worker_clear_epoch
                         && slot.init_pos.is_none()
                         && slot.latest_cloud.is_none()
+                        && slot.latest_depth.is_none()
+                        && slot.prune_depth_mono_s.is_none()
                         && slot.mapped_support_path.is_none()
                         && !slot.want_clear_columns
                     {
@@ -2055,12 +2193,14 @@ impl AsyncObstacleScene {
                     let ce = slot.clear_epoch;
                     let ip = slot.init_pos.take();
                     let cj = slot.latest_cloud.take();
+                    let dj = slot.latest_depth.take();
+                    let pd = slot.prune_depth_mono_s.take();
                     let mp = slot.mapped_support_path.take();
                     let wc = slot.want_clear_columns;
                     slot.want_clear_columns = false;
                     let co = slot.clear_sensor_origin;
                     let cg = slot.clear_ground_z;
-                    (ce, ip, cj, mp, wc, co, cg)
+                    (ce, ip, cj, dj, pd, mp, wc, co, cg)
                 };
 
                 if clear_ep > worker_clear_epoch {
@@ -2086,8 +2226,23 @@ impl AsyncObstacleScene {
                         job.mono_s,
                     );
                 }
+                let mut depth_touched = false;
+                let mut depth_changed = false;
+                if let Some(job) = depth_job {
+                    depth_touched = true;
+                    depth_changed |= worker_scene.ingest_depth_frame(
+                        &job.frame,
+                        &job.intr,
+                        &job.map_body,
+                        job.mono_s,
+                    );
+                }
+                if let Some(p_mono) = prune_depth_mono_s {
+                    depth_touched = true;
+                    depth_changed |= worker_scene.prune_depth(p_mono);
+                }
 
-                let snap = if (cloud_updated || init_pos.is_some() || path_updated)
+                let snap = if (cloud_updated || depth_changed || init_pos.is_some() || path_updated)
                     && worker_scene.initialized
                 {
                     let meta = worker_scene.local_map.meta();
@@ -2100,6 +2255,7 @@ impl AsyncObstacleScene {
                         worker_scene.last_robot_xy,
                         &worker_scene.mapped_support_path,
                         worker_scene.support_height_m,
+                        worker_scene.depth_filter.confirmed_points(),
                         &mut inf,
                         &mut meas,
                         &mut worker_known_free,
@@ -2117,6 +2273,7 @@ impl AsyncObstacleScene {
                         reset_epoch: worker_clear_epoch,
                         meta,
                         cloud_count: worker_scene.cloud_count,
+                        last_cloud_mono_s: worker_scene.last_cloud_mono_s,
                         dynamic_cluster_count: worker_scene.dynamic_cluster_count,
                         predictions: worker_scene.grid.predictions.clone(),
                         last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
@@ -2128,6 +2285,8 @@ impl AsyncObstacleScene {
                 } else {
                     None
                 };
+                let depth_stats_out = (depth_touched || cloud_updated)
+                    .then(|| worker_scene.depth_stats());
 
                 let clear_cols = if want_clear && worker_scene.cloud_count > 0 {
                     let cols =
@@ -2137,13 +2296,16 @@ impl AsyncObstacleScene {
                     None
                 };
 
-                if snap.is_some() || clear_cols.is_some() {
+                if snap.is_some() || depth_stats_out.is_some() || clear_cols.is_some() {
                     let latest_clear_epoch =
                         input_bg.0.lock().unwrap_or_else(|e| e.into_inner()).clear_epoch;
                     if latest_clear_epoch == worker_clear_epoch {
                         let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(s) = snap {
                             out.latest_snap = Some(s);
+                        }
+                        if let Some(ds) = depth_stats_out {
+                            out.latest_depth_stats = Some((worker_clear_epoch, ds));
                         }
                         if let Some(cols) = clear_cols {
                             out.pending_clear_cols = Some((worker_clear_epoch, cols));
@@ -2161,11 +2323,14 @@ impl AsyncObstacleScene {
             initialized: false,
             meta: init_meta,
             cloud_count: 0,
+            last_cloud_mono_s: None,
             dynamic_cluster_count: 0,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
             debug_points: Vec::new(),
             last_submitted_path: Vec::new(),
+            depth_stats: init_depth_stats,
+            depth_ttl_s,
             grid: SceneGridCache::new(cfg, init_meta.bitmap_bytes),
         }
     }
@@ -2211,6 +2376,7 @@ impl AsyncObstacleScene {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.initialized = false;
         self.cloud_count = 0;
+        self.last_cloud_mono_s = None;
         self.dynamic_cluster_count = 0;
         self.meta.occupied_cells = 0;
         self.meta.generation = self.meta.generation.wrapping_add(1);
@@ -2218,6 +2384,10 @@ impl AsyncObstacleScene {
         self.pending_clear_cols.clear();
         self.debug_points.clear();
         self.last_submitted_path.clear();
+        self.depth_stats = DepthStats {
+            enabled: self.depth_stats.enabled,
+            ..DepthStats::default()
+        };
         self.grid.clear_buffers(self.meta.bitmap_bytes);
         {
             let (lock, cvar) = &*self.input;
@@ -2225,12 +2395,15 @@ impl AsyncObstacleScene {
             slot.clear_epoch = self.reset_epoch;
             slot.init_pos = None;
             slot.latest_cloud = None;
+            slot.latest_depth = None;
+            slot.prune_depth_mono_s = None;
             slot.mapped_support_path = None;
             slot.want_clear_columns = false;
             cvar.notify_one();
         }
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
         out.latest_snap = None;
+        out.latest_depth_stats = None;
         out.pending_clear_cols = None;
     }
 
@@ -2256,6 +2429,43 @@ impl AsyncObstacleScene {
         cvar.notify_one();
     }
 
+    pub fn submit_depth_frame(
+        &mut self,
+        frame: DepthFrame,
+        intr: DepthIntrinsics,
+        map_body: RigidTransform,
+        mono_s: f64,
+    ) {
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest_depth = Some(DepthIngestJob {
+            frame,
+            intr,
+            map_body,
+            mono_s,
+        });
+        cvar.notify_one();
+    }
+
+    pub fn maybe_prune_depth(&mut self, mono_s: f64) {
+        if self.depth_stats.enabled
+            && self.depth_stats.confirmed_voxels > 0
+            && self
+                .depth_stats
+                .last_mono_s
+                .is_some_and(|t| mono_s >= t && (mono_s - t) > self.depth_ttl_s)
+        {
+            let (lock, cvar) = &*self.input;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.prune_depth_mono_s = Some(mono_s);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn depth_stats(&self) -> &DepthStats {
+        &self.depth_stats
+    }
+
     pub fn request_clear_columns(&mut self, sensor_origin: [f64; 3], ground_z: f64) {
         let (lock, cvar) = &*self.input;
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2266,12 +2476,22 @@ impl AsyncObstacleScene {
     }
 
     pub fn poll_snapshot(&mut self) -> bool {
-        let (snap, clear_cols) = {
+        let (snap, depth_stats, clear_cols) = {
             let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
             let snap = out
                 .latest_snap
                 .take()
                 .filter(|s| s.reset_epoch == self.reset_epoch);
+            let ds = if out
+                .latest_depth_stats
+                .as_ref()
+                .is_some_and(|(ep, _)| *ep == self.reset_epoch)
+            {
+                out.latest_depth_stats.take().map(|(_, ds)| ds)
+            } else {
+                out.latest_depth_stats = None;
+                None
+            };
             let cols = if out
                 .pending_clear_cols
                 .as_ref()
@@ -2282,8 +2502,11 @@ impl AsyncObstacleScene {
                 out.pending_clear_cols = None;
                 None
             };
-            (snap, cols)
+            (snap, ds, cols)
         };
+        if let Some(ds) = depth_stats {
+            self.depth_stats = ds;
+        }
         if let Some(cols) = clear_cols {
             self.pending_clear_cols = cols;
         }
@@ -2293,6 +2516,7 @@ impl AsyncObstacleScene {
         self.meta = snap.meta;
         self.initialized = true;
         self.cloud_count = snap.cloud_count;
+        self.last_cloud_mono_s = snap.last_cloud_mono_s;
         self.dynamic_cluster_count = snap.dynamic_cluster_count;
         self.grid.inflated_bits = snap.inflated_bits;
         self.grid.measured_bits = snap.measured_bits;
@@ -2318,6 +2542,14 @@ impl AsyncObstacleScene {
 
     pub fn cloud_count(&self) -> u64 {
         self.cloud_count
+    }
+
+    pub fn last_cloud_mono_s(&self) -> Option<f64> {
+        self.last_cloud_mono_s
+    }
+
+    pub fn cloud_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
+        self.cloud_count > 0 && self.last_cloud_mono_s.is_some_and(|t| (mono_s - t) <= max_age_s)
     }
 
     pub fn occupied_cells(&self) -> usize {

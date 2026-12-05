@@ -391,12 +391,18 @@ pub struct MotionLayer {
     free_cells: FreeVoxelMap,
     output_cells_scratch: FlatVoxelMap<OutputPoint>,
     reduced_cells_scratch: FlatVoxelMap<OutputPoint>,
+    out_grid_scratch: DenseIndexGrid3D,
+    out_pts_scratch: Vec<OutputPoint>,
+    red_grid_scratch: DenseIndexGrid3D,
+    red_pts_scratch: Vec<OutputPoint>,
     ranked_scratch: Vec<RankedPoint>,
     stats: LtMotionLayerStats,
     last_ray_clearing_s: f64,
     last_prune_s: f64,
     current_stamp_s: f64,
     current_hit_packed: Vec<u64>,
+    current_hit_indices: Vec<u32>,
+    hit_entries_compacted: bool,
     current_hit_overflow: Vec<VoxelKey>,
     ray_scratch: Vec<[f64; 4]>,
     hit_dilated_grid: LocalBitGrid3D,
@@ -406,6 +412,7 @@ pub struct MotionLayer {
     candidate_nodes_scratch: Vec<CandidateNode>,
     candidate_index_scratch: FlatVoxelMap<u32>,
     candidate_grid: LocalBitGrid3D,
+    cand_node_grid: Vec<u32>,
     cluster_queue_scratch: Vec<u32>,
     cluster_members_scratch: Vec<u32>,
     cluster_tracks: Vec<ClusterTrack>,
@@ -429,12 +436,18 @@ impl MotionLayer {
             free_cells: FreeVoxelMap::default(),
             output_cells_scratch: FlatVoxelMap::default(),
             reduced_cells_scratch: FlatVoxelMap::default(),
+            out_grid_scratch: DenseIndexGrid3D::default(),
+            out_pts_scratch: Vec::new(),
+            red_grid_scratch: DenseIndexGrid3D::default(),
+            red_pts_scratch: Vec::new(),
             ranked_scratch: Vec::new(),
             stats: LtMotionLayerStats::default(),
             last_ray_clearing_s: -1.0,
             last_prune_s: -1.0,
             current_stamp_s: -1.0,
             current_hit_packed: Vec::new(),
+            current_hit_indices: Vec::new(),
+            hit_entries_compacted: false,
             current_hit_overflow: Vec::new(),
             ray_scratch: Vec::new(),
             hit_dilated_grid: LocalBitGrid3D::default(),
@@ -444,6 +457,7 @@ impl MotionLayer {
             candidate_nodes_scratch: Vec::new(),
             candidate_index_scratch: FlatVoxelMap::default(),
             candidate_grid: LocalBitGrid3D::default(),
+            cand_node_grid: Vec::new(),
             cluster_queue_scratch: Vec::new(),
             cluster_members_scratch: Vec::new(),
             cluster_tracks: Vec::new(),
@@ -523,13 +537,30 @@ impl MotionLayer {
     }
 
     #[inline]
-    fn mark_hit(&mut self, key: VoxelKey, x: f32, y: f32, z: f32, height: f32, dyn_h: f32, stamp_s: f64) {
+    fn mark_hit(
+        &mut self,
+        key: VoxelKey,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+        last_packed: &mut u64,
+        last_entry_idx: &mut u32,
+    ) {
         let packable = can_pack_key(key);
-        let packed = if packable { pack_key(key) } else { 0 };
-        let (cell, inserted) = if packable {
-            self.hit_cells.emplace_packed(packed, Cell::default())
+        let packed = if packable { pack_key(key) } else { EMPTY_PACKED_KEY };
+        let (cell, entry_idx, inserted) = if packable && packed == *last_packed {
+            (&mut self.hit_cells.entries[*last_entry_idx as usize].value, *last_entry_idx, false)
+        } else if packable {
+            let (eidx, ins) = self.hit_cells.emplace_packed_index(packed, Cell::default());
+            *last_packed = packed;
+            *last_entry_idx = eidx;
+            (&mut self.hit_cells.entries[eidx as usize].value, eidx, ins)
         } else {
-            self.hit_cells.emplace(key, Cell::default())
+            let (c, ins) = self.hit_cells.emplace(key, Cell::default());
+            (c, u32::MAX, ins)
         };
         if inserted {
             let prior = if packable {
@@ -548,6 +579,7 @@ impl MotionLayer {
         if new_hit_frame {
             if packable {
                 self.current_hit_packed.push(packed);
+                self.current_hit_indices.push(entry_idx);
             } else {
                 self.current_hit_overflow.push(key);
             }
@@ -660,10 +692,14 @@ impl MotionLayer {
     pub fn update(&mut self, xyzh: &[f32], stamp_s: f64) {
         let count = xyzh.len() / 4;
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
         self.hit_cells.reserve(self.hit_cells.size() + count);
+        let mut last_packed = EMPTY_PACKED_KEY;
+        let mut last_entry_idx = 0u32;
         for i in 0..count {
             let base = i * 4;
             let x = xyzh[base];
@@ -674,7 +710,17 @@ impl MotionLayer {
                 continue;
             }
             let key = self.make_key(x, y, z);
-            self.mark_hit(key, x, y, z, height, height, stamp_s);
+            self.mark_hit(
+                key,
+                x,
+                y,
+                z,
+                height,
+                height,
+                stamp_s,
+                &mut last_packed,
+                &mut last_entry_idx,
+            );
         }
         self.prune(stamp_s);
     }
@@ -692,6 +738,8 @@ impl MotionLayer {
         }
         let count = xyzh.len() / 4;
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
@@ -701,6 +749,8 @@ impl MotionLayer {
         }
 
         self.hit_cells.reserve(self.hit_cells.size() + count);
+        let mut last_packed = EMPTY_PACKED_KEY;
+        let mut last_entry_idx = 0u32;
         for i in 0..count {
             let base = i * 4;
             let x = xyzh[base];
@@ -714,7 +764,17 @@ impl MotionLayer {
             let dyn_h = dynamic_heights
                 .and_then(|dh| dh.get(i).copied())
                 .unwrap_or(height);
-            self.mark_hit(key, x, y, z, height, dyn_h, stamp_s);
+            self.mark_hit(
+                key,
+                x,
+                y,
+                z,
+                height,
+                dyn_h,
+                stamp_s,
+                &mut last_packed,
+                &mut last_entry_idx,
+            );
         }
 
         let ray_stride = if count > self.config.max_clearing_rays {
@@ -859,21 +919,102 @@ impl MotionLayer {
                 }
             }
 
-            // Phase 1: division-free voxel-space ray marching into L1/L2-hot free_seen_grid
-            // (zero hash-table probes inside the ray loop).
+            // Phase 1: exact f64 voxel-space ray marching into L1/L2-hot free_seen_grid
+            // with register-buffered 64-bit word flush (zero Q32.32 truncation drift).
             let orig_vx = origin.x * inv_voxel;
             let orig_vy = origin.y * inv_voxel;
             let orig_vz = origin.z * inv_voxel;
             let step_vox = step * inv_voxel;
             let ray_count = self.ray_scratch.len();
+            let wx0 = self.free_seen_grid.x0;
+            let wy0 = self.free_seen_grid.y0;
+            let wz0 = self.free_seen_grid.z0;
+            let wsx = self.free_seen_grid.sx;
+            let wsy = self.free_seen_grid.sy;
+            let wsz = self.free_seen_grid.sz;
+            let stride_y = self.free_seen_grid.stride_y;
+            let stride_z = self.free_seen_grid.stride_z;
             for ri in 0..ray_count {
                 let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
-                let mut fx = orig_vx + ux;
-                let mut fy = orig_vy + uy;
-                let mut fz = orig_vz + uz;
+                if clear_range <= voxel_size {
+                    continue;
+                }
+                let sx0 = orig_vx + ux;
+                let sy0 = orig_vy + uy;
+                let sz0 = orig_vz + uz;
                 let dfx = ux * step_vox;
                 let dfy = uy * step_vox;
                 let dfz = uz * step_vox;
+                let est_steps = (((clear_range - voxel_size) / step).ceil() as usize).max(1);
+                let ex0 = sx0 + dfx * (est_steps as f64);
+                let ey0 = sy0 + dfy * (est_steps as f64);
+                let ez0 = sz0 + dfz * (est_steps as f64);
+
+                let start_in = use_window
+                    && self.free_seen_grid.contains(
+                        sx0.floor() as i32,
+                        sy0.floor() as i32,
+                        sz0.floor() as i32,
+                    );
+                let end_in = start_in
+                    && self.free_seen_grid.contains(
+                        ex0.floor() as i32,
+                        ey0.floor() as i32,
+                        ez0.floor() as i32,
+                    );
+
+                if end_in {
+                    // Exact f64 stepping matching reference `while r < clear_range` with
+                    // register-buffered 64-bit word flush inside the L1/L2-hot window.
+                    let mut fx = sx0;
+                    let mut fy = sy0;
+                    let mut fz = sz0;
+                    let mut r = voxel_size;
+                    let mut cur_wi = usize::MAX;
+                    let mut cur_bits = 0u64;
+                    let words = &mut self.free_seen_grid.words;
+                    let sx_lim = wsx as u32;
+                    let sy_lim = wsy as u32;
+                    let sz_lim = wsz as u32;
+                    while r < clear_range {
+                        let lx = (fx.floor() as i32 - wx0) as u32;
+                        let ly = (fy.floor() as i32 - wy0) as u32;
+                        let lz = (fz.floor() as i32 - wz0) as u32;
+                        fx += dfx;
+                        fy += dfy;
+                        fz += dfz;
+                        r += step;
+                        if lx < sx_lim && ly < sy_lim && lz < sz_lim {
+                            let bit =
+                                (lz as usize) * stride_z + (ly as usize) * stride_y + (lx as usize);
+                            let wi = bit >> 6;
+                            let m = 1u64 << (bit & 63);
+                            if wi != cur_wi {
+                                if cur_wi != usize::MAX {
+                                    let w = words[cur_wi];
+                                    if (w & cur_bits) != cur_bits {
+                                        words[cur_wi] = w | cur_bits;
+                                    }
+                                }
+                                cur_wi = wi;
+                                cur_bits = m;
+                            } else {
+                                cur_bits |= m;
+                            }
+                        }
+                    }
+                    if cur_wi != usize::MAX {
+                        let w = words[cur_wi];
+                        if (w & cur_bits) != cur_bits {
+                            words[cur_wi] = w | cur_bits;
+                        }
+                    }
+                    continue;
+                }
+
+                let mut fx = sx0;
+                let mut fy = sy0;
+                let mut fz = sz0;
                 let mut prev_kx = i32::MIN;
                 let mut prev_ky = i32::MIN;
                 let mut prev_kz = i32::MIN;
@@ -909,11 +1050,18 @@ impl MotionLayer {
             // then bulk-mark unmasked free voxels.
             if use_window {
                 let n_words = self.free_seen_grid.words.len();
-                let stride_y = self.free_seen_grid.stride_y;
-                let stride_z = self.free_seen_grid.stride_z;
+                let sx = self.free_seen_grid.sx as usize;
+                let sy = self.free_seen_grid.sy as usize;
                 let x0 = self.free_seen_grid.x0;
                 let y0 = self.free_seen_grid.y0;
                 let z0 = self.free_seen_grid.z0;
+                let mut last_bit = 0usize;
+                let mut kx = 0usize;
+                let mut ky = 0usize;
+                let mut kz = 0usize;
+                let mut packed_yz = ((((y0 as i64) + PACKED_BIAS) as u64) << 21)
+                    | (((z0 as i64) + PACKED_BIAS) as u64);
+                let x0_biased = (x0 as i64 + PACKED_BIAS) as u64;
                 for wi in 0..n_words {
                     let w_seen = self.free_seen_grid.words[wi];
                     if w_seen == 0 {
@@ -926,15 +1074,30 @@ impl MotionLayer {
                         let tz = w_free.trailing_zeros() as usize;
                         w_free &= w_free - 1;
                         let bit = base_bit + tz;
-                        let kz = bit / stride_z;
-                        let rem = bit - kz * stride_z;
-                        let ky = rem / stride_y;
-                        let kx = rem - ky * stride_y;
-                        let packed = pack_key(VoxelKey {
-                            x: x0 + kx as i32,
-                            y: y0 + ky as i32,
-                            z: z0 + kz as i32,
-                        });
+                        kx += bit - last_bit;
+                        last_bit = bit;
+                        if kx >= sx {
+                            if kx < sx * 2 {
+                                kx -= sx;
+                                ky += 1;
+                                if ky >= sy {
+                                    ky -= sy;
+                                    kz += 1;
+                                }
+                            } else {
+                                let dy = kx / sx;
+                                kx -= dy * sx;
+                                ky += dy;
+                                if ky >= sy {
+                                    let dz = ky / sy;
+                                    ky -= dz * sy;
+                                    kz += dz;
+                                }
+                            }
+                            packed_yz = ((((y0 + ky as i32) as i64 + PACKED_BIAS) as u64) << 21)
+                                | (((z0 + kz as i32) as i64 + PACKED_BIAS) as u64);
+                        }
+                        let packed = ((x0_biased + kx as u64) << 42) | packed_yz;
                         self.mark_free_packed(packed, stamp_s);
                     }
                 }
@@ -974,14 +1137,16 @@ impl MotionLayer {
             return;
         }
         let decay_s = self.config.decay_s;
-        self.hit_cells.erase_if(|cell| {
+        if self.hit_cells.erase_if(|cell| {
             let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
                 cell.last_free_s
             } else {
                 cell.last_hit_s
             };
             age_source >= 0.0 && now_s - age_source > decay_s
-        });
+        }) {
+            self.hit_entries_compacted = true;
+        }
         self.free_cells.prune(now_s, decay_s);
         self.refresh_stats();
     }
@@ -1034,8 +1199,14 @@ impl MotionLayer {
         self.free_cells.clear();
         self.output_cells_scratch.clear();
         self.reduced_cells_scratch.clear();
+        self.out_grid_scratch.clear();
+        self.out_pts_scratch.clear();
+        self.red_grid_scratch.clear();
+        self.red_pts_scratch.clear();
         self.ranked_scratch.clear();
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.ray_scratch.clear();
         self.hit_dilated_grid.clear();
@@ -1045,6 +1216,7 @@ impl MotionLayer {
         self.candidate_nodes_scratch.clear();
         self.candidate_index_scratch.clear();
         self.candidate_grid.clear();
+        self.cand_node_grid.clear();
         self.cluster_queue_scratch.clear();
         self.cluster_members_scratch.clear();
         self.cluster_tracks.clear();

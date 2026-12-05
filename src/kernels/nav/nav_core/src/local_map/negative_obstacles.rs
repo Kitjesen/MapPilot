@@ -98,13 +98,15 @@ impl LocalObstacleMap {
             self.neg_raw.resize(bplane, 0);
             self.neg_confirmed.resize(bplane, 0);
             self.neg_support.resize(bplane, 0);
+            self.neg_bridge_z.resize(bplane, i16::MIN);
             self.neg_mapped_z.resize(bplane, i16::MIN);
             self.neg_mapped_dist2.resize(bplane, f32::MAX);
         }
         let floor_z = &mut self.neg_floor_z[..bplane];
         floor_z.fill(i16::MIN);
 
-        // Pass 1: sparse byte-skipping scan of highest measured ground-band Z per column.
+        // Pass 1: 64-bit word-skipping scan of highest measured ground-band Z per column.
+        let meas_len = measured_out.len();
         for lz in drop_z0..=sup_z1 {
             let z_val = lz as i16;
             let z_off = lz * plane;
@@ -115,25 +117,49 @@ impl LocalObstacleMap {
                 let last_bit = row_lin + bx1;
                 let first_byte = first_bit >> 3;
                 let last_byte = last_bit >> 3;
-                for byte_i in first_byte..=last_byte {
-                    let mut b = measured_out[byte_i];
-                    if b == 0 {
-                        continue;
-                    }
-                    if byte_i == first_byte {
-                        b &= 0xFFu8 << (first_bit & 7);
-                    }
-                    if byte_i == last_byte {
-                        let end_off = last_bit & 7;
-                        if end_off < 7 {
-                            b &= (1u8 << (end_off + 1)) - 1;
+                let mut byte_i = first_byte;
+                while byte_i <= last_byte {
+                    let rem_bytes = last_byte - byte_i + 1;
+                    if rem_bytes >= 8 && byte_i + 8 <= meas_len {
+                        let mut w = u64::from_le_bytes(
+                            measured_out[byte_i..byte_i + 8].try_into().unwrap(),
+                        );
+                        if byte_i == first_byte {
+                            w &= u64::MAX << (first_bit & 7);
                         }
-                    }
-                    while b != 0 {
-                        let tz = b.trailing_zeros() as usize;
-                        b &= b - 1;
-                        let lx = (byte_i << 3) + tz - row_lin;
-                        floor_z[sub_row + (lx - bx0)] = z_val;
+                        if byte_i + 7 == last_byte {
+                            let end_off = last_bit & 7;
+                            if end_off < 7 {
+                                w &= (1u64 << (56 + end_off + 1)) - 1;
+                            }
+                        }
+                        while w != 0 {
+                            let tz = w.trailing_zeros() as usize;
+                            w &= w - 1;
+                            let lx = (byte_i << 3) + tz - row_lin;
+                            floor_z[sub_row + (lx - bx0)] = z_val;
+                        }
+                        byte_i += 8;
+                    } else {
+                        let mut b = measured_out[byte_i];
+                        if b != 0 {
+                            if byte_i == first_byte {
+                                b &= 0xFFu8 << (first_bit & 7);
+                            }
+                            if byte_i == last_byte {
+                                let end_off = last_bit & 7;
+                                if end_off < 7 {
+                                    b &= (1u8 << (end_off + 1)) - 1;
+                                }
+                            }
+                            while b != 0 {
+                                let tz = b.trailing_zeros() as usize;
+                                b &= b - 1;
+                                let lx = (byte_i << 3) + tz - row_lin;
+                                floor_z[sub_row + (lx - bx0)] = z_val;
+                            }
+                        }
+                        byte_i += 1;
                     }
                 }
             }
@@ -179,6 +205,9 @@ impl LocalObstacleMap {
         let bridge_radius = ((0.20 / res).ceil() as isize).clamp(2, 4);
         let support_mask = &mut self.neg_support[..bplane];
         support_mask.fill(0);
+        let bridge_z = &mut self.neg_bridge_z[..bplane];
+        bridge_z.fill(i16::MIN);
+        let ground_bin = z_idx(ground_z).clamp(0, sz as i32 - 1) as i16;
         self.neg_queue.clear();
         for r in 0..bh {
             let cy = min_y + ((by0 + r) as f64 + 0.5) * res;
@@ -201,6 +230,7 @@ impl LocalObstacleMap {
                     }
                 } else if d2 <= 0.35 * 0.35 {
                     support_mask[idx] = 2;
+                    bridge_z[idx] = ground_bin;
                 }
             }
         }
@@ -285,6 +315,9 @@ impl LocalObstacleMap {
                                         let sidx = sr * bw + sc;
                                         if support_mask[sidx] == 0 {
                                             support_mask[sidx] = 2;
+                                            bridge_z[sidx] = tdz;
+                                        } else if support_mask[sidx] == 2 && tdz > bridge_z[sidx] {
+                                            bridge_z[sidx] = tdz;
                                         }
                                     }
                                     if support_mask[tidx] == 0 {
@@ -371,78 +404,186 @@ impl LocalObstacleMap {
             }
         }
 
-        // Pass 3: sparse byte-skipping scan for sub-ground drop-off evidence.
+        // Pass 3: precompute per-column integer Z thresholds & active-row bitmask once,
+        // then run a 64-bit word-skipping scan over sub-ground drop-off evidence.
         let raw_drop = &mut self.neg_raw[..bplane];
         raw_drop.fill(0);
-        let mut raw_count = 0usize;
+        let row_words = bw.div_ceil(64);
+        if self.neg_max_free_z.len() < bplane {
+            self.neg_max_free_z.resize(bplane, i16::MIN);
+            self.neg_max_occ_z.resize(bplane, i16::MIN);
+        }
+        let act_len = bh * row_words;
+        if self.neg_active_row_words.len() < act_len {
+            self.neg_active_row_words.resize(act_len, 0);
+        }
+        let max_free_z = &mut self.neg_max_free_z[..bplane];
+        let max_occ_z = &mut self.neg_max_occ_z[..bplane];
+        let active_words = &mut self.neg_active_row_words[..act_len];
+        active_words.fill(0);
+
         let ground_drop_z = ground_z - 0.30;
-        for lz in drop_z0..=drop_z1 {
-            let z_center = min_z + (lz as f64 + 0.5) * res;
-            let free_ok = z_center <= ground_drop_z;
-            let z_off = lz * plane;
-            for ly in by0..=by1 {
-                let cy = min_y + (ly as f64 + 0.5) * res;
-                let dy = cy - robot_xy[1];
-                if dy.abs() > MAX_NEG_RANGE_M {
+        let max_z_for_strict = |limit: f64| -> i16 {
+            if !limit.is_finite() {
+                return drop_z1 as i16;
+            }
+            let mut z = (((limit - min_z) / res - 0.5).floor() as i32)
+                .clamp(drop_z0 as i32 - 1, drop_z1 as i32);
+            while z < drop_z1 as i32 && (min_z + ((z + 1) as f64 + 0.5) * res) < limit {
+                z += 1;
+            }
+            while z >= drop_z0 as i32 && (min_z + (z as f64 + 0.5) * res) >= limit {
+                z -= 1;
+            }
+            if z < drop_z0 as i32 {
+                i16::MIN
+            } else {
+                z as i16
+            }
+        };
+        let max_free_base = {
+            let mut z = (((ground_drop_z - min_z) / res - 0.5).floor() as i32)
+                .clamp(drop_z0 as i32 - 1, drop_z1 as i32);
+            while z < drop_z1 as i32 && (min_z + ((z + 1) as f64 + 0.5) * res) <= ground_drop_z {
+                z += 1;
+            }
+            while z >= drop_z0 as i32 && (min_z + (z as f64 + 0.5) * res) > ground_drop_z {
+                z -= 1;
+            }
+            if z < drop_z0 as i32 {
+                i16::MIN
+            } else {
+                z as i16
+            }
+        };
+        let max_occ_base = max_z_for_strict(z_min_flat);
+
+        let mut any_active_col = false;
+        for r in 0..bh {
+            let cy = min_y + ((by0 + r) as f64 + 0.5) * res;
+            let dy = cy - robot_xy[1];
+            if dy.abs() > MAX_NEG_RANGE_M {
+                continue;
+            }
+            let dy_sq = dy * dy;
+            let sub_row = r * bw;
+            let aw_row = r * row_words;
+            for c in 0..bw {
+                let sub_xy = sub_row + c;
+                if support_mask[sub_xy] == 1 {
                     continue;
                 }
-                let dy_sq = dy * dy;
-                let row_lin = z_off + ly * sx;
-                let sub_row = (ly - by0) * bw;
-                let first_bit = row_lin + bx0;
-                let last_bit = row_lin + bx1;
-                let first_byte = first_bit >> 3;
-                let last_byte = last_bit >> 3;
-                for byte_i in first_byte..=last_byte {
-                    let fb = known_free[byte_i];
-                    let ob = measured_out[byte_i];
-                    let mut m = if free_ok { fb | ob } else { ob };
-                    if m == 0 {
+                let cx = min_x + ((bx0 + c) as f64 + 0.5) * res;
+                let dx = cx - robot_xy[0];
+                let dist_sq = dx * dx + dy_sq;
+                if !(MIN_NEG_RANGE_SQ..=MAX_NEG_RANGE_SQ).contains(&dist_sq) {
+                    continue;
+                }
+                let dz_i = dilated_z[sub_xy];
+                if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= z_min_flat {
+                    continue;
+                }
+                let mut upper_strict = f64::INFINITY;
+                if support_mask[sub_xy] == 2 {
+                    let bz = bridge_z[sub_xy];
+                    if bz != i16::MIN {
+                        upper_strict = upper_strict.min(min_z + (bz as f64 + 0.5) * res - 0.22);
+                    }
+                }
+                let mz = mapped_z[sub_xy];
+                if mz != i16::MIN {
+                    upper_strict = upper_strict.min(min_z + (mz as f64 + 0.5) * res - 0.22);
+                }
+                let lim_strict = max_z_for_strict(upper_strict);
+                let mf = max_free_base.min(lim_strict);
+                let mo = max_occ_base.min(lim_strict);
+                if mf == i16::MIN && mo == i16::MIN {
+                    continue;
+                }
+                max_free_z[sub_xy] = mf;
+                max_occ_z[sub_xy] = mo;
+                active_words[aw_row + (c >> 6)] |= 1u64 << (c & 63);
+                any_active_col = true;
+            }
+        }
+
+        let mut raw_count = 0usize;
+        if any_active_col {
+            let kf_len = known_free.len();
+            for lz in drop_z0..=drop_z1 {
+                let lz_i16 = lz as i16;
+                let free_ok = lz_i16 <= max_free_base;
+                let z_off = lz * plane;
+                for r in 0..bh {
+                    let aw_row = r * row_words;
+                    if active_words[aw_row..aw_row + row_words]
+                        .iter()
+                        .all(|&w| w == 0)
+                    {
                         continue;
                     }
-                    if byte_i == first_byte {
-                        m &= 0xFFu8 << (first_bit & 7);
-                    }
-                    if byte_i == last_byte {
-                        let end_off = last_bit & 7;
-                        if end_off < 7 {
-                            m &= (1u8 << (end_off + 1)) - 1;
-                        }
-                    }
-                    while m != 0 {
-                        let tz = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let lx = (byte_i << 3) + tz - row_lin;
-                        let sub_xy = sub_row + (lx - bx0);
-                        if raw_drop[sub_xy] != 0 || support_mask[sub_xy] != 0 {
+                    let ly = by0 + r;
+                    let row_lin = z_off + ly * sx;
+                    let sub_row = r * bw;
+                    for rw in 0..row_words {
+                        let act = active_words[aw_row + rw];
+                        if act == 0 {
                             continue;
                         }
-                        let mz = mapped_z[sub_xy];
-                        if mz != i16::MIN {
-                            let z_map = min_z + (mz as f64 + 0.5) * res;
-                            if z_center >= z_map - 0.28 {
-                                continue;
+                        let c0 = rw << 6;
+                        let count = (bw - c0).min(64);
+                        let bit_start = row_lin + bx0 + c0;
+                        let byte_start = bit_start >> 3;
+                        let bit_off = (bit_start & 7) as u32;
+                        let read_aligned_u64 = |buf: &[u8]| -> u64 {
+                            if byte_start + 9 <= buf.len() {
+                                let lo = u64::from_le_bytes(
+                                    buf[byte_start..byte_start + 8].try_into().unwrap(),
+                                );
+                                if bit_off == 0 {
+                                    lo
+                                } else {
+                                    (lo >> bit_off) | ((buf[byte_start + 8] as u64) << (64 - bit_off))
+                                }
+                            } else {
+                                let mut acc = 0u64;
+                                let need_bytes = ((bit_off as usize) + count).div_ceil(8);
+                                for bi in 0..need_bytes.min(buf.len().saturating_sub(byte_start)) {
+                                    let b = buf[byte_start + bi] as u64;
+                                    let sh = (bi as i32) * 8 - (bit_off as i32);
+                                    if (0..64).contains(&sh) {
+                                        acc |= b << sh;
+                                    } else if sh < 0 {
+                                        acc |= b >> (-sh);
+                                    }
+                                }
+                                acc
                             }
-                        }
-                        let cx = min_x + (lx as f64 + 0.5) * res;
-                        let dx = cx - robot_xy[0];
-                        let dist_sq = dx * dx + dy_sq;
-                        if !(MIN_NEG_RANGE_SQ..=MAX_NEG_RANGE_SQ).contains(&dist_sq) {
-                            continue;
-                        }
-                        let dist = dist_sq.sqrt();
-                        // Any measured surface above the ~15 deg ramp envelope counts as ground support.
-                        let ramp_min_z = ground_z - 0.25 - 0.28 * (dist - 0.5).max(0.0);
-                        let dz_i = dilated_z[sub_xy];
-                        if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= ramp_min_z {
-                            continue;
-                        }
-                        let bit = 1u8 << tz;
-                        let is_free = (fb & bit) != 0;
-                        let is_occ = (ob & bit) != 0;
-                        if (is_free && free_ok) || (is_occ && z_center < ramp_min_z) {
-                            raw_drop[sub_xy] = 1;
-                            raw_count += 1;
+                        };
+                        let fw = if free_ok && byte_start < kf_len {
+                            read_aligned_u64(known_free)
+                        } else {
+                            0
+                        };
+                        let ow = if byte_start < meas_len {
+                            read_aligned_u64(measured_out)
+                        } else {
+                            0
+                        };
+                        let mut m = (fw | ow) & act;
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let c = c0 + tz;
+                            let sub_xy = sub_row + c;
+                            let bit = 1u64 << tz;
+                            let hit_free = (fw & bit) != 0 && lz_i16 <= max_free_z[sub_xy];
+                            let hit_occ = (ow & bit) != 0 && lz_i16 <= max_occ_z[sub_xy];
+                            if hit_free || hit_occ {
+                                raw_drop[sub_xy] = 1;
+                                raw_count += 1;
+                                active_words[aw_row + rw] &= !bit;
+                            }
                         }
                     }
                 }
@@ -485,8 +626,11 @@ impl LocalObstacleMap {
         }
 
         // Pass 5: back-trace across lip-shadow triangle toward robot until floor support.
+        // Side cliffs outside `mapped_z` stop at the mapped stair corridor, while deep holes
+        // confirmed inside `mapped_z` (e.g. a missing tread) back-trace to real observed floor.
         self.neg_shadow.clear();
         for &(lx, ly) in &self.neg_list {
+            let src_in_mapped = mapped_z[(ly - by0) * bw + (lx - bx0)] != i16::MIN;
             let cx = min_x + (lx as f64 + 0.5) * res;
             let cy = min_y + (ly as f64 + 0.5) * res;
             let dx = robot_xy[0] - cx;
@@ -517,13 +661,14 @@ impl LocalObstacleMap {
                 let ulx = nlx as usize;
                 let uly = nly as usize;
                 let sub_nxy = (uly - by0) * bw + (ulx - bx0);
-                if support_mask[sub_nxy] != 0 || mapped_z[sub_nxy] != i16::MIN {
+                if support_mask[sub_nxy] == 1
+                    || (!src_in_mapped
+                        && (support_mask[sub_nxy] != 0 || mapped_z[sub_nxy] != i16::MIN))
+                {
                     break;
                 }
-                let ndist = (tx - robot_xy[0]).hypot(ty - robot_xy[1]);
-                let ramp_min_z = ground_z - 0.25 - 0.28 * (ndist - 0.5).max(0.0);
                 let dz_i = dilated_z[sub_nxy];
-                if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= ramp_min_z {
+                if dz_i != i16::MIN && (min_z + (dz_i as f64 + 0.5) * res) >= z_min_flat {
                     break;
                 }
                 if confirmed_mask[sub_nxy] == 0 {
@@ -551,46 +696,166 @@ impl LocalObstacleMap {
             }
         }
         if inf_z0 <= inf_z1 {
+            let row_words = sx.div_ceil(64);
+            let plane_rw = sy * row_words;
+            let r_max = self.inflate_xy_cells.max(0) as usize;
+            let last_word_mask = if sx & 63 == 0 {
+                u64::MAX
+            } else {
+                (1u64 << (sx & 63)) - 1
+            };
             let plane_words = plane.div_ceil(64);
             if self.neg_inflated_2d.len() < plane_words {
                 self.neg_inflated_2d.resize(plane_words, 0);
             }
-            let inf_2d = &mut self.neg_inflated_2d[..plane_words];
-            inf_2d.fill(0);
-            for &(lx, ly) in &self.neg_list {
-                for span in &self.spans {
-                    let ty = ly as i32 + span.dy;
-                    if ty < 0 || ty >= sy as i32 {
+            if row_words <= 4 && r_max <= 16 && (sx & 7) == 0 {
+                // Word-parallel 2D circular disk dilation (O(sy) register ops instead of O(N*spans)).
+                if self.inf_out_plane.len() < plane_rw {
+                    self.inf_out_plane.resize(plane_rw, 0);
+                }
+                if self.inf_z_prefix.len() < plane_rw {
+                    self.inf_z_prefix.resize(plane_rw, 0);
+                }
+                let src_rows = &mut self.inf_z_prefix[..plane_rw];
+                src_rows.fill(0);
+                for &(lx, ly) in &self.neg_list {
+                    src_rows[ly * row_words + (lx >> 6)] |= 1u64 << (lx & 63);
+                }
+                let dst_rows = &mut self.inf_out_plane[..plane_rw];
+                dst_rows.fill(0);
+                let mut hx_reg = [[0u64; 4]; 17];
+                for ly in 0..sy {
+                    let row_off = ly * row_words;
+                    let mut r0 = [0u64; 4];
+                    let mut any = 0u64;
+                    for w in 0..row_words {
+                        let v = src_rows[row_off + w];
+                        r0[w] = v;
+                        any |= v;
+                    }
+                    if any == 0 {
                         continue;
                     }
-                    let tx0 = (lx as i32 + span.x_min).max(0) as usize;
-                    let tx1 = (lx as i32 + span.x_max).min(sx as i32 - 1) as usize;
-                    if tx0 > tx1 {
-                        continue;
-                    }
-                    let row = (ty as usize) * sx;
-                    let start = row + tx0;
-                    let end = row + tx1;
-                    let wi0 = start >> 6;
-                    let wi1 = end >> 6;
-                    let m0 = u64::MAX << (start & 63);
-                    let end_off = end & 63;
-                    let m1 = if end_off == 63 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (end_off + 1)) - 1
-                    };
-                    if wi0 == wi1 {
-                        inf_2d[wi0] |= m0 & m1;
-                    } else {
-                        inf_2d[wi0] |= m0;
-                        for w in &mut inf_2d[wi0 + 1..wi1] {
-                            *w = u64::MAX;
+                    hx_reg[0] = r0;
+                    for r in 1..=r_max {
+                        let prev = hx_reg[r - 1];
+                        let mut cur = [0u64; 4];
+                        cur[0] = prev[0] | (prev[0] << 1) | (prev[0] >> 1);
+                        if row_words > 1 {
+                            cur[0] |= prev[1] << 63;
+                            cur[1] = prev[1] | (prev[1] << 1) | (prev[1] >> 1) | (prev[0] >> 63);
+                            if row_words > 2 {
+                                cur[1] |= prev[2] << 63;
+                                cur[2] =
+                                    prev[2] | (prev[2] << 1) | (prev[2] >> 1) | (prev[1] >> 63);
+                                if row_words > 3 {
+                                    cur[2] |= prev[3] << 63;
+                                    cur[3] = prev[3]
+                                        | (prev[3] << 1)
+                                        | (prev[3] >> 1)
+                                        | (prev[2] >> 63);
+                                }
+                            }
                         }
-                        inf_2d[wi1] |= m1;
+                        cur[row_words - 1] &= last_word_mask;
+                        hx_reg[r] = cur;
+                    }
+                    for span in &self.spans {
+                        let ny = ly as i32 + span.dy;
+                        if ny < 0 || ny >= sy as i32 {
+                            continue;
+                        }
+                        let src = hx_reg[span.x_max as usize];
+                        let dst_off = (ny as usize) * row_words;
+                        for w in 0..row_words {
+                            dst_rows[dst_off + w] |= src[w];
+                        }
+                    }
+                }
+                let inf_2d = &mut self.neg_inflated_2d[..plane_words];
+                inf_2d.fill(0);
+                let mut wi = 0usize;
+                let mut acc = 0u64;
+                let mut bits = 0u32;
+                for ly in 0..sy {
+                    let src_row = &dst_rows[ly * row_words..(ly + 1) * row_words];
+                    let mut rem = sx;
+                    for &val in src_row {
+                        let take = rem.min(64) as u32;
+                        let v = if take == 64 {
+                            val
+                        } else {
+                            val & ((1u64 << take) - 1)
+                        };
+                        if bits == 0 {
+                            if take == 64 {
+                                inf_2d[wi] = v;
+                                wi += 1;
+                            } else {
+                                acc = v;
+                                bits = take;
+                            }
+                        } else {
+                            acc |= v << bits;
+                            if bits + take >= 64 {
+                                inf_2d[wi] = acc;
+                                wi += 1;
+                                let overflow = bits + take - 64;
+                                acc = if overflow == 0 {
+                                    0
+                                } else {
+                                    v >> (64 - bits)
+                                };
+                                bits = overflow;
+                            } else {
+                                bits += take;
+                            }
+                        }
+                        rem -= take as usize;
+                    }
+                }
+                if bits > 0 {
+                    inf_2d[wi] = acc;
+                }
+            } else {
+                let inf_2d = &mut self.neg_inflated_2d[..plane_words];
+                inf_2d.fill(0);
+                for &(lx, ly) in &self.neg_list {
+                    for span in &self.spans {
+                        let ty = ly as i32 + span.dy;
+                        if ty < 0 || ty >= sy as i32 {
+                            continue;
+                        }
+                        let tx0 = (lx as i32 + span.x_min).max(0) as usize;
+                        let tx1 = (lx as i32 + span.x_max).min(sx as i32 - 1) as usize;
+                        if tx0 > tx1 {
+                            continue;
+                        }
+                        let row = (ty as usize) * sx;
+                        let start = row + tx0;
+                        let end = row + tx1;
+                        let wi0 = start >> 6;
+                        let wi1 = end >> 6;
+                        let m0 = u64::MAX << (start & 63);
+                        let end_off = end & 63;
+                        let m1 = if end_off == 63 {
+                            u64::MAX
+                        } else {
+                            (1u64 << (end_off + 1)) - 1
+                        };
+                        if wi0 == wi1 {
+                            inf_2d[wi0] |= m0 & m1;
+                        } else {
+                            inf_2d[wi0] |= m0;
+                            for w in &mut inf_2d[wi0 + 1..wi1] {
+                                *w = u64::MAX;
+                            }
+                            inf_2d[wi1] |= m1;
+                        }
                     }
                 }
             }
+            let inf_2d = &self.neg_inflated_2d[..plane_words];
 
             #[cfg(target_endian = "little")]
             let byte_aligned = (plane & 7) == 0;
@@ -598,25 +863,26 @@ impl LocalObstacleMap {
             let byte_aligned = false;
 
             if byte_aligned {
-                #[cfg(target_endian = "little")]
-                {
-                    let slice_bytes = plane >> 3;
-                    let src = &words_as_le_bytes(inf_2d)[..slice_bytes];
-                    let chunks = slice_bytes >> 3;
-                    let tail_start = chunks << 3;
-                    for nz in inf_z0..=inf_z1 {
-                        let dst = &mut inflated_out[nz * slice_bytes..(nz + 1) * slice_bytes];
-                        for c in 0..chunks {
+                let slice_bytes = plane >> 3;
+                let chunks = slice_bytes >> 3;
+                let tail_start = chunks << 3;
+                let tail_bytes = if tail_start < slice_bytes {
+                    inf_2d[chunks].to_le_bytes()
+                } else {
+                    [0u8; 8]
+                };
+                for nz in inf_z0..=inf_z1 {
+                    let dst = &mut inflated_out[nz * slice_bytes..(nz + 1) * slice_bytes];
+                    for c in 0..chunks {
+                        let s = inf_2d[c];
+                        if s != 0 {
                             let off = c << 3;
-                            let s = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                            if s != 0 {
-                                let d = u64::from_le_bytes(dst[off..off + 8].try_into().unwrap());
-                                dst[off..off + 8].copy_from_slice(&(d | s).to_le_bytes());
-                            }
+                            let d = u64::from_le_bytes(dst[off..off + 8].try_into().unwrap());
+                            dst[off..off + 8].copy_from_slice(&(d | s).to_le_bytes());
                         }
-                        for i in tail_start..slice_bytes {
-                            dst[i] |= src[i];
-                        }
+                    }
+                    for i in tail_start..slice_bytes {
+                        dst[i] |= tail_bytes[i - tail_start];
                     }
                 }
             } else {
@@ -687,6 +953,7 @@ impl LocalObstacleMap {
                 continue;
             }
             let mut free_neighbors = 0u8;
+            let mut has_occ_neighbor = false;
             let dirs: [(isize, isize, isize); 6] = [
                 (-1, 0, 0),
                 (1, 0, 0),
@@ -695,7 +962,7 @@ impl LocalObstacleMap {
                 (0, 0, -1),
                 (0, 0, 1),
             ];
-            for (ddx, ddy, ddz) in dirs {
+            for (dir_i, (ddx, ddy, ddz)) in dirs.iter().enumerate() {
                 let nx = lx as isize + ddx;
                 let ny = ly as isize + ddy;
                 let nz = lz as isize + ddz;
@@ -709,19 +976,19 @@ impl LocalObstacleMap {
                     continue;
                 }
                 let np = self.phys_index(nx as usize, ny as usize, nz as usize);
-                let lfs = self.last_free_scan[np];
-                if lfs > 0
+                if test_bit(&self.occupied_bits, np) {
+                    // Connected structure (e.g. thin vertical pole, chair leg, wall edge)
+                    // must not be eroded by passing rays.
+                    has_occ_neighbor = true;
+                    break;
+                }
+                if (cell.adj_free_mask & (1u8 << dir_i)) != 0
                     && test_bit(&self.known_free_bits, np)
-                    && !test_bit(&self.occupied_bits, np)
-                    && self.scan_epoch_base + (lfs as u64) > cell.last_scan
                 {
                     free_neighbors += 1;
-                    if free_neighbors >= 2 {
-                        break;
-                    }
                 }
             }
-            if free_neighbors >= 2 {
+            if !has_occ_neighbor && free_neighbors >= 2 {
                 to_clear.push((lx, ly, lz, p));
             }
         }
@@ -729,16 +996,22 @@ impl LocalObstacleMap {
         if to_clear.is_empty() {
             return 0;
         }
-        for &(lx, ly, lz, p) in &to_clear {
+        for &(_lx, _ly, lz, p) in &to_clear {
             if test_bit(&self.occupied_bits, p) {
                 clear_bit(&mut self.occupied_bits, p);
                 self.occupied_count -= 1;
                 self.hit_bounds.remove(&(p as u32));
-                self.update_inflation(lx, ly, lz, -1);
+                self.inflation_dirty = true;
+                if !self.inf_all_dirty {
+                    self.inf_occ_z_dirty[lz] = true;
+                }
             }
             // Return pruned cells to unknown instead of known-free so pruning cannot cascade.
             self.log_odds[p] = 0;
-            self.last_free_scan[p] = 0;
+            clear_bit(&mut self.saturated_free_bits, p);
+        }
+        if self.inflation_dirty {
+            self.rebuild_inflated();
         }
         self.generation = self.generation.wrapping_add(1);
         to_clear.len()
@@ -794,88 +1067,454 @@ impl LocalObstacleMap {
         let gx1 = (max_wx / col_res_m).floor() as i32;
         let gy0 = (min_wy / col_res_m).floor() as i32;
         let gy1 = (max_wy / col_res_m).floor() as i32;
+        if gx0 > gx1 || gy0 > gy1 {
+            return Vec::new();
+        }
         let max_r_sq = max_range_m * max_range_m;
 
-        let mut out = Vec::new();
-        for gy in gy0..=gy1 {
+        #[cold]
+        fn span_any_set_multi(bits: &[u64], mut s: usize, mut rem: usize) -> bool {
+            while rem > 0 {
+                let wi = s >> 6;
+                let bo = s & 63;
+                let take = (64 - bo).min(rem);
+                let mask = if take == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << take) - 1) << bo
+                };
+                if (bits[wi] & mask) != 0 {
+                    return true;
+                }
+                s += take;
+                rem -= take;
+            }
+            false
+        }
+
+        #[inline(always)]
+        fn span_any_set(bits: &[u64], start: usize, len: usize) -> bool {
+            let bo = start & 63;
+            if bo + len <= 64 {
+                let mask = if len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << len) - 1) << bo
+                };
+                return (bits[start >> 6] & mask) != 0;
+            }
+            span_any_set_multi(bits, start, len)
+        }
+
+        #[cold]
+        fn span_count_ones_multi(bits: &[u64], mut s: usize, mut rem: usize) -> usize {
+            let mut acc = 0usize;
+            while rem > 0 {
+                let wi = s >> 6;
+                let bo = s & 63;
+                let take = (64 - bo).min(rem);
+                let mask = if take == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << take) - 1) << bo
+                };
+                acc += (bits[wi] & mask).count_ones() as usize;
+                s += take;
+                rem -= take;
+            }
+            acc
+        }
+
+        #[inline(always)]
+        fn span_count_ones(bits: &[u64], start: usize, len: usize) -> usize {
+            let bo = start & 63;
+            if bo + len <= 64 {
+                let mask = if len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << len) - 1) << bo
+                };
+                return (bits[start >> 6] & mask).count_ones() as usize;
+            }
+            span_count_ones_multi(bits, start, len)
+        }
+
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let plane = self.plane_xy;
+        let rx = self.ring[0];
+        let ry = self.ring[1];
+        let rz = self.ring[2];
+        let n_gx = (gx1 - gx0 + 1) as usize;
+        let n_gy = (gy1 - gy0 + 1) as usize;
+
+        #[derive(Clone, Copy)]
+        struct XSpan {
+            wx: f64,
+            px_start: usize,
+            x_first: usize,
+            x_second: usize,
+        }
+        let mut x_spans = Vec::with_capacity(n_gx);
+        for gx in gx0..=gx1 {
+            let wx = (gx as f64 + 0.5) * col_res_m;
+            let lx0 =
+                (((gx as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[0]).max(0);
+            let lx1 = ((((gx + 1) as f64 * col_res_m) / res).floor() as i32
+                - 1
+                - self.origin_cell[0])
+                .min(sx as i32 - 1);
+            if lx0 > lx1 {
+                x_spans.push(XSpan {
+                    wx,
+                    px_start: 0,
+                    x_first: 0,
+                    x_second: 0,
+                });
+            } else {
+                let nx = (lx1 - lx0 + 1) as usize;
+                let px_start = wrap_add(rx, lx0 as usize, sx);
+                let x_first = nx.min(sx - px_start);
+                x_spans.push(XSpan {
+                    wx,
+                    px_start,
+                    x_first,
+                    x_second: nx - x_first,
+                });
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct YRow {
+            wy: f64,
+            py_start: usize,
+            y_first: usize,
+            y_second: usize,
+            ix_lo: usize,
+            ix_hi: usize,
+        }
+        const BLOCKED_OR_SKIP: u8 = u8::MAX;
+        let mut free_hits = vec![BLOCKED_OR_SKIP; n_gx * n_gy];
+        let mut free_z_mask = vec![0u64; n_gx * n_gy];
+        let mut y_rows = Vec::with_capacity(n_gy);
+        for (iy, gy) in (gy0..=gy1).enumerate() {
             let wy = (gy as f64 + 0.5) * col_res_m;
             let dy = wy - sensor_origin[1];
-            if dy * dy > max_r_sq {
+            let dy2 = dy * dy;
+            if dy2 > max_r_sq {
+                y_rows.push(YRow {
+                    wy,
+                    py_start: 0,
+                    y_first: 0,
+                    y_second: 0,
+                    ix_lo: 1,
+                    ix_hi: 0,
+                });
                 continue;
             }
-            let ly0 = (((gy as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[1]).max(0);
+            let ly0 =
+                (((gy as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[1]).max(0);
             let ly1 = ((((gy + 1) as f64 * col_res_m) / res).floor() as i32
                 - 1
                 - self.origin_cell[1])
-                .min(self.sy as i32 - 1);
+                .min(sy as i32 - 1);
             if ly0 > ly1 {
+                y_rows.push(YRow {
+                    wy,
+                    py_start: 0,
+                    y_first: 0,
+                    y_second: 0,
+                    ix_lo: 1,
+                    ix_hi: 0,
+                });
                 continue;
             }
-            for gx in gx0..=gx1 {
-                let wx = (gx as f64 + 0.5) * col_res_m;
-                let dx = wx - sensor_origin[0];
-                if dx * dx + dy * dy > max_r_sq {
+            let ny = (ly1 - ly0 + 1) as usize;
+            let py_start = wrap_add(ry, ly0 as usize, sy);
+            let y_first = ny.min(sy - py_start);
+            let y_second = ny - y_first;
+            let mut ix_lo = n_gx;
+            let mut ix_hi = 0usize;
+            let row_base = iy * n_gx;
+            for (ix, xs) in x_spans.iter().enumerate() {
+                if xs.x_first == 0 {
                     continue;
                 }
-                let lx0 =
-                    (((gx as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[0]).max(0);
-                let lx1 = ((((gx + 1) as f64 * col_res_m) / res).floor() as i32
-                    - 1
-                    - self.origin_cell[0])
-                    .min(self.sx as i32 - 1);
-                if lx0 > lx1 {
-                    continue;
-                }
-
-                let mut blocked = false;
-                let mut free_hits = 0usize;
-                'band: for lz in z_clear_lo as usize..=z_clear_hi as usize {
-                    let pz = wrap_add(self.ring[2], lz, self.sz) * self.plane_xy;
-                    for ly in ly0 as usize..=ly1 as usize {
-                        let row = pz + wrap_add(self.ring[1], ly, self.sy) * self.sx;
-                        for lx in lx0 as usize..=lx1 as usize {
-                            let p = row + wrap_add(self.ring[0], lx, self.sx);
-                            if test_bit(&self.occupied_bits, p) {
-                                blocked = true;
-                                break 'band;
-                            }
-                            if test_bit(&self.known_free_bits, p) {
-                                free_hits += 1;
-                            }
-                        }
+                let dx = xs.wx - sensor_origin[0];
+                if dx * dx + dy2 <= max_r_sq {
+                    free_hits[row_base + ix] = 0;
+                    if ix < ix_lo {
+                        ix_lo = ix;
                     }
+                    ix_hi = ix;
                 }
-                if blocked || free_hits < 12 {
-                    continue;
-                }
-
-                // Only report finite live floor_z when measured floor hits exist in this column;
-                // otherwise NaN tells mls_core to keep existing floor and never fabricate over pits.
-                let mut floor_sum = 0.0_f64;
-                let mut floor_cnt = 0usize;
-                if z_floor_lo <= z_floor_hi {
-                    for lz in z_floor_lo as usize..=z_floor_hi as usize {
-                        let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
-                        let pz = wrap_add(self.ring[2], lz, self.sz) * self.plane_xy;
-                        for ly in ly0 as usize..=ly1 as usize {
-                            let row = pz + wrap_add(self.ring[1], ly, self.sy) * self.sx;
-                            for lx in lx0 as usize..=lx1 as usize {
-                                let p = row + wrap_add(self.ring[0], lx, self.sx);
-                                if test_bit(&self.occupied_bits, p) {
-                                    floor_sum += cz;
-                                    floor_cnt += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let floor_z = if floor_cnt >= 2 {
-                    floor_sum / (floor_cnt as f64)
-                } else {
-                    f64::NAN
-                };
-                out.push([wx, wy, floor_z, clear_min_z, clear_max_z]);
             }
+            y_rows.push(YRow {
+                wy,
+                py_start,
+                y_first,
+                y_second,
+                ix_lo,
+                ix_hi,
+            });
+        }
+
+        // Step 1: collapse `occupied_bits` across the clear Z band into a single L1-resident
+        // 2D plane bitset (5 KB for 200x200) and prune all occupied coarse columns upfront.
+        let occ_bits = &self.occupied_bits;
+        let free_bits = &self.known_free_bits;
+        let z_clear_base = z_clear_lo as usize;
+        if (plane & 63) == 0 {
+            let plane_words = plane >> 6;
+            let mut occ_2d = vec![0u64; plane_words];
+            for lz in z_clear_base..=z_clear_hi as usize {
+                let src_w = (wrap_add(rz, lz, sz) * plane) >> 6;
+                for w in 0..plane_words {
+                    occ_2d[w] |= occ_bits[src_w + w];
+                }
+            }
+            for (iy, yr) in y_rows.iter().enumerate() {
+                if yr.ix_lo > yr.ix_hi {
+                    continue;
+                }
+                let col_row = &mut free_hits[iy * n_gx..iy * n_gx + n_gx];
+                let mut check_occ_row = |py_row: usize| {
+                    for ix in yr.ix_lo..=yr.ix_hi {
+                        if col_row[ix] == BLOCKED_OR_SKIP {
+                            continue;
+                        }
+                        let xs = x_spans[ix];
+                        if span_any_set(&occ_2d, py_row + xs.px_start, xs.x_first)
+                            || (xs.x_second > 0 && span_any_set(&occ_2d, py_row, xs.x_second))
+                        {
+                            col_row[ix] = BLOCKED_OR_SKIP;
+                        }
+                    }
+                };
+                let mut py_row = yr.py_start * sx;
+                for _ in 0..yr.y_first {
+                    check_occ_row(py_row);
+                    py_row += sx;
+                }
+                if yr.y_second > 0 {
+                    py_row = 0;
+                    for _ in 0..yr.y_second {
+                        check_occ_row(py_row);
+                        py_row += sx;
+                    }
+                }
+            }
+        } else {
+            for lz in z_clear_base..=z_clear_hi as usize {
+                let pz_base = wrap_add(rz, lz, sz) * plane;
+                for (iy, yr) in y_rows.iter().enumerate() {
+                    if yr.ix_lo > yr.ix_hi {
+                        continue;
+                    }
+                    let col_row = &mut free_hits[iy * n_gx..iy * n_gx + n_gx];
+                    let mut check_occ_row = |py_row: usize| {
+                        for ix in yr.ix_lo..=yr.ix_hi {
+                            if col_row[ix] == BLOCKED_OR_SKIP {
+                                continue;
+                            }
+                            let xs = x_spans[ix];
+                            if span_any_set(occ_bits, py_row + xs.px_start, xs.x_first)
+                                || (xs.x_second > 0
+                                    && span_any_set(occ_bits, py_row, xs.x_second))
+                            {
+                                col_row[ix] = BLOCKED_OR_SKIP;
+                            }
+                        }
+                    };
+                    let mut py_row = pz_base + yr.py_start * sx;
+                    for _ in 0..yr.y_first {
+                        check_occ_row(py_row);
+                        py_row += sx;
+                    }
+                    if yr.y_second > 0 {
+                        py_row = pz_base;
+                        for _ in 0..yr.y_second {
+                            check_occ_row(py_row);
+                            py_row += sx;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact per-row surviving (unblocked) column indices once so the Z sweep skips
+        // all walls, out-of-range cells, and empty rows without re-testing `occ_bits`.
+        let mut active_ix_flat: Vec<u16> = Vec::with_capacity(n_gx * n_gy);
+        let mut row_active_span: Vec<(usize, usize)> = Vec::with_capacity(n_gy);
+        for (iy, yr) in y_rows.iter().enumerate() {
+            let start = active_ix_flat.len();
+            if yr.ix_lo <= yr.ix_hi {
+                let col_row = &free_hits[iy * n_gx..iy * n_gx + n_gx];
+                for ix in yr.ix_lo..=yr.ix_hi {
+                    if col_row[ix] != BLOCKED_OR_SKIP {
+                        active_ix_flat.push(ix as u16);
+                    }
+                }
+            }
+            row_active_span.push((start, active_ix_flat.len()));
+        }
+
+        // Step 2: Z-outer sequential sweep over `known_free_bits` for surviving columns only.
+        for lz in z_clear_base..=z_clear_hi as usize {
+            let pz_base = wrap_add(rz, lz, sz) * plane;
+            if !any_bit_in_range(free_bits, pz_base, plane) {
+                continue;
+            }
+            let z_rel = lz - z_clear_base;
+            let z_bit = if z_rel < 64 { 1u64 << z_rel } else { 0u64 };
+            for (iy, yr) in y_rows.iter().enumerate() {
+                let (a0, a1) = row_active_span[iy];
+                if a0 == a1 {
+                    continue;
+                }
+                let active_cols = &active_ix_flat[a0..a1];
+                let col_row = &mut free_hits[iy * n_gx..iy * n_gx + n_gx];
+                let mask_row = &mut free_z_mask[iy * n_gx..iy * n_gx + n_gx];
+                let mut scan_free_row = |py_row: usize| {
+                    if !any_bit_in_range(free_bits, py_row, sx) {
+                        return;
+                    }
+                    for &ix_u16 in active_cols {
+                        let ix = ix_u16 as usize;
+                        let fh = col_row[ix];
+                        let xs = x_spans[ix];
+                        if fh < 12 {
+                            let mut c =
+                                span_count_ones(free_bits, py_row + xs.px_start, xs.x_first);
+                            if xs.x_second > 0 {
+                                c += span_count_ones(free_bits, py_row, xs.x_second);
+                            }
+                            if c > 0 {
+                                col_row[ix] = fh.saturating_add(c.min(12) as u8).min(12);
+                                mask_row[ix] |= z_bit;
+                            }
+                        } else if (mask_row[ix] & z_bit) == 0
+                            && (span_any_set(free_bits, py_row + xs.px_start, xs.x_first)
+                                || (xs.x_second > 0
+                                    && span_any_set(free_bits, py_row, xs.x_second)))
+                        {
+                            mask_row[ix] |= z_bit;
+                        }
+                    }
+                };
+                let mut py_row = pz_base + yr.py_start * sx;
+                for _ in 0..yr.y_first {
+                    scan_free_row(py_row);
+                    py_row += sx;
+                }
+                if yr.y_second > 0 {
+                    py_row = pz_base;
+                    for _ in 0..yr.y_second {
+                        scan_free_row(py_row);
+                        py_row += sx;
+                    }
+                }
+            }
+        }
+
+        // Collect surviving columns in exact (gy, gx) order and accumulate live floor heights
+        // with the same Z-outer sequential scan.
+        let mut survivors: Vec<(usize, usize)> = Vec::new();
+        for (iy, yr) in y_rows.iter().enumerate() {
+            if yr.ix_lo > yr.ix_hi {
+                continue;
+            }
+            let row_base = iy * n_gx;
+            for ix in yr.ix_lo..=yr.ix_hi {
+                let fh = free_hits[row_base + ix];
+                if fh != BLOCKED_OR_SKIP && fh >= 12 {
+                    survivors.push((iy, ix));
+                }
+            }
+        }
+        if survivors.is_empty() {
+            return Vec::new();
+        }
+
+        let mut floor_sum = vec![0.0_f64; survivors.len()];
+        let mut floor_cnt = vec![0u32; survivors.len()];
+        if z_floor_lo <= z_floor_hi {
+            for lz in z_floor_lo as usize..=z_floor_hi as usize {
+                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                let pz_base = wrap_add(rz, lz, sz) * plane;
+                for (si, &(iy, ix)) in survivors.iter().enumerate() {
+                    let yr = y_rows[iy];
+                    let xs = x_spans[ix];
+                    let mut slice_cnt = 0usize;
+                    let mut py_row = pz_base + yr.py_start * sx;
+                    for _ in 0..yr.y_first {
+                        slice_cnt += span_count_ones(occ_bits, py_row + xs.px_start, xs.x_first);
+                        if xs.x_second > 0 {
+                            slice_cnt += span_count_ones(occ_bits, py_row, xs.x_second);
+                        }
+                        py_row += sx;
+                    }
+                    if yr.y_second > 0 {
+                        py_row = pz_base;
+                        for _ in 0..yr.y_second {
+                            slice_cnt +=
+                                span_count_ones(occ_bits, py_row + xs.px_start, xs.x_first);
+                            if xs.x_second > 0 {
+                                slice_cnt += span_count_ones(occ_bits, py_row, xs.x_second);
+                            }
+                            py_row += sx;
+                        }
+                    }
+                    if slice_cnt > 0 {
+                        floor_sum[si] += cz * (slice_cnt as f64);
+                        floor_cnt[si] += slice_cnt as u32;
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(survivors.len());
+        let n_z_slices = ((z_clear_hi - z_clear_lo + 1) as usize).min(64);
+        for (si, &(iy, ix)) in survivors.iter().enumerate() {
+            let mask = free_z_mask[iy * n_gx + ix];
+            // Report only the longest contiguous ray-observed free Z span so rays
+            // passing under an overhang never clear unobserved static voxels above it.
+            let (mut best_lo, mut best_len) = (0usize, 0usize);
+            let mut cur_lo = 0usize;
+            let mut cur_len = 0usize;
+            for b in 0..n_z_slices {
+                if (mask & (1u64 << b)) != 0 {
+                    if cur_len == 0 {
+                        cur_lo = b;
+                    }
+                    cur_len += 1;
+                    if cur_len > best_len {
+                        best_lo = cur_lo;
+                        best_len = cur_len;
+                    }
+                } else {
+                    cur_len = 0;
+                }
+            }
+            if best_len == 0 {
+                continue;
+            }
+            let obs_min_z =
+                ((self.origin_cell[2] + z_clear_lo + best_lo as i32) as f64 * res).max(clear_min_z);
+            let obs_max_z = ((self.origin_cell[2] + z_clear_lo + (best_lo + best_len) as i32)
+                as f64
+                * res)
+                .min(clear_max_z);
+            if obs_max_z <= obs_min_z {
+                continue;
+            }
+            let floor_z = if floor_cnt[si] >= 2 {
+                floor_sum[si] / (floor_cnt[si] as f64)
+            } else {
+                f64::NAN
+            };
+            out.push([x_spans[ix].wx, y_rows[iy].wy, floor_z, obs_min_z, obs_max_z]);
         }
         out
     }
@@ -913,37 +1552,69 @@ impl LocalObstacleMap {
         let sy = self.sy;
         let sz = self.sz;
         let plane = self.plane_xy;
-        let mut cols: HashMap<(i32, i32), (u32, f64, f64)> = HashMap::new();
+        let rx = self.ring[0];
+        let ry = self.ring[1];
+        let rz = self.ring[2];
+        let oz = self.origin_cell[2];
+        let ox_cell = self.origin_cell[0];
+        let oy_cell = self.origin_cell[1];
+
+        // Precompute exact physical-index Z ranges for [z_lo, z_hi] so ~75% of hit_bounds
+        // (floor + ceiling) reject with two integer comparisons and zero divisions.
+        let mut lz_lo = sz;
+        let mut lz_hi = 0usize;
+        for lz in 0..sz {
+            let cz = ((oz + lz as i32) as f64 + 0.5) * res;
+            if cz >= z_lo && cz <= z_hi {
+                if lz_lo == sz {
+                    lz_lo = lz;
+                }
+                lz_hi = lz;
+            }
+        }
+        if lz_lo == sz {
+            return Vec::new();
+        }
+        let z_cnt = lz_hi - lz_lo + 1;
+        let pz_start = wrap_add(rz, lz_lo, sz);
+        let z_first = z_cnt.min(sz - pz_start);
+        let z_second = z_cnt - z_first;
+        let p_lo1 = (pz_start * plane) as u32;
+        let p_hi1 = ((pz_start + z_first) * plane) as u32;
+        let p_hi2 = (z_second * plane) as u32;
+        let plane_u32 = plane as u32;
+        let sx_u32 = sx as u32;
+        let mut cols: FxHashMap<(i32, i32), (u32, f64, f64)> = FxHashMap::default();
 
         // Exclude unrefreshed transient trails from global pre-blocking while keeping them in
         // LocalObstacleMap for local collision avoidance.
         const MAX_LIVE_OBS_AGE_SCANS: u64 = 30;
         for (&phys_u32, cell) in &self.hit_bounds {
-            let p = phys_u32 as usize;
-            if !test_bit(&self.occupied_bits, p) {
+            if !((phys_u32 >= p_lo1 && phys_u32 < p_hi1) || (z_second > 0 && phys_u32 < p_hi2)) {
                 continue;
             }
             if self.scan_seq.saturating_sub(cell.last_scan) > MAX_LIVE_OBS_AGE_SCANS {
                 continue;
             }
-            let pz = p / plane;
-            let rem = p - pz * plane;
-            let py = rem / sx;
-            let px = rem - py * sx;
-            let lx = (px + sx - self.ring[0]) % sx;
-            let ly = (py + sy - self.ring[1]) % sy;
-            let lz = (pz + sz - self.ring[2]) % sz;
-            let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
-            let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
-            let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
-            if cz < z_lo || cz > z_hi {
+            let p = phys_u32 as usize;
+            if !test_bit(&self.occupied_bits, p) {
                 continue;
             }
+            let pz = (phys_u32 / plane_u32) as usize;
+            let rem = phys_u32 - (pz as u32) * plane_u32;
+            let py = (rem / sx_u32) as usize;
+            let px = (rem - (py as u32) * sx_u32) as usize;
+            let lx = unwrap_sub(px, rx, sx);
+            let ly = unwrap_sub(py, ry, sy);
+            let lz = unwrap_sub(pz, rz, sz);
+            let cx = ((ox_cell + lx as i32) as f64 + 0.5) * res;
+            let cy = ((oy_cell + ly as i32) as f64 + 0.5) * res;
             let dx = cx - sensor_origin[0];
             let dy = cy - sensor_origin[1];
             if dx * dx + dy * dy > max_r_sq {
                 continue;
             }
+            let cz = ((oz + lz as i32) as f64 + 0.5) * res;
             let gx = (cx / col_res_m).floor() as i32;
             let gy = (cy / col_res_m).floor() as i32;
             cols.entry((gx, gy))

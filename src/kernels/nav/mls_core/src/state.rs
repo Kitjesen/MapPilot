@@ -51,9 +51,9 @@ impl PlannerState {
     ) -> Self {
         let (surface, occupied_grid) =
             surfaces::extract_surfaces_from_sorted(&occupied, &[], surface_config);
-        let all_cells = graph_cells(&surface);
+        let all_cells = sorted_graph_cells(&surface);
         let (graph, cache) = edges::build_graph_with_cache_occupied(
-            &all_cells,
+            all_cells,
             graph_config,
             &[],
             Some((&occupied_grid, surface_config.clearance_cells)),

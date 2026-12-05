@@ -71,28 +71,105 @@ fn box_contains_point(b: &LtSlamIkdBox, p: &LtSlamPoint) -> bool {
         && p.z < b.vertex_max[2]
 }
 
+#[inline(always)]
+fn axis_min_dist_sq(q: f32, cell: i32) -> f32 {
+    let lo = cell as f32 * BUCKET_SIZE;
+    let hi = lo + BUCKET_SIZE;
+    let d = if q < lo {
+        lo - q
+    } else if q > hi {
+        q - hi
+    } else {
+        0.0
+    };
+    d * d
+}
+
 #[inline]
 fn bucket_min_dist_sq(q: [f32; 3], key: [i32; 3]) -> f32 {
-    let mut sum = 0.0_f32;
-    for axis in 0..3 {
-        let lo = key[axis] as f32 * BUCKET_SIZE;
-        let hi = lo + BUCKET_SIZE;
-        let d = if q[axis] < lo {
-            lo - q[axis]
-        } else if q[axis] > hi {
-            q[axis] - hi
-        } else {
-            0.0
-        };
-        sum += d * d;
+    axis_min_dist_sq(q[0], key[0])
+        + axis_min_dist_sq(q[1], key[1])
+        + axis_min_dist_sq(q[2], key[2])
+}
+
+#[inline(always)]
+fn aabb_min_dist_sq(q: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let dx = (lo[0] - q[0]).max(0.0).max(q[0] - hi[0]);
+    let dy = (lo[1] - q[1]).max(0.0).max(q[1] - hi[1]);
+    let dz = (lo[2] - q[2]).max(0.0).max(q[2] - hi[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// SoA bucket keeping hot 12-byte XYZ coords separate from 32-byte full points,
+/// paired with a conservative tight AABB for fast bucket-level k-NN rejection.
+struct Bucket {
+    min_xyz: [f32; 3],
+    max_xyz: [f32; 3],
+    coords: Vec<[f32; 3]>,
+    points: Vec<LtSlamPoint>,
+}
+
+impl Default for Bucket {
+    fn default() -> Self {
+        Self {
+            min_xyz: [f32::INFINITY; 3],
+            max_xyz: [f32::NEG_INFINITY; 3],
+            coords: Vec::new(),
+            points: Vec::new(),
+        }
     }
-    sum
+}
+
+impl Bucket {
+    #[inline]
+    fn push(&mut self, pt: LtSlamPoint) {
+        let c = [pt.x, pt.y, pt.z];
+        if c[0] < self.min_xyz[0] { self.min_xyz[0] = c[0]; }
+        if c[1] < self.min_xyz[1] { self.min_xyz[1] = c[1]; }
+        if c[2] < self.min_xyz[2] { self.min_xyz[2] = c[2]; }
+        if c[0] > self.max_xyz[0] { self.max_xyz[0] = c[0]; }
+        if c[1] > self.max_xyz[1] { self.max_xyz[1] = c[1]; }
+        if c[2] > self.max_xyz[2] { self.max_xyz[2] = c[2]; }
+        self.coords.push(c);
+        self.points.push(pt);
+    }
+
+    #[inline]
+    fn swap_remove(&mut self, idx: usize) -> LtSlamPoint {
+        self.coords.swap_remove(idx);
+        self.points.swap_remove(idx)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    fn recompute_bounds(&mut self) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for c in &self.coords {
+            if c[0] < lo[0] { lo[0] = c[0]; }
+            if c[1] < lo[1] { lo[1] = c[1]; }
+            if c[2] < lo[2] { lo[2] = c[2]; }
+            if c[0] > hi[0] { hi[0] = c[0]; }
+            if c[1] > hi[1] { hi[1] = c[1]; }
+            if c[2] > hi[2] { hi[2] = c[2]; }
+        }
+        self.min_xyz = lo;
+        self.max_xyz = hi;
+    }
 }
 
 /// Uniform `1.0 m` spatial hash map storing 3D LiDAR map points.
 pub struct SpatialPointGrid {
     downsample_size: f32,
-    buckets: FastHashMap<[i32; 3], Vec<LtSlamPoint>>,
+    buckets: FastHashMap<[i32; 3], Bucket>,
     valid_count: usize,
     min_key: [i32; 3],
     max_key: [i32; 3],
@@ -211,11 +288,11 @@ impl SpatialPointGrid {
                     for bz in bmin[2]..=bmax[2] {
                         let bkey = [bx, by, bz];
                         let mut became_empty = false;
-                        if let Some(vec) = self.buckets.get_mut(&bkey) {
+                        if let Some(bucket) = self.buckets.get_mut(&bkey) {
                             let mut idx = 0usize;
-                            while idx < vec.len() {
-                                if voxel_key(&vec[idx], ds) == vk {
-                                    let existing = vec.swap_remove(idx);
+                            while idx < bucket.len() {
+                                if voxel_key(&bucket.points[idx], ds) == vk {
+                                    let existing = bucket.swap_remove(idx);
                                     removed += 1;
                                     let d2 = dist_sq_arr(&existing, vc);
                                     if cmp_candidate(d2, &existing, best_d2, &best)
@@ -228,7 +305,7 @@ impl SpatialPointGrid {
                                     idx += 1;
                                 }
                             }
-                            became_empty = vec.is_empty();
+                            became_empty = bucket.is_empty();
                         }
                         if became_empty {
                             self.buckets.remove(&bkey);
@@ -253,17 +330,17 @@ impl SpatialPointGrid {
             }
             let key = bucket_key(pt.x, pt.y, pt.z);
             let mut became_empty = false;
-            if let Some(vec) = self.buckets.get_mut(&key) {
-                if let Some(pos) = vec.iter().position(|p| {
+            if let Some(bucket) = self.buckets.get_mut(&key) {
+                if let Some(pos) = bucket.points.iter().position(|p| {
                     (p.x - pt.x).abs() <= POINT_DELETE_EPS
                         && (p.y - pt.y).abs() <= POINT_DELETE_EPS
                         && (p.z - pt.z).abs() <= POINT_DELETE_EPS
                 }) {
-                    vec.swap_remove(pos);
+                    bucket.swap_remove(pos);
                     deleted += 1;
                     self.valid_count -= 1;
                 }
-                became_empty = vec.is_empty();
+                became_empty = bucket.is_empty();
             }
             if became_empty {
                 self.buckets.remove(&key);
@@ -277,7 +354,7 @@ impl SpatialPointGrid {
             return 0;
         }
         let mut deleted = 0usize;
-        self.buckets.retain(|&key, vec| {
+        self.buckets.retain(|&key, bucket| {
             let bmin = [
                 key[0] as f32 * BUCKET_SIZE,
                 key[1] as f32 * BUCKET_SIZE,
@@ -308,17 +385,31 @@ impl SpatialPointGrid {
                     && bmin[2] >= b.vertex_min[2]
                     && bmax[2] <= b.vertex_max[2]
                 {
-                    deleted += vec.len();
+                    deleted += bucket.len();
                     return false;
                 }
             }
             if !any_overlap {
                 return true;
             }
-            let before = vec.len();
-            vec.retain(|p| !boxes.iter().any(|b| box_contains_point(b, p)));
-            deleted += before - vec.len();
-            !vec.is_empty()
+            let before = bucket.len();
+            let mut idx = 0usize;
+            while idx < bucket.len() {
+                if boxes.iter().any(|b| box_contains_point(b, &bucket.points[idx])) {
+                    bucket.swap_remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+            deleted += before - bucket.len();
+            if bucket.is_empty() {
+                false
+            } else {
+                if before != bucket.len() {
+                    bucket.recompute_bounds();
+                }
+                true
+            }
         });
         self.valid_count = self.valid_count.saturating_sub(deleted);
         deleted
@@ -346,8 +437,8 @@ impl SpatialPointGrid {
         for bx in lo[0]..=hi[0] {
             for by in lo[1]..=hi[1] {
                 for bz in lo[2]..=hi[2] {
-                    if let Some(vec) = self.buckets.get(&[bx, by, bz]) {
-                        for &pt in vec {
+                    if let Some(bucket) = self.buckets.get(&[bx, by, bz]) {
+                        for &pt in &bucket.points {
                             if box_contains_point(bbox, &pt) {
                                 out.push(pt);
                             }
@@ -386,38 +477,79 @@ impl SpatialPointGrid {
         };
         let mut found = 0usize;
 
-        let consider_bucket = |pts: &[LtSlamPoint],
+        let max_d2_f32 = if max_d2_f64 >= (f32::MAX as f64) {
+            f32::INFINITY
+        } else {
+            // Round up by 1 ULP so f32 pre-filter never falsely drops a point with (d2 as f64) <= max_d2_f64.
+            let v = max_d2_f64 as f32;
+            if (v as f64) < max_d2_f64 {
+                v.next_up()
+            } else {
+                v
+            }
+        };
+        let qx = query[0];
+        let qy = query[1];
+        let qz = query[2];
+
+        let consider_bucket = |bucket: &Bucket,
                                found: &mut usize,
                                out_pts: &mut [LtSlamPoint],
                                out_d2: &mut [f32]| {
-            for &pt in pts {
-                let d2 = dist_sq_arr(&pt, query);
+            let last = k - 1;
+            let mut full = *found == k;
+            let mut worst_d2 = if full { out_d2[last] } else { f32::INFINITY };
+            let mut limit_f32 = worst_d2.min(max_d2_f32);
+            if aabb_min_dist_sq(query, bucket.min_xyz, bucket.max_xyz) > limit_f32 {
+                return;
+            }
+            let coords = &bucket.coords;
+            let pts = &bucket.points;
+            for (idx, c) in coords.iter().enumerate() {
+                let dx = c[0] - qx;
+                let dy = c[1] - qy;
+                let dz = c[2] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > limit_f32 {
+                    continue;
+                }
                 if (d2 as f64) > max_d2_f64 {
                     continue;
                 }
-                if *found == k {
-                    let last = k - 1;
-                    if cmp_candidate(d2, &pt, out_d2[last], &out_pts[last]) != Ordering::Less {
-                        continue;
-                    }
+                let pt = &pts[idx];
+                if full && d2 == worst_d2
+                    && cmp_candidate(d2, pt, worst_d2, &out_pts[last]) != Ordering::Less
+                {
+                    continue;
                 }
-                let insert_at = if *found < k {
+                let insert_at = if !full {
                     let pos = *found;
                     *found += 1;
+                    full = *found == k;
                     pos
                 } else {
-                    k - 1
+                    last
                 };
-                out_pts[insert_at] = pt;
+                out_pts[insert_at] = *pt;
                 out_d2[insert_at] = d2;
                 let mut cur = insert_at;
                 while cur > 0
-                    && cmp_candidate(out_d2[cur], &out_pts[cur], out_d2[cur - 1], &out_pts[cur - 1])
-                        == Ordering::Less
+                    && (out_d2[cur] < out_d2[cur - 1]
+                        || (out_d2[cur] == out_d2[cur - 1]
+                            && cmp_candidate(
+                                out_d2[cur],
+                                &out_pts[cur],
+                                out_d2[cur - 1],
+                                &out_pts[cur - 1],
+                            ) == Ordering::Less))
                 {
                     out_pts.swap(cur, cur - 1);
                     out_d2.swap(cur, cur - 1);
                     cur -= 1;
+                }
+                if full {
+                    worst_d2 = out_d2[last];
+                    limit_f32 = worst_d2.min(max_d2_f32);
                 }
             }
         };
@@ -452,24 +584,54 @@ impl SpatialPointGrid {
             let z0 = (qk[2] - r).max(self.min_key[2]);
             let z1 = (qk[2] + r).min(self.max_key[2]);
             if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                let mut cur_limit = if found == k {
+                    (out_d2[k - 1] as f64).min(max_d2_f64)
+                } else {
+                    max_d2_f64
+                };
                 for bx in x0..=x1 {
+                    let dx2 = axis_min_dist_sq(query[0], bx);
+                    if (dx2 as f64) > cur_limit {
+                        continue;
+                    }
                     let on_x = (bx - qk[0]).abs() == r;
                     for by in y0..=y1 {
+                        let dxy2 = dx2 + axis_min_dist_sq(query[1], by);
+                        if (dxy2 as f64) > cur_limit {
+                            continue;
+                        }
                         let on_xy = on_x || (by - qk[1]).abs() == r;
-                        for bz in z0..=z1 {
-                            if !on_xy && (bz - qk[2]).abs() != r {
-                                continue;
+                        if on_xy {
+                            for bz in z0..=z1 {
+                                let b_d2 = (dxy2 + axis_min_dist_sq(query[2], bz)) as f64;
+                                if b_d2 > cur_limit {
+                                    continue;
+                                }
+                                if let Some(vec) = self.buckets.get(&[bx, by, bz]) {
+                                    consider_bucket(vec, &mut found, out_pts, out_d2);
+                                    if found == k {
+                                        cur_limit = (out_d2[k - 1] as f64).min(max_d2_f64);
+                                    }
+                                }
                             }
-                            let key = [bx, by, bz];
-                            let b_d2 = bucket_min_dist_sq(query, key) as f64;
-                            if b_d2 > max_d2_f64 {
-                                continue;
-                            }
-                            if found == k && b_d2 > out_d2[k - 1] as f64 {
-                                continue;
-                            }
-                            if let Some(vec) = self.buckets.get(&key) {
-                                consider_bucket(vec, &mut found, out_pts, out_d2);
+                        } else {
+                            // Only the two Z faces (qk[2] - r, qk[2] + r) lie on shell `r`.
+                            let z_faces = [qk[2] - r, qk[2] + r];
+                            let n_faces = if r == 0 { 1 } else { 2 };
+                            for &bz in &z_faces[..n_faces] {
+                                if bz < z0 || bz > z1 {
+                                    continue;
+                                }
+                                let b_d2 = (dxy2 + axis_min_dist_sq(query[2], bz)) as f64;
+                                if b_d2 > cur_limit {
+                                    continue;
+                                }
+                                if let Some(vec) = self.buckets.get(&[bx, by, bz]) {
+                                    consider_bucket(vec, &mut found, out_pts, out_d2);
+                                    if found == k {
+                                        cur_limit = (out_d2[k - 1] as f64).min(max_d2_f64);
+                                    }
+                                }
                             }
                         }
                     }
@@ -520,8 +682,8 @@ impl SpatialPointGrid {
     /// Copies up to `out_buf.len()` live points into `out_buf` and returns `valid_num()`.
     pub fn snapshot_into(&self, out_buf: &mut [LtSlamPoint]) -> usize {
         let mut written = 0usize;
-        for vec in self.buckets.values() {
-            for &pt in vec {
+        for bucket in self.buckets.values() {
+            for &pt in &bucket.points {
                 if written < out_buf.len() {
                     out_buf[written] = pt;
                     written += 1;

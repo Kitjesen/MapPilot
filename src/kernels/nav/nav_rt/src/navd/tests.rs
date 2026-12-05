@@ -113,16 +113,33 @@ fn stop_evidence_fresh_and_seq() {
     );
 
     // Stop requested and zero published; driver still reports nonzero output.
-    ev.on_stop_requested();
+    ev.on_stop_requested("first");
     ev.on_cmd_published(true);
     assert_eq!(
         ev.evaluate(true, true, 1.3, 1.0),
         ("PENDING", "driver_nonzero_output", false)
     );
-    // Old sequence 10 with zero_output=true cannot confirm stop after nonzero seq 10.
+    // Disconnected zero sample with seq 0 cannot confirm stop or clear nonzero seq 10.
     ev.on_driver_state(
         &msg::DriverControlState {
             zero_output: true,
+            connected: false,
+            accepted_sequence: 0,
+            ..Default::default()
+        },
+        1.32,
+    );
+    assert_eq!(
+        ev.evaluate(true, true, 1.33, 1.0),
+        ("UNCONFIRMED", "driver_disconnected", false)
+    );
+    assert_eq!(ev.last_nonzero_driver_seq, Some(10));
+
+    // Old sequence 10 (or seq 0) with zero_output=true cannot confirm stop after nonzero seq 10.
+    ev.on_driver_state(
+        &msg::DriverControlState {
+            zero_output: true,
+            connected: true,
             accepted_sequence: 10,
             ..Default::default()
         },
@@ -132,11 +149,25 @@ fn stop_evidence_fresh_and_seq() {
         ev.evaluate(true, true, 1.4, 1.0),
         ("PENDING", "awaiting_driver_sequence_advance", false)
     );
-
-    // Fresh post-zero sample with advanced sequence confirms stop.
     ev.on_driver_state(
         &msg::DriverControlState {
             zero_output: true,
+            connected: true,
+            accepted_sequence: 0,
+            ..Default::default()
+        },
+        1.42,
+    );
+    assert_eq!(
+        ev.evaluate(true, true, 1.43, 1.0),
+        ("PENDING", "awaiting_driver_sequence_advance", false)
+    );
+
+    // Fresh post-zero connected sample with advanced sequence confirms stop.
+    ev.on_driver_state(
+        &msg::DriverControlState {
+            zero_output: true,
+            connected: true,
             accepted_sequence: 11,
             ..Default::default()
         },
@@ -148,7 +179,9 @@ fn stop_evidence_fresh_and_seq() {
     );
 
     // New stop request requires a new post-zero driver sample even if already zero.
-    ev.on_stop_requested();
+    ev.on_stop_requested("second");
+    assert_eq!(ev.request_id, "second");
+    assert!(!ev.evaluate(true, false, 1.55, 1.0).2);
     ev.on_cmd_published(true);
     assert_eq!(
         ev.evaluate(true, true, 1.55, 1.0),
@@ -157,6 +190,7 @@ fn stop_evidence_fresh_and_seq() {
     ev.on_driver_state(
         &msg::DriverControlState {
             zero_output: true,
+            connected: true,
             accepted_sequence: 12,
             ..Default::default()
         },
@@ -172,6 +206,8 @@ fn stop_evidence_fresh_and_seq() {
         ev.evaluate(true, true, 3.0, 1.0),
         ("UNCONFIRMED", "driver_control_stale", false)
     );
+    ev.on_cmd_published(false);
+    assert!(ev.request_id.is_empty());
 }
 
 #[test]
@@ -322,6 +358,23 @@ fn loc_gate_tf_and_health() {
             2.0,
         ),
         (true, "ready", false)
+    );
+    // AUTONOMY with check_obstacle=false must still block stale odometry.
+    assert_eq!(
+        gate.evaluate(
+            enums::NavigationControlMode::AUTONOMY,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(false),
+            6.6,
+            2.0,
+        ),
+        (false, "waiting_for_odometry", false)
     );
     // Mode switch clears sample without flagging next health message as a jump.
     gate.on_mode_switch();
@@ -616,6 +669,8 @@ fn async_scene_discards_stale_clear() {
     }
     assert!(scene.occupied_cells() > 0);
     assert!(!scene.live_obstacle_columns().is_empty());
+    assert!(scene.cloud_fresh(2.0, 2.0));
+    assert!(!scene.cloud_fresh(4.0, 2.0));
 
     // Submit another job right before clear() and ensure stale snapshots cannot resurrect cells.
     scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud.clone(), None, None, 2.0, 2.0);
@@ -624,6 +679,7 @@ fn async_scene_discards_stale_clear() {
     scene.poll_snapshot();
     assert_eq!(scene.occupied_cells(), 0);
     assert_eq!(scene.cloud_count(), 0);
+    assert!(!scene.cloud_fresh(2.5, 2.0));
     assert!(scene.live_obstacle_columns().is_empty());
 
     // cloud_count must stay 0 after submit until poll_snapshot() installs the snapshot.
@@ -866,6 +922,48 @@ fn loc_gate_tiers_degraded_reasons() {
     );
 
     gate.on_health_json(
+        r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":25.0,"stale_after_s":15.0}}"#,
+        10.7,
+    );
+    assert_eq!(
+        gate.evaluate(
+            enums::NavigationControlMode::AUTONOMY,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            None,
+            10.8,
+            2.0,
+        ),
+        (true, "ready", true)
+    );
+
+    gate.on_health_json(
+        r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":65.0,"stale_after_s":15.0}}"#,
+        10.85,
+    );
+    assert_eq!(
+        gate.evaluate(
+            enums::NavigationControlMode::AUTONOMY,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            None,
+            10.9,
+            2.0,
+        ),
+        (false, "localization_unhealthy", true)
+    );
+
+    gate.on_health_json(
         r#"{"state":"DEGRADED","reason":"map_tracking_initial_alignment_failed","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
         11.0,
     );
@@ -940,4 +1038,208 @@ fn smoother_config_honors_decel_overrides() {
     assert!((eval.params.smoother_x_decel - 4.0).abs() < 1e-9);
     assert!((eval.params.smoother_y_decel - 3.5).abs() < 1e-9);
     assert!((eval.yaw_decel - 4.5).abs() < 1e-9);
+}
+
+fn make_test_depth_frame(w: u32, h: u32, dist_m: f64, stamp_s: f64) -> crate::depth_supplement::DepthFrame {
+    let raw = (dist_m * 1000.0).round() as u16;
+    let mut data = Vec::with_capacity((w * h * 2) as usize);
+    for _ in 0..(w * h) {
+        data.extend_from_slice(&raw.to_le_bytes());
+    }
+    crate::depth_supplement::DepthFrame {
+        stamp_s,
+        width: w,
+        height: h,
+        step: (w * 2) as usize,
+        encoding: "16UC1".to_owned(),
+        data,
+        source: "unit_test",
+        inline_intrinsics: None,
+    }
+}
+
+fn make_test_cloud(pts: &[[f32; 3]], stamp_s: f64) -> msg::PointCloud2 {
+    let mut data = Vec::with_capacity(pts.len() * 12);
+    for p in pts {
+        data.extend_from_slice(&p[0].to_le_bytes());
+        data.extend_from_slice(&p[1].to_le_bytes());
+        data.extend_from_slice(&p[2].to_le_bytes());
+    }
+    let sec = stamp_s.floor() as i32;
+    let nanosec = ((stamp_s - sec as f64) * 1e9).round() as u32;
+    msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec, nanosec },
+            frame_id: "map".into(),
+        },
+        height: 1,
+        width: pts.len() as u32,
+        fields: vec![
+            msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+            msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+            msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: (pts.len() * 12) as u32,
+        data,
+        is_dense: true,
+    }
+}
+
+// Depth points require consecutive-frame confirmation, never mark cloud_fresh (P0-1),
+// block forward teleop safety once confirmed, and clear cleanly after TTL expiry.
+#[test]
+fn depth_confirm_and_ttl_expiry() {
+    use std::f64::consts::FRAC_PI_2;
+    use crate::depth_supplement::DepthIntrinsics;
+    use crate::navd::scene::ObstacleScene3D;
+
+    let mut cfg = NavdConfig::default();
+    cfg.depth_supplement.enabled = true;
+    cfg.depth_supplement.camera_to_body = [0.25, 0.0, 0.11, -FRAC_PI_2, 0.0, -FRAC_PI_2];
+    cfg.depth_supplement.extrinsic_set = true;
+    cfg.depth_supplement.confirm_frames = 2;
+    cfg.depth_supplement.ttl_s = 0.50;
+    cfg.depth_supplement.max_hz = 20.0;
+    cfg.depth_supplement.pixel_stride = 2;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let pos = [0.0, 0.0, 0.45];
+    let map_body = RigidTransform {
+        tx: pos[0],
+        ty: pos[1],
+        tz: pos[2],
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 0.0,
+    };
+    let intr = DepthIntrinsics {
+        width: 48,
+        height: 36,
+        fx: 40.0,
+        fy: 40.0,
+        cx: 24.0,
+        cy: 18.0,
+        depth_scale: 0.001,
+    };
+    let frame = make_test_depth_frame(48, 36, 0.35, 100.0);
+    let eval = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        LtNavTwist { vx: 0.7, vy: 0.0, wz: 0.0 },
+        LtNavTwist { vx: 0.7, vy: 0.0, wz: 0.0 },
+        true,
+        Some((pos, 0.0)),
+        None,
+        false,
+    );
+
+    // Frame 1 alone stays unconfirmed and does not block forward motion.
+    assert!(!scene.ingest_depth_frame(&frame, &intr, &map_body, 10.0));
+    assert_eq!(scene.depth_stats().confirmed_voxels, 0);
+    let dec1 = scene.evaluate_safety(&eval, &geofence, true, 10.0);
+    assert_eq!(dec1.stopped, 0);
+    assert_eq!(dec1.slowed, 0);
+
+    // Frame 2 confirms the wall inside the braking envelope without touching cloud_fresh.
+    assert!(scene.ingest_depth_frame(&frame, &intr, &map_body, 10.1));
+    assert!(scene.depth_stats().confirmed_voxels > 0);
+    assert_eq!(scene.cloud_count, 0);
+    assert!(scene.last_cloud_mono_s.is_none());
+    let dec2 = scene.evaluate_safety(&eval, &geofence, true, 10.1);
+    assert_eq!(dec2.stopped, 1, "expected depth wall brake: {dec2:?}");
+    assert_eq!(dec2.cmd.vx, 0.0);
+
+    // Pruning past ttl_s clears confirmed voxels and restores forward clearance.
+    assert!(scene.prune_depth(10.75));
+    assert_eq!(scene.depth_stats().confirmed_voxels, 0);
+    let dec3 = scene.evaluate_safety(&eval, &geofence, true, 10.75);
+    assert_eq!(dec3.stopped, 0);
+    assert!(dec3.cmd.vx > 0.5, "expected clear forward motion after TTL: {dec3:?}");
+}
+
+// Depth frames and their TTL expiry must never mutate or erase LiDAR log-odds occupancy.
+#[test]
+fn depth_never_erases_lidar() {
+    use std::f64::consts::FRAC_PI_2;
+    use crate::depth_supplement::DepthIntrinsics;
+    use crate::navd::scene::ObstacleScene3D;
+
+    let mut cfg = NavdConfig::default();
+    cfg.depth_supplement.enabled = true;
+    cfg.depth_supplement.camera_to_body = [0.42, 0.0, 0.11, -FRAC_PI_2, 0.0, -FRAC_PI_2];
+    cfg.depth_supplement.extrinsic_set = true;
+    cfg.depth_supplement.confirm_frames = 2;
+    cfg.depth_supplement.ttl_s = 0.40;
+    cfg.depth_supplement.max_hz = 20.0;
+    cfg.depth_supplement.pixel_stride = 2;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let pos = [0.0, 0.0, 0.45];
+    let map_body = RigidTransform {
+        tx: pos[0],
+        ty: pos[1],
+        tz: pos[2],
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 0.0,
+    };
+
+    let mut pts = Vec::new();
+    for iy in -8..=8 {
+        for iz in 4..=14 {
+            pts.push([0.62, iy as f32 * 0.05, iz as f32 * 0.05]);
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.55], &make_test_cloud(&pts, 10.0), 10.0, 10.0);
+    let lidar_cells = scene.occupied_cells();
+    assert!(lidar_cells > 0);
+
+    let intr = DepthIntrinsics {
+        width: 48,
+        height: 36,
+        fx: 40.0,
+        fy: 40.0,
+        cx: 24.0,
+        cy: 18.0,
+        depth_scale: 0.001,
+    };
+    let depth_frame = make_test_depth_frame(48, 36, 0.35, 10.1);
+    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.1);
+    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.2);
+    assert!(scene.depth_stats().confirmed_voxels > 0);
+    assert_eq!(scene.occupied_cells(), lidar_cells);
+
+    assert!(scene.prune_depth(10.8));
+    assert_eq!(scene.depth_stats().confirmed_voxels, 0);
+    assert_eq!(scene.occupied_cells(), lidar_cells);
+
+    let eval = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        LtNavTwist { vx: 0.7, vy: 0.0, wz: 0.0 },
+        LtNavTwist { vx: 0.7, vy: 0.0, wz: 0.0 },
+        true,
+        Some((pos, 0.0)),
+        None,
+        false,
+    );
+    let dec = scene.evaluate_safety(&eval, &geofence, true, 10.8);
+    assert_eq!(dec.stopped, 1, "LiDAR wall must still block: {dec:?}");
+    assert_eq!(dec.cmd.vx, 0.0);
 }

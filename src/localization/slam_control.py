@@ -1,4 +1,4 @@
-"""Shared discovery and response parsing for the native SLAM control tool."""
+"""Shared native client lookup, action normalization, and fallback discovery for SLAM control."""
 
 from __future__ import annotations
 
@@ -9,10 +9,50 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+_ACTION_ALIASES = {
+    "load": "load_map",
+    "load-map": "load_map",
+    "relocalize-saved-map": "relocalize",
+    "relocalize_saved_map": "relocalize",
+    "global-relocalize": "global_relocalize",
+    "global_relocalize": "global_relocalize",
+    "status": "query_status",
+    "query-status": "query_status",
+    "query_status": "query_status",
+    "track-against-map": "track_against_map",
+    "track_against_map": "track_against_map",
+}
+
+
+def normalize_slam_action(action: str) -> str:
+    """Normalize CLI-style SLAM subcommands to slamd wire action names."""
+    raw = str(action or "").strip()
+    if raw in _ACTION_ALIASES:
+        return _ACTION_ALIASES[raw]
+    return raw.replace("-", "_")
+
+
+def native_slam_client(client: Any | None = None) -> Any | None:
+    """Return an injected or process-wide native nav_client session when configured."""
+    if client is not None:
+        return client
+    from nav.adapters.native.abi import get_native_command_session
+
+    return get_native_command_session(required=False)
+
+
+def explicit_slam_control_binary(binary: str | None = None) -> str | None:
+    """Return an explicitly configured slamctl binary override, or None."""
+    if binary is not None:
+        cleaned = str(binary).strip()
+        return cleaned or None
+    explicit = os.environ.get("LINGTU_SLAM_CONTROL", "").strip()
+    return explicit or None
+
 
 def slam_control_binary() -> str:
     """Return the configured native SLAM control executable."""
-    explicit = os.environ.get("LINGTU_SLAM_CONTROL", "").strip()
+    explicit = explicit_slam_control_binary()
     if explicit:
         return explicit
 

@@ -1176,7 +1176,10 @@ impl ScanLocalPlanner {
         let traveled_xy = (pos[0] - self.start_pos[0]).hypot(pos[1] - self.start_pos[1]);
         let normal_cooldown_ok = now_s - self.last_replan_s >= NORMAL_REPLAN_COOLDOWN_S;
         let needs_replan = !self.execution_frozen
-            && ((finished && (self.rolling_target || d_goal_xy > self.acceptance_radius_m))
+            && ((finished
+                && (self.rolling_target
+                    || d_goal_xy > self.acceptance_radius_m
+                    || d_goal_z > self.height_tolerance_m))
                 || (normal_cooldown_ok
                     && ((!self.is_final_segment
                         && traveled_xy >= REPLAN_DISTANCE_M
@@ -1269,7 +1272,7 @@ impl ScanLocalPlanner {
                 let meas_spd = measured_body_vel.vx.hypot(measured_body_vel.vy);
                 if v_norm > 1e-6 {
                     let target_spd = if meas_spd.is_finite() && meas_spd >= SETTLE_SPEED_MPS {
-                        meas_spd.clamp(0.25, cap)
+                        meas_spd.clamp(0.25_f64.min(cap), cap)
                     } else {
                         v_norm.min(cap)
                     };

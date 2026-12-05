@@ -536,10 +536,13 @@ impl NavdRuntime {
                                     && self.active_goal.as_ref().is_some_and(|g| {
                                         (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1])
                                             < 0.35
+                                            && (g.goal_xyz[2] - pos[2]).abs()
+                                                <= self.cfg.goal_height_tolerance_m
                                     });
                                 if goal_running
                                     && self.cfg.scan_local_enabled
                                     && self.scan_plan_in_flight.is_some()
+                                    && self.last_local_reason != "goal_z_mismatch"
                                     && (mono_s - self.scan_plan_submitted_at_s) < 0.5
                                 {
                                     awaiting_scan = true;

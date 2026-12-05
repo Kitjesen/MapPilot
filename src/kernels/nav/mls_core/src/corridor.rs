@@ -86,6 +86,120 @@ impl RadixMinHeap {
     }
 }
 
+/// Exact monotonic min-priority queue for A* carrying `(f_bound, g_cost, node_id)`.
+/// Keys on IEEE-754 `f_bound.to_bits()` (monotone for `f >= 0`), clamping sub-ULP
+/// `sqrt()` dips to `last` and using a `u64` occupancy mask for O(1) `tzcnt` lookup.
+pub(crate) struct RadixAStarHeap {
+    last: u32,
+    len: usize,
+    non_empty: u64,
+    buckets: [Vec<(u32, f32, u32)>; 33],
+}
+
+impl RadixAStarHeap {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: 0,
+            len: 0,
+            non_empty: 0,
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        let mut mask = self.non_empty;
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            self.buckets[b].clear();
+            mask &= mask - 1;
+        }
+        self.non_empty = 0;
+        self.last = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn bucket_of(key: u32, last: u32) -> usize {
+        let diff = key ^ last;
+        if diff == 0 {
+            0
+        } else {
+            32 - diff.leading_zeros() as usize
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, bound: f32, cost: f32, node: u32) {
+        let raw = if bound <= 0.0 { 0u32 } else { bound.to_bits() };
+        let key = raw.max(self.last);
+        let b = Self::bucket_of(key, self.last);
+        self.buckets[b].push((key, cost, node));
+        self.non_empty |= 1u64 << b;
+        self.len += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pull_next_bucket(&mut self) -> (u32, f32, u32) {
+        let b = (self.non_empty >> 1).trailing_zeros() as usize + 1;
+        self.non_empty &= !(1u64 << b);
+        if self.buckets[b].len() == 1 {
+            let entry = self.buckets[b].pop().unwrap();
+            self.last = entry.0;
+            return entry;
+        }
+        let mut min_key = u32::MAX;
+        for &(k, _, _) in &self.buckets[b] {
+            if k < min_key {
+                min_key = k;
+            }
+        }
+        self.last = min_key;
+        let mut pulled = std::mem::take(&mut self.buckets[b]);
+        let mut mask = self.non_empty;
+        for (k, g, n) in pulled.drain(..) {
+            let nb = Self::bucket_of(k, min_key);
+            self.buckets[nb].push((k, g, n));
+            mask |= 1u64 << nb;
+        }
+        self.buckets[b] = pulled;
+        let entry = self.buckets[0].pop().unwrap();
+        if self.buckets[0].is_empty() {
+            mask &= !1u64;
+        }
+        self.non_empty = mask;
+        entry
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<(f32, f32, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let (k, g, n) = if let Some(entry) = self.buckets[0].pop() {
+            if self.buckets[0].is_empty() {
+                self.non_empty &= !1u64;
+            }
+            entry
+        } else {
+            self.pull_next_bucket()
+        };
+        Some((f32::from_bits(k), g, n))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn chain_to_source(
     current: usize,
@@ -169,5 +283,31 @@ mod tests {
             }
         }
         assert_eq!(popped.len(), 10);
+    }
+
+    #[test]
+    fn radix_astar_heap_monotonic_and_reusable() {
+        let mut heap = super::RadixAStarHeap::new();
+        for round in 0..2 {
+            heap.clear();
+            for (i, &f) in [5.0_f32, 1.0, 2.5, 1.0, 0.0, 12.0, 2.5].iter().enumerate() {
+                heap.push(f, f * 0.5, (round * 100 + i) as u32);
+            }
+            let mut prev = 0.0_f32;
+            let mut count = 0;
+            while let Some((f, g, id)) = heap.pop() {
+                assert!(f >= prev, "non-monotonic pop: {f} < {prev}");
+                prev = f;
+                count += 1;
+                if count == 2 {
+                    // Simulate sub-ULP dip clamped to `last` and normal monotonic push.
+                    heap.push(f - 1e-6, g, 900);
+                    heap.push(f + 3.0, g + 1.0, 901);
+                }
+                let _ = id;
+            }
+            assert_eq!(count, 9);
+            assert!(heap.is_empty());
+        }
     }
 }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::common::{fast_set_with_capacity, LtMapBounds, LtMapPointXyz, MapError, MapResult};
@@ -451,13 +451,13 @@ fn load_ascii_points<R: BufRead>(reader: &mut R, layout: &ScalarLayout) -> MapRe
     Ok(points)
 }
 
-fn load_binary_points_from_slice(
+fn append_binary_points_from_slice(
     payload: &[u8],
     layout: &ScalarLayout,
     point_count: usize,
-) -> Vec<LtMapPointXyz> {
+    out: &mut Vec<LtMapPointXyz>,
+) {
     let stride = layout.byte_stride;
-    let mut points = Vec::with_capacity(point_count);
     let mut offset = 0usize;
     for _ in 0..point_count {
         let pt = LtMapPointXyz {
@@ -466,11 +466,47 @@ fn load_binary_points_from_slice(
             z: read_le_f32(payload, offset + layout.z_byte),
         };
         if is_finite_point(pt) {
-            points.push(pt);
+            out.push(pt);
         }
         offset += stride;
     }
+}
+
+fn load_binary_points_from_slice(
+    payload: &[u8],
+    layout: &ScalarLayout,
+    point_count: usize,
+) -> Vec<LtMapPointXyz> {
+    let mut points = Vec::with_capacity(point_count);
+    append_binary_points_from_slice(payload, layout, point_count, &mut points);
     points
+}
+
+fn load_binary_points_from_reader<R: Read>(
+    reader: &mut R,
+    layout: &ScalarLayout,
+    point_count: u64,
+) -> MapResult<Vec<LtMapPointXyz>> {
+    let payload_bytes_u64 = point_count
+        .checked_mul(layout.byte_stride as u64)
+        .ok_or_else(|| MapError::format("PCD binary payload exceeds addressable memory"))?;
+    let _ = usize::try_from(payload_bytes_u64)
+        .map_err(|_| MapError::format("PCD binary payload exceeds addressable memory"))?;
+    let chunk_points = ((64 * 1024) / layout.byte_stride.max(1)).max(1);
+    let total = point_count as usize;
+    let mut points = Vec::with_capacity(total);
+    let mut chunk = vec![0u8; chunk_points * layout.byte_stride];
+    let mut remaining = total;
+    while remaining > 0 {
+        let n = remaining.min(chunk_points);
+        let read_bytes = n * layout.byte_stride;
+        reader
+            .read_exact(&mut chunk[..read_bytes])
+            .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
+        append_binary_points_from_slice(&chunk[..read_bytes], layout, n, &mut points);
+        remaining -= n;
+    }
+    Ok(points)
 }
 
 fn load_compressed_points_from_reader<R: Read>(
@@ -578,7 +614,7 @@ pub fn parse_pcd_bytes(bytes: &[u8]) -> MapResult<Vec<LtMapPointXyz>> {
     }
 }
 
-pub fn encode_binary_xyz_pcd(points: &[LtMapPointXyz]) -> Vec<u8> {
+fn encode_xyz_prefix(count: usize, points: &[LtMapPointXyz]) -> Vec<u8> {
     let header = format!(
         "# .PCD v0.7 - Point Cloud Data file format\n\
          VERSION 0.7\n\
@@ -586,22 +622,29 @@ pub fn encode_binary_xyz_pcd(points: &[LtMapPointXyz]) -> Vec<u8> {
          SIZE 4 4 4\n\
          TYPE F F F\n\
          COUNT 1 1 1\n\
-         WIDTH {}\n\
+         WIDTH {count}\n\
          HEIGHT 1\n\
          VIEWPOINT 0 0 0 1 0 0 0\n\
-         POINTS {}\n\
-         DATA binary\n",
-        points.len(),
-        points.len()
+         POINTS {count}\n\
+         DATA binary\n"
     );
-    let mut out = Vec::with_capacity(header.len() + points.len() * 12);
-    out.extend_from_slice(header.as_bytes());
-    for p in points {
-        out.extend_from_slice(&p.x.to_le_bytes());
-        out.extend_from_slice(&p.y.to_le_bytes());
-        out.extend_from_slice(&p.z.to_le_bytes());
-    }
+    let mut out = vec![0; header.len() + points.len() * 12];
+    let (prefix, payload) = out.split_at_mut(header.len());
+    prefix.copy_from_slice(header.as_bytes());
+    pack_binary_xyz(points, payload);
     out
+}
+
+fn pack_binary_xyz(points: &[LtMapPointXyz], dst: &mut [u8]) {
+    for (p, record) in points.iter().zip(dst.chunks_exact_mut(12)) {
+        record[..4].copy_from_slice(&p.x.to_le_bytes());
+        record[4..8].copy_from_slice(&p.y.to_le_bytes());
+        record[8..12].copy_from_slice(&p.z.to_le_bytes());
+    }
+}
+
+pub fn encode_binary_xyz_pcd(points: &[LtMapPointXyz]) -> Vec<u8> {
+    encode_xyz_prefix(points.len(), points)
 }
 
 pub fn load_pcd_file(path: &Path) -> MapResult<Vec<LtMapPointXyz>> {
@@ -628,20 +671,7 @@ pub fn load_pcd_file(path: &Path) -> MapResult<Vec<LtMapPointXyz>> {
             if point_count == 0 {
                 return Ok(Vec::new());
             }
-            let payload_bytes_u64 = point_count
-                .checked_mul(layout.byte_stride as u64)
-                .ok_or_else(|| MapError::format("PCD binary payload exceeds addressable memory"))?;
-            let payload_bytes = usize::try_from(payload_bytes_u64)
-                .map_err(|_| MapError::format("PCD binary payload exceeds addressable memory"))?;
-            let mut payload = vec![0u8; payload_bytes];
-            reader
-                .read_exact(&mut payload)
-                .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
-            Ok(load_binary_points_from_slice(
-                &payload,
-                &layout,
-                point_count as usize,
-            ))
+            load_binary_points_from_reader(&mut reader, &layout, point_count)
         }
         "binary_compressed" => load_compressed_points_from_reader(&mut reader, &header, &layout),
         other => Err(MapError::format(format!(
@@ -823,17 +853,7 @@ pub fn load_pcd_sampled_file(path: &Path, max_points: u64) -> MapResult<PcdSampl
             point_count.div_ceil(limit)
         };
         if sample_stride <= 1 {
-            let payload_bytes = usize::try_from(
-                point_count
-                    .checked_mul(layout.byte_stride as u64)
-                    .ok_or_else(|| MapError::format("PCD binary payload exceeds addressable memory"))?,
-            )
-            .map_err(|_| MapError::format("PCD binary payload exceeds addressable memory"))?;
-            let mut payload = vec![0u8; payload_bytes];
-            reader
-                .read_exact(&mut payload)
-                .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
-            let pts = load_binary_points_from_slice(&payload, &layout, point_count as usize);
+            let pts = load_binary_points_from_reader(&mut reader, &layout, point_count)?;
             let total = pts.len() as u64;
             return Ok(PcdSampledOutput {
                 total_points: total,
@@ -936,15 +956,19 @@ pub fn write_binary_xyz_pcd_file(path: &Path, points: &[LtMapPointXyz]) -> MapRe
                 .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
         }
     }
-    let file = File::create(path)
+    let mut file = File::create(path)
         .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let mut writer = BufWriter::new(file);
-    let encoded = encode_binary_xyz_pcd(points);
-    writer
-        .write_all(&encoded)
-        .and_then(|_| writer.flush())
-        .map_err(|_| MapError::io(format!("failed to finish writing PCD: {}", path.display())))?;
-    Ok(())
+    let write_error = |_| MapError::io(format!("failed to finish writing PCD: {}", path.display()));
+    let chunk_points = CHUNK_TARGET_BYTES as usize / 12;
+    let (first, rest) = points.split_at(points.len().min(chunk_points));
+    let mut buf = encode_xyz_prefix(points.len(), first);
+    file.write_all(&buf).map_err(write_error)?;
+    for chunk in rest.chunks(chunk_points) {
+        let payload = &mut buf[..chunk.len() * 12];
+        pack_binary_xyz(chunk, payload);
+        file.write_all(payload).map_err(write_error)?;
+    }
+    file.flush().map_err(write_error)
 }
 
 pub fn filter_pcd_points(

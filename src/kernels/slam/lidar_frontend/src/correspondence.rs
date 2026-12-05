@@ -170,39 +170,53 @@ pub fn analyze_localizability(
     }
 
     let mut weight_sum = 0.0_f64;
-    let mut rotation_energy = 0.0_f64;
-    let mut translation_energy = 0.0_f64;
+    let mut raw_m = [[0.0_f64; 6]; 6];
+
+    // Pass 1: validate finiteness and accumulate unscaled 6x6 normal matrix `M = sum w_i h_i h_i^T`.
     for row in 0..row_count {
         let w = inverse_variances[row];
         if !w.is_finite() || !(w > 0.0) {
             return result;
         }
         let base = row * 6;
-        let h0 = pose_jacobian_rm[base];
-        let h1 = pose_jacobian_rm[base + 1];
-        let h2 = pose_jacobian_rm[base + 2];
-        let h3 = pose_jacobian_rm[base + 3];
-        let h4 = pose_jacobian_rm[base + 4];
-        let h5 = pose_jacobian_rm[base + 5];
-        if !h0.is_finite()
-            || !h1.is_finite()
-            || !h2.is_finite()
-            || !h3.is_finite()
-            || !h4.is_finite()
-            || !h5.is_finite()
+        let h = [
+            pose_jacobian_rm[base],
+            pose_jacobian_rm[base + 1],
+            pose_jacobian_rm[base + 2],
+            pose_jacobian_rm[base + 3],
+            pose_jacobian_rm[base + 4],
+            pose_jacobian_rm[base + 5],
+        ];
+        if !h[0].is_finite()
+            || !h[1].is_finite()
+            || !h[2].is_finite()
+            || !h[3].is_finite()
+            || !h[4].is_finite()
+            || !h[5].is_finite()
         {
             return result;
         }
         weight_sum += w;
-        rotation_energy += w * (h0 * h0 + h1 * h1 + h2 * h2);
-        translation_energy += w * (h3 * h3 + h4 * h4 + h5 * h5);
+        for r in 0..6 {
+            let wh = w * h[r];
+            for c in r..6 {
+                raw_m[r][c] += wh * h[c];
+            }
+        }
     }
+    let rotation_energy = raw_m[0][0] + raw_m[1][1] + raw_m[2][2];
+    let translation_energy = raw_m[3][3] + raw_m[4][4] + raw_m[5][5];
     if !weight_sum.is_finite()
         || !rotation_energy.is_finite()
         || !translation_energy.is_finite()
         || !(translation_energy > 0.0)
     {
         return result;
+    }
+    for r in 0..6 {
+        for c in 0..r {
+            raw_m[r][c] = raw_m[c][r];
+        }
     }
 
     let rotation_scale = if rotation_energy > translation_energy * 1.0e-12 {
@@ -211,47 +225,45 @@ pub fn analyze_localizability(
         1.0
     };
     let inv_rot_scale = 1.0 / rotation_scale;
+    let inv_rot_sq = inv_rot_scale * inv_rot_scale;
+    let inv_w_sum = 1.0 / weight_sum;
 
-    let mut scaled_rows: Vec<[f64; 6]> = Vec::with_capacity(row_count);
-    let mut row_norms: Vec<f64> = Vec::with_capacity(row_count);
+    // Exact congruence: `information = (1 / weight_sum) * A * raw_m * A^T`
+    // where `A = diag(inv_rot_scale * I_3, R_wi^T)`.
     let mut information = [[0.0_f64; 6]; 6];
-
-    for row in 0..row_count {
-        let base = row * 6;
-        let h3 = pose_jacobian_rm[base + 3];
-        let h4 = pose_jacobian_rm[base + 4];
-        let h5 = pose_jacobian_rm[base + 5];
-        // Right-multiply translation Jacobian row by `world_from_imu` to express both
-        // rotation and translation error components in IMU axes.
-        let s = [
-            pose_jacobian_rm[base] * inv_rot_scale,
-            pose_jacobian_rm[base + 1] * inv_rot_scale,
-            pose_jacobian_rm[base + 2] * inv_rot_scale,
-            h3 * r_wi[0][0] + h4 * r_wi[1][0] + h5 * r_wi[2][0],
-            h3 * r_wi[0][1] + h4 * r_wi[1][1] + h5 * r_wi[2][1],
-            h3 * r_wi[0][2] + h4 * r_wi[1][2] + h5 * r_wi[2][2],
-        ];
-        let norm = (s[0] * s[0]
-            + s[1] * s[1]
-            + s[2] * s[2]
-            + s[3] * s[3]
-            + s[4] * s[4]
-            + s[5] * s[5])
-            .sqrt();
-        scaled_rows.push(s);
-        row_norms.push(norm);
-
-        let nw = inverse_variances[row] / weight_sum;
-        for r in 0..6 {
-            let nwr = nw * s[r];
-            for c in r..6 {
-                information[r][c] += nwr * s[c];
-            }
+    let rr_scale = inv_rot_sq * inv_w_sum;
+    for r in 0..3 {
+        for c in 0..3 {
+            information[r][c] = raw_m[r][c] * rr_scale;
         }
     }
-    for r in 0..6 {
-        for c in 0..r {
-            information[r][c] = information[c][r];
+    let rt_scale = inv_rot_scale * inv_w_sum;
+    for r in 0..3 {
+        for c in 0..3 {
+            let v = (raw_m[r][3] * r_wi[0][c]
+                + raw_m[r][4] * r_wi[1][c]
+                + raw_m[r][5] * r_wi[2][c])
+                * rt_scale;
+            information[r][3 + c] = v;
+            information[3 + c][r] = v;
+        }
+    }
+    let mut mtt_r = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            mtt_r[r][c] = raw_m[3 + r][3] * r_wi[0][c]
+                + raw_m[3 + r][4] * r_wi[1][c]
+                + raw_m[3 + r][5] * r_wi[2][c];
+        }
+    }
+    for r in 0..3 {
+        for c in r..3 {
+            let v = (r_wi[0][r] * mtt_r[0][c]
+                + r_wi[1][r] * mtt_r[1][c]
+                + r_wi[2][r] * mtt_r[2][c])
+                * inv_w_sum;
+            information[3 + r][3 + c] = v;
+            information[3 + c][3 + r] = v;
         }
     }
 
@@ -271,6 +283,10 @@ pub fn analyze_localizability(
         f64::INFINITY
     };
 
+    // Pre-transform all 6 principal directions back into raw Jacobian coordinates:
+    // `dot(A * h, dir) == dot(h, A^T * dir)`.
+    let mut dirs = [[0.0_f64; 6]; 6];
+    let mut u_dirs = [[0.0_f64; 6]; 6];
     for mode in 0..6 {
         let dir = [
             evecs[0][mode],
@@ -280,28 +296,68 @@ pub fn analyze_localizability(
             evecs[4][mode],
             evecs[5][mode],
         ];
-        let mut support = 0.0_f64;
-        for (row, s) in scaled_rows.iter().enumerate() {
-            let norm = row_norms[row];
-            if norm > 0.0 {
-                let dot = s[0] * dir[0]
-                    + s[1] * dir[1]
-                    + s[2] * dir[2]
-                    + s[3] * dir[3]
-                    + s[4] * dir[4]
-                    + s[5] * dir[5];
-                if dot.abs() / norm >= MIN_ALIGNMENT_COS80 {
-                    support += inverse_variances[row];
+        dirs[mode] = dir;
+        u_dirs[mode] = [
+            dir[0] * inv_rot_scale,
+            dir[1] * inv_rot_scale,
+            dir[2] * inv_rot_scale,
+            r_wi[0][0] * dir[3] + r_wi[0][1] * dir[4] + r_wi[0][2] * dir[5],
+            r_wi[1][0] * dir[3] + r_wi[1][1] * dir[4] + r_wi[1][2] * dir[5],
+            r_wi[2][0] * dir[3] + r_wi[2][1] * dir[4] + r_wi[2][2] * dir[5],
+        ];
+    }
+
+    let mut ortho = true;
+    for r in 0..3 {
+        for c in r..3 {
+            let d = r_wi[0][r] * r_wi[0][c] + r_wi[1][r] * r_wi[1][c] + r_wi[2][r] * r_wi[2][c];
+            let target = if r == c { 1.0 } else { 0.0 };
+            if (d - target).abs() > 1.0e-11 {
+                ortho = false;
+            }
+        }
+    }
+
+    // Pass 2: fuse all 6 mode support sums into one allocation-free, sqrt-free, div-free pass.
+    let cos80_sq = MIN_ALIGNMENT_COS80 * MIN_ALIGNMENT_COS80;
+    let mut supports = [0.0_f64; 6];
+    for row in 0..row_count {
+        let base = row * 6;
+        let h0 = pose_jacobian_rm[base];
+        let h1 = pose_jacobian_rm[base + 1];
+        let h2 = pose_jacobian_rm[base + 2];
+        let h3 = pose_jacobian_rm[base + 3];
+        let h4 = pose_jacobian_rm[base + 4];
+        let h5 = pose_jacobian_rm[base + 5];
+        let trans_sq = if ortho {
+            h3 * h3 + h4 * h4 + h5 * h5
+        } else {
+            let s3 = h3 * r_wi[0][0] + h4 * r_wi[1][0] + h5 * r_wi[2][0];
+            let s4 = h3 * r_wi[0][1] + h4 * r_wi[1][1] + h5 * r_wi[2][1];
+            let s5 = h3 * r_wi[0][2] + h4 * r_wi[1][2] + h5 * r_wi[2][2];
+            s3 * s3 + s4 * s4 + s5 * s5
+        };
+        let norm_sq = (h0 * h0 + h1 * h1 + h2 * h2) * inv_rot_sq + trans_sq;
+        if norm_sq > 0.0 {
+            let thresh = norm_sq * cos80_sq;
+            let w = inverse_variances[row];
+            for mode in 0..6 {
+                let u = &u_dirs[mode];
+                let dot = h0 * u[0] + h1 * u[1] + h2 * u[2] + h3 * u[3] + h4 * u[4] + h5 * u[5];
+                if dot * dot >= thresh {
+                    supports[mode] += w;
                 }
             }
         }
+    }
 
+    for mode in 0..6 {
         let value = evals[mode].max(0.0);
         let rel_info = value / result.max_eigenvalue;
-        let support_ratio = support / weight_sum;
+        let support_ratio = supports[mode] * inv_w_sum;
         result.eigenvalues[mode] = value;
         result.support_ratios[mode] = support_ratio;
-        result.principal_directions[mode * 6..(mode + 1) * 6].copy_from_slice(&dir);
+        result.principal_directions[mode * 6..(mode + 1) * 6].copy_from_slice(&dirs[mode]);
 
         let category = if rel_info <= UNOBSERVABLE_REL_INFO || support_ratio < 0.01 {
             LT_SLAM_LOCALIZABILITY_UNOBSERVABLE
@@ -500,6 +556,67 @@ pub fn linearize_hybrid_point(
 // 3. Matching-Point Pose Covariance & Map Point Covariance Helper
 // ============================================================================
 
+#[derive(Clone, Copy)]
+struct PoseCovBlocks {
+    p_rr: [[f64; 3]; 3],
+    p_rt: [[f64; 3]; 3],
+    p_tr: [[f64; 3]; 3],
+    p_tt: [[f64; 3]; 3],
+}
+
+impl PoseCovBlocks {
+    #[inline]
+    fn from_state_cov(state_cov_21_rm: &[f64; STATE_DIM * STATE_DIM]) -> Self {
+        let mut p_rr = [[0.0; 3]; 3];
+        let mut p_rt = [[0.0; 3]; 3];
+        let mut p_tr = [[0.0; 3]; 3];
+        let mut p_tt = [[0.0; 3]; 3];
+        for r in 0..3 {
+            let row_r = r * STATE_DIM;
+            let row_t = (r + 3) * STATE_DIM;
+            for c in 0..3 {
+                p_rr[r][c] = state_cov_21_rm[row_r + c];
+                p_rt[r][c] = state_cov_21_rm[row_r + c + 3];
+                p_tr[r][c] = state_cov_21_rm[row_t + c];
+                p_tt[r][c] = state_cov_21_rm[row_t + c + 3];
+            }
+        }
+        Self { p_rr, p_rt, p_tr, p_tt }
+    }
+
+    /// Evaluates `J * P[0..6, 0..6] * J^T` for `J = [A, I_3]` where `A = -R_wb * [p_imu]_x`:
+    /// `A * P_rr * A^T + A * P_rt + P_tr * A^T + P_tt` (72 mul-adds vs 162 for dense 3x6x6).
+    #[inline]
+    fn eval(&self, point_imu: [f64; 3], r_wb: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        let sk = skew3(point_imu);
+        let r_sk = mat3_mul(r_wb, &sk);
+        let a = [
+            [-r_sk[0][0], -r_sk[0][1], -r_sk[0][2]],
+            [-r_sk[1][0], -r_sk[1][1], -r_sk[1][2]],
+            [-r_sk[2][0], -r_sk[2][1], -r_sk[2][2]],
+        ];
+        let mut ap_rr = [[0.0_f64; 3]; 3];
+        let mut ap_rt = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            let (a0, a1, a2) = (a[r][0], a[r][1], a[r][2]);
+            for c in 0..3 {
+                ap_rr[r][c] = a0 * self.p_rr[0][c] + a1 * self.p_rr[1][c] + a2 * self.p_rr[2][c];
+                ap_rt[r][c] = a0 * self.p_rt[0][c] + a1 * self.p_rt[1][c] + a2 * self.p_rt[2][c];
+            }
+        }
+        let mut out = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                let (ac0, ac1, ac2) = (a[c][0], a[c][1], a[c][2]);
+                let aa = ap_rr[r][0] * ac0 + ap_rr[r][1] * ac1 + ap_rr[r][2] * ac2;
+                let tr_at = self.p_tr[r][0] * ac0 + self.p_tr[r][1] * ac1 + self.p_tr[r][2] * ac2;
+                out[r][c] = aa + ap_rt[r][c] + tr_at + self.p_tt[r][c];
+            }
+        }
+        out
+    }
+}
+
 /// Exact `ProbabilityPlane.hpp::matchingPointPoseCovariance`:
 /// `J = [-R_wb * [p_imu]_x, I_3]`, returns `J * P[0..6, 0..6] * J^T` (3x3 row-major).
 #[inline]
@@ -508,35 +625,7 @@ pub fn matching_point_pose_covariance(
     r_wb: &[[f64; 3]; 3],
     state_cov_21_rm: &[f64; STATE_DIM * STATE_DIM],
 ) -> [[f64; 3]; 3] {
-    let sk = skew3(point_imu);
-    let r_sk = mat3_mul(r_wb, &sk);
-    let j = [
-        [-r_sk[0][0], -r_sk[0][1], -r_sk[0][2], 1.0, 0.0, 0.0],
-        [-r_sk[1][0], -r_sk[1][1], -r_sk[1][2], 0.0, 1.0, 0.0],
-        [-r_sk[2][0], -r_sk[2][1], -r_sk[2][2], 0.0, 0.0, 1.0],
-    ];
-    // `JP = J * P[0..6, 0..6]` (3 x 6)
-    let mut jp = [[0.0_f64; 6]; 3];
-    for r in 0..3 {
-        for c in 0..6 {
-            let mut sum = 0.0_f64;
-            for k in 0..6 {
-                sum += j[r][k] * state_cov_21_rm[k * STATE_DIM + c];
-            }
-            jp[r][c] = sum;
-        }
-    }
-    let mut out = [[0.0_f64; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
-            let mut sum = 0.0_f64;
-            for k in 0..6 {
-                sum += jp[r][k] * j[c][k];
-            }
-            out[r][c] = sum;
-        }
-    }
-    out
+    PoseCovBlocks::from_state_cov(state_cov_21_rm).eval(point_imu, r_wb)
 }
 
 /// Computes the world-frame anisotropic LiDAR measurement covariance for one return:
@@ -1117,7 +1206,7 @@ impl ScanMatchCache {
             let p_world_all = &self.point_world;
             let q_roots_all = &self.query_roots;
             let eligible_all = &self.eligible;
-            let state_cov = &state.cov;
+            let pose_cov_blocks = PoseCovBlocks::from_state_cov(&state.cov);
             let dev_q = params.matching_deviation_q_wxyz;
             let dev_t = params.matching_deviation_t;
             let init_thresh = params.hybrid_point_initial_threshold_m;
@@ -1132,7 +1221,7 @@ impl ScanMatchCache {
                         continue;
                     }
                     let pt_world = p_world_all[i];
-                    let pose_cov = matching_point_pose_covariance(p_imu_all[i], &r_wb, state_cov);
+                    let pose_cov = pose_cov_blocks.eval(p_imu_all[i], &r_wb);
                     let sensor_cov_i = if use_aniso {
                         anisotropic_world_covariance(p_lidar_all[i], &r_wl, range_sigma, sin_angle)
                     } else {

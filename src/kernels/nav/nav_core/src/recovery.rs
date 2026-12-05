@@ -1356,6 +1356,15 @@ impl BlockageGate {
         self.step_inner(input, None, None, &[], true)
     }
 
+    pub fn step_turn_blocked_with_grid(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+        pred_grid: Option<&ScanGridView<'_>>,
+        route_xyz: &[f64],
+    ) -> LtNavBlockageGateOutput {
+        self.step_inner(input, pred_grid, pred_grid, route_xyz, true)
+    }
+
     fn step_inner(
         &mut self,
         input: &LtNavBlockageGateInput,
@@ -1454,7 +1463,12 @@ impl BlockageGate {
         };
 
         const CLEAR_HOLD_DURING_ALIGN_S: f64 = 0.60;
-        if input.prediction_count > 0 || (effective_near_field_stop && decelerating) {
+        let dynamic_blocking = input.prediction_count > 0
+            && match plan_grid.or(turn_grid) {
+                Some(g) => dynamic_blocks_corridor(g, input.robot_pos, input.robot_yaw, route_xyz),
+                None => true,
+            };
+        if dynamic_blocking || (effective_near_field_stop && decelerating) {
             self.blocked_since_s = -1.0;
             self.clear_since_s = -1.0;
         } else if input.plan_ready != 0 && !align_turn_blocked {
@@ -1562,6 +1576,87 @@ impl BlockageGate {
         }
         out
     }
+}
+
+// Only predictions overlapping the robot or the upcoming 1.8 m route corridor should
+// pause static blockage escalation; unrelated bystanders off to the side must not.
+fn dynamic_blocks_corridor(
+    grid: &ScanGridView<'_>,
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    route_xyz: &[f64],
+) -> bool {
+    if grid.prediction_intersects(robot_pos, robot_yaw, robot_pos, robot_yaw) {
+        return true;
+    }
+    let n_pts = route_xyz.len() / 3;
+    if n_pts < 2 {
+        let end = [
+            robot_pos[0] + 1.2 * robot_yaw.cos(),
+            robot_pos[1] + 1.2 * robot_yaw.sin(),
+            robot_pos[2],
+        ];
+        return grid.prediction_intersects(robot_pos, robot_yaw, end, robot_yaw);
+    }
+    let pt = |i: usize| [route_xyz[i * 3], route_xyz[i * 3 + 1], route_xyz[i * 3 + 2]];
+    let mut best_seg = 0usize;
+    let mut best_proj = pt(0);
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..(n_pts - 1) {
+        let a = pt(i);
+        let b = pt(i + 1);
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let l2 = abx * abx + aby * aby;
+        let t = if l2 > 1e-12 {
+            (((robot_pos[0] - a[0]) * abx + (robot_pos[1] - a[1]) * aby) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = [
+            a[0] + t * abx,
+            a[1] + t * aby,
+            a[2] + t * (b[2] - a[2]),
+        ];
+        let dx = proj[0] - robot_pos[0];
+        let dy = proj[1] - robot_pos[1];
+        let dz = 4.0 * (proj[2] - robot_pos[2]);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_seg = i;
+            best_proj = proj;
+        }
+    }
+    const LOOKAHEAD_M: f64 = 1.8;
+    let mut prev = best_proj;
+    let mut accum = 0.0;
+    for i in (best_seg + 1)..n_pts {
+        let cur = pt(i);
+        let dx = cur[0] - prev[0];
+        let dy = cur[1] - prev[1];
+        let seg = dx.hypot(dy);
+        if seg < 1e-4 {
+            continue;
+        }
+        let seg_yaw = dy.atan2(dx);
+        let remain = LOOKAHEAD_M - accum;
+        if seg >= remain {
+            let frac = (remain / seg).clamp(0.0, 1.0);
+            let end = [
+                prev[0] + frac * dx,
+                prev[1] + frac * dy,
+                prev[2] + frac * (cur[2] - prev[2]),
+            ];
+            return grid.prediction_intersects(prev, seg_yaw, end, seg_yaw);
+        }
+        if grid.prediction_intersects(prev, seg_yaw, cur, seg_yaw) {
+            return true;
+        }
+        accum += seg;
+        prev = cur;
+    }
+    false
 }
 
 #[cfg(test)]

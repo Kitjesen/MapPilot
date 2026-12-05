@@ -154,6 +154,10 @@ fn to_bridge_walk(velocity: Velocity, limits: &Limits) -> BridgeWalk {
     }
 }
 
+fn is_zero_walk(walk: BridgeWalk) -> bool {
+    walk.x == 0.0 && walk.y == 0.0 && walk.z == 0.0
+}
+
 fn is_stop_zero(kind: BridgeCommandKind) -> bool {
     matches!(
         kind,
@@ -634,14 +638,15 @@ impl MujocoDriverBridgeCore {
             && self.writer_gate.ready()
             && self.heartbeat_fresh(now_ns);
         let lease_valid = !self.terminal() && self.writer_gate.ready() && self.heartbeat_fresh(now_ns);
+        // Continuous zero-velocity streaming faster than the sim step rate keeps
+        // pending/latest populated with zero commands; only nonzero commands in flight
+        // or still applied invalidate zero_output.
         let zero_output = self.accepted_sequence != 0
             && self.fault == BridgeFaultCode::None
             && (self.heartbeat_fresh(now_ns) || self.lifecycle == BridgeLifecycle::Stopped)
-            && self.last_applied_walk.x == 0.0
-            && self.last_applied_walk.y == 0.0
-            && self.last_applied_walk.z == 0.0
-            && self.pending.is_none()
-            && self.latest.is_none();
+            && is_zero_walk(self.last_applied_walk)
+            && self.pending.as_ref().is_none_or(|c| is_zero_walk(c.walk))
+            && self.latest.as_ref().is_none_or(|c| is_zero_walk(c.walk));
         BridgeStatus {
             lifecycle: self.lifecycle,
             ready,

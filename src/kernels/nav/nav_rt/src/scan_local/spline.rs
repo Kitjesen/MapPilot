@@ -788,10 +788,12 @@ pub(super) fn select_local_target(
         total_len += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
     }
 
-    // Project pos in XY onto the closest segment so sparse polylines interpolate smoothly.
+    // Project onto the closest 3D segment (heavy Z weighting separates overlapping floors)
+    // while keeping XY arc-length lookahead on the chosen deck.
     let mut best_seg = 0usize;
     let mut proj = reference_path[0];
-    let mut best_d_sq = (proj[0] - pos[0]).powi(2) + (proj[1] - pos[1]).powi(2);
+    let z0 = 4.0 * (proj[2] - pos[2]);
+    let mut best_d_sq = (proj[0] - pos[0]).powi(2) + (proj[1] - pos[1]).powi(2) + z0 * z0;
     for (i, w) in reference_path.windows(2).enumerate() {
         let abx = w[1][0] - w[0][0];
         let aby = w[1][1] - w[0][1];
@@ -806,7 +808,8 @@ pub(super) fn select_local_target(
             w[0][1] + t * aby,
             w[0][2] + t * (w[1][2] - w[0][2]),
         ];
-        let d_sq = (cand[0] - pos[0]).powi(2) + (cand[1] - pos[1]).powi(2);
+        let dz = 4.0 * (cand[2] - pos[2]);
+        let d_sq = (cand[0] - pos[0]).powi(2) + (cand[1] - pos[1]).powi(2) + dz * dz;
         if d_sq < best_d_sq {
             best_d_sq = d_sq;
             best_seg = i;

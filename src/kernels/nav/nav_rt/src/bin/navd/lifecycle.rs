@@ -1,8 +1,12 @@
 use super::*;
 
 impl NavdRuntime {
+    pub(super) fn has_configured_static_map(&self) -> bool {
+        !self.map_path.trim().is_empty()
+    }
+
     pub(super) fn has_valid_static_map(&self) -> bool {
-        !self.map_path.is_empty() && Path::new(&self.map_path).is_file()
+        self.has_configured_static_map() && Path::new(&self.map_path).is_file()
     }
 
     pub(super) fn is_grounded_posture(&self) -> bool {
@@ -60,9 +64,13 @@ impl NavdRuntime {
                     }
                     if let Some(cols) = clear_cols {
                         let tol = r.radius_xy_m + 0.25;
-                        let ray_seen_free = cols
-                            .iter()
-                            .any(|c| (c.x - r.center_x).hypot(c.y - r.center_y) <= tol);
+                        let z_lo = r.center_z - self.cfg.collision_clearance_below_m;
+                        let z_hi = r.center_z + self.cfg.collision_clearance_above_m;
+                        let ray_seen_free = cols.iter().any(|c| {
+                            (c.x - r.center_x).hypot(c.y - r.center_y) <= tol
+                                && c.clear_min_z <= z_hi
+                                && c.clear_max_z >= z_lo
+                        });
                         return !ray_seen_free;
                     }
                     !allow_footprint_only
@@ -138,7 +146,7 @@ impl NavdRuntime {
         let odom_fresh =
             self.pose.is_some() && (mono_s - self.last_odom_mono_s) <= self.cfg.odom_max_age_s;
         let map_tf_required = self.requires_map_tf() && self.last_odom_frame_id != self.map_frame;
-        self.loc_gate.evaluate(
+        let (loc_ready, loc_reason, require_loc_health) = self.loc_gate.evaluate(
             self.control_mode,
             self.cfg.check_obstacle,
             self.has_valid_static_map(),
@@ -150,7 +158,19 @@ impl NavdRuntime {
             self.cfg.require_localization_health,
             mono_s,
             self.cfg.localization_health_max_age_s,
-        )
+        );
+        if !loc_ready {
+            return (false, loc_reason, require_loc_health);
+        }
+        if self.cfg.check_obstacle && self.control_mode != enums::NavigationControlMode::TELEOP {
+            if self.scene.cloud_count() == 0 {
+                return (false, "cloud_missing", require_loc_health);
+            }
+            if !self.scene.cloud_fresh(mono_s, self.cfg.cloud_max_age_s) {
+                return (false, "cloud_stale", require_loc_health);
+            }
+        }
+        (true, loc_reason, require_loc_health)
     }
 
     pub(super) fn reset_spatial_state(
@@ -278,6 +298,11 @@ impl NavdRuntime {
                 .as_ref()
                 .is_some_and(|p| p.phase == PosturePhase::Prepare);
             if need_stop {
+                let posture_req_id = self
+                    .pending_posture
+                    .as_ref()
+                    .map(|p| p.request_id.clone())
+                    .unwrap_or_default();
                 self.cancel_active_goal("posture_stop_required", goal_pub);
                 self.cancel_active_segment(
                     "posture_stop_required",
@@ -289,7 +314,7 @@ impl NavdRuntime {
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
                 self.smoother.reset();
-                self.stop_evidence.on_stop_requested();
+                self.stop_evidence.on_stop_requested(&posture_req_id);
                 if let Some(p) = self.pending_posture.as_mut() {
                     p.phase = PosturePhase::WaitZeroStop;
                     p.zero_barrier_until = Some(Instant::now() + Duration::from_millis(50));
@@ -316,6 +341,7 @@ impl NavdRuntime {
 
     pub(super) fn tick_posture(
         &mut self,
+        mono_s: f64,
         posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
         ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
     ) {
@@ -328,6 +354,19 @@ impl NavdRuntime {
             self.abort_pending_posture("driver_posture_timeout", posture_req_pub, ack_pub);
             return;
         }
+        // Require a correlated, fresh driver zero-output confirmation before committing posture.
+        let zero_output =
+            linear_speed(self.last_final_cmd) < 1e-4 && self.last_final_cmd.wz.abs() < 1e-4;
+        let (_, _, driver_zero_confirmed) = self.stop_evidence.evaluate(
+            zero_output,
+            self.cfg.publish_cmd_vel,
+            mono_s,
+            self.cfg.driver_control_max_age_s,
+        );
+        let stop_req_matches = self
+            .pending_posture
+            .as_ref()
+            .is_some_and(|p| self.stop_evidence.request_id == p.request_id);
         let mut send_phase: Option<i32> = None;
         if let Some(p) = self.pending_posture.as_mut() {
             match p.phase {
@@ -338,7 +377,10 @@ impl NavdRuntime {
                     }
                 }
                 PosturePhase::WaitZeroStop => {
-                    if p.zero_barrier_until.is_none_or(|dl| now >= dl) {
+                    if p.zero_barrier_until.is_none_or(|dl| now >= dl)
+                        && driver_zero_confirmed
+                        && stop_req_matches
+                    {
                         p.phase = PosturePhase::Commit;
                         p.last_pub_at = now;
                         send_phase = Some(1);
@@ -618,12 +660,12 @@ impl NavdRuntime {
                 live: seg.live,
                 reason: reason.to_owned(),
             });
-        }
-        self.tracker.clear();
-        self.scan_local.reset();
-        self.mppi_local.reset();
-        if self.active_goal.is_none() {
-            self.clear_global_path(None);
+            self.tracker.clear();
+            self.scan_local.reset();
+            self.mppi_local.reset();
+            if self.active_goal.is_none() {
+                self.clear_global_path(None);
+            }
         }
     }
 

@@ -1181,3 +1181,373 @@ fn stair_slope_teleop_follows_elevation() {
     );
     assert!(!down.active && (down.cmd.vx - 0.45).abs() < 1e-6, "25 deg descent must stay passthrough: {down:?}");
 }
+
+// Failed A* detour must honor the 0.70 s cooldown and reserve a slot for side carrots.
+#[test]
+fn failed_astar_cooldown_and_side_slot() {
+    struct CountingScene {
+        inner: ObstacleScene3D,
+        calls: usize,
+        tried_side: bool,
+    }
+    impl NavScene for CountingScene {
+        fn with_grid_view<R>(
+            &mut self,
+            pos: [f64; 3],
+            yaw: f64,
+            geofence: &GeofenceStore,
+            allow_boundary_departure: bool,
+            f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+        ) -> R {
+            self.inner
+                .with_grid_view(pos, yaw, geofence, allow_boundary_departure, f)
+        }
+        fn with_predicted_grid_view<R>(
+            &mut self,
+            pos: [f64; 3],
+            yaw: f64,
+            geofence: &GeofenceStore,
+            allow_boundary_departure: bool,
+            mono_s: f64,
+            f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+        ) -> R {
+            self.inner.with_predicted_grid_view(
+                pos,
+                yaw,
+                geofence,
+                allow_boundary_departure,
+                mono_s,
+                f,
+            )
+        }
+        fn path_segment_blocked(
+            &mut self,
+            pos: [f64; 3],
+            yaw: f64,
+            waypoints: &[[f64; 3]],
+            cursor: usize,
+            lookahead_m: f64,
+            geofence: &GeofenceStore,
+        ) -> bool {
+            self.inner
+                .path_segment_blocked(pos, yaw, waypoints, cursor, lookahead_m, geofence)
+        }
+        fn path_segment_blocked_at(
+            &mut self,
+            pos: [f64; 3],
+            yaw: f64,
+            waypoints: &[[f64; 3]],
+            cursor: usize,
+            lookahead_m: f64,
+            geofence: &GeofenceStore,
+            mono_s: f64,
+        ) -> bool {
+            self.inner.path_segment_blocked_at(
+                pos,
+                yaw,
+                waypoints,
+                cursor,
+                lookahead_m,
+                geofence,
+                mono_s,
+            )
+        }
+        fn plan_local_detour(
+            &mut self,
+            start: [f64; 3],
+            yaw: f64,
+            goal: [f64; 3],
+            geofence: &GeofenceStore,
+        ) -> Option<Vec<[f64; 3]>> {
+            self.plan_local_detour_at(start, yaw, goal, geofence, 0.0)
+        }
+        fn plan_local_detour_at(
+            &mut self,
+            start: [f64; 3],
+            yaw: f64,
+            goal: [f64; 3],
+            geofence: &GeofenceStore,
+            mono_s: f64,
+        ) -> Option<Vec<[f64; 3]>> {
+            self.calls += 1;
+            if goal[1].abs() > 0.25 {
+                self.tried_side = true;
+            }
+            let _ = (start, yaw, geofence, mono_s);
+            None
+        }
+        fn map_generation(&self) -> u64 {
+            self.inner.map_generation()
+        }
+    }
+
+    let cfg = NavdConfig::default();
+    let mut inner = ObstacleScene3D::new(&cfg);
+    // Wall across x = 1.0 m so centerline goals beyond the wall are pose_clear, while A* fails.
+    let mut pts = Vec::new();
+    for iy in -24..=24 {
+        for iz in 4..=18 {
+            pts.push([1.0, iy as f32 * 0.05, iz as f32 * 0.05]);
+        }
+    }
+    inner.ingest_cloud([0.0, 0.0, 0.45], &make_cloud(&pts, 1.0), 1.0, 1.0);
+    let mut scene = CountingScene {
+        inner,
+        calls: 0,
+        tried_side: false,
+    };
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+
+    // Tick 1: immediate attempt runs up to 2 A* calls and includes a side carrot.
+    let _ = planner.assist(
+        op, [0.0, 0.0, 0.45], 0.0, LtNavTwist::default(), true, 1.00, &cfg, &mut scene, &geofence, None,
+    );
+    assert_eq!(scene.calls, 2, "expected 2 A* tries on initial blocked tick");
+    assert!(scene.tried_side, "second A* slot must try a side carrot instead of 2 center carrots");
+
+    // Subsequent ticks within 0.70 s cooldown must NOT re-run A*.
+    for k in 1..=10 {
+        let t = 1.00 + k as f64 * 0.05; // 1.05..1.50 s (< 1.70 s)
+        let _ = planner.assist(
+            op, [0.0, 0.0, 0.45], 0.0, LtNavTwist::default(), true, t, &cfg, &mut scene, &geofence, None,
+        );
+    }
+    assert_eq!(scene.calls, 2, "cooldown must block A* retries for 0.70 s after failure");
+
+    // Once 0.70 s elapses, retry is permitted again.
+    let _ = planner.assist(
+        op, [0.0, 0.0, 0.45], 0.0, LtNavTwist::default(), true, 1.75, &cfg, &mut scene, &geofence, None,
+    );
+    assert!(scene.calls > 2, "expected A* retry after 0.70 s cooldown elapsed");
+
+    // Dead-end boxed enclosure hits clear_detour() fallback and must STILL preserve the 0.70 s cooldown.
+    let mut box_pts = Vec::new();
+    for s in -12..=12 {
+        for iz in 4..=18 {
+            let v = s as f32 * 0.05;
+            let z = iz as f32 * 0.05;
+            box_pts.push([0.55, v, z]);
+            box_pts.push([-0.55, v, z]);
+            box_pts.push([v, 0.55, z]);
+            box_pts.push([v, -0.55, z]);
+        }
+    }
+    let mut boxed_inner = ObstacleScene3D::new(&cfg);
+    boxed_inner.ingest_cloud([0.0, 0.0, 0.45], &make_cloud(&box_pts, 1.0), 1.0, 1.0);
+    let mut boxed_scene = CountingScene {
+        inner: boxed_inner,
+        calls: 0,
+        tried_side: false,
+    };
+    let mut boxed_planner = TeleopAvoidPlanner::default();
+    let out0 = boxed_planner.assist(
+        op, [0.0, 0.0, 0.45], 0.0, LtNavTwist::default(), true, 1.00, &cfg, &mut boxed_scene, &geofence, None,
+    );
+    assert!(!out0.active, "boxed dead-end should fall back to passthrough/clear_detour");
+    let calls_after_box = boxed_scene.calls;
+    assert!(calls_after_box > 0);
+    for k in 1..=8 {
+        let t = 1.00 + k as f64 * 0.05;
+        let _ = boxed_planner.assist(
+            op, [0.0, 0.0, 0.45], 0.0, LtNavTwist::default(), true, t, &cfg, &mut boxed_scene, &geofence, None,
+        );
+    }
+    assert_eq!(
+        boxed_scene.calls, calls_after_box,
+        "dead-end clear_detour must not wipe last_detour_failed cooldown"
+    );
+}
+
+// Front cliff must brake direct forward commands in evaluate_safety and full dead-end teleop_avoid.
+#[test]
+fn cliff_stops_through_evaluate_safety() {
+    use crate::navd::build_final_eval_input;
+    use lingtu_zenoh_bus::generated::enums;
+
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    // Case A: open platform (x in [-1.2, 0.55], z = 0.0) with sheer front cliff at x in [0.70, 2.4].
+    let mut pts = Vec::new();
+    for ix in -24..=11 {
+        for iy in -30..=30 {
+            pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.0]);
+        }
+    }
+    for ix in 14..=48 {
+        for iy in -30..=30 {
+            pts.push([ix as f32 * 0.05, iy as f32 * 0.05, -1.20]);
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.45], &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
+    let direct_eval = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        op,
+        LtNavTwist::default(),
+        true,
+        Some(([0.0, 0.0, 0.45], 0.0)),
+        None,
+        false,
+    );
+    let direct_decision = scene.evaluate_safety(&direct_eval, &geofence, false, 1.0);
+    assert!(
+        direct_decision.slowed != 0 && direct_decision.cmd.vx < op.vx,
+        "evaluate_safety must brake forward command approaching front cliff, got {:?}",
+        direct_decision
+    );
+    let near_eval = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        op,
+        LtNavTwist::default(),
+        true,
+        Some(([0.25, 0.0, 0.45], 0.0)),
+        None,
+        false,
+    );
+    let near_decision = scene.evaluate_safety(&near_eval, &geofence, false, 1.0);
+    assert!(
+        near_decision.cmd.vx <= 0.02 && near_decision.stopped != 0,
+        "evaluate_safety must stop raw forward command near front cliff lip, got {:?}",
+        near_decision
+    );
+
+    let open_out = planner.assist(
+        op,
+        [0.0, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        true,
+        1.0,
+        &cfg,
+        &mut scene,
+        &geofence,
+        None,
+    );
+    if let Some(ref path) = open_out.local_path {
+        let max_x = path.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_x < 0.35,
+            "open-cliff teleop detour must stay safely behind cliff edge, max_x={:.3}",
+            max_x
+        );
+    }
+
+    // Case B: side walls at y = +-0.45 close off lateral detour near cliff lip -> full stop.
+    let mut boxed_scene = ObstacleScene3D::new(&cfg);
+    let mut boxed_pts = pts;
+    for ix in -24..=12 {
+        for iz in 0..=16 {
+            let x = ix as f32 * 0.05;
+            let z = iz as f32 * 0.05;
+            boxed_pts.push([x, 0.45, z]);
+            boxed_pts.push([x, -0.45, z]);
+        }
+    }
+    boxed_scene.ingest_cloud([0.25, 0.0, 0.45], &make_cloud(&boxed_pts, 1.0), 1.0, 1.0);
+    let mut boxed_planner = TeleopAvoidPlanner::default();
+    let boxed_out = boxed_planner.assist(
+        op,
+        [0.25, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        true,
+        1.0,
+        &cfg,
+        &mut boxed_scene,
+        &geofence,
+        None,
+    );
+    let boxed_eval = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        boxed_out.cmd,
+        LtNavTwist::default(),
+        true,
+        Some(([0.25, 0.0, 0.45], 0.0)),
+        None,
+        boxed_out.margin_escaping,
+    );
+    let boxed_decision = boxed_scene.evaluate_safety(&boxed_eval, &geofence, false, 1.0);
+    assert!(
+        boxed_decision.cmd.vx <= 0.02 && boxed_decision.cmd.vy.abs() <= 0.02,
+        "dead-end front cliff must brake to zero through assist + evaluate_safety, got assist={:?} final={:?}",
+        boxed_out,
+        boxed_decision.cmd
+    );
+}
+
+// Codex witness: when center #0 and lateral #0 are unreachable (enclosed) while center #1 is
+// reachable, consecutive retries rotate center slots instead of starving center #1.
+#[test]
+fn retry_rotates_deferred_center_carrot() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.smoother_x_decel_mps2 = Some(4.0);
+    cfg.smoother_y_decel_mps2 = Some(4.0);
+    cfg.smoother_yaw_decel_rad_s2 = Some(4.0);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    // Wall off x = 2.25 completely across y in [-2.8, 2.8] so center #0 (3.0, 0) and
+    // lateral #0 (3.0, 0.6) are endpoint-clear but unreachable, while center #1 (1.4, 0) is open.
+    let mut pts = Vec::new();
+    for iy in -28..=28 {
+        for iz in 2..=8 {
+            pts.push([2.25, iy as f32 * 0.10, iz as f32 * 0.10]);
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.35], &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let carrots = vec![
+        ([3.0, 0.0, 0.0], true),
+        ([1.4, 0.0, 0.0], true),
+        ([3.0, 0.6, 0.0], false),
+    ];
+    let mut planner = TeleopAvoidPlanner::default();
+    // Retry 0 tries center #0 (blocked) and lateral #0 (blocked), incrementing detour_retry_count.
+    let ok0 = planner.refresh_carrot_reference(
+        &mut scene,
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.0,
+        &carrots,
+        false,
+        &geofence,
+        1.0,
+    );
+    assert!(!ok0, "attempt 0 tests unreachable center #0 and lateral #0");
+    // Retry 1 must rotate to center #1 (1.4, 0.0) and succeed instead of repeating center #0.
+    let ok1 = planner.refresh_carrot_reference(
+        &mut scene,
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.0,
+        &carrots,
+        false,
+        &geofence,
+        1.4,
+    );
+    assert!(ok1, "attempt 1 must rotate to reachable center #1 instead of starving it");
+    assert!(planner.active_target_is_center);
+}

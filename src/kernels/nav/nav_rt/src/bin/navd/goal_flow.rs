@@ -29,7 +29,10 @@ impl NavdRuntime {
             let mut closest_idx = 0usize;
             let mut best_d = f64::INFINITY;
             for (idx, p) in ref_path.iter().enumerate() {
-                let d = (p[0] - pos[0]).hypot(p[1] - pos[1]);
+                let dx = p[0] - pos[0];
+                let dy = p[1] - pos[1];
+                let dz = 4.0 * (p[2] - pos[2]);
+                let d = dx * dx + dy * dy + dz * dz;
                 if d < best_d {
                     best_d = d;
                     closest_idx = idx;
@@ -172,9 +175,14 @@ impl NavdRuntime {
                     enums::NavigationGoalState::PLANNING,
                     "replanning_after_blockage",
                 );
+            } else if let Some(fsm_goal) = self.active_goal.as_ref().map(|g| self.fsm_goal_for(g)) {
+                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
             }
+        } else if self.has_configured_static_map() {
+            self.counters.plans_failed += 1;
+            self.fail_active_goal("static_map_missing", goal_pub);
         } else {
-            // Mapless replan: run 3D DynAStar directly over the live obstacle scene.
             let replanned = self.scene.plan_local_detour(pos, yaw, goal_xyz, &self.geofence);
             let fsm_goal = match self.active_goal.as_ref() {
                 Some(g) => self.fsm_goal_for(g),
@@ -347,6 +355,18 @@ impl NavdRuntime {
                 self.execution_state = enums::NavigationExecutionState::IDLE;
                 self.failure_code.clear();
             }
+        } else if self.has_configured_static_map() {
+            let reason = "static_map_missing".to_owned();
+            self.counters.plans_failed += 1;
+            self.emit_goal_status(
+                goal_pub,
+                &task_id,
+                &request_id,
+                goal_epoch,
+                enums::NavigationGoalState::FAILED,
+                &reason,
+            );
+            return Err(reason);
         } else {
             // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap.
             if let Some(zone) = self
@@ -431,7 +451,8 @@ impl NavdRuntime {
             self.mppi_local.on_new_path();
             self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
-            self.scene.set_mapped_support_path(&self.last_global_path);
+            // Never stamp an unverified mapless line into mapped floor support.
+            self.scene.set_mapped_support_path(&[]);
             self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
             if self.last_local_path.is_empty() {
                 self.last_local_path = waypoints.clone();
@@ -608,7 +629,8 @@ impl NavdRuntime {
                 self.mppi_local.on_new_path();
                 self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
-            self.scene.set_mapped_support_path(&self.last_global_path);
+            // Never stamp an unverified mapless line into mapped floor support.
+            self.scene.set_mapped_support_path(&[]);
             self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
             if self.last_local_path.is_empty() {
                 self.last_local_path = waypoints.clone();

@@ -803,7 +803,7 @@ impl IncrementalGraph {
         self.sg_synced = false;
         if repair.global_fallback {
             let rebuilt =
-                build_graph_with_cache_occupied(cells, config, &[], occupied_clearance).0;
+                build_graph_with_cache_occupied(cells.to_vec(), config, &[], occupied_clearance).0;
             let (removed_nodes, added_nodes, reused_edges, rebuilt_edges) =
                 self.replace_from_graph(rebuilt);
             return GraphRepairReport {
@@ -1040,7 +1040,7 @@ impl IncrementalGraph {
             let full_occ =
                 (!occupied_sorted.is_empty()).then(|| ColumnGrid::from_sorted_z(occupied_sorted));
             let rebuilt = build_graph_with_cache_occupied(
-                &all_cells,
+                all_cells,
                 config,
                 &[],
                 full_occ.as_ref().map(|grid| (grid, clearance_cells)),

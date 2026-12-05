@@ -3,6 +3,8 @@
 
 pub use lingtu_nav_client::{client, evidence_bridge_c_api, nav_client_c_api};
 
+pub mod depth_shm;
+pub mod depth_supplement;
 pub mod explore;
 pub mod geofence;
 pub mod navd;

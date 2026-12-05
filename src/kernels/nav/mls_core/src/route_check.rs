@@ -76,9 +76,182 @@ pub struct LtMlsMetricConfig {
     pub skip_body_collision: u8,
 }
 
+/// Precomputed 64-bit Z-occupancy bitmasks dilated over 5x5 (r<=2) and 7x7 (r<=3) XY
+/// neighborhoods plus 8x8 world-aligned tile OR summaries for O(1) open-floor certification.
+pub(crate) struct OccZMask {
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) min_z: i32,
+    pub(crate) max_z: i32,
+    /// Bit `(z - min_z)` is 1 iff any occupied cell in `[x-2..=x+2] x [y-2..=y+2]` sits at `z`.
+    pub(crate) dilated2: Vec<u64>,
+    /// Bit `(z - min_z)` is 1 iff any occupied cell in `[x-3..=x+3] x [y-3..=y+3]` sits at `z`.
+    pub(crate) dilated3: Vec<u64>,
+    pub(crate) tile_x0: i32,
+    pub(crate) tile_y0: i32,
+    pub(crate) tile_w: usize,
+    /// Bitwise OR of `dilated2` across all cells in world 8x8 tile `(tx, ty)`.
+    pub(crate) tile_d2: Vec<u64>,
+    /// Bitwise OR of `dilated3` across all cells in world 8x8 tile `(tx, ty)`.
+    pub(crate) tile_d3: Vec<u64>,
+}
+
+impl OccZMask {
+    #[inline]
+    pub(crate) fn tile_clear(&self, tx: i32, ty: i32, band_mask: u64, r_cells: i32) -> bool {
+        if r_cells > 3 {
+            return false;
+        }
+        let x0 = tx << 3;
+        let y0 = ty << 3;
+        let occ_x1 = self.min_x + self.width as i32;
+        let occ_y1 = self.min_y + self.height as i32;
+        // Tile completely disjoint from the occupied bounding box (including dilation halo).
+        if x0 + 7 < self.min_x - r_cells
+            || x0 >= occ_x1 + r_cells
+            || y0 + 7 < self.min_y - r_cells
+            || y0 >= occ_y1 + r_cells
+        {
+            return true;
+        }
+        // Only use the tile OR summary when all 64 cells of `(tx, ty)` lie strictly inside the
+        // occupied grid (boundary tiles fall back to exact per-cell checks).
+        if x0 < self.min_x || x0 + 8 > occ_x1 || y0 < self.min_y || y0 + 8 > occ_y1 {
+            return false;
+        }
+        let itx = (tx - self.tile_x0) as usize;
+        let ity = (ty - self.tile_y0) as usize;
+        let tslot = ity * self.tile_w + itx;
+        if r_cells <= 2 {
+            (self.tile_d2[tslot] & band_mask) == 0
+        } else {
+            (self.tile_d3[tslot] & band_mask) == 0
+        }
+    }
+
+    fn from_occupied(occupied: &ColumnGrid<i32>) -> Option<Self> {
+        let ColumnGrid::Dense {
+            min_x,
+            min_y,
+            width,
+            height,
+            starts,
+            lens,
+            values,
+        } = occupied
+        else {
+            return None;
+        };
+        let width = *width;
+        let height = *height;
+        if width == 0 || height == 0 || values.is_empty() {
+            return None;
+        }
+        let mut min_z = i32::MAX;
+        let mut max_z = i32::MIN;
+        for &z in values {
+            if z < min_z {
+                min_z = z;
+            }
+            if z > max_z {
+                max_z = z;
+            }
+        }
+        if i64::from(max_z) - i64::from(min_z) >= 64 {
+            return None;
+        }
+        let n = width * height;
+        let mut raw = vec![0u64; n];
+        for slot in 0..n {
+            let len = lens[slot] as usize;
+            if len == 0 {
+                continue;
+            }
+            let start = starts[slot] as usize;
+            let mut m = 0u64;
+            for &z in &values[start..start + len] {
+                m |= 1u64 << (z - min_z);
+            }
+            raw[slot] = m;
+        }
+
+        let dilate = |src: &[u64], r: usize| -> Vec<u64> {
+            let mut horiz = vec![0u64; n];
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let x0 = x.saturating_sub(r);
+                    let x1 = (x + r).min(width - 1);
+                    let mut m = 0u64;
+                    for xx in x0..=x1 {
+                        m |= src[row + xx];
+                    }
+                    horiz[row + x] = m;
+                }
+            }
+            let mut out = vec![0u64; n];
+            for y in 0..height {
+                let y0 = y.saturating_sub(r);
+                let y1 = (y + r).min(height - 1);
+                let dst_row = y * width;
+                for yy in y0..=y1 {
+                    let src_row = yy * width;
+                    for x in 0..width {
+                        out[dst_row + x] |= horiz[src_row + x];
+                    }
+                }
+            }
+            out
+        };
+
+        let dilated2 = dilate(&raw, 2);
+        let dilated3 = dilate(&raw, 3);
+        let min_x = *min_x;
+        let min_y = *min_y;
+        let tile_x0 = min_x.div_euclid(8);
+        let tile_y0 = min_y.div_euclid(8);
+        let tile_x1 = (min_x + width as i32 - 1).div_euclid(8);
+        let tile_y1 = (min_y + height as i32 - 1).div_euclid(8);
+        let tile_w = (tile_x1 - tile_x0 + 1) as usize;
+        let tile_h = (tile_y1 - tile_y0 + 1) as usize;
+        let mut tile_d2 = vec![0u64; tile_w * tile_h];
+        let mut tile_d3 = vec![0u64; tile_w * tile_h];
+        for y in 0..height {
+            let ity = ((min_y + y as i32).div_euclid(8) - tile_y0) as usize;
+            let trow = ity * tile_w;
+            let row = y * width;
+            for x in 0..width {
+                let itx = ((min_x + x as i32).div_euclid(8) - tile_x0) as usize;
+                let tslot = trow + itx;
+                let slot = row + x;
+                tile_d2[tslot] |= dilated2[slot];
+                tile_d3[tslot] |= dilated3[slot];
+            }
+        }
+        Some(Self {
+            min_x,
+            min_y,
+            width,
+            height,
+            min_z,
+            max_z,
+            dilated2,
+            dilated3,
+            tile_x0,
+            tile_y0,
+            tile_w,
+            tile_d2,
+            tile_d3,
+        })
+    }
+}
+
 pub(crate) struct Index {
     occupied: ColumnGrid<i32>,
     surface: Arc<ColumnGrid<(i32, u32)>>,
+    occ_z_mask: Option<OccZMask>,
 }
 
 impl Index {
@@ -86,7 +259,12 @@ impl Index {
         occupied: ColumnGrid<i32>,
         surface: Arc<ColumnGrid<(i32, u32)>>,
     ) -> Self {
-        Self { occupied, surface }
+        let occ_z_mask = OccZMask::from_occupied(&occupied);
+        Self {
+            occupied,
+            surface,
+            occ_z_mask,
+        }
     }
 
     pub(crate) fn new(state: &PlannerState) -> Self {
@@ -102,9 +280,12 @@ impl Index {
             surf_cells.dedup();
             Arc::new(ColumnGrid::from_sorted_indexed(&surf_cells))
         };
+        let occupied = ColumnGrid::from_sorted_z(&state.occupied);
+        let occ_z_mask = OccZMask::from_occupied(&occupied);
         Self {
-            occupied: ColumnGrid::from_sorted_z(&state.occupied),
+            occupied,
             surface,
+            occ_z_mask,
         }
     }
 
@@ -121,6 +302,11 @@ impl Index {
     #[inline]
     pub(crate) fn occupied_grid(&self) -> &ColumnGrid<i32> {
         &self.occupied
+    }
+
+    #[inline]
+    pub(crate) fn occ_z_mask(&self) -> Option<&OccZMask> {
+        self.occ_z_mask.as_ref()
     }
 
     #[inline]

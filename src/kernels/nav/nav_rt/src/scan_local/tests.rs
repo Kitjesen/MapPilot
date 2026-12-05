@@ -1022,3 +1022,114 @@ fn terminal_align_hysteresis_and_deadband() {
     );
     assert!(matches!(done, ScanStepOutcome::Reached), "must reach once yaw error <= 0.15 rad");
 }
+
+// Low task speed limit (0.20 m/s -> cap 0.196 < 0.25) must never panic in handoff clamp.
+#[test]
+fn low_speed_handoff_no_panic() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let cloud = make_cloud(&[[6.0, 0.0, 0.44]], 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.44], &cloud, 1.0, 1.0);
+    let mut planner = ScanLocalPlanner::new();
+    let goal = [2.5, 0.0, 0.44];
+    let outcome = scene.plan_scan_spline(
+        &mut planner,
+        [0.0, 0.0, 0.44],
+        0.0,
+        LtNavTwist::default(),
+        &[[0.0, 0.0, 0.44], goal],
+        goal,
+        None,
+        false,
+        0.25,
+        0.75,
+        1.0,
+        0.8,
+        1.0,
+        &geofence,
+    );
+    assert!(matches!(outcome, ScanPlanOutcome::Ready { .. }));
+    // Step mid-spline so spline tangent velocity v_norm > 1e-6 and clamp(0.25.min(cap), cap) executes.
+    let _ = planner.step([0.35, 0.0, 0.44], 0.0, goal, 1.40, &cfg, Some(0.20));
+    let (_, vel, _, _, from_spline) = planner.compute_handoff_state(
+        [0.35, 0.0, 0.44],
+        0.0,
+        LtNavTwist { vx: 0.12, vy: 0.0, wz: 0.0 },
+        0.20,
+    );
+    assert!(from_spline);
+    let spd = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+    assert!(
+        (0.11..=0.20 * 0.98 + 1e-6).contains(&spd),
+        "handoff speed should match clamped cap without panic: {spd}"
+    );
+}
+
+// Stacked-floor polyline overlapping in XY must select the robot's upper deck, not floor 0.
+#[test]
+fn select_target_stacked_floors() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let cloud = make_cloud(&[[8.0, 0.0, 3.45]], 1.0);
+    scene.ingest_cloud([2.0, 0.0, 3.45], &cloud, 1.0, 1.0);
+    let route = [
+        [0.0, 0.0, 0.45],
+        [4.0, 0.0, 0.45],
+        [4.0, 0.0, 3.45],
+        [0.0, 0.0, 3.45],
+    ];
+    let target = scene
+        .with_grid_view([2.0, 0.0, 3.45], std::f64::consts::PI, &geofence, false, |v| {
+            let g = v.expect("grid view");
+            select_local_target([2.0, 0.0, 3.45], &route, [0.0, 0.0, 3.45], &g).0
+        });
+    assert!(
+        (target[2] - 3.45).abs() < 0.15 && target[0] < 2.0,
+        "expected upper-floor target heading toward -X, got {target:?}"
+    );
+}
+
+// Reaching goal XY while Z differs by > height_tolerance_m must request replan instead of stalling at 0.
+#[test]
+fn xy_reached_z_mismatch_requests_replan() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let cloud = make_cloud(&[[8.0, 0.0, 0.44]], 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.44], &cloud, 1.0, 1.0);
+    let mut planner = ScanLocalPlanner::new();
+    let end_floor0 = [1.8, 0.0, 0.44];
+    let outcome = scene.plan_scan_spline(
+        &mut planner,
+        [0.0, 0.0, 0.44],
+        0.0,
+        LtNavTwist::default(),
+        &[[0.0, 0.0, 0.44], end_floor0],
+        end_floor0,
+        None,
+        false,
+        0.25,
+        0.75,
+        0.8,
+        0.8,
+        1.0,
+        &geofence,
+    );
+    assert!(matches!(outcome, ScanPlanOutcome::Ready { .. }));
+    let goal_floor1 = [1.8, 0.0, 3.44];
+    for (x, t) in [(0.45, 1.6), (0.90, 2.3), (1.35, 3.0), (1.75, 3.7)] {
+        let _ = planner.step([x, 0.0, 0.44], 0.0, goal_floor1, t, &cfg, None);
+    }
+    match planner.step(end_floor0, 0.0, goal_floor1, 4.2, &cfg, None) {
+        ScanStepOutcome::Command { twist, needs_replan, .. } => {
+            assert_eq!(twist.vx, 0.0);
+            assert!(
+                needs_replan,
+                "finished spline at wrong floor Z must request replan instead of silent stall"
+            );
+        }
+        other => panic!("expected Command(needs_replan=true), got {:?}", std::mem::discriminant(&other)),
+    }
+}

@@ -7,6 +7,7 @@ use super::*;
 /// confirmation arrives after a zero-velocity command is published.
 #[derive(Clone, Debug, Default)]
 pub struct StopEvidence {
+    pub request_id: String,
     pub driver_seen: bool,
     pub driver_zero_output: bool,
     pub driver_ready: bool,
@@ -24,11 +25,16 @@ impl StopEvidence {
     pub fn on_driver_state(&mut self, ds: &msg::DriverControlState, mono_s: f64) {
         self.driver_seen = true;
         self.driver_state_at_s = mono_s;
+        self.driver_connected = ds.connected;
+        self.driver_motors_enabled = ds.motors_enabled;
+        if !ds.connected {
+            self.driver_zero_output = false;
+            self.driver_ready = false;
+            return;
+        }
         self.driver_sample_count = self.driver_sample_count.saturating_add(1);
         self.driver_zero_output = ds.zero_output;
         self.driver_ready = ds.ready;
-        self.driver_connected = ds.connected;
-        self.driver_motors_enabled = ds.motors_enabled;
         self.driver_accepted_seq = ds.accepted_sequence;
         if !ds.zero_output && ds.accepted_sequence > 0 {
             self.last_nonzero_driver_seq = Some(ds.accepted_sequence);
@@ -37,19 +43,22 @@ impl StopEvidence {
             && self.driver_sample_count > self.zero_cmd_driver_count
             && self
                 .last_nonzero_driver_seq
-                .is_none_or(|nz| ds.accepted_sequence == 0 || ds.accepted_sequence > nz)
+                .is_none_or(|nz| ds.accepted_sequence > nz)
         {
             self.last_nonzero_driver_seq = None;
         }
     }
 
-    pub fn on_stop_requested(&mut self) {
+    pub fn on_stop_requested(&mut self, request_id: &str) {
+        self.request_id.clear();
+        self.request_id.push_str(request_id);
         self.zero_cmd_published = false;
         self.zero_cmd_driver_count = self.driver_sample_count;
     }
 
     pub fn on_cmd_published(&mut self, zero: bool) {
         if !zero {
+            self.request_id.clear();
             self.zero_cmd_published = false;
             self.zero_cmd_driver_count = self.driver_sample_count;
         } else if !self.zero_cmd_published {
@@ -79,6 +88,9 @@ impl StopEvidence {
         if !self.driver_fresh(mono_s, max_age_s) {
             return ("UNCONFIRMED", "driver_control_stale", false);
         }
+        if !self.driver_connected {
+            return ("UNCONFIRMED", "driver_disconnected", false);
+        }
         if !self.driver_zero_output {
             return ("PENDING", "driver_nonzero_output", false);
         }
@@ -86,14 +98,18 @@ impl StopEvidence {
             if !self.zero_cmd_published {
                 return ("PENDING", "awaiting_zero_output_publish", false);
             }
-            if self.driver_sample_count <= self.zero_cmd_driver_count {
-                return ("PENDING", "awaiting_driver_zero_confirmation", false);
-            }
             if let Some(nz_seq) = self.last_nonzero_driver_seq {
-                if self.driver_accepted_seq > 0 && self.driver_accepted_seq <= nz_seq {
+                if self.driver_accepted_seq <= nz_seq {
                     return ("PENDING", "awaiting_driver_sequence_advance", false);
                 }
             }
+        }
+        // A no-motion run does not publish a command, but still needs a driver
+        // sample after this STOP before its request can be confirmed.
+        if (publish_cmd_vel || !self.request_id.is_empty())
+            && self.driver_sample_count <= self.zero_cmd_driver_count
+        {
+            return ("PENDING", "awaiting_driver_zero_confirmation", false);
         }
         ("CONFIRMED", "stop_confirmed", true)
     }
@@ -179,6 +195,8 @@ pub struct LocalizationGate {
     pub jump_seq: u64,
     pub quality: Option<f32>,
     pub quality_at_s: f64,
+    pub map_track_age_s: Option<f64>,
+    pub map_track_stale_after_s: Option<f64>,
 }
 
 impl LocalizationGate {
@@ -214,6 +232,15 @@ impl LocalizationGate {
             .get("map_frame_jump_sequence")
             .and_then(|v| v.as_u64())
             .unwrap_or(self.jump_seq);
+        let track = val.get("track_against_map");
+        let map_track_age_s = track
+            .and_then(|t| t.get("last_success_age_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let map_track_stale_after_s = track
+            .and_then(|t| t.get("stale_after_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
 
         let jumped = self.received_at_s > 0.0
             && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
@@ -226,6 +253,8 @@ impl LocalizationGate {
         self.received_at_s = mono_s;
         self.source_epoch = epoch;
         self.jump_seq = jump_seq;
+        self.map_track_age_s = map_track_age_s;
+        self.map_track_stale_after_s = map_track_stale_after_s;
         jumped
     }
 
@@ -246,6 +275,8 @@ impl LocalizationGate {
         self.received_at_s = 0.0;
         self.quality = None;
         self.quality_at_s = 0.0;
+        self.map_track_age_s = None;
+        self.map_track_stale_after_s = None;
     }
 
     pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
@@ -268,9 +299,10 @@ impl LocalizationGate {
         mono_s: f64,
         health_max_age_s: f64,
     ) -> (bool, &'static str, bool) {
-        if control_mode == enums::NavigationControlMode::TELEOP || !check_obstacle {
+        if control_mode == enums::NavigationControlMode::TELEOP {
             return (true, "ready", false);
         }
+        let _ = check_obstacle;
         let require_health = explicit_require_health.unwrap_or(self.seen || has_health_pub);
         if map_tf_required {
             if !map_tf_present {
@@ -300,12 +332,20 @@ impl LocalizationGate {
                 "TRACKING" => {}
                 "MAPPING" if !has_static_map => {}
                 // Periodic static-map ICP lag after initial alignment stays operable while
-                // LIO odometry and map->odom TF are healthy; LIO or initial-lock faults still block.
+                // LIO odometry and map->odom TF are healthy, up to a hard drift ceiling.
                 "DEGRADED"
                     if matches!(
                         self.reason.as_str(),
                         "map_tracking_stale" | "map_tracking_repeated_failures"
-                    ) => {}
+                    ) =>
+                {
+                    let hard_stale_s = self
+                        .map_track_stale_after_s
+                        .map_or(60.0, |s| (s * 4.0).max(60.0));
+                    if self.map_track_age_s.is_some_and(|age| age > hard_stale_s) {
+                        return (false, "localization_unhealthy", true);
+                    }
+                }
                 "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
                     return (false, "localization_not_tracking", true);
                 }

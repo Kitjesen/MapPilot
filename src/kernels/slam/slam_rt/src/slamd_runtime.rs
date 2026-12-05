@@ -1053,7 +1053,7 @@ pub fn health_json(
     let health = projected_health(out, tracking);
     let tf_json = map_odom_tf_json(out.map_odom_tf.as_ref(), out.stamp_s);
     format!(
-        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
+        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"implementation\":\"rust_zenoh_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
         json_escape(runtime_instance_id()),
         json_escape(&out.mode),
         out.map_loaded,
@@ -1189,6 +1189,7 @@ pub fn status_snapshot_json(
         "{{\"schema_version\":\"lingtu.slam.status_snapshot.v1\",\
 \"runtime_instance_id\":\"{}\",\
 \"source\":\"cpp_cyclone_slam\",\
+\"implementation\":\"rust_zenoh_slam\",\
 {}\
 \"backend\":\"{}\",\
 \"mode\":\"{}\",\

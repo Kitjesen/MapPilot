@@ -201,6 +201,12 @@ impl<V: Clone> FlatVoxelMap<V> {
 
     #[inline]
     pub(super) fn emplace_packed(&mut self, packed: u64, value: V) -> (&mut V, bool) {
+        let (idx, inserted) = self.emplace_packed_index(packed, value);
+        (&mut self.entries[idx as usize].value, inserted)
+    }
+
+    #[inline]
+    pub(super) fn emplace_packed_index(&mut self, packed: u64, value: V) -> (u32, bool) {
         if self.slots.is_empty() {
             self.rehash(64);
         } else if (self.entries.len() + 1) * 10 >= self.slots.len() * 6 {
@@ -218,19 +224,20 @@ impl<V: Clone> FlatVoxelMap<V> {
                     index: entry_idx,
                     gen: self.gen,
                 };
-                return (&mut self.entries[entry_idx as usize].value, true);
+                return (entry_idx, true);
             }
             if slot.key == packed {
-                return (&mut self.entries[slot.index as usize].value, false);
+                return (slot.index, false);
             }
             idx = (idx + 1) & mask;
         }
     }
 
-    pub(super) fn erase_if<F: FnMut(&V) -> bool>(&mut self, mut pred: F) {
+    pub(super) fn erase_if<F: FnMut(&V) -> bool>(&mut self, mut pred: F) -> bool {
         let old_len = self.entries.len();
         self.entries.retain(|e| !pred(&e.value));
-        if self.entries.len() != old_len && !self.slots.is_empty() {
+        let compacted = self.entries.len() != old_len;
+        if compacted && !self.slots.is_empty() {
             let target = if self.slots.len() > 1024 && self.entries.len() * 8 < self.slots.len() {
                 Self::required_capacity(self.entries.len()).max(64)
             } else {
@@ -241,6 +248,7 @@ impl<V: Clone> FlatVoxelMap<V> {
         if !self.overflow.is_empty() {
             self.overflow.retain(|_, v| !pred(v));
         }
+        compacted
     }
 
     pub(super) fn rehash(&mut self, new_cap: usize) {
@@ -699,6 +707,42 @@ impl LocalBitGrid3D {
             val |= self.words[w + 1] << (64 - shift);
         }
         (val & ((1u64 << count) - 1)) as u32
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DenseSlot {
+    pub(super) gen: u32,
+    pub(super) idx: u32,
+    pub(super) height: f32,
+}
+
+/// Generation-stamped flat 3D index grid: O(1) zero-memset clear and direct
+/// array indexing for bounded local inflation/coarsening without hash probes.
+#[derive(Clone, Default)]
+pub(super) struct DenseIndexGrid3D {
+    pub(super) slots: Vec<DenseSlot>,
+    pub(super) gen: u32,
+}
+
+impl DenseIndexGrid3D {
+    pub(super) fn prepare(&mut self, total_cells: usize) -> u32 {
+        if self.slots.len() < total_cells {
+            self.slots.resize(total_cells, DenseSlot::default());
+        }
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            for s in &mut self.slots {
+                s.gen = 0;
+            }
+            self.gen = 1;
+        }
+        self.gen
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.gen = 0;
     }
 }
 

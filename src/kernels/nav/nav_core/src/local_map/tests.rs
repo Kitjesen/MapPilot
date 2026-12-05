@@ -25,9 +25,7 @@ fn push_pt(cloud: &mut Vec<f32>, x: f64, y: f64, z: f64) {
 
 fn verify_exact_inflation_invariant(map: &LocalObstacleMap) {
     let total = map.sx * map.sy * map.sz;
-    let mut expected_z = vec![0u16; total];
-    let mut expected_xy = vec![0u16; total];
-    let mut expected_3d = vec![0u16; total];
+    let mut expected_3d = vec![0u32; total];
     let mut occ_cells = 0usize;
     for lz in 0..map.sz {
         for ly in 0..map.sy {
@@ -38,10 +36,6 @@ fn verify_exact_inflation_invariant(map: &LocalObstacleMap) {
                 occ_cells += 1;
                 let z0 = (lz as i32 + map.dz_min).max(0);
                 let z1 = (lz as i32 + map.dz_max).min(map.sz as i32 - 1);
-                for nz in z0..=z1 {
-                    let p_z = map.phys_index(lx, ly, nz as usize);
-                    expected_z[p_z] += 1;
-                }
                 for span in &map.spans {
                     let ny = ly as i32 + span.dy;
                     if ny < 0 || ny >= map.sy as i32 {
@@ -51,8 +45,8 @@ fn verify_exact_inflation_invariant(map: &LocalObstacleMap) {
                     let x1 = (lx as i32 + span.x_max).min(map.sx as i32 - 1);
                     for nz in z0..=z1 {
                         for nx in x0..=x1 {
-                            let p = map.phys_index(nx as usize, ny as usize, nz as usize);
-                            expected_3d[p] += 1;
+                            let lin = map.logical_index(nx as usize, ny as usize, nz as usize);
+                            expected_3d[lin] += 1;
                         }
                     }
                 }
@@ -60,48 +54,21 @@ fn verify_exact_inflation_invariant(map: &LocalObstacleMap) {
         }
     }
     assert_eq!(occ_cells, map.occupied_count);
-    let mut exp_z_inf = 0usize;
+    let mut exp_inf = 0usize;
     for lz in 0..map.sz {
         for ly in 0..map.sy {
             for lx in 0..map.sx {
-                let p_z = map.phys_index(lx, ly, lz);
+                let lin = map.logical_index(lx, ly, lz);
+                let bit = test_bit(&map.inflated_bits, lin);
                 assert_eq!(
-                    map.z_inflated_counts[p_z], expected_z[p_z],
-                    "z_inflated_counts mismatch at ({lx},{ly},{lz}) phys={p_z}"
+                    bit,
+                    expected_3d[lin] > 0,
+                    "3D inflation mismatch at ({lx},{ly},{lz}) lin={lin}"
                 );
-                assert_eq!(
-                    test_bit(&map.z_inflated_bits, p_z),
-                    expected_z[p_z] > 0,
-                    "z_inflated_bits mismatch at ({lx},{ly},{lz}) phys={p_z}"
-                );
-                if expected_z[p_z] == 0 {
-                    continue;
-                }
-                exp_z_inf += 1;
-                for span in &map.spans {
-                    let ny = ly as i32 + span.dy;
-                    if ny < 0 || ny >= map.sy as i32 {
-                        continue;
-                    }
-                    let x0 = (lx as i32 + span.x_min).max(0);
-                    let x1 = (lx as i32 + span.x_max).min(map.sx as i32 - 1);
-                    for nx in x0..=x1 {
-                        let p = map.phys_index(nx as usize, ny as usize, lz);
-                        expected_xy[p] += 1;
-                    }
+                if bit {
+                    exp_inf += 1;
                 }
             }
-        }
-    }
-    assert_eq!(exp_z_inf, map.z_inflated_count);
-    let mut exp_inf = 0usize;
-    for p in 0..total {
-        assert_eq!(map.inflated_counts[p], expected_xy[p], "xy count mismatch at phys={p}");
-        let bit = test_bit(&map.inflated_bits, p);
-        assert_eq!(bit, expected_xy[p] > 0, "xy bit mismatch at phys={p}");
-        assert_eq!(bit, expected_3d[p] > 0, "3D equivalence bit mismatch at phys={p}");
-        if bit {
-            exp_inf += 1;
         }
     }
     assert_eq!(exp_inf, map.inflated_count);
@@ -312,8 +279,8 @@ fn roll_preserves_exact_inflation_invariant_and_packed_bitmap() {
             for lx in 0..map.sx {
                 let lin = map.logical_index(lx, ly, lz);
                 let packed_bit = (packed[lin >> 3] & (1u8 << (lin & 7))) != 0;
-                let phys_bit = test_bit(&map.inflated_bits, map.phys_index(lx, ly, lz));
-                assert_eq!(packed_bit, phys_bit, "pack mismatch at ({lx},{ly},{lz})");
+                let logical_bit = test_bit(&map.inflated_bits, lin);
+                assert_eq!(packed_bit, logical_bit, "pack mismatch at ({lx},{ly},{lz})");
                 let wx = meta.min_xyz[0] + (lx as f64 + 0.5) * meta.resolution_m;
                 let wy = meta.min_xyz[1] + (ly as f64 + 0.5) * meta.resolution_m;
                 let wz = meta.min_xyz[2] + (lz as f64 + 0.5) * meta.resolution_m;
@@ -663,13 +630,7 @@ fn separable_inflation_stress_walls_rolls_and_clear_box() {
     }
     tall.update([0.05, 0.05, 0.05], &col);
     verify_exact_inflation_invariant(&tall);
-    let (mid_lx, mid_ly, _) = tall.world_to_logical(0.25, 0.05, 0.05).unwrap();
-    let p_mid = tall.phys_index(mid_lx, mid_ly, 135);
-    assert!(
-        tall.z_inflated_counts[p_mid] > 255,
-        "z_inflated_counts={} must exceed u8::MAX cleanly",
-        tall.z_inflated_counts[p_mid]
-    );
+    assert!(tall.is_inflated_at(0.25, 0.05, 0.05));
     tall.clear_occupied_box([0.20, 0.0, -14.0], [0.30, 0.10, 14.0]);
     verify_exact_inflation_invariant(&tall);
     assert_eq!(tall.inflated_count, 0);
@@ -696,7 +657,7 @@ fn pack_bitset_overwrites_dirty_buffer_across_alignments() {
                     let bit = 1u8 << (lin & 7);
                     assert_eq!(
                         (inf[lin >> 3] & bit) != 0,
-                        test_bit(&map.inflated_bits, p),
+                        test_bit(&map.inflated_bits, lin),
                         "inf mismatch at ({lx},{ly},{lz}) ring={:?}",
                         map.ring
                     );
@@ -1383,4 +1344,446 @@ fn negative_obstacle_blind_steep_descent_with_mapped_path() {
         &pfree,
     );
     assert!(pit_cnt > 0 && bit_at(&pinf, 0.55, 0.0, 1.15), "deep unmapped pit on stair must block");
+}
+
+// A sudden -0.60 m pit at 2.0 m distance with pit-floor hits must not be exempted as a ramp.
+#[test]
+fn pit_dropoff_not_exempt_by_ramp() {
+    let cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 120,
+        size_y: 80,
+        size_z: 60,
+        max_ray_range_m: 4.0,
+        min_range_m: 0.15,
+        inflation_radius_m: 0.25,
+        inflate_z_min_m: -0.35,
+        inflate_z_max_m: 0.25,
+        roll_slide_m: 0.0,
+    };
+    let mut map = LocalObstacleMap::new(cfg).unwrap();
+    let mut cloud = Vec::new();
+    for ix in -10..=28 {
+        for iy in -10..=10 {
+            push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+        }
+    }
+    // Abrupt vertical drop to z = -0.60 m at x in [1.75, 2.35] (formerly inside ramp_min_z = -0.67).
+    for ix in 35..=47 {
+        for iy in -8..=8 {
+            push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, -0.60);
+        }
+    }
+    let meta = map.update([0.0, 0.0, 0.50], &cloud);
+    let mut inf = vec![0u8; meta.bitmap_bytes];
+    let mut meas = vec![0u8; meta.bitmap_bytes];
+    let mut free = vec![0u8; meta.bitmap_bytes];
+    map.pack_inflated(&mut inf);
+    map.pack_measured(&mut meas);
+    map.pack_known_free(&mut free);
+    let confirmed = map.overlay_negative_obstacles(0.0, [0.0, 0.0], &mut inf, &mut meas, &free);
+    assert!(confirmed > 10, "expected 0.60 m vertical pit flagged, got {confirmed}");
+}
+
+// Passing rays on both sides of a multi-voxel thin vertical pole must not erase the pole.
+#[test]
+fn thin_pole_survives_side_rays() {
+    let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+    let origin = [0.025, 0.025, 0.525];
+    let mut init = Vec::new();
+    for iz in 0..=8 {
+        push_pt(&mut init, 1.525, 0.025, 0.225 + iz as f64 * 0.05);
+    }
+    map.update(origin, &init);
+    let mut sweep = Vec::new();
+    push_pt(&mut sweep, 2.825, 0.075, 0.425);
+    push_pt(&mut sweep, 2.825, -0.025, 0.425);
+    for _ in 0..12 {
+        map.update(origin, &sweep);
+    }
+    let _ = map.prune_ray_adjacent_ghosts(10, 0.14, 4.5, origin);
+    assert!(
+        map.is_measured_at(1.525, 0.025, 0.425),
+        "connected thin pole voxel must not be pruned by adjacent rays"
+    );
+}
+
+// Rays sweeping only under an overhang must report only the observed lower Z band.
+#[test]
+fn clear_columns_bound_z_to_rays() {
+    let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+    let origin = [0.025, 0.025, 0.30];
+    let mut cloud = Vec::new();
+    for iy in -4..=4 {
+        for iz in 0..=2 {
+            push_pt(&mut cloud, 2.5, iy as f64 * 0.05, 0.25 + iz as f64 * 0.05);
+        }
+    }
+    map.update(origin, &cloud);
+    let cols = map.extract_observed_clear_columns(0.20, origin, 2.2, 0.0, 0.60);
+    assert!(!cols.is_empty(), "expected lower-band clear columns");
+    for c in &cols {
+        assert!(
+            c[4] <= 0.45,
+            "clear_max_z={} exceeded ray-covered lower band (unobserved overhang risk)",
+            c[4]
+        );
+    }
+}
+
+// Paired mapped-stair check: intact downhill steps stay clear while removing one tread
+// with deep void rays through the gap raises a barrier back-traced to the upper step lip.
+#[test]
+fn mapped_stair_intact_vs_missing_tread() {
+    let mut cfg = LocalMapConfig::default();
+    cfg.resolution_m = 0.05;
+    cfg.size_x = 120;
+    cfg.size_y = 80;
+    cfg.size_z = 80;
+    cfg.max_ray_range_m = 5.0;
+    cfg.inflation_radius_m = 0.25;
+    cfg.inflate_z_min_m = -0.35;
+    cfg.inflate_z_max_m = 0.25;
+    cfg.roll_slide_m = 0.0;
+
+    let build_stair = |omit_step: Option<usize>| -> Vec<f32> {
+        let mut cloud = Vec::new();
+        for ix in -12..=6 {
+            for iy in -13..=13 {
+                push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+            }
+        }
+        for s in 1..=6usize {
+            let x_start = 0.30 + (s as f64 - 1.0) * 0.28 + 0.10;
+            let x_end = 0.30 + (s as f64) * 0.28;
+            let z = -(s as f64) * 0.17;
+            let mut wx = x_start;
+            while wx <= x_end + 1e-4 {
+                for iy in -13..=13 {
+                    if omit_step == Some(s) {
+                        // Missing tread: rays pass through the open gap to deep void below.
+                        if wx >= x_start + 0.06 {
+                            push_pt(&mut cloud, wx, iy as f64 * 0.05, z - 0.65);
+                        }
+                    } else {
+                        push_pt(&mut cloud, wx, iy as f64 * 0.05, z);
+                    }
+                }
+                wx += 0.05;
+            }
+        }
+        cloud
+    };
+
+    // Mapped global path descending the same 6-step staircase (body origin 0.45 m above treads).
+    let mut mapped_path = vec![[-0.30, 0.0, 0.45], [0.30, 0.0, 0.45]];
+    for s in 1..=6usize {
+        let x_mid = 0.30 + (s as f64 - 0.5) * 0.28;
+        let z_body = -(s as f64) * 0.17 + 0.45;
+        mapped_path.push([x_mid, 0.0, z_body]);
+    }
+
+    let run_case = |omit_step: Option<usize>| -> (LocalObstacleMap, Vec<u8>, Vec<u8>, usize) {
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let cloud = build_stair(omit_step);
+        let meta = map.update([0.0, 0.0, 0.45], &cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        let mut free = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        map.pack_known_free(&mut free);
+        let n = map.overlay_negative_obstacles_with_path(
+            0.0,
+            [0.0, 0.0],
+            &mapped_path,
+            0.45,
+            &mut inf,
+            &mut meas,
+            &free,
+        );
+        (map, inf, meas, n)
+    };
+
+    let bit_at = |map: &LocalObstacleMap, buf: &[u8], wx: f64, wy: f64, wz: f64| -> bool {
+        let (lx, ly, lz) = map.world_to_logical(wx, wy, wz).unwrap();
+        let lin = (lz * map.sy + ly) * map.sx + lx;
+        (buf[lin >> 3] & (1u8 << (lin & 7))) != 0
+    };
+
+    // (a) Intact mapped staircase remains completely clear along centerline.
+    let (intact_map, intact_inf, intact_meas, _) = run_case(None);
+    for ix in 7..=36 {
+        let wx = ix as f64 * 0.05;
+        assert!(
+            !bit_at(&intact_map, &intact_meas, wx, 0.0, 0.35)
+                && !bit_at(&intact_map, &intact_inf, wx, 0.0, 0.35),
+            "intact mapped stair should stay clear at x={wx:.2}"
+        );
+    }
+
+    // (b) Same mapped staircase with step 3 (x in [0.86, 1.14]) removed — even with a shallow
+    // -0.25 m pit below z_map (0.42 m drop from step 2) — must block at both gap & lip shadow.
+    let (broken_map, broken_inf, broken_meas, broken_cnt) = run_case(Some(3));
+    assert!(broken_cnt > 5, "missing stair tread must raise negative obstacle, got {broken_cnt}");
+    assert!(
+        bit_at(&broken_map, &broken_meas, 1.05, 0.0, 0.35)
+            && bit_at(&broken_map, &broken_inf, 0.90, 0.0, 0.35),
+        "missing tread must block both gap (x=1.05) and back-traced lip shadow (x=0.90)"
+    );
+
+    // (c) Shallow broken-tread pit (0.25 m below z_map = -0.51 -> z = -0.76) must not be missed.
+    let mut shallow_cloud = Vec::new();
+    for ix in -12..=6 {
+        for iy in -13..=13 {
+            push_pt(&mut shallow_cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+        }
+    }
+    for s in 1..=6usize {
+        let x_start = 0.30 + (s as f64 - 1.0) * 0.28 + 0.10;
+        let x_end = 0.30 + (s as f64) * 0.28;
+        let z = -(s as f64) * 0.17;
+        let mut wx = x_start;
+        while wx <= x_end + 1e-4 {
+            for iy in -13..=13 {
+                if s == 3 {
+                    if wx >= x_start + 0.06 {
+                        push_pt(&mut shallow_cloud, wx, iy as f64 * 0.05, z - 0.26);
+                    }
+                } else {
+                    push_pt(&mut shallow_cloud, wx, iy as f64 * 0.05, z);
+                }
+            }
+            wx += 0.05;
+        }
+    }
+    let mut smap = LocalObstacleMap::new(cfg).unwrap();
+    let smeta = smap.update([0.0, 0.0, 0.45], &shallow_cloud);
+    let mut sinf = vec![0u8; smeta.bitmap_bytes];
+    let mut smeas = vec![0u8; smeta.bitmap_bytes];
+    let mut sfree = vec![0u8; smeta.bitmap_bytes];
+    smap.pack_inflated(&mut sinf);
+    smap.pack_measured(&mut smeas);
+    smap.pack_known_free(&mut sfree);
+    let scnt = smap.overlay_negative_obstacles_with_path(
+        0.0, [0.0, 0.0], &mapped_path, 0.45, &mut sinf, &mut smeas, &sfree,
+    );
+    assert!(
+        scnt > 5 && bit_at(&smap, &sinf, 0.90, 0.0, 0.35),
+        "shallow -0.26 m missing-tread pit below z_map must still block lip (cnt={scnt})"
+    );
+}
+
+#[test]
+fn overlay_points_matches_inflation() {
+    let mut cfg = ground_mode_config();
+    cfg.roll_slide_m = 0.05;
+    let mut direct_map = LocalObstacleMap::new(cfg).unwrap();
+    let mut direct_cloud = Vec::new();
+    push_pt(&mut direct_cloud, 1.23, -0.47, 0.32);
+    let direct_meta = direct_map.update([0.0, 0.0, 0.45], &direct_cloud);
+    let mut expected_inf = vec![0u8; direct_meta.bitmap_bytes];
+    let mut expected_meas = vec![0u8; direct_meta.bitmap_bytes];
+    direct_map.pack_inflated(&mut expected_inf);
+    direct_map.pack_measured(&mut expected_meas);
+
+    let mut base_map = LocalObstacleMap::new(cfg).unwrap();
+    let base_meta = base_map.update([0.0, 0.0, 0.45], &[]);
+    let log_odds_before = base_map.log_odds.clone();
+    let known_free_before = base_map.known_free_bits.clone();
+    let occ_before = base_map.occupied_count;
+
+    let mut overlay_inf = vec![0u8; base_meta.bitmap_bytes];
+    let mut overlay_meas = vec![0u8; base_meta.bitmap_bytes];
+    base_map.pack_inflated(&mut overlay_inf);
+    base_map.pack_measured(&mut overlay_meas);
+
+    let added = base_map.overlay_points(
+        &[[1.23, -0.47, 0.32], [f64::NAN, 0.0, 0.3]],
+        &mut overlay_inf,
+        &mut overlay_meas,
+    );
+    assert_eq!(added, 1);
+    assert_eq!(overlay_meas, expected_meas);
+    assert_eq!(overlay_inf, expected_inf);
+    assert_eq!(base_map.occupied_count, occ_before);
+    assert_eq!(base_map.log_odds, log_odds_before);
+    assert_eq!(base_map.known_free_bits, known_free_before);
+}
+
+// Codex witness: exact (22, 2, 0) diagonal corner must not mark untraversed (11, 0, 0) free.
+#[test]
+fn dda_exact_corner_no_false_free() {
+    let cfg = LocalMapConfig {
+        resolution_m: 0.0625,
+        size_x: 64,
+        size_y: 32,
+        size_z: 16,
+        max_ray_range_m: 4.0,
+        min_range_m: 0.0,
+        inflation_radius_m: 0.0,
+        inflate_z_min_m: 0.0,
+        inflate_z_max_m: 0.0,
+        roll_slide_m: 0.0,
+    };
+    let mut map = LocalObstacleMap::new(cfg).unwrap();
+    let cloud = [1.375_f32, 0.125, 0.0, 0.0];
+    map.update([0.0, 0.0, 0.0], &cloud);
+    let is_free = |ix: i32, iy: i32, iz: i32| {
+        let (lx, ly, lz) = map
+            .world_to_logical(
+                (ix as f64 + 0.5) * 0.0625,
+                (iy as f64 + 0.5) * 0.0625,
+                (iz as f64 + 0.5) * 0.0625,
+            )
+            .unwrap();
+        test_bit(&map.known_free_bits, map.phys_index(lx, ly, lz))
+    };
+    assert!(is_free(10, 0, 0), "(10,0,0) should be free");
+    assert!(is_free(11, 1, 0), "(11,1,0) should be free");
+    assert!(!is_free(11, 0, 0), "(11,0,0) must not be marked free on exact corner");
+}
+
+// Codex witness: near-corner ray (0, 2^-48, 0) -> (1, 1, 0) at res=0.5 must visit (0, 1, 0).
+#[test]
+fn dda_near_corner_visits_distinct_cell() {
+    let cfg = LocalMapConfig {
+        resolution_m: 0.5,
+        size_x: 16,
+        size_y: 16,
+        size_z: 8,
+        max_ray_range_m: 4.0,
+        min_range_m: 0.0,
+        inflation_radius_m: 0.0,
+        inflate_z_min_m: 0.0,
+        inflate_z_max_m: 0.0,
+        roll_slide_m: 0.0,
+    };
+    let mut map = LocalObstacleMap::new(cfg).unwrap();
+    let cloud = [1.0_f32, 1.0, 0.0, 0.0];
+    map.update([0.0, 2.0_f64.powi(-48), 0.0], &cloud);
+    let (lx, ly, lz) = map.world_to_logical(0.25, 0.75, 0.25).unwrap();
+    assert!(
+        test_bit(&map.known_free_bits, map.phys_index(lx, ly, lz)),
+        "(0,1,0) must be marked free when Y crosses before X by > 4*eps"
+    );
+}
+
+// Codex witness: ghost pruning must collect all 6 neighbor directions even after X bits set.
+#[test]
+fn ghost_prune_collects_y_after_x_cleared() {
+    let cfg = LocalMapConfig {
+        resolution_m: 0.125,
+        size_x: 32,
+        size_y: 32,
+        size_z: 32,
+        max_ray_range_m: 4.0,
+        min_range_m: 0.0,
+        inflation_radius_m: 0.0,
+        inflate_z_min_m: 0.0,
+        inflate_z_max_m: 0.0,
+        roll_slide_m: 0.0,
+    };
+    let mut map = LocalObstacleMap::new(cfg).unwrap();
+    let c = [0.0625, 0.0625, 0.0625];
+    // Scan 1: place occupied cell C.
+    map.update([0.0625, 0.0625, 0.5625], &[c[0] as f32, c[1] as f32, c[2] as f32, 0.0]);
+    assert!(map.is_measured_at(c[0], c[1], c[2]));
+    // Scans 2-3: vertical rays through -X and +X neighbors mark their X bits in adj_free_mask.
+    map.update([-0.0625, 0.0625, 0.0625], &[-0.0625, 0.0625, 0.5625, 0.0]);
+    map.update([0.1875, 0.0625, 0.0625], &[0.1875, 0.0625, 0.5625, 0.0]);
+    // Hit -X and +X, then clear each back to unknown so neither X neighbor is known-free anymore.
+    map.update(
+        [0.0625, 0.0625, 0.5625],
+        &[-0.0625, 0.0625, 0.0625, 0.0, 0.1875, 0.0625, 0.0625, 0.0],
+    );
+    map.clear_occupied_box([-0.0625, 0.0625, 0.0625], [-0.0625, 0.0625, 0.0625]);
+    map.clear_occupied_box([0.1875, 0.0625, 0.0625], [0.1875, 0.0625, 0.0625]);
+    // Now sweep vertical rays through -Y and +Y neighbors: must still record Y bits!
+    map.update([0.0625, -0.0625, 0.0625], &[0.0625, -0.0625, 0.5625, 0.0]);
+    map.update([0.0625, 0.1875, 0.0625], &[0.0625, 0.1875, 0.5625, 0.0]);
+
+    let pruned = map.prune_ray_adjacent_ghosts(1, 0.0, 2.0, c);
+    assert_eq!(pruned, 1, "C must be pruned using live -Y/+Y free neighbors");
+    assert!(!map.is_measured_at(c[0], c[1], c[2]));
+}
+
+// Exhaustive bit-exact parity proof: 8x8x4 empty-space brick skipping vs full cell-by-cell DDA
+// across 16 multi-angle scans, saturated bricks, dynamic obstacles, ring rolls, and ghost pruning.
+#[test]
+fn brick_skip_matches_full_dda_exact() {
+    let cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 96,
+        size_y: 96,
+        size_z: 48,
+        max_ray_range_m: 3.5,
+        min_range_m: 0.15,
+        inflation_radius_m: 0.20,
+        inflate_z_min_m: -0.10,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut fast = LocalObstacleMap::new(cfg).unwrap();
+    let mut exact = LocalObstacleMap::new(cfg).unwrap();
+    exact.force_disable_brick_skip = true;
+
+    let mut rng = 0x5EED_CAFE_BABE_1234u64;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    // Build a dense 3D dome of rays that saturates interior 8x8x4 air bricks within ~4 scans.
+    let mut base_pts = Vec::with_capacity(4800 * 4);
+    for ia in 0..160 {
+        let az = (ia as f32) * (std::f32::consts::TAU / 160.0);
+        for ie in 0..30 {
+            let el = -0.20 + (ie as f32 / 29.0) * 0.65;
+            let r = 2.0 + ((ia + ie) % 3) as f32 * 0.25;
+            let x = r * el.cos() * az.cos();
+            let y = r * el.cos() * az.sin();
+            let z = 0.35 + r * el.sin();
+            base_pts.extend_from_slice(&[x, y, z, 1.0]);
+        }
+    }
+
+    for frame in 0..16usize {
+        // First 10 frames stationary to guarantee saturated bricks activate; last 6 roll + move obstacle.
+        let ox = if frame < 10 { 0.0 } else { (frame - 9) as f64 * 0.10 };
+        let oy = if frame < 12 { 0.0 } else { (frame - 11) as f64 * 0.08 };
+        let origin = [ox, oy, 0.35];
+        let mut pts = base_pts.clone();
+        if frame == 6 || frame == 7 {
+            // Dynamic obstacle inserted directly inside a saturated air brick!
+            for k in 0..12 {
+                pts.extend_from_slice(&[
+                    (ox as f32) + 0.90 + (k as f32) * 0.02,
+                    (oy as f32) + 0.20 + next_f() * 0.02,
+                    0.45 + (k % 3) as f32 * 0.05,
+                    1.0,
+                ]);
+            }
+        }
+        let mf = fast.update(origin, &pts);
+        let me = exact.update(origin, &pts);
+        assert_eq!(mf.occupied_cells, me.occupied_cells, "frame {frame}: occ count");
+        assert_eq!(mf.inflated_cells, me.inflated_cells, "frame {frame}: inf count");
+        assert_eq!(mf.known_free_cells, me.known_free_cells, "frame {frame}: free count");
+        if frame == 9 {
+            assert!(
+                fast.sat_block_total > 0,
+                "expected saturated 8x8x4 bricks to activate by frame 9"
+            );
+            let pf = fast.prune_ray_adjacent_ghosts(1, 0.0, 3.0, origin);
+            let pe = exact.prune_ray_adjacent_ghosts(1, 0.0, 3.0, origin);
+            assert_eq!(pf, pe, "ghost prune count mismatch on frame 9");
+        }
+        assert_eq!(fast.log_odds, exact.log_odds, "frame {frame}: log_odds mismatch");
+        assert_eq!(fast.occupied_bits, exact.occupied_bits, "frame {frame}: occ_bits");
+        assert_eq!(fast.known_free_bits, exact.known_free_bits, "frame {frame}: free_bits");
+        assert_eq!(fast.inflated_bits, exact.inflated_bits, "frame {frame}: inf_bits");
+        assert_eq!(fast.hit_bounds.len(), exact.hit_bounds.len(), "frame {frame}: hit_bounds len");
+    }
 }

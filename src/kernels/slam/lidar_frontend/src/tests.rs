@@ -2326,3 +2326,181 @@ fn deskew_config_abi_layout() {
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, _pad), 22);
 }
 
+#[test]
+#[ignore]
+fn bench_w6_slam_core() {
+    use std::hint::black_box;
+
+    fn median_us<F: FnMut()>(warmup: usize, samples: usize, inner_iters: usize, mut f: F) -> f64 {
+        for _ in 0..warmup {
+            f();
+        }
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let t0 = Instant::now();
+            for _ in 0..inner_iters {
+                f();
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1e6 / (inner_iters as f64));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times[samples / 2]
+    }
+
+    const N_RAW: usize = 20_000;
+    let mut raw_timed = Vec::with_capacity(N_RAW);
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    let mut next_f32 = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for i in 0..N_RAW {
+        let az = (i as f64) * 0.017 + (next_f32() as f64) * 0.01;
+        let el = -0.12 + ((i % 40) as f64) * 0.025;
+        let dist = 2.0 + ((i % 250) as f64) * 0.08;
+        let (s_az, c_az) = az.sin_cos();
+        let (s_el, c_el) = el.sin_cos();
+        raw_timed.push(LtSlamRawTimedPoint {
+            x: (dist * c_el * c_az) as f32,
+            y: (dist * c_el * s_az) as f32,
+            z: (dist * s_el) as f32,
+            intensity: ((i % 255) as f32) + 1.0,
+            offset_ns: ((i as u64) * 100_000_000) / (N_RAW as u64),
+            line: (i % 4) as u8,
+            tag: 0x10,
+            _pad: [0; 6],
+        });
+    }
+    let mut imu_poses = Vec::with_capacity(21);
+    for k in 0..21 {
+        let t = (k as f64) * 0.005;
+        let yaw = 0.35 * t;
+        imu_poses.push(LtSlamImuPose {
+            offset_time: t,
+            q_wxyz: [(0.5 * yaw).cos(), 0.0, 0.0, (0.5 * yaw).sin()],
+            p: [0.8 * t, -0.1 * t, 0.02 * t],
+            v: [0.8, -0.1, 0.02],
+            gyr: [0.01, -0.02, 0.35],
+            acc: [0.05, -0.03, 0.01],
+        });
+    }
+    let end_state = LtSlamEndState {
+        q_wxyz: imu_poses[20].q_wxyz,
+        p: imu_poses[20].p,
+    };
+    let extrinsic = LtSlamExtrinsic {
+        r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        t_il: [0.11, 0.0, 0.05],
+    };
+    let deskew_cfg = LtSlamDeskewConfig::default();
+
+    let mut selected = vec![LtSlamPoint::default(); N_RAW];
+    let mut sel_n = 0;
+    let select_us = median_us(2, 7, 20, || {
+        sel_n = deskew::select_timed_points(black_box(&raw_timed), &deskew_cfg, &mut selected).unwrap();
+        black_box(sel_n);
+    });
+
+    let mut work_pts = selected[..sel_n].to_vec();
+    let deskew_us = median_us(2, 7, 15, || {
+        work_pts.copy_from_slice(&selected[..sel_n]);
+        deskew::undistort_scan_points(black_box(&mut work_pts), &extrinsic, &imu_poses, &end_state).unwrap();
+        black_box(work_pts[0].x);
+    });
+
+    let mut scale_vox = ScaleAwareVoxelizer::new(LtSlamScaleVoxelConfig::default()).unwrap();
+    let mut map_pts_out = vec![LtSlamPoint::default(); sel_n];
+    let mut est_pts_out = vec![LtSlamPoint::default(); sel_n];
+    let mut t_scan = 1.0;
+    let vox_us = median_us(3, 7, 10, || {
+        t_scan += 0.1;
+        let st = scale_vox
+            .process_points(black_box(&work_pts), t_scan, 0.5, &mut map_pts_out, &mut est_pts_out)
+            .unwrap();
+        black_box(st.estimation_count);
+    });
+
+    // SpatialPointGrid kNN (3,000 queries on 50k room map)
+    const N_MAP: usize = 50_000;
+    let mut room_pts = Vec::with_capacity(N_MAP);
+    for i in 0..N_MAP {
+        let noise = (next_f32() - 0.5) * 0.004;
+        let pt = match i % 6 {
+            0 | 1 => make_ikd_pt(next_f32() * 40.0 - 20.0, next_f32() * 12.0 - 6.0, noise),
+            2 => make_ikd_pt(next_f32() * 40.0 - 20.0, next_f32() * 12.0 - 6.0, 3.0 + noise),
+            3 => make_ikd_pt(next_f32() * 40.0 - 20.0, -6.0 + noise, next_f32() * 3.0),
+            4 => make_ikd_pt(next_f32() * 40.0 - 20.0, 6.0 + noise, next_f32() * 3.0),
+            _ => make_ikd_pt(if (i / 6) % 2 == 0 { -20.0 } else { 20.0 } + noise, next_f32() * 12.0 - 6.0, next_f32() * 3.0),
+        };
+        room_pts.push(pt);
+    }
+    let mut spg = SpatialPointGrid::new(0.2).unwrap();
+    spg.build(&room_pts);
+    let mut scan_3k = Vec::with_capacity(3_000);
+    for i in 0..3_000 {
+        let j = (next_f32() - 0.5) * 0.01;
+        let pt = match i % 5 {
+            0 | 1 => make_ikd_pt(next_f32() * 20.0 - 10.0, next_f32() * 10.0 - 5.0, 0.015 + j),
+            2 => make_ikd_pt(next_f32() * 20.0 - 10.0, next_f32() * 10.0 - 5.0, 3.01 + j),
+            3 => make_ikd_pt(next_f32() * 20.0 - 10.0, -5.98 + j, next_f32() * 2.8 + 0.1),
+            _ => make_ikd_pt(next_f32() * 20.0 - 10.0, 6.02 + j, next_f32() * 2.8 + 0.1),
+        };
+        scan_3k.push(pt);
+    }
+    let mut out_knn = [LtSlamPoint::default(); 5];
+    let mut out_d2 = [0.0f32; 5];
+    let spg_knn_us = median_us(2, 7, 5, || {
+        let mut hits = 0usize;
+        for pt in &scan_3k {
+            hits += spg.nearest_search([pt.x, pt.y, pt.z], 5, 2.24, &mut out_knn, &mut out_d2);
+        }
+        black_box(hits);
+    });
+
+    // VoxelMap correspondence + pose6 accumulation (3,000 scan pts against 50k map)
+    let mut covs = vec![0.0_f64; room_pts.len() * 9];
+    for i in 0..room_pts.len() {
+        covs[i * 9] = 0.0004;
+        covs[i * 9 + 4] = 0.0004;
+        covs[i * 9 + 8] = 0.0004;
+    }
+    let mut ikd = IkdMap::new(LtSlamIkdMapConfig::default()).unwrap();
+    ikd.init(0.2);
+    ikd.enable_voxel_map(crate::voxel_map::VoxelMapConfig::default())
+        .unwrap();
+    ikd.add(&room_pts, Some(&covs)).unwrap();
+    let mut state = LtSlamEskfState::default();
+    for i in 0..21 {
+        state.cov[i * 21 + i] = 0.002;
+    }
+    let mparams = LtSlamMatchParams {
+        kd_research_en: 1,
+        ..Default::default()
+    };
+    let mut scache = ScanMatchCache::new();
+    scache.prepare(&scan_3k, &extrinsic).unwrap();
+    let ev0 = scache
+        .evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams)
+        .unwrap();
+    assert!(
+        ev0.effective_count > 1_000,
+        "expected >1000 voxel_map matches, got {}",
+        ev0.effective_count
+    );
+    let vm_corr_us = median_us(3, 7, 10, || {
+        let ev = scache.evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams).unwrap();
+        black_box(ev.effective_count);
+    });
+    let loc_us = median_us(3, 7, 20, || {
+        let r = scache.analyze_localizability(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(r.available, 1);
+        black_box(r.condition_number);
+    });
+
+    println!(
+        "[W6_BENCH slam_core] select_20k={select_us:.1}us | deskew_20k={deskew_us:.1}us | scale_vox_20k={vox_us:.1}us | spg_knn_3k={spg_knn_us:.1}us | vm_corr_pose6_3k={vm_corr_us:.1}us | localizability_3k={loc_us:.1}us"
+    );
+}
+
