@@ -1280,12 +1280,15 @@ pub struct LtNavFinalEvalInput {
     pub _pad: [u8; 5],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_recovery_margin_escape(
     input: &LtNavFinalEvalInput,
     grid: &ScanGridView<'_>,
     raw_decision: &LtNavCmdSafetyDecision,
     reaction: f64,
     deceleration: f64,
+    pose_pitch: f64,
+    support_height_m: f64,
 ) -> Option<LtNavCmdSafetyDecision> {
     if input.has_pose == 0 || !grid.grid.valid() {
         return None;
@@ -1343,14 +1346,26 @@ fn try_recovery_margin_escape(
     let world_vx = c * escape_cmd.vx - s * escape_cmd.vy;
     let world_vy = s * escape_cmd.vx + c * escape_cmd.vy;
     let step_scale = proj_dist / escape_speed;
-    let projected_end = [
-        input.pose_pos[0] + world_vx * step_scale,
-        input.pose_pos[1] + world_vy * step_scale,
-        input.pose_pos[2],
-    ];
-    if !grid.boundary_departure_free(input.pose_pos, input.pose_yaw, projected_end)
-        || grid.cylinder_occupancy(projected_end, input.pose_yaw) != 0
-    {
+    let end_x = input.pose_pos[0] + world_vx * step_scale;
+    let end_y = input.pose_pos[1] + world_vy * step_scale;
+    let pitched = pose_pitch.abs() > 0.08;
+    let end_z = if pitched && support_height_m.is_finite() && support_height_m > 0.05 {
+        let max_dz = (proj_dist * 0.78 + 0.08).min(0.28);
+        grid.follow_surface_z(end_x, end_y, input.pose_pos[2], support_height_m, max_dz)
+    } else {
+        input.pose_pos[2]
+    };
+    let projected_end = [end_x, end_y, end_z];
+    let departure_ok = if pitched {
+        let z_half_delta = grid.cylinder_offset() * pose_pitch.sin();
+        grid.boundary_departure_free_pitched(input.pose_pos, input.pose_yaw, pose_pitch, projected_end)
+            && grid.cylinder_occupancy_pitched(projected_end, input.pose_yaw, c, s, z_half_delta)
+                == 0
+    } else {
+        grid.boundary_departure_free(input.pose_pos, input.pose_yaw, projected_end)
+            && grid.cylinder_occupancy(projected_end, input.pose_yaw) == 0
+    };
+    if !departure_ok {
         return None;
     }
     let mut allowed = *raw_decision;
@@ -1367,6 +1382,17 @@ fn try_recovery_margin_escape(
 pub fn evaluate_final_safety_with_grid(
     input: &LtNavFinalEvalInput,
     grid: Option<&ScanGridView<'_>>,
+) -> LtNavCmdSafetyDecision {
+    evaluate_final_safety_with_grid_pitched(input, grid, 0.0, 0.0)
+}
+
+/// Pitch-aware final-control safety evaluation; when `|pose_pitch| <= 0.08` rad,
+/// executes the identical zero-overhead flat path.
+pub fn evaluate_final_safety_with_grid_pitched(
+    input: &LtNavFinalEvalInput,
+    grid: Option<&ScanGridView<'_>>,
+    pose_pitch: f64,
+    support_height_m: f64,
 ) -> LtNavCmdSafetyDecision {
     let (mut decision, mut needs_braking, reaction, deceleration) =
         prepare_final_safety(&input.params, &input.base_safety, input.command);
@@ -1386,26 +1412,74 @@ pub fn evaluate_final_safety_with_grid(
         apply_braking_scale(&mut decision, true, 0.0);
         return decision;
     };
+    let eff_pitch = if pose_pitch.is_finite() {
+        pose_pitch
+    } else {
+        0.0
+    };
+    let pitched = eff_pitch.abs() > 0.08;
     const MEASURED_SWAY_LINEAR_MPS: f64 = 0.06;
     const MEASURED_SWAY_YAW_RPS: f64 = 0.12;
     let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
         || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
+    let pose_occ = if input.has_pose == 0 {
+        1
+    } else if pitched {
+        let (sy, cy) = input.pose_yaw.sin_cos();
+        g.cylinder_occupancy_pitched(
+            input.pose_pos,
+            input.pose_yaw,
+            cy,
+            sy,
+            g.cylinder_offset() * eff_pitch.sin(),
+        )
+    } else {
+        g.cylinder_occupancy(input.pose_pos, input.pose_yaw)
+    };
     let measured_blocked = input.has_pose == 0
-        || g.cylinder_occupancy(input.pose_pos, input.pose_yaw) != 0
+        || pose_occ != 0
         || (input.measured_velocity_valid != 0
             && measured_moving
-            && g.braking_occupancy(
-                input.pose_pos,
-                input.pose_yaw,
-                input.measured.vx,
-                input.measured.vy,
-                input.measured.wz,
-                reaction,
-                deceleration,
-                input.yaw_decel,
-            ) != 0);
+            && (if pitched {
+                g.braking_occupancy_pitched(
+                    input.pose_pos,
+                    input.pose_yaw,
+                    eff_pitch,
+                    support_height_m,
+                    input.measured.vx,
+                    input.measured.vy,
+                    input.measured.wz,
+                    reaction,
+                    deceleration,
+                    input.yaw_decel,
+                )
+            } else {
+                g.braking_occupancy(
+                    input.pose_pos,
+                    input.pose_yaw,
+                    input.measured.vx,
+                    input.measured.vy,
+                    input.measured.wz,
+                    reaction,
+                    deceleration,
+                    input.yaw_decel,
+                )
+            }) != 0);
     let braking_scale = if measured_blocked {
         0.0
+    } else if pitched {
+        g.braking_scale_pitched(
+            input.pose_pos,
+            input.pose_yaw,
+            eff_pitch,
+            support_height_m,
+            decision.cmd.vx,
+            decision.cmd.vy,
+            decision.cmd.wz,
+            reaction,
+            deceleration,
+            input.yaw_decel,
+        )
     } else {
         g.braking_scale(
             input.pose_pos,
@@ -1419,9 +1493,15 @@ pub fn evaluate_final_safety_with_grid(
         )
     };
     if input.recovery_escaping != 0 && (measured_blocked || braking_scale <= 0.0) {
-        if let Some(escaped) =
-            try_recovery_margin_escape(input, g, &decision, reaction, deceleration)
-        {
+        if let Some(escaped) = try_recovery_margin_escape(
+            input,
+            g,
+            &decision,
+            reaction,
+            deceleration,
+            eff_pitch,
+            support_height_m,
+        ) {
             return escaped;
         }
     }
@@ -1433,16 +1513,31 @@ pub fn evaluate_final_safety_with_grid(
         && (braking_scale <= 0.0 || cmd_linear * braking_scale < min_lin)
     {
         if decision.cmd.wz.abs() > 0.05 {
-            let turn_scale = g.braking_scale(
-                input.pose_pos,
-                input.pose_yaw,
-                0.0,
-                0.0,
-                decision.cmd.wz,
-                reaction,
-                deceleration,
-                input.yaw_decel,
-            );
+            let turn_scale = if pitched {
+                g.braking_scale_pitched(
+                    input.pose_pos,
+                    input.pose_yaw,
+                    eff_pitch,
+                    support_height_m,
+                    0.0,
+                    0.0,
+                    decision.cmd.wz,
+                    reaction,
+                    deceleration,
+                    input.yaw_decel,
+                )
+            } else {
+                g.braking_scale(
+                    input.pose_pos,
+                    input.pose_yaw,
+                    0.0,
+                    0.0,
+                    decision.cmd.wz,
+                    reaction,
+                    deceleration,
+                    input.yaw_decel,
+                )
+            };
             if turn_scale > 0.0 {
                 decision.cmd.vx = 0.0;
                 decision.cmd.vy = 0.0;
@@ -1891,5 +1986,132 @@ mod tests {
         assert_eq!(arc_fallback.cmd.vx, 0.0);
         assert_eq!(arc_fallback.cmd.vy, 0.0);
         assert!(arc_fallback.cmd.wz > 0.2);
+    }
+
+    // Pitched final safety climbs rising stair treads without false braking yet stops for walls.
+    #[test]
+    fn pitched_stair_final_safety() {
+        use crate::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
+
+        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05);
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        let slope = 0.50_f64;
+        let pitch = slope.atan();
+        for ix in 20..76 {
+            let x = -2.0 + (ix as f64 + 0.5) * res;
+            let z_floor = (0.20 + slope * (x + 0.50)).max(0.05);
+            let iz_floor = (z_floor / res).floor() as usize;
+            let iz_inf_top = ((z_floor + 0.20) / res).floor() as usize;
+            for iy in 12..28 {
+                if iz_floor < sz {
+                    let lin = (iz_floor * sy + iy) * sx + ix;
+                    meas[lin >> 3] |= 1u8 << (lin & 7);
+                }
+                for iz in 0..=iz_inf_top.min(sz - 1) {
+                    let lin = (iz * sy + iy) * sx + ix;
+                    inf[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.25,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.0, -1.0, 0.83],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: sx as i32,
+            size_y: sy as i32,
+            size_z: sz as i32,
+            resolution: res,
+            aabb_min: [-2.0, -2.0, 0.0],
+            aabb_max: [2.0, 0.0, 2.0],
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: inf.as_ptr(),
+            inflated_bytes: inf.len(),
+            measured_bits: meas.as_ptr(),
+            measured_bytes: meas.len(),
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let inp = LtNavFinalEvalInput {
+            params: LtNavFinalSafetyParams {
+                active_max_speed_mps: 0.8,
+                teleop_cmd_max_age_s: 0.20,
+                tick_hz: 20.0,
+                smoother_x_decel: 1.5,
+                smoother_y_decel: 1.5,
+                is_scan_backend: 1,
+                check_obstacle: 1,
+                teleop_local_planner: 1,
+                ..LtNavFinalSafetyParams::default()
+            },
+            base_safety: LtNavCmdSafetyConfig {
+                max_speed_mps: 0.8,
+                max_yaw_rate: 1.0,
+                min_motion_speed_mps: 0.03,
+                max_vx_mps: 0.8,
+                max_vy_mps: 0.4,
+            },
+            command: LtNavTwist {
+                vx: 0.6,
+                vy: 0.0,
+                wz: 0.0,
+            },
+            pose_pos: [0.0, -1.0, 0.83],
+            pose_yaw: 0.0,
+            yaw_decel: 2.0,
+            has_pose: 1,
+            ..LtNavFinalEvalInput::default()
+        };
+
+        let flat = evaluate_final_safety_with_grid(&inp, Some(&view));
+        assert!(flat.cmd.vx < 0.6 || flat.stopped != 0);
+        let small_pitch = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.02, 0.38);
+        assert_eq!(small_pitch.cmd, flat.cmd);
+
+        let pitched = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), pitch, 0.38);
+        assert_eq!(pitched.stopped, 0);
+        assert!((pitched.cmd.vx - 0.6).abs() < 1e-9);
+
+        // Add vertical barrier on the stair at x = 0.35 m -> pitched braking must slow/stop.
+        let wall_ix = ((0.35 - (-2.0)) / res) as usize;
+        for iy in 14..26 {
+            for iz in 10..34 {
+                let lin = (iz * sy + iy) * sx + wall_ix;
+                meas[lin >> 3] |= 1u8 << (lin & 7);
+                inf[lin >> 3] |= 1u8 << (lin & 7);
+            }
+        }
+        let view_wall = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let blocked = evaluate_final_safety_with_grid_pitched(&inp, Some(&view_wall), pitch, 0.38);
+        assert!(blocked.stopped != 0 || blocked.cmd.vx < 0.6);
     }
 }

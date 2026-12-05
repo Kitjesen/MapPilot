@@ -140,10 +140,18 @@ impl TeleopAvoidPlanner {
             _ => (0.0, 0.0),
         };
 
-        let (measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin) =
+        let anchor_realign_raw = self.anchor_yaw.and_then(|anc| {
+            let yaw_err = normalize_angle(anc - yaw);
+            (yaw_err.abs() > CLEAR_ALIGN_TOL_RAD).then_some(LtNavTwist {
+                vx: (cmd_speed * yaw_err.cos().clamp(0.35, 1.0)).min(max_vx),
+                vy: 0.0,
+                wz: (1.9 * yaw_err).clamp(-max_wz, max_wz),
+            })
+        });
+        let (measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin, realign_cmd) =
             scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                 let Some(g) = view else {
-                    return (false, false, true, false, false);
+                    return (false, false, true, false, false, None);
                 };
                 let m_occ = g.cylinder_occupancy(pos, yaw) != 0;
                 let m_blk = measured_valid
@@ -188,7 +196,35 @@ impl TeleopAvoidPlanner {
                     }
                     _ => false,
                 };
-                (m_blk, fwd_blk, anc_clr, rej_clr, m_occ)
+                let on_corridor = lat_err.abs() <= CORRIDOR_REJOIN_TOL_M;
+                let eff_rejoin = rej_clr
+                    && self
+                        .rejoin_blocked_until_s
+                        .is_none_or(|until| mono_s >= until);
+                let realign = if !m_occ
+                    && !m_blk
+                    && anc_clr
+                    && (on_corridor || !eff_rejoin)
+                {
+                    anchor_realign_raw.and_then(|raw_realign| {
+                        let (cmd, _) = fit_braking_linear_speed(
+                            &g,
+                            pos,
+                            yaw,
+                            raw_realign,
+                            reaction_s,
+                            step_dt,
+                            linear_decel,
+                            yaw_decel,
+                        )?;
+                        (linear_speed(cmd) >= safety.min_motion_speed_mps
+                            || cmd.wz.abs() >= 0.08)
+                            .then_some(cmd)
+                    })
+                } else {
+                    None
+                };
+                (m_blk, fwd_blk, anc_clr, rej_clr, m_occ, realign)
             });
 
         // Recover cleanly if current footprint grazes an obstacle margin instead of deadlocking in brake_blocked.
@@ -252,26 +288,6 @@ impl TeleopAvoidPlanner {
                 return passthrough(op_cmd);
             }
             if anchor_clear && !aligned_with_anchor && (on_corridor || !rejoin_clear) {
-                let raw_realign = LtNavTwist {
-                    vx: (cmd_speed * yaw_err.cos().clamp(0.35, 1.0)).min(max_vx),
-                    vy: 0.0,
-                    wz: (1.9 * yaw_err).clamp(-max_wz, max_wz),
-                };
-                let realign_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
-                    let g = view?;
-                    let (cmd, _) = fit_braking_linear_speed(
-                        &g,
-                        pos,
-                        yaw,
-                        raw_realign,
-                        reaction_s,
-                        step_dt,
-                        linear_decel,
-                        yaw_decel,
-                    )?;
-                    (linear_speed(cmd) >= safety.min_motion_speed_mps || cmd.wz.abs() >= 0.08)
-                        .then_some(cmd)
-                });
                 if let Some(realign_cmd) = realign_cmd {
                     self.active_path.clear();
                     self.last_avoid_s = mono_s;
@@ -367,95 +383,95 @@ impl TeleopAvoidPlanner {
             }
         }
 
-        if self.active_path.len() >= 2 {
-            let safe_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
-                let g = view?;
-                let (track_cmd, err) = track_detour_path(
-                    &g,
-                    pos,
-                    yaw,
-                    &self.active_path,
-                    cmd_speed,
-                    max_vx,
-                    max_wz,
-                );
-                if let Some((cmd, scaled)) = fit_braking_linear_speed(
-                    &g,
-                    pos,
-                    yaw,
-                    track_cmd,
-                    reaction_s,
-                    step_dt,
-                    linear_decel,
-                    yaw_decel,
-                ) {
-                    let ok = if !scaled {
-                        true
-                    } else if linear_speed(cmd) < safety.min_motion_speed_mps {
-                        cmd.wz.abs() >= 0.25
-                    } else {
-                        arc_is_clear(&g, pos, yaw, cmd, 0.55, support_h)
-                    };
-                    if ok {
-                        return Some(cmd);
-                    }
-                }
-                if err.abs() > 0.25 {
-                    let pivot = LtNavTwist {
-                        vx: 0.0,
-                        vy: 0.0,
-                        wz: (max_wz.min(0.85)) * err.signum(),
-                    };
-                    if cmd_braking_safe(
+        // Evaluate Tier 1 detour tracking and Tier 2 swept-arc fallback in one grid view.
+        let (safe_cmd, steer_choice) =
+            scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+                let Some(g) = view else {
+                    return (None, None);
+                };
+                if self.active_path.len() >= 2 {
+                    let (track_cmd, err) = track_detour_path(
                         &g,
                         pos,
                         yaw,
-                        pivot,
+                        &self.active_path,
+                        cmd_speed,
+                        max_vx,
+                        max_wz,
+                    );
+                    if let Some((cmd, scaled)) = fit_braking_linear_speed(
+                        &g,
+                        pos,
+                        yaw,
+                        track_cmd,
                         reaction_s,
                         step_dt,
                         linear_decel,
                         yaw_decel,
                     ) {
-                        return Some(pivot);
+                        let ok = if !scaled {
+                            true
+                        } else if linear_speed(cmd) < safety.min_motion_speed_mps {
+                            cmd.wz.abs() >= 0.25
+                        } else {
+                            arc_is_clear(&g, pos, yaw, cmd, 0.55, support_h)
+                        };
+                        if ok {
+                            return (Some(cmd), None);
+                        }
+                    }
+                    if err.abs() > 0.25 {
+                        let pivot = LtNavTwist {
+                            vx: 0.0,
+                            vy: 0.0,
+                            wz: (max_wz.min(0.85)) * err.signum(),
+                        };
+                        if cmd_braking_safe(
+                            &g,
+                            pos,
+                            yaw,
+                            pivot,
+                            reaction_s,
+                            step_dt,
+                            linear_decel,
+                            yaw_decel,
+                        ) {
+                            return (Some(pivot), None);
+                        }
                     }
                 }
-                None
+                let steer = select_3d_steer_arc(
+                    &g,
+                    pos,
+                    yaw,
+                    anchor,
+                    anchor_pos,
+                    anchor_clear,
+                    cmd_speed,
+                    op_cmd.wz,
+                    self.preferred_side,
+                    max_vx,
+                    max_vy,
+                    max_wz,
+                    reaction_s,
+                    step_dt,
+                    linear_decel,
+                    yaw_decel,
+                    support_h,
+                );
+                (None, steer)
             });
-            if let Some(cmd) = safe_cmd {
-                return TeleopAvoidOutcome {
-                    cmd,
-                    active: true,
-                    replanned,
-                    local_path: Some(self.active_path.clone()),
-                    reason: "teleop_3d_detour",
-                    margin_escaping: false,
-                };
-            }
-        }
 
-        // Tier 2: 3D swept-arc & close-range turn/sidestep fallback on ScanGridView.
-        let steer_choice = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
-            let g = view?;
-            select_3d_steer_arc(
-                &g,
-                pos,
-                yaw,
-                anchor,
-                anchor_pos,
-                anchor_clear,
-                cmd_speed,
-                op_cmd.wz,
-                self.preferred_side,
-                max_vx,
-                max_vy,
-                max_wz,
-                reaction_s,
-                step_dt,
-                linear_decel,
-                yaw_decel,
-                support_h,
-            )
-        });
+        if let Some(cmd) = safe_cmd {
+            return TeleopAvoidOutcome {
+                cmd,
+                active: true,
+                replanned,
+                local_path: Some(self.active_path.clone()),
+                reason: "teleop_3d_detour",
+                margin_escaping: false,
+            };
+        }
 
         if let Some((cmd, preview, chosen_side)) = steer_choice {
             if !anchor_clear && self.preferred_side == 0.0 && chosen_side != 0.0 {

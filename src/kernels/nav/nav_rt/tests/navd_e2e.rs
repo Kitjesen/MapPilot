@@ -149,6 +149,61 @@ fn build_wall_cloud(wall_x: f32) -> msg::PointCloud2 {
     }
 }
 
+fn build_open_floor_cloud() -> msg::PointCloud2 {
+    let pts = [
+        [1.0_f32, -0.5, 0.0],
+        [1.0, 0.5, 0.0],
+        [2.0, -0.5, 0.0],
+        [2.0, 0.5, 0.0],
+    ];
+    let mut data = Vec::with_capacity(pts.len() * 12);
+    for p in &pts {
+        data.extend_from_slice(&p[0].to_le_bytes());
+        data.extend_from_slice(&p[1].to_le_bytes());
+        data.extend_from_slice(&p[2].to_le_bytes());
+    }
+    msg::PointCloud2 {
+        header: now_header("map"),
+        height: 1,
+        width: pts.len() as u32,
+        fields: vec![
+            msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+            msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+            msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: (pts.len() * 12) as u32,
+        data,
+        is_dense: true,
+    }
+}
+
+fn wait_for_cloud_ready(
+    cloud_pub: &lingtu_zenoh_bus::TypedPublisher<msg::PointCloud2>,
+    status_path: &Path,
+    timeout: Duration,
+) {
+    let dl = Instant::now() + timeout;
+    while Instant::now() < dl {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        if let Ok(raw) = fs::read_to_string(status_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v["has_pose"].as_bool() == Some(true)
+                    && v["input_gate"]["cloud_fresh"].as_bool() == Some(true)
+                {
+                    return;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    panic!(
+        "timed out waiting for navd pose+cloud ready, status={}",
+        fs::read_to_string(status_path).unwrap_or_default()
+    );
+}
+
 fn run_navctl(domain: i32, args: &[&str]) -> serde_json::Value {
     let bin = env!("CARGO_BIN_EXE_lingtu_nav_control");
     let domain_str = domain.to_string();
@@ -360,10 +415,12 @@ fn pure_rust_navd_full_stack_e2e() {
     assert!(claimed, "operator CLAIM was not accepted by navd");
 
     // Drive forward in open space until x > 0.25m.
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
     let mut seq = 1u64;
     let mut robot_x = 0.0_f64;
     let dl = Instant::now() + Duration::from_secs(4);
     while Instant::now() < dl && robot_x < 0.25 {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         seq += 1;
         let _ = op_sample_pub.publish(&msg::OperatorMotionSample {
             header: now_header("map"),
@@ -450,6 +507,10 @@ fn pure_rust_navd_full_stack_e2e() {
         let _ = cloud_clear_pub.publish(&msg::Bool { data: true });
         thread::sleep(Duration::from_millis(30));
     }
+    for _ in 0..3 {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        thread::sleep(Duration::from_millis(40));
+    }
 
     // ---- Phase B: Geofence CRUD via lingtu_nav_control ----
     let add_out = run_navctl(
@@ -467,6 +528,7 @@ fn pure_rust_navd_full_stack_e2e() {
     // ---- Phase C: Mode switch to autonomy + 3D MLS PlannerSession goal ----
     let mode_out = run_navctl(domain, &["mode", "autonomy"]);
     assert_eq!(mode_out["accepted"].as_bool(), Some(true));
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
     // Drain stale messages before sending goal.
     while let Ok(Some(_)) = goal_status_sub.take() {}
@@ -482,6 +544,7 @@ fn pure_rust_navd_full_stack_e2e() {
     let mut reached = false;
     let dl = Instant::now() + Duration::from_secs(12);
     while Instant::now() < dl && !reached {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         while let Ok(Some((p, _))) = global_path_sub.take() {
             if !p.poses.is_empty() {
                 saw_path = true;
@@ -535,8 +598,10 @@ fn pure_rust_navd_full_stack_e2e() {
         terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
         terrain_risk_ready: true,
     };
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
     for _ in 0..3 {
         let _ = exec_grid_pub.publish(&exec_grid);
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         thread::sleep(Duration::from_millis(30));
     }
 
@@ -557,6 +622,7 @@ fn pure_rust_navd_full_stack_e2e() {
     let mut seg_reached = false;
     let dl = Instant::now() + Duration::from_secs(10);
     while Instant::now() < dl && !seg_reached {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         if !seg_accepted {
             let _ = seg_req_pub.publish(&seg_req);
         }
@@ -686,20 +752,8 @@ fn navd_follow_and_recovery_e2e() {
         )
         .unwrap();
 
-    // Wait for navd pose ready.
-    let dl = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < dl {
-        if let Ok(raw) = fs::read_to_string(&navd_status) {
-            if serde_json::from_str::<serde_json::Value>(&raw)
-                .ok()
-                .and_then(|v| v["has_pose"].as_bool())
-                == Some(true)
-            {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    // Wait for navd pose + fresh cloud ready.
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
     let send_goal = |task_id: &str,
                      req_id: &str,
@@ -748,6 +802,7 @@ fn navd_follow_and_recovery_e2e() {
     let mut f2_reached = false;
     let dl = Instant::now() + Duration::from_secs(8);
     while Instant::now() < dl && !(f1_cancelled && f2_reached) {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         if let Ok(Some((st, _))) = goal_status_sub.wait_take(Duration::from_millis(50)) {
             if st.task_id == "follow-1" && st.state == enums::NavigationGoalState::CANCELLED {
                 f1_cancelled = true;
@@ -777,6 +832,7 @@ fn navd_follow_and_recovery_e2e() {
     let mut turn_reached = false;
     let dl = Instant::now() + Duration::from_secs(6);
     while Instant::now() < dl && !turn_reached {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         while let Ok(Some((od, _))) = odom_sub.take() {
             let q = &od.pose.pose.orientation;
             cur_yaw = (2.0 * (q.w * q.z + q.x * q.y)).atan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z));
@@ -1234,6 +1290,14 @@ fn navd_swarm_safety_and_state_e2e() {
     assert!(!conflict.accepted);
     assert_eq!(conflict.reason, "request_id_conflict");
 
+    let stop = send_nav(msg::NavigationCommandRequest {
+        header: now_header("map"),
+        request_id: "mode-switch-stop".into(),
+        kind: enums::NavigationCommandKind::STOP,
+        ..Default::default()
+    });
+    assert!(stop.accepted);
+
     // P0 #3 + P1 #15: odom without map->odom TF & no driver_control_state must stay unready/unconfirmed.
     let mut odom = msg::Odometry::default();
     odom.header = now_header("odom");
@@ -1307,8 +1371,24 @@ fn navd_swarm_safety_and_state_e2e() {
         pub_drv(seq);
         thread::sleep(Duration::from_millis(50));
     }
+    thread::sleep(Duration::from_millis(120));
+    let st_no_cloud = read_status();
+    assert_eq!(st_no_cloud["navigation_ready"], false, "status={st_no_cloud}");
+    assert_eq!(st_no_cloud["input_gate"]["reason"], "cloud_missing", "status={st_no_cloud}");
+
+    for seq in 7..=10u64 {
+        pub_tf(0.0);
+        odom.header = now_header("odom");
+        odom_pub.publish(&odom).unwrap();
+        pub_health("TRACKING");
+        pub_drv(seq);
+        cloud_pub.publish(&build_wall_cloud(5.0)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(120));
     let st_ready = read_status();
     assert_eq!(st_ready["navigation_ready"], true, "status={st_ready}");
+    assert_eq!(st_ready["local_map"]["obstacle_points_fresh"], true, "status={st_ready}");
     assert_eq!(st_ready["driver_zero_output"], true, "status={st_ready}");
     assert_eq!(
         st_ready["motion_stop_evidence"]["state"], "CONFIRMED",
@@ -1587,10 +1667,21 @@ fn narrow_corridor_behind_goal_reaches() {
         }
     };
 
-    for _ in 0..4 {
+    let c_dl = Instant::now() + Duration::from_secs(4);
+    let mut corridor_ready = false;
+    while Instant::now() < c_dl {
         cloud_pub.publish(&build_corridor_cloud()).unwrap();
+        if let Ok(raw) = fs::read_to_string(&navd_status) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v["input_gate"]["cloud_fresh"].as_bool() == Some(true) {
+                    corridor_ready = true;
+                    break;
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(40));
     }
+    assert!(corridor_ready, "corridor cloud did not become fresh in navd");
 
     // Send a close behind-robot goal at (-0.65, 0.0) while facing +X (yaw = 0).
     let req = msg::NavigationCommandRequest {
@@ -1937,20 +2028,14 @@ fn rejects_unreached_and_blocked_goals() {
                 topics::NAV_GOAL_STATUS.qos,
             )
             .unwrap();
+        let cloud_pub = session
+            .declare_typed_publisher::<msg::PointCloud2>(
+                topics::REGISTERED_CLOUD.wire_key,
+                topics::REGISTERED_CLOUD.qos,
+            )
+            .unwrap();
 
-        let dl = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < dl {
-            if let Ok(raw) = fs::read_to_string(&navd_status) {
-                if serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| v["has_pose"].as_bool())
-                    == Some(true)
-                {
-                    break;
-                }
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
+        wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
         // Goal at (3.20, 0.0) sits 0.80m beyond floor edge (x<=2.4): snaps within 6 cells
         // (1.2m) but exceeds terminal_goal_xy_tolerance_m (0.50m) -> must fail goal_unreachable.
@@ -1970,6 +2055,7 @@ fn rejects_unreached_and_blocked_goals() {
         let mut acked = false;
         let ack_dl = Instant::now() + Duration::from_secs(3);
         while Instant::now() < ack_dl && !acked {
+            let _ = cloud_pub.publish(&build_open_floor_cloud());
             let _ = nav_cmd_pub.publish(&req);
             if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(120)) {
                 if ack.request_id == "req-unreach-1" {
@@ -1983,6 +2069,7 @@ fn rejects_unreached_and_blocked_goals() {
         let mut fail_reason = None;
         let gs_dl = Instant::now() + Duration::from_secs(8);
         while Instant::now() < gs_dl && fail_reason.is_none() {
+            let _ = cloud_pub.publish(&build_open_floor_cloud());
             if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(60)) {
                 if gs.task_id == "unreach-1" {
                     assert_ne!(
@@ -2128,18 +2215,7 @@ fn front_wall_recovery_no_blind_reverse() {
         )
         .unwrap();
 
-    let dl = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < dl {
-        if fs::read_to_string(&navd_status)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v["has_pose"].as_bool())
-            == Some(true)
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
     let req = msg::NavigationCommandRequest {
         header: now_header("map"),
@@ -2157,6 +2233,7 @@ fn front_wall_recovery_no_blind_reverse() {
     let mut acked = false;
     let ack_dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < ack_dl && !acked {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         let _ = nav_cmd_pub.publish(&req);
         if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(100)) {
             if ack.request_id == "req-fw-1" {
@@ -2171,6 +2248,7 @@ fn front_wall_recovery_no_blind_reverse() {
     let mut cur_x = 0.0_f64;
     let move_dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < move_dl && cur_x < 0.25 {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         while let Ok(Some((od, _))) = odom_sub.take() {
             cur_x = od.pose.pose.position.x;
         }
@@ -2320,18 +2398,7 @@ fn enclosed_box_recovery_fails_closed() {
         )
         .unwrap();
 
-    let dl = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < dl {
-        if fs::read_to_string(&navd_status)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v["has_pose"].as_bool())
-            == Some(true)
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
     let req = msg::NavigationCommandRequest {
         header: now_header("map"),
@@ -2349,6 +2416,7 @@ fn enclosed_box_recovery_fails_closed() {
     let mut acked = false;
     let ack_dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < ack_dl && !acked {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
         let _ = nav_cmd_pub.publish(&req);
         if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(100)) {
             if ack.request_id == "req-box-1" {
@@ -2401,6 +2469,201 @@ fn enclosed_box_recovery_fails_closed() {
         "expected >= 1 recovery attempt before exhaustion: {st}"
     );
     assert_eq!(st["zero_output"].as_bool(), Some(true));
+
+    navd_guard.stop_and_wait();
+    mock_guard.stop_and_wait();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// Mid-motion cloud dropout while odom stays fresh must immediately stop motion with cloud_stale,
+// mark local_map freshness false, and recover cleanly once clouds resume.
+#[test]
+fn mid_motion_cloud_dropout_stops_and_recovers() {
+    let domain = 223;
+    let tmp = unique_tmp_dir("navd_cloud_dropout");
+    let map_dir = tmp.join("test_map");
+    fs::create_dir_all(&map_dir).unwrap();
+    let pcd_path = map_dir.join("map.pcd");
+    write_flat_floor_pcd(&pcd_path);
+
+    let mock_status = tmp.join("m.json");
+    let mock_stop = tmp.join("m.stop");
+    let navd_status = tmp.join("n.json");
+    let navd_stop = tmp.join("n.stop");
+
+    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--publish-hz",
+            "40",
+            "--status-file",
+            mock_status.to_str().unwrap(),
+            "--stop-file",
+            mock_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn motion mock");
+    let mock_guard = ChildGuard { child: mock_child, stop_file: mock_stop };
+    assert!(wait_for_file(&mock_status, Duration::from_secs(6)));
+
+    let navd_child = Command::new(env!("CARGO_BIN_EXE_navd"))
+        .args([
+            "--domain-id",
+            &domain.to_string(),
+            "--control-mode",
+            "autonomy",
+            "--tick-hz",
+            "30",
+            "--status-s",
+            "0.1",
+            "--max-speed-mps",
+            "0.6",
+            "--cloud-max-age-s",
+            "0.4",
+            "--map",
+            pcd_path.to_str().unwrap(),
+            "--map-id",
+            "test_map",
+            "--status-file",
+            navd_status.to_str().unwrap(),
+            "--stop-file",
+            navd_stop.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn navd");
+    let navd_guard = ChildGuard { child: navd_child, stop_file: navd_stop };
+    assert!(wait_for_file(&navd_status, Duration::from_secs(6)));
+
+    let sess = BusSession::open(domain, None).expect("open session");
+    let odom_sub = sess
+        .declare_typed_subscriber::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos)
+        .unwrap();
+    let nav_cmd_pub = sess
+        .declare_typed_publisher::<msg::NavigationCommandRequest>(
+            topics::NAV_COMMAND_REQUEST.wire_key,
+            topics::NAV_COMMAND_REQUEST.qos,
+        )
+        .unwrap();
+    let nav_ack_sub = sess
+        .declare_typed_subscriber::<msg::NavigationCommandAck>(
+            topics::NAV_COMMAND_ACK.wire_key,
+            topics::NAV_COMMAND_ACK.qos,
+        )
+        .unwrap();
+    let goal_status_sub = sess
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
+        )
+        .unwrap();
+    let cloud_pub = sess
+        .declare_typed_publisher::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .unwrap();
+
+    wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
+
+    let req = msg::NavigationCommandRequest {
+        header: now_header("map"),
+        client_id: "e2e".into(),
+        task_id: "drop-1".into(),
+        request_id: "req-drop-1".into(),
+        kind: enums::NavigationCommandKind::GOAL,
+        goal: msg::Pose {
+            position: msg::Point { x: 2.8, y: 0.0, z: 0.0 },
+            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+        acceptance_radius_m: 0.25,
+        ..Default::default()
+    };
+    let mut acked = false;
+    let ack_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ack_dl && !acked {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        let _ = nav_cmd_pub.publish(&req);
+        if let Ok(Some((ack, _))) = nav_ack_sub.wait_take(Duration::from_millis(80)) {
+            if ack.request_id == "req-drop-1" {
+                assert!(ack.accepted);
+                acked = true;
+            }
+        }
+    }
+    assert!(acked);
+
+    // Phase 1: drive forward with live clouds until x >= 0.45 m.
+    let mut robot_x = 0.0_f64;
+    let dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < dl && robot_x < 0.45 {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        while let Ok(Some((od, _))) = odom_sub.take() {
+            robot_x = od.pose.pose.position.x;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(robot_x >= 0.45, "robot should move before cloud dropout, got x={robot_x}");
+
+    // Phase 2: cut ONLY cloud while odom stays alive -> must latch cloud_stale + zero output.
+    let mut saw_stale = false;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if let Ok(raw) = fs::read_to_string(&navd_status) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v["input_gate"]["reason"].as_str() == Some("cloud_stale")
+                    && v["input_gate"]["cloud_fresh"].as_bool() == Some(false)
+                    && v["local_map"]["obstacle_points_fresh"].as_bool() == Some(false)
+                    && v["local_map"]["collision"]["live"].as_bool() == Some(false)
+                    && v["zero_output"].as_bool() == Some(true)
+                {
+                    saw_stale = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_stale,
+        "mid-motion cloud dropout must report cloud_stale + non-fresh local_map + zero_output, status={}",
+        fs::read_to_string(&navd_status).unwrap_or_default()
+    );
+    let stopped_x = {
+        while let Ok(Some((od, _))) = odom_sub.take() {
+            robot_x = od.pose.pose.position.x;
+        }
+        robot_x
+    };
+    thread::sleep(Duration::from_millis(300));
+    while let Ok(Some((od, _))) = odom_sub.take() {
+        robot_x = od.pose.pose.position.x;
+    }
+    assert!(
+        (robot_x - stopped_x).abs() < 0.05,
+        "robot must remain stationary while cloud is stale (stopped_x={stopped_x:.3}, now={robot_x:.3})"
+    );
+
+    // Phase 3: restore cloud -> robot must resume and reach goal cleanly.
+    let mut reached = false;
+    let dl = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < dl && !reached {
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(50)) {
+            if gs.task_id == "drop-1" && gs.state == enums::NavigationGoalState::REACHED {
+                reached = true;
+            }
+        }
+    }
+    assert!(
+        reached,
+        "navd should recover after cloud resumes and reach goal, status={}",
+        fs::read_to_string(&navd_status).unwrap_or_default()
+    );
 
     navd_guard.stop_and_wait();
     mock_guard.stop_and_wait();

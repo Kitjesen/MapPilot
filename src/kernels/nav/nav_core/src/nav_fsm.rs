@@ -30,6 +30,7 @@ pub const LT_FSM_CFG_ERR_PROGRESS_RESET: i32 = 2;
 pub const LT_FSM_CFG_ERR_MAX_RECOVERIES: i32 = 3;
 
 const MAX_REPLANS_BEFORE_RECOVERY: i32 = 3;
+const MAX_CONSECUTIVE_FAILED_REPLANS: i32 = 3;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
 const START_MARGIN_M: f64 = 0.45;
@@ -192,6 +193,7 @@ pub struct NavFsm {
     replan_in_flight: bool,
     recoveries: i32,
     replans_at_anchor: i32,
+    consecutive_failed_replans: i32,
     anchor: Option<[f64; 3]>,
     stuck_poses: Vec<[f64; 2]>,
     corridor_origin: Option<[f64; 2]>,
@@ -228,6 +230,7 @@ impl NavFsm {
             replan_in_flight: false,
             recoveries: 0,
             replans_at_anchor: 0,
+            consecutive_failed_replans: 0,
             anchor: None,
             stuck_poses: Vec::new(),
             corridor_origin: None,
@@ -353,6 +356,7 @@ impl NavFsm {
         self.replan_in_flight = false;
         self.recoveries = 0;
         self.replans_at_anchor = 0;
+        self.consecutive_failed_replans = 0;
         self.anchor = None;
         self.stuck_poses.clear();
         self.corridor_origin = None;
@@ -416,6 +420,7 @@ impl NavFsm {
         }
         self.recoveries += 1;
         self.replans_at_anchor = 0;
+        self.consecutive_failed_replans = 0;
         if self.recoveries == self.config.max_recoveries {
             self.clear_blockages();
         }
@@ -463,15 +468,32 @@ impl NavFsm {
             .as_ref()
             .is_some_and(|m| m.same_map(&goal.map_identity));
         if !same_map {
-            if self.attempt_active() {
+            let newer_map = self.map_identity.as_ref().is_none_or(|m| {
+                m.map_id != goal.map_identity.map_id
+                    || goal.map_identity.content_epoch > m.content_epoch
+            });
+            let was_active = self.attempt_active();
+            self.clear_blockages();
+            self.blocked_goal = None;
+            if was_active {
                 self.cancel_attempt("map_identity_changed");
                 self.map_identity = Some(goal.map_identity.clone());
                 self.active_goal_epoch = goal.active_goal_epoch;
                 return self.decision(LT_NAV_ACTION_CANCEL);
             }
+            if self.state == LT_NAV_STATE_CANCELLED {
+                if newer_map {
+                    self.map_identity = Some(goal.map_identity.clone());
+                    self.active_goal_epoch = goal.active_goal_epoch;
+                    self.reset_attempt_state();
+                    self.set_state(LT_NAV_STATE_CONTROLLING, "map_identity_advanced");
+                    return self.decision(LT_NAV_ACTION_NONE);
+                }
+                self.reason = "stale_map_identity".to_string();
+                return self.decision(LT_NAV_ACTION_REJECT);
+            }
             self.map_identity = Some(goal.map_identity.clone());
             self.active_goal_epoch = goal.active_goal_epoch;
-            self.clear_blockages();
             if self.state == LT_NAV_STATE_PAUSED {
                 self.set_state(LT_NAV_STATE_CONTROLLING, "map_identity_advanced");
             } else {
@@ -484,6 +506,16 @@ impl NavFsm {
                 self.cancel_attempt("active_goal_epoch_changed");
                 self.active_goal_epoch = goal.active_goal_epoch;
                 return self.decision(LT_NAV_ACTION_CANCEL);
+            }
+            if self.state == LT_NAV_STATE_CANCELLED {
+                if goal.active_goal_epoch > self.active_goal_epoch {
+                    self.active_goal_epoch = goal.active_goal_epoch;
+                    self.reset_attempt_state();
+                    self.set_state(LT_NAV_STATE_CONTROLLING, "active_goal_epoch_advanced");
+                    return self.decision(LT_NAV_ACTION_NONE);
+                }
+                self.reason = "stale_active_goal_epoch".to_string();
+                return self.decision(LT_NAV_ACTION_REJECT);
             }
             self.active_goal_epoch = goal.active_goal_epoch;
             if self.state == LT_NAV_STATE_PAUSED {
@@ -521,6 +553,7 @@ impl NavFsm {
         if cleared_anchor && cleared_stuck {
             self.recoveries = 0;
             self.replans_at_anchor = 0;
+            self.consecutive_failed_replans = 0;
             self.anchor = None;
             self.stuck_poses.clear();
             self.corridor_origin = None;
@@ -538,28 +571,68 @@ impl NavFsm {
         stop_confirmed: bool,
         trigger_reason: &str,
     ) -> NavDecision {
-        if self.anchor.is_none() {
-            if let Some(p) = pos {
-                if p[0].is_finite() && p[1].is_finite() {
-                    self.anchor = Some(p);
-                }
-            }
+        // Validate time, goal identity, token, expected state, and stop confirmation
+        // BEFORE mutating anchor, recovery counters, or corridor progress state.
+        if !self.valid_time(now_s) {
+            return self.decision(LT_NAV_ACTION_REJECT);
         }
+        if !Self::valid_goal(goal) {
+            self.cancel_attempt("invalid_goal_identity");
+            return self.decision(LT_NAV_ACTION_REJECT);
+        }
+        let valid_pos = pos.filter(|p| p[0].is_finite() && p[1].is_finite());
+
         if kind == LT_TRIGGER_RECOVERY_DONE {
+            if !self.has_goal || !self.same_key(goal) {
+                self.reason = "recovery_done_for_unknown_goal".to_string();
+                return self.decision(LT_NAV_ACTION_IGNORE);
+            }
+            if !self.same_token(goal) {
+                let same_map = goal.map_identity.valid()
+                    && self
+                        .map_identity
+                        .as_ref()
+                        .is_some_and(|m| m.same_map(&goal.map_identity));
+                self.cancel_attempt(if same_map {
+                    "stale_active_goal_epoch"
+                } else {
+                    "stale_map_identity"
+                });
+                return self.decision(LT_NAV_ACTION_CANCEL);
+            }
+            if self.state == LT_NAV_STATE_CANCELLED {
+                return self.decision(LT_NAV_ACTION_REJECT);
+            }
+            if self.state != LT_NAV_STATE_RECOVERING {
+                self.reason = "not_recovering".to_string();
+                return self.decision(LT_NAV_ACTION_IGNORE);
+            }
+            if !stop_confirmed {
+                self.reason = "stop_pending".to_string();
+                return self.decision(LT_NAV_ACTION_HOLD);
+            }
             let min_backoff = if trigger_reason == "recovery_surrounded_blocked" {
                 1.0
             } else {
                 0.0
             };
+            let backoff_s = if min_backoff > self.config.backoff_s {
+                min_backoff
+            } else {
+                self.config.backoff_s
+            };
+            if (backoff_s > 0.0 && now_s == f64::MAX) || now_s > f64::MAX - backoff_s {
+                self.cancel_attempt("deadline_overflow");
+                return self.decision(LT_NAV_ACTION_REJECT);
+            }
+
             let moved_from_anchor_m = self
                 .anchor
-                .zip(pos)
-                .filter(|(_, p)| p[0].is_finite() && p[1].is_finite())
+                .zip(valid_pos)
                 .map_or(0.0, |(a, p)| (p[0] - a[0]).hypot(p[1] - a[1]));
             let dist_origin = self
                 .corridor_origin
-                .zip(pos)
-                .filter(|(_, p)| p[0].is_finite() && p[1].is_finite())
+                .zip(valid_pos)
                 .map_or(0.0, |(o, p)| (p[0] - o[0]).hypot(p[1] - o[1]));
             // Keep dead-end backup re-anchoring and reject short recovery ping-pong; reset
             // only on genuine multi-meter monotonic escape along a narrow corridor.
@@ -579,40 +652,18 @@ impl NavFsm {
                 self.corridor_max_dist_m = dist_origin;
                 self.recoveries = 0;
                 self.replans_at_anchor = 0;
+                self.consecutive_failed_replans = 0;
                 self.anchor = None;
+            } else {
+                self.anchor = valid_pos;
             }
-            let armed = self.arm_replan(goal, now_s, stop_confirmed, min_backoff);
-            if !reset_budget
-                && armed.action == LT_NAV_ACTION_HOLD
-                && armed.reason == "backoff_pending"
-            {
-                if let Some(p) = pos {
-                    if p[0].is_finite() && p[1].is_finite() {
-                        self.anchor = Some(p);
-                    } else {
-                        self.anchor = None;
-                    }
-                } else {
-                    self.anchor = None;
-                }
-            }
-            return armed;
+            self.deadline_s = now_s + backoff_s;
+            self.backoff_pending = true;
+            self.replan_in_flight = false;
+            self.set_state(LT_NAV_STATE_PLANNING, "backoff_pending");
+            return self.decision(LT_NAV_ACTION_HOLD);
         }
 
-        let escalate_to_recovery = kind == LT_TRIGGER_UNLOCATED_BLOCKED
-            || (self.config.max_recoveries > 0
-                && self.replans_at_anchor >= MAX_REPLANS_BEFORE_RECOVERY);
-        if !escalate_to_recovery {
-            return self.arm_replan(goal, now_s, stop_confirmed, 0.0);
-        }
-
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !Self::valid_goal(goal) {
-            self.cancel_attempt("invalid_goal_identity");
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
         if !self.has_goal || !self.same_key(goal) {
             self.bind_goal(goal);
             self.reset_attempt_state();
@@ -634,15 +685,55 @@ impl NavFsm {
         if self.state == LT_NAV_STATE_CANCELLED {
             return self.decision(LT_NAV_ACTION_REJECT);
         }
+        if self.state == LT_NAV_STATE_PAUSED {
+            self.reason = "task_paused".to_string();
+            return self.decision(LT_NAV_ACTION_IGNORE);
+        }
         if self.state == LT_NAV_STATE_RECOVERING {
             self.reason = "recovery_already_active".to_string();
             return self.decision(LT_NAV_ACTION_HOLD);
         }
+        if self.replan_in_flight {
+            self.reason = "replan_already_in_flight".to_string();
+            return self.decision(LT_NAV_ACTION_HOLD);
+        }
+
+        let escalate_to_recovery = kind == LT_TRIGGER_UNLOCATED_BLOCKED
+            || (self.config.max_recoveries > 0
+                && self.replans_at_anchor + 1 >= MAX_REPLANS_BEFORE_RECOVERY);
+        if !escalate_to_recovery && self.state == LT_NAV_STATE_PLANNING && self.backoff_pending {
+            self.reason = "backoff_already_pending".to_string();
+            return self.decision(LT_NAV_ACTION_HOLD);
+        }
+        if !stop_confirmed {
+            self.reason = "stop_pending".to_string();
+            return self.decision(LT_NAV_ACTION_HOLD);
+        }
+
+        if !escalate_to_recovery {
+            let backoff_s = self.config.backoff_s;
+            if (backoff_s > 0.0 && now_s == f64::MAX) || now_s > f64::MAX - backoff_s {
+                self.cancel_attempt("deadline_overflow");
+                return self.decision(LT_NAV_ACTION_REJECT);
+            }
+            if self.anchor.is_none() {
+                self.anchor = valid_pos;
+            }
+            self.deadline_s = now_s + backoff_s;
+            self.backoff_pending = true;
+            self.replan_in_flight = false;
+            self.set_state(LT_NAV_STATE_PLANNING, "backoff_pending");
+            return self.decision(LT_NAV_ACTION_HOLD);
+        }
+
         if self.config.max_recoveries <= 0 {
             self.cancel_attempt("unlocated_blockage");
             return self.decision(LT_NAV_ACTION_FAIL);
         }
-        self.record_stuck_pose(pos);
+        if self.anchor.is_none() {
+            self.anchor = valid_pos;
+        }
+        self.record_stuck_pose(valid_pos);
         self.start_recovery_or_fail("recovery_retries_exhausted")
     }
 
@@ -740,11 +831,22 @@ impl NavFsm {
         }
         self.backoff_pending = false;
         self.replan_in_flight = true;
+        self.replans_at_anchor += 1;
         self.set_state(LT_NAV_STATE_PLANNING, "start_replan");
         self.decision(LT_NAV_ACTION_START_REPLAN)
     }
 
     pub fn on_plan_done(&mut self, goal: &NavGoal, now_s: f64, success: bool) -> NavDecision {
+        self.on_plan_done_with_recovery(goal, now_s, success, true)
+    }
+
+    pub fn on_plan_done_with_recovery(
+        &mut self,
+        goal: &NavGoal,
+        now_s: f64,
+        ok: bool,
+        allow_recovery: bool,
+    ) -> NavDecision {
         if !self.valid_time(now_s) {
             return self.decision(LT_NAV_ACTION_REJECT);
         }
@@ -756,13 +858,19 @@ impl NavFsm {
         self.replan_in_flight = false;
         self.backoff_pending = false;
         self.deadline_s = 0.0;
-        if success {
+        if ok {
+            self.consecutive_failed_replans = 0;
             self.set_state(LT_NAV_STATE_CONTROLLING, "replan_completed");
             return self.decision(LT_NAV_ACTION_NONE);
         }
-        if self.config.max_recoveries > 0 {
+        self.consecutive_failed_replans += 1;
+        if allow_recovery && self.config.max_recoveries > 0 {
             self.record_stuck_pose(self.anchor);
             return self.start_recovery_or_fail("recovery_retries_exhausted");
+        }
+        if self.consecutive_failed_replans >= MAX_CONSECUTIVE_FAILED_REPLANS {
+            self.cancel_attempt("replan_retries_exhausted");
+            return self.decision(LT_NAV_ACTION_FAIL);
         }
         let armed = self.arm_replan(goal, now_s, true, 0.0);
         if armed.action != LT_NAV_ACTION_HOLD {
@@ -831,6 +939,31 @@ impl NavFsm {
         robot_radius_m: f64,
         body_offset_m: f64,
     ) {
+        let now_s = self.last_time_s.unwrap_or(f64::NAN);
+        self.record_blockage_at(
+            trigger_goal,
+            blocked_point,
+            blocked_radius_m,
+            obstacle_generation,
+            robot_pos,
+            robot_radius_m,
+            body_offset_m,
+            now_s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_blockage_at(
+        &mut self,
+        trigger_goal: &GoalReplanIdentity,
+        blocked_point: Option<[f64; 3]>,
+        blocked_radius_m: Option<f64>,
+        obstacle_generation: u64,
+        robot_pos: [f64; 3],
+        robot_radius_m: f64,
+        body_offset_m: f64,
+        now_s: f64,
+    ) {
         if !self
             .blocked_goal
             .as_ref()
@@ -841,7 +974,15 @@ impl NavFsm {
         }
 
         let reach = robot_radius_m + body_offset_m;
-        let recorded_at = self.last_time_s;
+        let recorded_at = if now_s.is_finite() {
+            self.last_time_s = Some(match self.last_time_s {
+                Some(last) => last.max(now_s),
+                None => now_s,
+            });
+            Some(now_s)
+        } else {
+            self.last_time_s
+        };
         let insert_region = |regions: &mut Vec<TrackedBlockage>,
                              gen_out: &mut u64,
                              point: [f64; 3],
@@ -867,9 +1008,12 @@ impl NavFsm {
                 max_z: point[2] + BLOCK_HALF_HEIGHT_M,
             };
             for existing in regions.iter_mut() {
-                if (existing.region.center_x - candidate.center_x)
-                    .hypot(existing.region.center_y - candidate.center_y)
-                    <= MERGE_DISTANCE_M
+                let z_overlaps = existing.region.min_z <= candidate.max_z
+                    && existing.region.max_z >= candidate.min_z;
+                if z_overlaps
+                    && (existing.region.center_x - candidate.center_x)
+                        .hypot(existing.region.center_y - candidate.center_y)
+                        <= MERGE_DISTANCE_M
                 {
                     existing.region.radius_xy_m =
                         existing.region.radius_xy_m.max(candidate.radius_xy_m);
@@ -909,7 +1053,6 @@ impl NavFsm {
             Some(r) if r.is_finite() && r > 0.0 => r,
             _ => DEFAULT_BLOCK_RADIUS_M,
         };
-        self.replans_at_anchor += 1;
         if !insert_region(
             &mut self.blocked_regions,
             &mut self.blocked_obstacle_generation,
@@ -1296,5 +1439,175 @@ mod tests {
         let d_fail = fsm.on_trigger(&g, LT_TRIGGER_UNLOCATED_BLOCKED, Some([-0.1, 0.0, 0.0]), t, true, "stuck");
         assert_eq!(d_fail.action, LT_NAV_ACTION_FAIL);
         assert_eq!(d_fail.reason, "recovery_retries_exhausted");
+    }
+
+    // record_blockage_at timestamps for TTL pruning, and stacked multi-floor regions do not fuse.
+    #[test]
+    fn record_blockage_at_and_z_overlap_merge() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        let tid = trigger_id("multi", 1);
+        fsm.record_blockage_at(&tid, Some([2.0, 0.0, 0.5]), Some(0.35), 1, [0.0; 3], 0.30, 0.15, 5.0);
+        // Upper floor directly above (same XY, z = 3.5 -> min_z 2.5 > max_z 1.5) stays distinct.
+        fsm.record_blockage_at(&tid, Some([2.0, 0.0, 3.5]), Some(0.35), 2, [0.0; 3], 0.30, 0.15, 6.0);
+        assert_eq!(fsm.build_overlay(1, 2).blocked_regions.len(), 2);
+
+        // Same floor overlapping Z merges cleanly into the lower-floor entry.
+        fsm.record_blockage_at(&tid, Some([2.05, 0.0, 0.8]), Some(0.40), 3, [0.0; 3], 0.30, 0.15, 7.0);
+        assert_eq!(fsm.build_overlay(2, 3).blocked_regions.len(), 2);
+
+        // TTL expiry removes stamped regions recorded via record_blockage_at without observe_goal.
+        assert_eq!(fsm.prune_expired_blockages(20.0, 25.0), 0);
+        assert_eq!(fsm.prune_expired_blockages(35.0, 25.0), 2);
+        assert!(!fsm.has_blockages());
+    }
+
+    // Map change clears blockages during active attempts, and CANCELLED recovers on newer epoch/map.
+    #[test]
+    fn cancelled_recovers_and_map_change_clears_active() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g1 = goal("t-map", 1, 1);
+        let tid1 = trigger_id("t-map", 1);
+        assert_eq!(fsm.observe_goal(&g1, 1.0).action, LT_NAV_ACTION_NONE);
+        fsm.record_blockage_at(&tid1, Some([2.0, 0.0, 0.5]), Some(0.35), 1, [0.0; 3], 0.30, 0.15, 1.5);
+        assert!(fsm.has_blockages());
+        assert_eq!(
+            fsm.on_trigger(&g1, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some([0.0; 3]), 2.0, true, "").action,
+            LT_NAV_ACTION_HOLD
+        );
+        assert!(fsm.attempt_active());
+
+        // Map content epoch advances during active attempt -> cancels and clears stale blockages.
+        let g_map2 = goal("t-map", 1, 2);
+        assert_eq!(fsm.observe_goal(&g_map2, 2.5).action, LT_NAV_ACTION_CANCEL);
+        assert!(!fsm.has_blockages());
+        assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CANCELLED);
+
+        // Newer active_goal_epoch recovers cleanly from CANCELLED back to CONTROLLING.
+        let g_ep2 = goal("t-map", 2, 2);
+        assert_eq!(fsm.observe_goal(&g_ep2, 3.0).action, LT_NAV_ACTION_NONE);
+        assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CONTROLLING);
+
+        // Newer map_identity also recovers cleanly from CANCELLED back to CONTROLLING.
+        assert_eq!(fsm.cancel(&g_ep2, 3.5, "manual").action, LT_NAV_ACTION_CANCEL);
+        assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CANCELLED);
+        let g_map3 = goal("t-map", 2, 3);
+        assert_eq!(fsm.observe_goal(&g_map3, 4.0).action, LT_NAV_ACTION_NONE);
+        assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CONTROLLING);
+    }
+
+    // on_trigger validates state/stop_confirmed before mutating and never preempts in-flight replans.
+    #[test]
+    fn on_trigger_validates_before_mutating_and_protects_inflight() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.5,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("t-val", 1, 1);
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+
+        // stop_confirmed == false must HOLD without anchoring or mutating state.
+        let d_unstopped = fsm.on_trigger(
+            &g,
+            LT_TRIGGER_LOCAL_PLANNING_BLOCKED,
+            Some([1.0, 2.0, 0.0]),
+            2.0,
+            false,
+            "still_moving",
+        );
+        assert_eq!(d_unstopped.action, LT_NAV_ACTION_HOLD);
+        assert_eq!(d_unstopped.reason, "stop_pending");
+        assert!(fsm.anchor.is_none());
+
+        // Arm and start a replan (replan_in_flight == true).
+        assert_eq!(
+            fsm.on_trigger(&g, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some([0.0; 3]), 2.5, true, "").action,
+            LT_NAV_ACTION_HOLD
+        );
+        assert_eq!(fsm.tick_planning(&g, 3.1).action, LT_NAV_ACTION_START_REPLAN);
+        assert!(fsm.snapshot().replan_in_flight);
+
+        // Unlocated trigger during in-flight replan must HOLD, never preempt into RECOVERING.
+        let d_in_flight = fsm.on_trigger(
+            &g,
+            LT_TRIGGER_UNLOCATED_BLOCKED,
+            Some([0.0; 3]),
+            3.2,
+            true,
+            "stuck",
+        );
+        assert_eq!(d_in_flight.action, LT_NAV_ACTION_HOLD);
+        assert_eq!(d_in_flight.reason, "replan_already_in_flight");
+        assert!(!fsm.recovering());
+        assert!(fsm.snapshot().replan_in_flight);
+    }
+
+    // max_recoveries == 0 caps consecutive failed replans at 3, and allow_recovery == false
+    // never enters RotateRecovery on blocked stairs.
+    #[test]
+    fn failed_replan_cap_and_stair_no_recovery() {
+        // 1. max_recoveries == 0 caps failed replans at 3 instead of looping forever.
+        let mut fsm0 = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.2,
+            progress_reset_m: 0.5,
+            max_recoveries: 0,
+            _pad: 0,
+        })
+        .unwrap();
+        let g = goal("t-cap", 1, 1);
+        assert_eq!(fsm0.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+        assert_eq!(
+            fsm0.on_trigger(&g, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some([0.0; 3]), 2.0, true, "").action,
+            LT_NAV_ACTION_HOLD
+        );
+        let mut t = 2.5;
+        for attempt in 1..=3 {
+            assert_eq!(fsm0.tick_planning(&g, t).action, LT_NAV_ACTION_START_REPLAN);
+            let done = fsm0.on_plan_done(&g, t + 0.1, false);
+            if attempt < 3 {
+                assert_eq!(done.action, LT_NAV_ACTION_HOLD);
+            } else {
+                assert_eq!(done.action, LT_NAV_ACTION_FAIL);
+                assert_eq!(done.reason, "replan_retries_exhausted");
+            }
+            t += 0.5;
+        }
+
+        // 2. allow_recovery == false (stairs) with max_recoveries = 3 never enters START_RECOVERY.
+        let mut fsm_stair = NavFsm::new(LtNavFsmConfig {
+            backoff_s: 0.2,
+            progress_reset_m: 0.5,
+            max_recoveries: 3,
+            _pad: 0,
+        })
+        .unwrap();
+        assert_eq!(fsm_stair.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+        assert_eq!(
+            fsm_stair
+                .on_trigger(&g, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some([0.0; 3]), 2.0, true, "")
+                .action,
+            LT_NAV_ACTION_HOLD
+        );
+        let mut ts = 2.5;
+        for attempt in 1..=3 {
+            assert_eq!(fsm_stair.tick_planning(&g, ts).action, LT_NAV_ACTION_START_REPLAN);
+            let done = fsm_stair.on_plan_done_with_recovery(&g, ts + 0.1, false, false);
+            assert!(!fsm_stair.recovering());
+            if attempt < 3 {
+                assert_eq!(done.action, LT_NAV_ACTION_HOLD);
+            } else {
+                assert_eq!(done.action, LT_NAV_ACTION_FAIL);
+                assert_eq!(done.reason, "replan_retries_exhausted");
+            }
+            ts += 0.5;
+        }
     }
 }

@@ -13,9 +13,10 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::client::{now_header, now_unix_ns};
 
@@ -27,7 +28,7 @@ use lingtu_mls_core::session::{
     MAX_TEMPORARY_BLOCKED_REGIONS,
 };
 use lingtu_nav_core::control::{
-    apply_braking_scale, evaluate_final_safety_with_grid, linear_speed, LtNavAxisLimits,
+    apply_braking_scale, evaluate_final_safety_with_grid_pitched, linear_speed, LtNavAxisLimits,
     LtNavCmdSafetyConfig, LtNavCmdSafetyDecision, LtNavFinalEvalInput, LtNavFinalSafetyParams,
     LtNavSmootherConfig, LtNavTwist, LT_NAV_FEEDBACK_OPEN_LOOP, LT_SAFETY_REASON_CMD_LIMITED,
 };
@@ -36,6 +37,7 @@ use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap}
 use lingtu_nav_core::motion_layer::{
     LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
 };
+use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
 use lingtu_nav_core::plan_manage::search_pool_size;
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
@@ -105,6 +107,7 @@ pub struct NavdConfig {
     pub recovery_escape_distance_m: f64,
     pub recovery_timeout_s: f64,
     pub scan_local_enabled: bool,
+    pub mppi_local_enabled: bool,
     pub scan_collision_distance_m: f64,
     pub velocity_smoother_enabled: bool,
     pub obstacle_voxel_size_m: f64,
@@ -117,6 +120,9 @@ pub struct NavdConfig {
     pub sensor_offset_x_m: f64,
     pub sensor_offset_y_m: f64,
     pub sensor_offset_z_m: f64,
+    pub sensor_roll_rad: f64,
+    pub sensor_pitch_rad: f64,
+    pub sensor_yaw_rad: f64,
     pub segment_max_distance_m: f64,
     pub segment_risk_stop: f64,
     pub segment_map_max_age_s: f64,
@@ -179,6 +185,7 @@ impl Default for NavdConfig {
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
             scan_local_enabled: true,
+            mppi_local_enabled: true,
             scan_collision_distance_m: 0.12,
             velocity_smoother_enabled: true,
             obstacle_voxel_size_m: 0.05,
@@ -191,6 +198,9 @@ impl Default for NavdConfig {
             sensor_offset_x_m: 0.0,
             sensor_offset_y_m: 0.0,
             sensor_offset_z_m: 0.35,
+            sensor_roll_rad: 0.0,
+            sensor_pitch_rad: 0.0,
+            sensor_yaw_rad: 0.0,
             segment_max_distance_m: 12.0,
             segment_risk_stop: 0.85,
             segment_map_max_age_s: 5.0,
@@ -368,6 +378,9 @@ impl NavdConfig {
         if let Some(v) = env_opt("LINGTU_NAV_SCAN_LOCAL_ENABLED") {
             cfg.scan_local_enabled = parse_bool(&v, "LINGTU_NAV_SCAN_LOCAL_ENABLED")?;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_MPPI_LOCAL_ENABLED") {
+            cfg.mppi_local_enabled = parse_bool(&v, "LINGTU_NAV_MPPI_LOCAL_ENABLED")?;
+        }
         if let Some(v) = env_f64("LINGTU_NAV_SCAN_COLLISION_DISTANCE_M")? {
             if v.is_finite() && v > 0.0 {
                 cfg.scan_collision_distance_m = v.clamp(0.05, 0.50);
@@ -386,6 +399,15 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_NAV_SENSOR_OFFSET_Z_M")? {
             cfg.sensor_offset_z_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SENSOR_ROLL_RAD")? {
+            cfg.sensor_roll_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SENSOR_PITCH_RAD")? {
+            cfg.sensor_pitch_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SENSOR_YAW_RAD")? {
+            cfg.sensor_yaw_rad = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M")? {
             cfg.collision_cylinder_radius_m = v;
@@ -571,6 +593,9 @@ impl NavdConfig {
                 "--teleop-local-planner" => {
                     cfg.teleop_local_planner = parse_bool(&next(&mut i)?, a)?;
                 }
+                "--mppi-local" => {
+                    cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
+                }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
                 }
@@ -611,6 +636,9 @@ impl NavdConfig {
                 "--sensor-offset-x-m" => cfg.sensor_offset_x_m = parse_f64(&mut i, a)?,
                 "--sensor-offset-y-m" => cfg.sensor_offset_y_m = parse_f64(&mut i, a)?,
                 "--sensor-offset-z-m" => cfg.sensor_offset_z_m = parse_f64(&mut i, a)?,
+                "--sensor-roll-rad" => cfg.sensor_roll_rad = parse_f64(&mut i, a)?,
+                "--sensor-pitch-rad" => cfg.sensor_pitch_rad = parse_f64(&mut i, a)?,
+                "--sensor-yaw-rad" => cfg.sensor_yaw_rad = parse_f64(&mut i, a)?,
                 "--teleop-min-motion-speed-mps" => {
                     cfg.teleop_min_motion_speed_mps = parse_f64(&mut i, a)?;
                 }
@@ -884,6 +912,27 @@ impl NavdConfig {
         cfg.escape_distance_m = self.recovery_escape_distance_m.clamp(0.15, 0.48);
         cfg.timeout_s = self.recovery_timeout_s.max(1.0);
         cfg
+    }
+
+    pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
+        let max_speed = task_speed_limit
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.min(self.max_speed_mps))
+            .unwrap_or(self.max_speed_mps)
+            .clamp(0.10, 2.5);
+        Mppi3dConfig {
+            max_speed_mps: max_speed,
+            min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
+            max_lateral_mps: (0.35 * max_speed).clamp(0.12, 0.35),
+            max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
+            max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
+            max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
+            heading_align_enter_rad: self.heading_align_enter_rad,
+            heading_align_exit_rad: self.heading_align_exit_rad,
+            acceptance_radius_m: acceptance_radius_m.max(0.05),
+            height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
+            ..Mppi3dConfig::default()
+        }
     }
 }
 
@@ -1283,12 +1332,14 @@ pub struct ObstacleScene3D {
     grid: SceneGridCache,
     initialized: bool,
     pub last_cloud_at_s: f64,
+    pub last_cloud_mono_s: Option<f64>,
     pub cloud_count: u64,
     scratch_xyzh: Vec<f32>,
     scratch_static_xyzh: Vec<f32>,
     sensor_offset_x_m: f64,
     sensor_offset_y_m: f64,
     sensor_offset_z_m: f64,
+    body_from_lidar: Option<RigidTransform>,
     last_sensor_origin: [f64; 3],
     support_height_m: f64,
     max_ray_range_m: f64,
@@ -1300,15 +1351,17 @@ pub struct ObstacleScene3D {
 
 type Box3 = ([f64; 3], [f64; 3]);
 
-// Build AABBs for confirmed dynamic clusters/predicted volumes so moving actors are kept
+// Build AABBs for currently observed confirmed dynamic clusters so moving actors are kept
 // in MotionLayer predictions instead of leaving static ghost voxels in LocalObstacleMap.
+// Never pass unmatched TTL-coasted tracks or predicted volumes here so stopped actors and
+// adjacent static walls cannot be carved out of the static map.
 fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3>, Vec<Box3>) {
     let mut filter_boxes = Vec::new();
     let mut clear_boxes = Vec::new();
     let floor_z = ground_z + 0.10;
     const PAD_M: f64 = 0.18;
 
-    for c in motion_layer.dynamic_clusters() {
+    for c in motion_layer.observed_dynamic_clusters() {
         let r = c.radius_xy.max(0.15) + PAD_M;
         let z_lo = (c.min_z - PAD_M).max(floor_z);
         let z_hi = c.max_z + PAD_M;
@@ -1338,26 +1391,6 @@ fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3
                 ));
             }
         }
-    }
-
-    for v in motion_layer.predicted_volumes() {
-        let r = v.radius.max(0.15) + PAD_M;
-        let z_lo = (v.min_z - PAD_M).max(floor_z);
-        let z_hi = v.max_z + PAD_M;
-        if !v.start.iter().all(|x| x.is_finite())
-            || !r.is_finite()
-            || !z_lo.is_finite()
-            || !z_hi.is_finite()
-            || z_lo > z_hi
-        {
-            continue;
-        }
-        let b = (
-            [v.start[0] - r, v.start[1] - r, z_lo],
-            [v.start[0] + r, v.start[1] + r, z_hi],
-        );
-        filter_boxes.push(b);
-        clear_boxes.push(b);
     }
 
     (filter_boxes, clear_boxes)
@@ -1407,8 +1440,11 @@ impl ObstacleScene3D {
         let local_map = LocalObstacleMap::new(lm_cfg)
             .unwrap_or_else(|| LocalObstacleMap::new(LocalMapConfig::default()).unwrap());
         let mut motion_cfg = LtMotionLayerConfig::default();
-        motion_cfg.voxel_size_m = res.clamp(0.06, 0.15);
+        // Use >= 0.08 m voxels so 5x5x5 BFS (+/-16 cm reach) avoids fragmenting distant sparse
+        // pedestrian torsos/legs, and triple ray-clearing budget for dense 20k-pt Mid-360 scans.
+        motion_cfg.voxel_size_m = res.clamp(0.08, 0.15);
         motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
+        motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
         Self {
@@ -1418,12 +1454,31 @@ impl ObstacleScene3D {
             grid,
             initialized: false,
             last_cloud_at_s: 0.0,
+            last_cloud_mono_s: None,
             cloud_count: 0,
             scratch_xyzh: Vec::new(),
             scratch_static_xyzh: Vec::new(),
             sensor_offset_x_m: cfg.sensor_offset_x_m,
             sensor_offset_y_m: cfg.sensor_offset_y_m,
             sensor_offset_z_m: cfg.sensor_offset_z_m,
+            body_from_lidar: {
+                let (sr, cr) = (0.5 * cfg.sensor_roll_rad).sin_cos();
+                let (sp, cp) = (0.5 * cfg.sensor_pitch_rad).sin_cos();
+                let (sy, cy) = (0.5 * cfg.sensor_yaw_rad).sin_cos();
+                let has_rot = cfg.sensor_roll_rad.abs() > 1e-6
+                    || cfg.sensor_pitch_rad.abs() > 1e-6
+                    || cfg.sensor_yaw_rad.abs() > 1e-6;
+                has_rot.then_some(RigidTransform {
+                    tx: cfg.sensor_offset_x_m,
+                    ty: cfg.sensor_offset_y_m,
+                    tz: cfg.sensor_offset_z_m,
+                    qx: sr * cp * cy - cr * sp * sy,
+                    qy: cr * sp * cy + sr * cp * sy,
+                    qz: cr * cp * sy - sr * sp * cy,
+                    qw: cr * cp * cy + sr * sp * sy,
+                    stamp_s: 0.0,
+                })
+            },
             last_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
             support_height_m: cfg
                 .octo_options
@@ -1452,6 +1507,7 @@ impl ObstacleScene3D {
         self.grid.last_motion_stamp_s = -1.0;
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
         self.last_cloud_at_s = 0.0;
+        self.last_cloud_mono_s = None;
         self.cloud_count = 0;
         self.initialized = false;
         self.prev_dynamic_boxes.clear();
@@ -1520,11 +1576,15 @@ impl ObstacleScene3D {
             if x.is_finite() && y.is_finite() && z.is_finite() {
                 let (wx, wy, wz) = if let Some(t) = tf {
                     let pt = if add_sensor_offset {
-                        [
-                            x as f64 + self.sensor_offset_x_m,
-                            y as f64 + self.sensor_offset_y_m,
-                            z as f64 + self.sensor_offset_z_m,
-                        ]
+                        if let Some(ref bfl) = self.body_from_lidar {
+                            bfl.transform_point([x as f64, y as f64, z as f64])
+                        } else {
+                            [
+                                x as f64 + self.sensor_offset_x_m,
+                                y as f64 + self.sensor_offset_y_m,
+                                z as f64 + self.sensor_offset_z_m,
+                            ]
+                        }
                     } else {
                         [x as f64, y as f64, z as f64]
                     };
@@ -1554,6 +1614,9 @@ impl ObstacleScene3D {
                 self.scratch_xyzh.push(wz);
                 self.scratch_xyzh.push((wz - ground_z).max(0.0));
             }
+        }
+        if self.scratch_xyzh.is_empty() {
+            return;
         }
         // Feed the full unfiltered 3D scan into MotionLayer first so confirmed moving
         // obstacles are separated into dynamic predictions before updating the static map
@@ -1594,7 +1657,17 @@ impl ObstacleScene3D {
                 });
             }
         }
-        self.grid.last_prediction_mono_s = mono_s;
+        // Account for LIO/Zenoh pipeline latency between scan acquisition stamp and navd receipt.
+        let pipeline_age = if hdr_stamp.is_finite()
+            && hdr_stamp > 0.0
+            && now_s.is_finite()
+            && now_s > hdr_stamp
+        {
+            (now_s - hdr_stamp).clamp(0.0, 0.35)
+        } else {
+            0.0
+        };
+        self.grid.last_prediction_mono_s = mono_s - pipeline_age;
 
         // Clear vacated and current dynamic footprints before updating static occupancy;
         // retain prior dynamic boxes briefly so stopping/exiting actors do not freeze
@@ -1638,6 +1711,7 @@ impl ObstacleScene3D {
 
         self.initialized = true;
         self.last_cloud_at_s = now_s;
+        self.last_cloud_mono_s = Some(mono_s);
         self.cloud_count += 1;
     }
 
@@ -2459,14 +2533,11 @@ fn pack_local_map_with_negatives(
     robot_xy: [f64; 2],
     inf: &mut [u8],
     meas: &mut [u8],
-    known_free: &mut Vec<u8>,
 ) {
     local_map.pack_inflated(inf);
     local_map.pack_measured(meas);
     if cloud_count > 0 {
-        known_free.resize(local_map.meta().bitmap_bytes, 0);
-        local_map.pack_known_free(known_free);
-        let _ = local_map.overlay_negative_obstacles(ground_z, robot_xy, inf, meas, known_free);
+        let _ = local_map.overlay_negative_obstacles_live(ground_z, robot_xy, inf, meas);
     }
 }
 
@@ -2480,7 +2551,6 @@ pub(crate) struct SceneGridCache {
     pub(crate) max_yaw_rate_rad_s: f64,
     pub(crate) inflated_bits: Arc<Vec<u8>>,
     pub(crate) measured_bits: Arc<Vec<u8>>,
-    pub(crate) known_free_bits: Vec<u8>,
     pub(crate) predictions: Vec<LtScanPrediction>,
     pub(crate) last_motion_stamp_s: f64,
     pub(crate) last_prediction_mono_s: f64,
@@ -2505,7 +2575,6 @@ impl SceneGridCache {
             max_yaw_rate_rad_s: cfg.max_yaw_rate_rad_s,
             inflated_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
             measured_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
-            known_free_bits: Vec::new(),
             predictions: Vec::new(),
             last_motion_stamp_s: -1.0,
             last_prediction_mono_s: -10.0,
@@ -2525,7 +2594,6 @@ impl SceneGridCache {
         let meas = Arc::make_mut(&mut self.measured_bits);
         meas.clear();
         meas.resize(bitmap_bytes, 0);
-        self.known_free_bits.clear();
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
         self.last_geofence_rev = u64::MAX;
@@ -2592,7 +2660,6 @@ impl SceneGridCache {
                 src.robot_xy,
                 inf,
                 meas,
-                &mut self.known_free_bits,
             );
         }
 
@@ -2902,9 +2969,10 @@ impl SceneGridCache {
             measured: self.measured_bits.as_slice(),
         };
         let grid_ref = self.cached_grid.as_ref()?;
-        planner.check_active_collision(&grid_ref.view(bits), pos, now_s)
+        planner.check_active_collision(&grid_ref.view(bits), pos, yaw, now_s)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_safety(
         &mut self,
         meta: LocalMapMeta,
@@ -2913,6 +2981,30 @@ impl SceneGridCache {
         geofence: &GeofenceStore,
         enforce_autonomy_braking: bool,
         mono_s: f64,
+    ) -> LtNavCmdSafetyDecision {
+        self.evaluate_safety_pitched(
+            meta,
+            pack_source,
+            input,
+            geofence,
+            enforce_autonomy_braking,
+            mono_s,
+            0.0,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_safety_pitched(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+        pose_pitch: f64,
+        support_height_m: f64,
     ) -> LtNavCmdSafetyDecision {
         // Dynamic obstacle predictions belong to final braking/safety evaluation (scan/README.md).
         self.refresh_grid(
@@ -2930,7 +3022,12 @@ impl SceneGridCache {
             measured: self.measured_bits.as_slice(),
         };
         let view = self.cached_grid.as_ref().map(|g| g.view(bits));
-        let mut decision = evaluate_final_safety_with_grid(input, view.as_ref());
+        let mut decision = evaluate_final_safety_with_grid_pitched(
+            input,
+            view.as_ref(),
+            pose_pitch,
+            support_height_m,
+        );
 
         // In autonomy mode, also apply 3D SCAN braking against live obstacles / geofences,
         // including measured-velocity braking momentum when moving toward an obstacle.
@@ -2958,9 +3055,11 @@ impl SceneGridCache {
                 let yaw_decel = input.yaw_decel.max(1.0);
                 let measured_blocked = input.measured_velocity_valid != 0
                     && (linear_speed(input.measured) > 1e-3 || input.measured.wz.abs() > 1e-3)
-                    && g.braking_occupancy(
+                    && g.braking_occupancy_pitched(
                         input.pose_pos,
                         input.pose_yaw,
+                        pose_pitch,
+                        support_height_m,
                         input.measured.vx,
                         input.measured.vy,
                         input.measured.wz,
@@ -2971,9 +3070,11 @@ impl SceneGridCache {
                 if measured_blocked {
                     apply_braking_scale(&mut decision, true, 0.0);
                 } else if linear_speed(decision.cmd) > 1e-6 || decision.cmd.wz.abs() > 1e-6 {
-                    let scale = g.braking_scale(
+                    let scale = g.braking_scale_pitched(
                         input.pose_pos,
                         input.pose_yaw,
+                        pose_pitch,
+                        support_height_m,
                         decision.cmd.vx,
                         decision.cmd.vy,
                         decision.cmd.wz,
@@ -2990,9 +3091,11 @@ impl SceneGridCache {
                             let scaled_linear = cmd_linear * scale;
                             if scale <= 0.0 || scaled_linear < min_lin {
                                 if decision.cmd.wz.abs() > 0.05 {
-                                    let turn_scale = g.braking_scale(
+                                    let turn_scale = g.braking_scale_pitched(
                                         input.pose_pos,
                                         input.pose_yaw,
+                                        pose_pitch,
+                                        support_height_m,
                                         0.0,
                                         0.0,
                                         decision.cmd.wz,
@@ -3033,6 +3136,15 @@ struct CloudIngestJob {
     map_odom: Option<RigidTransform>,
     now_s: f64,
     mono_s: f64,
+    skip_negative_obstacles: bool,
+}
+
+struct SyncPlanColumnsRequest {
+    sensor_origin: [f64; 3],
+    ground_z: f64,
+    want_clear: bool,
+    want_live: bool,
+    reply: SyncSender<(Vec<[f64; 4]>, Vec<ObservedClearColumn>)>,
 }
 
 struct SceneWorkerInput {
@@ -3043,24 +3155,26 @@ struct SceneWorkerInput {
     want_clear_columns: bool,
     clear_sensor_origin: [f64; 3],
     clear_ground_z: f64,
+    sync_plan_req: Option<SyncPlanColumnsRequest>,
 }
 
 struct LiveSceneSnapshot {
     reset_epoch: u64,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     predictions: Vec<LtScanPrediction>,
     last_prediction_mono_s: f64,
     inflated_bits: Arc<Vec<u8>>,
     measured_bits: Arc<Vec<u8>>,
-    live_obstacle_cols: Vec<[f64; 4]>,
     debug_points: Vec<[f32; 4]>,
 }
 
 struct SceneWorkerOutput {
     latest_snap: Option<LiveSceneSnapshot>,
     pending_clear_cols: Option<(u64, Vec<ObservedClearColumn>)>,
+    recycle_bins: Vec<Vec<u8>>,
 }
 
 /// Asynchronous wrapper around `ObstacleScene3D` that keeps 3D LiDAR ingestion,
@@ -3070,9 +3184,11 @@ pub struct AsyncObstacleScene {
     output: Arc<Mutex<SceneWorkerOutput>>,
     join: Option<JoinHandle<()>>,
     reset_epoch: u64,
+    snapshot_gen: u64,
     initialized: bool,
     meta: LocalMapMeta,
     cloud_count: u64,
+    last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
@@ -3094,21 +3210,22 @@ impl AsyncObstacleScene {
                 want_clear_columns: false,
                 clear_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
                 clear_ground_z: 0.0,
+                sync_plan_req: None,
             }),
             Condvar::new(),
         ));
         let output = Arc::new(Mutex::new(SceneWorkerOutput {
             latest_snap: None,
             pending_clear_cols: None,
+            recycle_bins: Vec::with_capacity(4),
         }));
         let input_bg = Arc::clone(&input);
         let output_bg = Arc::clone(&output);
 
         let join = thread::spawn(move || {
             let mut worker_clear_epoch = 0u64;
-            let mut worker_known_free = Vec::new();
             loop {
-                let (clear_ep, init_pos, cloud_job, want_clear, clear_origin, clear_ground_z) = {
+                let (clear_ep, init_pos, cloud_job, want_clear, clear_origin, clear_ground_z, sync_req) = {
                     let (lock, cvar) = &*input_bg;
                     let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !slot.shutdown
@@ -3116,6 +3233,7 @@ impl AsyncObstacleScene {
                         && slot.init_pos.is_none()
                         && slot.latest_cloud.is_none()
                         && !slot.want_clear_columns
+                        && slot.sync_plan_req.is_none()
                     {
                         slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
                     }
@@ -3129,7 +3247,8 @@ impl AsyncObstacleScene {
                     slot.want_clear_columns = false;
                     let co = slot.clear_sensor_origin;
                     let cg = slot.clear_ground_z;
-                    (ce, ip, cj, wc, co, cg)
+                    let sr = slot.sync_plan_req.take();
+                    (ce, ip, cj, wc, co, cg, sr)
                 };
 
                 if clear_ep > worker_clear_epoch {
@@ -3140,7 +3259,9 @@ impl AsyncObstacleScene {
                     worker_scene.ensure_initialized(pos);
                 }
                 let cloud_updated = cloud_job.is_some();
+                let mut skip_neg = false;
                 if let Some(job) = cloud_job {
+                    skip_neg = job.skip_negative_obstacles;
                     worker_scene.ingest_cloud_transformed(
                         job.sensor_origin,
                         &job.cloud,
@@ -3153,18 +3274,23 @@ impl AsyncObstacleScene {
 
                 let snap = if cloud_updated || init_pos.is_some() {
                     let meta = worker_scene.local_map.meta();
-                    let mut inf = vec![0u8; meta.bitmap_bytes];
-                    let mut meas = vec![0u8; meta.bitmap_bytes];
+                    let (mut inf, mut meas) = {
+                        let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut take_buf = || {
+                            let mut v = out.recycle_bins.pop().unwrap_or_default();
+                            v.resize(meta.bitmap_bytes, 0);
+                            v
+                        };
+                        (take_buf(), take_buf())
+                    };
                     pack_local_map_with_negatives(
                         &mut worker_scene.local_map,
-                        worker_scene.cloud_count,
+                        if skip_neg { 0 } else { worker_scene.cloud_count },
                         worker_scene.last_ground_z,
                         worker_scene.last_robot_xy,
                         &mut inf,
                         &mut meas,
-                        &mut worker_known_free,
                     );
-                    let live_obstacle_cols = worker_scene.live_obstacle_columns();
                     let debug_points = if debug_points_limit > 0 {
                         worker_scene.sample_debug_obstacle_points(
                             worker_scene.last_sensor_origin,
@@ -3180,14 +3306,28 @@ impl AsyncObstacleScene {
                         dynamic_cluster_count: worker_scene.dynamic_cluster_count,
                         predictions: worker_scene.grid.predictions.clone(),
                         last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
+                        last_cloud_mono_s: worker_scene.last_cloud_mono_s,
                         inflated_bits: Arc::new(inf),
                         measured_bits: Arc::new(meas),
-                        live_obstacle_cols,
                         debug_points,
                     })
                 } else {
                     None
                 };
+
+                if let Some(req) = sync_req {
+                    let live = if req.want_live && worker_scene.cloud_count > 0 {
+                        worker_scene.live_obstacle_columns()
+                    } else {
+                        Vec::new()
+                    };
+                    let clear = if req.want_clear && worker_scene.cloud_count > 0 {
+                        worker_scene.extract_observed_clear_columns(req.sensor_origin, req.ground_z)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = req.reply.try_send((live, clear));
+                }
 
                 let clear_cols = if want_clear && worker_scene.cloud_count > 0 {
                     let cols =
@@ -3203,7 +3343,18 @@ impl AsyncObstacleScene {
                     if latest_clear_epoch == worker_clear_epoch {
                         let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(s) = snap {
-                            out.latest_snap = Some(s);
+                            if let Some(old) = out.latest_snap.replace(s) {
+                                if let Ok(v) = Arc::try_unwrap(old.inflated_bits) {
+                                    if out.recycle_bins.len() < 4 {
+                                        out.recycle_bins.push(v);
+                                    }
+                                }
+                                if let Ok(v) = Arc::try_unwrap(old.measured_bits) {
+                                    if out.recycle_bins.len() < 4 {
+                                        out.recycle_bins.push(v);
+                                    }
+                                }
+                            }
                         }
                         if let Some(cols) = clear_cols {
                             out.pending_clear_cols = Some((worker_clear_epoch, cols));
@@ -3213,14 +3364,18 @@ impl AsyncObstacleScene {
             }
         });
 
+        let mut init_meta_gen = init_meta;
+        init_meta_gen.generation = 1;
         Self {
             input,
             output,
             join: Some(join),
             reset_epoch: 0,
+            snapshot_gen: 1,
             initialized: false,
-            meta: init_meta,
+            meta: init_meta_gen,
             cloud_count: 0,
+            last_cloud_mono_s: None,
             dynamic_cluster_count: 0,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
@@ -3243,7 +3398,8 @@ impl AsyncObstacleScene {
             (oy + self.meta.size_y as i32) as f64 * res,
             (oz + self.meta.size_z as i32) as f64 * res,
         ];
-        self.meta.generation = self.meta.generation.wrapping_add(1);
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        self.meta.generation = self.snapshot_gen;
         self.initialized = true;
         self.grid.last_map_gen = u64::MAX;
         let (lock, cvar) = &*self.input;
@@ -3256,9 +3412,11 @@ impl AsyncObstacleScene {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.initialized = false;
         self.cloud_count = 0;
+        self.last_cloud_mono_s = None;
         self.dynamic_cluster_count = 0;
         self.meta.occupied_cells = 0;
-        self.meta.generation = self.meta.generation.wrapping_add(1);
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        self.meta.generation = self.snapshot_gen;
         self.live_obstacle_cols.clear();
         self.pending_clear_cols.clear();
         self.debug_points.clear();
@@ -3277,6 +3435,7 @@ impl AsyncObstacleScene {
         out.pending_clear_cols = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_cloud_transformed(
         &mut self,
         sensor_origin: [f64; 3],
@@ -3285,6 +3444,28 @@ impl AsyncObstacleScene {
         map_odom: Option<RigidTransform>,
         now_s: f64,
         mono_s: f64,
+    ) {
+        self.submit_cloud_transformed_opts(
+            sensor_origin,
+            cloud,
+            map_body,
+            map_odom,
+            now_s,
+            mono_s,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_cloud_transformed_opts(
+        &mut self,
+        sensor_origin: [f64; 3],
+        cloud: msg::PointCloud2,
+        map_body: Option<RigidTransform>,
+        map_odom: Option<RigidTransform>,
+        now_s: f64,
+        mono_s: f64,
+        skip_negative_obstacles: bool,
     ) {
         let (lock, cvar) = &*self.input;
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3295,6 +3476,7 @@ impl AsyncObstacleScene {
             map_odom,
             now_s,
             mono_s,
+            skip_negative_obstacles,
         });
         cvar.notify_one();
     }
@@ -3306,6 +3488,49 @@ impl AsyncObstacleScene {
         slot.clear_ground_z = ground_z;
         slot.want_clear_columns = true;
         cvar.notify_one();
+    }
+
+    /// Synchronously extract fresh live obstacle columns and/or observed clear columns from the
+    /// worker before enqueuing global planning jobs (bounded wait so control loop cannot stall).
+    pub fn flush_plan_columns(
+        &mut self,
+        sensor_origin: [f64; 3],
+        ground_z: f64,
+        want_live: bool,
+        want_clear: bool,
+    ) -> (Vec<[f64; 4]>, Vec<ObservedClearColumn>) {
+        if self.cloud_count == 0 || (!want_live && !want_clear) {
+            return (Vec::new(), Vec::new());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cvar) = &*self.input;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.sync_plan_req = Some(SyncPlanColumnsRequest {
+                sensor_origin,
+                ground_z,
+                want_clear,
+                want_live,
+                reply: tx,
+            });
+            cvar.notify_one();
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok((live, clear)) => {
+                if want_live {
+                    self.live_obstacle_cols = live.clone();
+                }
+                (live, clear)
+            }
+            Err(_) => (
+                if want_live {
+                    self.live_obstacle_cols.clone()
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+            ),
+        }
     }
 
     pub fn poll_snapshot(&mut self) -> bool {
@@ -3333,15 +3558,33 @@ impl AsyncObstacleScene {
         let Some(snap) = snap else {
             return false;
         };
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
         self.meta = snap.meta;
+        self.meta.generation = self.snapshot_gen;
         self.initialized = true;
         self.cloud_count = snap.cloud_count;
+        self.last_cloud_mono_s = snap.last_cloud_mono_s;
         self.dynamic_cluster_count = snap.dynamic_cluster_count;
-        self.grid.inflated_bits = snap.inflated_bits;
-        self.grid.measured_bits = snap.measured_bits;
+        let old_inf = std::mem::replace(&mut self.grid.inflated_bits, snap.inflated_bits);
+        let old_meas = std::mem::replace(&mut self.grid.measured_bits, snap.measured_bits);
+        let rec_inf = Arc::try_unwrap(old_inf).ok();
+        let rec_meas = Arc::try_unwrap(old_meas).ok();
+        if rec_inf.is_some() || rec_meas.is_some() {
+            let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = rec_inf {
+                if out.recycle_bins.len() < 4 {
+                    out.recycle_bins.push(v);
+                }
+            }
+            if let Some(v) = rec_meas {
+                if out.recycle_bins.len() < 4 {
+                    out.recycle_bins.push(v);
+                }
+            }
+        }
         self.grid.predictions = snap.predictions;
         self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
-        self.live_obstacle_cols = snap.live_obstacle_cols;
+        self.live_obstacle_cols.clear();
         self.debug_points = snap.debug_points;
         self.grid.last_map_gen = u64::MAX;
         true
@@ -3352,7 +3595,28 @@ impl AsyncObstacleScene {
     }
 
     pub fn live_obstacle_columns(&self) -> Vec<[f64; 4]> {
-        self.live_obstacle_cols.clone()
+        if self.cloud_count == 0 {
+            return Vec::new();
+        }
+        if !self.live_obstacle_cols.is_empty() {
+            return self.live_obstacle_cols.clone();
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cvar) = &*self.input;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.sync_plan_req = Some(SyncPlanColumnsRequest {
+                sensor_origin: [0.0; 3],
+                ground_z: 0.0,
+                want_clear: false,
+                want_live: true,
+                reply: tx,
+            });
+            cvar.notify_one();
+        }
+        rx.recv_timeout(Duration::from_millis(25))
+            .map(|(live, _)| live)
+            .unwrap_or_default()
     }
 
     pub fn debug_obstacle_points(&self) -> Vec<[f32; 4]> {
@@ -3361,6 +3625,10 @@ impl AsyncObstacleScene {
 
     pub fn cloud_count(&self) -> u64 {
         self.cloud_count
+    }
+
+    pub fn cloud_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
+        self.cloud_count > 0 && self.last_cloud_mono_s.is_some_and(|t| (mono_s - t) <= max_age_s)
     }
 
     pub fn occupied_cells(&self) -> usize {
@@ -3590,14 +3858,28 @@ impl AsyncObstacleScene {
         enforce_autonomy_braking: bool,
         mono_s: f64,
     ) -> LtNavCmdSafetyDecision {
+        self.evaluate_safety_pitched(input, geofence, enforce_autonomy_braking, mono_s, 0.0, 0.0)
+    }
+
+    pub fn evaluate_safety_pitched(
+        &mut self,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+        pose_pitch: f64,
+        support_height_m: f64,
+    ) -> LtNavCmdSafetyDecision {
         self.ensure_initialized(input.pose_pos);
-        self.grid.evaluate_safety(
+        self.grid.evaluate_safety_pitched(
             self.meta,
             None,
             input,
             geofence,
             enforce_autonomy_braking,
             mono_s,
+            pose_pitch,
+            support_height_m,
         )
     }
 }
@@ -4603,6 +4885,8 @@ pub struct LocalizationGate {
     pub jump_seq: u64,
     pub quality: Option<f32>,
     pub quality_at_s: f64,
+    pub map_track_age_s: Option<f64>,
+    pub map_track_stale_after_s: Option<f64>,
 }
 
 impl LocalizationGate {
@@ -4638,6 +4922,15 @@ impl LocalizationGate {
             .get("map_frame_jump_sequence")
             .and_then(|v| v.as_u64())
             .unwrap_or(self.jump_seq);
+        let track = val.get("track_against_map");
+        let map_track_age_s = track
+            .and_then(|t| t.get("last_success_age_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let map_track_stale_after_s = track
+            .and_then(|t| t.get("stale_after_s"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
 
         let jumped = self.received_at_s > 0.0
             && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
@@ -4650,6 +4943,8 @@ impl LocalizationGate {
         self.received_at_s = mono_s;
         self.source_epoch = epoch;
         self.jump_seq = jump_seq;
+        self.map_track_age_s = map_track_age_s;
+        self.map_track_stale_after_s = map_track_stale_after_s;
         jumped
     }
 
@@ -4670,6 +4965,8 @@ impl LocalizationGate {
         self.received_at_s = 0.0;
         self.quality = None;
         self.quality_at_s = 0.0;
+        self.map_track_age_s = None;
+        self.map_track_stale_after_s = None;
     }
 
     pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
@@ -4723,6 +5020,24 @@ impl LocalizationGate {
             match self.state.as_str() {
                 "TRACKING" => {}
                 "MAPPING" if !has_static_map => {}
+                // Periodic static-map ICP lag stays operable while LIO odometry and TF are healthy,
+                // up to a hard drift ceiling so prolonged map-match loss cannot wander indefinitely.
+                "DEGRADED"
+                    if matches!(
+                        self.reason.as_str(),
+                        "map_tracking_stale" | "map_tracking_repeated_failures"
+                    ) =>
+                {
+                    let hard_stale_s = self
+                        .map_track_stale_after_s
+                        .map_or(60.0, |s| (s * 4.0).max(60.0));
+                    if self.map_track_age_s.is_some_and(|age| age > hard_stale_s) {
+                        return (false, "localization_unhealthy", true);
+                    }
+                }
+                "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
+                    return (false, "localization_not_tracking", true);
+                }
                 "LOCALIZING" | "INITIALIZING" | "UNCONFIGURED" | "MAPPING" => {
                     return (false, "localization_not_tracking", true);
                 }
@@ -5232,6 +5547,10 @@ mod tests {
         // Submit another job right before clear() and ensure stale snapshots cannot resurrect cells.
         scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud.clone(), None, None, 2.0, 2.0);
         scene.clear();
+        let gen_after_clear = scene.generation();
+        scene.ensure_initialized([0.0, 0.0, 0.0]);
+        let gen_after_reinit = scene.generation();
+        assert!(gen_after_reinit > gen_after_clear);
         std::thread::sleep(std::time::Duration::from_millis(40));
         scene.poll_snapshot();
         assert_eq!(scene.occupied_cells(), 0);
@@ -5246,6 +5565,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(scene.cloud_count() >= 1);
+        assert!(
+            scene.generation() > gen_after_reinit,
+            "fresh snapshot generation must strictly advance past clear+reinit"
+        );
     }
 
     // Pure-yaw rotation brakes for dynamic predictions and prediction-aware grid views
@@ -5463,5 +5786,142 @@ mod tests {
         assert!((eval.params.smoother_x_decel - 4.0).abs() < 1e-9);
         assert!((eval.params.smoother_y_decel - 3.5).abs() < 1e-9);
         assert!((eval.yaw_decel - 4.5).abs() < 1e-9);
+    }
+
+    // Brief periodic map-ICP lag stays operable; prolonged blackout or initial-lock failure blocks.
+    #[test]
+    fn loc_gate_tiers_degraded_reasons() {
+        let mut gate = LocalizationGate::default();
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":25.0,"stale_after_s":15.0}}"#,
+            10.0,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                10.2,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":65.0,"stale_after_s":15.0}}"#,
+            10.5,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                10.6,
+                2.0,
+            ),
+            (false, "localization_unhealthy", true)
+        );
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_initial_alignment_failed","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+            11.0,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                11.1,
+                2.0,
+            ),
+            (false, "localization_not_tracking", true)
+        );
+        // Recovery back to TRACKING restores readiness immediately.
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+            11.5,
+        );
+        assert_eq!(
+            gate.evaluate(
+                enums::NavigationControlMode::AUTONOMY,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                None,
+                11.6,
+                2.0,
+            ),
+            (true, "ready", true)
+        );
+    }
+
+    // All-NaN or self-filtered clouds must never refresh cloud_fresh or bump cloud_count.
+    #[test]
+    fn all_nan_cloud_does_not_refresh_freshness() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let mut nan_data = Vec::with_capacity(24);
+        for _ in 0..6 {
+            nan_data.extend_from_slice(&f32::NAN.to_le_bytes());
+        }
+        let nan_cloud = msg::PointCloud2 {
+            header: msg::Header {
+                frame_id: "map".into(),
+                ..Default::default()
+            },
+            height: 1,
+            width: 2,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: 24,
+            data: nan_data,
+            is_dense: false,
+        };
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &nan_cloud, None, None, 100.0, 10.0);
+        assert_eq!(scene.cloud_count, 0);
+        assert!(scene.last_cloud_mono_s.is_none());
+
+        // Valid cloud updates freshness; a subsequent all-NaN cloud must not extend last_cloud_mono_s.
+        let mut ok_data = Vec::with_capacity(12);
+        for v in [1.5_f32, 0.0_f32, 0.4_f32] {
+            ok_data.extend_from_slice(&v.to_le_bytes());
+        }
+        let ok_cloud = msg::PointCloud2 {
+            width: 1,
+            row_step: 12,
+            data: ok_data,
+            ..nan_cloud.clone()
+        };
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &ok_cloud, None, None, 101.0, 11.0);
+        assert_eq!(scene.cloud_count, 1);
+        assert_eq!(scene.last_cloud_mono_s, Some(11.0));
+        scene.ingest_cloud_transformed([0.0, 0.0, 0.5], &nan_cloud, None, None, 110.0, 20.0);
+        assert_eq!(scene.cloud_count, 1);
+        assert_eq!(scene.last_cloud_mono_s, Some(11.0));
     }
 }

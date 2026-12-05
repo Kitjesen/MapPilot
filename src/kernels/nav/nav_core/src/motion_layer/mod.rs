@@ -1,0 +1,1512 @@
+//! Real-time 3D LiDAR dynamic obstacle engine (`MotionLayer`).
+//!
+//! Preserves 100% behavioral and numerical parity with C++
+//! `lingtu::nav::endpoint::MotionLayer`:
+//! - Sparse 3x21-bit packed open-addressed voxel maps (`FlatVoxelMap`, `FlatVoxelSet`,
+//!   `FreeVoxelMap`) with O(1) generation clear and out-of-21-bit coordinate overflow
+//! - Bounded 3D `LocalBitGrid3D` window for O(1) +/-1 hit dilation and ray-free dedup
+//! - Multi-frame `Free` / `Occupied` / `Static` / `Cleared` voxel state machine
+//! - 5x5x5 bitset-accelerated BFS connected-component clustering
+//! - 16-direction support profile rigid-shift verification, track matching, EMA
+//!   velocity filtering, direction cosine gating, height-anomaly TTL preservation,
+//!   and 2D disk-inflated / coarse-reduced / nearest-hazard ranked snapshots.
+
+use std::collections::VecDeque;
+
+mod clusters;
+mod maps;
+#[cfg(test)]
+mod tests;
+
+use maps::*;
+
+pub const DYNAMIC_PREDICTION_HORIZON_S: f64 = 1.0;
+pub const MAX_DYNAMIC_PREDICTION_POINTS: usize = 800;
+
+const PREDICTION_STEP_S: f64 = 0.25;
+const MAX_PREDICTED_CLUSTERS: usize = 32;
+const PI: f64 = 3.14159265358979323846;
+const MAX_RAY_WINDOW_HALF_XY: i32 = 80;
+const MAX_RAY_WINDOW_HALF_Z: i32 = 40;
+const MAX_CAND_GRID_XY: i32 = 160;
+const MAX_CAND_GRID_Z: i32 = 80;
+const SAFE_WINDOW_COORD_LIMIT: i32 = 1_000_000;
+const PRUNE_INTERVAL_S: f64 = 0.05;
+
+const SUPPORT_DIRECTIONS: [[f64; 2]; 16] = [
+    [1.0, 0.0],
+    [0.9238795325112867, 0.3826834323650898],
+    [0.7071067811865476, 0.7071067811865475],
+    [0.38268343236508984, 0.9238795325112867],
+    [0.00000000000000006123233995736766, 1.0],
+    [-0.3826834323650897, 0.9238795325112868],
+    [-0.7071067811865475, 0.7071067811865476],
+    [-0.9238795325112867, 0.3826834323650899],
+    [-1.0, 0.00000000000000012246467991473532],
+    [-0.9238795325112868, -0.38268343236508967],
+    [-0.7071067811865477, -0.7071067811865475],
+    [-0.38268343236509034, -0.9238795325112865],
+    [-0.00000000000000018369701987210297, -1.0],
+    [0.38268343236509, -0.9238795325112866],
+    [0.7071067811865474, -0.7071067811865477],
+    [0.9238795325112865, -0.3826834323650904],
+];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMotionLayerConfig {
+    pub voxel_size_m: f64,
+    pub decay_s: f64,
+    pub inflation_radius_m: f64,
+    pub ray_clear_max_range_m: f64,
+    pub ray_clearing_interval_s: f64,
+    pub max_clearing_rays: usize,
+    pub min_hits: i32,
+    pub static_min_frames: u32,
+    pub free_min_frames: u32,
+    pub static_free_min_frames: u32,
+    pub dynamic_min_cells: usize,
+    pub dynamic_free_min_frames: u32,
+    pub dynamic_min_speed_mps: f64,
+    pub dynamic_max_speed_mps: f64,
+    pub dynamic_max_z_speed_mps: f64,
+    pub dynamic_min_dir_cos: f64,
+    pub dynamic_min_height_m: f64,
+    pub dynamic_max_height_m: f64,
+    pub dynamic_confirm_frames: u32,
+    pub dynamic_track_ttl_s: f64,
+    pub dynamic_match_distance_m: f64,
+    pub ray_clearing_enabled: u8,
+}
+
+impl Default for LtMotionLayerConfig {
+    fn default() -> Self {
+        Self {
+            voxel_size_m: 0.08,
+            decay_s: 0.45,
+            inflation_radius_m: 0.12,
+            ray_clear_max_range_m: 3.5,
+            ray_clearing_interval_s: 0.0,
+            max_clearing_rays: 512,
+            min_hits: 1,
+            static_min_frames: 3,
+            free_min_frames: 2,
+            static_free_min_frames: 4,
+            dynamic_min_cells: 8,
+            dynamic_free_min_frames: 3,
+            dynamic_min_speed_mps: 0.25,
+            dynamic_max_speed_mps: 2.50,
+            dynamic_max_z_speed_mps: 0.75,
+            dynamic_min_dir_cos: 0.30,
+            dynamic_min_height_m: 0.10,
+            dynamic_max_height_m: 2.20,
+            dynamic_confirm_frames: 4,
+            dynamic_track_ttl_s: 0.60,
+            dynamic_match_distance_m: 0.50,
+            ray_clearing_enabled: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LtMotionLayerStats {
+    pub cells: usize,
+    pub unknown_cells: usize,
+    pub free_cells: usize,
+    pub occupied_cells: usize,
+    pub static_cells: usize,
+    pub dynamic_cells: usize,
+    pub cleared_cells: usize,
+    pub obstacle_cells: usize,
+    pub raycast_rays: usize,
+    pub raycast_voxels: usize,
+    pub ray_cleared_cells: usize,
+    pub prune_passes: usize,
+    pub predicted_points: usize,
+    pub prediction_clusters: usize,
+    pub prediction_horizon_s: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LtSensorOrigin {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub valid: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMotionCellQuery {
+    /// 0 = Unknown, 1 = Free, 2 = Occupied, 3 = Static, 4 = Cleared
+    pub state: i32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub height: f32,
+    pub hits: i32,
+    pub hit_frames: u32,
+    pub free_frames: u32,
+    pub last_hit_s: f64,
+    pub last_free_s: f64,
+}
+
+impl Default for LtMotionCellQuery {
+    fn default() -> Self {
+        Self {
+            state: 0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            height: 0.0,
+            hits: 0,
+            hit_frames: 0,
+            free_frames: 0,
+            last_hit_s: -1.0,
+            last_free_s: -1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LtDynamicCluster {
+    pub id: u32,
+    pub cells: usize,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub age_s: f64,
+    pub confidence: f64,
+    pub radius_xy: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+    pub height: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LtPredictedVolume {
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub radius: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum CellState {
+    #[allow(dead_code)]
+    Unknown = 0,
+    Free = 1,
+    Occupied = 2,
+    Static = 3,
+    Cleared = 4,
+}
+
+#[inline]
+fn positive_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
+#[inline(always)]
+fn same_frame(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9
+}
+
+#[inline(always)]
+fn fast_floor_i32(x: f64) -> i32 {
+    let i = x as i32;
+    i.saturating_sub(i32::from(x < (i as f64)))
+}
+
+#[inline(always)]
+fn fast_round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5) as i64
+    } else {
+        (x - 0.5) as i64
+    }
+}
+
+#[inline]
+fn is_obstacle(state: CellState) -> bool {
+    matches!(state, CellState::Occupied | CellState::Static)
+}
+
+#[inline(always)]
+fn make_key_for_inv(x: f32, y: f32, z: f32, inv_voxel_size: f64) -> VoxelKey {
+    VoxelKey {
+        x: fast_floor_i32((x as f64) * inv_voxel_size),
+        y: fast_floor_i32((y as f64) * inv_voxel_size),
+        z: fast_floor_i32((z as f64) * inv_voxel_size),
+    }
+}
+
+// Compact 56-byte Cell so FlatEntry<Cell> (packed: u64 + Cell) is exactly 64 bytes (1 cache line).
+#[derive(Clone, Copy)]
+struct Cell {
+    last_hit_s: f64,
+    last_free_s: f64,
+    x: f32,
+    y: f32,
+    z: f32,
+    height: f32,
+    dynamic_height: f32,
+    hits: i32,
+    hit_frames: u32,
+    free_frames: u32,
+    state: CellState,
+    had_free_obs: bool,
+    entered_free_on_last_hit: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            last_hit_s: -1.0,
+            last_free_s: -1.0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            height: 0.0,
+            dynamic_height: 0.0,
+            hits: 0,
+            hit_frames: 0,
+            free_frames: 0,
+            state: CellState::Free,
+            had_free_obs: false,
+            entered_free_on_last_hit: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct OutputPoint {
+    x: f32,
+    y: f32,
+    z: f32,
+    height: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InflationOffset {
+    ix: i32,
+    iy: i32,
+    dx_m: f64,
+    dy_m: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SupportProfile {
+    max_proj: [f64; 16],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+}
+
+impl Default for SupportProfile {
+    fn default() -> Self {
+        Self {
+            max_proj: [f64::NEG_INFINITY; 16],
+            cx: 0.0,
+            cy: 0.0,
+            cz: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClusterTrack {
+    id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    last_seen_s: f64,
+    age_s: f64,
+    observations: u32,
+    moving_frames: u32,
+    free_evidence_frames: u32,
+    free_hist_cells: [usize; 3],
+    free_hist_total: [usize; 3],
+    free_hist_len: u8,
+    confirmed: bool,
+    confidence: f64,
+    cells: usize,
+    radius_xy: f64,
+    height: f32,
+    min_z: f64,
+    max_z: f64,
+    support_history: VecDeque<SupportProfile>,
+}
+
+#[derive(Clone, Copy)]
+struct RankedPoint {
+    pt: OutputPoint,
+    distance_squared: f64,
+}
+
+#[derive(Clone, Copy)]
+struct CandidateNode {
+    key: VoxelKey,
+    x: f32,
+    y: f32,
+    z: f32,
+    dynamic_height: f32,
+    next_in_col: u32,
+    entered_free_this_frame: bool,
+    visited: bool,
+    in_grid: bool,
+}
+
+pub fn filter_predicted_cloud(
+    predicted_xyzh: &[f32],
+    max_prediction_points: usize,
+    out: &mut [f32],
+) -> usize {
+    let prediction_points = max_prediction_points
+        .min(predicted_xyzh.len() / 4)
+        .min(out.len() / 4);
+    let mut appended = 0usize;
+    for index in 0..prediction_points {
+        let base = index * 4;
+        let x = predicted_xyzh[base];
+        let y = predicted_xyzh[base + 1];
+        let z = predicted_xyzh[base + 2];
+        let h = predicted_xyzh[base + 3];
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() {
+            continue;
+        }
+        let dst = appended * 4;
+        out[dst] = x;
+        out[dst + 1] = y;
+        out[dst + 2] = z;
+        out[dst + 3] = h;
+        appended += 1;
+    }
+    appended
+}
+
+#[derive(Clone)]
+pub struct MotionLayer {
+    config: LtMotionLayerConfig,
+    inv_voxel_size: f64,
+    inflation_steps: i32,
+    inflation_offsets: Vec<InflationOffset>,
+    hit_cells: FlatVoxelMap<Cell>,
+    free_cells: FreeVoxelMap,
+    output_cells_scratch: FlatVoxelMap<OutputPoint>,
+    reduced_cells_scratch: FlatVoxelMap<OutputPoint>,
+    ranked_scratch: Vec<RankedPoint>,
+    stats: LtMotionLayerStats,
+    last_ray_clearing_s: f64,
+    last_prune_s: f64,
+    current_stamp_s: f64,
+    current_stamp_repeated: bool,
+    current_hit_packed: Vec<u64>,
+    current_hit_overflow: Vec<VoxelKey>,
+    ray_scratch: Vec<[f64; 4]>,
+    hit_dilated_grid: LocalBitGrid3D,
+    hit_raw_words: Vec<u64>,
+    hit_tmp_plane: Vec<u64>,
+    free_seen_grid: LocalBitGrid3D,
+    free_keys_scratch: Vec<VoxelKey>,
+    current_dynamic_keys: FlatVoxelSet,
+    candidate_nodes_scratch: Vec<CandidateNode>,
+    candidate_index_scratch: FlatVoxelMap<u32>,
+    candidate_grid: LocalBitGrid3D,
+    col_z_mask: Vec<u64>,
+    col_head: Vec<u32>,
+    col_touched: Vec<u32>,
+    seg_queue_scratch: Vec<(u16, u16, u64)>,
+    cluster_queue_scratch: Vec<u32>,
+    cluster_members_scratch: Vec<u32>,
+    cluster_tracks: Vec<ClusterTrack>,
+    last_dynamic_clusters: Vec<LtDynamicCluster>,
+    last_observed_clusters: Vec<LtDynamicCluster>,
+    last_cluster_update_s: f64,
+    next_cluster_id: u32,
+    last_sensor_origin: LtSensorOrigin,
+    pub(crate) last_points_scratch: Vec<f32>,
+    pub(crate) last_clusters_scratch: Vec<LtDynamicCluster>,
+    last_observed_scratch: Vec<LtDynamicCluster>,
+    pub(crate) last_volumes_scratch: Vec<LtPredictedVolume>,
+}
+
+impl MotionLayer {
+    pub fn new(config: LtMotionLayerConfig) -> Self {
+        let mut layer = Self {
+            config: LtMotionLayerConfig::default(),
+            inv_voxel_size: 1.0 / 0.08,
+            inflation_steps: 0,
+            inflation_offsets: Vec::new(),
+            hit_cells: FlatVoxelMap::default(),
+            free_cells: FreeVoxelMap::default(),
+            output_cells_scratch: FlatVoxelMap::default(),
+            reduced_cells_scratch: FlatVoxelMap::default(),
+            ranked_scratch: Vec::new(),
+            stats: LtMotionLayerStats::default(),
+            last_ray_clearing_s: -1.0,
+            last_prune_s: -1.0,
+            current_stamp_s: -1.0,
+            current_stamp_repeated: false,
+            current_hit_packed: Vec::new(),
+            current_hit_overflow: Vec::new(),
+            ray_scratch: Vec::new(),
+            hit_dilated_grid: LocalBitGrid3D::default(),
+            hit_raw_words: Vec::new(),
+            hit_tmp_plane: Vec::new(),
+            free_seen_grid: LocalBitGrid3D::default(),
+            free_keys_scratch: Vec::new(),
+            current_dynamic_keys: FlatVoxelSet::default(),
+            candidate_nodes_scratch: Vec::new(),
+            candidate_index_scratch: FlatVoxelMap::default(),
+            candidate_grid: LocalBitGrid3D::default(),
+            col_z_mask: Vec::new(),
+            col_head: Vec::new(),
+            col_touched: Vec::new(),
+            seg_queue_scratch: Vec::new(),
+            cluster_queue_scratch: Vec::new(),
+            cluster_members_scratch: Vec::new(),
+            cluster_tracks: Vec::new(),
+            last_dynamic_clusters: Vec::new(),
+            last_observed_clusters: Vec::new(),
+            last_cluster_update_s: -1.0,
+            next_cluster_id: 1,
+            last_sensor_origin: LtSensorOrigin::default(),
+            last_points_scratch: Vec::new(),
+            last_clusters_scratch: Vec::new(),
+            last_observed_scratch: Vec::new(),
+            last_volumes_scratch: Vec::new(),
+        };
+        layer.configure(config);
+        layer
+    }
+
+    pub fn configure(&mut self, mut config: LtMotionLayerConfig) {
+        config.voxel_size_m = positive_or(config.voxel_size_m, 0.08);
+        config.decay_s = config.decay_s.max(0.0);
+        config.inflation_radius_m = config.inflation_radius_m.max(0.0);
+        config.ray_clear_max_range_m = config.ray_clear_max_range_m.max(0.0);
+        config.ray_clearing_interval_s = config.ray_clearing_interval_s.max(0.0);
+        config.max_clearing_rays = config.max_clearing_rays.max(1);
+        config.min_hits = config.min_hits.max(1);
+        config.static_min_frames = config.static_min_frames.max(1);
+        config.free_min_frames = config.free_min_frames.max(1);
+        config.static_free_min_frames = config.static_free_min_frames.max(config.free_min_frames);
+        config.dynamic_min_cells = config.dynamic_min_cells.max(1);
+        config.dynamic_free_min_frames = config.dynamic_free_min_frames.max(1);
+        config.dynamic_min_speed_mps = config.dynamic_min_speed_mps.max(0.0);
+        config.dynamic_max_speed_mps = config
+            .dynamic_max_speed_mps
+            .max(config.dynamic_min_speed_mps);
+        config.dynamic_max_z_speed_mps = config.dynamic_max_z_speed_mps.max(0.0);
+        config.dynamic_min_dir_cos = config.dynamic_min_dir_cos.clamp(-1.0, 1.0);
+        config.dynamic_min_height_m = config.dynamic_min_height_m.max(0.0);
+        config.dynamic_max_height_m = config.dynamic_max_height_m.max(config.dynamic_min_height_m);
+        config.dynamic_confirm_frames = config.dynamic_confirm_frames.max(2);
+        config.dynamic_track_ttl_s = config.dynamic_track_ttl_s.max(0.0);
+        config.dynamic_match_distance_m = positive_or(config.dynamic_match_distance_m, 0.75);
+        self.inv_voxel_size = 1.0 / config.voxel_size_m;
+        self.config = config;
+
+        self.inflation_offsets.clear();
+        self.inflation_steps =
+            (self.config.inflation_radius_m / self.config.voxel_size_m).ceil() as i32;
+        if self.inflation_steps > 0 {
+            for ix in -self.inflation_steps..=self.inflation_steps {
+                for iy in -self.inflation_steps..=self.inflation_steps {
+                    let dx_m = (ix as f64) * self.config.voxel_size_m;
+                    let dy_m = (iy as f64) * self.config.voxel_size_m;
+                    if dx_m.hypot(dy_m) <= self.config.inflation_radius_m + 1e-9 {
+                        self.inflation_offsets
+                            .push(InflationOffset { ix, iy, dx_m, dy_m });
+                    }
+                }
+            }
+        }
+        self.refresh_stats();
+    }
+
+    #[inline(always)]
+    fn make_key(&self, x: f32, y: f32, z: f32) -> VoxelKey {
+        make_key_for_inv(x, y, z, self.inv_voxel_size)
+    }
+
+    #[inline]
+    fn is_stale(&self, cell: &Cell, now_s: f64) -> bool {
+        if self.config.decay_s <= 0.0 {
+            return false;
+        }
+        let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
+            cell.last_free_s
+        } else {
+            cell.last_hit_s
+        };
+        age_source >= 0.0 && now_s - age_source > self.config.decay_s
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_hit_to_cell(
+        cell: &mut Cell,
+        prior_free: Option<FreeCell>,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+        static_min_frames: u32,
+    ) -> bool {
+        if let Some(prior) = prior_free {
+            cell.last_free_s = prior.last_free_s;
+            cell.free_frames = prior.free_frames;
+            cell.had_free_obs = prior.free_frames > 0;
+            cell.state = CellState::Free;
+        }
+        let new_hit_frame = !same_frame(cell.last_hit_s, stamp_s);
+        if new_hit_frame {
+            cell.entered_free_on_last_hit = cell.had_free_obs && !is_obstacle(cell.state);
+        }
+        if cell.hits <= 0
+            || height > cell.height
+            || cell.state == CellState::Free
+            || cell.state == CellState::Cleared
+        {
+            cell.x = x;
+            cell.y = y;
+            cell.z = z;
+            cell.height = height;
+        }
+        cell.last_hit_s = stamp_s;
+        cell.dynamic_height = dyn_h;
+        cell.hits = (cell.hits + 1).min(1_000_000);
+        if new_hit_frame {
+            cell.hit_frames = (cell.hit_frames + 1).min(1_000_000);
+        }
+        cell.free_frames = 0;
+        cell.state = if cell.hit_frames >= static_min_frames {
+            CellState::Static
+        } else {
+            CellState::Occupied
+        };
+        new_hit_frame
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn mark_hit_packed(
+        &mut self,
+        key: VoxelKey,
+        packed: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+    ) -> usize {
+        let (entry_idx, inserted) = self
+            .hit_cells
+            .emplace_packed_index_with(packed, Cell::default);
+        let prior = if inserted {
+            self.free_cells.take_if_present(key)
+        } else {
+            None
+        };
+        let cell = &mut self.hit_cells.entries[entry_idx].value;
+        if Self::apply_hit_to_cell(
+            cell,
+            prior,
+            x,
+            y,
+            z,
+            height,
+            dyn_h,
+            stamp_s,
+            self.config.static_min_frames,
+        ) {
+            self.current_hit_packed.push(packed);
+        }
+        entry_idx
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn mark_hit_overflow(
+        &mut self,
+        key: VoxelKey,
+        x: f32,
+        y: f32,
+        z: f32,
+        height: f32,
+        dyn_h: f32,
+        stamp_s: f64,
+    ) {
+        let (cell, inserted) = self.hit_cells.emplace(key, Cell::default());
+        let prior = if inserted {
+            self.free_cells.take_if_present(key)
+        } else {
+            None
+        };
+        if Self::apply_hit_to_cell(
+            cell,
+            prior,
+            x,
+            y,
+            z,
+            height,
+            dyn_h,
+            stamp_s,
+            self.config.static_min_frames,
+        ) {
+            self.current_hit_overflow.push(key);
+        }
+    }
+
+    fn mark_free(&mut self, key: VoxelKey, stamp_s: f64) {
+        let Some(cell) = self.hit_cells.find_mut(key) else {
+            self.free_cells.mark_free(key, stamp_s);
+            return;
+        };
+        Self::apply_free_to_hit_cell(&self.config, &mut self.stats, cell, stamp_s);
+    }
+
+    #[inline]
+    fn apply_free_to_hit_cell(
+        config: &LtMotionLayerConfig,
+        stats: &mut LtMotionLayerStats,
+        cell: &mut Cell,
+        stamp_s: f64,
+    ) {
+        let had_obstacle = is_obstacle(cell.state);
+        if !same_frame(cell.last_free_s, stamp_s) {
+            cell.free_frames = (cell.free_frames + 1).min(1_000_000);
+            cell.had_free_obs = true;
+        }
+        cell.last_free_s = stamp_s;
+        if cell.hits <= 0 {
+            cell.state = CellState::Free;
+            return;
+        }
+        if same_frame(cell.last_hit_s, stamp_s) {
+            return;
+        }
+        let required_free = if cell.state == CellState::Static {
+            config.static_free_min_frames
+        } else {
+            config.free_min_frames
+        };
+        if cell.free_frames >= required_free && cell.last_free_s >= cell.last_hit_s {
+            cell.state = CellState::Cleared;
+            if had_obstacle {
+                stats.ray_cleared_cells += 1;
+            }
+        }
+    }
+
+    fn has_neighbor_hit(&self, key: VoxelKey) -> bool {
+        let stamp_s = self.current_stamp_s;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if self
+                        .hit_cells
+                        .find(VoxelKey {
+                            x: key.x + dx,
+                            y: key.y + dy,
+                            z: key.z + dz,
+                        })
+                        .is_some_and(|c| same_frame(c.last_hit_s, stamp_s))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn update(&mut self, xyzh: &[f32], stamp_s: f64) {
+        let count = xyzh.len() / 4;
+        self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
+        self.current_hit_packed.clear();
+        self.current_hit_overflow.clear();
+        self.current_dynamic_keys.clear();
+        self.current_stamp_s = stamp_s;
+        self.ingest_hits(xyzh, count, None, stamp_s);
+        self.prune(stamp_s);
+    }
+
+    fn ingest_hits(
+        &mut self,
+        xyzh: &[f32],
+        count: usize,
+        dynamic_heights: Option<&[f32]>,
+        stamp_s: f64,
+    ) {
+        let est_new = (count / 4).min(4096);
+        if self.hit_cells.slots.is_empty()
+            || (self.hit_cells.entries.len() + est_new) * 10 >= self.hit_cells.slots.len() * 6
+        {
+            self.hit_cells
+                .reserve(self.hit_cells.entries.len() + est_new);
+        }
+        let inv_voxel = self.inv_voxel_size;
+        // 6 KB L1-resident direct-mapped cache + 1-register run-length check coalesce
+        // repeated points hitting recent voxels without probing the main hash table.
+        const CACHE_SIZE: usize = 512;
+        const CACHE_MASK: usize = CACHE_SIZE - 1;
+        let mut cache_keys = [u64::MAX; CACHE_SIZE];
+        let mut cache_idx = [0u32; CACHE_SIZE];
+        let mut prev_packed = u64::MAX;
+        let mut prev_idx = 0usize;
+
+        for i in 0..count {
+            let base = i * 4;
+            let x = xyzh[base];
+            let y = xyzh[base + 1];
+            let z = xyzh[base + 2];
+            let height = xyzh[base + 3];
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !height.is_finite() {
+                continue;
+            }
+            let key = make_key_for_inv(x, y, z, inv_voxel);
+            let dyn_h = dynamic_heights
+                .and_then(|dh| dh.get(i).copied())
+                .unwrap_or(height);
+            if can_pack_key(key) {
+                let packed = pack_key(key);
+                if packed == prev_packed {
+                    let cell = &mut self.hit_cells.entries[prev_idx].value;
+                    if height > cell.height {
+                        cell.x = x;
+                        cell.y = y;
+                        cell.z = z;
+                        cell.height = height;
+                    }
+                    cell.dynamic_height = dyn_h;
+                    cell.hits = (cell.hits + 1).min(1_000_000);
+                    continue;
+                }
+                let slot = ((packed ^ (packed >> 19) ^ (packed >> 38)) as usize) & CACHE_MASK;
+                if cache_keys[slot] == packed {
+                    let eidx = cache_idx[slot] as usize;
+                    let cell = &mut self.hit_cells.entries[eidx].value;
+                    if height > cell.height {
+                        cell.x = x;
+                        cell.y = y;
+                        cell.z = z;
+                        cell.height = height;
+                    }
+                    cell.dynamic_height = dyn_h;
+                    cell.hits = (cell.hits + 1).min(1_000_000);
+                    prev_packed = packed;
+                    prev_idx = eidx;
+                    continue;
+                }
+                let entry_idx = self.mark_hit_packed(key, packed, x, y, z, height, dyn_h, stamp_s);
+                cache_keys[slot] = packed;
+                cache_idx[slot] = entry_idx as u32;
+                prev_packed = packed;
+                prev_idx = entry_idx;
+            } else {
+                self.mark_hit_overflow(key, x, y, z, height, dyn_h, stamp_s);
+            }
+        }
+    }
+
+    pub fn update_from_scan(
+        &mut self,
+        origin: LtSensorOrigin,
+        xyzh: &[f32],
+        stamp_s: f64,
+        dynamic_heights: Option<&[f32]>,
+    ) {
+        if origin.valid != 0 && origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite()
+        {
+            self.last_sensor_origin = origin;
+        }
+        let count = xyzh.len() / 4;
+        self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
+        self.current_hit_packed.clear();
+        self.current_hit_overflow.clear();
+        self.current_dynamic_keys.clear();
+        self.current_stamp_s = stamp_s;
+        if count == 0 {
+            self.prune(stamp_s);
+            return;
+        }
+
+        self.ingest_hits(xyzh, count, dynamic_heights, stamp_s);
+
+        let ray_stride = if count > self.config.max_clearing_rays {
+            ((count as f64) / (self.config.max_clearing_rays as f64)).ceil() as usize
+        } else {
+            1
+        };
+        let run_clearing = self.config.ray_clearing_enabled != 0
+            && origin.valid != 0
+            && (self.last_ray_clearing_s < 0.0
+                || stamp_s - self.last_ray_clearing_s + 1e-6 >= self.config.ray_clearing_interval_s);
+
+        if run_clearing {
+            self.free_keys_scratch.clear();
+            self.ray_scratch.clear();
+            let voxel_size = self.config.voxel_size_m;
+            let inv_voxel = self.inv_voxel_size;
+            let max_range = self.config.ray_clear_max_range_m;
+            let step = (voxel_size * 0.75).max(0.04);
+
+            let mut use_window = max_range > 0.0
+                && origin.x.is_finite()
+                && origin.y.is_finite()
+                && origin.z.is_finite();
+            let mut origin_key = VoxelKey::default();
+            if use_window {
+                origin_key = self.make_key(origin.x as f32, origin.y as f32, origin.z as f32);
+                if origin_key.x.abs() > SAFE_WINDOW_COORD_LIMIT
+                    || origin_key.y.abs() > SAFE_WINDOW_COORD_LIMIT
+                    || origin_key.z.abs() > SAFE_WINDOW_COORD_LIMIT
+                {
+                    use_window = false;
+                }
+            }
+
+            let cap_xy = ((max_range * inv_voxel).ceil() + 2.0)
+                .min(MAX_RAY_WINDOW_HALF_XY as f64) as i32;
+            let cap_z = cap_xy.min(MAX_RAY_WINDOW_HALF_Z);
+            let min_allowed_x = origin_key.x - cap_xy;
+            let max_allowed_x = origin_key.x + cap_xy;
+            let min_allowed_y = origin_key.y - cap_xy;
+            let max_allowed_y = origin_key.y + cap_xy;
+            let min_allowed_z = origin_key.z - cap_z;
+            let max_allowed_z = origin_key.z + cap_z;
+            let mut min_rx = origin_key.x;
+            let mut max_rx = origin_key.x;
+            let mut min_ry = origin_key.y;
+            let mut max_ry = origin_key.y;
+            let mut min_rz = origin_key.z;
+            let mut max_rz = origin_key.z;
+
+            // Single scan over clearing rays: validate, normalize once, and cache unit directions.
+            let mut i = 0usize;
+            while i < count {
+                let base = i * 4;
+                let ex = xyzh[base];
+                let ey = xyzh[base + 1];
+                let ez = xyzh[base + 2];
+                let eh = xyzh[base + 3];
+                i += ray_stride;
+                if !ex.is_finite() || !ey.is_finite() || !ez.is_finite() || !eh.is_finite() {
+                    continue;
+                }
+                self.stats.raycast_rays += 1;
+                if max_range <= 0.0 {
+                    continue;
+                }
+                let dx = (ex as f64) - origin.x;
+                let dy = (ey as f64) - origin.y;
+                let dz = (ez as f64) - origin.z;
+                let range = (dx * dx + dy * dy + dz * dz).sqrt();
+                if !range.is_finite() || range <= voxel_size {
+                    continue;
+                }
+                let clear_range = max_range.min(range - voxel_size);
+                if clear_range <= 0.0 {
+                    continue;
+                }
+                let inv_range = 1.0 / range;
+                let ux = dx * inv_range;
+                let uy = dy * inv_range;
+                let uz = dz * inv_range;
+                if use_window {
+                    let fk_x = fast_floor_i32((origin.x + ux * clear_range) * inv_voxel);
+                    let fk_y = fast_floor_i32((origin.y + uy * clear_range) * inv_voxel);
+                    let fk_z = fast_floor_i32((origin.z + uz * clear_range) * inv_voxel);
+                    min_rx = min_rx.min(fk_x.clamp(min_allowed_x, max_allowed_x));
+                    max_rx = max_rx.max(fk_x.clamp(min_allowed_x, max_allowed_x));
+                    min_ry = min_ry.min(fk_y.clamp(min_allowed_y, max_allowed_y));
+                    max_ry = max_ry.max(fk_y.clamp(min_allowed_y, max_allowed_y));
+                    min_rz = min_rz.min(fk_z.clamp(min_allowed_z, max_allowed_z));
+                    max_rz = max_rz.max(fk_z.clamp(min_allowed_z, max_allowed_z));
+                }
+                self.ray_scratch.push([ux, uy, uz, clear_range]);
+            }
+
+            if use_window {
+                self.free_cells.prepare_ring(origin_key, cap_xy, cap_z);
+                let win_x0 = (min_rx - 1).max(min_allowed_x);
+                let win_x1 = (max_rx + 1).min(max_allowed_x);
+                let win_y0 = (min_ry - 1).max(min_allowed_y);
+                let win_y1 = (max_ry + 1).min(max_allowed_y);
+                let win_z0 = (min_rz - 1).max(min_allowed_z);
+                let win_z1 = (max_rz + 1).min(max_allowed_z);
+
+                self.hit_dilated_grid
+                    .reset(win_x0, win_x1, win_y0, win_y1, win_z0, win_z1);
+                self.free_seen_grid
+                    .reset(win_x0, win_x1, win_y0, win_y1, win_z0, win_z1);
+
+                let row_words = self.hit_dilated_grid.row_words;
+                let sy_u = self.hit_dilated_grid.sy as usize;
+                let sz_u = self.hit_dilated_grid.sz as usize;
+                let plane_words = row_words * sy_u;
+                let total_words = plane_words * sz_u;
+                if self.hit_raw_words.len() < total_words {
+                    self.hit_raw_words.resize(total_words, 0);
+                }
+                let raw_words = &mut self.hit_raw_words[..total_words];
+                raw_words.fill(0);
+                if self.hit_tmp_plane.len() < plane_words {
+                    self.hit_tmp_plane.resize(plane_words, 0);
+                }
+                let mut z_has_raw = [0u64; 2];
+                debug_assert!(sz_u <= 128);
+
+                let stamp_halo = |words: &mut [u64], hk: VoxelKey| {
+                    let dx0 = (win_x0 as i64).max((hk.x as i64) - 1);
+                    let dx1 = (win_x1 as i64).min((hk.x as i64) + 1);
+                    if dx0 > dx1 {
+                        return;
+                    }
+                    let dy0 = (win_y0 as i64).max((hk.y as i64) - 1);
+                    let dy1 = (win_y1 as i64).min((hk.y as i64) + 1);
+                    if dy0 > dy1 {
+                        return;
+                    }
+                    let dz0 = (win_z0 as i64).max((hk.z as i64) - 1);
+                    let dz1 = (win_z1 as i64).min((hk.z as i64) + 1);
+                    if dz0 > dz1 {
+                        return;
+                    }
+                    let bx0 = (dx0 - (win_x0 as i64)) as usize;
+                    let x_cnt = (dx1 - dx0 + 1) as u32;
+                    let wx = bx0 >> 6;
+                    let bo = (bx0 & 63) as u32;
+                    let mask = (1u64 << x_cnt) - 1;
+                    let m0 = mask << bo;
+                    let m1 = if bo + x_cnt > 64 { mask >> (64 - bo) } else { 0 };
+                    for z in (dz0 as i32)..=(dz1 as i32) {
+                        let z_w = ((z - win_z0) as usize) * plane_words + wx;
+                        for y in (dy0 as i32)..=(dy1 as i32) {
+                            let w = z_w + ((y - win_y0) as usize) * row_words;
+                            words[w] |= m0;
+                            if m1 != 0 {
+                                words[w + 1] |= m1;
+                            }
+                        }
+                    }
+                };
+
+                let dilated_words = self.hit_dilated_grid.words.as_mut_slice();
+                let sx_u64 = self.hit_dilated_grid.sx as u64;
+                let sy_u64 = sy_u as u64;
+                let sz_u64 = sz_u as u64;
+                for &packed in &self.current_hit_packed {
+                    let hk = unpack_key(packed);
+                    let lx = (hk.x as i64 - win_x0 as i64) as u64;
+                    let ly = (hk.y as i64 - win_y0 as i64) as u64;
+                    let lz = (hk.z as i64 - win_z0 as i64) as u64;
+                    if lx < sx_u64 && ly < sy_u64 && lz < sz_u64 {
+                        let lxu = lx as usize;
+                        let lzu = lz as usize;
+                        raw_words[lzu * plane_words + (ly as usize) * row_words + (lxu >> 6)] |=
+                            1u64 << (lxu & 63);
+                        z_has_raw[lzu >> 6] |= 1u64 << (lzu & 63);
+                    } else {
+                        stamp_halo(dilated_words, hk);
+                    }
+                }
+                for &hk in &self.current_hit_overflow {
+                    let lx = (hk.x as i64 - win_x0 as i64) as u64;
+                    let ly = (hk.y as i64 - win_y0 as i64) as u64;
+                    let lz = (hk.z as i64 - win_z0 as i64) as u64;
+                    if lx < sx_u64 && ly < sy_u64 && lz < sz_u64 {
+                        let lxu = lx as usize;
+                        let lzu = lz as usize;
+                        raw_words[lzu * plane_words + (ly as usize) * row_words + (lxu >> 6)] |=
+                            1u64 << (lxu & 63);
+                        z_has_raw[lzu >> 6] |= 1u64 << (lzu & 63);
+                    } else {
+                        stamp_halo(dilated_words, hk);
+                    }
+                }
+
+                // Word-level SWAR 3x3x3 dilation over non-empty Z slices (~9x fewer RMWs).
+                let tmp_plane = &mut self.hit_tmp_plane[..plane_words];
+                for z_wi in 0..2 {
+                    let mut zm = z_has_raw[z_wi];
+                    while zm != 0 {
+                        let lz = (z_wi << 6) + zm.trailing_zeros() as usize;
+                        zm &= zm - 1;
+                        let src_slice = &raw_words[lz * plane_words..(lz + 1) * plane_words];
+                        if row_words == 2 {
+                            for ly in 0..sy_u {
+                                let r = ly * 2;
+                                let a0 = src_slice[r];
+                                let a1 = src_slice[r + 1];
+                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (a1 << 63);
+                                tmp_plane[r + 1] = a1 | (a1 << 1) | (a0 >> 63) | (a1 >> 1);
+                            }
+                        } else if row_words == 1 {
+                            for ly in 0..sy_u {
+                                let a0 = src_slice[ly];
+                                tmp_plane[ly] = a0 | (a0 << 1) | (a0 >> 1);
+                            }
+                        } else {
+                            for ly in 0..sy_u {
+                                let r = ly * row_words;
+                                let a0 = src_slice[r];
+                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (src_slice[r + 1] << 63);
+                                for k in 1..row_words - 1 {
+                                    let a = src_slice[r + k];
+                                    tmp_plane[r + k] = a
+                                        | (a << 1)
+                                        | (src_slice[r + k - 1] >> 63)
+                                        | (a >> 1)
+                                        | (src_slice[r + k + 1] << 63);
+                                }
+                                let last = row_words - 1;
+                                let a = src_slice[r + last];
+                                tmp_plane[r + last] =
+                                    a | (a << 1) | (src_slice[r + last - 1] >> 63) | (a >> 1);
+                            }
+                        }
+                        let nz0 = lz.saturating_sub(1);
+                        let nz1 = (lz + 1).min(sz_u - 1);
+                        for ly in 0..sy_u {
+                            let r = ly * row_words;
+                            for k in 0..row_words {
+                                let mut v = tmp_plane[r + k];
+                                if ly > 0 {
+                                    v |= tmp_plane[r - row_words + k];
+                                }
+                                if ly + 1 < sy_u {
+                                    v |= tmp_plane[r + row_words + k];
+                                }
+                                if v != 0 {
+                                    for nz in nz0..=nz1 {
+                                        dilated_words[nz * plane_words + r + k] |= v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 1: division-free 32.32 fixed-point ray marching into L1/L2-hot free_seen_grid.
+            // Pre-checking segment endpoints against window bounds eliminates floor(),
+            // contains(), and prev-voxel dedup branches on 99.9% of rays.
+            const Q32_SCALE: f64 = 4_294_967_296.0;
+            let orig_vx = origin.x * inv_voxel;
+            let orig_vy = origin.y * inv_voxel;
+            let orig_vz = origin.z * inv_voxel;
+            let step_vox = step * inv_voxel;
+            let inv_step = 1.0 / step;
+            let ray_count = self.ray_scratch.len();
+            let win_x0_f = self.free_seen_grid.x0 as f64;
+            let win_y0_f = self.free_seen_grid.y0 as f64;
+            let win_z0_f = self.free_seen_grid.z0 as f64;
+            let win_sx_lim = (self.free_seen_grid.sx as f64) - 1e-4;
+            let win_sy_lim = (self.free_seen_grid.sy as f64) - 1e-4;
+            let win_sz_lim = (self.free_seen_grid.sz as f64) - 1e-4;
+            let stride_y = self.free_seen_grid.stride_y;
+            let stride_z = self.free_seen_grid.stride_z;
+            let sz_grid = self.free_seen_grid.sz.max(0) as usize;
+            let mut free_z_dirty = [0u64; 2];
+
+            for ri in 0..ray_count {
+                let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
+                let dfx = ux * step_vox;
+                let dfy = uy * step_vox;
+                let dfz = uz * step_vox;
+                if use_window {
+                    let sx0 = (orig_vx + ux) - win_x0_f;
+                    let sy0 = (orig_vy + uy) - win_y0_f;
+                    let sz0 = (orig_vz + uz) - win_z0_f;
+                    let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                    while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
+                        n_steps -= 1;
+                    }
+                    while voxel_size + (n_steps as f64) * step < clear_range {
+                        n_steps += 1;
+                    }
+                    if n_steps == 0 {
+                        continue;
+                    }
+                    let last_f = (n_steps - 1) as f64;
+                    let ex = sx0 + last_f * dfx;
+                    let ey = sy0 + last_f * dfy;
+                    let ez = sz0 + last_f * dfz;
+                    if sx0 >= 1e-6
+                        && sx0 < win_sx_lim
+                        && sy0 >= 1e-6
+                        && sy0 < win_sy_lim
+                        && sz0 >= 1e-6
+                        && sz0 < win_sz_lim
+                        && ex >= 1e-6
+                        && ex < win_sx_lim
+                        && ey >= 1e-6
+                        && ey < win_sy_lim
+                        && ez >= 1e-6
+                        && ez < win_sz_lim
+                    {
+                        let words = self.free_seen_grid.words.as_mut_slice();
+                        let mut fx_q = (sx0 * Q32_SCALE) as i64;
+                        let mut fy_q = (sy0 * Q32_SCALE) as i64;
+                        let mut fz_q = (sz0 * Q32_SCALE) as i64;
+                        let dfx_q = fast_round_i64(dfx * Q32_SCALE);
+                        let dfy_q = fast_round_i64(dfy * Q32_SCALE);
+                        let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                        for _ in 0..n_steps {
+                            let bit = ((fz_q >> 32) as usize) * stride_z
+                                + ((fy_q >> 32) as usize) * stride_y
+                                + ((fx_q >> 32) as usize);
+                            words[bit >> 6] |= 1u64 << (bit & 63);
+                            fx_q += dfx_q;
+                            fy_q += dfy_q;
+                            fz_q += dfz_q;
+                        }
+                        if sz_grid > 0 {
+                            let za = (sz0 as usize).min(sz_grid - 1);
+                            let zb = (ez as usize).min(sz_grid - 1);
+                            let klo = za.min(zb).saturating_sub(1);
+                            let khi = (za.max(zb) + 1).min(sz_grid - 1);
+                            for kz in klo..=khi {
+                                free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let mut fx = orig_vx + ux;
+                let mut fy = orig_vy + uy;
+                let mut fz = orig_vz + uz;
+                let mut prev_kx = i32::MIN;
+                let mut prev_ky = i32::MIN;
+                let mut prev_kz = i32::MIN;
+                let mut r = voxel_size;
+                while r < clear_range {
+                    let kx = fast_floor_i32(fx);
+                    let ky = fast_floor_i32(fy);
+                    let kz = fast_floor_i32(fz);
+                    fx += dfx;
+                    fy += dfy;
+                    fz += dfz;
+                    r += step;
+                    if kx == prev_kx && ky == prev_ky && kz == prev_kz {
+                        continue;
+                    }
+                    prev_kx = kx;
+                    prev_ky = ky;
+                    prev_kz = kz;
+                    if use_window && self.free_seen_grid.contains(kx, ky, kz) {
+                        let bit = self.free_seen_grid.bit_index(kx, ky, kz);
+                        self.free_seen_grid.set(bit);
+                        let rel_z = (kz - self.free_seen_grid.z0) as usize;
+                        free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
+                    } else {
+                        self.free_keys_scratch.push(VoxelKey {
+                            x: kx,
+                            y: ky,
+                            z: kz,
+                        });
+                    }
+                }
+            }
+
+            // Phase 2: first update retained prior-frame hit_cells in-place (zero hash probes)
+            // and mask them out of hit_dilated_grid, then sweep pure free words straight into
+            // the 3D free ring.
+            if use_window {
+                let config = &self.config;
+                let stats = &mut self.stats;
+                let seen_grid = &self.free_seen_grid;
+                let dilated_grid = &mut self.hit_dilated_grid;
+                for entry in &mut self.hit_cells.entries {
+                    if same_frame(entry.value.last_hit_s, stamp_s) {
+                        continue;
+                    }
+                    let hk = unpack_key(entry.packed);
+                    if seen_grid.contains(hk.x, hk.y, hk.z) {
+                        let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                        let wi = bit >> 6;
+                        let mask = 1u64 << (bit & 63);
+                        if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
+                            Self::apply_free_to_hit_cell(config, stats, &mut entry.value, stamp_s);
+                            dilated_grid.words[wi] |= mask;
+                        }
+                    }
+                }
+
+                let row_words = self.free_seen_grid.row_words;
+                let sy_u = self.free_seen_grid.sy as usize;
+                let sz_u = self.free_seen_grid.sz as usize;
+                let x0 = self.free_seen_grid.x0;
+                let y0 = self.free_seen_grid.y0;
+                let z0 = self.free_seen_grid.z0;
+                let stamp_id = self.free_cells.begin_frame_stamp(stamp_s);
+                let plane_w = sy_u * row_words;
+                let mut wi = 0usize;
+                for kz in 0..sz_u {
+                    if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                        wi += plane_w;
+                        continue;
+                    }
+                    let gz = z0 + kz as i32;
+                    for ky in 0..sy_u {
+                        let gy = y0 + ky as i32;
+                        for wx in 0..row_words {
+                            let w_seen = self.free_seen_grid.words[wi];
+                            if w_seen != 0 {
+                                self.stats.raycast_voxels += w_seen.count_ones() as usize;
+                                let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
+                                if w_pure != 0 {
+                                    let gx_base = x0 + ((wx << 6) as i32);
+                                    self.free_cells.mark_free_row_word(
+                                        gx_base, gy, gz, w_pure, stamp_id, stamp_s,
+                                    );
+                                }
+                            }
+                            wi += 1;
+                        }
+                    }
+                }
+            }
+
+            if !self.free_keys_scratch.is_empty() {
+                self.free_keys_scratch.sort_unstable_by(|a, b| {
+                    a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y)).then_with(|| a.z.cmp(&b.z))
+                });
+                self.free_keys_scratch.dedup();
+                let n_free = self.free_keys_scratch.len();
+                self.stats.raycast_voxels += n_free;
+                for idx in 0..n_free {
+                    let key = self.free_keys_scratch[idx];
+                    if !self.has_neighbor_hit(key) {
+                        self.mark_free(key, stamp_s);
+                    }
+                }
+            }
+            self.last_ray_clearing_s = stamp_s;
+        }
+
+        self.prune(stamp_s);
+    }
+
+    pub fn prune(&mut self, now_s: f64) {
+        if self.last_prune_s >= 0.0
+            && now_s >= self.last_prune_s
+            && now_s - self.last_prune_s < PRUNE_INTERVAL_S
+        {
+            return;
+        }
+        self.last_prune_s = now_s;
+        self.stats.prune_passes += 1;
+        if self.config.decay_s <= 0.0 {
+            self.refresh_stats();
+            return;
+        }
+        let decay_s = self.config.decay_s;
+        self.free_cells.prune(now_s, decay_s);
+        let mut s = LtMotionLayerStats {
+            raycast_rays: self.stats.raycast_rays,
+            raycast_voxels: self.stats.raycast_voxels,
+            ray_cleared_cells: self.stats.ray_cleared_cells,
+            prune_passes: self.stats.prune_passes,
+            free_cells: self.free_cells.size(),
+            dynamic_cells: self.current_dynamic_keys.size(),
+            ..LtMotionLayerStats::default()
+        };
+        self.hit_cells.erase_if_and_visit(
+            |cell| {
+                let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
+                    cell.last_free_s
+                } else {
+                    cell.last_hit_s
+                };
+                age_source >= 0.0 && now_s - age_source > decay_s
+            },
+            |cell| match cell.state {
+                CellState::Free => s.free_cells += 1,
+                CellState::Occupied => {
+                    s.occupied_cells += 1;
+                    s.obstacle_cells += 1;
+                }
+                CellState::Static => {
+                    s.static_cells += 1;
+                    s.obstacle_cells += 1;
+                }
+                CellState::Cleared => s.cleared_cells += 1,
+                CellState::Unknown => s.unknown_cells += 1,
+            },
+        );
+        s.cells = self.hit_cells.size() + self.free_cells.size();
+        self.stats = s;
+    }
+
+    pub fn query(&self, x: f32, y: f32, z: f32, now_s: f64) -> LtMotionCellQuery {
+        let key = self.make_key(x, y, z);
+        if let Some(cell) = self.hit_cells.find(key) {
+            if self.is_stale(cell, now_s) {
+                return LtMotionCellQuery::default();
+            }
+            return LtMotionCellQuery {
+                state: cell.state as i32,
+                x: cell.x,
+                y: cell.y,
+                z: cell.z,
+                height: cell.height,
+                hits: cell.hits,
+                hit_frames: cell.hit_frames,
+                free_frames: cell.free_frames,
+                last_hit_s: cell.last_hit_s,
+                last_free_s: cell.last_free_s,
+            };
+        }
+        if let Some(free_cell) = self.free_cells.find(key) {
+            if self.config.decay_s > 0.0
+                && free_cell.last_free_s >= 0.0
+                && now_s - free_cell.last_free_s > self.config.decay_s
+            {
+                return LtMotionCellQuery::default();
+            }
+            let voxel = self.config.voxel_size_m as f32;
+            return LtMotionCellQuery {
+                state: CellState::Free as i32,
+                x: ((key.x as f32) + 0.5) * voxel,
+                y: ((key.y as f32) + 0.5) * voxel,
+                z: ((key.z as f32) + 0.5) * voxel,
+                height: 0.0,
+                hits: 0,
+                hit_frames: 0,
+                free_frames: free_cell.free_frames,
+                last_hit_s: -1.0,
+                last_free_s: free_cell.last_free_s,
+            };
+        }
+        LtMotionCellQuery::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.hit_cells.clear();
+        self.free_cells.clear();
+        self.output_cells_scratch.clear();
+        self.reduced_cells_scratch.clear();
+        self.ranked_scratch.clear();
+        self.current_hit_packed.clear();
+        self.current_hit_overflow.clear();
+        self.ray_scratch.clear();
+        self.hit_dilated_grid.clear();
+        self.hit_raw_words.clear();
+        self.hit_tmp_plane.clear();
+        self.free_seen_grid.clear();
+        self.free_keys_scratch.clear();
+        self.current_dynamic_keys.clear();
+        self.candidate_nodes_scratch.clear();
+        self.candidate_index_scratch.clear();
+        self.candidate_grid.clear();
+        self.col_z_mask.clear();
+        self.col_head.clear();
+        self.col_touched.clear();
+        self.seg_queue_scratch.clear();
+        self.cluster_queue_scratch.clear();
+        self.cluster_members_scratch.clear();
+        self.cluster_tracks.clear();
+        self.last_dynamic_clusters.clear();
+        self.last_observed_clusters.clear();
+        self.last_points_scratch.clear();
+        self.last_clusters_scratch.clear();
+        self.last_observed_scratch.clear();
+        self.last_volumes_scratch.clear();
+        self.last_ray_clearing_s = -1.0;
+        self.last_prune_s = -1.0;
+        self.current_stamp_s = -1.0;
+        self.current_stamp_repeated = false;
+        self.last_cluster_update_s = -1.0;
+        self.next_cluster_id = 1;
+        self.last_sensor_origin = LtSensorOrigin::default();
+        self.stats = LtMotionLayerStats::default();
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.stats.obstacle_cells
+    }
+
+    #[inline]
+    pub fn stats(&self) -> LtMotionLayerStats {
+        self.stats
+    }
+
+    #[inline]
+    pub fn dynamic_clusters(&self) -> &[LtDynamicCluster] {
+        &self.last_clusters_scratch
+    }
+
+    /// Confirmed dynamic clusters actively matched on the latest scan
+    /// (excludes unmatched/coasted TTL tracks so static map clearing never carves walls).
+    #[inline]
+    pub fn observed_dynamic_clusters(&self) -> &[LtDynamicCluster] {
+        &self.last_observed_scratch
+    }
+
+    #[inline]
+    pub fn predicted_volumes(&self) -> &[LtPredictedVolume] {
+        &self.last_volumes_scratch
+    }
+
+    fn refresh_stats(&mut self) {
+        let raycast_rays = self.stats.raycast_rays;
+        let raycast_voxels = self.stats.raycast_voxels;
+        let ray_cleared_cells = self.stats.ray_cleared_cells;
+        let prune_passes = self.stats.prune_passes;
+        let mut s = LtMotionLayerStats {
+            raycast_rays,
+            raycast_voxels,
+            ray_cleared_cells,
+            prune_passes,
+            free_cells: self.free_cells.size(),
+            cells: self.hit_cells.size() + self.free_cells.size(),
+            dynamic_cells: self.current_dynamic_keys.size(),
+            ..LtMotionLayerStats::default()
+        };
+        let mut tally = |cell: &Cell| match cell.state {
+            CellState::Free => s.free_cells += 1,
+            CellState::Occupied => {
+                s.occupied_cells += 1;
+                s.obstacle_cells += 1;
+            }
+            CellState::Static => {
+                s.static_cells += 1;
+                s.obstacle_cells += 1;
+            }
+            CellState::Cleared => s.cleared_cells += 1,
+            CellState::Unknown => s.unknown_cells += 1,
+        };
+        for entry in &self.hit_cells.entries {
+            tally(&entry.value);
+        }
+        for cell in self.hit_cells.overflow.values() {
+            tally(cell);
+        }
+        self.stats = s;
+    }
+}
+

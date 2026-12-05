@@ -1,0 +1,521 @@
+use super::*;
+use std::time::Instant;
+
+#[test]
+fn dynamic_cluster_confirmation_and_prediction_roundtrip() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.10;
+    cfg.decay_s = 10.0;
+    cfg.inflation_radius_m = 0.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.ray_clearing_interval_s = 0.0;
+    cfg.max_clearing_rays = 100;
+    cfg.min_hits = 1;
+    cfg.static_min_frames = 10;
+    cfg.free_min_frames = 1;
+    cfg.static_free_min_frames = 3;
+    cfg.dynamic_min_cells = 3;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.2;
+    cfg.dynamic_max_speed_mps = 2.0;
+
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        valid: 1,
+    };
+    let mut free_rays = Vec::new();
+    for &tx in &[1.0_f32, 1.1, 1.2, 1.3] {
+        for i in 0..4 {
+            let ty = 0.10 * (i as f32);
+            free_rays.extend_from_slice(&[3.0, ty * 3.0 / tx, 0.0, 0.4]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    let make_cluster = |x: f32| -> [f32; 16] {
+        [
+            x, 0.00, 0.0, 0.4, x, 0.10, 0.0, 0.4, x, 0.20, 0.0, 0.4, x, 0.30, 0.0, 0.4,
+        ]
+    };
+    layer.update_from_scan(origin, &make_cluster(1.0), 1.0, None);
+    assert_eq!(layer.prepare_dynamic_clusters(8, 1.0), 0);
+    layer.update_from_scan(origin, &make_cluster(1.1), 1.1, None);
+    assert_eq!(layer.prepare_dynamic_clusters(8, 1.1), 0);
+    layer.update_from_scan(origin, &make_cluster(1.2), 1.2, None);
+    assert_eq!(layer.prepare_dynamic_clusters(8, 1.2), 1);
+    assert!(layer.last_clusters_scratch[0].vx > 0.5);
+    assert_eq!(layer.prepare_predicted_volumes(1.2), 1);
+    assert_eq!(layer.prepare_snapshot_predicted_dynamic(7, 1.2), 7);
+}
+
+// Confirmed dynamic actor making a sudden 90 deg juke stays tracked and snaps velocity immediately.
+#[test]
+fn sharp_juke_keeps_track_confirmed() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.4, valid: 1 };
+    let mut free_rays = Vec::new();
+    for iy in -12..=12 {
+        let y = iy as f32 * 0.08;
+        for iz in 2..=6 {
+            free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                pts.extend_from_slice(&[cx + dx, cy + dy, 0.32, 0.32]);
+            }
+        }
+        pts
+    };
+    // Move -X for 3 frames to confirm track.
+    for (k, x) in [2.4_f32, 2.3, 2.2].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_box(*x, 0.0), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(layer.dynamic_clusters().len(), 1, "should confirm before juke");
+
+    // Sudden 90 deg juke along -Y: must NOT drop track for 0.4 s and must snap vy < -0.5.
+    for (k, y) in [-0.10_f32, -0.20, -0.30, -0.40].iter().enumerate() {
+        let t = 1.3 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_box(2.2, *y), t, None);
+        let n = layer.prepare_dynamic_clusters(8, t);
+        assert_eq!(n, 1, "90 deg juke dropped confirmed track at step {k}");
+        let c = layer.dynamic_clusters()[0];
+        assert!(
+            c.vy < -0.5 && c.vx.abs() < 0.25,
+            "velocity should snap to -Y at step {k}: vx={:.2} vy={:.2}",
+            c.vx,
+            c.vy
+        );
+        assert_eq!(layer.prepare_predicted_volumes(t), 1);
+    }
+}
+
+#[test]
+fn bench_20k_lidar_scan_pipeline() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.inflation_radius_m = 0.12;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.5,
+        valid: 1,
+    };
+    let count = 20_000usize;
+    let mut points = Vec::with_capacity(count * 4);
+    for i in 0..count {
+        let x = ((i % 160) as f32) * 0.08 - 6.4;
+        let y = (((i / 160) % 160) as f32) * 0.08 - 6.4;
+        let z = ((i / 25600) as f32) * 0.12 + 0.2;
+        points.extend_from_slice(&[x, y, z, z]);
+    }
+    // Warmup 2 frames
+    for f in 0..2 {
+        let s = 1.0 + (f as f64) * 0.1;
+        layer.update_from_scan(origin, &points, s, None);
+        let _ = layer.prepare_dynamic_clusters(32, s);
+        let _ = layer.prepare_snapshot(20_000, s);
+        let _ = layer.prepare_snapshot_predicted_dynamic(MAX_DYNAMIC_PREDICTION_POINTS, s);
+        let _ = layer.prepare_predicted_volumes(s);
+    }
+    let frames = 20usize;
+    let t0 = Instant::now();
+    for f in 0..frames {
+        let s = 10.0 + (f as f64) * 0.1;
+        layer.update_from_scan(origin, &points, s, None);
+        let _ = layer.prepare_dynamic_clusters(32, s);
+        let _ = layer.prepare_snapshot(20_000, s);
+        let _ = layer.prepare_snapshot_predicted_dynamic(MAX_DYNAMIC_PREDICTION_POINTS, s);
+        let _ = layer.prepare_predicted_volumes(s);
+    }
+    let ms_per_frame = t0.elapsed().as_secs_f64() * 1e3 / (frames as f64);
+    println!(
+        "[motion_layer bench] 20k LiDAR frame full pipeline: {ms_per_frame:.3} ms/frame \
+         (cells={}, obstacles={}, rays={})",
+        layer.stats().cells,
+        layer.stats().obstacle_cells,
+        layer.stats().raycast_rays
+    );
+    assert!(layer.size() > 0);
+}
+
+#[test]
+fn bench_20k_mid360_motion_layer() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 2048;
+    let mut layer = MotionLayer::new(cfg);
+
+    let make_scan = |rx: f64, ped_x: f64| -> Vec<f32> {
+        let mut cloud = Vec::with_capacity(20_000 * 4);
+        let push = |c: &mut Vec<f32>, x: f64, y: f64, z: f64| {
+            c.push(x as f32);
+            c.push(y as f32);
+            c.push(z as f32);
+            c.push(z.max(0.0) as f32);
+        };
+        for i in 0..10_000 {
+            let ring = (i / 250) as f64;
+            let az = ((i % 250) as f64) * (std::f64::consts::TAU / 250.0);
+            let r = 0.65 + (ring / 40.0) * 5.2;
+            let wx = rx + r * az.cos();
+            let wy = (r * az.sin()).clamp(-2.35, 2.35);
+            let px = (wx * 40.0).round() * 0.025 + ((i & 1) as f64) * 0.005;
+            let py = (wy * 40.0).round() * 0.025 + (((i >> 1) & 1) as f64) * 0.005;
+            push(&mut cloud, px, py, 0.01);
+        }
+        for i in 0..6_500 {
+            let col = i / 25;
+            let row = i % 25;
+            let side = if col % 2 == 0 { 1.0 } else { -1.0 };
+            let x_slot = ((rx / 0.08).floor() as i32) - 45 + (col / 2) as i32;
+            let wx = x_slot as f64 * 0.08 + ((row & 1) as f64) * 0.01;
+            let wy = side * 2.40 + ((row % 3) as f64) * 0.005;
+            let wz = 0.12 + (row as f64) * 0.065;
+            push(&mut cloud, wx, wy, wz);
+        }
+        for i in 0..2_500 {
+            let az = ((i % 250) as f64) * (std::f64::consts::TAU / 250.0);
+            let r = 6.4 + ((i / 250) as f64) * 0.25;
+            let z = 0.25 + ((i / 250) as f64) * 0.15;
+            push(&mut cloud, rx + r * az.cos(), r * az.sin(), z);
+        }
+        for i in 0..1_000 {
+            let dx = ((i % 10) as f64 - 5.0) * 0.025;
+            let dy = (((i / 10) % 10) as f64 - 5.0) * 0.025;
+            let dz = 0.20 + ((i / 100) as f64) * 0.12;
+            push(&mut cloud, ped_x + dx, 0.35 + dy, dz);
+        }
+        cloud
+    };
+
+    for f in 0..6 {
+        let rx = f as f64 * 0.08;
+        let s = 1.0 + f as f64 * 0.1;
+        let cloud = make_scan(rx, 2.5 + f as f64 * 0.10);
+        let origin = LtSensorOrigin { x: rx, y: 0.0, z: 0.55, valid: 1 };
+        layer.update_from_scan(origin, &cloud, s, None);
+        let _ = layer.prepare_predicted_volumes(s);
+    }
+
+    let frames = 20usize;
+    let mut update_us = 0.0;
+    let mut pred_us = 0.0;
+    for f in 0..frames {
+        let rx = (f + 6) as f64 * 0.08;
+        let s = 2.0 + f as f64 * 0.1;
+        let cloud = make_scan(rx, 3.1 + f as f64 * 0.10);
+        let origin = LtSensorOrigin { x: rx, y: 0.0, z: 0.55, valid: 1 };
+        let t0 = Instant::now();
+        layer.update_from_scan(origin, &cloud, s, None);
+        let t1 = Instant::now();
+        let _ = layer.prepare_predicted_volumes(s);
+        let t2 = Instant::now();
+        update_us += (t1 - t0).as_secs_f64() * 1e6;
+        pred_us += (t2 - t1).as_secs_f64() * 1e6;
+    }
+    let nf = frames as f64;
+    eprintln!(
+        "[motion_layer 20k 2048-rays] update={:.1}us pred_vols={:.1}us total={:.1}us | hit_cells={} (slots={}) free_cells={}",
+        update_us / nf,
+        pred_us / nf,
+        (update_us + pred_us) / nf,
+        layer.hit_cells.size(),
+        layer.hit_cells.slots.len(),
+        layer.free_cells.size(),
+    );
+}
+
+// Asymmetric Z-ring covers up to +3.76 m above sensor with zero HashMap overflow at z = +3.2 m.
+#[test]
+fn asymmetric_z_ring_no_overflow_at_high_z() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.5;
+    cfg.max_clearing_rays = 256;
+    let mut layer = MotionLayer::new(cfg);
+
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.55,
+        valid: 1,
+    };
+    let pts: [f32; 12] = [
+        1.0, 0.0, 3.60, 3.05,
+        1.2, 0.4, 3.60, 3.05,
+        -1.0, -0.4, 3.60, 3.05,
+    ];
+    layer.update_from_scan(origin, &pts, 1.0, None);
+    assert_eq!(
+        layer.free_cells.overflow_len(),
+        0,
+        "upward rays at z=+3.2 m must stay inside asymmetric Z-ring with zero overflow"
+    );
+    let q = layer.query(0.90, 0.0, 3.24, 1.0);
+    assert_eq!(q.state, CellState::Free as i32);
+
+    // Roll upward by +0.50 m and verify asymmetric hysteresis keeps high rays in-ring.
+    let origin_up = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 1.05,
+        valid: 1,
+    };
+    let pts_up: [f32; 4] = [1.0, 0.0, 4.10, 3.05];
+    layer.update_from_scan(origin_up, &pts_up, 1.1, None);
+    assert_eq!(layer.free_cells.overflow_len(), 0);
+}
+
+// FreeVoxelMap oldest_alive advances on prune and decay_s == 0 never wraps u16 stamp IDs.
+#[test]
+fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
+    let mut map = FreeVoxelMap::default();
+    map.prepare_ring(VoxelKey { x: 0, y: 0, z: 0 }, 16, 16);
+    for i in 1..=10 {
+        map.mark_free(VoxelKey { x: i, y: 0, z: 0 }, i as f64);
+    }
+    assert_eq!(map.oldest_alive_id(), 1);
+    map.prune(10.0, 3.5);
+    assert_eq!(map.oldest_alive_id(), 7);
+    assert!(map.find(VoxelKey { x: 1, y: 0, z: 0 }).is_none());
+    assert!(map.find(VoxelKey { x: 8, y: 0, z: 0 }).is_some());
+
+    // Simulate decay_s == 0.0 across >u16::MAX distinct frames: must spill to overflow, never wrap.
+    let mut no_decay = FreeVoxelMap::default();
+    no_decay.prepare_ring(VoxelKey { x: 0, y: 0, z: 0 }, 32, 16);
+    let key_for = |i: usize| VoxelKey {
+        x: (i % 64) as i32 - 32,
+        y: ((i / 64) % 64) as i32 - 32,
+        z: (i / 4096) as i32 - 8,
+    };
+    let total = (u16::MAX as usize) + 65;
+    for i in 0..total {
+        no_decay.mark_free(key_for(i), 1.0 + (i as f64) * 0.01);
+    }
+    assert!(
+        no_decay.overflow_len() >= 65,
+        "saturated stamp table must spill cleanly to overflow instead of wrapping u16"
+    );
+    assert_eq!(no_decay.size(), total);
+    assert!(no_decay.find(key_for(0)).is_some());
+    assert!(no_decay.find(key_for(total - 1)).is_some());
+
+    // Updating an existing ring cell after saturation migrates it cleanly without double-counting.
+    no_decay.mark_free(key_for(0), 10_000.0);
+    assert_eq!(no_decay.size(), total);
+    assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 2);
+}
+
+// Abruptly-stopped actor de-confirms on frame 1; occluded/coasted track leaves observed clusters
+// (preventing static wall carving) while staying in dynamic_clusters for safety prediction.
+#[test]
+fn abrupt_stop_and_coast_leave_observed_clusters() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+    cfg.dynamic_track_ttl_s = 0.60;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.4, valid: 1 };
+    let mut free_rays = Vec::new();
+    for iy in -10..=10 {
+        let y = iy as f32 * 0.08;
+        for iz in 2..=6 {
+            free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+        }
+    }
+    let make_box = |cx: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                pts.extend_from_slice(&[cx + dx, dy, 0.32, 0.32]);
+            }
+        }
+        pts
+    };
+    let setup_confirmed = || -> MotionLayer {
+        let mut layer = MotionLayer::new(cfg);
+        for s in [0.1, 0.2, 0.3] {
+            layer.update_from_scan(origin, &free_rays, s, None);
+        }
+        for (k, x) in [2.4_f32, 2.3, 2.2].iter().enumerate() {
+            let t = 1.0 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_box(*x), t, None);
+            let _ = layer.prepare_dynamic_clusters(8, t);
+        }
+        assert_eq!(layer.dynamic_clusters().len(), 1);
+        assert_eq!(layer.observed_dynamic_clusters().len(), 1);
+        layer
+    };
+
+    // Case 1: abrupt stop at x = 2.2 drops out immediately on frame 1 (no EMA coasting).
+    let mut stop_layer = setup_confirmed();
+    stop_layer.update_from_scan(origin, &make_box(2.2), 1.3, None);
+    assert_eq!(stop_layer.prepare_dynamic_clusters(8, 1.3), 0);
+    assert!(stop_layer.observed_dynamic_clusters().is_empty());
+    assert!(stop_layer.dynamic_clusters().is_empty());
+
+    // Case 2: unmatched/occluded actor coasts in dynamic_clusters but NOT observed_dynamic_clusters.
+    let mut coast_layer = setup_confirmed();
+    let bg_only: [f32; 4] = [3.5, 1.5, 0.4, 0.4];
+    coast_layer.update_from_scan(origin, &bg_only, 1.3, None);
+    assert_eq!(coast_layer.prepare_dynamic_clusters(8, 1.3), 1);
+    assert_eq!(coast_layer.dynamic_clusters().len(), 1);
+    assert!(
+        coast_layer.observed_dynamic_clusters().is_empty(),
+        "coasted unmatched track must not appear in observed_dynamic_clusters"
+    );
+}
+
+// Blind-corner emerging pedestrian (trailing edge pinned at corner, leading edge entering
+// prior-free corridor air) confirms promptly while an uncovered static wall stays rejected.
+#[test]
+fn blind_corner_emergence_confirms_promptly() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.50, valid: 1 };
+    let mut free_rays = Vec::new();
+    for iy in -2..=14 {
+        let y = iy as f32 * 0.08;
+        for iz in 1..=10 {
+            free_rays.extend_from_slice(&[3.5, y, iz as f32 * 0.08, iz as f32 * 0.08]);
+        }
+    }
+    let make_emerging = |y_cols: i32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for iy in 0..=y_cols {
+            let y = iy as f32 * 0.08;
+            for iz in 4..=7 {
+                let z = iz as f32 * 0.08;
+                pts.extend_from_slice(&[2.0, y, z, z]);
+            }
+        }
+        pts
+    };
+
+    let mut layer = MotionLayer::new(cfg);
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    // Trailing edge stays pinned at y = 0.0 while leading edge steps +Y by 0.16 m/frame.
+    for (k, cols) in [2_i32, 4, 6].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_emerging(*cols), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(
+        layer.observed_dynamic_clusters().len(),
+        1,
+        "blind-corner pedestrian must confirm on frame 3 even with pinned trailing edge"
+    );
+    assert!(layer.observed_dynamic_clusters()[0].vy > 0.4);
+
+    // Same growing geometry uncovered from unknown/occluded space (no prior free air) must NOT confirm.
+    let mut static_layer = MotionLayer::new(cfg);
+    for (k, cols) in [2_i32, 4, 6].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        static_layer.update_from_scan(origin, &make_emerging(*cols), t, None);
+        assert_eq!(static_layer.prepare_dynamic_clusters(8, t), 0);
+    }
+}
+
+// FoV-edge phantom at -7 deg without observed trailing free rays is suppressed,
+// while the exact same approaching motion inside normal FoV confirms.
+#[test]
+fn fov_edge_phantom_without_trailing_free_suppressed() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 4.0;
+    cfg.max_clearing_rays = 256;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.55, valid: 1 };
+    let run_case = |z_band: f32| -> usize {
+        let mut layer = MotionLayer::new(cfg);
+        let mut free_rays = Vec::new();
+        // Project rays from origin (0, 0, 0.55) through (2.5, y, z_band) to x = 3.5 so the
+        // voxels at x = 2.4..2.6, z = z_band are pre-observed as known-free prior to motion.
+        let z_far = 0.55_f32 + (3.5 / 2.5) * (z_band - 0.55);
+        for iy in -6..=6 {
+            let y = iy as f32 * 0.08;
+            free_rays.extend_from_slice(&[3.5, y, z_far, 0.35]);
+        }
+        for s in [0.1, 0.2, 0.3] {
+            layer.update_from_scan(origin, &free_rays, s, None);
+        }
+        let make_band = |cx: f32| -> Vec<f32> {
+            let mut pts = Vec::new();
+            for dx in [-0.08_f32, 0.0, 0.08] {
+                for dy in [-0.08_f32, 0.0, 0.08] {
+                    pts.extend_from_slice(&[cx + dx, dy, z_band, 0.35]);
+                }
+            }
+            pts
+        };
+        for (k, x) in [2.6_f32, 2.5, 2.4].iter().enumerate() {
+            let t = 1.0 + k as f64 * 0.1;
+            layer.update_from_scan(origin, &make_band(*x), t, None);
+            let _ = layer.prepare_dynamic_clusters(8, t);
+        }
+        layer.observed_dynamic_clusters().len()
+    };
+
+    // z = 0.27 at x = 2.5 from oz = 0.55 sits at atan2(-0.28, 2.5) = -6.39 deg with no trailing free rays.
+    assert_eq!(
+        run_case(0.27),
+        0,
+        "FoV-edge phantom at -7 deg without trailing free evidence must be suppressed"
+    );
+    // z = 0.55 sits at 0 deg (center of FoV) and confirms cleanly.
+    assert_eq!(
+        run_case(0.55),
+        1,
+        "approaching object inside normal FoV must confirm"
+    );
+}

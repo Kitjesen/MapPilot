@@ -17,12 +17,18 @@ pub mod dyn_astar;
 #[forbid(unsafe_code)]
 pub mod dynamic_clear;
 #[forbid(unsafe_code)]
+pub mod esdf_3d;
+#[forbid(unsafe_code)]
 pub mod lbfgs;
 pub mod local_map;
 #[forbid(unsafe_code)]
 pub mod motion_layer;
 #[forbid(unsafe_code)]
+pub mod mppi_3d;
+#[forbid(unsafe_code)]
 pub mod nav_fsm;
+#[forbid(unsafe_code)]
+pub mod nav_gates;
 #[forbid(unsafe_code)]
 pub mod plan_manage;
 #[forbid(unsafe_code)]

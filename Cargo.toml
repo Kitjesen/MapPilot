@@ -62,3 +62,15 @@ debug = 0
 
 [profile.test]
 debug = 0
+opt-level = 2
+
+# Keep external deps fast to compile in `cargo test`, while optimizing local nav kernels
+# with incremental 256-unit codegen (near-Release runtime speed, 3-4x faster iteration).
+[profile.test.package."*"]
+opt-level = 0
+
+[profile.test.package.lingtu_nav_core]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_rt]
+opt-level = 2

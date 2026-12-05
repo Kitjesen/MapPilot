@@ -1,5 +1,474 @@
 # SCAN-Planner upstream
 
+## 2026-12-04 (v4 extreme perf & slim-down): perception hot-path optimization, surgical MPPI/gate fixes, `nav_rt` deduplication, and 100-scenario fuzz
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26` (`ClosedLoopControllerCore`
+and C FFI ABI v7 unchanged; pure-safe-Rust `#[forbid(unsafe_code)]`, `std`-only, zero
+new dependencies, zero compiler warnings; local LingTu architecture extension, NOT an
+upstream SCAN default):
+
+- **3D Perception hot paths (`nav_core/src/local_map.rs`, `nav_core/src/motion_layer/*`)**:
+  - `LocalObstacleMap`: `inv_res` + branchless `fast_floor_i32`, `FxHashMap` + compact
+    28-byte `HitCell`, `FastDiv`, u8/u16 `CountStorage`, coalesced hit AABB updates
+    (`flush_hit_bounds`), branchless Q58 `trace_ray_fast` 3D DDA, dirty-Z sweep with
+    `saturated_free_bits` word-level skip and single-bitset `ray_seen_mask &= known_free_bits`
+    neighbor fold, deferred Z-then-XY `apply_xy_disk` inflation, `shrd64` / `pack_bitset`
+    word packing, faster `prune_ray_adjacent_ghosts`, and reusable-scratch
+    `overlay_negative_obstacles`.
+  - `MotionLayer`: compact 8-byte `FlatVoxelMap` with backshift erase, 3D rolling
+    `FreeVoxelMap` ring with O(1) stamp prune + `overflow_bbox` guard, word-aligned
+    `LocalBitGrid3D`, conservative `hit_cells` reservation + coalesced hit ingest,
+    fast ray-free marking, and u64 column-bitmask vertical-segment BFS clustering.
+- **Surgical 3D MPPI & gate refinements (`nav_core/src/mppi_3d/{mod,seeds,tests}.rs`, `nav_core/src/nav_gates.rs` `-108` LOC)**:
+  - **Flat upper-mezzanine turnaround (`multifloor_patrol`)**: split `on_stair_now`
+    (`-0.35..=0.55 m` with `|slope_sin| >= 0.14`) vs `in_stair_regime` (`<= 1.5 m` with
+    `|slope_sin| >= 0.22`); approach speed caps keep `in_stair_regime` while
+    `build_stair_retreat_seeds`, `append_extra_seeds`, and `align_enter_thr = 1.35` gate
+    strictly on `on_stair_now`, eliminating flat-mezzanine false reverse-retreat ticks.
+  - **Tight-corridor opposing crowd passing (`mppi_3d/seeds.rs`)**: added `±0.36 m`
+    shoulder-tracking seeds (`K_MAX_SEEDS = 48`) so `1.50..1.80 m` corridors clear both
+    the inflated sidewall and off-center oncoming actors cleanly while keeping ESDF
+    narrow-bottleneck reverse-yield intact for centered `1.55 m` aisle encounters.
+  - **Crisper terminal docking (`nav_core/src/nav_gates.rs`)**: raised `GoalChecker`
+    terminal yaw gain `1.8 -> 2.4` and `ActuatorModel::min_turn_rate` margin
+    `+0.05 (0.40 rad/s) -> +0.10 (0.45 rad/s)` while slimming `nav_gates.rs` by `-108` LOC.
+  - Added regression unit tests `flat_landing_before_stairs_turns_without_flicker`,
+    `wide_aisle_corner_passes_without_false_reverse`, and `bench_mppi_3d_latency`.
+- **`nav_rt` slimming & per-tick deduplication (`nav_rt/src/bin/navd.rs` `-100` LOC, `nav_rt/src/scan_local.rs` `-46` LOC)**:
+  - Merged `maybe_trigger_proactive_replan` into `step_blockage_gate`'s single
+    `with_predicted_grid_view` closure, deduplicated `ref_route_on_stair`,
+    `finish_goal_reached`, `reset_goal_executors`, and `trigger_located_blockage`,
+    slimmed `ProactiveReplanGate` to `< 100` LOC, and removed dead write-only fields
+    and duplicate de Boor evaluations in `scan_local.rs`.
+- **Release verification (`0` warnings, `0` unsafe, `0` new deps; Windows x64 local CPU / simulation ONLY, NOT Jetson Orin NX or real-robot hardware qualification)**:
+  - `cargo test --release -p lingtu_nav_core --lib`: `151/151` passed.
+  - `cargo test --release -p lingtu_nav_rt --lib`: `53/53` passed.
+  - `cargo test --release -p lingtu_nav_rt --bin navd`: `5/5` passed.
+  - `cargo test --release -p lingtu_nav_rt --test tight_space_heading`: `5/5` passed.
+  - `cargo test --release -p lingtu_nav_rt --test navd_e2e -- --test-threads=1`: `7/7` passed (`58.64 s`).
+  - `cargo test --release -p lingtu_nav_rt --test nav_invariants_fuzz`: `10/10` families (`100/100` randomized scenarios, `7.83 s`).
+- **Matched 3-mission MuJoCo 4.0.1 ThunderV4 CTS-MoE verification (`b8a530e7 -> HEAD`, `run_mujoco_missions.py`, 3/3 PASS, `0` contacts, `0.0 mm` penetration, `0` safety stops; simulation ONLY)**:
+  - `substation_patrol`: `28.76 s -> 32.50 s` (Task 1 `9.26 -> 8.50 s`, Task 2 `19.50 -> 24.00 s`, `1` replan, `0` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 2.82 -> 1.68 ms`, `local_map_ms_p50 5.16 -> 5.79 ms`, `esdf_us_p50 2.4 -> 3.0 µs`, `mppi_us_p50 325.5 -> 440.8 µs` under concurrent host load).
+  - `warehouse_escape`: `26.70 s -> 26.44 s` (`-0.26 s`, `1` replan, `1` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 2.39 -> 1.49 ms`, `local_map_ms_p50 4.02 -> 4.38 ms`, `esdf_us_p50 2.4 -> 2.7 µs`, `mppi_us_p50 377.9 -> 465.9 µs`).
+  - `multifloor_patrol`: `42.54 s -> 41.88 s` (`-0.66 s`; Task 1 `19.98 -> 19.84 s`, Task 2 `22.56 -> 22.04 s`, `0` replans, `0` rec, `0` contacts, `0.0 mm`, `0` stops; `motion_ms_p50 4.51 -> 2.04 ms` (`2.21×`), `local_map_ms_p50 6.37 -> 6.57 ms`, `esdf_us_p50 2.6 -> 2.7 µs`, `mppi_us_p50 316.6 -> 384.6 µs`).
+  - Note: in clean isolated sequential runs (zero concurrent host load), `LocalObstacleMap::update` improved `-10%` on warehouse (`3.66 -> 3.28 ms`) and `-19%` on multifloor (`6.13 -> 4.99 ms`), `pack_bitset` dropped `-50%` (`327 -> 143 µs`), and `MotionLayer` improved `2.0–2.7×` (`2.37 -> 1.19 ms` warehouse, `4.51 -> 1.68 ms` multifloor).
+
+## 2026-12-04 (v4 arch slim-down): shared `nav_gates` primitives, `BlockageGate` debounce, and proactive static replan
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26` (`ClosedLoopControllerCore`
+and C FFI ABI v7 unchanged; pure-safe-Rust `#[forbid(unsafe_code)]`, `std`-only, zero
+new dependencies; local LingTu architecture extension, NOT an upstream SCAN default):
+
+- **Shared single-source-of-truth gate primitives (`nav_core/src/nav_gates.rs`)**:
+  - `ActuatorModel`: explicit quadruped RL gait deadband, lateral gain, and lag
+    parameters (`vx_deadband = 0.08`, `vy_deadband = 0.16`, `vy_gain = 0.45`,
+    `wz_deadband = 0.35`, `tau_s = 0.12`) providing `effective_twist` and
+    `min_turn_rate` — embedded directly in `Mppi3dController` rollout evaluation
+    (`mppi_3d/rollout.rs`) and replacing scattered magic yaw/deadband constants.
+  - `GoalChecker`: single terminal arrival, `18 cm` XY / `10 cm` Z spin-drift
+    hysteresis, `0.15 rad` yaw tolerance, and optional 3D two-half opposite-sweep
+    turn clearance gate shared by both `Mppi3dController` (`mppi_3d/mod.rs`) and
+    `ScanLocalPlanner` (`scan_local.rs`).
+  - `ProgressChecker`: physical displacement (`0.16 m`) and heading progress
+    (`0.25 rad`) watchdog with `0.30 s` clear-hold debounce and `0.80 s`
+    wall-to-wall dead-end acceleration, replacing overlapping open-loop stall
+    flags inside `Mppi3dController`.
+  - `CorridorDynamicFilter`: zero-allocation forward-corridor dynamic actor filter
+    (`3.0 m` ahead, `±0.85 m` half-width, `±1.2 m` Z band) shared by `Mppi3dController`
+    and `bin/navd.rs` so off-route or rear pedestrians no longer paralyze static
+    barricade escalation.
+- **`BlockageGate` linear flicker debounce (`nav_core/src/recovery.rs`)**:
+  - Holds accumulated `blocked_since_s` across brief `< 0.25 s` single-tick LiDAR
+    voxel speckle while `body_speed < 0.20 m/s`, clearing immediately on sustained
+    clear motion (`>= 0.25 s`) or real travel (`>= 0.20 m/s`).
+- **Proactive static-corridor global replan (`nav_rt/src/bin/navd.rs`)**:
+  - Replaces global `predicted_volume_count()` in `step_blockage_gate` with
+    `CorridorDynamicFilter::count_blocking_view_flat`, and adds a 2 Hz
+    (`0.50 s` probe, `1.50 s` cooldown) `ProactiveReplanGate` in `compute_control`
+    that triggers `record_blockage` + `LT_TRIGGER_LOCAL_PLANNING_BLOCKED` once a
+    static corridor obstruction (`<= 2.6 m` center or `<= 1.8 m` front, zero
+    corridor dynamic predictions, off-stair, `> 1.2 m` from goal) holds the robot
+    slow (`< 0.30 m/s`) or locally blocked continuously for `>= 0.45 s` — leaving
+    smooth cruise detours (`>= 0.30 m/s`) untouched.
+
+## 2026-12-03 (v4 perf/mod): 20k Mid-360 hot-path speedup, module split, and passing-bay reverse-yield
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Follow-up
+pure-safe-Rust (`#[forbid(unsafe_code)]`, `std`-only, zero new dependencies)
+optimization, modularization, and dynamic passing-bay hardening on top of v4
+(`ClosedLoopControllerCore` and C FFI ABI v7 unchanged):
+
+- **20,000-point Mid-360 `LocalObstacleMap` (`local_map.rs`)**:
+  - Compacted `last_free_scan: Vec<u32>` -> `Vec<u16>` with 60k-scan epoch
+    rebasing (`-8 MB` RAM) and removed `touched_ray_cells: Vec<u32>` (`-1.4 MB`
+    RAM, eliminating ~350k vector pushes and random bit-clears/scan).
+  - Replaced per-step random log-odds/timestamp ray updates with a two-phase
+    cache-optimal pipeline: Phase 1 marks only the L2-hot 500 KB
+    `ray_seen_mask` via unwrapped physical-index DDA; Phase 2 linearly sweeps
+    `ray_seen_mask` in ascending physical order with a 64-cell `L_MIN` bulk
+    fast-path and `L_MAX` hit early-out, decoding `(lx, ly, lz)` only on rare
+    `0 <-> 1` occupancy transitions. Preserves exact `GridAxis` `(x / res).floor()`
+    boundary parity.
+- **20,000-point Mid-360 `MotionLayer` (`motion_layer/`)**:
+  - Cached `inv_voxel_size`, removed redundant `current_hit_keys` hash map
+    (replaced by flat `current_hit_packed` + overflow), collapsed `mark_hit`
+    from 4 hash probes to 1, replaced per-step ray hashing with division-free
+    voxel-space marching into `free_seen_grid` + Phase-2 word-level `ANDN`
+    (`w_seen & !hit_dilated_grid`), flattened per-cluster BFS buffers, and used
+    antipodal 8-axis `SUPPORT_DIRECTIONS` min/max projections.
+- **Passing-bay reverse-yield & stair safety (`mppi_3d/`)**:
+  - Fixed reverse-yield stall-watchdog budget reset when exiting a narrow choke
+    into a wide passing bay, extended `in_choke` / `aligned_with_choke` until
+    actually clear of the oncoming lane (`|start_cross| >= 0.55 m`), gated
+    delayed-turn S-park seeds to `narrow_bottleneck` (eliminating receding-horizon
+    procrastination), added oncoming-lane clearance cost (`avg_abs_cross` +
+    projected lane distance) and closed-loop Phase-2 straighten-and-park seeds,
+    and added axial steep-stair retreat safety (`build_stair_retreat_seeds`).
+  - Removed two stray `teleop_avoid` references in `bin/navd.rs` so the `navd`
+    binary builds cleanly on `feat/nav-3d-mppi-esdf`.
+- **Modularity & build speed (`Cargo.toml`, `mppi_3d/`, `motion_layer/`)**:
+  - Split monolithic `mppi_3d.rs` (4,763 lines) into `mppi_3d/{mod,seeds,rollout,tests}.rs`
+    and `motion_layer.rs` (2,963 lines) into `motion_layer/{mod,maps,clusters,tests}.rs`.
+  - Configured `[profile.test]` (`debug = 0`, `opt-level = 0` for external deps,
+    `opt-level = 2` for `lingtu_nav_core` and `lingtu_nav_rt`), cutting cold
+    test-build latency (`~45–50 s -> 16–17 s`) while preserving near-Release test speed.
+
+Matched local Windows x64 Release benchmarks (`200 × 200 × 100` `0.05 m` grid,
+20,000-point Mid-360 scan, median of 3 runs; local CPU benchmark ONLY, NOT
+Jetson Orin NX or real-robot hardware qualification):
+
+- `LocalObstacleMap::update(20k)`: `29.400 ms -> 12.407 ms` (`2.37×`, `-9.5 MB` RAM).
+- `MotionLayer::update_from_scan(20k)`: `9.394 ms -> 2.501 ms` (`3.76×`).
+- `MotionLayer::prepare_dynamic_clusters`: `2.556 ms -> 0.596 ms` (`4.29×`).
+- `MotionLayer` total: `11.951 ms -> 3.098 ms` (`3.86×`).
+- `ObstacleScene3D::ingest_cloud(20k)`: `43.131 ms -> 20.616 ms` (`2.09×`, best `18.198 ms`).
+- Full 20k pipeline (`ingest + grid_sync + esdf_zband 0.082 ms + mppi_step 0.309 ms`):
+  `45.330 ms -> 22.057 ms` (`2.06×`, best `19.588 ms`, `< 22%` of 100 ms 10 Hz budget).
+- 10 Hz LiDAR narrow-choke reverse-yield replay (`choke`): `min_sep 0.354 m -> 0.617 m`
+  (`+74%`, `wall_hits = 0`, `safety_stops = 0`), plus 6/6 scenarios passing in
+  `tight_space_heading::mppi_lidar_dynamic_e2e`.
+
+## 2026-12-03 (v4): 3D local ESDF + 3D twin-cylinder MPPI local controller in `navd`
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Rather than
+tuning discrete B-spline replan thresholds for legged ground robots, LingTu
+adds a pure-safe-Rust (`#[forbid(unsafe_code)]`, `std`-only) 3D local ESDF and
+3D twin-cylinder MPPI local controller inside `lingtu_nav_core`, wired as the
+default autonomy local controller in `navd` (`LINGTU_NAV_MPPI_LOCAL_ENABLED`,
+default `true`, with `ScanLocalPlanner` v3 retained intact as instant fallback
+when disabled). This is a LingTu local architecture extension, NOT an upstream
+SCAN default; `ClosedLoopControllerCore` and C FFI ABI v7 remain untouched.
+
+Upstream design references (combined in strictly 3D geometry — no 2D costmap):
+
+- **Felzenszwalb & Huttenlocher (2012) exact O(N) squared EDT** (`esdf_3d.rs`,
+  `LocalEsdf3d`): robot-centered `56 × 56 × 20` (`±2.8 m` XY, `[-1.0, +1.0] m`
+  symmetric Z at `0.10 m`, covering both stair ascents and descents) body-swept
+  3D ESDF. Each Z slice marks occupied cells from `ScanGridView`'s raw
+  `measured` 3D voxels overlapping `[z - clearance_below, z + clearance_above]`
+  plus `no_go_boxes`, excluding ground below `z - clearance_below` while
+  retaining low overhangs, high lintels, and distinct multi-level surfaces at
+  identical `(x, y)`. Rebuilds incrementally via lazy on-demand Z-band updates
+  (`update_if_needed_for_z_range`, solving only active path elevation layers and
+  expanding on demand onto stairs) with native 64-bit sequential bit-stamping,
+  cached XY mappings, `u16` L1-resident squared EDT, reciprocal/sqrt LUTs, exact
+  adjacent/non-adjacent layer deduplication, and `same_as_next_z_mask` bilinear
+  query fast-paths (`507.7 µs -> 38.8 µs` active Z-band / `181.7 µs` full 20-layer
+  rebuild on a `200 × 200 × 100` `0.05 m` production grid, Windows x64 default Release).
+- **Nav2 MPPI** (`ros-navigation/navigation2`) + **Nav2 Regulated Pure Pursuit**
+  + **CMU `local_planner` / SE-MPPI** (`mppi_3d.rs`, `Mppi3dController`):
+  evaluates up to `81 × 18` (`1.80 s` horizon, `dt = 0.10 s`) 3D trajectories per
+  50 Hz tick combining `44` fixed-seed AR(1) temporally-correlated Gaussian
+  perturbations (`regenerate_noises = false`, deterministic & zero steady-state
+  wobble) and structured multi-modal seeds (elitism, spatial pure-pursuit,
+  left/right arc fans, S-curve dodge-rejoin arcs, parallel-lane tangent-holding
+  seeds, diagonal pull-over seeds, strafe-centering, in-place/turn-first turns).
+  Uses `RolloutCtx` + const-generic monomorphization (`FLAT_FAST`/`HAS_PREDS`/`EXACT_OCC`),
+  division-free / `floor()`-free `ScanGrid` voxel lookups (`FlatOccPlane`), zero-branch
+  `EsdfFlatPlane`, trig-free 5th-order incremental kinematics, precomputed dynamic
+  prediction cache with squared-distance screening, exact 1-Lipschitz braking-envelope
+  skipping, two-phase adaptive seed/noise scheduling (44 rollouts in open cruise, full
+  81 in cluttered/dynamic scenes), and lossless triangle-inequality branch-and-bound
+  pruning. Applies exponential softmax weighting with bi-modal detour-side separation,
+  5-point Savitzky-Golay control filtering (`[-3, 12, 17, 12, -3]/35`),
+  measured-velocity gait-lag inertia with quadruped lateral gain modeling
+  (`QUADRUPED_VY_EFF = 0.35`), oncoming dynamic-obstacle velocity-tube clearing,
+  high-water-mark local-minima stall escalation (`2.0 s` static / `3.5 s`
+  dynamic), pre-collision 3D height projection + slope-pitched twin-cylinder
+  clearance (`cylinder_occupancy_pitched` / `twin_cylinder_distance_pitched`)
+  for staircases and ramps, 3D `closest_segment` cursor projection for stacked
+  multi-floor switchbacks, config `NaN`/bounds sanitization, SLAM pose-jump
+  warm-start reset, grazing-margin departure slack, and multi-candidate exact-voxel
+  final verification (`516.6 µs -> 183.7 µs` mean / `1,972 µs -> 328–484 µs` p99 in
+  cluttered 1.0 m L-corridor; `106.0 µs` mean / `188.1 µs` p99 in open 2.2 m cruise;
+  `710.7 µs -> 205.9 µs` with 4 dynamic predictions; `113.7–191.5 µs/tick` combined
+  10 Hz Z-band ESDF + 50 Hz MPPI on Windows x64 default Release — local CPU benchmark
+  ONLY, NOT Jetson Orin NX hardware qualification).
+- **Unified 3D safety & recovery ownership** (`bin/navd.rs`): every MPPI step
+  checks exact 3D twin-cylinder occupancy (`ScanGridView::cylinder_occupancy`),
+  3D timed dynamic predictions (`LtScanPrediction`), and continuous 3D ESDF
+  clearance, followed by independent 50 Hz `evaluate_safety` 3D braking checks
+  (with `mppi_margin_escaping` kept distinct from straight-line-only
+  `recovery_escaping` so curved margin departures do not trigger false
+  `BRAKE_BLOCKED` lockups). Dead-ends and concave U-traps report
+  `Mppi3dStepOutcome::Blocked` so `BlockageGate` → `NavFsm` → 3D
+  `RotateRecovery` escalate cleanly without blind reversing.
+
+Matched closed-loop release simulation evidence (`traces_v4.json` + 7-axis
+adversarial self-audit `audit_bench`, Windows x64, Thunder V4 twin-cylinder
+`r = 0.31 m`, `offset = 0.17 m`, `100 ms` transport delay + `180 ms` actuator
+tau, `vy_gain = 0.35`, `±1.5 cm` LiDAR jitter, 50 Hz `evaluate_safety` active —
+local simulation ONLY, NOT physical hardware qualification):
+
+- 20 unseen procedural courses (random 3-pillar clutter, narrow doorways, tight
+  0.90–1.06 m L-corridors, ±100–135° S-chicanes): v4 MPPI `20/20`, `0` physical
+  collisions, `0` safety stops, `21` total yaw flips (`-36%` vs v3 SCAN `33`),
+  `0` discrete replans (vs v3 `20` splines), `mean 5.98 s` (vs v3 `5.61 s`).
+- Harsh perturbations on 0.90 m L-corridor: `±4 cm / ±3°` SLAM noise (`6.08 s`,
+  `0` col, `0` stops), `10 cm` mid-corridor SLAM jump (`6.06 s`, `0` col, `0`
+  stops), extreme `200 ms` delay + `250 ms` tau + `vy_gain=0.15` (`7.24 s`, `0`
+  col, `0` stops, `0` flips).
+- Sudden pop-up obstacle (`~0.9 m` ahead at `t = 1.4 s`): v4 MPPI `5.88 s`,
+  `0` col, `0` stops, `min_clr = 0.129 m` (vs v3 SCAN `6.56 s`, `7` stops,
+  `min_clr = 0.098 m`).
+- Adversarial dynamic pedestrians (`2.0 m` hallway, `0.53 m` combined radius):
+  head-on `0.85 m/s` oncoming passes continuously (`reached = true`,
+  `min_center_sep = 0.535 m >= 0.530 m`, `0` stops); dual opposite crossings
+  (`reached = true`, `min_center_sep = 0.810 m`).
+- Dynamic-scenario adversarial hardening (`mppi_3d.rs` + `bin/navd.rs` +
+  `tight_space_heading.rs`, `100 ms` delay + `180 ms` gait lag + `vy_gain=0.35`,
+  Windows x64 Release — local simulation ONLY): closed-loop shoulder-tracking
+  seeds (`build_shoulder_seed`), latency-scaled dynamic uncertainty cone
+  (`age_hard_pad <= 0.06 m`, `age_pad <= 0.10 m`), sudden-stop `start_xy` guard,
+  near-term (`t < 1.0 s`) strict rejection + far-horizon barrier + 2nd-chance
+  emergency escape pass (gated off in narrow bottlenecks so the robot stops
+  safely when no shoulder exists), dynamic bi-modal branch exclusion + hold
+  hysteresis, `t=0` Savitzky-Golay evasion onset bypass, and `bin/navd.rs`
+  shaper reset on safety stops + trusting 50 Hz exact-3D-verified `Mppi3d`
+  instead of straight-line braking during active dynamic dodges (while keeping
+  dynamic braking enforced for legacy `ScanLocalPlanner` and `teleop_avoid`).
+  Matched before -> after on 8 passable adversarial dynamic scenarios:
+  - E2E 10 Hz LiDAR Head-On (`ObstacleScene3D` + `MotionLayer` + ghost clearing +
+    `LocalEsdf3d` + `Mppi3d` + `evaluate_safety`, `2.2 m` hall): `FAIL (0.015 m,
+    saf_stop=101)` -> `PASS (6.14 s, min_sep=0.646 m, 0 col, 0 stops, 0 blk)`.
+  - E2E 10 Hz LiDAR Crossing (`2.4 m` hall): `SAFE_NO_REACH (blk=413)` ->
+    `PASS (4.82 s, min_sep=0.819 m, 0 col, 0 stops, 0 blk)`.
+  - Stale `220 ms` + `±0.25 m/s` noisy tracker (`±6 cm` jitter): `FAIL (0.102 m,
+    blk=107)` -> `PASS (5.76 s, min_sep=0.548 m, 0 col, 0 blk)`.
+  - Sudden stop on centerline: `8.22 s, 0.524 m, blk=37` -> `5.40 s, 0.579 m, 0 blk`.
+  - Sudden 90° juke (`5.66 s, 0.700 m, 0 col`), 3-person multi-actor crowd
+    (`5.66 s, 0.778 m, 0 col`), blind-corner `1.1 m/s` pop-up (`5.26 s, 0.747 m,
+    0 col`), narrow `1.15 m` bottleneck yield + resume (`6.54 s, 1.223 m, 0 col`).
+  - Pass-2 dynamic perception & control hardening (`motion_layer.rs`, `navd.rs`,
+    `mppi_3d.rs`, `tight_space_heading.rs`, local Windows x64 Release — NOT
+    hardware qualification):
+    - `MotionLayer` confirmed-turn continuity (`confirmed_turn`): keeps already-
+      confirmed dynamic tracks alive across sharp `>= 90°` direction reversals
+      (snapping velocity immediately instead of wiping `moving_frames` for
+      `0.40 s`), while preserving immediate `confirmed = false` handoff to
+      `LocalObstacleMap` on full stops so stationary bodies never go invisible.
+    - `ObstacleScene3D::new` (`navd.rs`): raises `motion_cfg.voxel_size_m` clamp
+      from `0.06` to `0.08 m` (`±16 cm` 5×5×5 BFS reach matching
+      `LtMotionLayerConfig::default()`, eliminating distant sparse-pedestrian
+      fragmentation) and increases `max_clearing_rays` from `512` to `1536`
+      (3× denser ray-clearing on 20k-point scans).
+    - `Mppi3dController`: adds 3-tick `cmd_hist` forward-braking coast dead-time
+      at `t = 0`, forbids `RELAXED_DYN` from advancing closer to a point-blank
+      actor's current pose `curr_xy` while still allowing sideways escape, and
+      adds strictly 3D-voxel-verified controlled reverse-yield (`vx < 0`) gated
+      exclusively to aligned centerline poses inside/blocking an impassable
+      narrow bottleneck against a closing actor (backs out into wide passing
+      bays while strictly halting if a rear wall blocks retreat).
+    - Permanent 10 Hz LiDAR + `MotionLayer` + `LocalEsdf3d` + `Mppi3d` E2E
+      regression coverage (`mppi_lidar_dynamic_e2e` expanded from 2 to 5 real
+      LiDAR scenarios: Head-On, Crossing, 90° Juke, Sudden Stop on Centerline,
+      Sparse 10-pt Pedestrian with `13.6 cm` gaps) plus unit regressions
+      (`sharp_juke_keeps_track_confirmed`, `point_blank_popup_never_advances`,
+      `narrow_bottleneck_reverse_yield_and_rear_wall_stop`): `193/193` Release
+      Rust tests passing (`lingtu_nav_core` 126, `lingtu_nav_rt` 55,
+      `tight_space_heading` 5, `navd_e2e` 7).
+- True 3D `+15°` sloped ramp (`z = 0.45 → 1.25 m`) + upper-landing overhang:
+  `reached_collision_free = true`, `overhang_dodge_y = 0.58 m`.
+- Concave U-trap deadlock: escalates `Blocked("mppi_local_minima_stall")`
+  cleanly with `0` physical collisions and `0` safety stops.
+- **MuJoCo 4.0.1 real-policy stress-suite hardening** (`mppi_3d/{mod.rs,rollout.rs,seeds.rs,tests.rs}`,
+  16-DOF torque-controlled ThunderV4 + ONNX CTS-MoE locomotion policy + 20k-point
+  Livox Mid-360 raycast LiDAR + full non-walkable contact auditing — Windows x64
+  MuJoCo real-policy simulation ONLY, NOT physical Orin NX / field hardware
+  qualification):
+  - `find_bypass_lane` (`mppi_3d/mod.rs` + `rollout.rs` + `seeds.rs`): when an
+    exact 3D twin-cylinder probe along `ref_local` (`0.45..2.05 m`) detects a
+    static centerline blockage (e.g. wide asymmetric low overhang beam or blind
+    corridor pillar), scans outward inside the approach corridor walls to locate
+    the nearest 3D-passable lateral opening (centering narrow gaps while capping
+    open-room clearance at `0.22 m`), seeds directly into that opening, and shifts
+    the local horizon cross-track/target reference without extra inner-loop voxel
+    checks. Matched MuJoCo before → after on `overhang` (low beam at `z = 0.58 m`
+    blocking `y ∈ [-1.37, +0.47]` + full-width high lintel at `z = 1.22 m`):
+    `FAIL (stalled at x=0.87 m, blk=321)` → `PASS (9.16 s, 0 blk, 0 contacts,
+    0 stops)`. Also sped up `stairs_down` (`17.48 s → 15.10 s, 0 blk`) and
+    `crowd3` (`11.62 s → 10.52 s`).
+  - Static slow-creep stall watchdog (`mppi_3d/mod.rs`): raises high-water
+    progress threshold `0.12 → 0.16 m`, treats `measured_lin < 0.08 m/s` past
+    `stall_timeout` as stalled in static scenes, and tightens the hard fallback
+    from `2.5×` to `2.0×` `stall_timeout` so subtle RL policy drift cannot reset
+    the stall timer indefinitely in concave U-traps (`utrap`: `FAIL (0 blk)` →
+    `PASS (first_blocked_s = 6.80 s, 0 contacts, 0 stops)`).
+  - Overall 6-scenario adversarial MuJoCo stress suite (`overhang`, `blind_l`,
+    `stairs_down`, `crowd3`, `popup_stop`, `utrap`): `6/6 PASS`, `0` physical
+    non-walkable contacts (`0.0 mm` penetration across `1,690` rendered frames),
+    `0` safety brake stops, `p50` `LocalEsdf3d = 2.6–3.4 µs`, `Mppi3d = 322–407 µs`.
+  - Added regression unit tests `wide_overhang_detour_and_lintel_pass`,
+    `utrap_creeping_stall_escalates_blocked`, `terminal_yaw_align_clears_rl_deadband`,
+    `lateral_offset_docking_reaches_goal`, and `terminal_align_hysteresis_absorbs_spin_drift`
+    (`mppi_3d/tests.rs`).
+  - Terminal docking hardening (`mppi_3d/{mod.rs,rollout.rs}`): adds a `0.40 rad/s`
+    minimum yaw-rate floor during `align_terminal_yaw` (clearing real quadruped RL
+    in-place yaw deadbands), restricts rollout `goal_yaw` attraction to
+    `d_goal_end <= 0.5 * acc_rad`, and adds `18 cm` `terminal_aligning` hysteresis
+    once inside `acc_rad` so normal 2–4 cm quadruped stepping drift during in-place
+    rotation never chatters across the acceptance rim.
+  - Sibling-defect audit across `mppi_3d/mod.rs`, `scan_local.rs`, and `bin/navd.rs`:
+    1. `mppi_3d/mod.rs`: removes the `d_goal_xy > acc_rad * 1.1` stall/no-progress
+       blind spot (covering both the 10% rim outside `acc_rad` and vertically
+       stacked multi-floor goals where `d_goal_xy <= acc_rad && d_goal_z > h_tol`),
+       scaling same-floor progress thresholds by `rem_xy = (d_goal_xy - acc_rad).max(0.0)`.
+    2. `mppi_3d/mod.rs`: adds `terminal_turn_dir` opposite-way full-arc sweep
+       fallback (`|yaw_err| > 1.2 rad`) so asymmetric 3D bodies beside side walls
+       rotate cleanly around the open side while tight bilateral slots fail fast.
+    3. `mppi_3d/mod.rs`: enforces a `0.38 rad/s` minimum yaw-rate floor during
+       non-terminal `execution_frozen` pure in-place heading alignment whenever
+       the `0.25 rad` sweep ahead is 3D-clear.
+    4. `scan_local.rs`: ports the same `18 cm` `terminal_aligning` hysteresis
+       and `0.40 rad/s` terminal yaw floor (raised from `0.25`) to the legacy
+       SCAN spline path.
+    5. `bin/navd.rs` (`step_blockage_gate`): replaces hardcoded
+       `has_stair_override: 0, stair_ordinary: 1` with `ref_route_on_stair`
+       (`|dz|/ds >= 0.22` within `±0.55 m` along `ref_flat`) so flat-ground
+       broadside `RotateRecovery` never triggers on staircases.
+    Added regression tests `near_goal_rim_stall_blocks`,
+    `terminal_yaw_flips_around_wall`, `initial_align_clears_yaw_deadband`,
+    `barricade_holds_blocked_steadily`
+    (`mppi_3d/tests.rs`), `terminal_align_hysteresis_and_deadband` (`scan_local.rs`),
+    and `stair_override_detects_slope_band` (`bin/navd.rs`).
+    6. `mppi_3d/mod.rs`: fixes dead-end barricade `Blocked <-> Command` single-tick
+       flicker (requiring a genuinely open corridor `!ref_blocked_ahead` or
+       `s_gain >= 0.45 m` bypass before clearing `consecutive_blocked` /
+       `clear_resumption`) and adds `measured_still` (`measured_lin < 0.08 &&
+       |measured_wz| < 0.12`) so open-loop `yaw_gain` hallucinated inside the RL
+       deadband never doubles the static stall timeout.
+- `l_corridor_090` / `doorway_45deg` / `slalom_compact` / `hall_10m_jitter` /
+  `sudden_pillar` (`traces_v4.json`, prior `202×32` profile): `-8%` to `-31%`
+  vs v1 baseline with `0` discrete replans and `0` safety stops.
+
+## 2026-12-03: quadruped spatial-progress B-spline controller, voxel hysteresis, and cadence
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream SCAN
+(built for agile quadrotors) uses a rigid time-indexed omnidirectional
+`ClosedLoopController`, binary `45°` translation freeze, `3.5 m` planning
+horizon, `1.0 m` replan cadence, and unsmoothed command output. On a quadruped
+with `0.05 m` live voxels, 2–3 cm gait sway, weak lateral actuation
+(`vy_gain ≈ 0.35`), and ~100 ms command lag, those defaults caused stop-turn-go
+freezing at angled doorways, clock-runaway lateral crabbing, and excessive
+corridor replanning.
+
+LingTu quadruped local extensions (explicitly NOT upstream SCAN defaults; C++
+`ClosedLoopController` and C FFI remain untouched):
+
+- `scan_local.rs` (`ScanLocalPlanner::step`): replaces rigid time-clock
+  tracking with spatial-progress projection (`project_spline_t`), arc-length
+  pursuit & heading lookahead (`sample_spatial_lookahead`), smooth integrated
+  curvature speed regulation (`v_curv`), forward-dominant quadruped velocity
+  synthesis with bounded cross-track `vy` centering, and pure-pursuit curvature
+  feedforward (`wz_ff + 1.9 * yaw_err`).
+- `scan_local.rs` + `bin/navd.rs`: replaces binary `45°` translation freeze
+  with continuous alignment speed modulation (`0.35..1.14 rad`, full in-place
+  freeze only `>= 65°` exiting at `20°`). Whenever `|yaw_error| > 45°` while
+  arcing, `bin/navd.rs` enforces live 50 Hz 3D twin-cylinder `evaluate_safety`
+  (`braking_occupancy`) at actual robot yaw so open approaches arc fluidly and
+  tight walls automatically fall back to pure in-place rotation.
+- `scan_local.rs`: sets `PLANNING_HORIZON_M = 4.0 m` with `HORIZON_GOAL_SNAP_M
+  = 0.85 m` (preventing near-goal truncation stubs inside the `5.0 m` live
+  ray-clear radius), `REPLAN_DISTANCE_M = 2.0 m` (`rem_arc_m < 1.6 m`
+  continuation), `TRACKING_REPLAN_ERROR_M = 0.30 m` (cross-track only),
+  `NORMAL_REPLAN_COOLDOWN_S = 0.60 s`, and 2-tick (`100 ms`) debounce for
+  distant (`>= 1.0 s`) active-collision hits (near hits `< 1.0 s` stay
+  immediate on tick 1).
+- `local_map.rs`: adds asymmetric log-odds exit hysteresis (`L_OCC_EXIT = 16`,
+  `L_MAX = 65`) so a fresh wall-edge hit (`0 -> +35`) survives 1 grazing ray
+  miss (`+18`) and clears on the 2nd miss (`+1`), while a single hit in
+  known-free space (`-40 -> -5`) still clears on 1 miss (`-22`) and saturated
+  walls still clear on 3 misses (`65 -> 14`).
+- `scan_local.rs` (`ScanCommandShaper`, synced on safety stops in `bin/navd.rs`):
+  drops translation to `0.0` immediately when `execution_frozen` (preserving the
+  2026-11-17 zero-coasting invariant), limits yaw slew by `max_yaw_accel_rad_s2`,
+  applies asymmetric linear accel/fast-brake shaping, suppresses sub-deadband
+  lateral (`< 0.035 m/s`) / yaw (`< 0.04 rad/s`) micro-jitter, and zeroes
+  aligned sub-`min_speed_mps` startup creep.
+
+Matched closed-loop release simulation evidence (`traces_v3.json` /
+`tight_space_heading.rs`, Windows x64 — NOT physical hardware qualification):
+
+- `l_corridor_090` (0.90 m 90° L-corridor + lag/jitter): `7.12 s -> 4.74 s` (-33%), `splines 5 -> 1` (`0` mid-route replans), `wz_flips 3 -> 1`, `stops 0 -> 0`.
+- `doorway_45deg` (45° angled doorway + lag/jitter): `6.36 s -> 4.04 s` (-36%), `splines 6 -> 1` (`0` mid-route replans), `align_toggles 2 -> 0` (no stop-spin-go), `wz_flips 3 -> 1`.
+- `slalom_compact` (4.54 m S-slalom + lag/jitter): `10.30 s -> 6.02 s` (-42%), `splines 7 -> 1` (`0` mid-route replans), `wz_flips 4 -> 2`, `yaw_sum 3.93 -> 3.38 rad`.
+- `hall_10m_jitter` (10 m narrow hall + two 0.90 m pinch points + LiDAR jitter): `13.20 s -> 10.98 s` (-17%), `splines 16 -> 4` (-75%), `stops 5 -> 0`.
+
+## 2026-12-02: tight-space heading stability and pure-Rust SCAN parity
+
+Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Closed-loop
+compact-space diagnostics (`src/kernels/nav/nav_rt/tests/tight_space_heading.rs`,
+Thunder V4 twin-cylinder `r = 0.31 m`, `offset = 0.17 m`, `0.05 m` voxels)
+identified four pure-Rust `ScanLocalPlanner` divergences from C++ `Backend` plus
+three local tight-space heading-oscillation causes:
+
+Restored to C++ `Backend` / Product config parity (not upstream defaults where
+noted):
+
+- `REPLAN_DISTANCE_M` in `scan_local.rs` restored from `0.60 m` to `1.0 m`
+  (`config/system/settings/local.yaml`), and `position_gain` restored from `0.8`
+  to `1.5` (`config/system/products/nav.yaml`, local tuning recorded 2026-11-08).
+- `ScanLocalPlanner::step()` now suppresses `needs_replan` while
+  `execution_frozen` and retains a collision-free, well-tracked final segment
+  instead of replanning every `0.60 m` (matching `Backend::preferExecutingTail`
+  and `trackingReferenceSeparated`).
+- `plan_scan_spline_core()` now tries the smooth C2 executing-spline boundary
+  (`handoff.from_spline`) before applying `sanitize_vel` / zero-velocity
+  fallback, avoiding mid-corner `(vx, vy) = (0, 0)` stops and `wz` sign
+  reversals (matching `Backend::replanFromMeasured`).
+- `ScanLocalPlanner` persists the twin-cylinder `active_departure` window across
+  20 Hz `check_active_collision` ticks (matching `Backend::adoptManagerTrajectory`
+  / `runFutureCollisionCheck`), and `select_local_target()` searches both
+  forward and backward around an occupied horizon cell (matching
+  `Backend::selectLocalTarget`).
+
+LingTu local extensions (explicitly NOT upstream SCAN defaults):
+
+- `ScanLocalPlanner::step()` applies enter/exit heading-alignment hysteresis
+  (`heading_align_enter_rad` `0.7854 rad` -> `heading_align_exit_rad` `0.35 rad`,
+  mirrored into `BlockageGate` in `bin/navd.rs`) while leaving
+  `ClosedLoopControllerCore` and its C FFI contract unchanged.
+- Perturbed `random_poly` retries commit to `preferred_side` (or the side
+  already aligned with robot `yaw`) before trying the opposite side, replacing
+  blind `replan_failures % 2` left/right alternation.
+- `RotateRecovery::step()` requires the opposite sweep to clear past the
+  starting yaw (`accumulated_angle + max(early_exit_angle_rad, check_step)`)
+  before flipping `dir = -dir` mid-turn (otherwise transitioning directly to
+  linear escape), and finishes goal-directed rotations into SCAN's `0.785 rad`
+  forward cone before early-exiting.
+
+Matched closed-loop simulation evidence (`tight_space_heading.rs`, local
+kinematic/lag model on Windows x64 — NOT physical hardware qualification):
+
+- `2_tight_l_corridor_90deg`: `7.80 s -> 5.00 s`, `wz_flips 3 -> 1`, `splines 5 -> 2`.
+- `3_compact_centered_pillar_jitter`: `8.22 s -> 5.20 s`, `wz_flips 4 -> 2`, `yaw_sum 1.51 -> 1.22 rad`.
+- `4_compact_slalom`: `10.22 s -> 6.48 s`, `wz_flips 6 -> 2`, `splines 7 -> 3`.
+- `10_tight_096m_l_corridor`: `7.20 s -> 5.76 s`, `wz_flips 2 -> 0`, `splines 6 -> 2`.
+- `R2_tight_090m_l_corridor_lag`: `7.00 s -> 5.74 s`, `replan_fails 2 -> 0`, `safety_stops 5 -> 0`.
+- `R3_compact_slalom_lag`: `10.30 s -> 7.42 s`, `wz_flips 4 -> 2`, `splines 7 -> 3`.
+- `R6_recovery_tight_slot_wag`: exits at `yaw = 2.37 rad` (inside `45°` goal cone) instead of `1.57 rad` (sideways).
+- `R7_doorway_align_edge_chatter`: `6.36 s -> 4.90 s`, `wz_flips 3 -> 1`, `splines 6 -> 1`.
+
 ## 2026-11-22: 0.05 m A* search-window parity and frozen-spline collision withdrawal
 
 Pinned SCAN remains `348e8a590a50a5a6bbab8d8c6dcfd171f009be26`. Upstream uses
