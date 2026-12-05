@@ -66,10 +66,6 @@ sim/library/**/*.jpg filter=lfs diff=lfs merge=lfs -text
 sim/packages/worlds/factory_park_hf/visual/surfaces/*.png filter=lfs diff=lfs merge=lfs -text
 sim/packages/controllers/doso/thunder_v4/cts_moe/policy/*.onnx filter=lfs diff=lfs merge=lfs -text
 sim/runtime/visual/RobotSimUE/SourceAssets/**/*.stl filter=lfs diff=lfs merge=lfs -text
-tools/robot/go2_mid360_ground_mount/raised_box/**/*.stl filter=lfs diff=lfs merge=lfs -text
-tools/robot/go2_mid360_ground_mount/raised_box/**/*.STL filter=lfs diff=lfs merge=lfs -text
-tools/robot/go2_mid360_ground_mount/raised_box/**/*.3mf filter=lfs diff=lfs merge=lfs -text
-tools/robot/go2_mid360_ground_mount/raised_box/**/*.zip filter=lfs diff=lfs merge=lfs -text
 web/public/assets/robots/go2/meshes/**/*.dae filter=lfs diff=lfs merge=lfs -text
 config/robots/paxini/tora_double_one_x/description/meshes/**/*.stl filter=lfs diff=lfs merge=lfs -text
 config/robots/paxini/tora_double_one_x/description/meshes/**/*.dae filter=lfs diff=lfs merge=lfs -text

@@ -2,7 +2,7 @@
 
 用户要求缩短原版 23 小时 17 分的整盘时间。本目录单独保存开放框架版，不覆盖原封闭箱体 STL。
 
-![快打框架](preview.png)
+（生成的 `.stl` / `.npz` / `.3mf` 与预览图由 `generate_fast.py` / `preview_fast.py` 在本地生成，不纳入 Git 跟踪。）
 
 打印四件：`print/box.stl`、`lid.stl`、`left_pad.stl`、`right_pad.stl`，原尺寸同盘，H2C 蓝色 PLA 3 号槽（当前 B3）。框架 STL 已侧放，盖板已平放。切片耗时、支撑和耗材以 `H2C_preparation` 的实际结果为准，不以减重比例换算工时。
 

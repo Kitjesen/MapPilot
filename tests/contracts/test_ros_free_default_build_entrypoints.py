@@ -15,7 +15,7 @@ DEFAULT_BUILD_ENTRYPOINTS = (
     ".github/workflows/release-navigation.yml",
     "docker/Dockerfile",
     "docker/Dockerfile.dev",
-    "docker-compose.dev.yml",
+    "docker/docker-compose.dev.yml",
 )
 
 FORBIDDEN_DEFAULT_BUILD_MARKERS = (
@@ -160,7 +160,7 @@ def test_development_containers_reuse_the_native_build_seam() -> None:
 
     dockerfile = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
     dev_dockerfile = (ROOT / "docker/Dockerfile.dev").read_text(encoding="utf-8")
-    compose_dev = (ROOT / "docker-compose.dev.yml").read_text(encoding="utf-8")
+    compose_dev = (ROOT / "docker/docker-compose.dev.yml").read_text(encoding="utf-8")
 
     assert "RUN make build PYTHON=python3" in dockerfile
     assert "/app/build/dds_probe" in dockerfile

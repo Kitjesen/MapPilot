@@ -115,6 +115,10 @@ class DesignTests(unittest.TestCase):
         for mesh in self.robot.findall(".//mesh"):
             self.assertTrue((ASSETS / mesh.get("filename").removeprefix("package://go2_description/")).is_file())
 
+    @unittest.skipUnless(
+        (CAD / "body_shell.stl").is_file(),
+        "Generated CAD STLs are excluded from Git; run generate.py locally to verify",
+    )
     def test_mounting_holes_are_open_and_surrounded_by_material(self):
         for name, holes in [("body_shell", [(0, -29.25), (0, 29.25)]),
                             ("sensor_deck", [(x, y) for x in [-24, 24] for y in [-18, 18]])]:
@@ -235,6 +239,10 @@ class DesignTests(unittest.TestCase):
         points += reference["d435i_source_to_rear_translation_mm"]
         np.testing.assert_allclose(np.array(sorted(points.tolist())), [[0, -22.5, 0], [0, 22.5, 0]], atol=1e-7)
 
+    @unittest.skipUnless(
+        (CAD / "body_shell.stl").is_file(),
+        "Generated CAD STLs are excluded from Git; run generate.py locally to verify",
+    )
     def test_raised_ribs_do_not_enter_lidar_housing(self):
         vertices, faces = read_stl(CAD / "body_shell.stl")
         points = np.vstack([vertices, vertices[faces].mean(axis=1)]) / 1000
@@ -245,6 +253,10 @@ class DesignTests(unittest.TestCase):
                   (local[:, 2] > -.0469) & (local[:, 2] < -.0075))
         self.assertFalse(inside.any(), "Raised ribs enter the nominal sensor housing")
 
+    @unittest.skipUnless(
+        (CAD / "body_shell.stl").is_file(),
+        "Generated CAD STLs are excluded from Git; run generate.py locally to verify",
+    )
     def test_head_washer_seats_clear_the_adjacent_wall(self):
         vertices, faces = read_stl(CAD / "body_shell.stl")
         for side in [-1, 1]:
@@ -279,6 +291,10 @@ class DesignTests(unittest.TestCase):
         self.assertGreater(margin.min(), .003)
         print(f"D435i full-envelope cone clearance: {minima['camera_link'] * 1000:.2f} mm; USB reserve: {margin.min() * 1000:.2f} mm")
 
+    @unittest.skipUnless(
+        (CAD / "body_shell.stl").is_file() and (HERE / "print/pla_cradle.stl").is_file(),
+        "Generated print STLs are excluded from Git; run generate.py locally to verify",
+    )
     def test_printed_cradle_single_component_and_print_orientation(self):
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import connected_components

@@ -11,11 +11,6 @@
     {"Name": "EditorScriptingUtilities", "Enabled": true},
     {"Name": "ModelContextProtocol", "Enabled": true},
     {"Name": "AllToolsets", "Enabled": true},
-    {"Name": "Terminal", "Enabled": true},
-    {
-      "Name": "Tripo3DUEBridge",
-      "Enabled": false,
-      "SupportedTargetPlatforms": ["Win64"]
-    }
+    {"Name": "Terminal", "Enabled": true}
   ]
 }

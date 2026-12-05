@@ -5,10 +5,10 @@ repos:
       - id: ruff-check
         args: [--fix, --show-fixes]
         exclude: >-
-          ^tools/calibration/(camera_lidar/(direct_visual_lidar_calibration|livox_calib_standalone|livox_camera_calib|livox_camera_lidar_calibration)|imu/allan_variance_ros2|lidar_imu/LiDAR_IMU_Init)/
+          ^tools/calibration/(camera_lidar/(direct_visual_lidar_calibration|livox_calib_standalone|livox_camera_calib)|imu/allan_variance_ros2|lidar_imu/LiDAR_IMU_Init)/
       - id: ruff-format
         exclude: >-
-          ^tools/calibration/(camera_lidar/(direct_visual_lidar_calibration|livox_calib_standalone|livox_camera_calib|livox_camera_lidar_calibration)|imu/allan_variance_ros2|lidar_imu/LiDAR_IMU_Init)/
+          ^tools/calibration/(camera_lidar/(direct_visual_lidar_calibration|livox_calib_standalone|livox_camera_calib)|imu/allan_variance_ros2|lidar_imu/LiDAR_IMU_Init)/
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

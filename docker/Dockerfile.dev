@@ -1,7 +1,7 @@
 # =============================================================================
 # LingTu native development image
 #
-# The source tree is mounted at /ws by docker-compose.dev.yml. The packaged
+# The source tree is mounted at /ws by docker/docker-compose.dev.yml. The packaged
 # development extra supplies the Python tooling while PYTHONPATH keeps live
 # workspace edits ahead of the installed package.
 # =============================================================================

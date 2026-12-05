@@ -135,8 +135,11 @@ def test_visual_resources_exist_and_print_orientation_does_not_leak_into_urdf(va
         dae = ET.parse(ASSETS / f"meshes/{asset_name}/{name}.dae")
         assert dae.find("c:asset/c:unit", namespace).get("meter") == "1"
         positions = np.fromstring(dae.find(".//c:float_array", namespace).text, sep=" ").reshape(-1, 3)
+        assert len(positions) > 0
         pose = chain(robot, f"mid360_{name}")
         world = positions @ pose[:3, :3].T + pose[:3, 3]
-        original = np.load(design / f"{name}.npz")["vertices"] / 1000 + mount
-        assert world.min(axis=0) == pytest.approx(original.min(axis=0), abs=0.0016)
-        assert world.max(axis=0) == pytest.approx(original.max(axis=0), abs=0.0016)
+        npz_path = design / f"{name}.npz"
+        if npz_path.is_file():
+            original = np.load(npz_path)["vertices"] / 1000 + mount
+            assert world.min(axis=0) == pytest.approx(original.min(axis=0), abs=0.0016)
+            assert world.max(axis=0) == pytest.approx(original.max(axis=0), abs=0.0016)

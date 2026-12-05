@@ -1,12 +1,12 @@
 # LingTu native development overlay.
 #
 # Usage:
-#   docker compose -f docker-compose.dev.yml run --rm dev
+#   docker compose -f docker/docker-compose.dev.yml run --rm dev
 
 services:
   dev:
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile.dev
       args:
         HOST_UID: ${HOST_UID:-1000}
@@ -30,12 +30,12 @@ services:
       CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE:-RelWithDebInfo}
 
     volumes:
-      - .:/ws:cached
+      - ..:/ws:cached
       - nav-ccache:/ws/.ccache
       - nav-build:/ws/build
       - nav-logs:/opt/robot/logs
       - nav-flight-records:/opt/robot/flight_records
-      - ${HOST_MAP_DIR:-./maps}:/ws/maps
+      - ${HOST_MAP_DIR:-../maps}:/ws/maps
 
     devices:
       - /dev/ttyUSB0:/dev/ttyUSB0
@@ -58,14 +58,14 @@ services:
 
   build-only:
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile
       target: build
     image: lingtu-build:latest
     container_name: lingtu-build
     working_dir: /ws
     volumes:
-      - .:/ws:cached
+      - ..:/ws:cached
       - nav-build:/ws/build
     command: ["make", "build", "PYTHON=python3"]
     logging:
@@ -76,7 +76,7 @@ services:
 
   test:
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile
       target: test
     image: lingtu-test:latest

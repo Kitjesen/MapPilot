@@ -1133,7 +1133,6 @@ list_checkout_files "${ROOT}" \
   --exclude='/third_party/***' \
   --exclude='/docker/***' \
   --exclude='/docker-compose.yml' \
-  --exclude='/docker-compose.dev.yml' \
   --include='/src/' \
   --include='/src/localization/' \
   --exclude='/src/nav/cpp/***' \

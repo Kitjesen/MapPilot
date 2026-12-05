@@ -4,7 +4,7 @@
 
 [试打与贴合说明](PRINT_FIRST.md) · [Isaac MID-360 仿真调研](ISAAC_MID360.md)
 
-![概念与实际模型对照](concept_comparison.png)
+（生成的 `.stl`、`cad/mount.scad`、切片包与离线渲染预览图已移出 Git 跟踪，见下方“重新生成”命令在本地重建。）
 
 本轮已取消旧版矩形大底板和开窗箱壁，主体按概念重新生成，而非只更换材料。概念图没有尺寸约束；真实传感器比例、35°雷达倾角、官方安装孔位优先保留，因此不是像素级复刻。长鞍座新增向后伸出的支撑面积，但没有虚构额外的机身固定孔。后端是否占用实机扩展坞空间仍需实物确认。
 
@@ -48,10 +48,10 @@ MID-360 官方手册推荐金属散热安装面；全 PLA 不满足该推荐。8
 ```powershell
 $env:OMP_NUM_THREADS='1'
 $env:OPENBLAS_NUM_THREADS='1'
-C:/Users/99563/miniconda3/python.exe tools/robot/go2_mid360_ground_mount/generate.py
+python tools/robot/go2_mid360_ground_mount/generate.py
 python -m pytest tests/tools/test_go2_mid360_ground_mount.py -q
-C:/Users/99563/miniconda3/python.exe tools/robot/go2_mid360_ground_mount/preview.py
-C:/Users/99563/miniconda3/python.exe tools/robot/go2_mid360_ground_mount/scan_preview.py
+python tools/robot/go2_mid360_ground_mount/preview.py
+python tools/robot/go2_mid360_ground_mount/scan_preview.py
 ```
 
 串行运行避免内存高峰；预览为离线渲染，无常驻浏览器或渲染服务。`design_values.json` 的质量按实心 PLA 1240 kg/m³估算，传感器质量假设另计；不等同实际切片重量。

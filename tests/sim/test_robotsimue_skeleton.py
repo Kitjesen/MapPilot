@@ -11,7 +11,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2] / "sim"
 PROJECT = ROOT / "runtime" / "visual" / "RobotSimUE"
 PLUGIN = PROJECT / "Plugins" / "LingTuSim"
-TRIPO_PLUGIN = PROJECT / "Plugins" / "Tripo3DUEBridge"
 
 
 def _implementation_files() -> list[Path]:
@@ -86,12 +85,8 @@ def test_has_one_project_and_runtime_plugin() -> None:
         {"Name": "ModelContextProtocol", "Enabled": True},
         {"Name": "AllToolsets", "Enabled": True},
         {"Name": "Terminal", "Enabled": True},
-        {
-            "Name": "Tripo3DUEBridge",
-            "Enabled": False,
-            "SupportedTargetPlatforms": ["Win64"],
-        },
     ]
+    assert not (PROJECT / "Plugins" / "Tripo3DUEBridge").exists()
     assert project["EngineAssociation"] == ""
 
     development_launcher = (PROJECT / "Scripts" / "ue_dev.ps1").read_text(
@@ -114,48 +109,6 @@ def test_has_one_project_and_runtime_plugin() -> None:
     assert plugin["SupportedTargetPlatforms"] == ["Win64"]
     assert not list((PLUGIN / "Source" / "LingTuSimMujoco").rglob("*"))
     assert not list((PLUGIN / "Source" / "LingTuSimDiagnostics").rglob("*"))
-
-
-def test_tripo_bridge_is_a_version_bound_editor_only_candidate_asset_tool() -> None:
-    descriptor = json.loads(
-        (TRIPO_PLUGIN / "Tripo3DUEBridge.uplugin").read_text(encoding="utf-8")
-    )
-    assert descriptor["VersionName"] == "1.0.4"
-    assert descriptor["EngineVersion"] == "5.8.0"
-    assert descriptor["SupportedTargetPlatforms"] == ["Win64"]
-    assert descriptor["Modules"] == [
-        {
-            "Name": "Tripo3DUEBridge",
-            "Type": "Editor",
-            "LoadingPhase": "Default",
-        }
-    ]
-
-    protocol = (
-        TRIPO_PLUGIN
-        / "Source"
-        / "Tripo3DUEBridge"
-        / "Public"
-        / "TripoProtocol.h"
-    ).read_text(encoding="utf-8")
-    assert 'SERVER_HOST = TEXT("127.0.0.1")' in protocol
-    assert 'ASSET_IMPORT_ROOT = TEXT("/Game/TripoModels")' in protocol
-    assert "0.0.0.0" not in protocol
-
-    provenance = json.loads(
-        (TRIPO_PLUGIN / "LINGTU_PROVENANCE.json").read_text(encoding="utf-8")
-    )
-    assert provenance["source"]["archive_sha256"] == (
-        "6f1fb698eecae1d702707cedf737d2e2f064f666c62f60e673faeca7a1a60e05"
-    )
-    assert provenance["source"]["license_file_present"] is False
-    assert provenance["qualification"] == {
-        "distribution": "unqualified",
-        "allowed_usage": "local_editor_candidate_asset_import",
-        "runtime_dependency": False,
-        "world_package_authority": False,
-        "collision_authority": False,
-    }
 
 
 def test_has_targets_and_module_registration() -> None:

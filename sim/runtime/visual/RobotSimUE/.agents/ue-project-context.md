@@ -11,10 +11,9 @@ The repository-wide `.agents/ue-project-context.md` records the current boundary
 
 - Project: `RobotSimUE.uproject`, a Win64 Unreal visual host for LingTu simulation. Its `EngineAssociation` is empty; the installed engine used for local work is UE 5.8.1 (`D:\Program Files\Epic Games\UE_5.8`).
 - Targets: `RobotSimUE` and `RobotSimUEEditor`. The host module depends on Core, CoreUObject, and Engine.
-- Enabled project plugins: `LingTuSim`, `LCC4Unreal` (Win64), `PythonScriptPlugin`, `EditorScriptingUtilities`, `ModelContextProtocol`, `AllToolsets`, and `Terminal`. `Tripo3DUEBridge` is currently disabled because its source build requires an absent IXWebSocket library; its assets remain intact.
+- Enabled project plugins: `LingTuSim`, `LCC4Unreal` (Win64), `PythonScriptPlugin`, `EditorScriptingUtilities`, `ModelContextProtocol`, `AllToolsets`, and `Terminal`.
 - `LingTuSim` contains Runtime, Session, Visual, Sensors, and UI modules. MuJoCo owns physics and the simulation clock; UE applies immutable snapshots for presentation and render sensors. UE visuals must not become physics truth.
 - Existing maps are under `/Game/RobotSim/Maps/`, including `ThunderV4_RuntimePreview`, `OpenField_HF`, `Forest_HF_2km`, and `FactoryPark_HF`. The project has no configured default map; launchers and scripts choose a map explicitly.
-- The existing Tripo bridge imports ordinary PBR meshes. It is not a Gaussian Splat renderer and records no collision authority.
 - Before this slice, the project had no 3DGS plugin or GS scene asset. The local PoC now enables XGRIDS LCC4Unreal 3.4.0 in `RobotSimUE.uproject`. `Scripts/GSPOC/stage_xgrids_poc.ps1` mounts the vendor plugin and official sample data from outside the repository; both junctions are Git-ignored.
 - The generated `/Game/RobotSim/Maps/GSPOC_XGrids_LCC2` map renders the official LCC2 splats and contains a separate, invisible collision proxy exported from that LCC2's `data/mesh/*.ply` through Blender. The proxy uses `BlockAll` and complex-as-simple collision.
 - UE 5.8.1 locally reloaded the saved map with valid splat data. `Saved/GSPOC/persisted_evidence.json` records a ray hit that disappears when the proxy is ignored. This is a UE visual/interaction check; Thunder training physics remains with MuJoCo.

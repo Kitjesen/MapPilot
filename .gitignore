@@ -98,7 +98,6 @@ src/nav/services/plan/**/CMakeFiles/
 # Third-party calibration sample datasets and rendered paper assets. Keep the
 # calibration source/build files, but do not vendor hundreds of MiB of media.
 /tools/calibration/camera_lidar/livox_camera_calib/pics/
-/tools/calibration/camera_lidar/livox_camera_lidar_calibration/doc_resources/
 
 # Preserve versioned calibration fixtures/placeholders after moving the
 # offline toolbox under tools/. Generic log/ and output/ rules still ignore

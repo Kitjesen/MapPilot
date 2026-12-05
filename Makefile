@@ -141,10 +141,10 @@ docker-build:
 	@docker build -f docker/Dockerfile -t lingtu:latest .
 
 docker-run:
-	@docker compose -f docker-compose.dev.yml up -d dev
+	@docker compose -f docker/docker-compose.dev.yml up -d dev
 
 docker-stop:
-	@docker compose -f docker-compose.dev.yml stop dev
+	@docker compose -f docker/docker-compose.dev.yml stop dev
 
 docs:
 	@echo "LingTu documentation indexes:"
