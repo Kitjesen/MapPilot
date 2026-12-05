@@ -55,13 +55,16 @@ fn dedup_chunk(chunk: &[SurfaceCell]) -> (FastHashSet<u64>, Vec<SurfaceCell>) {
     (set, overflow)
 }
 
-/// Deduplicate and lexicographically sort `(x, y, z)` cells via packed-`u64`
-/// spatial hashing (parallelized above 100k cells), collapsing high-duplication
-/// raw point clouds before sorting.
+/// Deduplicate and lexicographically sort `(x, y, z)` cells via quantile-sharded
+/// parallel packed-`u64` partitioning (eliminating single-threaded HashSet merges
+/// and single-threaded full-map sorting on multi-million-point clouds).
 fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
     if cells.len() < DEDUP_HASH_THRESHOLD {
         cells.sort_unstable();
         cells.dedup();
+        return cells;
+    }
+    if cells.windows(2).all(|w| w[0] < w[1]) {
         return cells;
     }
     let threads = if cells.len() >= DEDUP_PARALLEL_THRESHOLD {
@@ -71,41 +74,116 @@ fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
     } else {
         1
     };
-    let (merged_set, mut overflow) = if threads > 1 {
-        let chunk_size = cells.len().div_ceil(threads);
-        let parts: Vec<(FastHashSet<u64>, Vec<SurfaceCell>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for chunk in cells.chunks(chunk_size) {
-                handles.push(scope.spawn(move || dedup_chunk(chunk)));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cell dedup worker panicked"))
-                .collect()
-        });
-        let mut iter = parts.into_iter();
-        let (mut primary, mut ov) = iter.next().unwrap_or_default();
-        for (set, mut extra) in iter {
-            if set.len() > primary.len() {
-                let mut larger = set;
-                larger.reserve(primary.len());
-                larger.extend(primary);
-                primary = larger;
-            } else {
-                primary.reserve(set.len());
-                primary.extend(set);
-            }
-            ov.append(&mut extra);
+    if threads <= 1 {
+        let (merged_set, mut overflow) = dedup_chunk(&cells);
+        drop(cells);
+        let mut keys: Vec<u64> = merged_set.into_iter().collect();
+        keys.sort_unstable();
+        let out: Vec<SurfaceCell> = keys.into_iter().map(unpack_cell).collect();
+        if overflow.is_empty() {
+            return out;
         }
-        (primary, ov)
-    } else {
-        dedup_chunk(&cells)
-    };
+        overflow.sort_unstable();
+        overflow.dedup();
+        return merge_sorted_dedup(&out, &overflow);
+    }
+
+    // Sample up to 2048 packed keys to pick `threads - 1` strictly-ordered quantile pivots
+    // so every shard owns a disjoint, balanced range of packed `(x, y, z)` keys.
+    let sample_n = 2048usize.min(cells.len());
+    let sample_step = (cells.len() / sample_n).max(1);
+    let mut samples: Vec<u64> = Vec::with_capacity(sample_n);
+    let mut idx = 0usize;
+    while idx < cells.len() && samples.len() < sample_n {
+        if let Some(k) = try_pack_cell(cells[idx]) {
+            samples.push(k);
+        }
+        idx += sample_step;
+    }
+    samples.sort_unstable();
+    let mut pivots: Vec<u64> = Vec::with_capacity(threads - 1);
+    if !samples.is_empty() {
+        for p in 1..threads {
+            let k = samples[p * samples.len() / threads];
+            if pivots.last() != Some(&k) {
+                pivots.push(k);
+            }
+        }
+    }
+    let shards = pivots.len() + 1;
+    let pivots_ref = pivots.as_slice();
+    let chunk_size = cells.len().div_ceil(threads);
+
+    // Phase 1: parallel per-chunk hash dedup (collapses 10x-40x point duplication in L2 cache),
+    // then scatter only the unique keys into disjoint quantile shards.
+    let scattered: Vec<(Vec<Vec<u64>>, Vec<SurfaceCell>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in cells.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let (set, overflow) = dedup_chunk(chunk);
+                let mut buckets: Vec<Vec<u64>> = (0..shards)
+                    .map(|_| Vec::with_capacity((set.len() / shards).max(16)))
+                    .collect();
+                for key in set {
+                    let sid = match pivots_ref.binary_search(&key) {
+                        Ok(pos) => pos + 1,
+                        Err(pos) => pos,
+                    };
+                    buckets[sid].push(key);
+                }
+                (buckets, overflow)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("cell scatter worker panicked"))
+            .collect()
+    });
     drop(cells);
 
-    let mut keys: Vec<u64> = merged_set.into_iter().collect();
-    keys.sort_unstable();
-    let out: Vec<SurfaceCell> = keys.into_iter().map(unpack_cell).collect();
+    let mut per_shard: Vec<Vec<Vec<u64>>> = (0..shards)
+        .map(|_| Vec::with_capacity(scattered.len()))
+        .collect();
+    let mut overflow = Vec::new();
+    for (mut buckets, mut ov) in scattered {
+        overflow.append(&mut ov);
+        for sid in (0..shards).rev() {
+            let v = buckets.pop().unwrap();
+            if !v.is_empty() {
+                per_shard[sid].push(v);
+            }
+        }
+    }
+
+    // Phase 2: parallel L2-hot sort + dedup + unpack per disjoint shard.
+    let sorted_shards: Vec<Vec<SurfaceCell>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(shards);
+        for inputs in per_shard {
+            handles.push(scope.spawn(move || {
+                let raw_n: usize = inputs.iter().map(Vec::len).sum();
+                if raw_n == 0 {
+                    return Vec::new();
+                }
+                let mut keys = Vec::with_capacity(raw_n);
+                for v in inputs {
+                    keys.extend_from_slice(&v);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                keys.into_iter().map(unpack_cell).collect()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("cell sort worker panicked"))
+            .collect()
+    });
+
+    let total_out: usize = sorted_shards.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total_out);
+    for shard in sorted_shards {
+        out.extend_from_slice(&shard);
+    }
     if overflow.is_empty() {
         return out;
     }

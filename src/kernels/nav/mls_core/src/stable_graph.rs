@@ -65,12 +65,27 @@ pub(crate) enum NodeSlotOp {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EdgeSlotOp {
+    Remove {
+        slot: usize,
+        old_a: StableNodeId,
+        old_b: StableNodeId,
+        moved_from: Option<(usize, StableNodeId, StableNodeId)>,
+    },
+    Upsert {
+        slot: usize,
+        old_endpoints: Option<(StableNodeId, StableNodeId)>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SurfaceGraphSlotOps {
     pub full_replace: bool,
     pub node_ops: Vec<NodeSlotOp>,
     pub removed_edge_slots: Vec<usize>,
     pub upserted_edge_slots: Vec<usize>,
+    pub edge_ops: Vec<EdgeSlotOp>,
 }
 
 /// Read-only or mutable source of previous wall distances for `update_local_surface`.
@@ -706,18 +721,30 @@ impl IncrementalGraph {
             }
         }
         ops.removed_edge_slots.reserve(delta.removed_edges.len());
+        ops.edge_ops
+            .reserve(delta.removed_edges.len() + delta.upserted_edges.len());
         for &id in &delta.removed_edges {
             if let Some(slot) = self.sg_edge_slots.remove(&id) {
+                let last_slot = graph.edges.len() - 1;
                 let removed = graph.edges.swap_remove(slot);
                 ops.removed_edge_slots.push(slot);
                 self.sg_live_corridor_cells = self
                     .sg_live_corridor_cells
                     .saturating_sub(removed.corridor_len as usize);
-                if slot < graph.edges.len() {
+                let moved_from = if slot < graph.edges.len() {
                     let moved = &graph.edges[slot];
                     let moved_id = edge_id(moved.a, moved.b);
                     self.sg_edge_slots.insert(moved_id, slot);
-                }
+                    Some((last_slot, moved.a, moved.b))
+                } else {
+                    None
+                };
+                ops.edge_ops.push(EdgeSlotOp::Remove {
+                    slot,
+                    old_a: removed.a,
+                    old_b: removed.b,
+                    moved_from,
+                });
             }
         }
         ops.upserted_edge_slots.reserve(delta.upserted_edges.len());
@@ -736,18 +763,27 @@ impl IncrementalGraph {
                 corridor_len: new_len as u32,
             };
             if let Some(&slot) = self.sg_edge_slots.get(&id) {
+                let old_e = graph.edges[slot];
                 self.sg_live_corridor_cells = self
                     .sg_live_corridor_cells
-                    .saturating_sub(graph.edges[slot].corridor_len as usize)
+                    .saturating_sub(old_e.corridor_len as usize)
                     + new_len;
                 graph.edges[slot] = new_edge;
                 ops.upserted_edge_slots.push(slot);
+                ops.edge_ops.push(EdgeSlotOp::Upsert {
+                    slot,
+                    old_endpoints: Some((old_e.a, old_e.b)),
+                });
             } else {
                 let slot = graph.edges.len();
                 self.sg_live_corridor_cells += new_len;
                 graph.edges.push(new_edge);
                 self.sg_edge_slots.insert(id, slot);
                 ops.upserted_edge_slots.push(slot);
+                ops.edge_ops.push(EdgeSlotOp::Upsert {
+                    slot,
+                    old_endpoints: None,
+                });
             }
         }
         // Compact dead corridor slices only when pool overhead exceeds 2x live data + 64K cells.

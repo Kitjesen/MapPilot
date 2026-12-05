@@ -3404,3 +3404,86 @@ fn update_region_keeps_caches_hot() {
         Some(&[0][..])
     );
 }
+
+// Sealing a narrow corridor splits one connected component into two, and clearing it
+// re-merges both components; incremental `CsrNodeLinks` + perimeter-BFS must match exact reachability.
+#[test]
+fn incremental_patch_handles_split_and_remerge() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 2,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.0,
+        max_step_cells: 2,
+        horizontal_hop_cells: 1,
+    };
+    // Build a 40x8 corridor framed by solid side walls so blocking x=19..21 splits it completely.
+    let mut occ = Vec::new();
+    for x in 0..40 {
+        for y in 0..8 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            if y == 0 || y == 7 {
+                for z in 1..=4 {
+                    occ.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 100_000,
+        smooth: 0,
+    };
+    let mk_pose = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk_pose(0.7, 0.8);
+    let goal = mk_pose(7.3, 0.8);
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+
+    // Seal the corridor across x=19..=21, y=1..=6 -> must split components and fail reachability.
+    let reg = RegionBounds::new(19, 21, 1, 6, 0, 4);
+    let mut seal = Vec::new();
+    for x in 19..=21 {
+        for y in 1..=6 {
+            for z in 0..=4 {
+                seal.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let _ = state.update_region(reg, &seal, &[]).expect("seal corridor");
+    assert!(
+        state.query_ground(start, goal, qcfg, &[], || false).is_err(),
+        "sealed corridor must be unreachable after incremental component split"
+    );
+
+    // Clear the wall back to floor -> must re-merge components and restore reachability.
+    let mut open = Vec::new();
+    for x in 19..=21 {
+        for y in 1..=6 {
+            open.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &open, &[]).expect("reopen corridor");
+    assert!(
+        state.query_ground(start, goal, qcfg, &[], || false).is_ok(),
+        "reopened corridor must restore reachability after incremental component merge"
+    );
+}

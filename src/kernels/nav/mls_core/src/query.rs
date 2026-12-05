@@ -7,7 +7,7 @@ use crate::corridor::OrderedF32;
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
-use crate::stable_graph::{LocalWallUpdate, NodeSlotOp, SurfaceGraphSlotOps};
+use crate::stable_graph::{EdgeSlotOp, LocalWallUpdate, NodeSlotOp, SurfaceGraphSlotOps};
 use crate::{
     edges, nodes, Edge, GraphConfig, PlannerState, RegionBounds, SurfaceCell, SurfaceGraph,
     SurfaceMap,
@@ -85,7 +85,7 @@ fn build_csr_and_components(
     num_nodes: usize,
     degrees: &[u32],
     resolved_edges: &[(u32, u32, u32)],
-) -> (CsrNodeLinks, Vec<u32>) {
+) -> (CsrNodeLinks, Vec<u32>, u32) {
     let mut offsets = Vec::with_capacity(num_nodes + 1);
     let mut total_links = 0u32;
     offsets.push(0u32);
@@ -104,8 +104,16 @@ fn build_csr_and_components(
         entries[pos_b] = (a, edge_idx | REVERSE_BIT);
         cursor[b as usize] += 1;
     }
-    let node_links = CsrNodeLinks { offsets, entries };
+    let node_links = CsrNodeLinks {
+        offsets,
+        entries,
+        patched: fast_map_with_capacity(0),
+    };
+    let (component_id, next_comp) = compute_components(num_nodes, &node_links);
+    (node_links, component_id, next_comp)
+}
 
+fn compute_components(num_nodes: usize, node_links: &CsrNodeLinks) -> (Vec<u32>, u32) {
     let mut component_id = vec![u32::MAX; num_nodes];
     let mut comp_stack = Vec::new();
     let mut next_comp = 0u32;
@@ -125,7 +133,7 @@ fn build_csr_and_components(
         }
         next_comp += 1;
     }
-    (node_links, component_id)
+    (component_id, next_comp)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,14 +141,64 @@ struct CsrNodeLinks {
     offsets: Vec<u32>,
     /// `(next_node_idx, edge_idx | (REVERSE_BIT if traversed b -> a))`.
     entries: Vec<(u32, u32)>,
+    /// Sparse per-node overlay updated in O(changed_edges) during incremental region edits.
+    patched: FastHashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl CsrNodeLinks {
     #[inline]
     fn neighbors(&self, node: usize) -> &[(u32, u32)] {
-        let start = self.offsets[node] as usize;
-        let end = self.offsets[node + 1] as usize;
-        &self.entries[start..end]
+        if !self.patched.is_empty() {
+            if let Some(v) = self.patched.get(&(node as u32)) {
+                return v.as_slice();
+            }
+        }
+        if node + 1 < self.offsets.len() {
+            let start = self.offsets[node] as usize;
+            let end = self.offsets[node + 1] as usize;
+            &self.entries[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    fn ensure_mut(&mut self, node: u32) -> &mut Vec<(u32, u32)> {
+        let idx = node as usize;
+        self.patched.entry(node).or_insert_with(|| {
+            if idx + 1 < self.offsets.len() {
+                let start = self.offsets[idx] as usize;
+                let end = self.offsets[idx + 1] as usize;
+                self.entries[start..end].to_vec()
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn remove_edge_entry(&mut self, node: u32, edge_slot: u32) {
+        let list = self.ensure_mut(node);
+        if let Some(pos) = list.iter().position(|&(_, code)| (code & EDGE_MASK) == edge_slot) {
+            list.swap_remove(pos);
+        }
+    }
+
+    fn remap_edge_slot(&mut self, node: u32, old_slot: u32, new_slot: u32) {
+        let list = self.ensure_mut(node);
+        for item in list.iter_mut() {
+            if (item.1 & EDGE_MASK) == old_slot {
+                item.1 = new_slot | (item.1 & REVERSE_BIT);
+                break;
+            }
+        }
+    }
+
+    fn remap_neighbor_node(&mut self, node: u32, old_nb: u32, new_nb: u32) {
+        let list = self.ensure_mut(node);
+        for item in list.iter_mut() {
+            if item.0 == old_nb {
+                item.0 = new_nb;
+            }
+        }
     }
 }
 
@@ -215,6 +273,7 @@ pub(crate) struct Surface {
     cell_to_node: Vec<u32>,
     node_links: CsrNodeLinks,
     component_id: Vec<u32>,
+    next_comp_id: u32,
     edge_aabbs: Vec<[i32; 6]>,
     graph_max_step_cells: i32,
     graph_max_slope_ratio: f64,
@@ -301,34 +360,119 @@ impl Surface {
         let mut graph_max_step_cells = 0i32;
         let mut graph_max_slope_ratio = 0.0f64;
 
-        for (i, edge) in graph.edges.iter().enumerate() {
-            let (Some(a_u32), Some(b_u32)) = (lookup_node(edge.a), lookup_node(edge.b)) else {
-                edge_aabbs.push([i32::MAX, i32::MIN, i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
-                corridors_match_endpoints = false;
-                continue;
-            };
-            let a = a_u32 as usize;
-            let b = b_u32 as usize;
-            let info = inspect_edge(
-                edge,
-                graph.nodes[a].cell,
-                graph.nodes[b].cell,
-                graph.edge_corridor(edge),
-            );
-            all_unit_edges &= info.unit_edge;
-            corridors_match_endpoints &= info.corridor_matches;
-            metric_costs &= info.metric_ok;
-            graph_max_step_cells = graph_max_step_cells.max(info.max_step_cells);
-            if info.max_slope_ratio > graph_max_slope_ratio {
-                graph_max_slope_ratio = info.max_slope_ratio;
+        let inspect_threads = if graph.edges.len() >= 131_072 {
+            std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+        } else {
+            1
+        };
+        if inspect_threads <= 1 {
+            for (i, edge) in graph.edges.iter().enumerate() {
+                let (Some(a_u32), Some(b_u32)) = (lookup_node(edge.a), lookup_node(edge.b)) else {
+                    edge_aabbs.push([i32::MAX, i32::MIN, i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
+                    corridors_match_endpoints = false;
+                    continue;
+                };
+                let a = a_u32 as usize;
+                let b = b_u32 as usize;
+                let info = inspect_edge(
+                    edge,
+                    graph.nodes[a].cell,
+                    graph.nodes[b].cell,
+                    graph.edge_corridor(edge),
+                );
+                all_unit_edges &= info.unit_edge;
+                corridors_match_endpoints &= info.corridor_matches;
+                metric_costs &= info.metric_ok;
+                graph_max_step_cells = graph_max_step_cells.max(info.max_step_cells);
+                if info.max_slope_ratio > graph_max_slope_ratio {
+                    graph_max_slope_ratio = info.max_slope_ratio;
+                }
+                edge_aabbs.push(info.aabb);
+                degrees[a] += 1;
+                degrees[b] += 1;
+                resolved_edges.push((a_u32, b_u32, i as u32));
             }
-            edge_aabbs.push(info.aabb);
-            degrees[a] += 1;
-            degrees[b] += 1;
-            resolved_edges.push((a_u32, b_u32, i as u32));
+        } else {
+            let chunk_size = graph.edges.len().div_ceil(inspect_threads);
+            let id_lut_ref = id_to_slot.as_deref();
+            let sparse_ref = sparse_node_indices.as_ref();
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(inspect_threads);
+                for (ci, chunk) in graph.edges.chunks(chunk_size).enumerate() {
+                    let base_i = ci * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        let mut local_aabbs = Vec::with_capacity(chunk.len());
+                        let mut local_res = Vec::with_capacity(chunk.len());
+                        let mut l_unit = true;
+                        let mut l_match = true;
+                        let mut l_metric = true;
+                        let mut l_step = 0i32;
+                        let mut l_slope = 0.0f64;
+                        let lookup = |id: u32| -> Option<u32> {
+                            if let Some(lut) = id_lut_ref {
+                                lut.get(id as usize).copied().filter(|&s| s != u32::MAX)
+                            } else {
+                                sparse_ref.and_then(|m| m.get(&id).copied())
+                            }
+                        };
+                        for (off, edge) in chunk.iter().enumerate() {
+                            let (Some(a_u32), Some(b_u32)) = (lookup(edge.a), lookup(edge.b)) else {
+                                local_aabbs.push([
+                                    i32::MAX,
+                                    i32::MIN,
+                                    i32::MAX,
+                                    i32::MIN,
+                                    i32::MAX,
+                                    i32::MIN,
+                                ]);
+                                l_match = false;
+                                continue;
+                            };
+                            let info = inspect_edge(
+                                edge,
+                                graph.nodes[a_u32 as usize].cell,
+                                graph.nodes[b_u32 as usize].cell,
+                                graph.edge_corridor(edge),
+                            );
+                            l_unit &= info.unit_edge;
+                            l_match &= info.corridor_matches;
+                            l_metric &= info.metric_ok;
+                            l_step = l_step.max(info.max_step_cells);
+                            if info.max_slope_ratio > l_slope {
+                                l_slope = info.max_slope_ratio;
+                            }
+                            local_aabbs.push(info.aabb);
+                            local_res.push((a_u32, b_u32, (base_i + off) as u32));
+                        }
+                        (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("edge inspect worker panicked"))
+                    .collect()
+            });
+            for (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope) in parts {
+                all_unit_edges &= l_unit;
+                corridors_match_endpoints &= l_match;
+                metric_costs &= l_metric;
+                graph_max_step_cells = graph_max_step_cells.max(l_step);
+                if l_slope > graph_max_slope_ratio {
+                    graph_max_slope_ratio = l_slope;
+                }
+                edge_aabbs.extend_from_slice(&local_aabbs);
+                for &(a_u32, b_u32, _) in &local_res {
+                    degrees[a_u32 as usize] += 1;
+                    degrees[b_u32 as usize] += 1;
+                }
+                resolved_edges.extend_from_slice(&local_res);
+            }
         }
 
-        let (node_links, component_id) =
+        let (node_links, component_id, next_comp_id) =
             build_csr_and_components(num_nodes, &degrees, &resolved_edges);
 
         let full_surface_graph = metric_costs
@@ -363,6 +507,7 @@ impl Surface {
             cell_to_node,
             node_links,
             component_id,
+            next_comp_id,
             edge_aabbs,
             graph_max_step_cells,
             graph_max_slope_ratio,
@@ -593,7 +738,68 @@ impl Surface {
             }
         }
 
-        // 3. Replay exact node slot mutations onto `node_cells`, `cell_to_node`, `id_to_slot`.
+        // 3. Incrementally patch `node_links` + `component_id` in O(changed_edges) before/during
+        // node-slot mutations so small local edits avoid scanning all edges or full-graph DFS.
+        let mut perimeter_nodes: Vec<u32> = Vec::new();
+        let mut removed_node_slots: Vec<u32> = Vec::new();
+        let mut added_node_slots: Vec<u32> = Vec::new();
+        let mut added_edge_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut links_ok = true;
+
+        // 3a. Replay edge removals & overwrites while `id_to_slot` still reflects pre-patch slots.
+        for &eop in &slot_ops.edge_ops {
+            match eop {
+                EdgeSlotOp::Remove {
+                    slot,
+                    old_a,
+                    old_b,
+                    moved_from,
+                } => {
+                    let sa = id_to_slot.get(old_a as usize).copied().unwrap_or(u32::MAX);
+                    let sb = id_to_slot.get(old_b as usize).copied().unwrap_or(u32::MAX);
+                    if sa == u32::MAX || sb == u32::MAX {
+                        links_ok = false;
+                        break;
+                    }
+                    self.node_links.remove_edge_entry(sa, slot as u32);
+                    self.node_links.remove_edge_entry(sb, slot as u32);
+                    perimeter_nodes.push(sa);
+                    perimeter_nodes.push(sb);
+                    if let Some((old_last, ma, mb)) = moved_from {
+                        let sma = id_to_slot.get(ma as usize).copied().unwrap_or(u32::MAX);
+                        let smb = id_to_slot.get(mb as usize).copied().unwrap_or(u32::MAX);
+                        if sma == u32::MAX || smb == u32::MAX {
+                            links_ok = false;
+                            break;
+                        }
+                        self.node_links
+                            .remap_edge_slot(sma, old_last as u32, slot as u32);
+                        self.node_links
+                            .remap_edge_slot(smb, old_last as u32, slot as u32);
+                    }
+                }
+                EdgeSlotOp::Upsert {
+                    slot,
+                    old_endpoints: Some((oa, ob)),
+                } => {
+                    let sa = id_to_slot.get(oa as usize).copied().unwrap_or(u32::MAX);
+                    let sb = id_to_slot.get(ob as usize).copied().unwrap_or(u32::MAX);
+                    if sa == u32::MAX || sb == u32::MAX {
+                        links_ok = false;
+                        break;
+                    }
+                    self.node_links.remove_edge_entry(sa, slot as u32);
+                    self.node_links.remove_edge_entry(sb, slot as u32);
+                }
+                EdgeSlotOp::Upsert {
+                    old_endpoints: None,
+                    ..
+                } => {}
+            }
+        }
+
+        // 3b. Replay exact node slot mutations onto `node_cells`, `cell_to_node`, `id_to_slot`,
+        // `node_links`, and `component_id`.
         let dense_limit = graph
             .nodes
             .len()
@@ -608,6 +814,43 @@ impl Surface {
                 } => {
                     if slot >= self.node_cells.len() {
                         return false;
+                    }
+                    let old_last = self.node_cells.len() - 1;
+                    if links_ok {
+                        // Any remaining neighbor of `slot` (if edges weren't already stripped)
+                        // becomes part of the boundary; `slot` itself is being deleted.
+                        for &(nb, _) in self.node_links.neighbors(slot) {
+                            perimeter_nodes.push(nb);
+                        }
+                        let moved_list = if slot < old_last {
+                            Some(self.node_links.neighbors(old_last).to_vec())
+                        } else {
+                            None
+                        };
+                        self.node_links.patched.remove(&(old_last as u32));
+                        if let Some(mlist) = moved_list {
+                            for &(nb, _) in &mlist {
+                                if nb as usize != old_last {
+                                    self.node_links.remap_neighbor_node(
+                                        nb,
+                                        old_last as u32,
+                                        slot as u32,
+                                    );
+                                }
+                            }
+                            self.node_links.patched.insert(slot as u32, mlist);
+                        } else {
+                            self.node_links.patched.remove(&(slot as u32));
+                        }
+                        self.component_id.swap_remove(slot);
+                        for p in &mut perimeter_nodes {
+                            if *p == slot as u32 {
+                                *p = u32::MAX;
+                            } else if *p == old_last as u32 {
+                                *p = slot as u32;
+                            }
+                        }
+                        removed_node_slots.push(slot as u32);
                     }
                     let old_ci = self.node_cells[slot];
                     if old_ci != u32::MAX
@@ -649,6 +892,11 @@ impl Surface {
                         self.node_cells[slot] = new_ci;
                     } else if slot == self.node_cells.len() {
                         self.node_cells.push(new_ci);
+                        if links_ok {
+                            self.node_links.patched.insert(slot as u32, Vec::new());
+                            self.component_id.push(u32::MAX);
+                            added_node_slots.push(slot as u32);
+                        }
                     } else {
                         return false;
                     }
@@ -663,7 +911,7 @@ impl Surface {
             return false;
         }
 
-        // 4. Replay exact edge slot mutations onto `edge_aabbs` and edge invariants.
+        // 4. Replay exact edge slot mutations onto `edge_aabbs`, edge invariants, and `node_links`.
         for &slot in &slot_ops.removed_edge_slots {
             if slot >= self.edge_aabbs.len() {
                 return false;
@@ -704,35 +952,165 @@ impl Surface {
             } else {
                 return false;
             }
+            if links_ok {
+                let s_u32 = slot as u32;
+                self.node_links.ensure_mut(a_u32).push((b_u32, s_u32));
+                self.node_links
+                    .ensure_mut(b_u32)
+                    .push((a_u32, s_u32 | REVERSE_BIT));
+                added_edge_pairs.push((a_u32, b_u32));
+            }
         }
         if self.edge_aabbs.len() != graph.edges.len() {
             return false;
         }
 
-        // 5. Rebuild compact CSR node links + component IDs via O(1) array lookups (no hashing/corridors).
+        // 5. Verify/update `component_id` via exact local perimeter BFS (< 0.2 ms when no split/merge),
+        // compacting or rebuilding full CSR only if overlay grows large or topology splits/merges.
         let num_nodes = graph.nodes.len();
-        let mut degrees = vec![0u32; num_nodes];
-        let mut resolved_edges = Vec::with_capacity(graph.edges.len());
-        for (i, edge) in graph.edges.iter().enumerate() {
-            let a_u32 = id_to_slot
-                .get(edge.a as usize)
-                .copied()
-                .unwrap_or(u32::MAX);
-            let b_u32 = id_to_slot
-                .get(edge.b as usize)
-                .copied()
-                .unwrap_or(u32::MAX);
-            if a_u32 == u32::MAX || b_u32 == u32::MAX {
-                return false;
+        let need_compact = !links_ok
+            || self.component_id.len() != num_nodes
+            || self.node_links.patched.len().saturating_mul(8) > num_nodes.max(2048);
+        if need_compact {
+            let mut degrees = vec![0u32; num_nodes];
+            let mut resolved_edges = Vec::with_capacity(graph.edges.len());
+            for (i, edge) in graph.edges.iter().enumerate() {
+                let a_u32 = id_to_slot
+                    .get(edge.a as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                let b_u32 = id_to_slot
+                    .get(edge.b as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if a_u32 == u32::MAX || b_u32 == u32::MAX {
+                    return false;
+                }
+                degrees[a_u32 as usize] += 1;
+                degrees[b_u32 as usize] += 1;
+                resolved_edges.push((a_u32, b_u32, i as u32));
             }
-            degrees[a_u32 as usize] += 1;
-            degrees[b_u32 as usize] += 1;
-            resolved_edges.push((a_u32, b_u32, i as u32));
+            let (node_links, component_id, next_comp_id) =
+                build_csr_and_components(num_nodes, &degrees, &resolved_edges);
+            self.node_links = node_links;
+            self.component_id = component_id;
+            self.next_comp_id = next_comp_id;
+        } else {
+            let mut comp_dirty = false;
+            // Assign components to newly added nodes; detect merges across distinct components.
+            if !added_node_slots.is_empty() {
+                let mut stack = Vec::new();
+                let mut group = Vec::new();
+                for &seed in &added_node_slots {
+                    if (seed as usize) >= num_nodes || self.component_id[seed as usize] != u32::MAX
+                    {
+                        continue;
+                    }
+                    group.clear();
+                    stack.clear();
+                    stack.push(seed);
+                    self.component_id[seed as usize] = u32::MAX - 1;
+                    let mut adj_comp: Option<u32> = None;
+                    while let Some(u) = stack.pop() {
+                        group.push(u);
+                        for &(v, _) in self.node_links.neighbors(u as usize) {
+                            let vc = self.component_id[v as usize];
+                            if vc == u32::MAX {
+                                self.component_id[v as usize] = u32::MAX - 1;
+                                stack.push(v);
+                            } else if vc != u32::MAX - 1 {
+                                match adj_comp {
+                                    None => adj_comp = Some(vc),
+                                    Some(prev) if prev != vc => {
+                                        comp_dirty = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if comp_dirty {
+                        break;
+                    }
+                    let assigned = match adj_comp {
+                        Some(c) => c,
+                        None => {
+                            let c = self.next_comp_id;
+                            self.next_comp_id = self.next_comp_id.saturating_add(1);
+                            c
+                        }
+                    };
+                    for &u in &group {
+                        self.component_id[u as usize] = assigned;
+                    }
+                }
+            }
+            if !comp_dirty {
+                for &(a, b) in &added_edge_pairs {
+                    if self.component_id[a as usize] != self.component_id[b as usize] {
+                        comp_dirty = true;
+                        break;
+                    }
+                }
+            }
+            // Exact perimeter connectivity proof: if every surviving perimeter node sharing an
+            // original `component_id` stays mutually reachable in G' (via bounded local BFS),
+            // then no connected component anywhere in the graph was split.
+            if !comp_dirty && (!perimeter_nodes.is_empty() || !removed_node_slots.is_empty()) {
+                perimeter_nodes.retain(|&u| (u as usize) < num_nodes);
+                perimeter_nodes.sort_unstable();
+                perimeter_nodes.dedup();
+                let mut by_comp = fast_map_with_capacity::<u32, Vec<u32>>(4);
+                for &u in &perimeter_nodes {
+                    let c = self.component_id[u as usize];
+                    if c != u32::MAX {
+                        by_comp.entry(c).or_default().push(u);
+                    }
+                }
+                const MAX_LOCAL_BFS_POPS: usize = 2048;
+                let mut bfs_q = std::collections::VecDeque::new();
+                let mut visited = fast_set_with_capacity::<u32>(256);
+                for (_, group) in by_comp {
+                    if group.len() <= 1 {
+                        continue;
+                    }
+                    let target_set: FastHashSet<u32> = group.iter().copied().collect();
+                    let mut remaining = target_set.len() - 1;
+                    bfs_q.clear();
+                    visited.clear();
+                    let root = group[0];
+                    visited.insert(root);
+                    bfs_q.push_back(root);
+                    let mut pops = 0usize;
+                    while let Some(u) = bfs_q.pop_front() {
+                        pops += 1;
+                        for &(v, _) in self.node_links.neighbors(u as usize) {
+                            if visited.insert(v) {
+                                if target_set.contains(&v) {
+                                    remaining -= 1;
+                                    if remaining == 0 {
+                                        break;
+                                    }
+                                }
+                                bfs_q.push_back(v);
+                            }
+                        }
+                        if remaining == 0 || pops >= MAX_LOCAL_BFS_POPS {
+                            break;
+                        }
+                    }
+                    if remaining > 0 {
+                        comp_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if comp_dirty {
+                let (component_id, next_comp_id) = compute_components(num_nodes, &self.node_links);
+                self.component_id = component_id;
+                self.next_comp_id = next_comp_id;
+            }
         }
-        let (node_links, component_id) =
-            build_csr_and_components(num_nodes, &degrees, &resolved_edges);
-        self.node_links = node_links;
-        self.component_id = component_id;
         self.adjacency.take();
         self.full_surface_graph = false;
         self.trusted_graph = self.trusted_source
