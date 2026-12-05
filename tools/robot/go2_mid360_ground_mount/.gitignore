@@ -2,3 +2,17 @@ __pycache__/
 *.pyc
 reference/*.stp
 reference/*.SLDPRT
+
+# Generated CAD, mesh caches, slicer packages, and offline previews.
+# Regenerate locally via generate.py / raised_box/generate_box.py / preview.py.
+cad/*.stl
+cad/mount.scad
+print/*.stl
+*.zip
+*.3mf
+*.pdf
+*.png
+raised_box/**/*.stl
+raised_box/**/*.STL
+raised_box/**/*.npz
+**/H2C_preparation/

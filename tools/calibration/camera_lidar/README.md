@@ -112,14 +112,6 @@ These vendored tools are kept for field comparison and special calibration setup
 - **License**: GPL-2.0-only.
 - **Boundary**: vendored snapshot for offline comparison only; do not merge or bundle it into the product runtime/release.
 
-### livox_camera_lidar_calibration (Livox-SDK Official)
-
-[livox_camera_lidar_calibration](https://github.com/Livox-SDK/livox_camera_lidar_calibration) is Livox's official target-based calibration solution. It uses calibration board corners and includes camera intrinsic calibration, point cloud projection, and coloring tools.
-
-- **Prerequisites**: ROS1, Livox SDK, PCL, Ceres.
-- **Strengths**: official Livox support.
-- **Boundary**: MIT-licensed vendored snapshot for offline use; requires a physical calibration board, typically around 1 x 1.5 m.
-
 ## Important Notes
 
 - Livox Mid-360 is a non-repetitive scan LiDAR. Keep the robot stationary during recording for good point cloud accumulation.

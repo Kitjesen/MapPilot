@@ -36,7 +36,7 @@ Product session：`product-3e881b1157b34649aac68126c08ff6ec`。
 
 原始证据原位于仓库 `artifacts/factory_workshop/v2-main-upgrade/`，
 已于 2026-09-29 整包移入仓库外归档；位置与恢复方法见
-[历史产物说明](../../../../artifacts/README.md#本机历史归档)。文件包括：
+[历史产物说明](../../../../artifacts/README.md#历史归档)。文件包括：
 `product-start-cold-budget.log`、`run-plan.json`、`ready-nav-status.json`、
 `ready-mapd-status.json`、`final-motion.json`、`final-sensors.json`、
 `final-feeder-live.json`、`product-stop.json`、`final-stop.json`。
