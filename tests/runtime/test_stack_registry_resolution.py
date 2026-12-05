@@ -184,7 +184,7 @@ def test_perception_stack_prefers_registered_scene_and_camera_modules():
     try:
         clear()
 
-        @register("camera", "orbbec")
+        @register("camera", "dds")
         class FakeCamera(Module, layer=1):
             pass
 
@@ -224,7 +224,7 @@ def test_perception_stack_defaults_external_camera_to_canonical_backend():
 
         assert "camera" in _entry_names(bp)
         camera_cls = bp._entries[_entry_names(bp).index("camera")].module_cls
-        assert camera_cls.__module__ == "drivers.real.camera.module"
+        assert camera_cls.__module__ == "drivers.real.camera.dds_module"
         assert "PerceptionModule" in _entry_names(bp)
     finally:
         restore(saved)
@@ -270,7 +270,7 @@ def test_perception_stack_resolves_camera_for_mujoco_role(monkeypatch):
     try:
         clear()
 
-        @register("camera", "sim")
+        @register("camera", "dds")
         class FakeCamera(Module, layer=1):
             pass
 
@@ -298,7 +298,7 @@ def test_perception_stack_resolves_camera_for_external_camera(monkeypatch):
     try:
         clear()
 
-        @register("camera", "orbbec")
+        @register("camera", "dds")
         class FakeCamera(Module, layer=1):
             pass
 
@@ -310,12 +310,18 @@ def test_perception_stack_resolves_camera_for_external_camera(monkeypatch):
 
         bp = perception_stack.perception(
             detector="bpu",
-            camera_backend="orbbec",
+            camera_backend="dds",
             use_driver_camera=False,
         )
 
         assert _entry_classes(bp) == [FakeCamera, FakePerception]
         assert _entry_names(bp) == ["camera", "PerceptionModule"]
+        with pytest.raises(ValueError, match="unsupported camera backend"):
+            perception_stack.perception(
+                detector="bpu",
+                camera_backend="orbbec",
+                use_driver_camera=False,
+            )
     finally:
         restore(saved)
 

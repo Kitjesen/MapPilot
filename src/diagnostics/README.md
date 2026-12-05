@@ -11,9 +11,7 @@ diagnostics/
   runtime_contract.py    read-only topic/frame/data-flow/Product projections
   saved_map_display.py   text output for the saved-map gate
   field/
-    doctor.py            current Gateway/native readiness snapshot
     dds_readiness.py     one-shot native DDS Topic liveness report
-    soak.py              bounded non-motion readiness and process-resource sample
     field_check.py       one read-only Product field summary
     gateway_acceptance.py
                          evaluate the current Gateway/readiness snapshots
@@ -21,7 +19,6 @@ diagnostics/
     gates.py             operator-facing field-gate command descriptions
     runtime_evidence.py  native Gateway runtime evidence collector
     map_artifacts.py     saved-map artifact gate
-    service_readiness.py native service and DDS readiness collector
     inspection.py        saved-location path preview; never executes motion
     go2_mid360_no_motion.py
                          Go2 + MID-360 field check with motion disabled

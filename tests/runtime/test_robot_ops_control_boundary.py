@@ -18,10 +18,18 @@ def test_python_acceptance_implementations_live_with_diagnostics() -> None:
     for module in (
         "runtime_evidence.py",
         "map_artifacts.py",
-        "service_readiness.py",
     ):
         assert (field / module).is_file()
-    for retired in ("map_acceptance.py", "system_acceptance.py", "ble.py", "gate_support.py", "motion_smoke.py"):
+    for retired in (
+        "map_acceptance.py",
+        "system_acceptance.py",
+        "ble.py",
+        "gate_support.py",
+        "motion_smoke.py",
+        "doctor.py",
+        "service_readiness.py",
+        "soak.py",
+    ):
         assert not (field / retired).exists()
 
     assert not list((ROOT / "scripts/gates").glob("*.py"))

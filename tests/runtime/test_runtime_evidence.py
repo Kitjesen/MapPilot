@@ -29,7 +29,7 @@ from diagnostics.runtime_contract import (
     runtime_data_flow_topics,
 )
 from message.topics import TOPICS
-from runtime.adapters.topics import adapter_remappings
+from runtime.adapters.topics import adapter_aliases
 from runtime.tf.frames import (
     FRAME_LINKS,
     REAL_RUNTIME_REQUIRED_TOPIC_FRAME_IDS,
@@ -128,7 +128,8 @@ def test_core_message_defaults_use_runtime_frame_helpers() -> None:
 
 
 def test_ltlio_adapter_exposes_native_odometry_source() -> None:
-    assert adapter_remappings("ltlio")["/Odometry"] == TOPICS.odometry
+    targets = {alias.source: alias.target for alias in adapter_aliases("ltlio")}
+    assert targets["/Odometry"] == TOPICS.odometry
 
 
 def _safe_report() -> dict:

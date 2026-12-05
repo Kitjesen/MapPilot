@@ -599,7 +599,6 @@ class SystemdRunner:
         plan: RunPlan,
         *,
         dry_run: bool = False,
-        defer_rollback: bool = False,
         on_process_ready: Callable[[ProcessSpec], None] | None = None,
         on_process_started: Callable[[ProcessSpec], None] | None = None,
     ) -> ProcessReport:
@@ -713,8 +712,7 @@ class SystemdRunner:
         except Exception as exc:
             report.error = str(exc) or exc.__class__.__name__
             report.status = "failed"
-            if not defer_rollback:
-                self._rollback(plan, started, report)
+            self._rollback(plan, started, report)
             raise ProcessFailed(report) from exc
 
         report.ok = True
@@ -761,59 +759,6 @@ class SystemdRunner:
                 for target, error in failures
             )
             report.error = f"failed to stop Product processes: {details}"
-            report.status = "failed"
-            raise ProcessFailed(report) from failures[0][1]
-        report.ok = True
-        report.status = "stopped"
-        return report
-
-    def quiesce(self, plan: RunPlan, *, dry_run: bool = False) -> ProcessReport:
-        """Stop every mode target that can conflict with this plan."""
-
-        self._validate_plan(plan)
-        self._require_processes(plan)
-        targets = tuple(plan.stop_before_start)
-        report = ProcessReport(
-            product=plan.product,
-            env=plan.env,
-            action="quiesce",
-            dry_run=dry_run,
-            planned=list(targets),
-        )
-        if dry_run:
-            report.ok = True
-            report.status = "planned"
-            return report
-
-        process_by_target = {
-            process.target: process for process in plan.available_processes
-        }
-        timeouts = {
-            process.target: process.timeout_s for process in plan.available_processes
-        }
-        failures: list[tuple[str, Exception]] = []
-        for target in targets:
-            try:
-                process = process_by_target.get(target)
-                if process is None:
-                    if not self._target_needs_stop(target):
-                        continue
-                    self._manager.stop(target, float(timeouts.get(target, 15)))
-                else:
-                    if not self._should_stop_process(process):
-                        continue
-                    evidence = self._stop_process(
-                        process,
-                        float(process.timeout_s),
-                    )
-                    if evidence:
-                        report.stop_evidence[process.name] = evidence
-                report.stopped.append(target)
-            except Exception as exc:
-                failures.append((target, exc))
-        if failures:
-            details = "; ".join(f"{target}: {str(error) or error.__class__.__name__}" for target, error in failures)
-            report.error = f"failed to quiesce Product processes: {details}"
             report.status = "failed"
             raise ProcessFailed(report) from failures[0][1]
         report.ok = True

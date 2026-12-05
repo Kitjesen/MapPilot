@@ -7,6 +7,7 @@ over local callbacks, SHM, DDS, LCM, or another adapter.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -253,18 +254,18 @@ class MapObservationFrame:
         """Transform the accepted sensor-frame scan into the map frame."""
         points = np.asarray(self.points, dtype=np.float32)
         q = self.map_sensor_transform.rotation
-        quat = np.asarray([q.x, q.y, q.z, q.w], dtype=np.float64)
-        quat /= np.linalg.norm(quat)
-        x, y, z, w = (float(value) for value in quat)
-        rotation = np.asarray(
+        qx, qy, qz, qw = float(q.x), float(q.y), float(q.z), float(q.w)
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        x, y, z, w = qx / norm, qy / norm, qz / norm, qw / norm
+        rotation_t = np.array(
             [
-                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-                [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-                [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+                [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+                [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
             ],
             dtype=np.float64,
         )
-        translation = np.asarray(
+        translation = np.array(
             [
                 self.map_sensor_transform.translation.x,
                 self.map_sensor_transform.translation.y,
@@ -272,9 +273,13 @@ class MapObservationFrame:
             ],
             dtype=np.float64,
         )
-        xyz = points[:, :3].astype(np.float64, copy=False) @ rotation.T + translation
-        mapped = points.copy()
-        mapped[:, :3] = xyz.astype(np.float32)
+        xyz = points[:, :3].astype(np.float64, copy=False) @ rotation_t
+        xyz += translation
+        if points.shape[1] == 3:
+            return xyz.astype(np.float32)
+        mapped = np.empty_like(points)
+        mapped[:, :3] = xyz
+        mapped[:, 3:] = points[:, 3:]
         return mapped
 
     def to_map_pointcloud2(self) -> PointCloud2:

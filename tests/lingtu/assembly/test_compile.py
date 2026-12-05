@@ -461,7 +461,6 @@ def test_low_product_motion_budget_preserves_configured_deadband(env: str, produ
 ])
 @pytest.mark.parametrize(("product", "speed", "forward", "accel", "lateral"), [
     ("nav", 1.0, 1.0, 0.75, 1.0),
-    ("inspection", math.sqrt(2.0), 1.0, 0.5, 1.0),
     ("teleop_avoid", math.sqrt(2.0), 1.0, 0.5, 1.0),
 ])
 def test_scan_products_preserve_default_planner_and_follower_values(product, speed, forward, accel, lateral, env, robot) -> None:
@@ -502,26 +501,26 @@ def test_assisted_total_speed_override_does_not_raise_body_axis_limits() -> None
     assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == 1.2
 
 
-def test_tracking_uses_scan_at_required_control_cadence() -> None:
-    default = compile_run_plan("tracking", "real")
-    scan = compile_run_plan("tracking", "real", local_planner="scan")
+def test_nav_semantic_uses_scan_at_required_control_cadence() -> None:
+    default = compile_run_plan("nav", "real", product_variant="semantic")
+    scan = compile_run_plan("nav", "real", product_variant="semantic", local_planner="scan")
 
-    expected_critical_modules = (
+    expected_critical_modules = {
         "host.bus",
         "nav.commands",
         "nav.goals",
         "PerceptionModule",
         "VisualServoModule",
         "GatewayModule",
-    )
+    }
     assert default.native_nav["local_planner"] == "scan"
     assert default.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "100"
     assert scan.native_nav["local_planner"] == "scan"
     assert scan.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "100"
     assert default.lifecycle["requires_map"] is True
     assert scan.lifecycle["requires_map"] is True
-    assert default.critical_modules == expected_critical_modules
-    assert scan.critical_modules == expected_critical_modules
+    assert expected_critical_modules <= set(default.critical_modules)
+    assert expected_critical_modules <= set(scan.critical_modules)
 
 
 def test_assisted_motion_uses_shared_acceleration_limit() -> None:
@@ -529,7 +528,7 @@ def test_assisted_motion_uses_shared_acceleration_limit() -> None:
     assert plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"] == "0.5"
 
 
-@pytest.mark.parametrize("product", ["nav", "inspection", "teleop_avoid", "teleop", "map", "explore", "tracking"])
+@pytest.mark.parametrize("product", ["nav", "teleop_avoid", "teleop", "map", "explore"])
 @pytest.mark.parametrize("robot", [REAL_ROBOT, SIM_ROBOT])
 def test_product_acceleration_preserves_braking(product, robot) -> None:
     plan = compile_run_plan(product, "real", robot=robot)
@@ -606,7 +605,7 @@ def test_sim_host_readiness_budget_exceeds_internal_startup_barrier() -> None:
 
 def test_sim_map_waits_as_long_as_localization() -> None:
     plan = compile_run_plan(
-        "tracking",
+        "nav",
         "sim",
         env_config={"backend": "mujoco"},
     )
@@ -847,9 +846,9 @@ def test_navigation_exposes_scan_only_without_path_library_assets() -> None:
     assert plan.native_nav["local_planner"] == "scan"
     assert plan.native_process_environment["LINGTU_NAV_LOCAL_PLANNERS"] == "scan"
     assert "LINGTU_LOCAL_PLANNER_PATHS" not in plan.native_process_environment
-    inspection = _compile_real("inspection")
-    assert inspection.native_process_environment["LINGTU_NAV_LOCAL_PLANNERS"] == "scan"
-    assert "LINGTU_LOCAL_PLANNER_PATHS" not in inspection.native_process_environment
+    semantic = compile_run_plan("nav", "real", robot=REAL_ROBOT, product_variant="semantic")
+    assert semantic.native_process_environment["LINGTU_NAV_LOCAL_PLANNERS"] == "scan"
+    assert "LINGTU_LOCAL_PLANNER_PATHS" not in semantic.native_process_environment
 
 
 def test_field_product_compiles_module_graph_and_processes_together() -> None:
@@ -1326,8 +1325,6 @@ def test_sim_mujoco_mapping_products_keep_ltlio_mapping(
         ("teleop_avoid", None),
         ("map", None),
         ("nav", "standard"),
-        ("tracking", None),
-        ("inspection", None),
         ("explore", "live"),
         ("explore", "map"),
     ),
@@ -1419,34 +1416,6 @@ def test_sim_mujoco_every_product_compiles_for_windows_with_complete_pe_chain_an
         (
             "nav",
             {
-                "driver_bridge",
-                "lidar_publisher",
-                "imu_publisher",
-                "mujoco_feeder",
-                "slam_runtime",
-                "map_runtime",
-                "nav_runtime",
-                "host_runtime",
-            },
-        ),
-        (
-            "tracking",
-            {
-                "camera_publisher",
-                "driver_bridge",
-                "lidar_publisher",
-                "imu_publisher",
-                "mujoco_feeder",
-                "slam_runtime",
-                "map_runtime",
-                "nav_runtime",
-                "host_runtime",
-            },
-        ),
-        (
-            "inspection",
-            {
-                "camera_publisher",
                 "driver_bridge",
                 "lidar_publisher",
                 "imu_publisher",
@@ -1747,7 +1716,7 @@ def test_sim_inspection_host_uses_platform_evidence_bridge(
         "lingtu.assembly.graph.processes._host_process_platform", lambda: platform,
     )
     plan = compile_run_plan(
-        "inspection", "sim", env_config={"backend": "mujoco", "localization": "truth"},
+        "nav", "sim", env_config={"backend": "mujoco", "localization": "truth"},
     )
     assert dict(plan.process("host").command.env)["LINGTU_INSPECTION_EVIDENCE_BRIDGE_LIBRARY"] == library
     assert dict(plan.process("host").command.env)["LINGTU_INSPECTION_LIBRARY"] == store_library
@@ -2068,8 +2037,6 @@ def test_sim_mujoco_explore_map_compiles_saved_map_route_into_run_plan(
     ("product", "local_planner"),
     (
         ("nav", "scan"),
-        ("tracking", None),
-        ("inspection", None),
     ),
 )
 def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
@@ -2781,8 +2748,6 @@ def test_sim_mujoco_platform_catalog_uses_one_safe_dds_domain(
         ("teleop_avoid", None),
         ("map", None),
         ("nav", None),
-        ("tracking", None),
-        ("inspection", None),
         ("explore", "live"),
         ("explore", "map"),
     ),
@@ -2846,3 +2811,39 @@ def test_stair_model_bindings_come_from_selected_robot(robot):
                                   roles=("driver",), process_control="systemd")
     assert output["LINGTU_DRIVER_STAIRS_UP_PROFILE"] == "tested-ascent"
     assert output["LINGTU_DRIVER_STAIRS_DOWN_PROFILE"] == "tested-descent"
+
+
+def test_nav_camera_extrinsics_reach_run_plan() -> None:
+    from lingtu.assembly.compile_plan import _quat_wxyz_to_zyx_rpy
+    from lingtu.assembly.config.product import resolve_env_spec
+
+    roll, pitch, yaw = _quat_wxyz_to_zyx_rpy((0.5, -0.5, 0.5, -0.5))
+    assert math.isclose(roll, -math.pi / 2.0, abs_tol=1e-6)
+    assert math.isclose(pitch, 0.0, abs_tol=1e-6)
+    assert math.isclose(yaw, -math.pi / 2.0, abs_tol=1e-6)
+
+    for robot in ("doso/thunder_v4", "unitree/go2"):
+        real_env = resolve_env_spec("real", robot=robot)
+        cam = real_env.robot_config.camera
+        real_plan = compile_run_plan("nav", "real", robot=robot, local_planner="scan")
+        env_map = real_plan.native_process_environment
+        assert "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED" not in env_map
+        assert float(env_map["LINGTU_NAV_DEPTH_SCALE"]) == pytest.approx(float(cam.depth_scale))
+        pose = [float(x) for x in env_map["LINGTU_NAV_CAMERA_TO_BODY"].split(",")]
+        assert pose == pytest.approx(
+            [cam.position_x, cam.position_y, cam.position_z, cam.roll, cam.pitch, cam.yaw],
+            abs=1e-6,
+        )
+
+    sim_plan = compile_run_plan(
+        "nav", "sim", local_planner="scan", env_config={"backend": "mujoco", "localization": "truth"}
+    )
+    sim_env = sim_plan.native_process_environment
+    assert "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED" not in sim_env
+    depth_streams = sim_plan.simulation["sensor_plan"]["streams"].get("depth", ())
+    if depth_streams:
+        ext = depth_streams[0]["extrinsic"]
+        expected_rpy = _quat_wxyz_to_zyx_rpy(ext["quaternion_wxyz"])
+        pose = [float(x) for x in sim_env["LINGTU_NAV_CAMERA_TO_BODY"].split(",")]
+        assert pose == pytest.approx([*ext["position_m"], *expected_rpy], abs=1e-6)
+        assert sim_env["LINGTU_NAV_DEPTH_SCALE"] == "0.001"

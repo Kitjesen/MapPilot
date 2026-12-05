@@ -31,12 +31,10 @@ OPERATOR_MOTION_CAPABILITIES = frozenset(
 OPERATOR_MOTION_CRITICAL_MODULES = frozenset({"nav.commands", "GatewayModule"})
 PRODUCTS_REQUIRING_OPERATOR_MOTION = frozenset(
     {
-        "inspection",
         "map",
         "nav",
         "teleop",
         "teleop_avoid",
-        "tracking",
     }
 )
 

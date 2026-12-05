@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from drivers.real.camera.module import _default_camera_config
 from runtime.tf.mounts import lidar_extrinsic
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,10 +73,9 @@ def test_mid360_contract_keeps_go2_and_thunder_mounts_distinct() -> None:
         assert (mount.x, mount.y, mount.z) == pytest.approx(xyz)
         assert (mount.roll, mount.pitch, mount.yaw) == pytest.approx(rpy)
 
-    devices = yaml.safe_load((ROOT / "config" / "devices.yaml").read_text(encoding="utf-8"))["devices"]
-    mid360 = next(device for device in devices if device.get("id") == "livox_mid360_main")
-    assert mid360["network"]["ip"] == lidar["lidar_ip"] == "192.168.123.20"
+    assert lidar["lidar_ip"] == "192.168.123.20"
     assert lidar["host_ip"] == "192.168.123.18"
+    assert not (ROOT / "config" / "devices.yaml").exists()
 
 
 @pytest.mark.parametrize(
@@ -125,4 +123,3 @@ def test_go2_config_does_not_claim_thunder_camera_calibration() -> None:
     assert config["camera"]["capture_driver"] == "realsense_native"
     assert "extrinsics" not in config["camera"]
     assert "rotate" not in config["camera"]
-    assert "rotate" not in _default_camera_config()

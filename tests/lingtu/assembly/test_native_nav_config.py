@@ -484,7 +484,7 @@ def test_scan_global_corridor_uses_robot_width_and_vertical_clearance(
 
 
 @pytest.mark.parametrize("robot", ["unitree/go2", "doso/thunder_v4"])
-@pytest.mark.parametrize("product", ["nav", "inspection", "tracking", "explore"])
+@pytest.mark.parametrize("product", ["nav", "explore"])
 def test_global_profile_keeps_platform_support_and_decouples_slope(product: str, robot: str) -> None:
     config = _compiled_product_config(product, robot)
     compiled = compile_native_nav_config(product, config)
@@ -541,7 +541,7 @@ def test_velocity_smoother_is_left_to_the_native_endpoint() -> None:
 
 
 @pytest.mark.parametrize(
-    "product", ["nav", "inspection", "teleop", "teleop_avoid", "map", "explore", "tracking"]
+    "product", ["nav", "teleop", "teleop_avoid", "map", "explore"]
 )
 def test_product_smoother_uses_the_complete_shared_motion_profile(product: str) -> None:
     compiled = compile_native_nav_config(product, _compiled_product_config(product))

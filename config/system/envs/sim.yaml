@@ -10,8 +10,6 @@ supported_products:
   - teleop_avoid
   - map
   - nav
-  - tracking
-  - inspection
   - explore
 backends:
   mujoco:
@@ -22,13 +20,10 @@ backends:
       - teleop_avoid
       - map
       - nav
-      - tracking
-      - inspection
       - explore
     supported_product_variants:
       map: [standard]
-      nav: [standard]
-      tracking: [standard]
+      nav: [standard, semantic]
     process_control: subprocess
     process_manager: direct
     presets:
@@ -435,6 +430,9 @@ backends:
           - /maps/activation/request
           - /nav/semantic/views/request
         exposed_topics:
+          - /camera/color/image_raw
+          - /camera/depth/image_raw
+          - /camera/color/camera_info
           - /slam/odometry
           - /slam/state_at_scan
           - /slam/registered_cloud

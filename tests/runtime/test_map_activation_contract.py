@@ -144,7 +144,7 @@ def test_saved_map_products_declare_activation_boundary() -> None:
         sim_env["backends"]["mujoco"]["endpoints"]["contract"]["map_activation_boundary"]
         == expected_boundary
     )
-    for product_name in ("nav", "inspection", "tracking"):
+    for product_name in ("nav",):
         product = yaml.safe_load(
             _read(f"config/system/products/{product_name}.yaml")
         )

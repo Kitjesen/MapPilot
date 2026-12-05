@@ -2,14 +2,12 @@
 
 from runtime.transport.camera_shm import FrameSnapshot, ShmFrameReader, StreamKind
 
-from .dds_module import DdsCameraModule, ShmCameraModule
-from .module import CameraModule, OrbbecNativeCameraModule
+from .dds_module import CameraModule, DdsCameraModule, ShmCameraModule
 
 __all__ = [
     "CameraModule",
     "DdsCameraModule",
     "FrameSnapshot",
-    "OrbbecNativeCameraModule",
     "ShmCameraModule",
     "ShmFrameReader",
     "StreamKind",

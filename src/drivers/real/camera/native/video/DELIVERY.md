@@ -18,9 +18,8 @@ or build path exists; it is not field qualification.
 | G20 receiver | Exact Android/native APK identity must be recorded at installation | Receives color video; does not own the robot camera | DOSO App source uses `react-native-webrtc` 155.0.1 | App behavior tests and standalone Android module compilation passed. A complete new APK, actual decoding, latency and recovery have not been accepted. |
 
 Sources: [camera_rt crate](../../../../../kernels/media/camera_rt/Cargo.toml),
-[operations guide](../../../../../../docs/operations.md),
-[camera drivers](../record_writer.hpp), and
-[device declarations](../../../../../../config/devices.yaml).
+[operations guide](../../../../../../docs/operations.md), and
+[camera drivers](../record_writer.hpp).
 Keep OS/BSP, camera firmware, selected SDK/runtime and encoder versions in the
 actual release evidence. A version label or architecture override does not
 cross-compile a binary or establish hardware acceleration.

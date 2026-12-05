@@ -8,10 +8,12 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from lingtu.mode_controller import resolve_nav_status_path
 from lingtu.product_lock import resolve_current_run_path, resolve_product_state_dir
 from lingtu.products import product_name
 from lingtu.real.systemd import SystemdRunner
@@ -27,6 +29,8 @@ from lingtu.switch_contracts import (
 
 _DEFAULT_SESSION_ROOT = Path("/run/lingtu")
 _STACK_TARGET = "lt-stack.target"
+_AGENT_SIDECAR_UNIT = "lt-agent.service"
+_GATEWAY_IMPLS = frozenset({"python", "rust"})
 
 
 class SwitchControl(Protocol):
@@ -50,6 +54,7 @@ def build_session_environment(
     plan: RunPlan,
     product_session_id: str,
     profile: str | None = None,
+    gateway_impl: str | None = None,
 ) -> dict[str, str]:
     """Build the hardware and native-process environment written to session.env."""
 
@@ -83,6 +88,17 @@ def build_session_environment(
         "OCTOPLANNER_MAP_PATH": "",
         "EXPLORE_OCCUPANCY_PATH": "",
     }
+    if gateway_impl is not None:
+        clean_impl = str(gateway_impl).strip().lower()
+        if clean_impl not in _GATEWAY_IMPLS:
+            raise ValueError(f"gateway_impl must be 'python' or 'rust', got {gateway_impl!r}")
+        environment["LINGTU_GATEWAY_IMPL"] = clean_impl
+        if clean_impl == "rust":
+            if resolved_profile == "semantic":
+                environment["LINGTU_ENABLE_AGENT_SIDECAR"] = "1"
+                environment["LINGTU_AGENT_UPSTREAM_URL"] = "http://127.0.0.1:5051"
+            else:
+                environment["LINGTU_ENABLE_AGENT_SIDECAR"] = "0"
     environment.setdefault("OMP_NUM_THREADS", "1")
     environment.setdefault("OPENBLAS_NUM_THREADS", "1")
     environment.setdefault("MKL_NUM_THREADS", "1")
@@ -125,7 +141,7 @@ def stop_native_motion(
     reason: str = "persistent_stack_down",
     runner: Any = subprocess.run,
 ) -> None:
-    """Best-effort zero-speed stop confirmation before halting systemd units."""
+    """Confirm zero-speed stop with driver evidence before halting systemd units."""
 
     nav_unit = str(environment.get("LINGTU_NAV_SERVICE") or "lt-nav.service")
     active = runner(["systemctl", "is-active", "--quiet", nav_unit], check=False)
@@ -134,7 +150,8 @@ def stop_native_motion(
     nav_control = str(
         environment.get("LINGTU_NAV_CONTROL_BIN") or "/opt/lingtu/current/bin/lingtu_nav_control"
     )
-    cmd = [nav_control, "stop", reason, "--timeout-ms", "5000"]
+    request_id = f"stack-down-{uuid.uuid4().hex[:12]}"
+    cmd = [nav_control, "stop", reason, "--timeout-ms", "5000", "--request-id", request_id]
     domain_id = str(environment.get("LINGTU_DDS_DOMAIN_ID") or "").strip()
     if domain_id:
         cmd.extend(("--domain-id", domain_id))
@@ -142,6 +159,35 @@ def stop_native_motion(
     if getattr(result, "returncode", 0) != 0:
         detail = str(getattr(result, "stderr", "") or getattr(result, "stdout", "")).strip()
         raise RuntimeError(f"native navigation stop failed before shutdown: {detail or result.returncode}")
+
+    status_path = resolve_nav_status_path(env="real", environment=environment)
+    timeout_s = max(0.05, float(environment.get("LINGTU_STOP_CONFIRM_TIMEOUT_S") or 3.0))
+    deadline = time.monotonic() + timeout_s
+    detail = f"nav status missing at {status_path}"
+    while True:
+        try:
+            snapshot = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            detail = f"nav status unreadable ({exc})"
+        else:
+            if isinstance(snapshot, Mapping):
+                stamp_s = snapshot.get("stamp_s")
+                now = time.time()
+                fresh = isinstance(stamp_s, (int, float)) and not isinstance(stamp_s, bool) and -0.5 <= (now - float(stamp_s)) <= 1.0
+                ev = snapshot.get("motion_stop_evidence")
+                if not fresh:
+                    detail = "nav status stale while waiting for stop confirmation"
+                elif not isinstance(ev, Mapping) or str(ev.get("request_id") or "") != request_id:
+                    detail = f"motion_stop_evidence missing request_id {request_id}"
+                elif str(ev.get("state") or "").upper() == "CONFIRMED":
+                    return
+                else:
+                    detail = str(ev.get("reason") or ev.get("state") or "stop unconfirmed")
+            else:
+                detail = "nav status is not a JSON object"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"native navigation zero-speed stop not confirmed before shutdown: {detail}")
+        time.sleep(0.05)
 
 
 def start_real_stack(
@@ -152,6 +198,7 @@ def start_real_stack(
     state_dir: str | Path | None = None,
     dry_run: bool = False,
     resolved_plan: RunPlan,
+    gateway_impl: str | None = None,
 ) -> SwitchReport:
     """Launch the persistent real systemd stack once in default teleop_avoid mode."""
 
@@ -179,11 +226,22 @@ def start_real_stack(
     session_id = new_product_session_id()
     plan_path = resolved_plan.write(root / f"plan-{session_id}.json")
     env_path = session_env_path(env)
+    raw_gateway_impl = (
+        gateway_impl
+        if gateway_impl is not None
+        else str(env.get("LINGTU_GATEWAY_IMPL") or "").strip() or None
+    )
+    effective_gateway_impl: str | None = None
+    if raw_gateway_impl is not None:
+        effective_gateway_impl = str(raw_gateway_impl).strip().lower()
+        if effective_gateway_impl not in _GATEWAY_IMPLS:
+            raise ValueError(f"gateway_impl must be 'python' or 'rust', got {raw_gateway_impl!r}")
     session_values = build_session_environment(
         run_plan_path=plan_path,
         plan=resolved_plan,
         product_session_id=session_id,
         profile=request.product_variant,
+        gateway_impl=effective_gateway_impl,
     )
     if (
         resolved_plan.has_process("video")
@@ -204,6 +262,11 @@ def start_real_stack(
         sync_target = getattr(systemd_runner, "sync_target", None)
         if callable(sync_target):
             sync_target(_STACK_TARGET, active=True)
+            resolved_profile = session_values.get("LINGTU_PROFILE", "standard")
+            sync_target(
+                _AGENT_SIDECAR_UNIT,
+                active=effective_gateway_impl == "rust" and resolved_profile == "semantic",
+            )
         report.phases.append("services_started")
         report.degraded = dict(start_report.degraded)
         current_record = {
@@ -227,6 +290,9 @@ def start_real_stack(
         return report
     except Exception as exc:
         try:
+            sync_target = getattr(systemd_runner, "sync_target", None)
+            if callable(sync_target):
+                sync_target(_AGENT_SIDECAR_UNIT, active=False)
             systemd_runner.stop(resolved_plan)
         except Exception as stop_exc:
             report.cleanup.append(f"stop_failed:{stop_exc}")
@@ -256,6 +322,7 @@ def stop_real_stack(
     if report.ok and not dry_run:
         sync_target = getattr(systemd_runner, "sync_target", None)
         if callable(sync_target):
+            sync_target(_AGENT_SIDECAR_UNIT, active=False)
             sync_target(_STACK_TARGET, active=False)
         session_env_path(env).unlink(missing_ok=True)
         root = resolve_product_state_dir(state_dir, environment=env)

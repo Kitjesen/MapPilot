@@ -104,7 +104,7 @@ def test_video_launcher_uses_exact_encoder_and_preinstalled_runtime() -> None:
     assert "build/camera_video/lingtu_camera_webrtc" in packager
     assert "build/camera_video/lingtu_video_enc" in packager
     assert "build/camera_video/lingtu_whep" in packager
-    assert "install_cmake_tree \"${ROOT}/build/${component}\"" in packager
+    assert "install_pure_rust_bin_list \"${ROOT}/build/camera_video\"" in packager
     assert "camera_video" in packager
     assert "gst-inspect-1.0" not in packager
 

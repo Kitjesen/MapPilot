@@ -8,9 +8,7 @@ supported_products:
   - teleop
   - teleop_avoid
   - map
-  - tracking
   - nav
-  - inspection
   - explore
 host_config:
   gateway_port: 5050

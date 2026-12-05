@@ -336,43 +336,6 @@ def test_systemd_runner_stop_stops_all_mode_processes() -> None:
     assert "lt-driver.service" not in control.active_targets
 
 
-def test_systemd_runner_quiesce_stops_all_conflicting_mode_targets() -> None:
-    product = _field_product()
-    control = FakeControl(set(product.stop_before_start))
-
-    report = SystemdRunner(control, FakeReadiness()).quiesce(product)
-
-    assert report.ok is True
-    assert report.action == "quiesce"
-    assert control.stopped == list(product.stop_before_start)
-    assert control.active_targets == set()
-
-
-def test_systemd_runner_quiesce_attempts_every_target_and_aggregates_stop_failures() -> None:
-    product = _field_product()
-    failed_targets = {product.stop_before_start[0], product.stop_before_start[-1]}
-
-    class FailingStopControl(FakeControl):
-        def stop(self, target: str, timeout_s: float) -> None:
-            self.stopped.append(target)
-            if target in failed_targets:
-                raise RuntimeError(f"stop failed for {target}")
-            self.active_targets.discard(target)
-
-    control = FailingStopControl(set(product.stop_before_start))
-
-    with pytest.raises(ProcessFailed) as failure:
-        SystemdRunner(control, FakeReadiness()).quiesce(product)
-
-    report = failure.value.report
-    assert control.stopped == list(product.stop_before_start)
-    assert report.ok is False
-    assert report.status == "failed"
-    for failed_target in failed_targets:
-        assert f"{failed_target}: stop failed for {failed_target}" in (report.error or "")
-    assert control.active_targets == failed_targets
-
-
 @pytest.mark.parametrize("method", ["wait", "inspect"])
 def test_service_readiness_probes_resolved_plan_target_after_catalog_change(monkeypatch, method) -> None:
     import lingtu.real.systemd as systemd_module
@@ -565,6 +528,8 @@ def test_systemd_runner_stops_restarting_unit_during_conflict_cleanup() -> None:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if command[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(command, 0, stdout="loaded\n", stderr="")
+        if command[:2] == ["systemctl", "show"] and "--property=MainPID" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="MainPID=42\nInvocationID=inv-1\n", stderr="")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     manager = Systemd(use_sudo=False, runner=run, sleep=lambda _s: None, monotonic=lambda: 0.0)
@@ -574,6 +539,7 @@ def test_systemd_runner_stops_restarting_unit_during_conflict_cleanup() -> None:
     plan = _field_product()
     plan = replace(plan, stop_before_start=("lt-camera.service",))
     runner = SystemdRunner(manager, FakeReadiness())
-    assert runner.quiesce(plan).stopped == ["lt-camera.service"]
+    report = runner.apply(plan)
+    assert report.stopped == ["lt-camera.service"]
     assert ["systemctl", "stop", "lt-camera.service"] in calls
     assert states["lt-camera.service"] == "inactive"

@@ -108,7 +108,7 @@ def test_perception_stack_config_uses_independent_mujoco_camera_role() -> None:
 
     assert config["_driver_cls_name"] == "MujocoDriverModule"
     assert config["enable_camera"] is True
-    assert config["camera_backend"] == "sim"
+    assert config["camera_backend"] == "dds"
     assert config["use_driver_camera"] is False
 
 

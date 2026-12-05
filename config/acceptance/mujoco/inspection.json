@@ -4,9 +4,9 @@
   "name": "mujoco_inspection_native",
   "description": "Attach-only exact-session MuJoCo inspection component acceptance through the public Gateway task boundary.",
   "product_contract": {
-    "product": "inspection",
-    "route": null,
-    "source": "config/system/products/inspection.yaml",
+    "product": "nav",
+    "route": "semantic",
+    "source": "config/system/products/nav.yaml",
     "native_control_mode": "autonomy",
     "slam_mode": "localization",
     "requires_map": true

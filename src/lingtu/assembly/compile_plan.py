@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -341,6 +341,7 @@ def compile_run_plan(
         lifecycle=lifecycle,
         roles=product_roles,
         process_control=process_control,
+        simulation=simulation,
     )
     product_parameters = product_spec.get("parameters", {})
     if not isinstance(product_parameters, Mapping):
@@ -661,6 +662,64 @@ def _env_name(value: Any) -> str:
     return env
 
 
+def _quat_wxyz_to_zyx_rpy(q: Sequence[float]) -> tuple[float, float, float]:
+    """Convert quaternion `[w, x, y, z]` to intrinsic ZYX Euler angles `(roll, pitch, yaw)`."""
+    if len(q) != 4:
+        raise ValueError("quaternion_wxyz must contain 4 elements")
+    w, x, y, z = (float(v) for v in q)
+    if not all(math.isfinite(v) for v in (w, x, y, z)):
+        raise ValueError("quaternion_wxyz must contain finite values")
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm <= 1e-12:
+        raise ValueError("quaternion_wxyz must have non-zero norm")
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    sin_pitch = max(-1.0, min(1.0, -2.0 * (x * z - w * y)))
+    pitch = math.asin(sin_pitch)
+    if abs(sin_pitch) < 1.0 - 1e-6:
+        roll = math.atan2(2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y))
+        yaw = math.atan2(2.0 * (x * y + w * z), 1.0 - 2.0 * (y * y + z * z))
+    else:
+        r01 = 2.0 * (x * y - w * z)
+        r11 = 1.0 - 2.0 * (x * x + z * z)
+        roll = math.atan2(r01, r11) if sin_pitch > 0.0 else math.atan2(-r01, r11)
+        yaw = 0.0
+    return roll, pitch, yaw
+
+
+def _nav_camera_environment(
+    *,
+    env_spec: EnvSpec,
+    simulation: Mapping[str, Any] | None,
+    roles: tuple[str, ...],
+) -> dict[str, str]:
+    if "nav" not in roles:
+        return {}
+    if env_spec.name == "real":
+        cam = getattr(env_spec.robot_config, "camera", None)
+        if cam is None:
+            return {}
+        pose = (cam.position_x, cam.position_y, cam.position_z, cam.roll, cam.pitch, cam.yaw)
+        return {
+            "LINGTU_NAV_CAMERA_TO_BODY": ",".join(f"{float(v):.6f}" for v in pose),
+            "LINGTU_NAV_DEPTH_SCALE": f"{float(cam.depth_scale):.6g}",
+        }
+    if env_spec.name == "sim" and isinstance(simulation, Mapping):
+        streams = simulation.get("sensor_plan", {}).get("streams", {})
+        depth_streams = streams.get("depth", ()) if isinstance(streams, Mapping) else ()
+        if depth_streams:
+            extrinsic = depth_streams[0].get("extrinsic", {})
+            pos = extrinsic.get("position_m")
+            quat = extrinsic.get("quaternion_wxyz")
+            if isinstance(pos, Sequence) and len(pos) == 3 and isinstance(quat, Sequence) and len(quat) == 4:
+                roll, pitch, yaw = _quat_wxyz_to_zyx_rpy(quat)
+                pose = (float(pos[0]), float(pos[1]), float(pos[2]), roll, pitch, yaw)
+                return {
+                    "LINGTU_NAV_CAMERA_TO_BODY": ",".join(f"{v:.6f}" for v in pose),
+                    "LINGTU_NAV_DEPTH_SCALE": "0.001",
+                }
+    return {}
+
+
 def _process_environment(
     *,
     product: str,
@@ -670,6 +729,7 @@ def _process_environment(
     lifecycle: Mapping[str, Any],
     roles: tuple[str, ...],
     process_control: str,
+    simulation: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     environment = {
         key: value
@@ -764,6 +824,13 @@ def _process_environment(
     local_planners = [name for name in local_planners if name in qualified]
     if "nav" in roles:
         environment["LINGTU_NAV_LOCAL_PLANNERS"] = ",".join(local_planners)
+        environment.update(
+            _nav_camera_environment(
+                env_spec=env_spec,
+                simulation=simulation,
+                roles=roles,
+            )
+        )
     if process_control == "subprocess":
         # SimProcessManager injects runtime identity after publishing the RunPlan.
         environment.pop("LINGTU_PRODUCT", None)

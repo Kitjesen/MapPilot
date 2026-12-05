@@ -16,26 +16,24 @@ directly.
 - Python Host code has no physical motion client. Real motion is owned by the
   Product's native `lingtu_driver` process under `lt-driver.service`.
 
-## `camera/` - Orbbec RGB-D Camera
+## `camera/` - Orbbec / RealSense RGB-D Camera
 
-- `module.py` - `OrbbecNativeCameraModule` (also aliased as `CameraModule`):
-  starts/monitors the native C++ capture service and republishes validated SHM
-  frames into `color_image`, `depth_image`, `camera_info`, and `alive` ports.
-  Registered as `("camera", "orbbec")`.
-- `dds_module.py` - `DdsCameraModule`, registered as `("camera", "dds")`,
-  reads the native SHM/DDS path. Full image payloads use POSIX SHM by default;
-  typed DDS image publishing is opt-in diagnostics, while CameraInfo can
-  remain on DDS.
+- `dds_module.py` - `DdsCameraModule` (also aliased as `CameraModule` /
+  `ShmCameraModule`), registered as `("camera", "dds")`, reads the native
+  SHM/DDS path (`lt-camera.service`). Full image payloads use POSIX SHM by
+  default; typed DDS image publishing is opt-in diagnostics, while CameraInfo
+  is carried over SHM and optional DDS.
+- `_rotation.py` - mounting rotation helpers for RGB/BGR/NV12 frames and
+  camera intrinsics.
 - `native/capture_process.cpp` - native Orbbec SDK capture process.
-- `native/camera.cpp`, `native/camera_dds.cpp` - C++ camera and DDS
-  publishing sources; `native/shm_frame_ring.hpp` defines the binary SHM ring.
 - `native/sdk.cpp` / `sdk.hpp` - C++ SDK wrapper.
 - `impl/orbbec/camera.cpp` / `camera.hpp` - Orbbec SDK C++ implementation.
 - `build/deps/orbbec-sdk/` - ignored Orbbec SDK package fetched by
   `scripts/build/fetch_orbbec_sdk.sh`.
 
-The camera runtime uses the native capture and SHM/DDS path. Product dataflow
-selects the canonical `camera` role with the `orbbec` or `dds` backend.
+The camera runtime uses the native capture and SHM/DDS path (`lingtu_camera_dds`
+in `src/kernels/media/camera_rt/`). Product dataflow selects the canonical
+`camera` role with the `dds` backend.
 
 ## LiDAR (`src/kernels/drivers/livox_lidar/`)
 

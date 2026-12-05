@@ -115,6 +115,7 @@ RUNTIME_INSTALL_ORDER: tuple[str, ...] = (
 
 INSTALL_MODE_ALIASES: dict[str, str] = {
     "host": "lingtu",
+    "agent": "lt-agent",
 }
 
 RUNTIME_MODE_ALIASES: frozenset[str] = frozenset({"field-cpp"})
@@ -136,7 +137,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
         role="orchestrator_runtime",
         units=units["host"],
         group="host",
-        retired_units=("lingtu.service", "lt-control.service"),
         product_default=True,
         checks=("systemd", "http"),
         description="LingTu persistent Python runtime service.",
@@ -153,11 +153,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="sensor_input",
             units=units["lidar"],
             group="native_dds",
-            retired_units=(
-                "lingtu-livox-dds.service",
-                "robot-lidar.service",
-                "lidar.service",
-            ),
             product_default=True,
             checks=("systemd", "native_binary", "dds"),
             topics=(TOPICS.lidar_scan, TOPICS.imu),
@@ -171,7 +166,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="motion_output",
             units=units["driver"],
             group="native_dds",
-            retired_units=("lingtu-driver.service",),
             product_default=True,
             checks=("systemd", "native_binary", "status_file"),
             topics=(TOPICS.cmd_vel, "/driver/control_state"),
@@ -188,7 +182,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="sensor_input",
             units=units["camera"],
             group="hardware",
-            retired_units=("lingtu-camera-dds.service",),
             optional=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(TOPICS.camera_info,),
@@ -234,7 +227,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="sensor_input",
             units=("lt-gnss.service",),
             group="hardware",
-            retired_units=("lingtu-gnss-dds.service",),
             optional=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(TOPICS.gnss_fix, TOPICS.gnss_status),
@@ -249,11 +241,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="navigation_runtime",
             units=units["nav"],
             group="native_dds",
-            retired_units=(
-                "lingtu-nav-dds.service",
-                "nav-dds.service",
-                "nav.service",
-            ),
             product_default=True,
             checks=("systemd", "native_binary", "status_file"),
             files=("/dev/shm/lingtu/nav_endpoint_status.json",),
@@ -267,11 +254,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="terrain_runtime",
             units=units["traversability"],
             group="native_dds",
-            retired_units=(
-                "lingtu-traversability-dds.service",
-                "traversability-dds.service",
-                "traversability.service",
-            ),
             product_default=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(TOPICS.traversability,),
@@ -290,11 +272,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="exploration_runtime",
             units=units["explore"],
             group="native_dds",
-            retired_units=(
-                "lingtu-explore-dds.service",
-                "explore-dds.service",
-                "explore.service",
-            ),
             optional=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(
@@ -325,17 +302,22 @@ def _catalog() -> tuple[ServiceSpec, ...]:
         gateway_spec,
         lingtu_spec,
         ServiceSpec(
+            name="lt-agent",
+            role="semantic_sidecar",
+            units=("lt-agent.service",),
+            group="semantic",
+            optional=True,
+            checks=("systemd",),
+            description=(
+                "Optional Python semantic AI sidecar bound to loopback 127.0.0.1:5051 "
+                "(enabled for semantic profile alongside Rust lingtu_gateway)."
+            ),
+        ),
+        ServiceSpec(
             name="slam",
             role="localization_runtime",
             units=units["slam"],
             group="native_dds",
-            retired_units=(
-                "lingtu-slam-dds.service",
-                "robot-localizer.service",
-                "robot-fastlio2.service",
-                "localization.service",
-                "slam.service",
-            ),
             product_default=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(
@@ -354,7 +336,6 @@ def _catalog() -> tuple[ServiceSpec, ...]:
             role="maps_runtime",
             units=units["maps"],
             group="native_dds",
-            retired_units=("mapd.service",),
             product_default=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
             topics=(

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,8 @@ from lingtu.mode_controller import (
 )
 from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
 from message.generated.enums import NavigationControlMode
+
+pytestmark = pytest.mark.usefixtures("mock_nav_stop_confirmation")
 
 
 def _map_identity_payload(map_id: str, map_root: str = "/var/lib/lingtu/maps", epoch: int = 3) -> dict[str, Any]:
@@ -39,10 +44,11 @@ class _FakeNavCommands:
     reject_configure_mode: str | None = None
     reject_explore_route: str | None = None
     fail_slam_action: str | None = None
+    stop_status: Callable[[str, str], bool] | None = None
 
-    def stop_motion(self, reason: str = "stop") -> bool:
+    def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
         self.calls.append(("stop_motion", {"reason": reason}))
-        return True
+        return self.stop_status(reason, request_id) if self.stop_status is not None else True
 
     def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("configure_mode", dict(kwargs)))
@@ -119,9 +125,13 @@ def _make_controller(
     explore_stop: Any = None,
     visual_servo_stop: Any = None,
     events: list[ModeState] | None = None,
+    nav_status: Path | None = None,
 ) -> tuple[RuntimeModeController, _FakeNavCommands, _FakeMapActivator]:
     nav_obj = nav or _FakeNavCommands()
     act_obj = activator or _FakeMapActivator()
+    environment = {"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""}
+    if nav_status is not None:
+        environment["LINGTU_NAV_STATUS_FILE"] = str(nav_status)
     controller = RuntimeModeController(
         env="sim",
         profile="standard",
@@ -132,9 +142,83 @@ def _make_controller(
         explore_stop=explore_stop,
         visual_servo_stop=visual_servo_stop,
         on_mode_changed=events.append if events is not None else None,
-        environment={"NAV_MAP_DIR": "/var/lib/lingtu/maps", "LINGTU_RECORDING_BIN": ""},
+        environment=environment,
     )
     return controller, nav_obj, act_obj
+
+
+@pytest.fixture
+def live_stop_confirmation(monkeypatch, mock_nav_stop_confirmation):
+    import lingtu.mode_controller as mc
+
+    monkeypatch.setattr(RuntimeModeController, "_wait_for_stop", mock_nav_stop_confirmation)
+    monkeypatch.setattr(mc, "_STOP_CONFIRMATION_TIMEOUT_S", 0.1)
+
+
+def _write_stop_evidence(path: Path, request_id: str, state: str = "CONFIRMED", *, age_s: float = 0.0) -> None:
+    payload = {
+        "stamp_s": time.time() - age_s,
+        "motion_stop_evidence": {"request_id": request_id, "state": state},
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize("result", ["old_request", "pending", "stale", "missing", "rejected"])
+def test_switch_requires_stop_proof(result, tmp_path, live_stop_confirmation):
+    status_path = tmp_path / "nav.status.json"
+
+    def publish_stop(_reason: str, request_id: str) -> bool:
+        assert request_id
+        if result == "rejected":
+            return False
+        if result == "old_request":
+            _write_stop_evidence(status_path, "previous-stop")
+        elif result == "pending":
+            _write_stop_evidence(status_path, request_id, "PENDING")
+        elif result == "stale":
+            _write_stop_evidence(status_path, request_id, age_s=2.0)
+        return True
+
+    nav = _FakeNavCommands(stop_status=publish_stop)
+    controller, _, activator = _make_controller(nav=nav, nav_status=status_path)
+    with pytest.raises(ModeSwitchError) as exc:
+        controller.switch_mode("map")
+
+    assert exc.value.code == "motion_stop_failed"
+    assert nav.calls == [("stop_motion", {"reason": "mode_switch:map"})]
+    assert activator.calls == []
+    assert controller.current_mode().mode == "teleop_avoid"
+    assert controller.current_mode().last_error == exc.value.message
+    assert controller.current_mode().switching is False
+
+
+def test_fallback_requires_new_stop(tmp_path, live_stop_confirmation):
+    status_path = tmp_path / "nav.status.json"
+    stop_ids = []
+
+    def publish_stop(reason: str, request_id: str) -> bool:
+        stop_ids.append(request_id)
+        if reason != "mode_switch_fallback":
+            _write_stop_evidence(status_path, request_id)
+        return True
+
+    nav = _FakeNavCommands(stop_status=publish_stop)
+    controller, _, activator = _make_controller(nav=nav, nav_status=status_path)
+    assert controller.switch_mode("map").mode == "map"
+    nav.fail_configure_mode = "navd_error"
+    nav.calls.clear()
+    activator.calls.clear()
+
+    with pytest.raises(ModeSwitchError, match="navd_error"):
+        controller.switch_mode("nav", allow_mapless=True)
+
+    assert len(set(stop_ids)) == len(stop_ids) == 3
+    assert [name for name, _ in nav.calls] == ["stop_motion", "slam_command", "configure_mode", "stop_motion"]
+    assert activator.calls == [("clear", None)]
+    state = controller.current_mode()
+    assert state.mode == "map"
+    assert state.last_error is not None
+    assert "standby fallback incomplete" in state.last_error
 
 
 def test_default_state_is_teleop_avoid():
@@ -398,9 +482,9 @@ def test_mode_switch_cancels_visual_servo_before_stop_motion_except_in_place_avo
     order: list[tuple[str, str]] = []
 
     class _OrderedNavCommands(_FakeNavCommands):
-        def stop_motion(self, reason: str = "stop") -> bool:
+        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
             order.append(("stop_motion", reason))
-            return super().stop_motion(reason=reason)
+            return super().stop_motion(reason=reason, request_id=request_id)
 
     nav = _OrderedNavCommands()
     controller, _, _ = _make_controller(
@@ -748,7 +832,7 @@ def test_switch_stops_active_native_explore(tmp_path):
     )
     assert nav2.calls[1] == ("stop_motion", {"reason": "mode_switch:teleop_avoid"})
 
-    # 3. Stale explore status is ignored and same-mode standby stays a no-op.
+    # 3. Stale explore status is ignored: same-mode switch stays a no-op, while stop_to_standby confirms stop.
     nav2.calls.clear()
     explore_status.write_text(
         json.dumps({
@@ -760,14 +844,17 @@ def test_switch_stops_active_native_explore(tmp_path):
         }),
         encoding="utf-8",
     )
-    ctrl2.stop_to_standby(reason="operator_stop")
+    ctrl2.switch_mode("teleop_avoid")
     assert nav2.calls == []
+    ctrl2.stop_to_standby(reason="operator_stop")
+    assert nav2.calls == [("stop_motion", {"reason": "operator_stop"})]
 
 
 # Failed or timed-out relocalization keeps navd HELD and surfaces explicit error state.
 def test_reloc_fail_timeout_keep_hold(tmp_path, monkeypatch):
     import json
     import time
+
     import lingtu.mode_controller as mc
 
     monkeypatch.setattr(mc, "_RELOC_HOLD_TIMEOUT_S", 0.35)
@@ -957,6 +1044,74 @@ def test_nav_switch_prewarms_before_slam():
     names = [name for name, _ in nav.calls]
     assert names.index("prewarm_map") < names.index("slam_command")
     assert names.index("slam_command") < names.index("configure_mode")
+
+
+# Idempotent same-mode switch must not cancel a live relocalization hold-release watcher.
+def test_idempotent_switch_preserves_reloc_watcher(tmp_path, monkeypatch):
+    import lingtu.mode_controller as mc
+
+    monkeypatch.setattr(mc, "_RELOC_POLL_INTERVAL_S", 0.03)
+    monkeypatch.setattr(mc, "_RELOC_SETTLE_DELAY_S", 0.03)
+    slam_status = tmp_path / "slam_status.json"
+    slam_status.write_text(
+        json.dumps({"mode": "odometry", "map_loaded": False, "relocalization_state": "idle"}),
+        encoding="utf-8",
+    )
+    resumed: list[str] = []
+
+    class _HoldNav(_FakeNavCommands):
+        def resume_autonomy_with_receipt(self, reason: str = "resume") -> dict[str, Any]:
+            resumed.append(reason)
+            return {"accepted": True, "reason": "ok"}
+
+    controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=_HoldNav(),
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+        },
+    )
+    state = controller.switch_mode("nav", map_name="office")
+    assert state.relocalization_pending is True
+    assert controller._hold_release_cancel is not None
+
+    # Keep slamd in localization/relocalizing so the repeated request hits the idempotent no-op path.
+    slam_status.write_text(
+        json.dumps({
+            "alive": True,
+            "mode": "localization",
+            "map_loaded": True,
+            "relocalization_state": "running",
+            "source_epoch": 1,
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    watcher_cancel = controller._hold_release_cancel
+    same = controller.switch_mode("nav", map_name="office")
+    assert same.relocalization_pending is True
+    assert watcher_cancel.is_set() is False
+
+    # Now simulate relocalization completion and confirm the preserved watcher releases hold.
+    slam_status.write_text(
+        json.dumps({
+            "mode": "localization",
+            "map_loaded": True,
+            "relocalization_state": "localized",
+            "source_epoch": 2,
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 2.0
+    while controller.current_mode().relocalization_pending and time.monotonic() < deadline:
+        time.sleep(0.03)
+    assert controller.current_mode().relocalization_pending is False
+    assert resumed == ["mode_switch:nav", "mode_switch:nav"]
 
 
 

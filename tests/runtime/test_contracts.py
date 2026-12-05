@@ -5,7 +5,7 @@ from diagnostics.runtime_contract import (
     topic_formats,
 )
 from message.topics import TOPICS
-from runtime.adapters.topics import adapter_aliases
+from runtime.adapters.topics import ADAPTER_TOPIC_ALIASES, adapter_aliases
 from runtime.contracts import (
     CAMERA_ALIAS,
     CAMERA_BACKEND_DDS,
@@ -57,19 +57,19 @@ def test_runtime_interface_resolves_topics_and_data_sources_directly():
     assert mujoco.algorithm_context_outputs == (TOPICS.height_rays,)
     assert DATA_SOURCE_CONTRACTS["field"].name == "field"
 
-def test_clearing_topics_keep_explicit_legacy_adapter_aliases():
+# Clearing topics keep typed DDS formats after legacy ROS2 adapter alias removal.
+def test_clearing_topics_use_typed_dds_without_ros2_aliases():
     assert topic_formats(TOPICS.map_clearing) == ("lingtu.dds.Bool",)
     assert topic_formats(TOPICS.cloud_clearing) == ("lingtu.dds.Bool",)
 
-    assert topic_formats("/map_clearing") == ("std_msgs/msg/Bool",)
-    assert topic_formats("/cloud_clearing") == ("std_msgs/msg/Bool",)
+    for retired in (
+        "tare",
+        "terrain_analysis",
+        "terrain_analysis_ext",
+        "local_planner",
+        "path_follower",
+    ):
+        assert retired not in ADAPTER_TOPIC_ALIASES
 
-    terrain_aliases = adapter_aliases("terrain_analysis")
-    map_alias = next(alias for alias in terrain_aliases if alias.target == TOPICS.map_clearing)
-    assert map_alias.source == "/map_clearing"
-    assert map_alias.msg_format == "std_msgs/msg/Bool"
-
-    terrain_ext_aliases = adapter_aliases("terrain_analysis_ext")
-    cloud_alias = next(alias for alias in terrain_ext_aliases if alias.target == TOPICS.cloud_clearing)
-    assert cloud_alias.source == "/cloud_clearing"
-    assert cloud_alias.msg_format == "std_msgs/msg/Bool"
+    ltlio_targets = {alias.source: alias.target for alias in adapter_aliases("ltlio")}
+    assert ltlio_targets["/Odometry"] == TOPICS.odometry

@@ -47,7 +47,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Test Rust navigation and exploration crates
-        run: cargo test -p lingtu_nav_rt -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client
+        run: cargo test -p lingtu_nav_rt -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client -p lingtu_maps_rt -p lingtu_map_core_rs
 
   global:
     runs-on: ubuntu-22.04

@@ -6,23 +6,16 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from functools import cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 # Mirrors config/system/products/*.yaml so importing ProductName stays YAML-free.
 ProductName = Literal[
     "explore",
-    "inspection",
     "map",
     "nav",
     "teleop",
     "teleop_avoid",
-    "tracking",
 ]
-
-if TYPE_CHECKING:
-    _PRODUCT_DEFINITIONS: dict[str, dict[str, Any]]
-    _PRODUCT_NAMES: frozenset[str]
-    OPERATOR_PRODUCT_LIFECYCLES: Mapping[str, ProductLifecycle]
 
 
 @cache
@@ -129,18 +122,7 @@ def product_lifecycle(
     return ProductLifecycle.from_spec(product, resolved)
 
 
-def __getattr__(name: str) -> Any:
-    if name == "_PRODUCT_DEFINITIONS":
-        return _product_definitions()
-    if name == "_PRODUCT_NAMES":
-        return _product_names()
-    if name == "OPERATOR_PRODUCT_LIFECYCLES":
-        return _operator_product_lifecycles()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 __all__ = [
-    "OPERATOR_PRODUCT_LIFECYCLES",
     "ProductLifecycle",
     "ProductName",
     "product_lifecycle",

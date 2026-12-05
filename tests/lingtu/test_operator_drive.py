@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,11 @@ from lingtu.product_lock import ProductControlBusy, ProductControlLock
 from lingtu.run_plan import CURRENT_RUN_SCHEMA
 
 pytestmark = pytest.mark.usefixtures("allow_unbuilt_process_artifacts")
+
+
+@pytest.fixture(autouse=True)
+def _offline_gateway_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("lingtu.operator_drive._query_gateway_mode", lambda *_a, **_kw: None)
 
 
 def _write_current(
@@ -368,4 +374,89 @@ def test_drive_rejects_a_non_teleop_product_before_native_motion(
 
     assert drive_main(_arguments(tmp_path)) == 2
     assert native_called is False
-    assert "requires the active Product to be teleop or teleop_avoid" in capsys.readouterr().err
+    assert "requires the active mode to be teleop or teleop_avoid" in capsys.readouterr().err
+
+
+def _start_mode_server(payload: dict) -> tuple[HTTPServer, str]:
+    body = json.dumps(payload).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/v1/mode":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+def test_drive_prefers_online_gateway_mode_over_static_current_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import lingtu.operator_drive as operator_drive
+
+    monkeypatch.undo()
+    _write_current(tmp_path, product="map")
+    server, url = _start_mode_server({"mode": "teleop_avoid", "switching": False})
+    try:
+        rc = drive_main([*_arguments(tmp_path), "--gateway", url, "--dry-run", "--json"])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "teleop_avoid"
+    assert payload["mode_source"] == "gateway"
+    assert payload["product"] == "map"
+    assert operator_drive._query_gateway_mode is not None
+
+
+def test_drive_rejects_non_teleop_online_mode_even_if_static_plan_is_teleop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.undo()
+    _write_current(tmp_path, product="teleop_avoid")
+    server, url = _start_mode_server({"mode": "nav", "switching": False})
+    try:
+        rc = drive_main([*_arguments(tmp_path), "--gateway", url, "--dry-run"])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert rc == 2
+    assert "active: nav" in capsys.readouterr().err
+
+
+def test_drive_blocks_while_online_mode_switch_is_in_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.undo()
+    _write_current(tmp_path, product="teleop_avoid")
+    server, url = _start_mode_server({"mode": "teleop_avoid", "switching": True})
+    try:
+        rc = drive_main([*_arguments(tmp_path), "--gateway", url, "--dry-run"])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert rc == 2
+    assert "mode switch is in progress" in capsys.readouterr().err

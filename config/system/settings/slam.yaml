@@ -30,7 +30,9 @@ slam:
   max_sensor_time_jump_s: 5.0
   max_imu_buffer: 4000
   max_lidar_buffer: 64
-  lidar_filter_num: 2
+  # Local difference from upstream FAST-LIO2 default (stride 2): keep every raw point
+  # for downstream navd/mapd density while IESKF estimation still voxelizes via scan_resolution.
+  lidar_filter_num: 1
   lidar_min_range: 0.5
   lidar_max_range: 20.0
   scan_resolution: 0.25

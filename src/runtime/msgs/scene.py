@@ -104,13 +104,21 @@ def infer_room_type(labels: list[str]) -> str:
 
 # -- Data classes --
 
-@dataclass
-class SpatialRelation:
+@dataclass(slots=True)
+class _PySpatialRelation:
     """Oriented spatial relation between two tracked objects (e.g. "on", "near")."""
     subject_id: int = -1
     relation: str = ""
     object_id: int = -1
     distance: float = 0.0
+
+
+try:
+    from kernels.perception.vision_core.loader import load_vision_fn as _load_vision_fn
+
+    SpatialRelation = _load_vision_fn("SpatialRelation", _PySpatialRelation)
+except Exception:
+    SpatialRelation = _PySpatialRelation
 
 
 @dataclass

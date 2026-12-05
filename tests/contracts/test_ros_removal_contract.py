@@ -18,15 +18,13 @@ def test_ros2_compatibility_entrypoints_are_absent() -> None:
 
 
 def test_native_field_tools_do_not_offer_ros2_modes() -> None:
-    doctor = (ROOT / "src/diagnostics/field/doctor.py").read_text(encoding="utf-8")
     collector = (ROOT / "src/diagnostics/field/runtime_evidence.py").read_text(
         encoding="utf-8"
     )
 
-    for text in (doctor, collector):
-        assert "--ros2" not in text
-        assert "import rclpy" not in text
-        assert "from tf2_ros" not in text
+    assert "--ros2" not in collector
+    assert "import rclpy" not in collector
+    assert "from tf2_ros" not in collector
 
 
 def test_native_release_packager_has_no_ros2_exclusion_policy() -> None:

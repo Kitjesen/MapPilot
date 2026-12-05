@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def test_reconstruction_server_health_reports_backend_status(tmp_path: Path):
-    from perception.reconstruction.server.recon_server import ReconServer
+    from tools.reconstruction.server.recon_server import ReconServer
 
     server = ReconServer(backend="tsdf", output_dir=tmp_path)
 

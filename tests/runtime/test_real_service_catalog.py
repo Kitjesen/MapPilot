@@ -114,12 +114,8 @@ def test_real_catalog_declares_product_readiness_contracts():
 
     metadata = service_metadata()
 
-    assert metadata["nav"]["retired_units"] == [
-        "lingtu-nav-dds.service",
-        "nav-dds.service",
-        "nav.service",
-    ]
-    assert metadata["driver"]["retired_units"] == ["lingtu-driver.service"]
+    assert metadata["nav"]["retired_units"] == []
+    assert metadata["driver"]["retired_units"] == []
     assert metadata["camera"]["checks"] == ["systemd", "native_binary", "dds", "status_file"]
     assert metadata["camera"]["topics"] == [TOPICS.camera_info]
     assert metadata["camera"]["dds_topics"] == ["rt/camera/info"]
@@ -502,11 +498,7 @@ def test_real_catalog_cli_exports_installer_commands(capsys):
     assert capsys.readouterr().out == ""
 
     assert _main(["service_catalog", "retired-units", "nav"]) == 0
-    assert capsys.readouterr().out.splitlines() == [
-        "lingtu-nav-dds.service",
-        "nav-dds.service",
-        "nav.service",
-    ]
+    assert capsys.readouterr().out.splitlines() == []
 
     assert _main(["service_catalog", "retired-units", "unknown"]) == 2
     assert _main(["service_catalog", "unknown-command"]) == 2

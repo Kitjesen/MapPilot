@@ -1416,6 +1416,9 @@ def _validate_managed_processes(
             if allowed_variants is not None and variant not in allowed_variants:
                 continue
             required_roles = set(_string_tuple(product.get("processes")))
+            optional_roles = set(_string_tuple(product.get("optional_processes")))
+            if expected_manager != "systemd":
+                required_roles = {role for role in required_roles if role not in optional_roles or role in provided_roles}
             support_declared_as_role = sorted(required_roles & set(support_processes))
             if support_declared_as_role:
                 issues.append(

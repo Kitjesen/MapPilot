@@ -71,6 +71,16 @@ def allow_unbuilt_process_artifacts(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture
+def mock_nav_stop_confirmation(monkeypatch: pytest.MonkeyPatch):
+    """Supply driver confirmation for tests with a fake native nav command client."""
+    from lingtu.mode_controller import RuntimeModeController
+
+    wait = RuntimeModeController._wait_for_stop
+    monkeypatch.setattr(RuntimeModeController, "_wait_for_stop", lambda self, request_id: None)
+    return wait
+
+
 def _make_windows_basetemp(
     *,
     parent: Path | None = None,

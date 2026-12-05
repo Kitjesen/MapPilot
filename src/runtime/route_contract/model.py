@@ -13,8 +13,6 @@ class RouteBackend(str, Enum):
     LOCAL = "local"
     DDS = "dds"
     SHM = "shm"
-    LCM = "lcm"
-    ROS2 = "ros2"
 
 
 @dataclass(frozen=True)

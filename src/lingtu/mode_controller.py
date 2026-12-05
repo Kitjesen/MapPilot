@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from lingtu.switch_contracts import (
     MAP_ACTIVATION_TOKEN_SCHEMA,
@@ -57,6 +58,9 @@ SLAM_PROFILE_FOR_MODE: Mapping[str, str] = {
 _ACTIVE_RECORDING_STATES = frozenset({"preparing", "recording", "stopping"})
 _TERMINAL_RECORDING_STATES = frozenset({"idle", "completed", "failed"})
 _MAX_RECORDING_STATUS_BYTES = 5 * 1024 * 1024
+_STOP_CONFIRMATION_TIMEOUT_S = 4.0
+_STOP_STATUS_MAX_AGE_S = 1.0
+_STOP_POLL_INTERVAL_S = 0.05
 _RELOC_READY_STATES = frozenset({"completed", "localized"})
 _RELOC_FAILED_STATES = frozenset({"failed", "ambiguous", "cancelled"})
 # Match global BBS3D relocalization budget (45 s) so slow global search does not strand navd HELD.
@@ -476,6 +480,7 @@ class RuntimeModeController:
         preserve_visual_servo: bool = False,
         preserve_odometry: bool = False,
         reason: str = "operator_switch",
+        _confirm_stop_on_noop: bool = False,
     ) -> ModeState:
         """Execute one serialized online mode switch across native daemons."""
 
@@ -490,10 +495,6 @@ class RuntimeModeController:
 
         if not self._lock.acquire(blocking=False):
             raise ModeSwitchError("mode_switch_in_progress", "Another mode switch is already in progress", status_code=409)
-
-        if self._hold_release_cancel is not None:
-            self._hold_release_cancel.set()
-            self._hold_release_cancel = None
 
         mutated_runtime = False
         try:
@@ -561,6 +562,20 @@ class RuntimeModeController:
                 else True
             )
             if same_mode_request and slam_in_sync and nav_in_sync and not native_explore_active:
+                if _confirm_stop_on_noop:
+                    if not preserve_visual_servo and self._visual_servo_stop is not None:
+                        try:
+                            self._visual_servo_stop(clean_reason)
+                        except Exception as exc:
+                            logger.warning("Stopping active visual servo on standby stop raised: %s", exc)
+                    nav = self._nav_commands or (self._nav_commands_provider() if self._nav_commands_provider else None)
+                    if nav is None:
+                        raise ModeSwitchError(
+                            "nav_stop_failed",
+                            "Resident navigation command client is unavailable for stop",
+                            status_code=503,
+                        )
+                    self._confirm_motion_stop(nav, clean_reason)
                 return current
             nav_resync_only = (
                 same_mode_request and slam_in_sync and not nav_in_sync and not native_explore_active
@@ -600,10 +615,11 @@ class RuntimeModeController:
             if not skip_stop_motion:
                 if current.mode == "explore" or native_explore_active:
                     self._stop_active_exploration(nav, clean_reason)
-                try:
-                    nav.stop_motion(f"mode_switch:{target_mode}")
-                except Exception as exc:
-                    raise ModeSwitchError("motion_stop_failed", f"Failed to confirm zero-speed stop before mode switch: {exc}", status_code=503) from exc
+                self._confirm_motion_stop(nav, f"mode_switch:{target_mode}")
+
+            if self._hold_release_cancel is not None:
+                self._hold_release_cancel.set()
+                self._hold_release_cancel = None
 
             # Step 3: Map & SLAM online reconfiguration.
             # Set mutated_runtime only after mapd/slamd/navd state is actually altered so
@@ -760,7 +776,7 @@ class RuntimeModeController:
     def stop_to_standby(self, *, reason: str = "operator_stop") -> ModeState:
         """Stop active autonomy/mapping and enter safe teleop_avoid standby."""
 
-        return self.switch_mode(DEFAULT_MODE, reason=reason)
+        return self.switch_mode(DEFAULT_MODE, reason=reason, _confirm_stop_on_noop=True)
 
     def notify_relocalization_succeeded(
         self,
@@ -986,6 +1002,43 @@ class RuntimeModeController:
         active_source = str(snapshot.get("active_cmd_source") or "").strip().lower()
         if estop_latched or active_source == "estop":
             raise ModeSwitchError("estop_latched", "Mode switch blocked while E-STOP is latched; clear E-STOP first", status_code=409)
+
+    def _confirm_motion_stop(self, nav: Any, reason: str) -> None:
+        request_id = uuid4().hex
+        try:
+            accepted = nav.stop_motion(reason, request_id=request_id)
+        except Exception as exc:
+            raise ModeSwitchError("motion_stop_failed", f"Failed to send navigation STOP: {exc}", status_code=503) from exc
+        if accepted is not True:
+            raise ModeSwitchError("motion_stop_failed", "Navigation STOP was not acknowledged", status_code=503)
+        self._wait_for_stop(request_id)
+
+    def _wait_for_stop(self, request_id: str) -> None:
+        path = resolve_nav_status_path(env=self._state.env, environment=self._environment)
+        deadline = time.monotonic() + _STOP_CONFIRMATION_TIMEOUT_S
+        while time.monotonic() < deadline:
+            try:
+                snapshot = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                snapshot = None
+            if isinstance(snapshot, Mapping):
+                stamp_s = _optional_float(snapshot.get("stamp_s"))
+                evidence = snapshot.get("motion_stop_evidence")
+                if (
+                    stamp_s is not None
+                    and 0.0 <= self._wall_clock() - stamp_s <= _STOP_STATUS_MAX_AGE_S
+                    and isinstance(evidence, Mapping)
+                    and evidence.get("request_id") == request_id
+                    and evidence.get("state") == "CONFIRMED"
+                ):
+                    return
+            time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+        raise ModeSwitchError(
+            "motion_stop_failed",
+            "Timed out waiting for driver zero-speed confirmation of navigation STOP",
+            status_code=503,
+            detail={"request_id": request_id},
+        )
 
     def _assert_map_save_idle(self) -> None:
         if self._map_save_check is None:
@@ -1394,13 +1447,17 @@ class RuntimeModeController:
 
         failed_steps: list[str] = []
         steps: list[tuple[str, Callable[[], Any]]] = []
-        if nav is not None:
-            steps.append(("stop_motion", lambda: nav.stop_motion("mode_switch_fallback")))
-        else:
+        if nav is None:
             failed_steps.append("nav_commands_unavailable")
-        steps.append(("mapctl clear", lambda: self._mapctl("clear")))
-        steps.append(("slamctl start-odometry", lambda: self._slamctl("start-odometry", timeout_s=10.0, nav=nav)))
-        if nav is not None:
+        else:
+            try:
+                self._confirm_motion_stop(nav, "mode_switch_fallback")
+            except ModeSwitchError as exc:
+                failed_steps.append(f"stop_motion: {exc}")
+                logger.warning("Fallback STOP not confirmed: %s", exc)
+        if not failed_steps:
+            steps.append(("mapctl clear", lambda: self._mapctl("clear")))
+            steps.append(("slamctl start-odometry", lambda: self._slamctl("start-odometry", timeout_s=10.0, nav=nav)))
             steps.append(
                 (
                     "navd configure_mode",
