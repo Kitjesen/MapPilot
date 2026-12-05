@@ -12,6 +12,10 @@
 //!   and 2D disk-inflated / coarse-reduced / nearest-hazard ranked snapshots.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::worker_pool;
 
 mod clusters;
 mod maps;
@@ -423,6 +427,7 @@ pub struct MotionLayer {
     hit_raw_words: Vec<u64>,
     hit_tmp_plane: Vec<u64>,
     free_seen_grid: LocalBitGrid3D,
+    free_seen_lanes: Vec<Vec<u64>>,
     free_keys_scratch: Vec<VoxelKey>,
     current_dynamic_keys: FlatVoxelSet,
     candidate_nodes_scratch: Vec<CandidateNode>,
@@ -470,6 +475,7 @@ impl MotionLayer {
             hit_raw_words: Vec::new(),
             hit_tmp_plane: Vec::new(),
             free_seen_grid: LocalBitGrid3D::default(),
+            free_seen_lanes: Vec::new(),
             free_keys_scratch: Vec::new(),
             current_dynamic_keys: FlatVoxelSet::default(),
             candidate_nodes_scratch: Vec::new(),
@@ -1131,102 +1137,294 @@ impl MotionLayer {
             let sz_grid = self.free_seen_grid.sz.max(0) as usize;
             let mut free_z_dirty = [0u64; 2];
 
-            for ri in 0..ray_count {
-                let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
-                let dfx = ux * step_vox;
-                let dfy = uy * step_vox;
-                let dfz = uz * step_vox;
-                if use_window {
-                    let sx0 = (orig_vx + ux) - win_x0_f;
-                    let sy0 = (orig_vy + uy) - win_y0_f;
-                    let sz0 = (orig_vz + uz) - win_z0_f;
-                    let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
-                    while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
-                        n_steps -= 1;
-                    }
-                    while voxel_size + (n_steps as f64) * step < clear_range {
-                        n_steps += 1;
-                    }
-                    if n_steps == 0 {
-                        continue;
-                    }
-                    let last_f = (n_steps - 1) as f64;
-                    let ex = sx0 + last_f * dfx;
-                    let ey = sy0 + last_f * dfy;
-                    let ez = sz0 + last_f * dfz;
-                    if sx0 >= 1e-6
-                        && sx0 < win_sx_lim
-                        && sy0 >= 1e-6
-                        && sy0 < win_sy_lim
-                        && sz0 >= 1e-6
-                        && sz0 < win_sz_lim
-                        && ex >= 1e-6
-                        && ex < win_sx_lim
-                        && ey >= 1e-6
-                        && ey < win_sy_lim
-                        && ez >= 1e-6
-                        && ez < win_sz_lim
-                    {
-                        let words = self.free_seen_grid.words.as_mut_slice();
-                        let mut fx_q = (sx0 * Q32_SCALE) as i64;
-                        let mut fy_q = (sy0 * Q32_SCALE) as i64;
-                        let mut fz_q = (sz0 * Q32_SCALE) as i64;
-                        let dfx_q = fast_round_i64(dfx * Q32_SCALE);
-                        let dfy_q = fast_round_i64(dfy * Q32_SCALE);
-                        let dfz_q = fast_round_i64(dfz * Q32_SCALE);
-                        for _ in 0..n_steps {
-                            let bit = ((fz_q >> 32) as usize) * stride_z
-                                + ((fy_q >> 32) as usize) * stride_y
-                                + ((fx_q >> 32) as usize);
-                            words[bit >> 6] |= 1u64 << (bit & 63);
-                            fx_q += dfx_q;
-                            fy_q += dfy_q;
-                            fz_q += dfz_q;
-                        }
-                        if sz_grid > 0 {
-                            let za = (sz0 as usize).min(sz_grid - 1);
-                            let zb = (ez as usize).min(sz_grid - 1);
-                            let klo = za.min(zb).saturating_sub(1);
-                            let khi = (za.max(zb) + 1).min(sz_grid - 1);
-                            for kz in klo..=khi {
-                                free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
-                            }
-                        }
-                        continue;
+            let threads = worker_pool::worker_threads();
+            if use_window && ray_count >= 1024 && threads > 1 {
+                let words_len = self.free_seen_grid.words.len();
+                let plane_words =
+                    self.free_seen_grid.row_words * (self.free_seen_grid.sy.max(0) as usize);
+                if self.free_seen_lanes.len() < threads {
+                    self.free_seen_lanes.resize_with(threads, Vec::new);
+                }
+                self.free_seen_lanes[0] = std::mem::take(&mut self.free_seen_grid.words);
+                for lane in &mut self.free_seen_lanes[1..threads] {
+                    if lane.len() < words_len {
+                        lane.resize(words_len, 0);
                     }
                 }
-                let mut fx = orig_vx + ux;
-                let mut fy = orig_vy + uy;
-                let mut fz = orig_vz + uz;
-                let mut prev_kx = i32::MIN;
-                let mut prev_ky = i32::MIN;
-                let mut prev_kz = i32::MIN;
-                let mut r = voxel_size;
-                while r < clear_range {
-                    let kx = fast_floor_i32(fx);
-                    let ky = fast_floor_i32(fy);
-                    let kz = fast_floor_i32(fz);
-                    fx += dfx;
-                    fy += dfy;
-                    fz += dfz;
-                    r += step;
-                    if kx == prev_kx && ky == prev_ky && kz == prev_kz {
-                        continue;
+                let grid_x0 = self.free_seen_grid.x0;
+                let grid_y0 = self.free_seen_grid.y0;
+                let grid_z0 = self.free_seen_grid.z0;
+                let grid_sx_u = self.free_seen_grid.sx as u64;
+                let grid_sy_u = self.free_seen_grid.sy as u64;
+                let grid_sz_u = self.free_seen_grid.sz as u64;
+                let rays: &[[f64; 4]] = &self.ray_scratch;
+                let next_ray = AtomicUsize::new(0);
+                let z_dirty_atom = [AtomicU64::new(0), AtomicU64::new(0)];
+                let overflow_mu: Mutex<Vec<VoxelKey>> = Mutex::new(Vec::new());
+                const RAY_CHUNK: usize = 64;
+
+                let lanes = &mut self.free_seen_lanes[..threads];
+                worker_pool::parallel_for_lanes(lanes, |_, _, lane_words| {
+                    let words = lane_words.as_mut_slice();
+                    let mut local_z = [0u64; 2];
+                    let mut local_overflow: Vec<VoxelKey> = Vec::new();
+                    loop {
+                        let start = next_ray.fetch_add(RAY_CHUNK, Ordering::Relaxed);
+                        if start >= ray_count {
+                            break;
+                        }
+                        let end = (start + RAY_CHUNK).min(ray_count);
+                        for &[ux, uy, uz, clear_range] in &rays[start..end] {
+                            let dfx = ux * step_vox;
+                            let dfy = uy * step_vox;
+                            let dfz = uz * step_vox;
+                            let sx0 = (orig_vx + ux) - win_x0_f;
+                            let sy0 = (orig_vy + uy) - win_y0_f;
+                            let sz0 = (orig_vz + uz) - win_z0_f;
+                            let mut n_steps =
+                                ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                            while n_steps > 0
+                                && voxel_size + ((n_steps - 1) as f64) * step >= clear_range
+                            {
+                                n_steps -= 1;
+                            }
+                            while voxel_size + (n_steps as f64) * step < clear_range {
+                                n_steps += 1;
+                            }
+                            if n_steps == 0 {
+                                continue;
+                            }
+                            let last_f = (n_steps - 1) as f64;
+                            let ex = sx0 + last_f * dfx;
+                            let ey = sy0 + last_f * dfy;
+                            let ez = sz0 + last_f * dfz;
+                            if sx0 >= 1e-6
+                                && sx0 < win_sx_lim
+                                && sy0 >= 1e-6
+                                && sy0 < win_sy_lim
+                                && sz0 >= 1e-6
+                                && sz0 < win_sz_lim
+                                && ex >= 1e-6
+                                && ex < win_sx_lim
+                                && ey >= 1e-6
+                                && ey < win_sy_lim
+                                && ez >= 1e-6
+                                && ez < win_sz_lim
+                            {
+                                let mut fx_q = (sx0 * Q32_SCALE) as i64;
+                                let mut fy_q = (sy0 * Q32_SCALE) as i64;
+                                let mut fz_q = (sz0 * Q32_SCALE) as i64;
+                                let dfx_q = fast_round_i64(dfx * Q32_SCALE);
+                                let dfy_q = fast_round_i64(dfy * Q32_SCALE);
+                                let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                                for _ in 0..n_steps {
+                                    let bit = ((fz_q >> 32) as usize) * stride_z
+                                        + ((fy_q >> 32) as usize) * stride_y
+                                        + ((fx_q >> 32) as usize);
+                                    words[bit >> 6] |= 1u64 << (bit & 63);
+                                    fx_q += dfx_q;
+                                    fy_q += dfy_q;
+                                    fz_q += dfz_q;
+                                }
+                                if sz_grid > 0 {
+                                    let za = (sz0 as usize).min(sz_grid - 1);
+                                    let zb = (ez as usize).min(sz_grid - 1);
+                                    let klo = za.min(zb).saturating_sub(1);
+                                    let khi = (za.max(zb) + 1).min(sz_grid - 1);
+                                    for kz in klo..=khi {
+                                        local_z[kz >> 6] |= 1u64 << (kz & 63);
+                                    }
+                                }
+                                continue;
+                            }
+                            let mut fx = orig_vx + ux;
+                            let mut fy = orig_vy + uy;
+                            let mut fz = orig_vz + uz;
+                            let mut prev_kx = i32::MIN;
+                            let mut prev_ky = i32::MIN;
+                            let mut prev_kz = i32::MIN;
+                            let mut r = voxel_size;
+                            while r < clear_range {
+                                let kx = fast_floor_i32(fx);
+                                let ky = fast_floor_i32(fy);
+                                let kz = fast_floor_i32(fz);
+                                fx += dfx;
+                                fy += dfy;
+                                fz += dfz;
+                                r += step;
+                                if kx == prev_kx && ky == prev_ky && kz == prev_kz {
+                                    continue;
+                                }
+                                prev_kx = kx;
+                                prev_ky = ky;
+                                prev_kz = kz;
+                                let rx_u = (kx as i64 - grid_x0 as i64) as u64;
+                                let ry_u = (ky as i64 - grid_y0 as i64) as u64;
+                                let rz_u = (kz as i64 - grid_z0 as i64) as u64;
+                                if rx_u < grid_sx_u && ry_u < grid_sy_u && rz_u < grid_sz_u {
+                                    let rel_z = rz_u as usize;
+                                    let bit = rel_z * stride_z
+                                        + (ry_u as usize) * stride_y
+                                        + (rx_u as usize);
+                                    words[bit >> 6] |= 1u64 << (bit & 63);
+                                    local_z[rel_z >> 6] |= 1u64 << (rel_z & 63);
+                                } else {
+                                    local_overflow.push(VoxelKey {
+                                        x: kx,
+                                        y: ky,
+                                        z: kz,
+                                    });
+                                }
+                            }
+                        }
                     }
-                    prev_kx = kx;
-                    prev_ky = ky;
-                    prev_kz = kz;
-                    if use_window && self.free_seen_grid.contains(kx, ky, kz) {
-                        let bit = self.free_seen_grid.bit_index(kx, ky, kz);
-                        self.free_seen_grid.set(bit);
-                        let rel_z = (kz - self.free_seen_grid.z0) as usize;
-                        free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
-                    } else {
-                        self.free_keys_scratch.push(VoxelKey {
-                            x: kx,
-                            y: ky,
-                            z: kz,
-                        });
+                    if local_z[0] != 0 {
+                        z_dirty_atom[0].fetch_or(local_z[0], Ordering::Relaxed);
+                    }
+                    if local_z[1] != 0 {
+                        z_dirty_atom[1].fetch_or(local_z[1], Ordering::Relaxed);
+                    }
+                    if !local_overflow.is_empty() {
+                        overflow_mu
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local_overflow);
+                    }
+                });
+
+                free_z_dirty = [
+                    z_dirty_atom[0].load(Ordering::Relaxed),
+                    z_dirty_atom[1].load(Ordering::Relaxed),
+                ];
+                if plane_words > 0 && sz_grid > 0 {
+                    let mut kz0 = usize::MAX;
+                    let mut kz1 = 0usize;
+                    for (wi, &w) in free_z_dirty.iter().enumerate() {
+                        if w != 0 {
+                            let first = (wi << 6) + w.trailing_zeros() as usize;
+                            let last = (wi << 6) + (63 - w.leading_zeros() as usize);
+                            if first < sz_grid {
+                                kz0 = kz0.min(first);
+                                kz1 = kz1.max(last.min(sz_grid - 1) + 1);
+                            }
+                        }
+                    }
+                    if kz0 < kz1 {
+                        worker_pool::parallel_merge_clear_lanes(
+                            lanes,
+                            plane_words,
+                            kz0,
+                            kz1,
+                            &free_z_dirty,
+                        );
+                    }
+                }
+                self.free_seen_grid.words = std::mem::take(&mut self.free_seen_lanes[0]);
+                let ov = overflow_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !ov.is_empty() {
+                    self.free_keys_scratch.extend(ov);
+                }
+            } else {
+                for ri in 0..ray_count {
+                    let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
+                    let dfx = ux * step_vox;
+                    let dfy = uy * step_vox;
+                    let dfz = uz * step_vox;
+                    if use_window {
+                        let sx0 = (orig_vx + ux) - win_x0_f;
+                        let sy0 = (orig_vy + uy) - win_y0_f;
+                        let sz0 = (orig_vz + uz) - win_z0_f;
+                        let mut n_steps =
+                            ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                        while n_steps > 0
+                            && voxel_size + ((n_steps - 1) as f64) * step >= clear_range
+                        {
+                            n_steps -= 1;
+                        }
+                        while voxel_size + (n_steps as f64) * step < clear_range {
+                            n_steps += 1;
+                        }
+                        if n_steps == 0 {
+                            continue;
+                        }
+                        let last_f = (n_steps - 1) as f64;
+                        let ex = sx0 + last_f * dfx;
+                        let ey = sy0 + last_f * dfy;
+                        let ez = sz0 + last_f * dfz;
+                        if sx0 >= 1e-6
+                            && sx0 < win_sx_lim
+                            && sy0 >= 1e-6
+                            && sy0 < win_sy_lim
+                            && sz0 >= 1e-6
+                            && sz0 < win_sz_lim
+                            && ex >= 1e-6
+                            && ex < win_sx_lim
+                            && ey >= 1e-6
+                            && ey < win_sy_lim
+                            && ez >= 1e-6
+                            && ez < win_sz_lim
+                        {
+                            let words = self.free_seen_grid.words.as_mut_slice();
+                            let mut fx_q = (sx0 * Q32_SCALE) as i64;
+                            let mut fy_q = (sy0 * Q32_SCALE) as i64;
+                            let mut fz_q = (sz0 * Q32_SCALE) as i64;
+                            let dfx_q = fast_round_i64(dfx * Q32_SCALE);
+                            let dfy_q = fast_round_i64(dfy * Q32_SCALE);
+                            let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                            for _ in 0..n_steps {
+                                let bit = ((fz_q >> 32) as usize) * stride_z
+                                    + ((fy_q >> 32) as usize) * stride_y
+                                    + ((fx_q >> 32) as usize);
+                                words[bit >> 6] |= 1u64 << (bit & 63);
+                                fx_q += dfx_q;
+                                fy_q += dfy_q;
+                                fz_q += dfz_q;
+                            }
+                            if sz_grid > 0 {
+                                let za = (sz0 as usize).min(sz_grid - 1);
+                                let zb = (ez as usize).min(sz_grid - 1);
+                                let klo = za.min(zb).saturating_sub(1);
+                                let khi = (za.max(zb) + 1).min(sz_grid - 1);
+                                for kz in klo..=khi {
+                                    free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let mut fx = orig_vx + ux;
+                    let mut fy = orig_vy + uy;
+                    let mut fz = orig_vz + uz;
+                    let mut prev_kx = i32::MIN;
+                    let mut prev_ky = i32::MIN;
+                    let mut prev_kz = i32::MIN;
+                    let mut r = voxel_size;
+                    while r < clear_range {
+                        let kx = fast_floor_i32(fx);
+                        let ky = fast_floor_i32(fy);
+                        let kz = fast_floor_i32(fz);
+                        fx += dfx;
+                        fy += dfy;
+                        fz += dfz;
+                        r += step;
+                        if kx == prev_kx && ky == prev_ky && kz == prev_kz {
+                            continue;
+                        }
+                        prev_kx = kx;
+                        prev_ky = ky;
+                        prev_kz = kz;
+                        if use_window && self.free_seen_grid.contains(kx, ky, kz) {
+                            let bit = self.free_seen_grid.bit_index(kx, ky, kz);
+                            self.free_seen_grid.set(bit);
+                            let rel_z = (kz - self.free_seen_grid.z0) as usize;
+                            free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
+                        } else {
+                            self.free_keys_scratch.push(VoxelKey {
+                                x: kx,
+                                y: ky,
+                                z: kz,
+                            });
+                        }
                     }
                 }
             }
@@ -1256,35 +1454,62 @@ impl MotionLayer {
                 }
 
                 let row_words = self.free_seen_grid.row_words;
+                let sx_u = self.free_seen_grid.sx as usize;
                 let sy_u = self.free_seen_grid.sy as usize;
                 let sz_u = self.free_seen_grid.sz as usize;
                 let x0 = self.free_seen_grid.x0;
                 let y0 = self.free_seen_grid.y0;
                 let z0 = self.free_seen_grid.z0;
                 let stamp_id = self.free_cells.begin_frame_stamp(stamp_s);
-                let plane_w = sy_u * row_words;
-                let mut wi = 0usize;
-                for kz in 0..sz_u {
-                    if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
-                        wi += plane_w;
-                        continue;
+                let dirty_z_cnt =
+                    (free_z_dirty[0].count_ones() + free_z_dirty[1].count_ones()) as usize;
+                let mut swept_parallel = false;
+                if threads > 1 && dirty_z_cnt >= 8 {
+                    if let Some(sid) = stamp_id {
+                        if let Some(rv) = self.free_cells.mark_free_grid_parallel(
+                            &self.free_seen_grid.words,
+                            &self.hit_dilated_grid.words,
+                            free_z_dirty,
+                            x0,
+                            y0,
+                            z0,
+                            sx_u,
+                            sy_u,
+                            sz_u,
+                            row_words,
+                            sid,
+                            stamp_s,
+                        ) {
+                            self.stats.raycast_voxels += rv;
+                            swept_parallel = true;
+                        }
                     }
-                    let gz = z0 + kz as i32;
-                    for ky in 0..sy_u {
-                        let gy = y0 + ky as i32;
-                        for wx in 0..row_words {
-                            let w_seen = self.free_seen_grid.words[wi];
-                            if w_seen != 0 {
-                                self.stats.raycast_voxels += w_seen.count_ones() as usize;
-                                let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
-                                if w_pure != 0 {
-                                    let gx_base = x0 + ((wx << 6) as i32);
-                                    self.free_cells.mark_free_row_word(
-                                        gx_base, gy, gz, w_pure, stamp_id, stamp_s,
-                                    );
+                }
+                if !swept_parallel {
+                    let plane_w = sy_u * row_words;
+                    let mut wi = 0usize;
+                    for kz in 0..sz_u {
+                        if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                            wi += plane_w;
+                            continue;
+                        }
+                        let gz = z0 + kz as i32;
+                        for ky in 0..sy_u {
+                            let gy = y0 + ky as i32;
+                            for wx in 0..row_words {
+                                let w_seen = self.free_seen_grid.words[wi];
+                                if w_seen != 0 {
+                                    self.stats.raycast_voxels += w_seen.count_ones() as usize;
+                                    let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
+                                    if w_pure != 0 {
+                                        let gx_base = x0 + ((wx << 6) as i32);
+                                        self.free_cells.mark_free_row_word(
+                                            gx_base, gy, gz, w_pure, stamp_id, stamp_s,
+                                        );
+                                    }
                                 }
+                                wi += 1;
                             }
-                            wi += 1;
                         }
                     }
                 }
@@ -1417,6 +1642,7 @@ impl MotionLayer {
         self.hit_raw_words.clear();
         self.hit_tmp_plane.clear();
         self.free_seen_grid.clear();
+        self.free_seen_lanes.clear();
         self.free_keys_scratch.clear();
         self.current_dynamic_keys.clear();
         self.candidate_nodes_scratch.clear();

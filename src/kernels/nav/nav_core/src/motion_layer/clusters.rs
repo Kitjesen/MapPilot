@@ -145,18 +145,48 @@ impl MotionLayer {
 
         let voxel_size_m = self.config.voxel_size_m;
         let inv_voxel = self.inv_voxel_size;
+        let est_inflated = self
+            .stats
+            .obstacle_cells
+            .saturating_mul(self.inflation_offsets.len().clamp(2, 4))
+            .max(self.hit_cells.size());
         self.output_cells_scratch.clear();
-        self.output_cells_scratch
-            .reserve((self.stats.obstacle_cells * 2).max(self.hit_cells.size()));
+        self.output_cells_scratch.reserve(est_inflated);
+        let safe_min = PACKED_MIN + self.inflation_steps;
+        let safe_max = PACKED_MAX - self.inflation_steps;
         let inflate_cell = |out_map: &mut FlatVoxelMap<OutputPoint>,
                             offsets: &[InflationOffset],
                             base_key: VoxelKey,
+                            base_packed: Option<u64>,
                             cell: &Cell| {
             if !is_obstacle(cell.state) || cell.hits < min_hits {
                 return;
             }
             let base_x = cell.x as f64;
             let base_y = cell.y as f64;
+            if let Some(bp) = base_packed.filter(|_| {
+                base_key.x >= safe_min
+                    && base_key.x <= safe_max
+                    && base_key.y >= safe_min
+                    && base_key.y <= safe_max
+            }) {
+                for off in offsets {
+                    let pk = bp
+                        .wrapping_add(((off.ix as i64) << 42) as u64)
+                        .wrapping_add(((off.iy as i64) << 21) as u64);
+                    let inflated = OutputPoint {
+                        x: (base_x + off.dx_m) as f32,
+                        y: (base_y + off.dy_m) as f32,
+                        z: cell.z,
+                        height: cell.height,
+                    };
+                    let (slot, inserted) = out_map.emplace_packed(pk, inflated);
+                    if !inserted && inflated.height > slot.height {
+                        *slot = inflated;
+                    }
+                }
+                return;
+            }
             for off in offsets {
                 let key = VoxelKey {
                     x: base_key.x + off.ix,
@@ -181,6 +211,7 @@ impl MotionLayer {
                 &mut self.output_cells_scratch,
                 &self.inflation_offsets,
                 unpack_key(entry.packed),
+                Some(entry.packed),
                 &entry.value,
             );
         }
@@ -189,6 +220,7 @@ impl MotionLayer {
                 &mut self.output_cells_scratch,
                 &self.inflation_offsets,
                 make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel),
+                None,
                 cell,
             );
         }

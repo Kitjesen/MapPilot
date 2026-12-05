@@ -14,6 +14,7 @@
 //! - Zero heap allocations after construction; pure safe Rust (`std`-only).
 
 use crate::scan_grid::ScanGridView;
+use crate::worker_pool;
 
 const INF_SQ_U16: u16 = u16::MAX;
 const REBUILD_SHIFT_XY_M: f64 = 0.30;
@@ -1123,26 +1124,31 @@ impl LocalEsdf3d {
             solved_count += 1;
         }
 
+        // Partition active Z layers into empty, duplicate copies, and unique layers to solve.
+        let mut unique_mask = 0u32;
+        let mut unique_count = 0usize;
+        let mut empty_mask = 0u32;
+        let mut copies = [(0u8, 0u8); 32];
+        let mut copy_count = 0usize;
+
         let mut todo = active_mask;
         let mut available_mask = self.solved_mask;
         while todo != 0 {
             let iz = todo.trailing_zeros() as usize;
             todo &= todo - 1;
             let z_bit = 1u32 << iz;
-            let out_base = iz * plane;
 
             if iz > 0
                 && (available_mask & (1u32 << (iz - 1))) != 0
                 && (changed_adj_mask & (1u32 << (iz - 1))) == 0
             {
-                let prev_base = (iz - 1) * plane;
-                self.dist
-                    .copy_within(prev_base..prev_base + plane, out_base);
+                copies[copy_count] = (iz as u8, (iz - 1) as u8);
+                copy_count += 1;
                 available_mask |= z_bit;
                 continue;
             }
             if (any_occ_mask & z_bit) == 0 {
-                self.dist[out_base..out_base + plane].fill(max_d);
+                empty_mask |= z_bit;
                 available_mask |= z_bit;
                 continue;
             }
@@ -1162,57 +1168,66 @@ impl LocalEsdf3d {
                 }
             }
             if let Some(prev_iz) = matched_prev {
-                let prev_base = prev_iz * plane;
-                self.dist
-                    .copy_within(prev_base..prev_base + plane, out_base);
+                copies[copy_count] = (iz as u8, prev_iz as u8);
+                copy_count += 1;
                 available_mask |= z_bit;
                 continue;
             }
             solved_layers[solved_count] = iz;
             solved_count += 1;
+            unique_mask |= z_bit;
+            unique_count += 1;
             available_mask |= z_bit;
+        }
 
+        let solve_one_layer = |iz: usize,
+                               col_occ: &[u32],
+                               inv_2d: &[f32; 129],
+                               sqrt_lut: &[f32],
+                               row_dist: &mut [u16],
+                               plane_sq: &mut [u16],
+                               edt_v: &mut [u16],
+                               edt_z: &mut [f32],
+                               dist_slice: &mut [f32]| {
+            let z_bit = 1u32 << iz;
             // Pass 1: exact 1D binary distance along X rows, stored transposed as u16 squared
             // distances in `plane_sq` (6 KB for 56x56 -> stays hot in L1 cache).
             for iy in 0..ny {
                 let row = iy * nx;
                 let mut d = inf_d;
                 for ix in 0..nx {
-                    if (self.col_occ[row + ix] & z_bit) != 0 {
+                    if (col_occ[row + ix] & z_bit) != 0 {
                         d = 0;
                     } else if d < inf_d {
                         d += 1;
                     }
-                    self.row_dist[ix] = d;
+                    row_dist[ix] = d;
                 }
                 if d == inf_d {
                     for ix in 0..nx {
-                        self.plane_sq[ix * ny + iy] = INF_SQ_U16;
+                        plane_sq[ix * ny + iy] = INF_SQ_U16;
                     }
                     continue;
                 }
                 let mut d_back = inf_d;
                 for ix in (0..nx).rev() {
-                    let rf = self.row_dist[ix];
+                    let rf = row_dist[ix];
                     if rf == 0 {
                         d_back = 0;
                     } else if d_back < inf_d {
                         d_back += 1;
                     }
                     let df = rf.min(d_back);
-                    self.plane_sq[ix * ny + iy] = df * df;
+                    plane_sq[ix * ny + iy] = df * df;
                 }
             }
 
             // Pass 2: exact 1D squared EDT along contiguous transposed Y columns,
             // writing final meters directly through `sqrt_lut` (zero division, zero sqrt),
             // skipping identical adjacent columns (common along straight walls/corridors).
-            let dist_slice = &mut self.dist[out_base..out_base + plane];
-            let sqrt_lut = &self.sqrt_lut;
-            let inv_2d = &self.inv_2d;
             for ix in 0..nx {
                 let col = ix * ny;
-                if ix > 0 && self.plane_sq[col..col + ny] == self.plane_sq[(col - ny)..col] {
+                if ix > 0 && plane_sq[col..col + ny] == plane_sq[(col - ny)..col] {
                     let mut dst = ix;
                     let mut src = ix - 1;
                     for _ in 0..ny {
@@ -1223,9 +1238,9 @@ impl LocalEsdf3d {
                     continue;
                 }
                 edt_1d_u16_to_dist(
-                    &self.plane_sq[col..col + ny],
-                    &mut self.edt_v[..ny],
-                    &mut self.edt_z[..=ny],
+                    &plane_sq[col..col + ny],
+                    &mut edt_v[..ny],
+                    &mut edt_z[..=ny],
                     inv_2d,
                     sqrt_lut,
                     max_d,
@@ -1234,6 +1249,82 @@ impl LocalEsdf3d {
                     nx,
                 );
             }
+        };
+
+        if unique_count >= 4 && worker_pool::worker_threads() > 1 {
+            let col_occ = &self.col_occ;
+            let inv_2d = &self.inv_2d;
+            let sqrt_lut = &self.sqrt_lut;
+            let nz_active_span = self.nz;
+            worker_pool::parallel_for_chunks_mut(
+                &mut self.dist[..nz_active_span * plane],
+                plane,
+                2,
+                |iz_start, dist_sub| {
+                    let count = dist_sub.len() / plane;
+                    let chunk_mask = (((1u64 << count) - 1) << iz_start) as u32;
+                    if (unique_mask & chunk_mask) == 0 && (empty_mask & chunk_mask) == 0 {
+                        return;
+                    }
+                    let mut row_dist = vec![0u16; nx];
+                    let mut plane_sq = vec![0u16; plane];
+                    let mut edt_v = vec![0u16; ny];
+                    let mut edt_z = vec![0.0f32; ny + 1];
+                    for off in 0..count {
+                        let iz = iz_start + off;
+                        let z_bit = 1u32 << iz;
+                        let dist_slice = &mut dist_sub[off * plane..(off + 1) * plane];
+                        if (empty_mask & z_bit) != 0 {
+                            dist_slice.fill(max_d);
+                        } else if (unique_mask & z_bit) != 0 {
+                            solve_one_layer(
+                                iz,
+                                col_occ,
+                                inv_2d,
+                                sqrt_lut,
+                                &mut row_dist,
+                                &mut plane_sq,
+                                &mut edt_v,
+                                &mut edt_z,
+                                dist_slice,
+                            );
+                        }
+                    }
+                },
+            );
+        } else {
+            let mut em = empty_mask;
+            while em != 0 {
+                let iz = em.trailing_zeros() as usize;
+                em &= em - 1;
+                let out_base = iz * plane;
+                self.dist[out_base..out_base + plane].fill(max_d);
+            }
+            let mut um = unique_mask;
+            while um != 0 {
+                let iz = um.trailing_zeros() as usize;
+                um &= um - 1;
+                let out_base = iz * plane;
+                solve_one_layer(
+                    iz,
+                    &self.col_occ,
+                    &self.inv_2d,
+                    &self.sqrt_lut,
+                    &mut self.row_dist,
+                    &mut self.plane_sq,
+                    &mut self.edt_v,
+                    &mut self.edt_z,
+                    &mut self.dist[out_base..out_base + plane],
+                );
+            }
+        }
+
+        // Propagate canonical layer distances to deduplicated copies in ascending Z order.
+        for &(dst_iz, src_iz) in &copies[..copy_count] {
+            let src_base = (src_iz as usize) * plane;
+            let dst_base = (dst_iz as usize) * plane;
+            self.dist
+                .copy_within(src_base..src_base + plane, dst_base);
         }
 
         self.solved_mask |= active_mask;
@@ -2130,5 +2221,55 @@ mod tests {
         let g_cv = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 0), Vec::new(), Vec::new(), Vec::new(), None, None);
         assert!(esdf.update_if_needed(&g_cv.view(bits), [0.0, 0.0, 0.45], 7, 1));
         assert_eq!(esdf.rebuild_count(), 4);
+    }
+
+    #[test]
+    fn bench_esdf_3d_latency() {
+        use std::time::Instant;
+        let (sx, sy, sz) = (200usize, 200usize, 80usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+        // Realistic cluttered 3D warehouse + stairs/overhangs spanning 32 ESDF Z layers.
+        for iz in 4..72 {
+            // Sloped ramp/stair wall shifting with Z so each layer is unique.
+            let x_shift = iz % 40;
+            for iy in 20..180 {
+                if iy % 3 == 0 {
+                    set_voxel(&mut meas, sx, sy, 60 + x_shift, iy, iz);
+                    set_voxel(&mut meas, sx, sy, 140 - x_shift, iy, iz);
+                }
+            }
+            // Pillars & overhangs at varying heights.
+            for px in [85usize, 115usize] {
+                for py in [70usize, 130usize] {
+                    set_voxel(&mut meas, sx, sy, px + (iz & 3), py, iz);
+                }
+            }
+        }
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let grid = make_grid(sx as i32, sy as i32, sz as i32, res, Vec::new());
+        let view = grid.view(bits);
+        let mut esdf = LocalEsdf3d::default();
+        // Warmup
+        esdf.rebuild(&view, [5.0, 5.0, 1.5], 0, 0);
+        let iters = 30usize;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            esdf.rebuild(&view, [5.0, 5.0, 1.5], (i + 1) as u64, 0);
+        }
+        let full_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let t1 = Instant::now();
+        for i in 0..iters {
+            esdf.rebuild_z_band(&view, [5.0, 5.0, 1.5], 1.5, 1.5, (iters + i + 1) as u64, 0);
+        }
+        let band_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "[esdf_3d 200x200x80->56x56x32] full_32z={full_us:.1}us flat_band={band_us:.1}us"
+        );
     }
 }

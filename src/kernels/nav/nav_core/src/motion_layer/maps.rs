@@ -1,6 +1,10 @@
 //! Packed 3x21-bit sparse voxel maps, free-space cache, and 3D local bit-grid.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::worker_pool;
 
 use super::same_frame;
 
@@ -925,6 +929,240 @@ impl FreeVoxelMap {
     #[inline(always)]
     pub(super) fn begin_frame_stamp(&mut self, stamp_s: f64) -> Option<u16> {
         self.alloc_stamp_id(stamp_s)
+    }
+
+    /// Parallel Z-slice bulk sweep of `free_seen_grid` into the 3D free ring when the
+    /// window fits inside the ring. Any rare rows overlapping `overflow_bbox` are collected
+    /// and processed sequentially via `mark_free_row_word` after join for exact parity.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mark_free_grid_parallel(
+        &mut self,
+        seen_words: &[u64],
+        dilated_words: &[u64],
+        free_z_dirty: [u64; 2],
+        x0: i32,
+        y0: i32,
+        z0: i32,
+        sx_grid: usize,
+        sy_grid: usize,
+        sz_grid: usize,
+        row_words: usize,
+        stamp_id: u16,
+        stamp_s: f64,
+    ) -> Option<usize> {
+        let n_stamps = self.stamp_counts.len();
+        if !self.initialized || n_stamps > 4096 {
+            return None;
+        }
+        let lx_min = (x0 as i64) - (self.origin[0] as i64);
+        let ly_min = (y0 as i64) - (self.origin[1] as i64);
+        let lz_min = (z0 as i64) - (self.origin[2] as i64);
+        if lx_min < 0
+            || ly_min < 0
+            || lz_min < 0
+            || (lx_min as usize) + sx_grid > self.sx
+            || (ly_min as usize) + sy_grid > self.sy
+            || (lz_min as usize) + sz_grid > self.sz
+        {
+            return None;
+        }
+        let lx_min_u = lx_min as usize;
+        let ly_min_u = ly_min as usize;
+        let ring_sx = self.sx;
+        let ring_sy = self.sy;
+        let ring_sz = self.sz;
+        let plane_xy = self.plane_xy;
+        let rx = self.ring_off[0];
+        let ry = self.ring_off[1];
+        let rz = self.ring_off[2];
+        let origin_z = self.origin[2];
+        let plane_w = sy_grid * row_words;
+        let sid_u32 = stamp_id as u32;
+        let sid_usize = stamp_id as usize;
+        let alive: &[bool] = &self.stamp_alive;
+        let ov_bbox = self.overflow_bbox;
+        let has_ov = !self.overflow.is_empty();
+
+        let total_raycast = AtomicUsize::new(0);
+        let total_added = AtomicUsize::new(0);
+        let total_new_live = AtomicUsize::new(0);
+        let dec_totals: Mutex<Vec<usize>> = Mutex::new(vec![0usize; n_stamps]);
+        let spills_mu: Mutex<Vec<(VoxelKey, u32)>> = Mutex::new(Vec::new());
+        let ov_words_mu: Mutex<Vec<(i32, i32, i32, u64)>> = Mutex::new(Vec::new());
+
+        worker_pool::parallel_for_chunks_mut(&mut self.cells, plane_xy, 1, |pz_start, cells_sub| {
+            let n_slices = cells_sub.len() / plane_xy;
+            let mut local_raycast = 0usize;
+            let mut local_added = 0usize;
+            let mut local_new_live = 0usize;
+            let mut local_dec_stack = [0usize; 128];
+            let mut local_dec_heap: Vec<usize> = Vec::new();
+            let mut local_spills: Vec<(VoxelKey, u32)> = Vec::new();
+            let mut local_ov_words: Vec<(i32, i32, i32, u64)> = Vec::new();
+            let mut touched_dec = false;
+
+            for off in 0..n_slices {
+                let pz = pz_start + off;
+                let lz = if pz >= rz { pz - rz } else { pz + ring_sz - rz };
+                let gz = origin_z + lz as i32;
+                let kz_i = gz - z0;
+                if kz_i < 0 || (kz_i as usize) >= sz_grid {
+                    continue;
+                }
+                let kz = kz_i as usize;
+                if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                    continue;
+                }
+                let dec_buf: &mut [usize] = if n_stamps <= 128 {
+                    &mut local_dec_stack[..n_stamps]
+                } else {
+                    if local_dec_heap.is_empty() {
+                        local_dec_heap.resize(n_stamps, 0);
+                    }
+                    &mut local_dec_heap[..n_stamps]
+                };
+                let slice = &mut cells_sub[off * plane_xy..(off + 1) * plane_xy];
+                let wi_plane = kz * plane_w;
+                let z_may_hit_ov = has_ov && gz >= ov_bbox[4] && gz <= ov_bbox[5];
+                for ky in 0..sy_grid {
+                    let gy = y0 + ky as i32;
+                    let py = ring_wrap_add(ry, ly_min_u + ky, ring_sy);
+                    let row_off = py * ring_sx;
+                    let wi_row = wi_plane + ky * row_words;
+                    let yz_may_hit_ov = z_may_hit_ov && gy >= ov_bbox[2] && gy <= ov_bbox[3];
+                    for wx in 0..row_words {
+                        let wi = wi_row + wx;
+                        let w_seen = seen_words[wi];
+                        if w_seen == 0 {
+                            continue;
+                        }
+                        local_raycast += w_seen.count_ones() as usize;
+                        let mut w_pure = w_seen & !dilated_words[wi];
+                        if w_pure == 0 {
+                            continue;
+                        }
+                        let gx_base = x0 + ((wx << 6) as i32);
+                        if yz_may_hit_ov && gx_base + 63 >= ov_bbox[0] && gx_base <= ov_bbox[1] {
+                            local_ov_words.push((gx_base, gy, gz, w_pure));
+                            continue;
+                        }
+                        let lx0 = lx_min_u + (wx << 6);
+                        let no_wrap = rx + lx0 + 64 <= ring_sx;
+                        let flat_base = row_off + rx + lx0;
+                        while w_pure != 0 {
+                            let tz = w_pure.trailing_zeros() as usize;
+                            w_pure &= w_pure - 1;
+                            let p = if no_wrap {
+                                flat_base + tz
+                            } else {
+                                row_off + ring_wrap_add(rx, lx0 + tz, ring_sx)
+                            };
+                            let raw = slice[p];
+                            let old_id = (raw & 0xFFFF) as usize;
+                            if old_id == sid_usize {
+                                continue;
+                            }
+                            if old_id == 0 || !alive[old_id] {
+                                slice[p] = (1u32 << 16) | sid_u32;
+                                local_added += 1;
+                                local_new_live += 1;
+                            } else {
+                                let frames = raw >> 16;
+                                dec_buf[old_id] += 1;
+                                touched_dec = true;
+                                if frames < FREE_RING_MAX_FRAMES {
+                                    slice[p] = ((frames + 1) << 16) | sid_u32;
+                                    local_added += 1;
+                                } else {
+                                    slice[p] = 0;
+                                    local_spills.push((
+                                        VoxelKey {
+                                            x: gx_base + tz as i32,
+                                            y: gy,
+                                            z: gz,
+                                        },
+                                        frames + 1,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if local_raycast != 0 {
+                total_raycast.fetch_add(local_raycast, Ordering::Relaxed);
+            }
+            if local_added != 0 {
+                total_added.fetch_add(local_added, Ordering::Relaxed);
+            }
+            if local_new_live != 0 {
+                total_new_live.fetch_add(local_new_live, Ordering::Relaxed);
+            }
+            if touched_dec {
+                let src: &[usize] = if n_stamps <= 128 {
+                    &local_dec_stack[..n_stamps]
+                } else {
+                    &local_dec_heap[..n_stamps]
+                };
+                let mut dst = dec_totals.lock().unwrap_or_else(|e| e.into_inner());
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s;
+                }
+            }
+            if !local_spills.is_empty() {
+                spills_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_spills);
+            }
+            if !local_ov_words.is_empty() {
+                ov_words_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_ov_words);
+            }
+        });
+
+        let decs = dec_totals.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut any_zero = false;
+        for (id, &dec) in decs.iter().enumerate() {
+            if dec != 0 {
+                self.stamp_counts[id] -= dec;
+                if self.stamp_counts[id] == 0 {
+                    any_zero = true;
+                }
+            }
+        }
+        self.stamp_counts[sid_usize] += total_added.load(Ordering::Relaxed);
+        self.ring_live_size += total_new_live.load(Ordering::Relaxed);
+        if any_zero {
+            self.note_stamp_freed();
+        }
+        let mut spills = spills_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !spills.is_empty() {
+            spills.sort_unstable_by(|a, b| {
+                a.0.x
+                    .cmp(&b.0.x)
+                    .then_with(|| a.0.y.cmp(&b.0.y))
+                    .then_with(|| a.0.z.cmp(&b.0.z))
+            });
+            for (key, next_frames) in spills {
+                self.ring_live_size -= 1;
+                self.insert_overflow(
+                    key,
+                    FreeCell {
+                        last_free_s: stamp_s,
+                        free_frames: next_frames.min(1_000_000),
+                    },
+                );
+            }
+        }
+        let ov_words = ov_words_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (gx_base, gy, gz, w_pure) in ov_words {
+            self.mark_free_row_word(gx_base, gy, gz, w_pure, Some(stamp_id), stamp_s);
+        }
+        Some(total_raycast.load(Ordering::Relaxed))
     }
 
     /// Fast bulk row marking for all set bits in a 64-bit word `w_pure` guaranteed absent
