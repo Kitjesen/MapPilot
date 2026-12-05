@@ -3308,3 +3308,99 @@ fn wall_patch_matches_full_rebuild() {
         }
     }
 }
+
+// Parallel packed-u64 dedup matches naive sort+dedup on 120k high-duplication cells
+// including out-of-21-bit extreme coordinates.
+#[test]
+fn parallel_cell_dedup_matches_sort() {
+    let mut raw = Vec::with_capacity(120_008);
+    for i in 0..120_000_i32 {
+        let base = (i / 10) % 200;
+        let x = (base % 20) - 10;
+        let y = (base / 20) - 5;
+        let z = i % 3;
+        raw.push(SurfaceCell::new(x, y, z));
+    }
+    let extreme = [
+        SurfaceCell::new(2_000_000, -2_000_000, 5),
+        SurfaceCell::new(2_000_000, -2_000_000, 5),
+        SurfaceCell::new(-2_000_000, 2_000_000, -7),
+    ];
+    raw.extend_from_slice(&extreme);
+
+    let mut expected = raw.clone();
+    expected.sort_unstable();
+    expected.dedup();
+
+    let state = PlannerState::new(raw, Vec::new(), SurfaceConfig::default(), GraphConfig::default());
+    assert_eq!(state.occupied(), expected.as_slice());
+}
+
+// Bounded interior `update_region` patches both `query_surface` and `geometry_index`
+// in-place so the immediate post-update query runs with zero cold cache rebuild.
+#[test]
+fn update_region_keeps_caches_hot() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.0,
+        max_step_cells: 2,
+        horizontal_hop_cells: 1,
+    };
+    let mut occ = Vec::new();
+    for x in 0..60 {
+        for y in 0..60 {
+            occ.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+
+    let reg = RegionBounds::new(28, 30, 28, 30, 0, 4);
+    let mut pillar = Vec::new();
+    for x in 28..=30 {
+        for y in 28..=30 {
+            for z in 0..=4 {
+                pillar.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let rep = state.update_region(reg, &pillar, &[]).expect("add pillar");
+    assert!(!rep.graph_rebuilt_globally);
+    assert!(
+        state.query_surface.get().is_some(),
+        "query_surface must remain eagerly populated after bounded interior update_region"
+    );
+    assert!(
+        state.geometry_index.get().is_some(),
+        "geometry_index must remain eagerly populated after bounded interior update_region"
+    );
+    let idx = state.geometry_index.get().unwrap();
+    assert_eq!(idx.occupied_levels(29, 29), Some(&[0, 1, 2, 3, 4][..]));
+
+    // Clear pillar back to floor and confirm occupied & surface caches stay hot and exact.
+    let mut floor = Vec::new();
+    for x in 28..=30 {
+        for y in 28..=30 {
+            floor.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let rep2 = state.update_region(reg, &floor, &[]).expect("clear pillar");
+    assert!(!rep2.graph_rebuilt_globally);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+    assert_eq!(
+        state.geometry_index.get().unwrap().occupied_levels(29, 29),
+        Some(&[0][..])
+    );
+}

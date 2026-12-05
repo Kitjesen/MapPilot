@@ -804,9 +804,14 @@ impl FlatTileMask {
         }
         // Boyer-Moore majority vote finds the true dominant floor elevation even when
         // an obstacle sits at the middle index of a local update window.
-        let mut z_dom = cells[0].z;
+        let mut z_dom = 0i32;
         let mut vote = 0i32;
+        let mut has_live = false;
         for &c in cells {
+            if c.x == i32::MIN {
+                continue;
+            }
+            has_live = true;
             if vote == 0 {
                 z_dom = c.z;
                 vote = 1;
@@ -816,6 +821,9 @@ impl FlatTileMask {
                 vote -= 1;
             }
         }
+        if !has_live {
+            return (Self::AllFlat, false);
+        }
         let mut min_x = i32::MAX;
         let mut max_x = i32::MIN;
         let mut min_y = i32::MAX;
@@ -824,14 +832,18 @@ impl FlatTileMask {
         let mut max_z = i32::MIN;
         let mut non_dom_count = 0usize;
         let mut strictly_sorted = true;
-        let mut prev = cells[0];
-        for (idx, &c) in cells.iter().enumerate() {
-            if idx > 0 {
-                if prev >= c {
+        let mut prev: Option<SurfaceCell> = None;
+        for &c in cells {
+            if c.x == i32::MIN {
+                strictly_sorted = false;
+                continue;
+            }
+            if let Some(p) = prev {
+                if p >= c {
                     strictly_sorted = false;
                 }
-                prev = c;
             }
+            prev = Some(c);
             min_x = min_x.min(c.x);
             max_x = max_x.max(c.x);
             min_y = min_y.min(c.y);
@@ -857,7 +869,10 @@ impl FlatTileMask {
                         let rx = spec.max_rise_dx.max(0) as usize;
                         let ry = spec.max_rise_dy.max(0) as usize;
                         for &c in cells {
-                            if c.z == z_dom || (c.z - z_dom).abs() > spec.max_rise {
+                            if c.x == i32::MIN
+                                || c.z == z_dom
+                                || (c.z - z_dom).abs() > spec.max_rise
+                            {
                                 continue;
                             }
                             let cx = (c.x - gx0) as usize;
@@ -906,6 +921,9 @@ impl FlatTileMask {
         }
         let mut tile_z = vec![(i32::MAX, i32::MIN); tile_count];
         for &c in cells {
+            if c.x == i32::MIN {
+                continue;
+            }
             let slot = ((c.y >> FLAT_TILE_SHIFT) - ty0) as usize * tw
                 + ((c.x >> FLAT_TILE_SHIFT) - tx0) as usize;
             let entry = &mut tile_z[slot];
@@ -1016,6 +1034,10 @@ pub(crate) fn build_adjacency_with_spec(
         let mut scratch = Vec::with_capacity(32);
         offsets.push(0u32);
         for &cell in cells {
+            if cell.x == i32::MIN {
+                offsets.push(edges.len() as u32);
+                continue;
+            }
             flat_mask.fill_neighbors(cell, columns, dense.as_ref(), spec, sorted_cells, &mut scratch);
             edges.extend_from_slice(&scratch);
             offsets.push(edges.len() as u32);
@@ -1034,6 +1056,10 @@ pub(crate) fn build_adjacency_with_spec(
                 let mut local_edges = Vec::with_capacity(chunk.len().saturating_mul(10));
                 let mut scratch = Vec::with_capacity(32);
                 for &cell in chunk {
+                    if cell.x == i32::MIN {
+                        counts.push(0u32);
+                        continue;
+                    }
                     flat_ref.fill_neighbors(cell, columns, dense_ref, spec, sorted_cells, &mut scratch);
                     local_edges.extend_from_slice(&scratch);
                     counts.push(scratch.len() as u32);

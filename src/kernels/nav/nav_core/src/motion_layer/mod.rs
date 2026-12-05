@@ -309,6 +309,8 @@ struct InflationOffset {
     iy: i32,
     dx_m: f64,
     dy_m: f64,
+    packed_delta: u64,
+    half_r2: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -538,8 +540,16 @@ impl MotionLayer {
                     let dx_m = (ix as f64) * self.config.voxel_size_m;
                     let dy_m = (iy as f64) * self.config.voxel_size_m;
                     if dx_m.hypot(dy_m) <= self.config.inflation_radius_m + 1e-9 {
-                        self.inflation_offsets
-                            .push(InflationOffset { ix, iy, dx_m, dy_m });
+                        let packed_delta = (((ix as i64) << 42) as u64)
+                            .wrapping_add(((iy as i64) << 21) as u64);
+                        self.inflation_offsets.push(InflationOffset {
+                            ix,
+                            iy,
+                            dx_m,
+                            dy_m,
+                            packed_delta,
+                            half_r2: 0.5 * (dx_m * dx_m + dy_m * dy_m),
+                        });
                     }
                 }
             }

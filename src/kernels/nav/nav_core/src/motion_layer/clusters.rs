@@ -145,84 +145,236 @@ impl MotionLayer {
 
         let voxel_size_m = self.config.voxel_size_m;
         let inv_voxel = self.inv_voxel_size;
-        let est_inflated = self
+        let insert_reduced =
+            |red: &mut FlatVoxelMap<OutputPoint>, pt: OutputPoint, inv_cs: f64| {
+                let key = make_key_for_inv(pt.x, pt.y, pt.z, inv_cs);
+                let (slot, inserted) = red.emplace(key, pt);
+                if !inserted {
+                    let cand_dist = point_distance_sq(pt.x, pt.y, pt.z);
+                    let ret_dist = point_distance_sq(slot.x, slot.y, slot.z);
+                    if cand_dist < ret_dist
+                        || (cand_dist == ret_dist && pt.height > slot.height)
+                    {
+                        *slot = pt;
+                    }
+                }
+            };
+
+        // Direct coarse-inflated fast path when inflated count will exceed `max_points`:
+        // avoids inflating thousands of cells into a large fine hash table only to immediately
+        // collapse them during coarse reduction. Preserves full disk coverage and nearest-to-origin
+        // / max-height tie-breaking per coarse voxel.
+        let mut coarse_size_used: Option<f64> = None;
+        let est_inflated_for_coarse = self
             .stats
             .obstacle_cells
-            .saturating_mul(self.inflation_offsets.len().clamp(2, 4))
-            .max(self.hit_cells.size());
-        self.output_cells_scratch.clear();
-        self.output_cells_scratch.reserve(est_inflated);
-        let safe_min = PACKED_MIN + self.inflation_steps;
-        let safe_max = PACKED_MAX - self.inflation_steps;
-        let inflate_cell = |out_map: &mut FlatVoxelMap<OutputPoint>,
-                            offsets: &[InflationOffset],
-                            base_key: VoxelKey,
-                            base_packed: Option<u64>,
-                            cell: &Cell| {
-            if !is_obstacle(cell.state) || cell.hits < min_hits {
-                return;
+            .saturating_mul(self.inflation_offsets.len().clamp(2, 3));
+        if max_points > 0 && est_inflated_for_coarse > max_points {
+            let est_fine = est_inflated_for_coarse as f64;
+            let initial_ratio = (est_fine / (max_points as f64)).powf(0.45);
+            let coarse_size = (voxel_size_m * initial_ratio.max(1.0)).max(voxel_size_m);
+            let inv_csize = 1.0 / coarse_size;
+            let r_m = self.config.inflation_radius_m;
+
+            self.output_cells_scratch.clear();
+            self.output_cells_scratch
+                .reserve((max_points.saturating_mul(2)).max(256));
+
+            let offsets = &self.inflation_offsets;
+            let out_map = &mut self.output_cells_scratch;
+            let mut process_coarse = |cell: &Cell| {
+                if !is_obstacle(cell.state) || cell.hits < min_hits {
+                    return;
+                }
+                let base_x = cell.x as f64;
+                let base_y = cell.y as f64;
+                let dz = (cell.z as f64) - origin_z;
+                let dz2 = dz * dz;
+                let cz = fast_floor_i32((cell.z as f64) * inv_csize);
+                let kx0 = fast_floor_i32((base_x - r_m) * inv_csize);
+                let kx1 = fast_floor_i32((base_x + r_m) * inv_csize);
+                let ky0 = fast_floor_i32((base_y - r_m) * inv_csize);
+                let ky1 = fast_floor_i32((base_y + r_m) * inv_csize);
+
+                // Common fast path: disk touches at most a 2x2 coarse footprint (1-4 cells).
+                // Collapse all `offsets` into at most 4 register slots before touching the hash map.
+                if kx1 - kx0 <= 1 && ky1 - ky0 <= 1 {
+                    let mut best_d2 = [f64::INFINITY; 4];
+                    let mut best_xy = [(0.0_f32, 0.0_f32); 4];
+                    if kx0 == kx1 && ky0 == ky1 {
+                        let rel_ox = origin_x - base_x;
+                        let rel_oy = origin_y - base_y;
+                        let mut best = offsets[0];
+                        let mut best_score = rel_ox * best.dx_m + rel_oy * best.dy_m - best.half_r2;
+                        for &off in &offsets[1..] {
+                            let score = rel_ox * off.dx_m + rel_oy * off.dy_m - off.half_r2;
+                            if score > best_score {
+                                best_score = score;
+                                best = off;
+                            }
+                        }
+                        let px = (base_x + best.dx_m) as f32;
+                        let py = (base_y + best.dy_m) as f32;
+                        let dx = (px as f64) - origin_x;
+                        let dy = (py as f64) - origin_y;
+                        best_d2[0] = dx * dx + dy * dy + dz2;
+                        best_xy[0] = (px, py);
+                    } else {
+                        for &off in offsets {
+                            let px_f64 = base_x + off.dx_m;
+                            let py_f64 = base_y + off.dy_m;
+                            let kx = fast_floor_i32(px_f64 * inv_csize);
+                            let ky = fast_floor_i32(py_f64 * inv_csize);
+                            let slot_i = (((kx - kx0).clamp(0, 1) as usize) << 1)
+                                | ((ky - ky0).clamp(0, 1) as usize);
+                            let dx = px_f64 - origin_x;
+                            let dy = py_f64 - origin_y;
+                            let d2 = dx * dx + dy * dy + dz2;
+                            if d2 < best_d2[slot_i] {
+                                best_d2[slot_i] = d2;
+                                best_xy[slot_i] = (px_f64 as f32, py_f64 as f32);
+                            }
+                        }
+                    }
+                    for slot_i in 0..4usize {
+                        if !best_d2[slot_i].is_finite() {
+                            continue;
+                        }
+                        let key = VoxelKey {
+                            x: kx0 + ((slot_i >> 1) as i32),
+                            y: ky0 + ((slot_i & 1) as i32),
+                            z: cz,
+                        };
+                        let (px, py) = best_xy[slot_i];
+                        let pt = OutputPoint {
+                            x: px,
+                            y: py,
+                            z: cell.z,
+                            height: cell.height,
+                        };
+                        let (slot, inserted) = out_map.emplace(key, pt);
+                        if !inserted {
+                            let ret_dist = point_distance_sq(slot.x, slot.y, slot.z);
+                            if best_d2[slot_i] < ret_dist
+                                || (best_d2[slot_i] == ret_dist && pt.height > slot.height)
+                            {
+                                *slot = pt;
+                            }
+                        }
+                    }
+                    return;
+                }
+                for &off in offsets {
+                    let px = (base_x + off.dx_m) as f32;
+                    let py = (base_y + off.dy_m) as f32;
+                    let key = VoxelKey {
+                        x: fast_floor_i32((px as f64) * inv_csize),
+                        y: fast_floor_i32((py as f64) * inv_csize),
+                        z: cz,
+                    };
+                    let pt = OutputPoint {
+                        x: px,
+                        y: py,
+                        z: cell.z,
+                        height: cell.height,
+                    };
+                    let (slot, inserted) = out_map.emplace(key, pt);
+                    if !inserted {
+                        let cand_dist = point_distance_sq(pt.x, pt.y, pt.z);
+                        let ret_dist = point_distance_sq(slot.x, slot.y, slot.z);
+                        if cand_dist < ret_dist
+                            || (cand_dist == ret_dist && pt.height > slot.height)
+                        {
+                            *slot = pt;
+                        }
+                    }
+                }
+            };
+            for entry in &self.hit_cells.entries {
+                process_coarse(&entry.value);
             }
-            let base_x = cell.x as f64;
-            let base_y = cell.y as f64;
-            if let Some(bp) = base_packed.filter(|_| {
-                base_key.x >= safe_min
-                    && base_key.x <= safe_max
-                    && base_key.y >= safe_min
-                    && base_key.y <= safe_max
-            }) {
+            for cell in self.hit_cells.overflow.values() {
+                process_coarse(cell);
+            }
+            coarse_size_used = Some(coarse_size);
+        } else {
+            let est_inflated = self
+                .stats
+                .obstacle_cells
+                .saturating_mul(self.inflation_offsets.len().clamp(2, 6))
+                .max(self.hit_cells.size());
+            self.output_cells_scratch.clear();
+            self.output_cells_scratch.reserve(est_inflated);
+            let safe_min = PACKED_MIN + self.inflation_steps;
+            let safe_max = PACKED_MAX - self.inflation_steps;
+            let inflate_cell = |out_map: &mut FlatVoxelMap<OutputPoint>,
+                                offsets: &[InflationOffset],
+                                base_key: VoxelKey,
+                                base_packed: Option<u64>,
+                                cell: &Cell| {
+                if !is_obstacle(cell.state) || cell.hits < min_hits {
+                    return;
+                }
+                let base_x = cell.x as f64;
+                let base_y = cell.y as f64;
+                if let Some(bp) = base_packed.filter(|_| {
+                    base_key.x >= safe_min
+                        && base_key.x <= safe_max
+                        && base_key.y >= safe_min
+                        && base_key.y <= safe_max
+                }) {
+                    for off in offsets {
+                        let pk = bp.wrapping_add(off.packed_delta);
+                        let inflated = OutputPoint {
+                            x: (base_x + off.dx_m) as f32,
+                            y: (base_y + off.dy_m) as f32,
+                            z: cell.z,
+                            height: cell.height,
+                        };
+                        let (slot, inserted) = out_map.emplace_packed(pk, inflated);
+                        if !inserted && inflated.height > slot.height {
+                            *slot = inflated;
+                        }
+                    }
+                    return;
+                }
                 for off in offsets {
-                    let pk = bp
-                        .wrapping_add(((off.ix as i64) << 42) as u64)
-                        .wrapping_add(((off.iy as i64) << 21) as u64);
+                    let key = VoxelKey {
+                        x: base_key.x + off.ix,
+                        y: base_key.y + off.iy,
+                        z: base_key.z,
+                    };
                     let inflated = OutputPoint {
                         x: (base_x + off.dx_m) as f32,
                         y: (base_y + off.dy_m) as f32,
                         z: cell.z,
                         height: cell.height,
                     };
-                    let (slot, inserted) = out_map.emplace_packed(pk, inflated);
+                    let (slot, inserted) = out_map.emplace(key, inflated);
                     if !inserted && inflated.height > slot.height {
                         *slot = inflated;
                     }
                 }
-                return;
-            }
-            for off in offsets {
-                let key = VoxelKey {
-                    x: base_key.x + off.ix,
-                    y: base_key.y + off.iy,
-                    z: base_key.z,
-                };
-                let inflated = OutputPoint {
-                    x: (base_x + off.dx_m) as f32,
-                    y: (base_y + off.dy_m) as f32,
-                    z: cell.z,
-                    height: cell.height,
-                };
-                let (slot, inserted) = out_map.emplace(key, inflated);
-                if !inserted && inflated.height > slot.height {
-                    *slot = inflated;
-                }
-            }
-        };
+            };
 
-        for entry in &self.hit_cells.entries {
-            inflate_cell(
-                &mut self.output_cells_scratch,
-                &self.inflation_offsets,
-                unpack_key(entry.packed),
-                Some(entry.packed),
-                &entry.value,
-            );
-        }
-        for cell in self.hit_cells.overflow.values() {
-            inflate_cell(
-                &mut self.output_cells_scratch,
-                &self.inflation_offsets,
-                make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel),
-                None,
-                cell,
-            );
+            for entry in &self.hit_cells.entries {
+                inflate_cell(
+                    &mut self.output_cells_scratch,
+                    &self.inflation_offsets,
+                    unpack_key(entry.packed),
+                    Some(entry.packed),
+                    &entry.value,
+                );
+            }
+            for cell in self.hit_cells.overflow.values() {
+                inflate_cell(
+                    &mut self.output_cells_scratch,
+                    &self.inflation_offsets,
+                    make_key_for_inv(cell.x, cell.y, cell.z, inv_voxel),
+                    None,
+                    cell,
+                );
+            }
         }
         if self.output_cells_scratch.is_empty() {
             return 0;
@@ -230,28 +382,18 @@ impl MotionLayer {
 
         if max_points > 0 && self.output_cells_scratch.size() > max_points {
             self.reduced_cells_scratch.clear();
-            let initial_ratio =
-                ((self.output_cells_scratch.size() as f64) / (max_points as f64)).cbrt();
-            let mut coarse_size = voxel_size_m * initial_ratio.max(1.0);
+            let mut coarse_size = if let Some(prev_cs) = coarse_size_used {
+                let ratio = (self.output_cells_scratch.size() as f64) / (max_points as f64);
+                prev_cs * ratio.powf(0.45).max(1.25)
+            } else {
+                let ratio = (self.output_cells_scratch.size() as f64) / (max_points as f64);
+                voxel_size_m * ratio.powf(0.45).max(1.0)
+            };
             for _attempt in 0..8 {
                 self.reduced_cells_scratch.clear();
                 self.reduced_cells_scratch
                     .reserve(self.output_cells_scratch.size().min(max_points * 2));
                 let inv_csize = 1.0 / coarse_size;
-                let insert_reduced =
-                    |red: &mut FlatVoxelMap<OutputPoint>, pt: OutputPoint, inv_cs: f64| {
-                        let key = make_key_for_inv(pt.x, pt.y, pt.z, inv_cs);
-                        let (slot, inserted) = red.emplace(key, pt);
-                        if !inserted {
-                            let cand_dist = point_distance_sq(pt.x, pt.y, pt.z);
-                            let ret_dist = point_distance_sq(slot.x, slot.y, slot.z);
-                            if cand_dist < ret_dist
-                                || (cand_dist == ret_dist && pt.height > slot.height)
-                            {
-                                *slot = pt;
-                            }
-                        }
-                    };
                 for entry in &self.output_cells_scratch.entries {
                     insert_reduced(&mut self.reduced_cells_scratch, entry.value, inv_csize);
                 }
@@ -265,7 +407,9 @@ impl MotionLayer {
                     );
                     break;
                 }
-                coarse_size *= 1.25;
+                let next_ratio =
+                    (self.reduced_cells_scratch.size() as f64) / (max_points as f64);
+                coarse_size *= next_ratio.powf(0.45).max(1.25);
             }
         }
 

@@ -1182,8 +1182,9 @@ pub(crate) fn query_ground(
     } else {
         config.max_step.max(res)
     };
-    let index = state.geometry_index.get_or_init(|| Index::new(state));
+    // Initialize `query_surface` first so `Index::new` reuses its `Arc<ColumnGrid>` directly.
     let surface = state.query_surface.get_or_init(|| query::Surface::new(state));
+    let index = state.geometry_index.get_or_init(|| Index::new(state));
     let clearance = surface.graph_config().wall_clearance_cells.max(0) as f32;
     let quantize = |p: LtMlsPoint| {
         SurfaceCell::new(

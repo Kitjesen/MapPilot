@@ -519,3 +519,51 @@ fn fov_edge_phantom_without_trailing_free_suppressed() {
         "approaching object inside normal FoV must confirm"
     );
 }
+
+// Direct coarse-inflated snapshot stays <= max_points while preserving nearest
+// obstacle coverage and max-height tie-breaking when raw obstacle_cells > max_points.
+#[test]
+fn coarse_snapshot_bounds_and_coverage() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.inflation_radius_m = 0.12;
+    cfg.decay_s = 10.0;
+    cfg.ray_clearing_enabled = 0;
+    let mut layer = MotionLayer::new(cfg);
+
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.50,
+        valid: 1,
+    };
+    // Build a dense 60x50 wall (> 3000 obstacle cells) to trigger direct coarse inflation at max_points=500.
+    let mut cloud = Vec::with_capacity(3000 * 4);
+    for ix in 0..60 {
+        for iy in 0..50 {
+            let x = 1.0 + ix as f32 * 0.08;
+            let y = -2.0 + iy as f32 * 0.08;
+            let z = 0.40 + ((ix + iy) % 4) as f32 * 0.10;
+            cloud.extend_from_slice(&[x, y, z, z + 0.25]);
+        }
+    }
+    layer.update_from_scan(origin, &cloud, 1.0, None);
+    assert!(layer.stats().obstacle_cells > 500);
+
+    let count = layer.prepare_snapshot(500, 1.0);
+    assert!(count > 0 && count <= 500, "unexpected snapshot count: {count}");
+    let pts = &layer.last_points_scratch;
+    assert_eq!(pts.len(), count * 4);
+    // Inflated nearest front face must reach x <= 1.0 - 0.08 (from 0.12 m inflation).
+    let min_x = pts
+        .chunks_exact(4)
+        .map(|p| p[0])
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_x <= 0.93,
+        "inflated front boundary missing in coarse snapshot: min_x={min_x}"
+    );
+    // Unbounded snapshot (max_points = 0) takes the exact fine-inflation path.
+    let fine_count = layer.prepare_snapshot(0, 1.0);
+    assert!(fine_count > layer.stats().obstacle_cells);
+}

@@ -49,6 +49,49 @@ pub(crate) struct GraphPatchDelta {
     pub global_rebuild: bool,
 }
 
+/// Exact slot mutations applied to `SurfaceGraph::nodes` / `edges` during an
+/// incremental patch so `query::Surface` can mirror them in O(changed_edges).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NodeSlotOp {
+    Remove {
+        slot: usize,
+        removed_id: StableNodeId,
+        moved_id: Option<StableNodeId>,
+    },
+    Upsert {
+        slot: usize,
+        id: StableNodeId,
+        cell: SurfaceCell,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SurfaceGraphSlotOps {
+    pub full_replace: bool,
+    pub node_ops: Vec<NodeSlotOp>,
+    pub removed_edge_slots: Vec<usize>,
+    pub upserted_edge_slots: Vec<usize>,
+}
+
+/// Read-only or mutable source of previous wall distances for `update_local_surface`.
+pub(crate) enum WallSeedSource<'a> {
+    PatchBase(&'a mut WallPatchBase),
+    LiveSurface {
+        columns: &'a ColumnGrid<(i32, u32)>,
+        wall: &'a [f32],
+        has_any_wall: bool,
+    },
+}
+
+/// Local wall distances produced inside `update_local_surface`, reused directly
+/// to patch `query::Surface` in-place without re-running Dijkstra or copying `wall`.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalWallUpdate {
+    pub local_cells: Vec<SurfaceCell>,
+    pub local_wall: Vec<f32>,
+    pub own_resolved_in_window: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IncrementalGraph {
     pub cells: BTreeSet<SurfaceCell>,
@@ -106,17 +149,24 @@ impl IncrementalGraph {
     }
 
     pub fn from_graph(cells: &[SurfaceCell], graph: &SurfaceGraph) -> Self {
-        Self::from_graph_inner(Some(cells), graph)
+        Self::from_graph_inner(Some(cells), graph, None)
     }
 
     /// Build a `PlannerState`-owned incremental graph without duplicating the
     /// full-map surface into a `BTreeSet` (the owning `PlannerState` maintains
     /// sorted `SurfaceMap` vectors directly).
-    pub(crate) fn from_graph_for_state(graph: &SurfaceGraph) -> Self {
-        Self::from_graph_inner(None, graph)
+    pub(crate) fn from_graph_for_state(
+        graph: &SurfaceGraph,
+        precomputed_aabbs: Option<&[[i32; 6]]>,
+    ) -> Self {
+        Self::from_graph_inner(None, graph, precomputed_aabbs)
     }
 
-    fn from_graph_inner(cells_opt: Option<&[SurfaceCell]>, graph: &SurfaceGraph) -> Self {
+    fn from_graph_inner(
+        cells_opt: Option<&[SurfaceCell]>,
+        graph: &SurfaceGraph,
+        precomputed_aabbs: Option<&[[i32; 6]]>,
+    ) -> Self {
         let track_cells = cells_opt.is_some();
         let cells: BTreeSet<SurfaceCell> = cells_opt
             .map(|c| c.iter().copied().collect())
@@ -144,11 +194,12 @@ impl IncrementalGraph {
             node_slots.insert(node.id, slot);
             node_buckets
                 .entry(pack_bucket(bucket_coord(node.cell.x), bucket_coord(node.cell.y)))
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(8))
                 .push(node.id);
         }
         let next_node_id = if nodes_vec.is_empty() { 0 } else { max_node_id };
 
+        let use_precomputed = precomputed_aabbs.filter(|a| a.len() == edges_vec.len());
         let mut edge_slots = fast_map_with_capacity::<StableEdgeId, usize>(edges_vec.len());
         let mut edge_buckets = fast_map_with_capacity::<u64, Vec<StableEdgeId>>(
             (edges_vec.len() / 8).max(16),
@@ -157,26 +208,34 @@ impl IncrementalGraph {
         let mut live_corridor_cells = 0usize;
         for (slot, edge) in edges_vec.iter().enumerate() {
             let id = edge_id(edge.a, edge.b);
-            let start = edge.corridor_offset as usize;
             let len = edge.corridor_len as usize;
             live_corridor_cells += len;
-            let corridor = &corridor_pool[start..start + len];
-            let cell_a = if identity_nodes {
-                nodes_vec.get(edge.a as usize).map(|n| n.cell)
+            let aabb = if let Some(aabbs) = use_precomputed {
+                let b = aabbs[slot];
+                (b[0], b[1], b[2], b[3])
             } else {
-                node_slots.get(&edge.a).map(|&s| nodes_vec[s].cell)
+                let start = edge.corridor_offset as usize;
+                let corridor = &corridor_pool[start..start + len];
+                let cell_a = if identity_nodes {
+                    nodes_vec.get(edge.a as usize).map(|n| n.cell)
+                } else {
+                    node_slots.get(&edge.a).map(|&s| nodes_vec[s].cell)
+                };
+                let cell_b = if identity_nodes {
+                    nodes_vec.get(edge.b as usize).map(|n| n.cell)
+                } else {
+                    node_slots.get(&edge.b).map(|&s| nodes_vec[s].cell)
+                };
+                compute_edge_cell_bounds(cell_a, cell_b, corridor)
             };
-            let cell_b = if identity_nodes {
-                nodes_vec.get(edge.b as usize).map(|n| n.cell)
-            } else {
-                node_slots.get(&edge.b).map(|&s| nodes_vec[s].cell)
-            };
-            let aabb = compute_edge_cell_bounds(cell_a, cell_b, corridor);
             edge_aabb.push(aabb);
             if aabb.0 <= aabb.1 {
                 for bx in bucket_coord(aabb.0)..=bucket_coord(aabb.1) {
                     for by in bucket_coord(aabb.2)..=bucket_coord(aabb.3) {
-                        edge_buckets.entry(pack_bucket(bx, by)).or_default().push(id);
+                        edge_buckets
+                            .entry(pack_bucket(bx, by))
+                            .or_insert_with(|| Vec::with_capacity(16))
+                            .push(id);
                     }
                 }
             }
@@ -605,19 +664,31 @@ impl IncrementalGraph {
         &mut self,
         graph: &mut SurfaceGraph,
         delta: &GraphPatchDelta,
-    ) {
+    ) -> SurfaceGraphSlotOps {
+        let mut ops = SurfaceGraphSlotOps::default();
         if delta.global_rebuild || !self.sg_synced {
             *graph = self.to_surface_graph();
             self.rebuild_surface_graph_slots(graph);
-            return;
+            ops.full_replace = true;
+            return ops;
         }
+        ops.node_ops
+            .reserve(delta.removed_nodes.len() + delta.upserted_nodes.len());
         for &id in &delta.removed_nodes {
             if let Some(slot) = self.sg_node_slots.remove(&id) {
                 graph.nodes.swap_remove(slot);
-                if slot < graph.nodes.len() {
-                    let moved_id = graph.nodes[slot].id;
-                    self.sg_node_slots.insert(moved_id, slot);
-                }
+                let moved_id = if slot < graph.nodes.len() {
+                    let moved = graph.nodes[slot].id;
+                    self.sg_node_slots.insert(moved, slot);
+                    Some(moved)
+                } else {
+                    None
+                };
+                ops.node_ops.push(NodeSlotOp::Remove {
+                    slot,
+                    removed_id: id,
+                    moved_id,
+                });
             }
         }
         for &id in &delta.upserted_nodes {
@@ -626,15 +697,19 @@ impl IncrementalGraph {
             };
             if let Some(&slot) = self.sg_node_slots.get(&id) {
                 graph.nodes[slot].cell = cell;
+                ops.node_ops.push(NodeSlotOp::Upsert { slot, id, cell });
             } else {
                 let slot = graph.nodes.len();
                 graph.nodes.push(Node { id, cell });
                 self.sg_node_slots.insert(id, slot);
+                ops.node_ops.push(NodeSlotOp::Upsert { slot, id, cell });
             }
         }
+        ops.removed_edge_slots.reserve(delta.removed_edges.len());
         for &id in &delta.removed_edges {
             if let Some(slot) = self.sg_edge_slots.remove(&id) {
                 let removed = graph.edges.swap_remove(slot);
+                ops.removed_edge_slots.push(slot);
                 self.sg_live_corridor_cells = self
                     .sg_live_corridor_cells
                     .saturating_sub(removed.corridor_len as usize);
@@ -645,6 +720,7 @@ impl IncrementalGraph {
                 }
             }
         }
+        ops.upserted_edge_slots.reserve(delta.upserted_edges.len());
         for &id in &delta.upserted_edges {
             let Some((edge, corridor)) = self.edge_raw(id) else {
                 continue;
@@ -665,11 +741,13 @@ impl IncrementalGraph {
                     .saturating_sub(graph.edges[slot].corridor_len as usize)
                     + new_len;
                 graph.edges[slot] = new_edge;
+                ops.upserted_edge_slots.push(slot);
             } else {
                 let slot = graph.edges.len();
                 self.sg_live_corridor_cells += new_len;
                 graph.edges.push(new_edge);
                 self.sg_edge_slots.insert(id, slot);
+                ops.upserted_edge_slots.push(slot);
             }
         }
         // Compact dead corridor slices only when pool overhead exceeds 2x live data + 64K cells.
@@ -685,6 +763,7 @@ impl IncrementalGraph {
             }
             graph.corridor_pool = new_pool;
         }
+        ops
     }
 
     fn rebuild_surface_graph_slots(&mut self, graph: &SurfaceGraph) {
@@ -843,8 +922,8 @@ impl IncrementalGraph {
         config: GraphConfig,
         occupied_sorted: &[SurfaceCell],
         clearance_cells: i32,
-        wall_base: Option<&mut WallPatchBase>,
-    ) -> (GraphRepairReport, GraphPatchDelta) {
+        wall_source: Option<WallSeedSource<'_>>,
+    ) -> (GraphRepairReport, GraphPatchDelta, Option<LocalWallUpdate>) {
         let window = region.expand(
             config.max_link_cells.max(1) + config.node_spacing_cells.max(1),
             config.max_link_cells.max(1),
@@ -861,13 +940,17 @@ impl IncrementalGraph {
             && own_dirty_expanded.min_y > graph_window.min_y
             && own_dirty_expanded.max_y < graph_window.max_y;
 
-        let wall_seed_owned = wall_base.as_deref().and_then(|base| {
+        let wall_seed_owned = wall_source.as_ref().and_then(|src| {
             if !own_resolved_in_window {
                 return None;
             }
-            let mut dirty_expanded: Vec<RegionBounds> = Vec::with_capacity(base.dirty.len() + 1);
+            let prev_dirty: &[RegionBounds] = match src {
+                WallSeedSource::PatchBase(base) => &base.dirty,
+                WallSeedSource::LiveSurface { .. } => &[],
+            };
+            let mut dirty_expanded: Vec<RegionBounds> = Vec::with_capacity(prev_dirty.len() + 1);
             dirty_expanded.push(own_dirty_expanded);
-            for &d in &base.dirty {
+            for &d in prev_dirty {
                 dirty_expanded.push(d.expand(wall_pad, 0));
             }
             let border_clean = dirty_expanded.iter().all(|d| {
@@ -888,12 +971,17 @@ impl IncrementalGraph {
         let seeded = wall_seed_owned.is_some();
         let dirty_phys = region.expand(4, 0);
         let phys_halo = dirty_phys.expand(4, 0);
+        let source_has_any_wall = match &wall_source {
+            Some(WallSeedSource::PatchBase(b)) => b.has_any_wall,
+            Some(WallSeedSource::LiveSurface { has_any_wall, .. }) => *has_any_wall,
+            None => false,
+        };
         // When seeded on a map with existing walls, physical-wall tests only run
         // inside `dirty_phys` and inspect at most 4 cells out (`phys_halo`). If
         // `phys_halo` already fits inside `graph_window`, `local_cells` itself is
         // the complete wall context (no separate `ctx_columns` or outer band).
         let reuse_local_as_ctx = seeded
-            && wall_base.as_deref().is_some_and(|b| b.has_any_wall)
+            && source_has_any_wall
             && phys_halo.min_x >= graph_window.min_x
             && phys_halo.max_x <= graph_window.max_x
             && phys_halo.min_y >= graph_window.min_y
@@ -999,19 +1087,35 @@ impl IncrementalGraph {
             config,
             Some(&mut delta),
         );
+        let empty_overlay = fast_map_with_capacity::<SurfaceCell, f32>(0);
         let (repair, local_wall) = {
             let wall_seed_ref =
-                wall_base
-                    .as_deref()
+                wall_source
+                    .as_ref()
                     .zip(wall_seed_owned.as_ref())
-                    .map(|(base, (dirty_phys, dirty_expanded, shell_bounds))| LocalWallSeed {
-                        prev_columns: base.columns.as_ref(),
-                        prev_wall: base.wall.as_slice(),
-                        prev_overlay: &base.overlay,
-                        has_any_wall: base.has_any_wall,
-                        dirty_phys: *dirty_phys,
-                        dirty_expanded: dirty_expanded.clone(),
-                        shell_bounds: shell_bounds.clone(),
+                    .map(|(src, (dirty_phys, dirty_expanded, shell_bounds))| match src {
+                        WallSeedSource::PatchBase(base) => LocalWallSeed {
+                            prev_columns: base.columns.as_ref(),
+                            prev_wall: base.wall.as_slice(),
+                            prev_overlay: &base.overlay,
+                            has_any_wall: base.has_any_wall,
+                            dirty_phys: *dirty_phys,
+                            dirty_expanded: dirty_expanded.clone(),
+                            shell_bounds: shell_bounds.clone(),
+                        },
+                        WallSeedSource::LiveSurface {
+                            columns,
+                            wall,
+                            has_any_wall,
+                        } => LocalWallSeed {
+                            prev_columns: columns,
+                            prev_wall: wall,
+                            prev_overlay: &empty_overlay,
+                            has_any_wall: *has_any_wall,
+                            dirty_phys: *dirty_phys,
+                            dirty_expanded: dirty_expanded.clone(),
+                            shell_bounds: shell_bounds.clone(),
+                        },
                     });
             crate::edge_repair::repair_edges_local(
                 self,
@@ -1054,35 +1158,49 @@ impl IncrementalGraph {
                     global_fallback: true,
                 },
                 delta,
+                None,
             );
         }
         // Patch `WallPatchBase` in-place with the exact `local_wall` we just computed
         // for `graph_window` so subsequent updates remain seeded even over overlapping areas.
-        if let Some(base) = wall_base {
-            if local_wall.len() == local_cells.len() {
-                for (&cell, &w) in local_cells.iter().zip(local_wall.iter()) {
-                    if w > 0.0 && w.is_finite() {
-                        base.has_any_wall = true;
+        let mut live_wall_update = None;
+        match wall_source {
+            Some(WallSeedSource::PatchBase(base)) => {
+                if local_wall.len() == local_cells.len() {
+                    for (&cell, &w) in local_cells.iter().zip(local_wall.iter()) {
+                        if w > 0.0 && w.is_finite() {
+                            base.has_any_wall = true;
+                        }
+                        if let Some(pi) = base.columns.find_index(cell) {
+                            base.wall[pi] = w;
+                        } else {
+                            base.overlay.insert(cell, w);
+                        }
                     }
-                    if let Some(pi) = base.columns.find_index(cell) {
-                        base.wall[pi] = w;
-                    } else {
-                        base.overlay.insert(cell, w);
+                    base.dirty.retain(|d| {
+                        let de = d.expand(wall_pad, 0);
+                        !(de.min_x > graph_window.min_x
+                            && de.max_x < graph_window.max_x
+                            && de.min_y > graph_window.min_y
+                            && de.max_y < graph_window.max_y)
+                    });
+                    if !own_resolved_in_window && !base.dirty.contains(&region) {
+                        base.dirty.push(region);
                     }
-                }
-                base.dirty.retain(|d| {
-                    let de = d.expand(wall_pad, 0);
-                    !(de.min_x > graph_window.min_x
-                        && de.max_x < graph_window.max_x
-                        && de.min_y > graph_window.min_y
-                        && de.max_y < graph_window.max_y)
-                });
-                if !own_resolved_in_window && !base.dirty.contains(&region) {
+                } else if !base.dirty.contains(&region) {
                     base.dirty.push(region);
                 }
-            } else if !base.dirty.contains(&region) {
-                base.dirty.push(region);
             }
+            Some(WallSeedSource::LiveSurface { .. }) => {
+                if local_wall.len() == local_cells.len() {
+                    live_wall_update = Some(LocalWallUpdate {
+                        local_cells,
+                        local_wall,
+                        own_resolved_in_window,
+                    });
+                }
+            }
+            None => {}
         }
         (
             GraphRepairReport {
@@ -1098,6 +1216,7 @@ impl IncrementalGraph {
                 global_fallback: false,
             },
             delta,
+            live_wall_update,
         )
     }
 
