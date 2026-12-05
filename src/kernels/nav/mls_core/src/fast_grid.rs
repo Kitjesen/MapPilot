@@ -237,48 +237,84 @@ impl<T: Copy> ColumnGrid<T> {
         }
     }
 
-    /// Replace a single `(x, y)` column inside a `Dense` grid in-place, appending
-    /// to `values` only if the new slice is longer than the previous slot.
-    /// Returns `false` if `(x, y)` lies outside dense bounds or the grid is not `Dense`.
-    pub(crate) fn patch_dense_column(&mut self, x: i32, y: i32, new_col: &[T]) -> bool {
-        let Self::Dense {
-            min_x,
-            min_y,
-            width,
-            height,
-            starts,
-            lens,
-            values,
-        } = self
-        else {
-            return false;
-        };
-        let dx = x.wrapping_sub(*min_x) as u32 as usize;
-        let dy = y.wrapping_sub(*min_y) as u32 as usize;
-        if dx >= *width || dy >= *height || new_col.len() > u16::MAX as usize {
-            return false;
+    /// Replace a single `(x, y)` column inside a `Dense` or `Sparse` grid in-place.
+    /// For `Dense` grids, appends to `values` only if the new slice is longer than the
+    /// previous slot, returning `false` if `(x, y)` lies outside dense bounds.
+    /// For `Sparse` grids (large maps exceeding `MAX_DENSE_GRID_AREA`), updates or
+    /// removes the `(x, y)` entry directly in O(1).
+    pub(crate) fn patch_column(&mut self, x: i32, y: i32, new_col: &[T]) -> bool {
+        match self {
+            Self::Empty => new_col.is_empty(),
+            Self::Sparse(map) => {
+                if new_col.is_empty() {
+                    map.remove(&(x, y));
+                } else {
+                    map.insert((x, y), new_col.to_vec());
+                }
+                true
+            }
+            Self::Dense {
+                min_x,
+                min_y,
+                width,
+                height,
+                starts,
+                lens,
+                values,
+            } => {
+                let dx = x.wrapping_sub(*min_x) as u32 as usize;
+                let dy = y.wrapping_sub(*min_y) as u32 as usize;
+                if dx >= *width || dy >= *height || new_col.len() > u16::MAX as usize {
+                    return false;
+                }
+                let slot = dy * *width + dx;
+                if new_col.is_empty() {
+                    starts[slot] = u32::MAX;
+                    lens[slot] = 0;
+                    return true;
+                }
+                let old_len = lens[slot] as usize;
+                if new_col.len() <= old_len && starts[slot] != u32::MAX {
+                    let start = starts[slot] as usize;
+                    values[start..start + new_col.len()].copy_from_slice(new_col);
+                    lens[slot] = new_col.len() as u16;
+                    return true;
+                }
+                if values.len().saturating_add(new_col.len()) >= u32::MAX as usize {
+                    return false;
+                }
+                let new_start = values.len() as u32;
+                values.extend_from_slice(new_col);
+                starts[slot] = new_start;
+                lens[slot] = new_col.len() as u16;
+                true
+            }
         }
-        let slot = dy * *width + dx;
-        if new_col.is_empty() {
-            starts[slot] = u32::MAX;
-            lens[slot] = 0;
-            return true;
+    }
+
+    #[inline]
+    pub(crate) fn can_patch_xy_range(
+        &self,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+    ) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Sparse(_) => true,
+            Self::Dense {
+                min_x: gx0,
+                min_y: gy0,
+                width,
+                height,
+                ..
+            } => {
+                let gx1 = *gx0 + *width as i32 - 1;
+                let gy1 = *gy0 + *height as i32 - 1;
+                min_x >= *gx0 && max_x <= gx1 && min_y >= *gy0 && max_y <= gy1
+            }
         }
-        let old_len = lens[slot] as usize;
-        if new_col.len() <= old_len && starts[slot] != u32::MAX {
-            let start = starts[slot] as usize;
-            values[start..start + new_col.len()].copy_from_slice(new_col);
-            lens[slot] = new_col.len() as u16;
-            return true;
-        }
-        if values.len().saturating_add(new_col.len()) >= u32::MAX as usize {
-            return false;
-        }
-        let new_start = values.len() as u32;
-        values.extend_from_slice(new_col);
-        starts[slot] = new_start;
-        lens[slot] = new_col.len() as u16;
-        true
     }
 
     /// Compact dead slices in a `Dense` grid's `values` buffer when overhead
@@ -327,10 +363,7 @@ impl ColumnGrid<i32> {
         min_y: i32,
         max_y: i32,
     ) -> bool {
-        let Some((gx0, gx1, gy0, gy1)) = self.dense_bounds() else {
-            return false;
-        };
-        if min_x < gx0 || max_x > gx1 || min_y < gy0 || max_y > gy1 {
+        if !self.can_patch_xy_range(min_x, max_x, min_y, max_y) {
             return false;
         }
         let local = crate::state::collect_xy_range(sorted, min_x, max_x, min_y, max_y);
@@ -346,13 +379,37 @@ impl ColumnGrid<i32> {
                     col_buf.push(local[cursor].z);
                     cursor += 1;
                 }
-                if !self.patch_dense_column(x, y, &col_buf) {
+                if !self.patch_column(x, y, &col_buf) {
                     return false;
                 }
             }
         }
         self.maybe_compact_dense(sorted.len());
         true
+    }
+
+    #[inline]
+    pub(crate) fn as_dense_z(&self) -> Option<DenseZCols<'_>> {
+        match self {
+            Self::Dense {
+                min_x,
+                min_y,
+                width,
+                height,
+                starts,
+                lens,
+                values,
+            } => Some(DenseZCols {
+                min_x: *min_x,
+                min_y: *min_y,
+                width: *width,
+                height: *height,
+                starts,
+                lens,
+                values,
+            }),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -368,6 +425,42 @@ impl ColumnGrid<i32> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DenseZCols<'a> {
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) starts: &'a [u32],
+    pub(crate) lens: &'a [u16],
+    pub(crate) values: &'a [i32],
+}
+
+impl<'a> DenseZCols<'a> {
+    #[inline(always)]
+    pub(crate) fn has_in_band(&self, x: i32, y: i32, z_excl_lo: i32, z_incl_hi: i32) -> bool {
+        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
+        if dx >= self.width || dy >= self.height {
+            return false;
+        }
+        let slot = dy * self.width + dx;
+        let len = self.lens[slot] as usize;
+        if len == 0 {
+            return false;
+        }
+        let start = self.starts[slot] as usize;
+        let zs = &self.values[start..start + len];
+        if len <= 8 {
+            zs.iter().any(|&oz| oz > z_excl_lo && oz <= z_incl_hi)
+        } else {
+            let pos = zs.partition_point(|&oz| oz <= z_excl_lo);
+            pos < len && zs[pos] <= z_incl_hi
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct DenseCols<'a> {
     pub(crate) min_x: i32,
     pub(crate) min_y: i32,
@@ -379,6 +472,47 @@ pub(crate) struct DenseCols<'a> {
 }
 
 impl<'a> DenseCols<'a> {
+    #[inline(always)]
+    pub(crate) fn has_within(&self, x: i32, y: i32, z: i32, step_cells: i32) -> bool {
+        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
+        if dx >= self.width || dy >= self.height {
+            return false;
+        }
+        let slot = dy * self.width + dx;
+        let len = self.lens[slot] as usize;
+        if len == 0 {
+            return false;
+        }
+        let start = self.starts[slot] as usize;
+        if len == 1 {
+            return (self.values[start].0 - z).abs() <= step_cells;
+        }
+        let slice = &self.values[start..start + len];
+        if len <= 8 {
+            slice.iter().any(|&(tz, _)| (tz - z).abs() <= step_cells)
+        } else {
+            let lo = z - step_cells;
+            let pos = slice.partition_point(|&(tz, _)| tz < lo);
+            pos < len && slice[pos].0 <= z + step_cells
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_levels(&self, x: i32, y: i32) -> Option<&'a [(i32, u32)]> {
+        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
+        if dx >= self.width || dy >= self.height {
+            return None;
+        }
+        let slot = dy * self.width + dx;
+        let len = self.lens[slot] as usize;
+        if len == 0 {
+            return None;
+        }
+        let start = self.starts[slot] as usize;
+        Some(&self.values[start..start + len])
+    }
     #[inline]
     pub(crate) fn find_z_slot(&self, slot: usize, z: i32) -> Option<u32> {
         let len = self.lens[slot] as usize;

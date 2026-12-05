@@ -3487,3 +3487,86 @@ fn incremental_patch_handles_split_and_remerge() {
         "reopened corridor must restore reachability after incremental component merge"
     );
 }
+
+// Sparse ColumnGrid (>4M bbox area, e.g. large mines/caves) must keep query_surface
+// and geometry_index hot across local update_region edits without cold rebuilds.
+#[test]
+fn sparse_grid_patch_keeps_cache() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.70,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+    };
+    let mut occ = Vec::new();
+    for x in 0..30 {
+        for y in 0..8 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            if y == 0 || y == 7 {
+                for z in 1..=4 {
+                    occ.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    // Distant anchor forces XY bbox area (3000 x 3000 = 9M) > MAX_DENSE_GRID_AREA (4M).
+    occ.push(SurfaceCell::new(3000, 3000, 0));
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 100_000,
+        smooth: 0,
+    };
+    let mk = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk(0.7, 0.8);
+    let goal = mk(5.3, 0.8);
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+
+    // Seal mid-corridor and verify caches stay warm in-place (no cold rebuild needed).
+    let reg = RegionBounds::new(14, 16, 1, 6, 0, 4);
+    let mut seal = Vec::new();
+    for x in 14..=16 {
+        for y in 1..=6 {
+            for z in 0..=4 {
+                seal.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let _ = state.update_region(reg, &seal, &[]).expect("seal sparse");
+    assert!(state.query_surface.get().is_some(), "sparse query_surface must stay patched");
+    assert!(state.geometry_index.get().is_some(), "sparse geometry_index must stay patched");
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_err());
+
+    let mut open = Vec::new();
+    for x in 14..=16 {
+        for y in 1..=6 {
+            open.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &open, &[]).expect("reopen sparse");
+    assert!(state.query_surface.get().is_some());
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+}

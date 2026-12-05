@@ -1,7 +1,7 @@
 use crate::adjacency::{self, CsrAdjacency};
 use crate::corridor::RadixMinHeap;
 use crate::edges::LocalWallSeed;
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
+use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, DenseCols, DenseZCols, FastHashMap};
 use crate::surfaces::neighbors;
 #[cfg(test)]
 use crate::surfaces::squared_distance;
@@ -37,15 +37,37 @@ pub(crate) fn wall_distances_grid_with_occupied(
     } else {
         1
     };
+    let dense_cols = columns.as_dense();
+    let dense_occ = occupied_clearance.and_then(|(g, clr)| g.as_dense_z().map(|d| (d, clr)));
     if threads <= 1 {
-        for (index, &cell) in cells.iter().enumerate() {
-            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
-                distance[index] = 0.0;
-                queue.push(0.0, index as u32);
+        if let Some(dc) = dense_cols {
+            let has_occ = occupied_clearance.is_some();
+            if !has_occ || dense_occ.is_some() {
+                for (index, &cell) in cells.iter().enumerate() {
+                    if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                        distance[index] = 0.0;
+                        queue.push(0.0, index as u32);
+                    }
+                }
+            } else {
+                for (index, &cell) in cells.iter().enumerate() {
+                    if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                        distance[index] = 0.0;
+                        queue.push(0.0, index as u32);
+                    }
+                }
+            }
+        } else {
+            for (index, &cell) in cells.iter().enumerate() {
+                if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                    distance[index] = 0.0;
+                    queue.push(0.0, index as u32);
+                }
             }
         }
     } else {
         let chunk_size = cells.len().div_ceil(threads);
+        let use_dense = dense_cols.is_some() && (occupied_clearance.is_none() || dense_occ.is_some());
         let seeds_per_chunk: Vec<Vec<u32>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for t in 0..threads {
@@ -56,9 +78,18 @@ pub(crate) fn wall_distances_grid_with_occupied(
                 let end = (start + chunk_size).min(cells.len());
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    for (offset, &cell) in cells[start..end].iter().enumerate() {
-                        if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
-                            local.push((start + offset) as u32);
+                    if use_dense {
+                        let dc = dense_cols.unwrap();
+                        for (offset, &cell) in cells[start..end].iter().enumerate() {
+                            if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                                local.push((start + offset) as u32);
+                            }
+                        }
+                    } else {
+                        for (offset, &cell) in cells[start..end].iter().enumerate() {
+                            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                                local.push((start + offset) as u32);
+                            }
                         }
                     }
                     local
@@ -307,6 +338,67 @@ pub(crate) fn patch_wall_distances(
         wall.fill(0.0);
     }
     Some(wall)
+}
+
+#[inline]
+fn real_wall_adjacent_dense(
+    cell: SurfaceCell,
+    columns: DenseCols<'_>,
+    step_cells: i32,
+    occupied_clearance: Option<(DenseZCols<'_>, i32)>,
+) -> bool {
+    for (neighbor_x, neighbor_y) in neighbors(cell.x, cell.y) {
+        if columns.has_within(neighbor_x, neighbor_y, cell.z, step_cells) {
+            continue;
+        }
+        if let Some((occupied, clearance_cells)) = occupied_clearance {
+            let band_hi = cell.z + clearance_cells.max(1);
+            if occupied.has_in_band(neighbor_x, neighbor_y, cell.z, band_hi) {
+                return true;
+            }
+        }
+        let direction = (neighbor_x - cell.x, neighbor_y - cell.y);
+        let mut resumes_same_layer = false;
+        for distance in 2..=4 {
+            let Some(levels) = columns.get_levels(
+                cell.x + direction.0 * distance,
+                cell.y + direction.1 * distance,
+            ) else {
+                continue;
+            };
+            if levels.iter().any(|&(z, _)| (z - cell.z).abs() <= step_cells) {
+                resumes_same_layer = true;
+                break;
+            }
+            if occupied_clearance.is_none() {
+                return true;
+            }
+        }
+        if !resumes_same_layer {
+            return true;
+        }
+    }
+    for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+        if columns.has_within(cell.x + dx, cell.y + dy, cell.z, step_cells) {
+            continue;
+        }
+        let mut resumes_same_layer = false;
+        for distance in 2..=4 {
+            if columns.has_within(
+                cell.x + dx * distance,
+                cell.y + dy * distance,
+                cell.z,
+                step_cells,
+            ) {
+                resumes_same_layer = true;
+                break;
+            }
+        }
+        if !resumes_same_layer {
+            return true;
+        }
+    }
+    false
 }
 
 fn real_wall_adjacent_grid(

@@ -24,6 +24,7 @@ impl PartialOrd for OrderedF32 {
 pub(crate) struct RadixMinHeap {
     last: u32,
     len: usize,
+    non_empty: u64,
     buckets: [Vec<(u32, u32)>; 33],
 }
 
@@ -32,6 +33,7 @@ impl RadixMinHeap {
         Self {
             last: 0,
             len: 0,
+            non_empty: 0,
             buckets: std::array::from_fn(|_| Vec::new()),
         }
     }
@@ -58,6 +60,7 @@ impl RadixMinHeap {
         debug_assert!(key >= self.last);
         let b = Self::bucket_of(key, self.last);
         self.buckets[b].push((key, value));
+        self.non_empty |= 1u64 << b;
         self.len += 1;
     }
 
@@ -67,21 +70,23 @@ impl RadixMinHeap {
             return None;
         }
         if self.buckets[0].is_empty() {
-            let mut b = 1;
-            while self.buckets[b].is_empty() {
-                b += 1;
-            }
+            let b = (self.non_empty & !1u64).trailing_zeros() as usize;
+            self.non_empty &= !(1u64 << b);
             let min_key = self.buckets[b].iter().map(|&(k, _)| k).min().unwrap();
             self.last = min_key;
             let mut pulled = std::mem::take(&mut self.buckets[b]);
             for (k, v) in pulled.drain(..) {
                 let nb = Self::bucket_of(k, self.last);
                 self.buckets[nb].push((k, v));
+                self.non_empty |= 1u64 << nb;
             }
             self.buckets[b] = pulled;
         }
         self.len -= 1;
         let (k, v) = self.buckets[0].pop().unwrap();
+        if self.buckets[0].is_empty() {
+            self.non_empty &= !1u64;
+        }
         Some((f32::from_bits(k), v))
     }
 }

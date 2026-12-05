@@ -95,7 +95,6 @@ enum CoordType {
 }
 
 struct ScalarLayout {
-    scalar_count: usize,
     byte_stride: usize,
     x_scalar: usize,
     y_scalar: usize,
@@ -681,7 +680,6 @@ fn build_layout(header: &PcdHeader) -> Result<ScalarLayout, PcdError> {
     let (z_scalar, z_byte, z_type) = z_info.ok_or_else(|| err("PCD missing z field"))?;
 
     Ok(ScalarLayout {
-        scalar_count: scalar,
         byte_stride: byte_offset,
         x_scalar,
         y_scalar,
@@ -727,7 +725,21 @@ fn coord_size(ty: CoordType) -> usize {
 
 fn parse_ascii_lines(text: &str, layout: &ScalarLayout, mut push: impl FnMut(f64, f64, f64)) {
     let max_idx = layout.x_scalar.max(layout.y_scalar).max(layout.z_scalar);
-    let mut values = Vec::with_capacity(layout.scalar_count);
+    // Common fast path: x, y, z are the first three columns (indices 0, 1, 2).
+    if layout.x_scalar == 0 && layout.y_scalar == 1 && layout.z_scalar == 2 {
+        for line in text.lines() {
+            let mut it = line.split_ascii_whitespace();
+            let (Some(sx), Some(sy), Some(sz)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if let (Ok(x), Ok(y), Ok(z)) = (sx.parse::<f64>(), sy.parse::<f64>(), sz.parse::<f64>())
+            {
+                push(x, y, z);
+            }
+        }
+        return;
+    }
+    let mut values = Vec::with_capacity(max_idx + 1);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -735,7 +747,7 @@ fn parse_ascii_lines(text: &str, layout: &ScalarLayout, mut push: impl FnMut(f64
         }
         values.clear();
         let mut parsed_ok = true;
-        for token in trimmed.split_whitespace() {
+        for token in trimmed.split_ascii_whitespace() {
             if let Ok(v) = token.parse::<f64>() {
                 values.push(v);
                 if values.len() > max_idx {
@@ -765,15 +777,67 @@ fn load_ascii(
 ) -> Result<PcdVoxelMap, PcdError> {
     let text = std::str::from_utf8(payload)
         .map_err(|_| err("PCD ascii payload contains non-UTF-8 bytes"))?;
-    if can_pack_resolution(resolution) {
-        let mut acc = PackedVoxelAccumulator::new(resolution, header.points);
-        parse_ascii_lines(text, layout, |x, y, z| acc.push(x, y, z));
-        Ok(acc.finish())
-    } else {
+    if !can_pack_resolution(resolution) {
         let mut acc = VoxelAccumulator::new(resolution, header.points);
         parse_ascii_lines(text, layout, |x, y, z| acc.push(x, y, z));
-        Ok(acc.finish())
+        return Ok(acc.finish());
     }
+    let est_points = if header.points > 0 {
+        header.points
+    } else {
+        payload.len() / 24
+    };
+    let threads = pcd_worker_count(est_points);
+    if threads <= 1 || payload.len() < 1_048_576 {
+        let mut acc = PackedVoxelAccumulator::new(resolution, est_points);
+        parse_ascii_lines(text, layout, |x, y, z| acc.push(x, y, z));
+        return Ok(acc.finish());
+    }
+
+    // Split UTF-8 payload strictly on ASCII '\n' byte boundaries across workers.
+    let bytes = text.as_bytes();
+    let mut cuts = Vec::with_capacity(threads + 1);
+    cuts.push(0usize);
+    let step = bytes.len() / threads;
+    for t in 1..threads {
+        let target = t * step;
+        let prev = *cuts.last().unwrap();
+        if target <= prev || target >= bytes.len() {
+            continue;
+        }
+        if let Some(rel) = bytes[target..].iter().position(|&b| b == b'\n') {
+            let cut = target + rel + 1;
+            if cut > prev && cut < bytes.len() {
+                cuts.push(cut);
+            }
+        }
+    }
+    cuts.push(bytes.len());
+
+    let partials: Vec<PackedVoxelAccumulator> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(cuts.len().saturating_sub(1));
+        for w in cuts.windows(2) {
+            let chunk = &text[w[0]..w[1]];
+            let chunk_hint = est_points / (cuts.len() - 1).max(1);
+            handles.push(scope.spawn(move || {
+                let mut acc = PackedVoxelAccumulator::new(resolution, chunk_hint);
+                parse_ascii_lines(chunk, layout, |x, y, z| acc.push(x, y, z));
+                acc
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("PCD ascii worker panicked"))
+            .collect()
+    });
+    let mut iter = partials.into_iter();
+    let mut merged = iter
+        .next()
+        .unwrap_or_else(|| PackedVoxelAccumulator::new(resolution, 0));
+    for part in iter {
+        merged.merge_from(part);
+    }
+    Ok(merged.finish())
 }
 
 fn pcd_worker_count(point_count: usize) -> usize {
@@ -1440,5 +1504,31 @@ DATA binary_compressed\n"
                 && !packed.occupied.contains(&SurfaceCell::new(4, 0, 1)),
             "floating 2-cell 1+1 sparse noise streak above 50-pt floor must be pruned"
         );
+    }
+
+    // Parallel line-sharded ASCII PCD (>1 MB, >100k pts) matches scalar accumulator bit-for-bit.
+    #[test]
+    fn parallel_ascii_pcd_matches_scalar() {
+        let n = 105_000usize;
+        let mut pcd = String::with_capacity(n * 22 + 128);
+        pcd.push_str(&format!(
+            "VERSION 0.7\nFIELDS X Y Z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {n}\nHEIGHT 1\nPOINTS {n}\nDATA ascii\n"
+        ));
+        let mut scalar = VoxelAccumulator::new(0.20, n);
+        for i in 0..n {
+            let g = i / 5;
+            let x = (((g % 90) as i32) * 20 + 5) as f64 / 100.0;
+            let y = ((((g / 90) % 60) as i32) * 20 - 400) as f64 / 100.0;
+            let z = if g % 9 == 0 { 2.4 } else { 0.0 };
+            use std::fmt::Write;
+            let _ = writeln!(pcd, "{x:.2} {y:.2} {z:.2}");
+            scalar.push(x, y, z);
+        }
+        assert!(pcd.len() > 1_048_576);
+        let expected = scalar.finish();
+        let got = load_pcd_voxels_from_bytes(pcd.as_bytes(), 0.20).expect("parallel ascii");
+        assert_eq!(got.point_count, expected.point_count);
+        assert_eq!(got.bounds, expected.bounds);
+        assert_eq!(got.occupied, expected.occupied);
     }
 }

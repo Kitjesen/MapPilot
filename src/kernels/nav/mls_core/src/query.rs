@@ -635,10 +635,7 @@ impl Surface {
 
         // 1. Patch only modified surface (x, y) columns; reuse existing cell indices.
         if let Some(dirty) = surface_dirty {
-            let Some((gx0, gx1, gy0, gy1)) = columns_mut.dense_bounds() else {
-                return false;
-            };
-            if dirty.min_x < gx0 || dirty.max_x > gx1 || dirty.min_y < gy0 || dirty.max_y > gy1 {
+            if !columns_mut.can_patch_xy_range(dirty.min_x, dirty.max_x, dirty.min_y, dirty.max_y) {
                 return false;
             }
             let full_col_bounds = RegionBounds::new(
@@ -713,7 +710,7 @@ impl Surface {
                             (false, false) => break,
                         }
                     }
-                    if !columns_mut.patch_dense_column(x, y, &new_col) {
+                    if !columns_mut.patch_column(x, y, &new_col) {
                         return false;
                     }
                 }
