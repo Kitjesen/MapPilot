@@ -3,39 +3,8 @@
 # Keeps existing build directories compatible while enabling shared Cargo cache,
 # Ninja, ccache, and mold/lld/gold whenever available on the host.
 
-_lingtu_fast_root="${ROOT:-${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}}"
-_lingtu_is_wsl=0
-if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
-  _lingtu_is_wsl=1
-fi
-
-# Strip slow Windows /mnt/<drive> entries from WSL PATH/CMAKE_PREFIX_PATH unless opted out.
-if [[ "${_lingtu_is_wsl}" == "1" ]] && [[ "${LINGTU_WSL_KEEP_WIN_PATH:-0}" != "1" ]]; then
-  PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep -vE '^/mnt/[A-Za-z]/' | paste -sd: -)"
-  export PATH
-  if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then
-    CMAKE_PREFIX_PATH="$(printf '%s' "${CMAKE_PREFIX_PATH}" | tr ':' '\n' | grep -vE '^/mnt/[A-Za-z]/' | paste -sd: -)"
-    export CMAKE_PREFIX_PATH
-  fi
-  unset CONDA_PREFIX CONDA_DEFAULT_ENV
-fi
-
-if [[ "${_lingtu_is_wsl}" == "1" ]] && [[ "${_lingtu_fast_root}" == /mnt/* ]]; then
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/lingtu-cargo-target}"
-  if [[ -z "${LINGTU_ZENOH_BUS_TARGET_DIR:-}" ]] && [[ -d "${HOME}/.cache/lingtu-zenoh-bus" ]]; then
-    export LINGTU_ZENOH_BUS_TARGET_DIR="${HOME}/.cache/lingtu-zenoh-bus"
-  fi
-else
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${_lingtu_fast_root}/build/cargo-target}"
-fi
-export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
-
-if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
-  case ":${PATH}:" in
-    *":${HOME}/.cargo/bin:"*) ;;
-    *) export PATH="${HOME}/.cargo/bin:${PATH}" ;;
-  esac
-fi
+# shellcheck disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cargo_fast.sh"
 
 lingtu_wsl_ext4_build_dir() {
   local name="$1"

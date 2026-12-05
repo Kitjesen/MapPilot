@@ -27,7 +27,7 @@ fi
 
 mkdir -p "${BUILD_DIR}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/build/cargo-target}"
-if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
   CARGO_TARGET_DIR="${TARGET_DIR}" \
     cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" \
       --manifest-path "${REPO_ROOT}/src/kernels/maps/map_core/Cargo.toml" \

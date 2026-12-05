@@ -34,6 +34,7 @@ fi
 RUNTIME_LIB="$OUT_DIR/lib"
 mkdir -p "$RUNTIME_LIB"
 
+LIBS_CHANGED=0
 install_orbbec_runtime_lib() {
   local libs=("$SDK_LIB"/libOrbbecSDK.so*)
   if [[ ! -e "${libs[0]}" ]]; then
@@ -41,27 +42,59 @@ install_orbbec_runtime_lib() {
     exit 1
   fi
 
+  # Remove stale versioned libraries left by a different SDK version so upgrades
+  # and downgrades mirror the selected SDK authoritatively.
+  local existing base
+  for existing in "$RUNTIME_LIB"/libOrbbecSDK.so*; do
+    [[ -e "$existing" || -L "$existing" ]] || continue
+    base="$(basename "$existing")"
+    if [[ ! -e "$SDK_LIB/$base" && ! -L "$SDK_LIB/$base" ]]; then
+      if [[ "$base" == "libOrbbecSDK.so" && -L "$existing" ]]; then
+        continue
+      fi
+      rm -f -- "$existing"
+      LIBS_CHANGED=1
+    fi
+  done
+
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --update "${libs[@]}" "$RUNTIME_LIB/"
+    local diff_out
+    diff_out="$(rsync -a --itemize-changes "${libs[@]}" "$RUNTIME_LIB/")"
+    [[ -n "$diff_out" ]] && LIBS_CHANGED=1
     if [[ -d "$SDK_LIB/extensions" ]]; then
-      rsync -a --update "$SDK_LIB/extensions" "$RUNTIME_LIB/"
+      mkdir -p "$RUNTIME_LIB/extensions"
+      diff_out="$(rsync -a --delete --itemize-changes "$SDK_LIB/extensions/" "$RUNTIME_LIB/extensions/")"
+      [[ -n "$diff_out" ]] && LIBS_CHANGED=1
+    elif [[ -d "$RUNTIME_LIB/extensions" ]]; then
+      rm -rf -- "$RUNTIME_LIB/extensions"
+      LIBS_CHANGED=1
     fi
   else
-    cp -au "${libs[@]}" "$RUNTIME_LIB/"
+    rm -rf -- "$RUNTIME_LIB/extensions"
+    cp -a "${libs[@]}" "$RUNTIME_LIB/"
     if [[ -d "$SDK_LIB/extensions" ]]; then
-      cp -au "$SDK_LIB/extensions" "$RUNTIME_LIB/"
+      cp -a "$SDK_LIB/extensions" "$RUNTIME_LIB/"
     fi
+    LIBS_CHANGED=1
   fi
 
-  if [[ ! -e "$RUNTIME_LIB/libOrbbecSDK.so" ]]; then
+  if [[ ! -e "$SDK_LIB/libOrbbecSDK.so" && ! -L "$SDK_LIB/libOrbbecSDK.so" ]]; then
     local primary
     primary="$(find "$RUNTIME_LIB" -maxdepth 1 -type f -name 'libOrbbecSDK.so*' | sort -V | tail -n 1)"
     if [[ -z "$primary" ]]; then
       echo "failed to install Orbbec SDK runtime library" >&2
       exit 1
     fi
-    if ! ln -sfn "$(basename "$primary")" "$RUNTIME_LIB/libOrbbecSDK.so" 2>/dev/null; then
-      cp -f "$primary" "$RUNTIME_LIB/libOrbbecSDK.so"
+    local primary_base target_now=""
+    primary_base="$(basename "$primary")"
+    if [[ -L "$RUNTIME_LIB/libOrbbecSDK.so" ]]; then
+      target_now="$(readlink "$RUNTIME_LIB/libOrbbecSDK.so" || true)"
+    fi
+    if [[ "$target_now" != "$primary_base" ]]; then
+      if ! ln -sfn "$primary_base" "$RUNTIME_LIB/libOrbbecSDK.so" 2>/dev/null; then
+        cp -f "$primary" "$RUNTIME_LIB/libOrbbecSDK.so"
+      fi
+      LIBS_CHANGED=1
     fi
   fi
 }
@@ -71,12 +104,14 @@ install_orbbec_runtime_lib
 if [[ -z "${LINGTU_PYTHON:-}" && -x .venv/bin/python ]]; then
   LINGTU_PYTHON=.venv/bin/python
 fi
-"${LINGTU_PYTHON:-python3}" scripts/build/settings.py config/system/settings \
+PY_BIN="${LINGTU_PYTHON:-python3}"
+"$PY_BIN" scripts/build/settings.py config/system/settings \
   "$OUT_DIR/generated/lingtu/settings.hpp"
 
-CXX_CMD=(c++)
+CXX_BIN="${CXX:-c++}"
+CXX_CMD=("$CXX_BIN")
 if [[ "${LINGTU_USE_CCACHE:-1}" != "0" ]] && command -v ccache >/dev/null 2>&1; then
-  CXX_CMD=(ccache c++)
+  CXX_CMD=(ccache "$CXX_BIN")
 fi
 LD_FLAGS=()
 if [[ "${LINGTU_FAST_LINKER:-1}" != "0" ]] && [[ "$(uname -s 2>/dev/null || echo)" == "Linux" ]]; then
@@ -87,35 +122,82 @@ if [[ "${LINGTU_FAST_LINKER:-1}" != "0" ]] && [[ "$(uname -s 2>/dev/null || echo
   fi
 fi
 
-needs_compile=0
-if [[ "${LINGTU_FORCE_REBUILD:-0}" == "1" || ! -x "$OUT_DIR/orbbec_capture" ]]; then
-  needs_compile=1
-else
-  for dep in "$CAPTURE_SRC" "$SDK_SRC" "$CAMERA_SRC" "$OUT_DIR/generated/lingtu/settings.hpp"; do
-    if [[ -f "$dep" && "$dep" -nt "$OUT_DIR/orbbec_capture" ]]; then
-      needs_compile=1
-      break
-    fi
-  done
-  if [[ "$needs_compile" == "0" ]]; then
-    for hdr_dir in "$SRC_DIR" "$IMPL_DIR"; do
-      if find "$hdr_dir" -maxdepth 2 -type f \( -name '*.h' -o -name '*.hpp' \) -newer "$OUT_DIR/orbbec_capture" -print -quit | grep -q .; then
-        needs_compile=1
-        break
-      fi
-    done
-  fi
+OBJ_DIR="$OUT_DIR/obj"
+mkdir -p "$OBJ_DIR"
+
+SDK_STAMP_FILE="$OBJ_DIR/.sdk_stamp"
+SDK_STAMP_VALUE="$SDK_ROOT"
+if [[ -f "$SDK_ROOT/.lingtu-orbbec-sdk" ]]; then
+  SDK_STAMP_VALUE+=$'\n'"$(cat "$SDK_ROOT/.lingtu-orbbec-sdk")"
+fi
+if [[ ! -f "$SDK_STAMP_FILE" ]] || [[ "$(cat "$SDK_STAMP_FILE")" != "$SDK_STAMP_VALUE" ]]; then
+  LINGTU_FORCE_REBUILD=1
+  printf '%s' "$SDK_STAMP_VALUE" > "$SDK_STAMP_FILE"
 fi
 
-if [[ "$needs_compile" == "1" ]]; then
-  "${CXX_CMD[@]}" -std=c++17 -O2 \
-    -I"$OUT_DIR/generated" \
-    -I"$SDK_ROOT/include" \
-    -I"$SRC_DIR" \
-    -I"$IMPL_DIR" \
-    "$CAPTURE_SRC" \
-    "$SDK_SRC" \
-    "$CAMERA_SRC" \
+tu_needs_compile() {
+  local src="$1"
+  local obj="$2"
+  local dep="$3"
+  if [[ "${LINGTU_FORCE_REBUILD:-0}" == "1" || ! -f "$obj" || ! -f "$dep" ]]; then
+    return 0
+  fi
+  "$PY_BIN" - "$src" "$obj" "$dep" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+src, obj, dep = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+obj_mtime = obj.stat().st_mtime_ns
+if not src.exists() or src.stat().st_mtime_ns > obj_mtime:
+    raise SystemExit(0)
+
+text = dep.read_text(encoding="utf-8", errors="replace").replace("\\\r\n", " ").replace("\\\n", " ")
+_, _, rhs = text.partition(":")
+tokens = re.findall(r"(?:\\.|[^\s])+", rhs)
+for raw in tokens:
+    prereq = Path(raw.replace("\\ ", " "))
+    if not prereq.exists() or prereq.stat().st_mtime_ns > obj_mtime:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# Compile per translation unit with depfiles so ccache hits cleanly and every
+# SDK/project header change (including $SDK_ROOT/include) triggers a rebuild.
+ANY_OBJ_REBUILT=0
+compile_tu() {
+  local name="$1"
+  local src="$2"
+  local obj="$OBJ_DIR/${name}.o"
+  local dep="$OBJ_DIR/${name}.d"
+  if tu_needs_compile "$src" "$obj" "$dep"; then
+    "${CXX_CMD[@]}" -std=c++17 -O2 \
+      -I"$OUT_DIR/generated" \
+      -I"$SDK_ROOT/include" \
+      -I"$SRC_DIR" \
+      -I"$IMPL_DIR" \
+      -MMD -MF "$dep" \
+      -c "$src" \
+      -o "$obj"
+    ANY_OBJ_REBUILT=1
+  fi
+}
+
+compile_tu capture_process "$CAPTURE_SRC"
+compile_tu sdk "$SDK_SRC"
+compile_tu camera "$CAMERA_SRC"
+
+NEED_LINK=0
+if [[ "$ANY_OBJ_REBUILT" == "1" || "$LIBS_CHANGED" == "1" || "${LINGTU_FORCE_REBUILD:-0}" == "1" || ! -x "$OUT_DIR/orbbec_capture" ]]; then
+  NEED_LINK=1
+fi
+
+if [[ "$NEED_LINK" == "1" ]]; then
+  "$CXX_BIN" -std=c++17 -O2 \
+    "$OBJ_DIR/capture_process.o" \
+    "$OBJ_DIR/sdk.o" \
+    "$OBJ_DIR/camera.o" \
     -L"$RUNTIME_LIB" \
     "${LD_FLAGS[@]}" \
     -Wl,-rpath,'$ORIGIN/lib:$ORIGIN/../lib' \

@@ -16,7 +16,7 @@ fi
 mkdir -p "${OUT_DIR}"
 
 target_dir="${CARGO_TARGET_BASE}"
-if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+if ! lingtu_cargo_can_skip "${target_dir}" "release"; then
   (
     cd "${ROOT}"
     CARGO_TARGET_DIR="${target_dir}" \

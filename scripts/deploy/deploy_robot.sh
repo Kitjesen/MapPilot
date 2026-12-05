@@ -115,8 +115,6 @@ fi
 
 echo "[3/5] Building native runtimes selected by the Product..."
 if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}"
-    export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
     export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
     export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
     export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
@@ -125,10 +123,18 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     # Pre-build all Rust targets needed by this Product in one unified Cargo invocation
     # to avoid repeated fingerprint scans and cross-package feature-unification rebuilds.
     unified_rust_ok=0
-    if command -v cargo >/dev/null 2>&1 && [ -f "${REPO}/Cargo.toml" ]; then
+    unified_profile="release"
+    unified_profile_args=(--release)
+    if [ "${CMAKE_BUILD_TYPE:-Release}" = "Debug" ] || [ "${CMAKE_BUILD_TYPE:-Release}" = "debug" ]; then
+        unified_profile="debug"
+        unified_profile_args=()
+    fi
+    if [ -f "${REPO}/Cargo.toml" ]; then
         # shellcheck disable=SC1091
-        source "${REPO}/scripts/build/cargo_fast.sh"
+        ROOT="${REPO}" source "${REPO}/scripts/build/cargo_fast.sh"
         lingtu_cargo_fast_env
+    fi
+    if command -v cargo >/dev/null 2>&1 && [ -f "${REPO}/Cargo.toml" ]; then
         rust_pkgs=()
         rust_bins=()
         for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
@@ -177,8 +183,9 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
             rust_pkgs+=(-p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus)
         fi
         if [ "${#rust_pkgs[@]}" -gt 0 ]; then
-            echo "  -> unified cargo build (${rust_bins[*]:-libs})"
-            cargo build --release \
+            echo "  -> unified cargo build (${unified_profile}: ${rust_bins[*]:-libs})"
+            cargo build \
+                ${unified_profile_args[@]+"${unified_profile_args[@]}"} \
                 "${LINGTU_CARGO_COMMON_ARGS[@]}" \
                 "${rust_pkgs[@]}" \
                 --lib \
@@ -192,12 +199,18 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
         if [ "${build_script}" = "scripts/build/build_driver.sh" ]; then
             LINGTU_DRIVER_BACKEND="${BACKEND}" bash "${REPO}/${build_script}"
         else
-            LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" bash "${REPO}/${build_script}"
+            LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
+            LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \
+            LINGTU_PREBUILT_CARGO_PROFILE="${unified_profile}" \
+                bash "${REPO}/${build_script}"
         fi
     done
     if [ -f "${REPO}/scripts/build/build_python_kernels.sh" ]; then
         echo "  -> scripts/build/build_python_kernels.sh"
-        LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" bash "${REPO}/scripts/build/build_python_kernels.sh"
+        LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
+        LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \
+        LINGTU_PREBUILT_CARGO_PROFILE="${unified_profile}" \
+            bash "${REPO}/scripts/build/build_python_kernels.sh"
     fi
 else
     echo "  skipped: set LINGTU_DEPLOY_BUILD_NATIVE=1 to enable native builds"

@@ -47,7 +47,7 @@ esac
 mkdir -p "${BUILD_DIR}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 if [[ -z "${EXT}" ]]; then
-  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
     (
       cd "${ROOT}"
       CARGO_TARGET_DIR="${TARGET_DIR}" \
@@ -57,7 +57,7 @@ if [[ -z "${EXT}" ]]; then
   install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/mapd" "${MAPD}"
   ln -f "${MAPD}" "${MAPCTL}"
 else
-  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}" 1; then
     (
       cd "${ROOT}"
       CARGO_TARGET_DIR="${TARGET_DIR}" \

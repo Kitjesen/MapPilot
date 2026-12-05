@@ -56,7 +56,7 @@ case "$(uname -s)" in
 esac
 
 if [[ -z "$BIN_EXT" ]]; then
-  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if ! lingtu_cargo_can_skip "$CARGO_TARGET_DIR" "$CARGO_OUT_SUBDIR"; then
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
@@ -78,7 +78,7 @@ if [[ -z "$BIN_EXT" ]]; then
     ln -f "$BUILD_DIR/navd" "$BUILD_DIR/${bin_name}"
   done
 else
-  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if ! lingtu_cargo_can_skip "$CARGO_TARGET_DIR" "$CARGO_OUT_SUBDIR" 1; then
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \

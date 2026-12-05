@@ -66,7 +66,7 @@ if bool_on "${BUILD_DDS_RUNTIME}"; then
   BIN="${OUT_DIR}/slamd${EXT}"
   CONTROL_BIN="${OUT_DIR}/slamctl${EXT}"
   if [[ -z "${EXT}" ]]; then
-    if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
       (
         cd "${ROOT}"
         CARGO_TARGET_DIR="${TARGET_DIR}" \
@@ -76,7 +76,7 @@ if bool_on "${BUILD_DDS_RUNTIME}"; then
     install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamd" "${BIN}"
     ln -f "${BIN}" "${CONTROL_BIN}"
   else
-    if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}" 1; then
       (
         cd "${ROOT}"
         CARGO_TARGET_DIR="${TARGET_DIR}" \

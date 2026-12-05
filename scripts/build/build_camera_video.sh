@@ -21,7 +21,7 @@ fi
 cmake --build "${BUILD_DIR}" --target lingtu_camera_webrtc lingtu_video_enc lingtu_camera_video \
   --parallel "${JOBS}"
 
-if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+if ! lingtu_cargo_can_skip "${CARGO_TARGET_DIR}" "release"; then
   cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_whep --bin lingtu_whep --manifest-path "${ROOT}/Cargo.toml"
 fi
 WHEP_BIN="${CARGO_TARGET_DIR}/release/lingtu_whep"

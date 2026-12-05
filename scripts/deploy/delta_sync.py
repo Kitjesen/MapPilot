@@ -151,11 +151,23 @@ def _hash_local_files(local_files: dict[str, Path]) -> dict[str, tuple[int, str]
         return dict(pool.map(_one, local_files.items()))
 
 
+def _shell_path(remote_path: str) -> str:
+    if remote_path == "~":
+        return '"$HOME"'
+    if remote_path.startswith("~/"):
+        return f'"$HOME/"{shlex.quote(remote_path[2:])}'
+    return shlex.quote(remote_path)
+
+
+def _web_tar_marker_path(remote_web_tar: str) -> str:
+    return f"{remote_web_tar}.dirty"
+
+
 def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs: bool) -> dict[str, list]:
     script = (
         "from concurrent.futures import ThreadPoolExecutor\n"
         "import hashlib, json, os, pathlib, sys\n"
-        "root = pathlib.Path(sys.argv[1])\n"
+        "root = pathlib.Path(sys.argv[1]).expanduser()\n"
         "skip = set(json.loads(sys.argv[2]))\n"
         "skip_repo = bool(int(sys.argv[3]))\n"
         "paths = []\n"
@@ -186,9 +198,39 @@ def _query_remote_manifest(ssh_base: list[str], remote_dir: str, skip_repo_dirs:
         "print(json.dumps(out))\n"
     )
     skip = sorted(REMOTE_SKIP_DIRS) if skip_repo_dirs else []
-    remote_cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(remote_dir)} {shlex.quote(json.dumps(skip))} {1 if skip_repo_dirs else 0}"
+    remote_cmd = f"python3 -c {shlex.quote(script)} {_shell_path(remote_dir)} {shlex.quote(json.dumps(skip))} {1 if skip_repo_dirs else 0}"
     res = subprocess.run([*ssh_base, remote_cmd], capture_output=True, text=True, check=True)
     return json.loads(res.stdout or "{}")
+
+
+def _marker_prefix(dirty_marker: str | None) -> str:
+    if not dirty_marker:
+        return ""
+    marker_parent = str(Path(dirty_marker).parent.as_posix())
+    return f"mkdir -p {_shell_path(marker_parent)} && : > {_shell_path(dirty_marker)} && "
+
+
+def _build_tar_remote_cmd(
+    remote_dir: str,
+    inline_deletes: list[str] | None = None,
+    dirty_marker: str | None = None,
+) -> str:
+    q_dir = _shell_path(remote_dir)
+    remote_cmd = f"{_marker_prefix(dirty_marker)}mkdir -p {q_dir} && tar -xzf - -C {q_dir}"
+    if inline_deletes:
+        del_script = (
+            "import json, pathlib, sys; "
+            "root = pathlib.Path(sys.argv[1]).expanduser(); "
+            "[ (root / r).unlink(missing_ok=True) for r in json.loads(sys.argv[2]) ]"
+        )
+        remote_cmd += (
+            f" && python3 -c {shlex.quote(del_script)} "
+            f"{q_dir} {shlex.quote(json.dumps(inline_deletes))}"
+        )
+    return remote_cmd
+
+
+MAX_INLINE_REMOTE_CMD_BYTES = 6000
 
 
 def _stream_delta_tar(
@@ -197,6 +239,7 @@ def _stream_delta_tar(
     changed: list[tuple[str, Path]],
     executable_mode_fn,
     inline_deletes: list[str] | None = None,
+    dirty_marker: str | None = None,
 ) -> float:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
@@ -206,31 +249,26 @@ def _stream_delta_tar(
             with full.open("rb") as fh:
                 tf.addfile(ti, fh)
     payload = buf.getvalue()
-    remote_cmd = f"mkdir -p {shlex.quote(remote_dir)} && tar -xzf - -C {shlex.quote(remote_dir)}"
-    if inline_deletes:
-        del_script = (
-            "import json, pathlib, sys; "
-            "root = pathlib.Path(sys.argv[1]); "
-            "[ (root / r).unlink(missing_ok=True) for r in json.loads(sys.argv[2]) ]"
-        )
-        remote_cmd += (
-            f" && python3 -c {shlex.quote(del_script)} "
-            f"{shlex.quote(remote_dir)} {shlex.quote(json.dumps(inline_deletes))}"
-        )
+    remote_cmd = _build_tar_remote_cmd(remote_dir, inline_deletes=inline_deletes, dirty_marker=dirty_marker)
     subprocess.run([*ssh_base, remote_cmd], input=payload, check=True)
     return len(payload) / 1024.0
 
 
-def _delete_remote_files(ssh_base: list[str], remote_dir: str, rels: list[str]) -> None:
+def _delete_remote_files(
+    ssh_base: list[str],
+    remote_dir: str,
+    rels: list[str],
+    dirty_marker: str | None = None,
+) -> None:
     if not rels:
         return
     script = (
         "import json, pathlib, sys; "
-        "root = pathlib.Path(sys.argv[1]); "
+        "root = pathlib.Path(sys.argv[1]).expanduser(); "
         "rels = json.loads(sys.stdin.read() or '[]'); "
         "[ (root / r).unlink(missing_ok=True) for r in rels ]"
     )
-    remote_cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(remote_dir)}"
+    remote_cmd = f"{_marker_prefix(dirty_marker)}python3 -c {shlex.quote(script)} {_shell_path(remote_dir)}"
     subprocess.run([*ssh_base, remote_cmd], input=json.dumps(rels), text=True, check=True)
 
 
@@ -268,7 +306,8 @@ def _sync_tree(
     skip_repo_dirs: bool,
     label: str,
     prune_prefixes: tuple[str, ...] = (),
-) -> tuple[int, float]:
+    dirty_marker: str | None = None,
+) -> tuple[int, int, float]:
     t0 = time.monotonic()
     # Overlap remote parallel manifest scan with local parallel SHA1 hashing.
     with ThreadPoolExecutor(max_workers=2) as overlap:
@@ -288,25 +327,34 @@ def _sync_tree(
 
     delta_kb = 0.0
     if changed:
-        # Fuse small delete lists into the tar-extract SSH call to save a round-trip.
-        fuse_deletes = bool(to_delete) and len(to_delete) <= 100 and sum(len(r) for r in to_delete) < 8192
+        # Fuse small delete lists only when the serialized command fits conservatively
+        # under Windows CreateProcess / SSH command-line limits.
+        fuse_deletes = False
+        if to_delete and len(to_delete) <= 100:
+            candidate_cmd = _build_tar_remote_cmd(
+                remote_dir,
+                inline_deletes=to_delete,
+                dirty_marker=dirty_marker,
+            )
+            fuse_deletes = len(candidate_cmd.encode("utf-8")) <= MAX_INLINE_REMOTE_CMD_BYTES
         delta_kb = _stream_delta_tar(
             ssh_base,
             remote_dir,
             changed,
             mode_fn,
             inline_deletes=to_delete if fuse_deletes else None,
+            dirty_marker=dirty_marker,
         )
         if to_delete and not fuse_deletes:
-            _delete_remote_files(ssh_base, remote_dir, to_delete)
+            _delete_remote_files(ssh_base, remote_dir, to_delete, dirty_marker=dirty_marker)
     elif to_delete:
-        _delete_remote_files(ssh_base, remote_dir, to_delete)
+        _delete_remote_files(ssh_base, remote_dir, to_delete, dirty_marker=dirty_marker)
     elapsed = time.monotonic() - t0
     print(
         f"MODE={label} CHANGED_FILES={len(changed)} TOTAL_FILES={len(local_files)} "
         f"DELETED_FILES={len(to_delete)} DELTA_KB={delta_kb:.1f} ELAPSED_S={elapsed:.2f}"
     )
-    return len(changed), elapsed
+    return len(changed), len(to_delete), elapsed
 
 
 def _repack_remote_web_tar(
@@ -314,21 +362,44 @@ def _repack_remote_web_tar(
     remote_web_dir: str,
     remote_web_tar: str,
     force: bool = True,
+    dirty_marker: str | None = None,
 ) -> tuple[bool, float]:
     t0 = time.monotonic()
-    q_dir = shlex.quote(remote_web_dir)
-    q_tar = shlex.quote(remote_web_tar)
-    q_parent = shlex.quote(str(Path(remote_web_tar).parent.as_posix()))
-    guard = "" if force else f"if [ -s {q_tar} ]; then echo SKIPPED; exit 0; fi; "
-    remote_cmd = (
-        f"{guard}mkdir -p {q_parent} && "
-        f"if command -v pigz >/dev/null 2>&1; then "
-        f"  tar -C {q_dir} -cf - . | pigz -n -1 > {q_tar}; "
-        f"else "
-        f"  tar -C {q_dir} -czf {q_tar} .; "
-        f"fi && ls -lh {q_tar}"
+    marker = dirty_marker if dirty_marker is not None else _web_tar_marker_path(remote_web_tar)
+    repack_script = (
+        "set -euo pipefail\n"
+        'web_dir="$1"\n'
+        'web_tar="$2"\n'
+        'marker="$3"\n'
+        'force="$4"\n'
+        'if [ "$force" != "1" ] && [ -s "$web_tar" ] && [ ! -e "$marker" ]; then\n'
+        "  echo SKIPPED\n"
+        "  exit 0\n"
+        "fi\n"
+        'mkdir -p "$(dirname "$web_tar")"\n'
+        'tmp="${web_tar}.tmp.$$"\n'
+        'trap \'rm -f -- "$tmp"\' EXIT\n'
+        "if command -v pigz >/dev/null 2>&1; then\n"
+        '  tar -C "$web_dir" -cf - . | pigz -n -1 > "$tmp"\n'
+        "else\n"
+        '  tar -C "$web_dir" -czf "$tmp" .\n'
+        "fi\n"
+        'mv -f -- "$tmp" "$web_tar"\n'
+        "trap - EXIT\n"
+        'if [ -n "$marker" ]; then rm -f -- "$marker"; fi\n'
+        'ls -lh "$web_tar"\n'
     )
-    res = subprocess.run([*ssh_base, remote_cmd], capture_output=True, text=True, check=True)
+    remote_cmd = (
+        f"bash -s -- {_shell_path(remote_web_dir)} {_shell_path(remote_web_tar)} "
+        f"{_shell_path(marker)} {1 if force else 0}"
+    )
+    res = subprocess.run(
+        [*ssh_base, remote_cmd],
+        input=repack_script,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     repacked = "SKIPPED" not in (res.stdout or "")
     return repacked, time.monotonic() - t0
 
@@ -375,7 +446,8 @@ def main() -> int:
 
     if args.web_dist:
         web_files = _collect_dir_files(args.web_dist.resolve())
-        changed, _ = _sync_tree(
+        web_marker = _web_tar_marker_path(args.remote_web_tar) if args.remote_web_tar else None
+        changed, deleted_web, _ = _sync_tree(
             ssh_base,
             web_files,
             args.remote_web_dir,
@@ -385,13 +457,15 @@ def main() -> int:
             mode_fn=lambda _r: 0o644,
             skip_repo_dirs=False,
             label="web",
+            dirty_marker=web_marker,
         )
         if args.remote_web_tar:
             repacked, dt = _repack_remote_web_tar(
                 ssh_base,
                 args.remote_web_dir,
                 args.remote_web_tar,
-                force=changed > 0,
+                force=(changed > 0 or deleted_web > 0),
+                dirty_marker=web_marker,
             )
             status = "REPACKED" if repacked else "UP_TO_DATE"
             print(f"WEB_TAR_STATUS={status} WEB_TAR_REPACK_S={dt:.2f} PATH={args.remote_web_tar}")

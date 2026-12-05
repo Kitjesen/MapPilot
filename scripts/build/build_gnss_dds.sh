@@ -33,7 +33,7 @@ mkdir -p "${BUILD_DIR}"
       cargo test "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_gnss_dds
   fi
 
-  if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
     CARGO_TARGET_DIR="${TARGET_DIR}" \
       cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_gnss_dds --bin lingtu_gnss_dds
   fi

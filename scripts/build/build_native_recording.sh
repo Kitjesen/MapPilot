@@ -30,14 +30,16 @@ esac
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/build/cargo-target}"
 mkdir -p "$BUILD_DIR"
-if [[ "${LINGTU_SKIP_CARGO_BUILD:-0}" != "1" ]]; then
-  if [[ -z "$EXT" ]]; then
+if [[ -z "$EXT" ]]; then
+  if ! lingtu_cargo_can_skip "$TARGET_DIR" "$PROFILE_DIR"; then
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$TARGET_DIR" \
         cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_recording_cli --bin lingtu_recorder
     )
-  else
+  fi
+else
+  if ! lingtu_cargo_can_skip "$TARGET_DIR" "$PROFILE_DIR" 1; then
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$TARGET_DIR" \

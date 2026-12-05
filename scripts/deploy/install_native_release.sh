@@ -98,7 +98,7 @@ verify_release_checksums() {
   local jobs="${LINGTU_HASH_JOBS:-$(nproc 2>/dev/null || echo 4)}"
   (
     cd "${root_dir}"
-    python3 - "${jobs}" config/native-release-sha256.txt <<'PY'
+    "${PYTHON_BIN}" - "${jobs}" config/native-release-sha256.txt <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from pathlib import Path
@@ -108,11 +108,14 @@ jobs = max(1, int(sys.argv[1]))
 manifest = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
 entries = []
 for raw in manifest:
-    line = raw.strip()
-    if not line:
+    if not raw.strip():
         continue
-    digest, rel = line.split(maxsplit=1)
-    entries.append((digest.lower(), rel.lstrip("*")))
+    if len(raw) > 66 and raw[64] == " " and raw[65] in (" ", "*"):
+        digest, rel = raw[:64].lower(), raw[66:]
+    else:
+        digest, rel = raw.strip().split(maxsplit=1)
+        digest, rel = digest.lower(), rel.lstrip("*")
+    entries.append((digest, rel))
 
 # Deduplicate hardlinked paths by (st_dev, st_ino) so multi-call/legacy aliases
 # hash each underlying inode once while still verifying every manifest line.

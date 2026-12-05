@@ -12,8 +12,6 @@ STAGE_PARENT="${2:?usage: fast_robot_release.sh <vMAJOR.MINOR.PATCH[-suffix]> <s
 TIMING_FILE="${LINGTU_TIMING_FILE:-}"
 FORCE_CPP="${LINGTU_FORCE_CPP_REBUILD:-0}"
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${WORK}/build/cargo-target}"
-export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
 export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
 export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
 export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
@@ -108,6 +106,9 @@ run_stage "rust_workspace_unified" \
   cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" \
     "${RUST_PKGS[@]}" --lib "${RUST_BINS[@]}"
 
+export LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR}"
+export LINGTU_PREBUILT_CARGO_PROFILE="release"
+
 stage_all_rust() {
   LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_nav_endpoint.sh
   LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_mapd.sh
@@ -117,6 +118,10 @@ stage_all_rust() {
   LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_gnss_dds.sh
   LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_native_recording.sh
   LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_python_kernels.sh
+  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+    mkdir -p build/camera_video
+    install -m 0755 "${CARGO_TARGET_DIR}/release/lingtu_whep" build/camera_video/lingtu_whep
+  fi
 }
 run_stage "stage_rust_wrappers" stage_all_rust
 
@@ -152,8 +157,7 @@ queue_cpp_if_dirty "cpp_camera_dds" \
 
 if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
   if needs_cpp_build "build/camera_video/lingtu_camera_webrtc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_video_enc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_whep" "src/kernels/media/whep_server" "src/message/generated"; then
+      || needs_cpp_build "build/camera_video/lingtu_video_enc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated"; then
     DIRTY_CPP_NAMES+=("cpp_camera_video")
     DIRTY_CPP_SCRIPTS+=("scripts/build/build_camera_video.sh")
   else
@@ -170,37 +174,58 @@ elif [[ "${LINGTU_CAMERA_DRIVER}" == "orbbec_native" ]]; then
   queue_cpp_if_dirty "cpp_orbbec_native" \
     "build/orbbec_native/orbbec_capture" \
     "scripts/build/build_orbbec_native.sh" \
-    "src/drivers/real/camera"
+    "src/drivers/real/camera" "${LINGTU_ORBBEC_SDK_ROOT:-build/deps/orbbec-sdk}"
 fi
 
-# Build independent dirty C++ targets concurrently to saturate multi-core ARM64 hosts.
+# Build independent dirty C++ targets concurrently while strictly respecting LINGTU_BUILD_JOBS.
 n_dirty_cpp="${#DIRTY_CPP_NAMES[@]}"
-if [[ "${n_dirty_cpp}" -eq 1 ]]; then
-  run_stage "${DIRTY_CPP_NAMES[0]}" env LINGTU_SKIP_CARGO_BUILD=1 bash "${DIRTY_CPP_SCRIPTS[0]}"
+jobs_budget="${LINGTU_BUILD_JOBS:-1}"
+[[ "${jobs_budget}" =~ ^[0-9]+$ ]] && [[ "${jobs_budget}" -ge 1 ]] || jobs_budget=1
+
+if [[ "${n_dirty_cpp}" -eq 1 || "${jobs_budget}" -le 1 ]]; then
+  for i in "${!DIRTY_CPP_NAMES[@]}"; do
+    run_stage "${DIRTY_CPP_NAMES[$i]}" \
+      env LINGTU_SKIP_CARGO_BUILD=1 \
+      LINGTU_BUILD_JOBS="${jobs_budget}" \
+      CMAKE_BUILD_PARALLEL_LEVEL="${jobs_budget}" \
+      bash "${DIRTY_CPP_SCRIPTS[$i]}"
+  done
 elif [[ "${n_dirty_cpp}" -gt 1 ]]; then
   cpp_t0="$(date +%s.%N)"
-  per_job=$(( (LINGTU_BUILD_JOBS + n_dirty_cpp - 1) / n_dirty_cpp ))
-  [[ "${per_job}" -lt 1 ]] && per_job=1
+  max_slots=$(( jobs_budget < n_dirty_cpp ? jobs_budget : n_dirty_cpp ))
   cpp_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/lingtu-cpp-build.XXXXXX")"
   trap 'rm -rf -- "${cpp_log_dir}"' EXIT
-  cpp_pids=()
-  for i in "${!DIRTY_CPP_NAMES[@]}"; do
-    (
-      LINGTU_SKIP_CARGO_BUILD=1 \
-      LINGTU_BUILD_JOBS="${per_job}" \
-      CMAKE_BUILD_PARALLEL_LEVEL="${per_job}" \
-        bash "${DIRTY_CPP_SCRIPTS[$i]}"
-    ) >"${cpp_log_dir}/${DIRTY_CPP_NAMES[$i]}.log" 2>&1 &
-    cpp_pids+=("$!")
-  done
   cpp_failed=0
-  for i in "${!DIRTY_CPP_NAMES[@]}"; do
-    if ! wait "${cpp_pids[$i]}"; then
-      echo "=== FAILED ${DIRTY_CPP_NAMES[$i]} ===" >&2
-      cat "${cpp_log_dir}/${DIRTY_CPP_NAMES[$i]}.log" >&2
-      cpp_failed=1
-    else
-      cat "${cpp_log_dir}/${DIRTY_CPP_NAMES[$i]}.log"
+  for (( start = 0; start < n_dirty_cpp; start += max_slots )); do
+    wave_end=$(( start + max_slots ))
+    (( wave_end > n_dirty_cpp )) && wave_end="${n_dirty_cpp}"
+    wave_len=$(( wave_end - start ))
+    base_jobs=$(( jobs_budget / wave_len ))
+    rem_jobs=$(( jobs_budget % wave_len ))
+    cpp_pids=()
+    for (( offset = 0; offset < wave_len; offset++ )); do
+      idx=$(( start + offset ))
+      slot_jobs=$(( base_jobs + (offset < rem_jobs ? 1 : 0) ))
+      (
+        LINGTU_SKIP_CARGO_BUILD=1 \
+        LINGTU_BUILD_JOBS="${slot_jobs}" \
+        CMAKE_BUILD_PARALLEL_LEVEL="${slot_jobs}" \
+          bash "${DIRTY_CPP_SCRIPTS[$idx]}"
+      ) >"${cpp_log_dir}/${DIRTY_CPP_NAMES[$idx]}.log" 2>&1 &
+      cpp_pids+=("$!")
+    done
+    for (( offset = 0; offset < wave_len; offset++ )); do
+      idx=$(( start + offset ))
+      if ! wait "${cpp_pids[$offset]}"; then
+        echo "=== FAILED ${DIRTY_CPP_NAMES[$idx]} ===" >&2
+        cat "${cpp_log_dir}/${DIRTY_CPP_NAMES[$idx]}.log" >&2
+        cpp_failed=1
+      else
+        cat "${cpp_log_dir}/${DIRTY_CPP_NAMES[$idx]}.log"
+      fi
+    done
+    if [[ "${cpp_failed}" -ne 0 ]]; then
+      break
     fi
   done
   rm -rf -- "${cpp_log_dir}"

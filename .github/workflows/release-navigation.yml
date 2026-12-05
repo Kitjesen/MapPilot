@@ -63,10 +63,15 @@ jobs:
             ~/.cargo/git/db
             build/cargo-target
             ~/.ccache
-            build/deps/orbbec-sdk
           key: native-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             native-release-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache Orbbec SDK by pinned fetch script
+        uses: actions/cache@v4
+        with:
+          path: build/deps/orbbec-sdk
+          key: orbbec-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build/fetch_orbbec_sdk.sh') }}
 
       - name: Determine release metadata
         id: version
