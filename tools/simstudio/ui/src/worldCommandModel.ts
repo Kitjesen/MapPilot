@@ -64,14 +64,14 @@ export interface WorldForgeAsset {
 }
 
 export const WORLD_FORGE_ASSETS: readonly WorldForgeAsset[] = [
-  { id: "terrain", label: "Terrain", thumbnail: "/assets/world-forge/terrain.png" },
-  { id: "road", label: "Road", thumbnail: "/assets/world-forge/road.png" },
-  { id: "warehouse", label: "Warehouse", thumbnail: "/assets/world-forge/warehouse.png" },
-  { id: "fence", label: "Fence", thumbnail: "/assets/world-forge/fence.png" },
-  { id: "pedestrian", label: "Pedestrian", thumbnail: "/assets/world-forge/pedestrian.png" },
-  { id: "thunderv4", label: "ThunderV4", thumbnail: "/assets/world-forge/thunderv4.png" },
-  { id: "sensor", label: "Sensor", thumbnail: "/assets/world-forge/sensor.png" },
-  { id: "mission", label: "Mission", thumbnail: "/assets/world-forge/mission.png" },
+  { id: "terrain", label: "Terrain", thumbnail: "/assets/world-forge/terrain.webp" },
+  { id: "road", label: "Road", thumbnail: "/assets/world-forge/road.webp" },
+  { id: "warehouse", label: "Warehouse", thumbnail: "/assets/world-forge/warehouse.webp" },
+  { id: "fence", label: "Fence", thumbnail: "/assets/world-forge/fence.webp" },
+  { id: "pedestrian", label: "Pedestrian", thumbnail: "/assets/world-forge/pedestrian.webp" },
+  { id: "thunderv4", label: "ThunderV4", thumbnail: "/assets/world-forge/thunderv4.webp" },
+  { id: "sensor", label: "Sensor", thumbnail: "/assets/world-forge/sensor.webp" },
+  { id: "mission", label: "Mission", thumbnail: "/assets/world-forge/mission.webp" },
 ];
 
 export type WorldForgeToolId = "select" | "terrain" | "objects" | "agents" | "layers";
