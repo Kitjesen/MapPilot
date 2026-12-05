@@ -15,7 +15,7 @@ from scipy.spatial import Delaunay
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-ASSETS = ROOT / "web/public/assets/robots/go2"
+ASSETS = ROOT / "tools/assets/robots/go2"
 MESHES = ASSETS / "meshes/mid360_ground_mount"
 CAD = HERE / "cad"
 

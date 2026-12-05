@@ -592,7 +592,13 @@ impl LtlioFrontend {
         self.last_insert_q = Some(state.q_wxyz);
     }
 
-    fn observe_ground_zupt(&mut self, scan_start_s: f64, scan_end_s: f64, state: &mut LtSlamEskfState) -> bool {
+    fn observe_ground_zupt(
+        &mut self,
+        scan_start_s: f64,
+        scan_end_s: f64,
+        state_t: f64,
+        state: &mut LtSlamEskfState,
+    ) -> bool {
         if !self.cfg.zupt_enabled || state.in_elevator != 0 {
             self.static_frame_count = 0;
             self.static_start_s = None;
@@ -624,9 +630,11 @@ impl LtlioFrontend {
         } else {
             self.cfg.zupt_max_gyro_rad_s
         };
-        let vel_ok = norm3(state.v) <= (3.0 * self.cfg.zupt_vel_sigma_mps).max(0.05);
+        // Allow ZUPT to arrest residual velocity drift up to 0.25 m/s once the 200 Hz IMU
+        // window and consecutive scan displacements independently prove the body is stationary.
+        let vel_ok = norm3(state.v) <= (3.0 * self.cfg.zupt_vel_sigma_mps).max(0.25);
         let disp_limit = (self.cfg.zupt_vel_sigma_mps * dt_scan).max(self.cfg.zupt_max_disp_m);
-        let ang_limit = gyro_thresh.min(0.01) * dt_scan;
+        let ang_limit = (gyro_thresh * dt_scan).max(0.005);
 
         let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
         let imu_quiet = !window.is_empty()
@@ -653,7 +661,7 @@ impl LtlioFrontend {
                 let var = self.cfg.zupt_vel_sigma_mps * self.cfg.zupt_vel_sigma_mps;
                 let r_cov = [var, 0.0, 0.0, 0.0, var, 0.0, 0.0, 0.0, var];
                 if joseph_update(state, 3, &h, &r_vec, &r_cov).is_ok() {
-                    let _ = self.imu.set_state_at_t(scan_end_s, *state, false);
+                    let _ = self.imu.set_state_at_t(state_t, *state, false);
                     return true;
                 }
             }
@@ -796,22 +804,31 @@ impl LtlioFrontend {
         }
 
         // Downsample selected points into mapping and estimation subsets.
-        let mut mapping_pts = vec![LtSlamPoint::default(); selected.len()];
+        let scale_aware = self.cfg.scale_aware_sampling_enabled;
+        let mut mapping_buffer = if scale_aware {
+            vec![LtSlamPoint::default(); selected.len()]
+        } else {
+            Vec::new()
+        };
         let mut est_pts = vec![LtSlamPoint::default(); selected.len()];
-        let (sampling_leaf_size_m, sampling_scale_m) = if self.cfg.scale_aware_sampling_enabled {
+        let (mapping_pts, sampling_leaf_size_m, sampling_scale_m) = if scale_aware {
             let stats = self
                 .scale_voxelizer
                 .process_points(
                     &selected,
                     scan_end_s,
                     self.cfg.blind_m,
-                    &mut mapping_pts,
+                    &mut mapping_buffer,
                     &mut est_pts,
                 )
                 .map_err(|e| format!("scale_voxel_failed: {e}"))?;
-            mapping_pts.truncate(stats.mapping_count);
+            mapping_buffer.truncate(stats.mapping_count);
             est_pts.truncate(stats.estimation_count);
-            (stats.leaf_size, stats.scale_indicator)
+            (
+                mapping_buffer.as_slice(),
+                stats.leaf_size,
+                stats.scale_indicator,
+            )
         } else {
             let leaf = if self.cfg.scan_resolution > 0.0 {
                 self.cfg.scan_resolution
@@ -822,13 +839,11 @@ impl LtlioFrontend {
                 voxel_centroid_filter(&selected, leaf, self.cfg.blind_m, &mut est_pts)
                     .map_err(|e| format!("voxel_filter_failed: {e}"))?;
             est_pts.truncate(n_filtered);
-            mapping_pts.clear();
-            mapping_pts.extend_from_slice(&est_pts);
             if self.cfg.scan_resolution <= 0.0 {
                 self.adaptive_voxel_size =
                     adaptive_voxel_step(self.adaptive_voxel_size, n_filtered, &self.cfg.adaptive_voxel);
             }
-            (leaf, 0.0)
+            (est_pts.as_slice(), leaf, 0.0)
         };
 
         let mut diag = LtlioLidarUpdateDiagnostics {
@@ -852,7 +867,7 @@ impl LtlioFrontend {
         let mut effective_ratio = 0.0_f64;
 
         if !self.map_ready {
-            self.insert_into_map(&mapping_pts, &prior);
+            self.insert_into_map(mapping_pts, &prior);
             self.init_frames_accumulated += 1;
             let min_map_pts = (self.cfg.knn.max(4) as usize).max(10);
             if self.init_frames_accumulated >= self.cfg.init_lidar_accum_frames.max(1)
@@ -1105,14 +1120,17 @@ impl LtlioFrontend {
                 diag.posterior_covariance_positive_diagonal = pos_d;
 
                 let _ = self.imu.set_state_at_t(state_t, final_state, false);
-                let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, &mut final_state);
+                let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, state_t, &mut final_state);
 
                 if exit_from_elevator {
                     self.last_insert_pos = None;
                     self.last_insert_q = None;
-                    self.insert_into_map(&mapping_pts, &final_state);
-                } else if final_state.in_elevator == 0 && self.should_insert_map(&final_state) {
-                    self.insert_into_map(&mapping_pts, &final_state);
+                    self.insert_into_map(mapping_pts, &final_state);
+                } else if final_state.in_elevator == 0
+                    && !(localizability.detected != 0 && !converged)
+                    && self.should_insert_map(&final_state)
+                {
+                    self.insert_into_map(mapping_pts, &final_state);
                 }
             }
         }

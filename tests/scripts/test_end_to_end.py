@@ -230,46 +230,6 @@ except Exception as e:
 print()
 
 # ============================================================================
-# Test 7: Topological memory
-# ============================================================================
-print("Test 7: Topological memory...")
-try:
-    from memory.spatial.topological import TopologicalMemory
-
-    memory = TopologicalMemory()
-
-    # Add positions
-    positions = [
-        (0.0, 0.0, 0.0, ["chair", "table"]),
-        (2.0, 0.0, 0.0, ["door", "window"]),
-        (4.0, 0.0, 0.0, ["sofa", "tv"]),
-    ]
-
-    for x, y, z, labels in positions:
-        pos = np.array([x, y, z])
-        memory.add_position(pos, visible_labels=labels)
-
-    print(f"  Added {len(memory.nodes)} topological node(s)")
-
-    # Test query
-    results = memory.query_by_text("chair")
-    print(f"  Query 'chair': found {len(results)} node(s)")
-
-    # Test backtrack
-    backtrack = memory.get_backtrack_position(1)
-    if backtrack is not None:
-        print(f"  Backtrack position: ({backtrack[0]:.1f}, {backtrack[1]:.1f})")
-
-    print("[OK] Topological memory test passed")
-except Exception as e:
-    print(f"[FAIL] Topological memory test failed: {e}")
-    import traceback
-
-    traceback.print_exc()
-
-print()
-
-# ============================================================================
 # Summary
 # ============================================================================
 print("=" * 80)
@@ -282,7 +242,6 @@ print("[OK] Scene graph construction working")
 print("[OK] Goal resolution logic working")
 print("[OK] Action executor working")
 print("[OK] Task decomposer working")
-print("[OK] Topological memory working")
 print()
 print("[NOTE] The following were NOT tested:")
 print("   - YOLO-World detector (requires model file)")

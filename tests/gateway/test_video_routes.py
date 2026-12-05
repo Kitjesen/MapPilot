@@ -21,7 +21,6 @@ def client_for(monkeypatch, handler, *, native="", ice=None, status_file="", cam
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs))
     app = FastAPI()
     gateway = SimpleNamespace(
-        _go2rtc_upstream="http://127.0.0.1:1984",
         _webrtc_upstream=native,
         _webrtc_ice_servers=ice or [],
         _webrtc_rotation=180,
@@ -32,25 +31,20 @@ def client_for(monkeypatch, handler, *, native="", ice=None, status_file="", cam
     return TestClient(app)
 
 
-def test_existing_go2rtc_stream_and_query_are_preserved(monkeypatch):
-    calls = []
+def test_unconfigured_native_endpoint_reports_unavailable(monkeypatch):
+    def fail_upstream(request):
+        raise AssertionError("unconfigured WHEP should not call upstream")
 
-    def upstream(request):
-        calls.append(request)
-        if request.url.path == "/api/streams":
-            return httpx.Response(200, json={"cam": {}})
-        assert request.url.path == "/api/webrtc"
-        assert dict(request.url.params) == {"src": "cam&other=1"}
-        assert request.content == b"offer"
-        return httpx.Response(200, text="answer", headers={"Content-Type": "application/sdp"})
-
-    client = client_for(monkeypatch, upstream)
-    assert client.get("/api/v1/webrtc/go2rtc/status").json()["streams"] == ["cam"]
+    client = client_for(monkeypatch, fail_upstream)
+    assert client.get("/api/v1/webrtc/go2rtc/status").status_code == 404
     status = client.get("/api/v1/webrtc/status").json()
-    assert status["available"] and status["backend"] == "go2rtc"
-    answer = client.post("/api/v1/webrtc/whep", params={"src": "cam&other=1"}, content="offer")
-    assert answer.status_code == 200 and answer.text == "answer"
-    assert len(calls) == 3
+    assert status["available"] is False
+    assert status["backend"] == "native"
+    assert status["reason"] == "webrtc_not_configured"
+    assert status["whep_available"] is False
+    answer = client.post("/api/v1/webrtc/whep", content="offer")
+    assert answer.status_code == 503
+    assert answer.json()["error"] == "media_unconfigured"
 
 
 def test_native_status_and_resource_deletion(monkeypatch):
@@ -230,37 +224,6 @@ def test_diagnostics_separates_camera_frames_pipeline_and_whep_failure(monkeypat
     assert "password" not in response.text
 
 
-def test_diagnostics_keeps_unobserved_native_pipeline_unknown_for_go2rtc(monkeypatch):
-    client = client_for(monkeypatch, lambda request: httpx.Response(200, json={"cam": {}}))
-    status = client.get("/api/v1/camera/diagnostics").json()
-    assert status["camera"]["status"] == "not_loaded"
-    assert status["camera"]["frames_fresh"] is None
-    assert status["video"]["pipeline_ready"] is None
-    assert status["video"]["reason"] == "camera_source_not_ready"
-    assert status["whep"]["available"] is True
-    assert status["ready_for_receiver"] is None
-
-
-def test_diagnostics_reports_active_go2rtc_producer_as_ready(monkeypatch):
-    payload = {
-        "cam": {
-            "producers": [
-                {"bytes_recv": 204800, "receivers": [{"packets": 420}]},
-            ]
-        }
-    }
-    client = client_for(monkeypatch, lambda request: httpx.Response(200, json=payload))
-    status = client.get("/api/v1/camera/diagnostics").json()
-    assert status["camera"]["status"] == "not_loaded"
-    assert status["video"]["source"] == "go2rtc_streams"
-    assert status["video"]["status"] == "running"
-    assert status["video"]["pipeline_ready"] is True
-    assert status["video"]["reason"] is None
-    assert status["whep"]["available"] is True
-    assert status["ready_for_receiver"] is True
-    assert status["errors"] == []
-
-
 def test_gateway_and_perception_rotation_respect_pre_rotated_flag(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from lingtu.assembly.host.stacks import perception as perception_stack
@@ -284,7 +247,6 @@ def test_gateway_and_perception_rotation_respect_pre_rotated_flag(monkeypatch):
 
     monkeypatch.setattr(perception_stack, "stack_module", lambda *_a, **_kw: FakeModule)
     monkeypatch.setattr(perception_stack, "optional_stack_module", lambda *_a, **_kw: None)
-    monkeypatch.setattr(perception_stack, "optional_fallback_module", lambda *_a, **_kw: None)
 
     robot = RobotConfig(camera=CameraConfig(rotate=180))
     bp_explicit = perception_stack.perception(

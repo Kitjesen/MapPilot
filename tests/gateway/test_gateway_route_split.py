@@ -4,10 +4,8 @@ import asyncio
 import io
 import json
 import os
-import shutil
 import tarfile
 import threading
-import uuid
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,7 +73,7 @@ def test_map_routes_register_expected_paths():
     assert "/api/v1/maps/{name}/voxels/edits" in paths
     assert "/api/v1/map/points" in paths
     assert "/api/v1/map_cloud/reset" in paths
-    assert "/map/viewer" in paths
+    assert "/map/viewer" not in paths
     assert "/robot/meshes/{filename}" not in paths
     assert "/api/v1/map/restore_predufo" not in paths
     assert "/api/v1/map/activate" not in paths
@@ -210,62 +208,6 @@ def test_save_map_fails_closed_when_slam_profile_is_unavailable(monkeypatch):
     assert payload["reason_code"] == "slam_profile_unavailable"
 
 
-@pytest.mark.parametrize(
-    ("map_name", "expected_location"),
-    [
-        ("", "/?tab=map"),
-        ("903-room.v6", "/?tab=map&map=903-room.v6"),
-    ],
-)
-def test_map_viewer_redirects_to_product_map_without_gateway_snapshot(map_name, expected_location):
-    from fastapi import FastAPI
-    from fastapi.responses import RedirectResponse
-
-    from gateway.maps.routes import register_map_routes
-
-    class MapClient:
-        def service(self, *_args, **_kwargs):
-            raise AssertionError("viewer redirect must not query or activate a map")
-
-    class Gateway:
-        _map_client = MapClient()
-
-        def _generate_viewer_live(self):
-            raise AssertionError("map viewer route must not snapshot live map")
-
-        def _generate_viewer_from_pcd(self, map):
-            raise AssertionError("map viewer route must not parse saved PCD")
-
-    app = FastAPI()
-    register_map_routes(app, Gateway())
-
-    route = next(route for route in app.routes if route.path == "/map/viewer")
-    response = asyncio.run(route.endpoint(map=map_name))
-
-    assert isinstance(response, RedirectResponse)
-    assert response.status_code == 307
-    assert response.headers["location"] == expected_location
-
-
-def test_map_viewer_rejects_invalid_map_without_calling_map_service():
-    from fastapi import FastAPI
-
-    from gateway.maps.routes import register_map_routes
-
-    class MapClient:
-        def service(self, *_args, **_kwargs):
-            raise AssertionError("viewer redirect must not query or activate a map")
-
-    app = FastAPI()
-    register_map_routes(app, SimpleNamespace(_map_client=MapClient()))
-
-    route = next(route for route in app.routes if route.path == "/map/viewer")
-    with pytest.raises(fastapi.HTTPException) as exc_info:
-        asyncio.run(route.endpoint(map="../yard"))
-
-    assert exc_info.value.status_code == 400
-
-
 def test_map_voxel_overlay_route_reads_saved_edits(monkeypatch, tmp_path):
     from fastapi import FastAPI
 
@@ -356,7 +298,6 @@ def domain_route_app():
         ("/api/v1/maps/environment/layers", "gateway.maps.routes"),
         ("/api/v1/locations", "gateway.maps.locations"),
         ("/api/v1/locations/{name}", "gateway.maps.locations"),
-        ("/api/v1/places", "gateway.maps.places"),
         ("/api/v1/runtime/dataflow", "gateway.routes.diagnostics"),
         ("/api/v1/runtime/dataflow/topic", "gateway.routes.diagnostics"),
         ("/api/v1/runtime/dataflow/subscribe", "gateway.routes.diagnostics"),
@@ -426,78 +367,6 @@ def test_camera_snapshot_returns_cached_gateway_jpeg(monkeypatch):
     assert response.status_code == 200
     assert response.media_type == "image/jpeg"
     assert response.body == b"\xff\xd8\xffcamera"
-
-
-def test_camera_snapshot_falls_back_to_go2rtc_frame(monkeypatch):
-    from fastapi import FastAPI
-
-    from gateway.routes.camera import register_camera_routes
-
-    class Response:
-        status_code = 200
-        headers = {"Content-Type": "image/jpeg"}
-        content = b"\xff\xd8\xffgo2rtc"
-
-    calls = []
-    monkeypatch.setattr("gateway.routes.camera.httpx.get", lambda url, **kwargs: calls.append((url, kwargs)) or Response())
-    monkeypatch.setattr("gateway.routes.camera._registered_snapshot_adapter_jpeg", lambda: None)
-    app = FastAPI()
-    camera = SimpleNamespace(health=lambda: {
-        "ports_out": {
-            "color_image": {"msg_count": 1, "stale_ms": 0, "rate_hz": 30},
-            "depth_image": {"msg_count": 1, "stale_ms": 0, "rate_hz": 30},
-        },
-        "backend": "orbbec_native",
-    })
-    gw = SimpleNamespace(_go2rtc_upstream="http://127.0.0.1:1984", _all_modules={}, _camera_status_probe=camera)
-    register_camera_routes(app, gw)
-
-    route = next(route for route in app.routes if route.path == "/api/v1/camera/snapshot")
-    response = asyncio.run(route.endpoint())
-
-    assert response.status_code == 200
-    assert response.body == b"\xff\xd8\xffgo2rtc"
-    assert calls and calls[0][0].endswith("/api/frame.jpeg?src=cam")
-    assert calls[0][1]["timeout"] == 2.0
-
-
-# go2rtc fallback in /api/v1/camera/snapshot runs off the asyncio event loop.
-def test_snapshot_offloads_go2rtc_http(monkeypatch):
-    from fastapi import FastAPI
-
-    from gateway.routes.camera import register_camera_routes
-
-    started = threading.Event()
-    release = threading.Event()
-
-    class _Resp:
-        status_code = 200
-        headers = {"Content-Type": "image/jpeg"}
-        content = b"\xff\xd8\xffoffloaded"
-
-    def slow_get(url, **kwargs):
-        started.set()
-        assert release.wait(2.0)
-        return _Resp()
-
-    monkeypatch.setattr("gateway.routes.camera.httpx.get", slow_get)
-    app = FastAPI()
-    gw = SimpleNamespace(_go2rtc_upstream="http://127.0.0.1:1984", _all_modules={})
-    register_camera_routes(app, gw)
-    route = next(route for route in app.routes if route.path == "/api/v1/camera/snapshot")
-
-    async def run():
-        task = asyncio.create_task(route.endpoint())
-        while not started.is_set():
-            await asyncio.sleep(0.005)
-        # Event loop stays responsive while slow_get blocks in worker thread.
-        await asyncio.sleep(0)
-        release.set()
-        return await task
-
-    response = asyncio.run(run())
-    assert response.status_code == 200
-    assert response.body == b"\xff\xd8\xffoffloaded"
 
 
 def test_camera_snapshot_uses_camera_relay_one_shot_encoder(monkeypatch):
@@ -653,7 +522,7 @@ def test_navigation_routes_own_commands_and_queries_once():
     assert all(route.endpoint.__module__ == "gateway.navigation.routes" for route in app.routes if route.path in paths)
 
 
-def test_diagnostic_routes_export_tarball(monkeypatch):
+def test_diagnostic_routes_export_tarball(monkeypatch, tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -661,72 +530,69 @@ def test_diagnostic_routes_export_tarball(monkeypatch):
     from gateway.routes import diagnostics
     from gateway.routes.diagnostics import register_diagnostic_routes
 
-    temp_root = Path.cwd() / ".tmp" / "test_gateway_route_split" / uuid.uuid4().hex
-    temp_root.mkdir(parents=True, exist_ok=False)
+    temp_root = tmp_path / "diag_export"
+    temp_root.mkdir()
     monkeypatch.setattr(diagnostics.tempfile, "gettempdir", lambda: str(temp_root))
 
     class HealthyModule:
         def health(self):
             return {"ok": True}
 
-    try:
-        gateway = GatewayModule()
-        gateway._all_modules = {"healthy": HealthyModule()}
-        app = FastAPI()
-        register_diagnostic_routes(app, gateway)
+    gateway = GatewayModule()
+    gateway._all_modules = {"healthy": HealthyModule()}
+    app = FastAPI()
+    register_diagnostic_routes(app, gateway)
 
-        response = TestClient(app).get("/api/v1/diagnostic_pack")
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/gzip")
+    response = TestClient(app).get("/api/v1/diagnostic_pack")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/gzip")
 
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
-            names = set(tar.getnames())
-            assert "diag/modules.json" in names
-            assert "diag/health.json" in names
-            assert "diag/app_web_snapshots.json" in names
-            assert "diag/app_web/readiness.json" in names
-            assert "diag/app_web/state.json" in names
-            assert "diag/app_web/bootstrap.json" in names
-            assert "diag/app_web/capabilities.json" in names
-            assert "diag/app_web/traffic.json" in names
-            assert "diag/app_web/media.json" in names
-            assert "diag/app_web/session.json" in names
-            assert "diag/app_web/maps.json" in names
-            assert "diag/app_web/commands.json" in names
-            assert "diag/app_web/routecheck.json" in names
-            assert "diag/app_web/real_runtime_evidence.json" in names
-            assert "diag/app_web/frame_contract.json" in names
-            assert "diag/app_web/runtime_contract.json" in names
-            assert "diag/runtime_contract.json" in names
-            modules_file = tar.extractfile("diag/modules.json")
-            assert modules_file is not None
-            modules = json.loads(modules_file.read().decode("utf-8"))
-            assert modules["healthy"] == {"ok": True}
-            readiness_file = tar.extractfile("diag/app_web/readiness.json")
-            assert readiness_file is not None
-            readiness = json.loads(readiness_file.read().decode("utf-8"))
-            assert readiness["ok"] is True
-            assert readiness["data"]["schema_version"] == 1
-            assert readiness["data"]["status"] in {"ready", "degraded", "not_started"}
-            runtime_contract_file = tar.extractfile("diag/runtime_contract.json")
-            assert runtime_contract_file is not None
-            runtime_contract = json.loads(runtime_contract_file.read().decode("utf-8"))
-            assert runtime_contract["manifest"]["schema_version"] == ("lingtu.runtime_interface.v1")
-            assert runtime_contract["manifest"]["frame_links"]["map_to_odom"] == {
-                "parent": "map",
-                "child": "odom",
-                "required": True,
-            }
-            frame_contract_file = tar.extractfile("diag/app_web/frame_contract.json")
-            assert frame_contract_file is not None
-            frame_contract = json.loads(frame_contract_file.read().decode("utf-8"))
-            assert "runtime_boundary" in frame_contract["data"]
-        assert list(temp_root.glob("diag_*.tar.gz")) == []
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
+        names = set(tar.getnames())
+        assert "diag/modules.json" in names
+        assert "diag/health.json" in names
+        assert "diag/app_web_snapshots.json" in names
+        assert "diag/app_web/readiness.json" in names
+        assert "diag/app_web/state.json" in names
+        assert "diag/app_web/bootstrap.json" in names
+        assert "diag/app_web/capabilities.json" in names
+        assert "diag/app_web/traffic.json" in names
+        assert "diag/app_web/media.json" in names
+        assert "diag/app_web/session.json" in names
+        assert "diag/app_web/maps.json" in names
+        assert "diag/app_web/commands.json" in names
+        assert "diag/app_web/routecheck.json" in names
+        assert "diag/app_web/real_runtime_evidence.json" in names
+        assert "diag/app_web/frame_contract.json" in names
+        assert "diag/app_web/runtime_contract.json" in names
+        assert "diag/runtime_contract.json" in names
+        modules_file = tar.extractfile("diag/modules.json")
+        assert modules_file is not None
+        modules = json.loads(modules_file.read().decode("utf-8"))
+        assert modules["healthy"] == {"ok": True}
+        readiness_file = tar.extractfile("diag/app_web/readiness.json")
+        assert readiness_file is not None
+        readiness = json.loads(readiness_file.read().decode("utf-8"))
+        assert readiness["ok"] is True
+        assert readiness["data"]["schema_version"] == 1
+        assert readiness["data"]["status"] in {"ready", "degraded", "not_started"}
+        runtime_contract_file = tar.extractfile("diag/runtime_contract.json")
+        assert runtime_contract_file is not None
+        runtime_contract = json.loads(runtime_contract_file.read().decode("utf-8"))
+        assert runtime_contract["manifest"]["schema_version"] == ("lingtu.runtime_interface.v1")
+        assert runtime_contract["manifest"]["frame_links"]["map_to_odom"] == {
+            "parent": "map",
+            "child": "odom",
+            "required": True,
+        }
+        frame_contract_file = tar.extractfile("diag/app_web/frame_contract.json")
+        assert frame_contract_file is not None
+        frame_contract = json.loads(frame_contract_file.read().decode("utf-8"))
+        assert "runtime_boundary" in frame_contract["data"]
+    assert list(temp_root.glob("diag_*.tar.gz")) == []
 
 
-def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch):
+def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch, tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -734,29 +600,26 @@ def test_diagnostic_pack_tolerates_missing_module_inventory(monkeypatch):
     from gateway.routes import diagnostics
     from gateway.routes.diagnostics import register_diagnostic_routes
 
-    temp_root = Path.cwd() / ".tmp" / "test_gateway_route_split" / uuid.uuid4().hex
-    temp_root.mkdir(parents=True, exist_ok=False)
+    temp_root = tmp_path / "diag_missing_inventory"
+    temp_root.mkdir()
     monkeypatch.setattr(diagnostics.tempfile, "gettempdir", lambda: str(temp_root))
 
-    try:
-        gateway = GatewayModule()
-        gateway.setup()
-        del gateway._all_modules
-        app = FastAPI()
-        register_diagnostic_routes(app, gateway)
+    gateway = GatewayModule()
+    gateway.setup()
+    del gateway._all_modules
+    app = FastAPI()
+    register_diagnostic_routes(app, gateway)
 
-        response = TestClient(app).get("/api/v1/diagnostic_pack")
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/gzip")
+    response = TestClient(app).get("/api/v1/diagnostic_pack")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/gzip")
 
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
-            modules_file = tar.extractfile("diag/modules.json")
-            assert modules_file is not None
-            modules = json.loads(modules_file.read().decode("utf-8"))
-            assert modules == {}
-        assert list(temp_root.glob("diag_*.tar.gz")) == []
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as tar:
+        modules_file = tar.extractfile("diag/modules.json")
+        assert modules_file is not None
+        modules = json.loads(modules_file.read().decode("utf-8"))
+        assert modules == {}
+    assert list(temp_root.glob("diag_*.tar.gz")) == []
 
 
 def test_diagnostic_app_web_snapshots_cover_client_startup_surfaces():
@@ -1538,7 +1401,8 @@ def test_openapi_exposes_client_response_models():
     assert "RecordingStartRequest" in schemas
     assert "RecordingOperationResponse" in schemas
     assert "RecordingStatusResponse" in schemas
-    assert "Go2RTCStatusResponse" in schemas
+    assert "Go2RTCStatusResponse" not in schemas
+    assert "WebRTCStatusResponse" in schemas
     assert "TemporalSemanticRequest" in schemas
     assert schemas["AppMediaLinks"]["properties"]["camera"]["$ref"].endswith("/CameraMediaStatus")
     assert schemas["AppMediaLinks"]["properties"]["whep"]["$ref"].endswith("/WHEPMediaStatus")
@@ -1738,7 +1602,8 @@ def test_openapi_exposes_client_response_models():
     assert _schema_ref_for(openapi, "/api/v1/recordings/status").endswith(
         "/RecordingStatusResponse"
     )
-    assert _schema_ref_for(openapi, "/api/v1/webrtc/go2rtc/status").endswith("/Go2RTCStatusResponse")
+    assert "/api/v1/webrtc/go2rtc/status" not in openapi["paths"]
+    assert _schema_ref_for(openapi, "/api/v1/webrtc/status").endswith("/WebRTCStatusResponse")
     assert _schema_ref_for(openapi, "/api/v1/map_cloud/reset", method="post").endswith("/MapLifecycleResponse")
     assert _schema_ref_for(openapi, "/api/v1/map/rename", method="post").endswith("/MapLifecycleResponse")
     assert _request_schema_ref_for(openapi, "/api/v1/map/rename").endswith("/MapRenameRequest")

@@ -5,6 +5,8 @@ NAV_RT_ROOT = REPO_ROOT / "src/kernels/nav/nav_rt"
 CARGO_TOML = NAV_RT_ROOT / "Cargo.toml"
 NAVD_BIN = NAV_RT_ROOT / "src/bin/navd.rs"
 NAVD_LIB = NAV_RT_ROOT / "src/navd.rs"
+NAVD_SCENE = NAV_RT_ROOT / "src/navd/scene.rs"
+NAVD_GATES = NAV_RT_ROOT / "src/navd/gates.rs"
 TRAV_LIB = NAV_RT_ROOT / "src/traversability.rs"
 SCAN_LOCAL = NAV_RT_ROOT / "src/scan_local.rs"
 GEOFENCE_LIB = NAV_RT_ROOT / "src/geofence.rs"
@@ -73,7 +75,7 @@ def test_navd_build_wires_input_projector_and_endpoint_loop() -> None:
 def test_linux_endpoint_build_requires_input_projector_regression_test() -> None:
     build_script = _read(ENDPOINT_BUILD_SCRIPT)
     workflow = _read(NATIVE_MOTION_WORKFLOW)
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in build_script
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in build_script
     assert (NAV_RT_ROOT / "tests/navd_e2e.rs").is_file()
     assert (NAV_RT_ROOT / "tests/traversability_e2e.rs").is_file()
     assert "bash scripts/build/build_nav_endpoint.sh" in workflow
@@ -117,7 +119,7 @@ def test_sensor_batch_delegates_projection_to_input_projector() -> None:
         sensors,
         [
             "if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest()",
-            "rt.scene.submit_cloud_transformed(",
+            "rt.scene.submit_cloud_transformed_opts(",
         ],
     )
     assert "local_map.update(" not in sensors
@@ -126,9 +128,9 @@ def test_sensor_batch_delegates_projection_to_input_projector() -> None:
 
 
 def test_sensor_ingress_keeps_dds_work_off_the_control_thread() -> None:
-    navd_lib = _read(NAVD_LIB)
+    navd_scene = _read(NAVD_SCENE)
     session = _read(ZENOH_SESSION)
-    worker = _block_after(navd_lib, "impl GlobalPlanWorker", "impl Drop for GlobalPlanWorker")
+    worker = _block_after(navd_scene, "impl GlobalPlanWorker", "impl Drop for GlobalPlanWorker")
 
     assert "VecDeque" in session
     assert "thread::spawn" in worker
@@ -188,7 +190,7 @@ def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
 
 def test_zero_publish_records_synchronous_stop_evidence() -> None:
     source = _read(NAVD_BIN)
-    navd_lib = _read(NAVD_LIB)
+    navd_lib = _read(NAVD_LIB) + _read(NAVD_GATES)
     shutdown = _block_after(source, "// Motion-safe shutdown:", "fn main() -> ExitCode")
     stop_evidence = _block_after(
         source,
@@ -206,9 +208,9 @@ def test_zero_publish_records_synchronous_stop_evidence() -> None:
 
 
 def test_projector_owns_sensor_input_projection_only() -> None:
-    navd_lib = _read(NAVD_LIB)
+    navd_scene = _read(NAVD_SCENE)
     scene_block = _block_after(
-        navd_lib,
+        navd_scene,
         "pub struct ObstacleScene3D",
         "// Async 3D MLS Global Planner Worker",
     )

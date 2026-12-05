@@ -27,9 +27,7 @@ test('delayed ICE does not consume the connected first-frame window in either ca
     hasFrame: false, lastFrameAt: null, stalled: true,
   })
 
-  const feed = readFileSync(new URL('../src/components/CameraFeed.tsx', import.meta.url), 'utf8')
   const pip = readFileSync(new URL('../src/components/scene/CameraPip.tsx', import.meta.url), 'utf8')
-  assert.match(feed, /useVideoFrame\(videoRef, whepStream, whepConnected\)/)
   assert.match(pip, /useVideoFrame\(\s*cameraVideoRef,\s*whepStream,\s*visible && connected && whepConnected,/)
 })
 

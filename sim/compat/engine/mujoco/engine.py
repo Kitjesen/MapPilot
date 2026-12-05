@@ -195,10 +195,6 @@ class MuJoCoEngine(SimEngine):
         self._last_policy_update_sim_time: float = -self._control_dt
         self._sensor_tick_residual_s: float = 0.0
 
-        # Background physics thread
-        self._stop_event = threading.Event()
-        self._sim_thread: threading.Thread | None = None
-
     # 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
     # Lifecycle
     # 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -727,9 +723,6 @@ class MuJoCoEngine(SimEngine):
     def close(self) -> None:
         """Release all resources."""
         self._running = False
-        self._stop_event.set()
-        if self._sim_thread and self._sim_thread.is_alive():
-            self._sim_thread.join(timeout=2.0)
         for cam in self._cameras.values():
             cam.close()
         self._cameras.clear()
@@ -1763,67 +1756,3 @@ class MuJoCoEngine(SimEngine):
     @property
     def drive_mode(self) -> str:
         return self._drive_mode
-
-    # 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-    # Background physics thread (optional, for async stepping)
-    # 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-
-    def start_background_sim(self) -> None:
-        """Run physics stepping in a background thread (separate from rendering)."""
-        if self._sim_thread and self._sim_thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._sim_thread = threading.Thread(
-            target=self._background_sim_loop,
-            name="MuJoCoSimThread",
-            daemon=True,
-        )
-        self._sim_thread.start()
-
-    def stop_background_sim(self) -> None:
-        """Stop the background physics thread."""
-        self._stop_event.set()
-        if self._sim_thread and self._sim_thread.is_alive():
-            self._sim_thread.join(timeout=3.0)
-        self._sim_thread = None
-
-    def _background_sim_loop(self) -> None:
-        """Background physics loop: 50Hz policy + 500Hz physics.
-        # Extracted from src/drivers/sim/nova_nav_bridge.py NavBridge.spin()
-        """
-        import mujoco
-
-        last_policy = 0.0
-        print(
-            f"[MuJoCoEngine] Background sim started: "
-            f"physics={1 / self._physics_dt:.0f}Hz, "
-            f"policy={1 / self._control_dt:.0f}Hz"
-        )
-
-        while not self._stop_event.is_set():
-            t0 = time.time()
-
-            with self._lock:
-                pass  # acquire lock pattern
-
-            with self._data_lock:
-                if self._drive_mode == "kinematic":
-                    self._apply_kinematic_cmd(integrate_dt=self._physics_dt)
-                    mj_forward = getattr(mujoco, "mj_forward", None)
-                    if callable(mj_forward):
-                        mj_forward(self._model, self._data)
-                else:
-                    mujoco.mj_step(self._model, self._data)
-                self._sim_time += self._physics_dt
-
-                if self._sim_time - last_policy >= self._control_dt:
-                    self._watchdog_cmd_vel()
-                    self._step_policy()
-                    last_policy = self._sim_time
-
-            elapsed = time.time() - t0
-            sleep_t = self._physics_dt - elapsed
-            if sleep_t > 0:
-                time.sleep(sleep_t)
-
-        print("[MuJoCoEngine] Background sim stopped.")

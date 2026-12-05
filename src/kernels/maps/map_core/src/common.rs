@@ -83,22 +83,13 @@ impl std::error::Error for MapError {}
 
 pub type MapResult<T> = Result<T, MapError>;
 
-/// Fast zero-dependency multiplicative hasher for integer voxel/block/tile keys.
+/// Fast zero-dependency FxHash multiplicative hasher for integer voxel/block/tile keys.
 #[derive(Default)]
 pub struct FastKeyHasher {
     state: u64,
 }
 
 impl FastKeyHasher {
-    #[inline(always)]
-    fn mix(mut x: u64) -> u64 {
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        x ^ (x >> 33)
-    }
-
     #[inline(always)]
     fn combine(&mut self, value: u64) {
         self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -107,7 +98,17 @@ impl FastKeyHasher {
 
 impl Hasher for FastKeyHasher {
     #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.combine(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.combine(w as u64);
+            bytes = &bytes[4..];
+        }
         for &b in bytes {
             self.combine(b as u64);
         }
@@ -115,27 +116,36 @@ impl Hasher for FastKeyHasher {
 
     #[inline(always)]
     fn write_i32(&mut self, i: i32) {
-        self.combine(Self::mix(i as i64 as u64));
+        self.combine(i as u32 as u64);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.combine(i as u64);
     }
 
     #[inline(always)]
     fn write_i64(&mut self, i: i64) {
-        self.combine(Self::mix(i as u64));
+        self.combine(i as u64);
     }
 
     #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        self.combine(Self::mix(i));
+        self.combine(i);
     }
 
     #[inline(always)]
     fn write_usize(&mut self, i: usize) {
-        self.combine(Self::mix(i as u64));
+        self.combine(i as u64);
     }
 
     #[inline(always)]
     fn finish(&self) -> u64 {
-        self.state
+        // Avalanche high bits into low bucket-index bits so single-word packed keys
+        // (e.g. `(bx << 42) | (by << 21) | bz` or `(bx << 32) | by`) spread evenly
+        // across both SwissTable bucket indices and top-7 h2 tags.
+        let h = self.state ^ (self.state >> 27);
+        h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ (h >> 31)
     }
 }
 

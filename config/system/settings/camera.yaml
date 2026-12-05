@@ -32,8 +32,8 @@ camera:
     listen: http://127.0.0.1:9090
     fps: 20
     # Bitrate values are in bits per second.
-    min_bitrate: 200000
-    start_bitrate: 1500000
+    min_bitrate: 600000
+    start_bitrate: 2500000
     max_bitrate: 4000000
     max_age_ms: 250
     idle_timeout_ms: 0  # Resident WebRTC service waits for initial/restarted camera frames.

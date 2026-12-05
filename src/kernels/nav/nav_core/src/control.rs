@@ -1577,7 +1577,7 @@ pub fn clamp_direct_yaw(
     } else {
         nominal_dt_s
     };
-    if !dt.is_finite() || dt < 0.0 || dt > DIRECT_YAW_MAX_GAP_S {
+    if !dt.is_finite() || !(0.0..=DIRECT_YAW_MAX_GAP_S).contains(&dt) {
         dt = 0.0;
     }
     let step = direct_yaw_accel_rad_s2 * dt;

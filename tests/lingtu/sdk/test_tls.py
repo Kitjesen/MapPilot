@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import ssl
@@ -72,7 +73,16 @@ def tls_gateway(monkeypatch):
         ssl_certfile=str(certificates / "server.pem"), ssl_keyfile=str(certificates / "server.pem"),
         timeout_graceful_shutdown=0.1,
     ))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    def run_server() -> None:
+        # Avoid Python 3.10 Windows ProactorEventLoop TLS-abort transport leaks.
+        loop = asyncio.SelectorEventLoop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(server.serve(sockets=[listener]))
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=run_server, daemon=True)
     thread.start()
     try:
         deadline = time.monotonic() + 3

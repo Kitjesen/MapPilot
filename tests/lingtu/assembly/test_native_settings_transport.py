@@ -37,7 +37,9 @@ _NON_RUNPLAN_FIELDS = frozenset(
         "max_recoveries",
         "recovery_rotate_speed",
         "recovery_timeout_s",
+        "require_localization_health",
         "scan_local_enabled",
+        "mppi_local_enabled",  # Env/CLI-only navd toggle, not owned by settings YAML.
     }
 )
 

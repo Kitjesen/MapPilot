@@ -11,13 +11,12 @@
 //!   guide endpoint admissibility) and Z-plane linear interpolation along XY chord
 //! - Direct zero-overhead Rust `ScanGridView::cylinder_occupancy` fast path
 
-use std::ffi::c_void;
 use std::time::Instant;
 
 use crate::scan_grid::ScanGridView;
 
-const SQRT_2: f64 = 1.41421356237309504880;
-const SQRT_3: f64 = 1.73205080756887729353;
+const SQRT_2: f64 = std::f64::consts::SQRT_2;
+const SQRT_3: f64 = 1.732_050_807_568_877_2;
 const INFINITY_SCORE: f64 = (1 << 20) as f64;
 const TIE_BREAKER: f64 = 1.0 + 1.0 / 10000.0;
 const TIMEOUT_S: f64 = 0.2;
@@ -25,10 +24,6 @@ const TIMEOUT_S: f64 = 0.2;
 pub const LT_SCAN_ASTAR_SUCCESS: i32 = 0;
 pub const LT_SCAN_ASTAR_INIT_ERROR: i32 = 1;
 pub const LT_SCAN_ASTAR_SEARCH_ERROR: i32 = 2;
-
-pub type LtScanOccupancyCallback =
-    unsafe extern "C" fn(ctx: *const c_void, x: f64, y: f64, z: f64, yaw: f64) -> i32;
-pub type LtScanTimeCallback = unsafe extern "C" fn(ctx: *const c_void) -> f64;
 
 #[derive(Clone, Copy)]
 struct NeighborOffset {
@@ -324,7 +319,7 @@ impl DynAStar {
         let mut idx = [0i32; 3];
         for axis in 0..3 {
             let v = ((pt[axis] - self.center[axis]) * self.inv_step_size).round();
-            if !v.is_finite() || v < -1.0e8 || v > 1.0e8 {
+            if !v.is_finite() || !(-1.0e8..=1.0e8).contains(&v) {
                 return None;
             }
             idx[axis] = (v as i32) + self.center_index[axis];
@@ -473,12 +468,34 @@ impl DynAStar {
         grid_view: ScanGridView<'_>,
         custom_time: Option<&mut dyn FnMut() -> f64>,
     ) -> i32 {
-        self.search_fn(
+        self.search_fn_with_budget(
             step_size,
             start,
             end,
+            i32::MAX,
+            TIMEOUT_S,
             |pos, yaw| grid_view.cylinder_occupancy(pos, yaw),
             custom_time,
+        )
+    }
+
+    pub fn search_with_grid_budget(
+        &mut self,
+        step_size: f64,
+        start: [f64; 3],
+        end: [f64; 3],
+        max_expansions: i32,
+        timeout_s: f64,
+        grid_view: ScanGridView<'_>,
+    ) -> i32 {
+        self.search_fn_with_budget(
+            step_size,
+            start,
+            end,
+            max_expansions,
+            timeout_s,
+            |pos, yaw| grid_view.cylinder_occupancy(pos, yaw),
+            None,
         )
     }
 
@@ -487,6 +504,22 @@ impl DynAStar {
         step_size: f64,
         start: [f64; 3],
         end: [f64; 3],
+        occ_fn: F,
+        custom_time: Option<&mut dyn FnMut() -> f64>,
+    ) -> i32
+    where
+        F: FnMut([f64; 3], f64) -> i32,
+    {
+        self.search_fn_with_budget(step_size, start, end, i32::MAX, TIMEOUT_S, occ_fn, custom_time)
+    }
+
+    pub fn search_fn_with_budget<F>(
+        &mut self,
+        step_size: f64,
+        start: [f64; 3],
+        end: [f64; 3],
+        max_expansions: i32,
+        timeout_s: f64,
         mut occ_fn: F,
         mut custom_time: Option<&mut dyn FnMut() -> f64>,
     ) -> i32
@@ -671,14 +704,17 @@ impl DynAStar {
                 }
             }
 
+            if self.expanded_nodes >= max_expansions {
+                return LT_SCAN_ASTAR_SEARCH_ERROR;
+            }
             if let Some(tfn) = custom_time.as_deref_mut() {
                 let now = tfn();
-                if now - started_s > TIMEOUT_S {
+                if now - started_s > timeout_s {
                     return LT_SCAN_ASTAR_SEARCH_ERROR;
                 }
             } else if (self.expanded_nodes & 63) == 0 {
                 if let Some(t0) = steady_started {
-                    if t0.elapsed().as_secs_f64() > TIMEOUT_S {
+                    if t0.elapsed().as_secs_f64() > timeout_s {
                         return LT_SCAN_ASTAR_SEARCH_ERROR;
                     }
                 }

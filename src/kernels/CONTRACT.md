@@ -77,12 +77,8 @@ Each migrated kernel needs golden fixtures before replacement:
 
 ## Current Kernel Catalog
 
-The current catalog is defined in `src/kernels/catalog.py`.
+The Python-facing kernel migration catalog is defined in
+`src/kernels/catalog.py`, and the full 24-crate Rust workspace inventory is
+maintained in `Cargo.toml` and `src/kernels/FILES.md`.
 
-Materialized targets:
-
-- `path_safety`
-- `camera_lidar_calibration_optimizer`
-
-Navigation C++ kernels that already live in `src/nav/cpp/` stay there.
 Do not add placeholder target directories here for speculative rewrites.

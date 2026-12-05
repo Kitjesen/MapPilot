@@ -1,10 +1,9 @@
-"""Tests for topological, episodic, and tagged-location memory modules."""
+"""Tests for episodic and tagged-location memory modules."""
 
 import pytest
 
 from memory.modules.episodic import EpisodicMemoryModule
 from memory.modules.locations import TaggedLocationsModule
-from memory.modules.topology import TopologicalMemoryModule
 from runtime import Module, Out, autoconnect
 from runtime.msgs.geometry import Pose, PoseStamped, Vector3
 from runtime.msgs.nav import Odometry
@@ -27,75 +26,6 @@ def _collect(module, port_name):
     collected = []
     getattr(module, port_name)._add_callback(collected.append)
     return collected
-
-
-class TestTopologicalMemoryModulePorts:
-    def test_ports_detected(self):
-        mod = TopologicalMemoryModule()
-        assert "scene_graph" in mod.ports_in
-        assert "odometry" in mod.ports_in
-        assert "topo_summary" in mod.ports_out
-        assert "topo_graph" in mod.ports_out
-
-    def test_port_types(self):
-        mod = TopologicalMemoryModule()
-        assert mod.ports_in["scene_graph"].msg_type is SceneGraph
-        assert mod.ports_in["odometry"].msg_type is Odometry
-        assert mod.ports_out["topo_summary"].msg_type is str
-        assert mod.ports_out["topo_graph"].msg_type is dict
-
-    def test_layer(self):
-        assert TopologicalMemoryModule._layer == 3
-        assert TopologicalMemoryModule().layer == 3
-
-
-class TestTopologicalMemoryModuleData:
-    def test_feed_odom_sg_get_summary(self):
-        mod = TopologicalMemoryModule(new_node_distance=1.0)
-        mod.setup()
-        summaries = _collect(mod, "topo_summary")
-        graphs = _collect(mod, "topo_graph")
-        mod.odometry._deliver(_make_odom(0, 0))
-        mod.scene_graph._deliver(_make_sg(["chair", "table"]))
-        assert len(summaries) >= 1
-        assert len(graphs) >= 1
-        assert isinstance(summaries[-1], str)
-        assert isinstance(graphs[-1], dict)
-
-    def test_new_node_creates_summary(self):
-        mod = TopologicalMemoryModule(new_node_distance=1.0)
-        mod.setup()
-        summaries = _collect(mod, "topo_summary")
-        mod.odometry._deliver(_make_odom(0, 0))
-        mod.scene_graph._deliver(_make_sg(["chair"]))
-        mod.odometry._deliver(_make_odom(5, 5))
-        mod.scene_graph._deliver(_make_sg(["bed", "lamp"]))
-        assert len(summaries) >= 2
-
-    def test_graph_has_nodes(self):
-        mod = TopologicalMemoryModule(new_node_distance=1.0)
-        mod.setup()
-        graphs = _collect(mod, "topo_graph")
-        mod.odometry._deliver(_make_odom(0, 0))
-        mod.scene_graph._deliver(_make_sg(["desk"]))
-        assert len(graphs) >= 1
-        assert "nodes" in graphs[-1]
-        assert len(graphs[-1]["nodes"]) >= 1
-
-    def test_no_output_without_odom(self):
-        mod = TopologicalMemoryModule()
-        mod.setup()
-        summaries = _collect(mod, "topo_summary")
-        mod.scene_graph._deliver(_make_sg(["chair"]))
-        assert len(summaries) == 0
-
-    def test_nan_odom_rejected(self):
-        mod = TopologicalMemoryModule()
-        mod.setup()
-        summaries = _collect(mod, "topo_summary")
-        mod.odometry._deliver(Odometry(pose=Pose(position=Vector3(float("nan"), 0, 0))))
-        mod.scene_graph._deliver(_make_sg(["chair"]))
-        assert len(summaries) == 0
 
 
 class TestEpisodicMemoryModulePorts:
@@ -281,21 +211,6 @@ class TestAutoconnectPerceptionMemory:
 
         return SourceModule
 
-    def test_autoconnect_topo_memory(self):
-        SourceModule = self._make_source_module()
-        system = autoconnect(
-            SourceModule.compose(),
-            TopologicalMemoryModule.compose(new_node_distance=1.0),
-        ).build()
-        system.start()
-        src = system.get_module("SourceModule")
-        topo = system.get_module("TopologicalMemoryModule")
-        summaries = _collect(topo, "topo_summary")
-        src.odometry.publish(_make_odom(0, 0))
-        src.scene_graph.publish(_make_sg(["chair"]))
-        assert len(summaries) >= 1
-        system.stop()
-
     def test_autoconnect_episodic_memory(self):
         SourceModule = self._make_source_module()
         system = autoconnect(
@@ -309,23 +224,4 @@ class TestAutoconnectPerceptionMemory:
         src.odometry.publish(_make_odom(0, 0))
         src.scene_graph.publish(_make_sg(["desk"]))
         assert len(contexts) >= 1
-        system.stop()
-
-    def test_autoconnect_multiple_memory_modules(self):
-        SourceModule = self._make_source_module()
-        system = autoconnect(
-            SourceModule.compose(),
-            TopologicalMemoryModule.compose(new_node_distance=1.0),
-            EpisodicMemoryModule.compose(min_distance_m=0.1),
-        ).build()
-        system.start()
-        src = system.get_module("SourceModule")
-        topo = system.get_module("TopologicalMemoryModule")
-        ep = system.get_module("EpisodicMemoryModule")
-        topo_summaries = _collect(topo, "topo_summary")
-        ep_contexts = _collect(ep, "memory_context")
-        src.odometry.publish(_make_odom(3, 4))
-        src.scene_graph.publish(_make_sg(["lamp"]))
-        total = len(topo_summaries) + len(ep_contexts)
-        assert total >= 1
         system.stop()

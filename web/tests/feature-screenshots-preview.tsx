@@ -3,7 +3,6 @@ import { Paperclip, ShieldCheck, SlidersHorizontal } from 'lucide-react'
 import { ToolActivityGroup } from '../src/components/agentConversation/ToolActivity.tsx'
 import { ComputerProgressCard } from '../src/components/agentConversation/ComputerProgressCard.tsx'
 import { PlanCard } from '../src/components/agentConversation/PlanCard.tsx'
-import { DecisionInbox } from '../src/components/agentConversation/DecisionInbox.tsx'
 import type { ConversationMessage } from '../src/services/agentConversation.ts'
 import '../src/App.css'
 
@@ -61,7 +60,6 @@ export function App() {
       <Section id="attachments" title="文件与图片附件"><AttachmentPanel /></Section>
       <Section id="computer-progress" title="Computer Use 进度与权限"><ComputerProgressCard state="awaiting_permission" action="打开浏览器并读取巡检页面" detail="当前动作停在权限边界，尚未操作屏幕。" elapsedMs={4200} permissionLabel="屏幕操作与辅助功能" onRequestPermission={() => {}} /></Section>
       <Section id="plan-card" title="方案卡"><PlanCard locale="zh" text={'# 园区东区检查方案\\n\\n1. 核对地图版本\\n2. 读取导航区域\\n3. 输出检查报告'} plan={{ title: '园区东区检查方案', summary: '只读草稿，未执行任何动作。', steps: [{ title: '核对地图版本', detail: '读取当前地图元数据和内容版本。' }, { title: '读取导航区域', detail: '检查禁行区域和可通行范围。' }, { title: '输出检查报告', detail: '把证据与风险整理成可分享结果。' }] }} /></Section>
-      <Section id="decision-inbox" title="决策收件箱"><DecisionInbox decisions={[{ id: 'permission-1', title: '是否允许运行 Python 分析？', detail: '将在 Host 执行本轮读取到的观测分析，不会启动后台任务。', primary: '允许执行', secondary: '拒绝' }, { id: 'permission-2', title: '是否另存为新的地图副本？', detail: '原地图保持不变，结果会生成一张新的待检查地图。', primary: '允许另存', secondary: '先不执行' }]} /></Section>
     </div>
   </main>
 }

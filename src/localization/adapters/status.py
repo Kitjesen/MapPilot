@@ -44,6 +44,16 @@ def _port_has_subscribers(port: Out[Any]) -> bool:
     return port.callback_count > 0 or bool(port._transport_bindings)
 
 
+def _stat_signature(stat: os.stat_result) -> tuple[int, int, int]:
+    """Return `(mtime_ns, size, ino)` so same-tick rewrites or atomic renames trigger reload."""
+    mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
+    return (
+        mtime_ns,
+        int(getattr(stat, "st_size", -1)),
+        int(getattr(stat, "st_ino", 0)),
+    )
+
+
 @register(
     "localization_adapter",
     "cpp_slam_status",
@@ -107,14 +117,18 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         stale_after = (
             status_snapshot_stale_after_s
             if status_snapshot_stale_after_s is not None
-            else os.environ.get("LINGTU_SLAM_STATUS_STALE_AFTER_S", "0.5")
+            else os.environ.get("LINGTU_SLAM_STATUS_STALE_AFTER_S", "2.0")
         )
         self._status_snapshot_stale_after_s = max(0.1, float(stale_after))
         self._status_snapshot_thread: threading.Thread | None = None
         self._lidar_scan_snapshot_thread: threading.Thread | None = None
         self._status_snapshot_stop = threading.Event()
         self._status_snapshot_mtime_ns = 0
+        self._status_snapshot_sig: tuple[int, int, int] | None = None
+        self._status_snapshot_raw: bytes | None = None
+        self._status_snapshot_payload: Mapping[str, Any] | None = None
         self._cloud_snapshot_mtime_ns: dict[str, int] = {}
+        self._cloud_snapshot_sig: dict[str, tuple[int, int, int]] = {}
         self._status_snapshot_schema = ""
         self._status_snapshot_stale = True
         self._stale_status_published = False
@@ -138,27 +152,33 @@ class CppSlamStatusAdapterModule(Module, layer=1):
 
     def setup(self) -> None:
         self._status_snapshot_stop.clear()
-        self._status_snapshot_thread = threading.Thread(
-            target=self._status_snapshot_loop,
-            name="cpp_slam_status_reader",
-            daemon=True,
-        )
-        self._status_snapshot_thread.start()
-        self._lidar_scan_snapshot_thread = threading.Thread(
-            target=self._lidar_scan_snapshot_loop,
-            name="cpp_slam_lidar_scan_reader",
-            daemon=True,
-        )
-        self._lidar_scan_snapshot_thread.start()
+        if self._status_snapshot_thread is None or not self._status_snapshot_thread.is_alive():
+            self._status_snapshot_thread = threading.Thread(
+                target=self._status_snapshot_loop,
+                name="cpp_slam_status_reader",
+                daemon=True,
+            )
+            self._status_snapshot_thread.start()
+        if (
+            self._lidar_scan_snapshot_thread is None
+            or not self._lidar_scan_snapshot_thread.is_alive()
+        ):
+            self._lidar_scan_snapshot_thread = threading.Thread(
+                target=self._lidar_scan_snapshot_loop,
+                name="cpp_slam_lidar_scan_reader",
+                daemon=True,
+            )
+            self._lidar_scan_snapshot_thread.start()
 
     def stop(self) -> None:
         self._status_snapshot_stop.set()
+        current = threading.current_thread()
         thread = self._status_snapshot_thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not current and thread.is_alive():
             thread.join(timeout=1.0)
         self._status_snapshot_thread = None
         thread = self._lidar_scan_snapshot_thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not current and thread.is_alive():
             thread.join(timeout=1.0)
         self._lidar_scan_snapshot_thread = None
         super().stop()
@@ -198,36 +218,81 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "last_observation_sequence": self._last_observation_sequence,
         }
 
+    def _poll_status_snapshot(self, path: str | Path | None = None) -> bool:
+        """Poll the SLAM status JSON once, short-circuiting unchanged snapshots."""
+        status_path = self._status_snapshot_path if path is None else str(path)
+        try:
+            stat = os.stat(status_path)
+        except OSError:
+            self._publish_stale_if_needed()
+            return False
+        sig = _stat_signature(stat)
+        if sig == self._status_snapshot_sig:
+            self._publish_stale_if_needed()
+            return False
+        try:
+            with open(status_path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            self._record_decode_error("slam_status_snapshot")
+            self._publish_stale_if_needed()
+            return False
+        self._status_snapshot_sig = sig
+        self._status_snapshot_mtime_ns = sig[0]
+        if raw == self._status_snapshot_raw and self._status_snapshot_payload is not None:
+            now = time.monotonic()
+            source_stalled = (
+                not self._source_data_stale
+                and self._last_source_progress_monotonic > 0.0
+                and now - self._last_source_progress_monotonic > self._status_snapshot_stale_after_s
+            )
+            if self._status_snapshot_stale or source_stalled:
+                self._publish_status_snapshot(self._status_snapshot_payload)
+            else:
+                self._last_status_monotonic = now
+                self._stale_status_published = False
+            self._publish_stale_if_needed()
+            return False
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, Mapping):
+                schema = str(payload.get("schema_version") or "")
+                self._status_snapshot_schema = schema
+                if schema != STATUS_SNAPSHOT_SCHEMA:
+                    self._status_snapshot_raw = None
+                    self._status_snapshot_payload = None
+                    self._record_decode_error("slam_status_schema")
+                    self._publish_stale_if_needed()
+                    return False
+                self._status_snapshot_raw = raw
+                self._status_snapshot_payload = payload
+                self._publish_status_snapshot(payload)
+                self._publish_stale_if_needed()
+                return True
+        except Exception:
+            self._status_snapshot_raw = None
+            self._status_snapshot_payload = None
+            self._record_decode_error("slam_status_snapshot")
+        self._publish_stale_if_needed()
+        return False
+
     def _status_snapshot_loop(self) -> None:
-        path = Path(self._status_snapshot_path)
+        status_path = self._status_snapshot_path
         while not self._status_snapshot_stop.wait(self._status_snapshot_interval_s):
             self._poll_cloud_snapshots()
-            try:
-                stat = path.stat()
-            except OSError:
-                self._publish_stale_if_needed()
-                continue
-            mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
-            if mtime_ns == self._status_snapshot_mtime_ns:
-                self._publish_stale_if_needed()
-                continue
-            self._status_snapshot_mtime_ns = mtime_ns
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(payload, Mapping):
-                    schema = str(payload.get("schema_version") or "")
-                    self._status_snapshot_schema = schema
-                    if schema != STATUS_SNAPSHOT_SCHEMA:
-                        self._record_decode_error("slam_status_schema")
-                        self._publish_stale_if_needed()
-                        continue
-                    self._publish_status_snapshot(payload)
-            except Exception:
-                self._record_decode_error("slam_status_snapshot")
-            self._publish_stale_if_needed()
+            self._poll_status_snapshot(status_path)
 
     def _lidar_scan_snapshot_loop(self) -> None:
-        while not self._status_snapshot_stop.wait(self._lidar_scan_snapshot_interval_s):
+        # Back off to 5 Hz when no consumer is subscribed so idle hosts avoid 50 Hz wakeups.
+        idle_interval_s = max(self._lidar_scan_snapshot_interval_s, 0.2)
+        while True:
+            wait_s = (
+                self._lidar_scan_snapshot_interval_s
+                if _port_has_subscribers(self.lidar_scan)
+                else idle_interval_s
+            )
+            if self._status_snapshot_stop.wait(wait_s):
+                return
             if not _port_has_subscribers(self.lidar_scan):
                 continue
             self._poll_one_cloud_snapshot(
@@ -264,6 +329,14 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             quality = 0.0
         faulted = state in {"LOST", "FAILED", "DIVERGED", "STALE"}
         alive = bool(payload.get("alive", False)) and not faulted
+        raw_has_odom = bool(payload.get("has_odom", False))
+        has_odom = raw_has_odom and not faulted
+        pose_fresh = has_odom and not source_stalled
+        odom_age_ms = (
+            round(source_data_age_s * 1000.0, 1)
+            if (raw_has_odom or source_stalled)
+            else None
+        )
         reported_ltlio_velocity = (
             None
             if source_stalled
@@ -291,7 +364,9 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "reason": reason,
             "ts": stamp_s,
             "alive": alive,
-            "has_odom": bool(payload.get("has_odom", False)) and not faulted,
+            "has_odom": has_odom,
+            "pose_fresh": pose_fresh,
+            "odom_age_ms": odom_age_ms,
             "source_data_age_s": source_data_age_s,
             "source_data_stale": source_stalled,
             "ltlio_velocity": reported_ltlio_velocity,
@@ -338,6 +413,11 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "relocalization_supported": bool(payload.get("relocalization_supported", False)),
             "saved_map_relocalization_supported": bool(payload.get("saved_map_relocalization_supported", False)),
             "relocalization_state": str(payload.get("relocalization_state") or "unsupported"),
+            "relocalization_progress": (
+                dict(payload["relocalization_progress"])
+                if isinstance(payload.get("relocalization_progress"), Mapping)
+                else None
+            ),
             "last_relocalization_message": str(payload.get("last_relocalization_message") or ""),
             "relocalization_quality": _float(payload.get("relocalization_quality"), -1.0),
             "relocalization_map_body": payload.get("relocalization_map_body"),
@@ -635,17 +715,27 @@ class CppSlamStatusAdapterModule(Module, layer=1):
         filename: str,
         topic: str,
     ) -> None:
-        path = Path(self._cloud_snapshot_dir) / filename
+        filepath = os.path.join(self._cloud_snapshot_dir, filename)
         try:
-            stat = path.stat()
+            stat = os.stat(filepath)
         except OSError:
             return
-        mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
-        if mtime_ns == self._cloud_snapshot_mtime_ns.get(filename):
+        sig = _stat_signature(stat)
+        if (
+            filename in self._cloud_snapshot_mtime_ns
+            and sig == self._cloud_snapshot_sig.get(filename)
+        ):
             return
-        self._cloud_snapshot_mtime_ns[filename] = mtime_ns
         try:
-            cloud = PointCloud2.decode(path.read_bytes())
+            with open(filepath, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            self._record_decode_error(f"cloud_snapshot:{filename}")
+            return
+        self._cloud_snapshot_sig[filename] = sig
+        self._cloud_snapshot_mtime_ns[filename] = sig[0]
+        try:
+            cloud = PointCloud2.decode(raw)
         except Exception:
             self._record_decode_error(f"cloud_snapshot:{filename}")
             return
@@ -779,6 +869,8 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "ts": time.time(),
             "alive": False,
             "has_odom": False,
+            "pose_fresh": False,
+            "odom_age_ms": round(age_s * 1000.0, 1),
             "status_snapshot_age_s": age_s,
         }
         self.localization_status.publish(status)

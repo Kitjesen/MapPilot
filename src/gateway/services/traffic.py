@@ -37,8 +37,6 @@ SSE_EVENT_TYPES = (
     "slam_drift",
     "session",
     "exploring",
-    "tare_stats",
-    "exploration_supervisor",
     "global_path",
     "local_path",
     "native_traversability",
@@ -51,15 +49,13 @@ SSE_DIAGNOSTIC_EVENT_TYPES = (
     "gnss_fusion",
     "slam_diag",
     "slam_drift",
-    "tare_stats",
-    "exploration_supervisor",
 )
 DROP_OLDEST_POLICY = "drop_oldest"
 SSE_LATEST_STATE_TYPES = frozenset({
     "odometry", "joint_state", "robot_status", "slam_status", "map_cloud", "map_scene",
     "scene_graph", "visual_servo_status", "safety", "navigation_status",
     "lease", "gnss_fusion", "slam_diag", "slam_drift", "exploring",
-    "tare_stats", "exploration_supervisor", "global_path", "local_path",
+    "global_path", "local_path",
     "native_traversability",
 })
 

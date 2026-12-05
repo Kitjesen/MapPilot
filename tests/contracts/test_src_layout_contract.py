@@ -6,7 +6,6 @@ FUNCTIONAL_ROOTS = {
     "decision",
     "diagnostics",
     "drivers",
-    "explore",
     "gateway",
     "kernels",
     "lingtu",
@@ -25,7 +24,6 @@ SOURCE_FAMILIES = {
     "Capability": {
         "decision",
         "drivers",
-        "explore",
         "localization",
         "maps",
         "memory",
@@ -78,10 +76,16 @@ def test_exploration_endpoint_is_owned_by_exploration_domain() -> None:
     explore_core = ROOT / "src/kernels/explore/explore_core"
     cargo_toml = (nav_rt / "Cargo.toml").read_text(encoding="utf-8")
 
-    assert not (ROOT / "src/explore/cpp/endpoint").exists()
-    assert not (ROOT / "src/nav/cpp/endpoint").exists()
-    assert not (ROOT / "src/nav/cpp/client").exists()
-    assert (nav_rt / "src/nav_client_c_api.rs").is_file()
+    assert not (ROOT / "src/explore").exists()
+    assert not (ROOT / "tests/explore").exists()
+    assert not (ROOT / "scripts/build/build_explore_py.sh").exists()
+    assert not (explore_core / "include").exists()
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert not (ROOT / "src/maps/cpp").exists()
+    assert not (ROOT / "src/maps/CMakeLists.txt").exists()
+    assert not (ROOT / "src/kernels/nav/nav_core_ffi").exists()
+    assert not (ROOT / "src/localization/leg_odometry").exists()
+    assert (ROOT / "src/kernels/nav/nav_client/src/nav_client_c_api.rs").is_file()
     assert (nav_rt / "src/bin/lingtu_explore_dds.rs").is_file()
     assert (explore_core / "Cargo.toml").is_file()
     assert 'name = "lingtu_explore_dds"' in cargo_toml

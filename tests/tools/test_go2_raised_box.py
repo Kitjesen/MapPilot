@@ -11,7 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DESIGN = ROOT / "tools/robot/go2_mid360_ground_mount/raised_box"
-ASSETS = ROOT / "web/public/assets/robots/go2"
+ASSETS = ROOT / "tools/assets/robots/go2"
 MODEL = ROOT / "config/robots/unitree/go2"
 
 

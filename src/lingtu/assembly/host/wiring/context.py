@@ -8,14 +8,12 @@ from message.topics import TOPICS
 from runtime.contracts import CAMERA_ROLE
 
 MAP_OBSERVATION_CONSUMERS = (
-    "ReconstructionModule",
     "GatewayModule",
 )
 
 SEMANTIC_CAMERA_CONSUMERS = (
     "PerceptionModule",
     "InspectionEvidenceModule",
-    "ReconstructionModule",
 )
 
 ODOMETRY_CONSUMERS = (
@@ -27,23 +25,9 @@ ODOMETRY_CONSUMERS = (
     "VectorMemoryModule",
     "TemporalMemoryModule",
     "InspectionEvidenceModule",
-    "ReconstructionModule",
     "MCPServerModule",
 )
 
-RECON_RECORDERS = (
-    "DatasetRecorderModule",
-    "ReconKeyframeExporterModule",
-)
-
-MAP_OUT = "map.out"
-
-TOPIC_NAV_TRAVERSABILITY = TOPICS.traversability
-TOPIC_NAV_LOCAL_PLANNER_CLEAR_PATH = TOPICS.local_planner_clear_path
-TOPIC_NAV_LOCAL_PLANNER_CONTROL_HINT = TOPICS.local_planner_control_hint
-TOPIC_MAP_EXPLORATION_GRID = TOPICS.exploration_grid
-TOPIC_MAPS_SCENE = TOPICS.maps_scene
-TOPIC_MAPS_VOXEL_CLOUD = TOPICS.maps_voxel_cloud
 TOPIC_SLAM_ODOMETRY = TOPICS.odometry
 TOPIC_SLAM_LOCALIZATION_HEALTH = TOPICS.localization_health
 TOPIC_SLAM_LOCALIZATION_QUALITY = TOPICS.localization_quality

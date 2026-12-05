@@ -86,8 +86,8 @@ done
 
 # 5. Transition through the thin operator CLI. ProductControl owns map staging,
 # native process switching, readiness, rollback, and current RunPlan commit.
-echo "[5/6] Starting nav Product for map: $MAP_NAME"
-bash "$REPO_ROOT/scripts/lingtu" switch nav --map "$MAP_NAME"
+echo "[5/6] Switching to nav mode for map: $MAP_NAME"
+bash "$REPO_ROOT/scripts/lingtu" mode nav --map "$MAP_NAME"
 
 # 6. Print committed state for operator review. A successful nav start is the
 # ProductControl transaction boundary; this script does not parse RunPlan internals.

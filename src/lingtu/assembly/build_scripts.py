@@ -19,6 +19,7 @@ _NATIVE_BUILD_STAGES: tuple[tuple[frozenset[str], str], ...] = (
     (frozenset({"camera"}), "scripts/build/build_camera_dds.sh"),
     (frozenset({"video"}), "scripts/build/build_camera_video.sh"),
     (frozenset({"host"}), "scripts/build/build_dds_probe.sh"),
+    (frozenset({"host"}), "scripts/build/build_gateway_rt.sh"),
     (frozenset({"driver"}), "scripts/build/build_driver.sh"),
 )
 _REAL_CONTROL_SUPPORT_BUILDS = ("scripts/build/build_native_recording.sh",)

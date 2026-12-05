@@ -3,21 +3,24 @@ resolver = "2"
 members = [
     "src/kernels/calibration/camera_lidar_optimizer",
     "src/kernels/drivers/gnss",
+    "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",
     "src/kernels/explore/explore_core",
+    "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
     "src/kernels/maps/maps_rt",
+    "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
     "src/kernels/nav/inspection_core",
     "src/kernels/nav/mls_core",
+    "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_core",
     "src/kernels/nav/nav_rt",
     "src/kernels/perception/vision_core",
     "src/kernels/recording/recording_cli",
     "src/kernels/recording/recording_core",
     "src/kernels/sim/sim_adapters",
-    "src/kernels/slam/leg_odometry_core",
     "src/kernels/slam/lidar_frontend",
     "src/kernels/slam/map_opt_core",
     "src/kernels/slam/slam_rt",
@@ -28,20 +31,23 @@ members = [
 default-members = [
     "src/kernels/calibration/camera_lidar_optimizer",
     "src/kernels/drivers/gnss",
+    "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",
     "src/kernels/explore/explore_core",
+    "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
     "src/kernels/maps/maps_rt",
+    "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
     "src/kernels/nav/inspection_core",
     "src/kernels/nav/mls_core",
+    "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_core",
     "src/kernels/nav/nav_rt",
     "src/kernels/recording/recording_cli",
     "src/kernels/recording/recording_core",
     "src/kernels/sim/sim_adapters",
-    "src/kernels/slam/leg_odometry_core",
     "src/kernels/slam/lidar_frontend",
     "src/kernels/slam/map_opt_core",
     "src/kernels/slam/slam_rt",
@@ -56,20 +62,24 @@ opt-level = 3
 # ThinLTO on ARM64 Zenoh+tokio adds 3-8 min per target; opt in with CARGO_PROFILE_RELEASE_LTO=thin.
 lto = false
 codegen-units = 16
+strip = "symbols"
 
 [profile.dev]
 debug = 0
 
 [profile.test]
 debug = 0
-opt-level = 2
+opt-level = 0
 
-# Keep external deps fast to compile in `cargo test`, while optimizing local nav kernels
-# with incremental 256-unit codegen (near-Release runtime speed, 3-4x faster iteration).
+# Keep external deps and runtime/integration test glue at -O0 for fast iteration,
+# while optimizing compute-heavy pure-Rust navigation kernels so simulation tests stay fast.
 [profile.test.package."*"]
 opt-level = 0
 
 [profile.test.package.lingtu_nav_core]
+opt-level = 2
+
+[profile.test.package.lingtu_mls_core]
 opt-level = 2
 
 [profile.test.package.lingtu_nav_rt]

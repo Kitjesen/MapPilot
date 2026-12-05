@@ -66,7 +66,7 @@ See the [selection guide](../../packages/controllers/doso/thunder_v4/README.md).
 
 This package serves simulation. Real robot motion uses the selected native
 driver and platform SDK; see the
-[native field driver](../../../src/drivers/real/motion/README.md).
+[real drivers guide](../../../src/drivers/real/README.md).
 
 ## Command refresh and recovery
 

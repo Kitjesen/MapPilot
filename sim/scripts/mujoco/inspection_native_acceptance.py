@@ -76,10 +76,12 @@ def _current_identity(plan: Any, run_plan_path: Path) -> tuple[Path, str, bytes]
         raise ValueError("strict inspection acceptance RunPlan is not current")
     if (committed.plan, committed.plan.product, committed.plan.env) != (
         plan,
-        "inspection",
+        "nav",
         "sim",
     ):
         raise ValueError("strict inspection acceptance current identity does not match the RunPlan")
+    if committed.plan.product_variant != "semantic":
+        raise ValueError("strict inspection acceptance requires the semantic nav variant")
     try:
         snapshot = (root / CURRENT_RUN_FILE_NAME).read_bytes()
     except OSError as exc:
@@ -123,7 +125,7 @@ def _gateway_identity(client: LingTuClient, plan: Any, product_session_id: str) 
     if not isinstance(contract, Mapping) or (
         contract.get("product"),
         contract.get("product_session_id"),
-    ) != ("inspection", product_session_id):
+    ) != ("nav", product_session_id):
         raise RuntimeError("Gateway readiness identity does not match the inspection RunPlan")
     dataflow = client._get("/api/v1/runtime/dataflow")
     run_plan = dataflow.get("run_plan")
@@ -133,7 +135,7 @@ def _gateway_identity(client: LingTuClient, plan: Any, product_session_id: str) 
         or dataflow.get("available") is not True
         or not isinstance(identity, Mapping)
         or (identity.get("product"), identity.get("env"))
-        != ("inspection", "sim")
+        != ("nav", "sim")
     ):
         raise RuntimeError("Gateway dataflow identity does not match the inspection RunPlan")
     return {"readiness": dict(contract), "dataflow_identity": dict(identity)}
@@ -816,13 +818,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ROOT,
                 args.run_plan,
                 manifest_path,
-                expected_products=("inspection",),
+                expected_products=("nav",),
             )
             if args.run_plan is not None
             else None
         )
         validate_product_contract(
-            AcceptanceTarget("inspection", Path(__file__).resolve(), manifest_path),
+            AcceptanceTarget("nav", Path(__file__).resolve(), manifest_path),
             plan=plan,
         )
         manifest = load_manifest(manifest_path, root=ROOT)

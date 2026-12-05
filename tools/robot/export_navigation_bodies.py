@@ -38,7 +38,7 @@ def write_report(output: Path, report: dict) -> None:
 
 def export_go2(output: Path) -> dict:
     """Fit a nominal standing pose to the configured, previously observed height."""
-    source = ROOT / "web/public/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf"
+    source = ROOT / "tools/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf"
     config_path = Path("config/robots/unitree/go2/robot.yaml")
     geometry = yaml.safe_load((ROOT / config_path).read_text(encoding="utf-8"))["geometry"]
     reference = BodyModel(source, [])

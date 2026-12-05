@@ -115,10 +115,12 @@ class _Pipeline:
         block: bool = False,
         fail_setup: bool = False,
         outcome_status: str = "negative",
+        outcome_reason: str = "",
     ) -> None:
         self.block = block
         self.fail_setup = fail_setup
         self.outcome_status = outcome_status
+        self.outcome_reason = outcome_reason
         self.entered = threading.Event()
         self.release = threading.Event()
         self.processed: list[Any] = []
@@ -136,7 +138,7 @@ class _Pipeline:
         self.processed.append(frame)
         return SimpleNamespace(
             status=self.outcome_status,
-            reason="detector_error" if self.outcome_status == "failed" else "",
+            reason=self.outcome_reason or ("detector_error" if self.outcome_status == "failed" else ""),
             robot_pose=PoseStamped(ts=float(frame.ts), frame_id="map"),
             detections=(),
             scene_graph=SceneGraph(
@@ -518,3 +520,22 @@ def test_setup_failure_releases_pipeline_and_propagates(monkeypatch: Any) -> Non
         module.setup()
 
     assert pipeline.close_count == 1
+
+
+# Startup readiness checks worker + detector only, so relocalizing, dark rooms,
+# or empty depth projections never deadlock lt-host Gateway boot.
+def test_startup_readiness_does_not_block_on_first_frame(monkeypatch: Any) -> None:
+    pipeline = _Pipeline(outcome_status="dropped", outcome_reason="projection_empty")
+    module = _module(monkeypatch, pipeline)
+    module.setup()
+    module.start()
+    try:
+        # Ready before any synchronized frame arrives (e.g. SLAM still relocalizing).
+        assert module.startup_readiness() is None
+
+        module.color_image._deliver(SimpleNamespace(ts=2.0, timestamp=2.0))
+        _wait_until(lambda: len(pipeline.processed) == 1)
+        assert module.startup_readiness() is None
+    finally:
+        module.stop()
+    assert module.startup_readiness() == "not_running"

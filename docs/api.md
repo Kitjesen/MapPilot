@@ -639,31 +639,6 @@ _Visual servo Module._
 | `stop_servo` | `VisualServoModule` | `follow_task_id: str`, `product_session_id: str` | `dict` | Request cancellation of a visual task. The response confirms the cancellation request. Query the task or servo status until the terminal state is reported. |
 | `get_servo_status` | `VisualServoModule` | — | `dict` | Read the current visual task, target, navigation state, and machine-readable reason. |
 
-## src/decision/modules/vla.py
-_VLA navigation module._
-
-| Tool | Module | Parameters | Returns | Description |
-| --- | --- | --- | --- | --- |
-| `vla_navigate` | `VLAModule` | `instruction: str` | `dict` | Send a natural-language navigation instruction to the VLA module. |
-| `get_vla_status` | `VLAModule` | — | `dict` | Return current VLA health and metrics. |
-
-## src/explore/tare/module.py
-_TAREExplorerModule - connects TARE exploration to LingTu navigation._
-
-| Tool | Module | Parameters | Returns | Description |
-| --- | --- | --- | --- | --- |
-| `start_tare_exploration` | `TAREExplorerModule` | — | `str` | Send the start signal to the TARE planner. Use this to resume |
-| `stop_tare_exploration` | `TAREExplorerModule` | — | `str` | Pause TARE exploration. The planner keeps running but stops |
-| `get_tare_status` | `TAREExplorerModule` | — | `str` | Return TARE exploration state: waypoint count, last waypoint age, |
-
-## src/explore/tare/supervisor.py
-_ExplorationSupervisorModule — cross-process watchdog for TARE exploration._
-
-| Tool | Module | Parameters | Returns | Description |
-| --- | --- | --- | --- | --- |
-| `get_exploration_supervisor` | `ExplorationSupervisorModule` | — | `str` | Return the latest exploration supervisor state as JSON. |
-| `clear_exploration_fallback` | `ExplorationSupervisorModule` | — | `str` | Reset the fallback_requested flag (use after operator handled). |
-
 ## src/gateway/mcp_server.py
 _LingTu MCP Server -Model Context Protocol for AI agent control._
 
@@ -757,14 +732,6 @@ Each source file has one complete table; the rows are the route contract.
 | `DELETE /api/v1/locations/{name}` | Delete a tagged navigation location | `LocationOperationResponse` | `delete_location` |
 | `PUT /api/v1/locations/{name}` | Update a tagged navigation location | `LocationOperationResponse` | `put_location` |
 
-### src/gateway/maps/places.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/places` | List canonical semantic places | `PlaceListResponse` | `get_places` |
-| `POST /api/v1/places` | Create or update a canonical semantic place on a native map | `PlaceUpsertResponse` | `post_place` |
-| `GET /api/v1/places/resolve` | Resolve a canonical semantic place by name or alias | `PlaceResolveResponse` | `resolve_place` |
-
 ### src/gateway/maps/routes.py
 
 | Route | Summary | Response model | Handler |
@@ -790,6 +757,7 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/maps/{name}/crop` | Crop a saved map point cloud and invalidate derived artifacts | `MapLifecycleResponse` | `crop_saved_map` |
 | `POST /api/v1/maps/{name}/edit_preview` | Preview edits on the complete saved point cloud | `—` | `preview_map_edits` |
 | `POST /api/v1/maps/{name}/mark_zone` | Mark occupied/free/preblocked/traversable zones in the saved OctoMap | `MapLifecycleResponse` | `mark_saved_map_zone` |
+| `GET /api/v1/maps/{name}/minimap` | 2D top-down raster minimap PNG or JSON for mobile/App tap-to-navigate | `—` | `get_saved_map_minimap` |
 | `GET /api/v1/maps/{name}/no_go` | Read independent 3D no-go regions | `—` | `get_no_go` |
 | `PUT /api/v1/maps/{name}/no_go` | Add or replace an independent 3D no-go region | `—` | `set_no_go` |
 | `DELETE /api/v1/maps/{name}/no_go/{region_id}` | Remove a no-go region without changing sensor occupancy | `—` | `delete_no_go` |
@@ -807,7 +775,6 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/maps/{name}/voxels/edit` | Edit saved OctoMap voxels for OctoPlanner3D | `MapLifecycleResponse` | `edit_saved_map_voxels` |
 | `GET /api/v1/maps/{name}/voxels/edits` | Saved OctoMap voxel edit overlay | `—` | `get_saved_map_voxel_edits` |
 | `GET /api/v1/slam/maps` | List maps through native mapd | `MapListResponse` | `slam_maps` |
-| `GET /map/viewer` | Open the product map page | `—` | `map_viewer` |
 
 ### src/gateway/maps/stairs.py
 
@@ -855,9 +822,6 @@ Each source file has one complete table; the rows are the route contract.
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
-| `GET /api/v1/agent/environments` | — | `—` | `list_agent_environments` |
-| `POST /api/v1/agent/environments` | — | `—` | `create_agent_environment` |
-| `DELETE /api/v1/agent/environments/{environment_id}` | — | `—` | `delete_agent_environment` |
 | `GET /api/v1/agent/workspaces` | — | `—` | `list_agent_workspaces` |
 | `POST /api/v1/agent/workspaces` | — | `—` | `create_agent_workspace` |
 | `DELETE /api/v1/agent/workspaces/{workspace_id}` | — | `—` | `delete_agent_workspace` |
@@ -945,6 +909,7 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/agent/runs/{run_id}/cancel` | Cancel only the referenced Agent run | `ControlCommandResponse` | `cancel_agent_run` |
 | `GET /api/v1/agent/shares/{token}` | — | `—` | `get_shared_conversation` |
 | `POST /api/v1/estop/reset` | Explicitly release the native software emergency-stop latch | `ControlCommandResponse` | `post_estop_reset` |
+| `POST /api/v1/follow/stop_active` | Stop whichever Follow execution is currently active (mobile reconnect safe) | `ControlCommandResponse` | `stop_active_follow` |
 | `GET /api/v1/follow/{follow_task_id}` | Read one Follow execution | `—` | `get_follow_task` |
 | `POST /api/v1/follow/{follow_task_id}/cancel` | Cancel one Follow execution | `ControlCommandResponse` | `cancel_follow_task` |
 | `POST /api/v1/follow/{follow_task_id}/confirm` | Confirm the person selected by the operator | `—` | `confirm_follow_target` |
@@ -961,7 +926,6 @@ Each source file has one complete table; the rows are the route contract.
 | --- | --- | --- | --- |
 | `GET /api/v1/diagnostic_pack` | Export diagnostic tarball | `—` | `diagnostic_pack` |
 | `POST /api/v1/diagnostics/field-check` | Run read-only product field readiness check | `ProductFieldCheckResponse` | `product_field_check` |
-| `GET /api/v1/diagnostics/plugins` | Read registered plugin categories and providers | `—` | `plugin_catalog` |
 | `GET /api/v1/diagnostics/real-runtime-evidence/latest` | Read latest Thunder field runtime evidence gate summary | `RealRuntimeEvidenceLatestResponse` | `real_runtime_evidence_latest` |
 | `GET /api/v1/diagnostics/routecheck/latest` | Read latest non-motion routecheck summary | `RoutecheckLatestResponse` | `routecheck_latest` |
 | `GET /api/v1/diagnostics/runtime-contract` | Read canonical runtime interface contract | `RuntimeContractResponse` | `runtime_contract` |
@@ -1127,21 +1091,6 @@ Each source file has one complete table; the rows are the route contract.
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
 | `GET /api/v1/camera/diagnostics` | Read camera, video pipeline and WHEP diagnostic observations | `—` | `camera_video_diagnostics` |
-| `GET /api/v1/webrtc/go2rtc/status` | Probe the optional go2rtc endpoint | `Go2RTCStatusResponse` | `go2rtc_status` |
 | `DELETE /api/v1/webrtc/sessions/{resource_path:path}` | Release a video receiver | `—` | `delete_session` |
 | `GET /api/v1/webrtc/status` | Probe the selected media endpoint and camera display configuration | `WebRTCStatusResponse` | `media_status` |
 | `POST /api/v1/webrtc/whep` | Negotiate a video receiver with the media endpoint | `—` | `offer` |
-
-### src/gateway/video_probe.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/app/bootstrap` | — | `—` | `bootstrap` |
-| `GET /api/v1/app/capabilities` | — | `—` | `capabilities` |
-| `GET /api/v1/camera/depth/snapshot` | Colorized depth preview | `—` | `depth_snapshot` |
-| `GET /api/v1/readiness` | — | `—` | `readiness` |
-| `GET /api/v1/state` | — | `—` | `state` |
-| `POST /mcp` | — | `—` | `camera_mcp` |
-| `GET /mcp/capabilities` | — | `—` | `camera_mcp_capabilities` |
-| `GET /video-probe/` | — | `—` | `probe_index` |
-| `GET /video-probe/{asset}` | — | `—` | `probe_asset` |

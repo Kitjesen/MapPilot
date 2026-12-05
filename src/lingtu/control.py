@@ -132,6 +132,7 @@ class ProductControl:
         self,
         *,
         profile: str = DEFAULT_PROFILE,
+        gateway_impl: str | None = None,
         state_dir: str | Path | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -140,6 +141,16 @@ class ProductControl:
         clean_profile = str(profile or DEFAULT_PROFILE).strip().lower()
         if clean_profile not in PROFILES:
             raise ValueError(f"profile must be one of {', '.join(PROFILES)}, got {profile!r}")
+        raw_gateway_impl = (
+            gateway_impl
+            if gateway_impl is not None
+            else str(self._process_env.get("LINGTU_GATEWAY_IMPL") or "").strip() or None
+        )
+        clean_gateway_impl: str | None = None
+        if raw_gateway_impl is not None:
+            clean_gateway_impl = str(raw_gateway_impl).strip().lower()
+            if clean_gateway_impl not in {"python", "rust"}:
+                raise ValueError(f"gateway_impl must be 'python' or 'rust', got {raw_gateway_impl!r}")
         plan = compile_profile_run_plan(
             clean_profile,
             self.env,
@@ -155,8 +166,9 @@ class ProductControl:
             state_dir=state_dir,
             dry_run=dry_run,
             resolved_plan=plan,
+            gateway_impl=clean_gateway_impl,
         )
-        return {
+        result: dict[str, Any] = {
             "ok": report.ok,
             "status": report.status,
             "action": "up",
@@ -176,6 +188,9 @@ class ProductControl:
             ),
             "error": report.error,
         }
+        if clean_gateway_impl is not None:
+            result["gateway_impl"] = clean_gateway_impl
+        return result
 
     def down(
         self,
@@ -282,6 +297,7 @@ class ProductControl:
         state_dir: str | Path | None = None,
         dry_run: bool = False,
         resolved_plan: RunPlan | None = None,
+        gateway_impl: str | None = None,
     ) -> SwitchReport:
         """Apply one resolved persistent-stack start in real or sim."""
 
@@ -335,6 +351,7 @@ class ProductControl:
                 state_dir=state_dir,
                 dry_run=dry_run,
                 resolved_plan=plan,
+                gateway_impl=gateway_impl,
             )
 
     def status(
@@ -703,9 +720,15 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow entering nav autonomy using live odometry without a saved map (e.g. mapless person following)",
     )
+    parser.add_argument(
+        "--gateway-impl",
+        choices=("python", "rust"),
+        default=None,
+        help="Gateway implementation for 'up' (python or rust; overrides LINGTU_GATEWAY_IMPL)",
+    )
     parser.add_argument("--gateway", help="Persistent Gateway URL (default: http://127.0.0.1:5050)")
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Preview stack startup or shutdown without applying it")
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -731,6 +754,8 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     try:
         if args.action == "mode":
+            if args.dry_run:
+                raise ValueError("mode does not support --dry-run; no switch was sent")
             if not args.target_mode:
                 raise ValueError(f"mode requires a target mode ({', '.join(MODES)})")
             initial_pose = tuple(args.initial_pose) if args.initial_pose is not None else None
@@ -768,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.env != "sim":
                     raise ValueError("--viewer is only valid with --env sim")
                 env_config["viewer"] = True
+            if args.gateway_impl and args.env != "real":
+                raise ValueError("--gateway-impl is only valid with --env real")
             control = ProductControl(
                 robot=args.robot,
                 env=args.env,
@@ -775,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = control.up(
                 profile=args.profile,
+                gateway_impl=args.gateway_impl,
                 state_dir=args.state_dir,
                 dry_run=args.dry_run,
             )

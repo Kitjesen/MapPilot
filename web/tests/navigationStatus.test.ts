@@ -75,13 +75,13 @@ test('automatic route waiting is visible on an executing task without claiming s
     const view = presentNavigationStatus(sample, 'zh')
 
     assert.equal(view.task.state, task)
-    assert.equal(view.task.label, '等待通路，自动继续')
+    assert.equal(view.task.label, '等待绕行')
     assert.equal(view.motion.observation.state, 'MOVING')
     assert.equal(view.motion.stopConfirmation.state, 'PENDING')
     assert.equal(view.motion.permission.state, 'CLEAR')
     assert.equal(
       presentNavigationStatus(sample, 'en').task.label,
-      'Waiting for a clear route; navigation will continue automatically',
+      'Waiting to resume',
     )
   }
 })
@@ -92,8 +92,8 @@ test('legacy exhausted retries remain failed and explain why automatic retry end
 
     assert.equal(view.task.state, 'FAILED')
     assert.equal(view.task.label, '失败')
-    assert.match(operatorReasonMessage(reason, 'zh'), /自动重试机会已用完/)
-    assert.match(operatorReasonMessage(reason, 'en'), /retry attempts have been exhausted/)
+    assert.match(operatorReasonMessage(reason, 'zh'), /重试次数已满|重规划失败/)
+    assert.match(operatorReasonMessage(reason, 'en'), /Retries exhausted|Replan failed/)
     assert.doesNotMatch(operatorReasonMessage(reason, 'zh'), /自动继续|停稳|已暂停/)
   }
 })
@@ -102,10 +102,9 @@ test('initial route retry remains planning and does not imply an active path or 
   const sample = status({ task: 'PLANNING', taskReason: 'planning_waiting', stop: 'NOT_REQUESTED' })
   const view = presentNavigationStatus(sample, 'zh')
   assert.equal(view.task.state, 'PLANNING')
-  assert.equal(view.task.label, '等待通路，自动重试规划')
+  assert.equal(view.task.label, '等待通路')
   assert.equal(view.motion.stopConfirmation.state, 'NOT_REQUESTED')
-  assert.equal(presentNavigationStatus(sample, 'en').task.label,
-    'Waiting for a clear route; planning will retry automatically')
+  assert.equal(presentNavigationStatus(sample, 'en').task.label, 'Waiting for route')
 })
 
 test('localization hold explains recovery without claiming an unconfirmed physical stop', () => {
@@ -120,9 +119,9 @@ test('localization hold explains recovery without claiming an unconfirmed physic
 
   assert.equal(view.task.state, 'EXECUTING')
   assert.equal(view.motion.reason, 'localization_not_tracking')
-  assert.equal(view.motion.message, '定位恢复中，运动指令已保持')
+  assert.equal(view.motion.message, '定位恢复中')
   assert.doesNotMatch(view.motion.message, /机器人已停止|机器人停稳/)
-  assert.equal(view.goalAdmission.message, '定位恢复中，新目标会排队等待输入恢复')
+  assert.equal(view.goalAdmission.message, '定位恢复中，目标排队')
 })
 
 test('localization hold reports stop command confirmation separately from motion', () => {
@@ -132,7 +131,7 @@ test('localization hold reports stop command confirmation separately from motion
     motionReason: 'localization_not_tracking',
   }), 'zh')
 
-  assert.equal(view.motion.message, '定位恢复中，停止命令已确认')
+  assert.equal(view.motion.message, '定位恢复中，停止已确认')
 })
 
 test('legacy localization timeout stays a generic native reason', () => {
@@ -150,11 +149,11 @@ test('legacy localization timeout stays a generic native reason', () => {
 test('operator reason copy distinguishes blockers and preserves an unknown reason', () => {
   assert.equal(
     operatorReasonMessage('local_near_field_stop', 'zh'),
-    '检测到近场障碍，已请求停车。',
+    '近场遇障',
   )
   assert.equal(
     operatorReasonMessage('start_body_occupied:voxel_17', 'en'),
-    'The robot body intersects a mapped obstacle at the start.',
+    'Start blocked',
   )
   assert.equal(
     operatorReasonMessage('planner_internal_code', 'zh'),
@@ -164,21 +163,21 @@ test('operator reason copy distinguishes blockers and preserves an unknown reaso
     operatorReasonMessage('planner_internal_code', 'zh', true),
     '导航状态：planner_internal_code',
   )
-  assert.equal(operatorReasonMessage('support_disconnected', 'zh'), '起点与目标之间的地面支撑尚未连通。')
-  assert.equal(operatorReasonMessage('input_gate_collision_stale', 'zh'), '等待实时雷达地图更新。')
-  assert.equal(operatorReasonMessage('driver_control_stale', 'zh'), '等待驱动连接恢复。')
-  assert.equal(operatorReasonMessage('takeover_active', 'zh'), '人工接管尚未退出，请恢复自主导航。')
-  assert.equal(operatorReasonMessage('operator_takeover_resume_required', 'zh'), '人工接管尚未退出，请恢复自主导航。')
-  assert.equal(operatorReasonMessage('control_hold', 'zh'), '运动暂时保持，等待控制恢复。')
+  assert.equal(operatorReasonMessage('support_disconnected', 'zh'), '地形不连通')
+  assert.equal(operatorReasonMessage('input_gate_collision_stale', 'zh'), '雷达图过期')
+  assert.equal(operatorReasonMessage('driver_control_stale', 'zh'), '驱动连接超时')
+  assert.equal(operatorReasonMessage('takeover_active', 'zh'), '人工接管中')
+  assert.equal(operatorReasonMessage('operator_takeover_resume_required', 'zh'), '人工接管中')
+  assert.equal(operatorReasonMessage('control_hold', 'zh'), '运动暂挂')
 })
 
 test('short motion reasons', () => {
   const reasons = [
-    ['brake_blocked', '制动空间受阻，已请求停车。', 'Braking space is blocked. A stop was requested.'],
-    ['cmd_blocked', '速度指令没有可用制动空间，已请求停车。', 'The command has no braking space. A stop was requested.'],
-    ['cmd_limited', '速度指令已按制动空间降低。', 'Command speed was reduced to fit braking space.'],
-    ['loop_hold', '控制循环暂停运动，等待恢复。', 'Motion is held while the control loop recovers.'],
-    ['takeover_active', '人工接管尚未退出，请恢复自主导航。', 'Manual takeover is still active; resume autonomous navigation.'],
+    ['brake_blocked', '制动受阻', 'Brake blocked'],
+    ['cmd_blocked', '无制动空间', 'No brake space'],
+    ['cmd_limited', '已限速', 'Speed limited'],
+    ['loop_hold', '控制暂挂', 'Control held'],
+    ['takeover_active', '人工接管中', 'Manual takeover'],
   ] as const
   for (const [reason, zh, en] of reasons) {
     assert.equal(operatorReasonMessage(reason, 'zh'), zh)
@@ -190,33 +189,33 @@ test('short motion reasons', () => {
 test('follow admission failures have truthful operator copy without claiming a stop', () => {
   assert.equal(
     operatorReasonMessage('localization_not_tracking', 'zh'),
-    '定位尚未进入跟踪状态，运动指令已保持。',
+    '定位未跟踪',
   )
   assert.equal(
     operatorReasonMessage('collision_at_trajectory_start', 'en'),
-    'A collision exists at the trajectory start; motion was not authorized.',
+    'Start collision',
   )
   assert.doesNotMatch(operatorReasonMessage('localization_not_tracking', 'zh'), /已停止|已停稳/)
 })
 
 const stairReasons = [
-  ['stair_approach', '正在接近楼梯入口。', 'Approaching the stair entrance.'],
-  ['stair_aligning', '正在对齐楼梯入口朝向。', 'Aligning with the stair entrance.'],
-  ['stair_switching', '正在切换楼梯模式。', 'Switching to the stair motion profile.'],
-  ['stair_ascending', '正在上楼。', 'Ascending the stairs.'],
-  ['stair_descending', '正在下楼。', 'Descending the stairs.'],
-  ['stair_settling', '等待机器人停稳后恢复行走模式。', 'Waiting for the robot to settle before restoring the walking profile.'],
-  ['stair_restoring', '正在恢复进入楼梯前的行走模式。', 'Restoring the motion profile used before the stairs.'],
-  ['stair_profile_wait', '等待楼梯模式切换确认。', 'Waiting for confirmation of the stair motion profile.'],
-  ['stair_profile_unsupported', '当前机器人不支持所需楼梯模式。', 'The robot does not support the required stair motion profile.'],
-  ['stair_landing_space', '楼梯入口平台空间不足，无法容纳整机。', 'The stair entrance landing has insufficient space for the whole robot.'],
-  ['stair_entry_required', '需要先到楼梯入口平台。', 'The robot must first reach the stair entrance landing.'],
-  ['stair_hold_on_flight', '仍处于楼梯段，保留当前楼梯模式。', 'The robot is still on the stair flight; the current stair motion profile is retained.'],
-  ['stair_route_wait', '等待满足楼梯约束的安全路线。', 'Waiting for a safe route that meets the stair constraints.'],
-  ['stair_exit_target', '等待出口平台满足整机退出条件。', 'Waiting for the exit landing to allow the whole robot to leave the stairs.'],
-  ['profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
-  ['driver_control_profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
-  ['input_gate_driver_control_profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
+  ['stair_approach', '接近楼梯入口', 'Approaching stairs'],
+  ['stair_aligning', '对齐楼梯朝向', 'Aligning to stairs'],
+  ['stair_switching', '切换楼梯模式', 'Switching stair mode'],
+  ['stair_ascending', '正在上楼', 'Ascending stairs'],
+  ['stair_descending', '正在下楼', 'Descending stairs'],
+  ['stair_settling', '等待恢复行走', 'Settling before walk'],
+  ['stair_restoring', '恢复行走模式', 'Restoring walk mode'],
+  ['stair_profile_wait', '等待楼梯模式', 'Awaiting stair mode'],
+  ['stair_profile_unsupported', '不支持楼梯模式', 'Stair mode unsupported'],
+  ['stair_landing_space', '入口空间不足', 'Landing too small'],
+  ['stair_entry_required', '需先到楼梯口', 'Reach stair entry'],
+  ['stair_hold_on_flight', '保持楼梯模式', 'Holding stair mode'],
+  ['stair_route_wait', '等待楼梯路线', 'Waiting stair route'],
+  ['stair_exit_target', '等待出口空间', 'Waiting exit space'],
+  ['profile_transition', '切换行走模式', 'Switching walk mode'],
+  ['driver_control_profile_transition', '切换行走模式', 'Switching walk mode'],
+  ['input_gate_driver_control_profile_transition', '切换行走模式', 'Switching walk mode'],
 ] as const
 
 test('stair phases and profile handoff have operator copy in both languages', () => {

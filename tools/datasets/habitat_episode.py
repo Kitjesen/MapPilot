@@ -20,10 +20,10 @@ from tools.datasets.habitat_identity import association_report, evaluate_masks
 from tools.datasets.habitat_objects import camera_transform
 from tools.datasets.habitat_scene import build_scene, query_scene
 from tools.datasets.habitat_vision import DEFAULT_OBJECT_LABELS, Vision
+from tools.datasets.vlnav import Candidate, cue_from_box, rank_candidates, unknown_ratio, vl_score
 
 from decision.frontiers.scorer import FrontierScorer
 from decision.frontiers.types import FREE_CELL, OCCUPIED_CELL, UNKNOWN_CELL, angle_diff
-from decision.frontiers.vlnav import Candidate, cue_from_box, rank_candidates, unknown_ratio, vl_score
 from perception.tracking.instance_tracker import InstanceTracker
 from perception.tracking.projection import project_to_3d, transform_point
 from runtime.msgs.sensor import CameraIntrinsics

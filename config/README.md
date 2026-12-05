@@ -29,8 +29,6 @@ config/
 │   ├── settings/             # Component tuning; also generates native defaults
 │   └── envs/                 # real/sim implementation bindings
 ├── architecture_layers.yaml  # Machine-enforced source/import ownership
-├── devices.yaml              # Hardware inventory and compatibility-device selection
-├── go2rtc.yaml               # Browser camera-stream sidecar template
 └── semantics/
     ├── scoring.yaml           # Decision scoring weights
     └── taxonomy.json          # Stable semantic class identifiers

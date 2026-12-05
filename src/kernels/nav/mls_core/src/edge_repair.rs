@@ -26,7 +26,10 @@ pub(crate) fn repair_windows(
         .max(config.wall_buffer_cells)
         .max(4)
         .saturating_add(4);
-    let wall_window = graph_window.expand(wall_pad, 0);
+    let wall_window = graph_window.expand(
+        wall_pad,
+        wall_pad.saturating_mul(config.max_link_cells.max(1)),
+    );
     (graph_window, wall_window)
 }
 

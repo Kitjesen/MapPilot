@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -32,6 +33,7 @@ from gateway.services.traffic import (
 APP_BOOTSTRAP_SCHEMA_VERSION = 4
 APP_CAPABILITIES_SCHEMA_VERSION = 2
 APP_TRAFFIC_SCHEMA_VERSION = 1
+_TELEMETRY_ONLINE_MAX_AGE_S = 5.0
 _OPERATION_CONTRACT_CACHE_ATTR = "_app_capabilities_operation_contract_cache"
 _OPERATION_CONTRACT_CACHE_LOCK = threading.RLock()
 
@@ -58,6 +60,7 @@ CLIENT_LINKS: dict[str, str] = {
     "readiness": "/api/v1/readiness",
     "session": "/api/v1/session",
     "events": "/api/v1/events",
+    "events_ws": "/ws/events",
     "teleop_ws": "/ws/teleop",
     "camera_ws": "/ws/camera",
     "cloud_ws": "/ws/cloud",
@@ -65,7 +68,6 @@ CLIENT_LINKS: dict[str, str] = {
     "camera_snapshot": "/api/v1/camera/snapshot",
     "webrtc_whep": "/api/v1/webrtc/whep",
     "webrtc_status": "/api/v1/webrtc/status",
-    "go2rtc_status": "/api/v1/webrtc/go2rtc/status",
     "goal": "/api/v1/goal",
     "navigate_click": "/api/v1/navigate/click",
     "navigation_goal_candidate": "/api/v1/navigation/goal_candidate",
@@ -91,6 +93,7 @@ CLIENT_LINKS: dict[str, str] = {
     "estop_reset": "/api/v1/estop/reset",
     "instruction": "/api/v1/instruction",
     "visual_servo": "/api/v1/visual_servo",
+    "follow_stop_active": "/api/v1/follow/stop_active",
     "mode": "/api/v1/mode",
     "lease": "/api/v1/lease",
     "maps": "/api/v1/slam/maps",
@@ -117,6 +120,7 @@ CLIENT_LINKS: dict[str, str] = {
     "map_cloud_reset": "/api/v1/map_cloud/reset",
     "map_points": "/api/v1/map/points",
     "saved_map_points": "/api/v1/maps/{name}/points",
+    "map_minimap": "/api/v1/maps/{name}/minimap",
     "explore_status": "/api/v1/explore/status",
     "explore_start": "/api/v1/explore/start",
     "explore_stop": "/api/v1/explore/stop",
@@ -180,6 +184,7 @@ CLIENT_ENDPOINTS: dict[str, dict[str, dict[str, str]]] = {
     },
     "realtime": {
         "events": {"method": "SSE", "path": CLIENT_LINKS["events"]},
+        "events_ws": {"method": "WS", "path": CLIENT_LINKS["events_ws"]},
         "teleop": {"method": "WS", "path": CLIENT_LINKS["teleop_ws"]},
         "camera": {"method": "WS", "path": CLIENT_LINKS["camera_ws"]},
         "cloud": {"method": "WS", "path": CLIENT_LINKS["cloud_ws"]},
@@ -201,6 +206,7 @@ CLIENT_ENDPOINTS: dict[str, dict[str, dict[str, str]]] = {
         "stop": {"method": "POST", "path": CLIENT_LINKS["stop"]},
         "instruction": {"method": "POST", "path": CLIENT_LINKS["instruction"]},
         "visual_servo": {"method": "POST", "path": CLIENT_LINKS["visual_servo"]},
+        "follow_stop_active": {"method": "POST", "path": CLIENT_LINKS["follow_stop_active"]},
         "mode": {"method": "POST", "path": CLIENT_LINKS["mode"]},
         "lease": {"method": "POST", "path": CLIENT_LINKS["lease"]},
     },
@@ -208,7 +214,6 @@ CLIENT_ENDPOINTS: dict[str, dict[str, dict[str, str]]] = {
         "camera_snapshot": {"method": "GET", "path": CLIENT_LINKS["camera_snapshot"]},
         "webrtc_whep": {"method": "POST", "path": CLIENT_LINKS["webrtc_whep"]},
         "webrtc_status": {"method": "GET", "path": CLIENT_LINKS["webrtc_status"]},
-        "go2rtc_status": {"method": "GET", "path": CLIENT_LINKS["go2rtc_status"]},
     },
     "map": {
         "maps": {"method": "GET", "path": CLIENT_LINKS["maps"]},
@@ -257,6 +262,7 @@ CLIENT_ENDPOINTS: dict[str, dict[str, dict[str, str]]] = {
         "map_cloud_reset": {"method": "POST", "path": CLIENT_LINKS["map_cloud_reset"]},
         "map_points": {"method": "GET", "path": CLIENT_LINKS["map_points"]},
         "saved_map_points": {"method": "GET", "path": CLIENT_LINKS["saved_map_points"]},
+        "map_minimap": {"method": "GET", "path": CLIENT_LINKS["map_minimap"]},
         "session": {"method": "GET", "path": CLIENT_LINKS["session"]},
         "explore_status": {"method": "GET", "path": CLIENT_LINKS["explore_status"]},
         "explore_start": {"method": "POST", "path": CLIENT_LINKS["explore_start"]},
@@ -540,8 +546,75 @@ def _command_policy(gw: Any) -> dict[str, Any]:
     }
 
 
+def _compact_routes(gw: Any) -> tuple[dict[str, set[str]], set[str]] | None:
+    """Return registered (http_routes, ws_routes) when running in compact profile."""
+    app = getattr(gw, "_app", None)
+    state = getattr(app, "state", None)
+    if getattr(state, "gateway_profile", None) != "compact":
+        return None
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return None
+    http_routes: dict[str, set[str]] = {}
+    ws_routes: set[str] = set()
+    for route in routes:
+        path = str(getattr(route, "path_format", None) or getattr(route, "path", "") or "")
+        if not path:
+            continue
+        methods = getattr(route, "methods", None)
+        if methods:
+            http_routes.setdefault(path, set()).update(str(method).upper() for method in methods)
+        elif path.startswith("/ws/"):
+            ws_routes.add(path)
+    return http_routes, ws_routes
+
+
+def client_links(gw: Any) -> dict[str, str]:
+    """Return client links filtered to routes mounted in the active profile."""
+    registered = _compact_routes(gw)
+    if registered is None:
+        return dict(CLIENT_LINKS)
+    http_routes, ws_routes = registered
+    return {
+        name: path
+        for name, path in CLIENT_LINKS.items()
+        if path in http_routes or path in ws_routes
+    }
+
+
+def _filter_endpoint_groups(
+    gw: Any,
+    groups: Mapping[str, Mapping[str, Mapping[str, str]]],
+) -> Mapping[str, Mapping[str, Mapping[str, str]]]:
+    registered = _compact_routes(gw)
+    if registered is None:
+        return groups
+    http_routes, ws_routes = registered
+    filtered: dict[str, dict[str, Mapping[str, str]]] = {}
+    for group, endpoints in groups.items():
+        kept: dict[str, Mapping[str, str]] = {}
+        for name, spec in endpoints.items():
+            method = str(spec.get("method", "")).upper()
+            path = str(spec.get("path", "")).split("?", 1)[0]
+            if method == "WS":
+                if path in ws_routes:
+                    kept[name] = spec
+            else:
+                lookup_method = "GET" if method == "SSE" else method
+                if lookup_method in http_routes.get(path, ()):
+                    kept[name] = spec
+        filtered[group] = kept
+    return filtered
+
+
 def _feature_flags(gw: Any) -> dict[str, bool]:
     explorer_available = bool(gw._explorer_available())
+    registered = _compact_routes(gw)
+    runtime_dataflow = (
+        CLIENT_LINKS["runtime_dataflow"] in registered[0]
+        if registered is not None
+        else True
+    )
     return {
         "state": True,
         "health": True,
@@ -549,7 +622,7 @@ def _feature_flags(gw: Any) -> dict[str, bool]:
         "map_management": map_management_available(gw),
         "localization": True,
         "navigation": True,
-        "runtime_dataflow": True,
+        "runtime_dataflow": runtime_dataflow,
         "exploration": explorer_available,
         "teleop": True,
         "camera_snapshot": True,
@@ -671,7 +744,6 @@ def _whep_summary() -> dict[str, Any]:
     return {
         "supported": True,
         "endpoint": CLIENT_LINKS["webrtc_whep"],
-        "go2rtc_status": CLIENT_LINKS["go2rtc_status"],
         "status": CLIENT_LINKS["webrtc_status"],
     }
 
@@ -680,6 +752,7 @@ def _media_summary(gw: Any) -> dict[str, Any]:
     media = build_media_status(gw)
     return {
         "events": CLIENT_LINKS["events"],
+        "events_ws": CLIENT_LINKS["events_ws"],
         "teleop_ws": CLIENT_LINKS["teleop_ws"],
         "camera_ws": CLIENT_LINKS["camera_ws"],
         "cloud_ws": CLIENT_LINKS["cloud_ws"],
@@ -687,7 +760,6 @@ def _media_summary(gw: Any) -> dict[str, Any]:
         "camera_snapshot": CLIENT_LINKS["camera_snapshot"],
         "webrtc_whep": CLIENT_LINKS["webrtc_whep"],
         "webrtc_status": CLIENT_LINKS["webrtc_status"],
-        "go2rtc_status": CLIENT_LINKS["go2rtc_status"],
         "camera": media["camera"],
         "whep": _whep_summary(),
     }
@@ -730,9 +802,128 @@ def _openapi_route_signature(app: Any) -> tuple[tuple[str, tuple[str, ...]], ...
     return tuple(signature)
 
 
+def _schema_name_from_type(tp: Any) -> str | None:
+    if tp is None:
+        return None
+    if tp is type(None):
+        return "null"
+    origin = getattr(tp, "__origin__", None)
+    args = getattr(tp, "__args__", None)
+    if origin is not None and args and (str(origin) == "typing.Union" or getattr(origin, "__name__", "") == "UnionType"):
+        names = [_schema_name_from_type(arg) for arg in args]
+        joined = "|".join(name for name in names if name)
+        return joined or None
+    if type(tp).__name__ == "UnionType" and args:
+        names = [_schema_name_from_type(arg) for arg in args]
+        joined = "|".join(name for name in names if name)
+        return joined or None
+    if origin in (list, tuple, set, frozenset) or tp in (list, tuple, set, frozenset):
+        return "array"
+    if origin is dict or tp is dict:
+        return "object"
+    if hasattr(tp, "model_fields") or hasattr(tp, "__fields__"):
+        name = getattr(tp, "__name__", None)
+        return str(name) if name else None
+    primitive = {
+        str: "string",
+        int: "integer",
+        float: "number",
+        bool: "boolean",
+    }.get(tp)
+    if primitive is not None:
+        return primitive
+    return None
+
+
+def _contracts_from_fastapi_routes(app: Any) -> dict[tuple[str, str], dict[str, Any]] | None:
+    """Extract operation contracts directly from FastAPI APIRoutes without building full OpenAPI JSON."""
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return None
+    try:
+        from fastapi.routing import APIRoute
+    except ImportError:
+        return None
+
+    api_routes = [route for route in routes if isinstance(route, APIRoute)]
+    if not api_routes:
+        return None
+
+    contracts: dict[tuple[str, str], dict[str, Any]] = {}
+    for route in api_routes:
+        if not getattr(route, "include_in_schema", True):
+            continue
+        path = str(getattr(route, "path_format", None) or getattr(route, "path", "") or "")
+        if not path:
+            continue
+        extra_responses = getattr(route, "responses", None) or {}
+        base_status = str(route.status_code if route.status_code is not None else 200)
+        dependant = getattr(route, "dependant", None)
+        has_validation = bool(
+            getattr(route, "body_field", None) is not None
+            or (
+                dependant is not None
+                and (
+                    getattr(dependant, "query_params", None)
+                    or getattr(dependant, "path_params", None)
+                    or getattr(dependant, "header_params", None)
+                    or getattr(dependant, "cookie_params", None)
+                )
+            )
+        )
+        req_schema: str | None = None
+        body_field = getattr(route, "body_field", None)
+        if body_field is not None:
+            field_info = getattr(body_field, "field_info", None)
+            tp = getattr(field_info, "annotation", None) or getattr(body_field, "type_", None)
+            req_schema = _schema_name_from_type(tp)
+            if req_schema == "object":
+                field_name = getattr(body_field, "name", None)
+                if isinstance(field_name, str) and field_name:
+                    req_schema = field_name.replace("_", " ").title()
+
+        for method in route.methods or ():
+            http_method = str(method).upper()
+            if http_method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                continue
+            op_id = getattr(route, "operation_id", None) or getattr(route, "unique_id", None)
+            status_codes = {base_status}
+            for code in extra_responses:
+                status_codes.add(str(code))
+            if has_validation:
+                status_codes.add("422")
+
+            resp_content_types: set[str] = set()
+            resp_schema: str | None = None
+            if "200" in status_codes:
+                r200 = extra_responses.get(200) or extra_responses.get("200") or {}
+                if isinstance(r200, Mapping) and isinstance(r200.get("content"), Mapping):
+                    resp_content_types.update(str(ct) for ct in r200["content"].keys())
+                    media = r200["content"].get("application/json") or r200["content"].get("text/event-stream")
+                    if isinstance(media, Mapping) and "schema" in media:
+                        resp_schema = _schema_name(media.get("schema"))
+                if base_status == "200":
+                    rc = getattr(route.response_class, "value", route.response_class)
+                    mt = getattr(rc, "media_type", None)
+                    if mt:
+                        resp_content_types.add(str(mt))
+                if resp_schema is None and route.response_model is not None:
+                    resp_schema = _schema_name_from_type(route.response_model)
+                    if resp_schema == "object" and op_id:
+                        resp_schema = f"Response {str(op_id).replace('_', ' ').title()}"
+            contracts[(http_method, path)] = {
+                "operation_id": op_id,
+                "request_schema": req_schema,
+                "response_schema": resp_schema,
+                "response_content_types": sorted(resp_content_types),
+                "status_codes": sorted(status_codes),
+            }
+    return contracts
+
+
 def _operation_contracts(gw: Any) -> dict[tuple[str, str], dict[str, Any]]:
     app = getattr(gw, "_app", None)
-    if app is None or not hasattr(app, "openapi"):
+    if app is None:
         return {}
     route_signature = _openapi_route_signature(app)
     with _OPERATION_CONTRACT_CACHE_LOCK:
@@ -744,6 +935,12 @@ def _operation_contracts(gw: Any) -> dict[tuple[str, str], dict[str, Any]]:
             and isinstance(cached[1], dict)
         ):
             return cached[1]
+        direct = _contracts_from_fastapi_routes(app)
+        if direct is not None:
+            setattr(gw, _OPERATION_CONTRACT_CACHE_ATTR, (route_signature, direct))
+            return direct
+        if not hasattr(app, "openapi"):
+            return {}
         try:
             openapi = app.openapi()
         except Exception:
@@ -812,6 +1009,7 @@ def build_app_capabilities(gw: Any) -> dict[str, Any]:
 
     traffic = _traffic_summary(gw)
     now = time.time()
+    endpoints = _filter_endpoint_groups(gw, CLIENT_ENDPOINTS)
     return {
         "schema_version": APP_CAPABILITIES_SCHEMA_VERSION,
         "ts": now,
@@ -821,7 +1019,7 @@ def build_app_capabilities(gw: Any) -> dict[str, Any]:
         },
         "features": _feature_flags(gw),
         "runtime_products": _runtime_product_capabilities(gw),
-        "endpoints": _enrich_endpoint_specs(gw, CLIENT_ENDPOINTS),
+        "endpoints": _enrich_endpoint_specs(gw, endpoints),
         "probes": _enrich_endpoint_specs(gw, {"probes": PROBE_ENDPOINTS})["probes"],
         "validation_gates": gate_catalog(),
         "realtime": {
@@ -845,6 +1043,17 @@ def build_app_capabilities(gw: Any) -> dict[str, Any]:
                 "last_event_id_header": "Last-Event-ID",
                 "drop_policy": traffic.get("sse", {}).get("drop_policy"),
                 "large_event_policy": _large_event_policy(gw),
+            },
+            "events_ws": {
+                "path": CLIENT_LINKS["events_ws"],
+                "transport": "websocket",
+                "initial_snapshot": True,
+                "heartbeat_s": 15.0,
+                "default_max_hz": 10.0,
+                "max_hz_limit": 30.0,
+                "supports_type_filter": True,
+                "supports_dynamic_subscribe": True,
+                "event_types": list(SSE_EVENT_TYPES),
             },
             "teleop": {
                 "path": CLIENT_LINKS["teleop_ws"],
@@ -879,7 +1088,7 @@ def build_app_capabilities(gw: Any) -> dict[str, Any]:
             "commands": _command_policy(gw),
             "retry_safe_when_request_id_present": True,
         },
-        "links": dict(CLIENT_LINKS),
+        "links": client_links(gw),
     }
 
 
@@ -906,8 +1115,97 @@ def build_app_traffic(gw: Any) -> dict[str, Any]:
             usage="low_frequency_monitoring",
         ),
         "warnings": warnings,
-        "links": dict(CLIENT_LINKS),
+        "links": client_links(gw),
     }
+
+
+def _ts_is_fresh(value: Any, now: float, max_age_s: float = _TELEMETRY_ONLINE_MAX_AGE_S) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(ts) and -1.0 <= (now - ts) <= max_age_s
+
+
+def _robot_online(
+    gw: Any,
+    *,
+    now: float,
+    odometry: Any,
+    safety: Any,
+    localization_status: Any,
+    latest_robot_status: Any,
+    odom_received_at: Any,
+) -> bool:
+    """Derive robot online state from fresh brainstem, driver, nav, or odometry telemetry."""
+    if isinstance(latest_robot_status, Mapping) and _ts_is_fresh(latest_robot_status.get("ts"), now):
+        return latest_robot_status.get("connected") is True
+
+    now_mono = time.monotonic()
+    driver_info: Mapping[str, Any] | None = None
+    health_lock = getattr(gw, "_brainstem_health_lock", None)
+    if health_lock is not None:
+        with health_lock:
+            cached = getattr(gw, "_brainstem_health_cache", None)
+            cache_ts = getattr(gw, "_brainstem_health_cache_ts", 0.0)
+    else:
+        cached = getattr(gw, "_brainstem_health_cache", None)
+        cache_ts = getattr(gw, "_brainstem_health_cache_ts", 0.0)
+    if (
+        isinstance(cached, Mapping)
+        and isinstance(cache_ts, (int, float))
+        and cache_ts > 0.0
+        and (now_mono - float(cache_ts)) <= _TELEMETRY_ONLINE_MAX_AGE_S
+        and cached.get("status") != "unavailable"
+    ):
+        driver_info = cached
+    else:
+        env = str(getattr(gw, "_compiled_env", "") or os.environ.get("LINGTU_ENV") or "").strip().lower()
+        if env != "sim" or os.environ.get("LINGTU_DRIVER_STATUS_FILE", "").strip():
+            from gateway.routes.health import _probe_brainstem_safely
+
+            probed = _probe_brainstem_safely()
+            if isinstance(probed, Mapping) and probed.get("status") != "unavailable":
+                driver_info = probed
+
+    if driver_info is not None:
+        stale = driver_info.get("stale") is True
+        status = str(driver_info.get("status") or "").strip().lower()
+        if not stale and (driver_info.get("connected") is True or status in {"connected", "standby"}):
+            return True
+        if status in {"unreachable", "stale"}:
+            return False
+
+    avoid_bridge = getattr(gw, "_yunzhuo_avoid_bridge", None)
+    snap_fn = getattr(avoid_bridge, "snapshot", None) if avoid_bridge is not None else None
+    if callable(snap_fn):
+        try:
+            snap = snap_fn()
+        except Exception:
+            snap = None
+        if isinstance(snap, Mapping) and snap.get("available") is True:
+            updated = snap.get("updated_mono")
+            if (
+                isinstance(updated, (int, float))
+                and updated > 0.0
+                and (now_mono - float(updated)) <= _TELEMETRY_ONLINE_MAX_AGE_S
+            ):
+                return True
+
+    from gateway.services.native_control import status_is_fresh as native_status_is_fresh
+    from gateway.services.native_status import read_navigation_status
+
+    if native_status_is_fresh(read_navigation_status(), now_s=now):
+        return True
+
+    if _ts_is_fresh(odom_received_at, now):
+        return True
+    for payload in (odometry, safety, localization_status):
+        if isinstance(payload, Mapping) and _ts_is_fresh(payload.get("ts"), now):
+            return True
+    return False
 
 
 def build_app_bootstrap(gw: Any) -> dict[str, Any]:
@@ -921,7 +1219,19 @@ def build_app_bootstrap(gw: Any) -> dict[str, Any]:
         path_len = len(gw._last_path)
         teleop_active = gw._teleop_active
         localization_status = getattr(gw, "_localization_status", None)
+        latest_robot_status = getattr(gw, "_latest_robot_status", None)
+        odom_timestamps = getattr(gw, "_odom_timestamps", None)
+        odom_received_at = odom_timestamps[-1] if odom_timestamps else None
     teleop_clients = gw._teleop_client_count()
+    online = _robot_online(
+        gw,
+        now=now,
+        odometry=odometry,
+        safety=safety,
+        localization_status=localization_status,
+        latest_robot_status=latest_robot_status,
+        odom_received_at=odom_received_at,
+    )
 
     session = _safe_session(gw)
     icp_quality = float(getattr(gw, "_icp_quality", 0.0))
@@ -953,7 +1263,7 @@ def build_app_bootstrap(gw: Any) -> dict[str, Any]:
             "time": now,
         },
         "robot": {
-            "online": True,
+            "online": online,
             "has_odometry": odometry is not None,
             "model": model,
         },
@@ -984,5 +1294,5 @@ def build_app_bootstrap(gw: Any) -> dict[str, Any]:
         "capabilities": _feature_flags(gw),
         "runtime_products": _runtime_product_capabilities(gw),
         "capabilities_endpoint": CLIENT_LINKS["capabilities"],
-        "links": dict(CLIENT_LINKS),
+        "links": client_links(gw),
     }

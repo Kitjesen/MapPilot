@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import time
 from typing import Any
 
 from gateway.services.sse import should_emit_raster
@@ -95,16 +96,20 @@ def handle_global_path(gw: Any, path: Any) -> None:
 
 
 def handle_local_path(gw: Any, path: Any) -> None:
-    gw._local_path_throttle = getattr(gw, "_local_path_throttle", 0) + 1
     try:
         points = _path_points(path)
-        # Empty paths are control-plane clears and must not be sampled away.
-        if points and gw._local_path_throttle % 5 != 0:
+        now = time.monotonic()
+        last_sent = float(getattr(gw, "_local_path_last_sent_mono", -1.0) or -1.0)
+        prev_points = getattr(gw, "_last_local_path", None) or []
+        # Always forward clears and the first non-empty path after empty immediately;
+        # rate-cap only rapid steady-state updates (~12 Hz max).
+        if points and prev_points and last_sent >= 0.0 and (now - last_sent) < 0.08:
             return
         identity = _path_identity(path)
         with gw._state_lock:
             gw._last_local_path = points
             gw._last_local_path_meta = identity
+            gw._local_path_last_sent_mono = now if points else -1.0
         gw.push_event({"type": "local_path", "points": points, **identity})
     except Exception as exc:
         logger.debug("_on_local_path: failed to build points: %s", exc)

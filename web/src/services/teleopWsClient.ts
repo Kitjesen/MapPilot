@@ -147,9 +147,21 @@ export class TeleopWsClient {
   }
 
   connect(options?: { takeover?: boolean }): void {
+    const takeover = Boolean(options?.takeover)
+    if (takeover && this.socket) {
+      // Force a fresh handshake carrying takeover=1 even when already open
+      // (for example, reclaiming after external_control_in_use).
+      const prev = this.socket
+      this.socket = null
+      if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+      this.clearPendingInput()
+      this.inputWindow = null
+      try { prev.close() } catch { /* ignore close race */ }
+    }
     this.reconnectEnabled = true
     this.occupiedRetries = 0
-    this.pendingTakeover = Boolean(options?.takeover)
+    this.pendingTakeover = takeover
     this.openSocket()
   }
 

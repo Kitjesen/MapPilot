@@ -7,6 +7,6 @@ license = "Apache-2.0"
 
 [lib]
 name = "lingtu_recording_core_rs"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]

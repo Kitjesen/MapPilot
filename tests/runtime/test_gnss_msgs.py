@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from runtime.msgs.gnss import GnssFix, GnssFixType, GnssOdom
+from runtime.msgs.gnss import GnssFix, GnssFixType
 
 
 def test_gnss_fix_ros_dict_shape() -> None:
@@ -28,29 +28,3 @@ def test_gnss_fix_ros_dict_shape() -> None:
     assert ros["header"] == {"stamp": {"sec": 1, "nanosec": 250_000_000}, "frame_id": "gnss"}
     assert ros["status"] == {"status": 2, "service": 1}
     assert ros["position_covariance_type"] == 3
-
-
-def test_gnss_odom_ros_dict_shape() -> None:
-    odom = GnssOdom(
-        east=1.0,
-        north=2.0,
-        up=3.0,
-        ve=0.1,
-        vn=0.2,
-        vu=0.3,
-        cov_e=0.01,
-        cov_n=0.02,
-        cov_u=0.03,
-        ts=2.5,
-        frame_id="map",
-    )
-
-    ros = odom.to_ros_dict()
-
-    assert set(ros) == {"header", "child_frame_id", "pose", "twist"}
-    assert ros["header"] == {"stamp": {"sec": 2, "nanosec": 500_000_000}, "frame_id": "map"}
-    assert ros["pose"]["pose"]["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
-    assert ros["pose"]["covariance"][0] == 0.01
-    assert ros["pose"]["covariance"][7] == 0.02
-    assert ros["pose"]["covariance"][14] == 0.03
-    assert ros["twist"]["twist"]["linear"] == {"x": 0.1, "y": 0.2, "z": 0.3}

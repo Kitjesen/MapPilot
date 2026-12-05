@@ -183,8 +183,6 @@ class GatewayModule(Module, layer=6):
     agent_message: In[dict]  # from SemanticPlanner -chat-facing messages
     gnss_fusion_health: In[dict]  # from SLAM GNSS/alignment diagnostics
     localization_status: In[dict]  # from SLAM health (cov_trace, iter_num, ...)
-    tare_stats: In[dict]  # from TAREExplorerModule -exploration diag
-    supervisor_state: In[dict]  # from ExplorationSupervisorModule -watchdog
     thermal: In[ThermalMeasurement]
     acoustic: In[AcousticMeasurement]
     semantic: In[SemanticMeasurement]
@@ -324,10 +322,6 @@ class GatewayModule(Module, layer=6):
         init_cloud_and_frame_state(self, frame_tree=frame_tree)
         self._environment_map_feedback = EnvironmentMapFeedback()
 
-        self._go2rtc_upstream: str = os.environ.get(
-            "LINGTU_GO2RTC_URL",
-            "http://127.0.0.1:1984",
-        )
         self._webrtc_upstream = os.environ.get("LINGTU_WEBRTC_URL", "")
         self._webrtc_status_file = os.environ.get("LINGTU_VIDEO_STATUS_FILE", "")
         self._webrtc_rotation = self.resolve_webrtc_rotation()
@@ -658,16 +652,6 @@ class GatewayModule(Module, layer=6):
         from gateway.services.localization_status import handle_localization_status
 
         handle_localization_status(self, state)
-
-    def _on_tare_stats(self, stats: dict) -> None:
-        from gateway.services.event_handlers import handle_tare_stats
-
-        handle_tare_stats(self, stats)
-
-    def _on_exploration_supervisor(self, state: dict) -> None:
-        from gateway.services.event_handlers import handle_exploration_supervisor
-
-        handle_exploration_supervisor(self, state)
 
     def _on_global_path(self, path: Path | list) -> None:
         from gateway.services.viewer_events import handle_global_path

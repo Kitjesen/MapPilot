@@ -6,7 +6,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1]
-SOURCE = WEB / "public/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"
+ROOT = WEB.parent
+SOURCE = ROOT / "tools/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"
 TARGET = WEB / "src/components/scene3d/robot/go2UrdfSpec.ts"
 
 
@@ -38,7 +39,7 @@ def generate():
                "parent": joint.find("parent").get("link"), "child": joint.find("child").get("link"),
                "origin": origin(joint.find("origin")), "axis": vector(joint.find("axis"), "xyz", "1 0 0")}
               for joint in robot.findall("joint")]
-    rows = [f"// Generated from {SOURCE.relative_to(WEB).as_posix()}.",
+    rows = [f"// Generated from {SOURCE.relative_to(ROOT).as_posix()}.",
             "// Regenerate with: python web/scripts/generate-go2-urdf.py", "export const GO2_URDF = {", "  links: ["]
     rows.extend("    " + json.dumps(value, separators=(",", ":")) + "," for value in links)
     rows.extend(["  ],", "  joints: ["])

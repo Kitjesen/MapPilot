@@ -245,7 +245,9 @@ impl Mppi3dController {
         // Closed-loop laterally-shifted shoulder-tracking seeds along `ref_local` normals.
         let shoulder_specs: &[(f64, f64, f64)] = if in_stair_regime {
             &[
-                (0.45_f64, 0.85_f64, 0.45_f64),
+                (0.22_f64, 0.85_f64, 0.45_f64),
+                (-0.22, 0.85, 0.45),
+                (0.45, 0.85, 0.45),
                 (-0.45, 0.85, 0.45),
                 (0.62, 0.65, 0.40),
                 (-0.62, 0.65, 0.40),

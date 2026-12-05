@@ -29,7 +29,7 @@ from diagnostics.runtime_contract import (
     runtime_data_flow_topics,
 )
 from message.topics import TOPICS
-from runtime.adapters.topics import adapter_remappings
+from runtime.adapters.topics import adapter_aliases
 from runtime.tf.frames import (
     FRAME_LINKS,
     REAL_RUNTIME_REQUIRED_TOPIC_FRAME_IDS,
@@ -104,7 +104,6 @@ def test_named_frame_helpers_are_canonical_runtime_contract() -> None:
 
 def test_core_message_defaults_use_runtime_frame_helpers() -> None:
     from runtime.msgs.geometry import PoseStamped, Transform, TwistStamped
-    from runtime.msgs.gnss import GnssOdom
     from runtime.msgs.nav import OccupancyGrid, Odometry, Path
     from runtime.msgs.semantic import GoalResult, SceneGraph
     from runtime.msgs.sensor import Image, PointCloud2
@@ -125,12 +124,12 @@ def test_core_message_defaults_use_runtime_frame_helpers() -> None:
     assert SceneGraph().frame_id == map_frame_id()
     assert GoalResult().as_pose_stamped().frame_id == map_frame_id()
     assert PointCloud2().frame_id == map_frame_id()
-    assert GnssOdom().frame_id == map_frame_id()
     assert Image().frame_id == camera_frame_id()
 
 
 def test_ltlio_adapter_exposes_native_odometry_source() -> None:
-    assert adapter_remappings("ltlio")["/Odometry"] == TOPICS.odometry
+    targets = {alias.source: alias.target for alias in adapter_aliases("ltlio")}
+    assert targets["/Odometry"] == TOPICS.odometry
 
 
 def _safe_report() -> dict:

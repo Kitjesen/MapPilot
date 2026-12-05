@@ -309,10 +309,6 @@ def test_binary_provenance_tracks_slam_core_and_dependency_changes(
         fake_root / "src/kernels/transport/zenoh_bus/src/lib.rs",
         fake_root / "src/message/idl/messages.idl",
         fake_root / "src/message/topics/core.yaml",
-        fake_root / "cmake/LingTuZenoh.cmake",
-        fake_root / "src/message/generated/topics.hpp",
-        fake_root / "src/transport/dds/profile.hpp",
-        fake_root / "src/transport/zenoh/bus.hpp",
     )
     for source in source_files:
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -357,12 +353,14 @@ def test_binary_provenance_covers_transitive_native_build_contracts(
             "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "navigation_control": (
-            "src/message/protocol/exploration.hpp",
-            "src/message/protocol/operator_motion.hpp",
+            "src/kernels/nav/nav_client/Cargo.toml",
+            "src/kernels/nav/nav_client/src/client.rs",
+            "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "sensor_publisher": (
-            "src/drivers/real/lidar/sdk2_stream/CMakeLists.txt",
-            "src/drivers/real/lidar/native",
+            "src/kernels/drivers/livox_lidar/Cargo.toml",
+            "src/kernels/drivers/livox_lidar/src",
+            "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
     }
     for artifact, suffixes in expected_suffixes.items():
@@ -478,23 +476,17 @@ def test_binary_provenance_tracks_c_abi_header_changes(
 ) -> None:
     fake_root = tmp_path / "source-root"
     nav_rt = fake_root / "src" / "kernels" / "nav" / "nav_rt"
+    nav_client = fake_root / "src" / "kernels" / "nav" / "nav_client"
     zenoh_bus = fake_root / "src" / "kernels" / "transport" / "zenoh_bus"
     common_files = (
         fake_root / "src" / "message" / "idl" / "messages.idl",
         fake_root / "src" / "message" / "topics" / "core.yaml",
-        fake_root / "cmake" / "LingTuZenoh.cmake",
-        fake_root / "src" / "message" / "generated" / "topics.hpp",
-        fake_root / "src" / "transport" / "dds" / "profile.hpp",
-        fake_root / "src" / "transport" / "zenoh" / "bus.hpp",
-        fake_root / "src" / "message" / "protocol" / "exploration.hpp",
-        fake_root / "src" / "message" / "protocol" / "inspection.hpp",
-        fake_root / "src" / "message" / "protocol" / "navigation.hpp",
-        fake_root / "src" / "message" / "protocol" / "operator_motion.hpp",
     )
     sources = (
         nav_rt / "Cargo.toml",
         nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
-        nav_rt / "src" / "client.rs",
+        nav_client / "Cargo.toml",
+        nav_client / "src" / "client.rs",
         zenoh_bus / "Cargo.toml",
         zenoh_bus / "src" / "lib.rs",
         *common_files,
@@ -507,7 +499,7 @@ def test_binary_provenance_tracks_c_abi_header_changes(
     client_library = tmp_path / "liblingtu_nav_client.so"
     control.write_bytes(b"control")
     client_library.write_bytes(b"client")
-    c_api_source = nav_rt / "src" / "nav_client_c_api.rs"
+    c_api_source = nav_client / "src" / "nav_client_c_api.rs"
     c_api_source.write_text("abi", encoding="utf-8")
     future_ns = time.time_ns() + 1_000_000_000
     os.utime(c_api_source, ns=(future_ns, future_ns))
@@ -525,18 +517,15 @@ def test_binary_provenance_tracks_sensor_publisher_idl_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_root = tmp_path / "source-root"
-    publisher_source = fake_root / "src" / "drivers" / "real" / "lidar" / "sdk2_stream" / "main.cpp"
-    publisher_cmake = publisher_source.with_name("CMakeLists.txt")
+    publisher_source = fake_root / "src" / "kernels" / "drivers" / "livox_lidar" / "src" / "bin" / "livox_sdk2_stream.rs"
+    publisher_cargo = fake_root / "src" / "kernels" / "drivers" / "livox_lidar" / "Cargo.toml"
     common_files = (
         fake_root / "src" / "message" / "idl" / "messages.idl",
         fake_root / "src" / "message" / "topics" / "core.yaml",
-        fake_root / "cmake" / "LingTuZenoh.cmake",
-        fake_root / "src" / "message" / "generated" / "topics.hpp",
-        fake_root / "src" / "transport" / "dds" / "profile.hpp",
-        fake_root / "src" / "transport" / "zenoh" / "bus.hpp",
-        fake_root / "src" / "drivers" / "real" / "lidar" / "native" / "dds_module.cpp",
+        fake_root / "src" / "kernels" / "transport" / "zenoh_bus" / "Cargo.toml",
+        fake_root / "src" / "kernels" / "transport" / "zenoh_bus" / "src" / "lib.rs",
     )
-    for source in (publisher_source, publisher_cmake, *common_files):
+    for source in (publisher_source, publisher_cargo, *common_files):
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("source", encoding="utf-8")
 
@@ -937,18 +926,19 @@ def test_preflight_rejects_mixed_native_boot_clock_platforms(
 
 def test_typed_operator_motion_cli_owns_fail_closed_lifecycle() -> None:
     cli_source = Path("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs").read_text(encoding="utf-8")
-    client_source = Path("src/kernels/nav/nav_rt/src/client.rs").read_text(encoding="utf-8")
+    client_source = Path("src/kernels/nav/nav_client/src/client.rs").read_text(encoding="utf-8")
     start = client_source.index("pub fn send_operator_motion(")
     implementation = client_source[start:]
 
     assert '"operator-motion" | "teleop"' in cli_source
-    assert "client.send_operator_motion(" in cli_source
-    assert "topics::OPERATOR_MOTION_CONTROL" in implementation
-    assert "topics::OPERATOR_MOTION_SAMPLE" in implementation
-    assert "topics::OPERATOR_MOTION_ACK" in implementation
-    assert "enums::OperatorMotionAction::CLAIM" in implementation
-    assert "enums::OperatorMotionAction::RELEASE" in implementation
-    assert "deadman: true" in implementation
+    assert "run_operator_motion(" in cli_source
+    for source in (cli_source, implementation):
+        assert "topics::OPERATOR_MOTION_CONTROL" in source
+        assert "topics::OPERATOR_MOTION_SAMPLE" in source
+        assert "topics::OPERATOR_MOTION_ACK" in source
+        assert "enums::OperatorMotionAction::CLAIM" in source
+        assert "enums::OperatorMotionAction::RELEASE" in source
+        assert "deadman: true" in source
     assert "sendTeleop" not in cli_source
     assert "sendTeleop" not in implementation
 

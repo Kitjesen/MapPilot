@@ -87,7 +87,7 @@ def test_both_cmake_surfaces_build_core_and_register_focused_test() -> None:
 
 def test_linux_endpoint_build_gate_requires_control_loop_health_ctest() -> None:
     script = _read(BUILD_SCRIPT)
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
 
 
 def test_gateway_obeys_native_hold_and_projects_health_metrics() -> None:

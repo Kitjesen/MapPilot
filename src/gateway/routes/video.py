@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
-from gateway.schemas import Go2RTCStatusResponse, WebRTCStatusResponse
+from gateway.schemas import WebRTCStatusResponse
 from gateway.services.media_status import build_camera_video_diagnostics
 
 
@@ -84,66 +84,11 @@ def _load_httpx() -> Any | None:
     return httpx
 
 
-def _go2rtc_active_streams(data: Any) -> list[str]:
-    if not isinstance(data, dict):
-        return []
-    active: list[str] = []
-    for name, entry in data.items():
-        if not isinstance(entry, dict):
-            continue
-        producers = entry.get("producers")
-        if not isinstance(producers, list):
-            continue
-        for producer in producers:
-            if not isinstance(producer, dict):
-                continue
-            bytes_recv = producer.get("bytes_recv")
-            if isinstance(bytes_recv, (int, float)) and bytes_recv > 0:
-                active.append(str(name))
-                break
-            receivers = producer.get("receivers")
-            if isinstance(receivers, list) and any(
-                isinstance(r, dict)
-                and isinstance(r.get("packets"), (int, float))
-                and r["packets"] > 0
-                for r in receivers
-            ):
-                active.append(str(name))
-                break
-    return active
-
-
 def register_video_routes(app: Any, gw: Any) -> None:
-    go2rtc = gw._go2rtc_upstream.rstrip("/")
-    native_endpoint = getattr(gw, "_webrtc_upstream", "")
-    endpoint = native_endpoint or go2rtc + "/api/webrtc"
-    backend = "native" if native_endpoint else "go2rtc"
+    endpoint = str(getattr(gw, "_webrtc_upstream", "") or "").strip()
     ice_servers = getattr(gw, "_webrtc_ice_servers", [])
     rotation = getattr(gw, "_webrtc_rotation", 0)
     status_file = getattr(gw, "_webrtc_status_file", "")
-
-    @app.get(
-        "/api/v1/webrtc/go2rtc/status",
-        summary="Probe the optional go2rtc endpoint",
-        response_model=Go2RTCStatusResponse,
-    )
-    async def go2rtc_status() -> dict[str, Any]:
-        httpx = _load_httpx()
-        if httpx is None:
-            return {"available": False, "reason": "httpx_missing"}
-        try:
-            async with httpx.AsyncClient(timeout=0.5) as client:
-                response = await client.get(go2rtc + "/api/streams")
-            if response.status_code != 200:
-                return {"available": False, "status": response.status_code}
-            data = response.json()
-            return {
-                "available": True,
-                "streams": list(data) if isinstance(data, dict) else [],
-                "active_streams": _go2rtc_active_streams(data),
-            }
-        except (httpx.HTTPError, ValueError) as error:
-            return {"available": False, "reason": type(error).__name__}
 
     @app.get(
         "/api/v1/webrtc/status",
@@ -153,9 +98,9 @@ def register_video_routes(app: Any, gw: Any) -> None:
     async def media_status() -> dict[str, Any]:
         httpx = _load_httpx()
         if httpx is None:
-            status = {"available": False, "reason": "httpx_missing"}
-        elif not native_endpoint:
-            status = await go2rtc_status()
+            status: dict[str, Any] = {"available": False, "reason": "httpx_missing"}
+        elif not endpoint:
+            status = {"available": False, "reason": "webrtc_not_configured", "streams": []}
         else:
             try:
                 async with httpx.AsyncClient(timeout=0.5) as client:
@@ -167,16 +112,20 @@ def register_video_routes(app: Any, gw: Any) -> None:
                 }
             except httpx.HTTPError as error:
                 status = {"available": False, "reason": type(error).__name__}
-        if native_endpoint:
+        if endpoint:
             source = _native_source_status(status_file)
             status["whep_available"] = status["available"]
             if source["source_ready"] is False:
                 status["available"] = False
                 status.setdefault("reason", source["source_reason"])
             status.update(source)
+        else:
+            status["whep_available"] = False
+            status["source_ready"] = None
+            status["source_status"] = None
         return {
             **status,
-            "backend": backend,
+            "backend": "native",
             "ice_servers": ice_servers,
             "rotation_degrees": rotation,
         }
@@ -198,14 +147,14 @@ def register_video_routes(app: Any, gw: Any) -> None:
         httpx = _load_httpx()
         if httpx is None:
             return JSONResponse({"error": "httpx_missing"}, status_code=503)
-        parameters = None if native_endpoint else {"src": request.query_params.get("src", "cam")}
+        if not endpoint:
+            return JSONResponse({"error": "media_unconfigured"}, status_code=503)
         try:
             # Native WHEP waits up to 30 seconds for complete ICE gathering.
             async with httpx.AsyncClient(timeout=35.0) as client:
                 response = await wait_for(
                     client.post(
                         endpoint,
-                        params=parameters,
                         content=await request.body(),
                         headers={"content-type": "application/sdp"},
                     ),
@@ -222,6 +171,8 @@ def register_video_routes(app: Any, gw: Any) -> None:
         httpx = _load_httpx()
         if httpx is None:
             return JSONResponse({"error": "httpx_missing"}, status_code=503)
+        if not endpoint:
+            return JSONResponse({"error": "media_unconfigured"}, status_code=503)
         try:
             resource = _resource_url(endpoint, resource_path, request.url.query)
         except ValueError:

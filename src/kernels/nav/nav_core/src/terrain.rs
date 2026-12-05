@@ -198,7 +198,7 @@ fn median_f32(values: &mut [f32]) -> f32 {
         a.partial_cmp(b).unwrap_or(Ordering::Equal)
     });
     let upper = *mid_val;
-    if values.len() % 2 != 0 {
+    if !values.len().is_multiple_of(2) {
         return upper;
     }
     let lower = values[..mid]
@@ -1030,7 +1030,7 @@ impl TerrainAnalysisCore {
                     + self.planar_grad_x[vidx] * ((e.x as f64 - center_x) as f32)
                     + self.planar_grad_y[vidx] * ((e.y as f64 - center_y) as f32);
                 let mut dz = e.z - ground_z;
-                if dz < 0.0 && dz >= -0.04 {
+                if (-0.04..0.0).contains(&dz) {
                     dz = 0.0;
                 }
                 if self.p.consider_drop {

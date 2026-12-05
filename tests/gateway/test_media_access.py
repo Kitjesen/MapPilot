@@ -14,7 +14,6 @@ MEDIA_REQUESTS = [
     ("GET", "/api/v1/camera/snapshot"),
     ("GET", "/api/v1/camera/diagnostics"),
     ("GET", "/api/v1/webrtc/status"),
-    ("GET", "/api/v1/webrtc/go2rtc/status"),
     ("POST", "/api/v1/webrtc/whep"),
     ("DELETE", "/api/v1/webrtc/sessions/whep/resource/session-1"),
 ]
@@ -145,6 +144,7 @@ def test_gateway_media_cors_preflight_does_not_require_a_viewer_token(monkeypatc
             assert denied.headers["access-control-allow-origin"] == "http://localhost:5050"
             accepted = client.get("/api/v1/camera/status", headers={**headers, "Authorization": f"Bearer {TOKEN}"})
             assert accepted.status_code == 200
-            assert accepted.headers["access-control-expose-headers"] == "Location, ETag"
+            exposed = {item.strip() for item in accepted.headers["access-control-expose-headers"].split(",")}
+            assert {"Location", "ETag", "X-Lingtu-Minimap-Meta"} <= exposed
     finally:
         gateway.stop()

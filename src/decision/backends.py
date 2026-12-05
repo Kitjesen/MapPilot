@@ -18,9 +18,16 @@ class BackendManager:
     def __init__(self, system_modules: dict[str, Any]):
         self.vector_memory = self._safe_get(system_modules, "VectorMemoryModule")
         self.tagged_locations = self._safe_get(system_modules, "TaggedLocationsModule")
-        self.topo_graph = self._safe_get(system_modules, "TopologySemGraph")
-        self.llm_module = self._safe_get(system_modules, "LLMModule")
         self.semantic_mapper = self._safe_get(system_modules, "SemanticMapperModule")
+        # TopologySemGraph is owned by SemanticMapperModule._tsg,
+        # not registered as a standalone Host Module key.
+        self.topo_graph = (
+            system_modules.get("TopologySemGraph")
+            or getattr(self.semantic_mapper, "_tsg", None)
+        )
+        if self.topo_graph is None:
+            logger.debug("[BackendManager] TopologySemGraph not loaded, feature degraded")
+        self.llm_module = self._safe_get(system_modules, "LLMModule")
         self._system_modules = system_modules
 
     def _safe_get(self, modules: dict[str, Any], name: str) -> Any | None:

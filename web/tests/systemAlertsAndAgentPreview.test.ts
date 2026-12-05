@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { deriveSystemAlerts, pruneDismissedAlerts } from '../src/services/systemAlerts.ts'
 import { extractAgentGoalPreview } from '../src/services/agentTargetPreview.ts'
@@ -63,7 +64,7 @@ test('deriveSystemAlerts translates native waiting_for_odometry and ignores stal
     'zh',
   )
   assert.equal(waitingAlerts.length, 1)
-  assert.equal(waitingAlerts[0].label, '等待定位数据')
+  assert.equal(waitingAlerts[0].label, '等待定位')
 
   const staleGoalAlerts = deriveSystemAlerts(
     baseSseState({ session: { product: 'map', mode: 'mapping', active_map: null } } as Partial<SSEState>),
@@ -175,4 +176,104 @@ test('prunes cleared dismissed alerts', () => {
 
   const empty = pruneDismissedAlerts(pruned, [])
   assert.deepEqual(empty, {})
+})
+
+// Active relocalization progress replaces static tf_missing hold with live phase and percentage.
+test('surfaces relocalization progress and suppresses duplicate tf_missing', () => {
+  const sse = baseSseState({
+    mode: { mode: 'nav', active_map: 'office' } as SSEState['mode'],
+    slamDiag: {
+      type: 'slam_diag',
+      data: {
+        state: 'LOCALIZING',
+        relocalization_progress: {
+          active: true,
+          phase: 'global_search',
+          progress: 0.54,
+          attempt: 2,
+          elapsed_s: 6.2,
+        },
+      },
+    } as SSEState['slamDiag'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'relocalizing', pose_fresh: false, confidence: 0 },
+    },
+  } as Partial<SSEState>)
+  const nav = {
+    motion: { permission: 'HELD', reason: 'tf_missing' },
+    task: { state: 'IDLE', reason: 'tf_missing' },
+  } as unknown as NavigationStatusResponse
+
+  assert.deepEqual(deriveSystemAlerts(sse, nav, 100, 'zh'), [
+    {
+      id: 'loc-relocalizing',
+      severity: 'info',
+      label: '重定位 第2次 · 全局搜索 54%',
+      progress: 0.54,
+      dismissible: false,
+    },
+  ])
+})
+
+// Surfaces center-unlock, avoidance degradation, and one-click relocalize alerts.
+test('control authority alerts', () => {
+  const centerUnlock = baseSseState({
+    mode: {
+      mode: 'teleop_avoid',
+      active_map: null,
+      control_state: {
+        owner: 'yunzhuo_avoid',
+        yunzhuo: { delegated: true, await_center_unlock: true, available: true },
+      },
+    } as SSEState['mode'],
+  })
+  assert.deepEqual(
+    deriveSystemAlerts(centerUnlock, null, 100, 'zh').map(a => [a.id, a.label]),
+    [['rc-center-unlock', '摇杆回中解锁']],
+  )
+
+  const degraded = baseSseState({
+    mode: {
+      mode: 'teleop_avoid',
+      active_map: null,
+      control_state: {
+        owner: 'idle',
+        delegation_degraded: true,
+        yunzhuo: { delegated: false, await_center_unlock: false, available: false },
+      },
+    } as SSEState['mode'],
+  })
+  assert.deepEqual(
+    deriveSystemAlerts(degraded, null, 100, 'zh').map(a => [a.id, a.label]),
+    [['avoid-degraded', '避障未接管']],
+  )
+
+  const rawTeleop = baseSseState({
+    mode: {
+      mode: 'teleop',
+      active_map: null,
+      control_state: {
+        effective_owner: 'yunzhuo_direct',
+        delegated: false,
+        mode: 'teleop',
+      },
+    } as SSEState['mode'],
+  })
+  assert.deepEqual(deriveSystemAlerts(rawTeleop, null, 100, 'zh'), [])
+
+  const degradedLoc = baseSseState({
+    mode: { mode: 'nav', active_map: 'office' } as SSEState['mode'],
+    stateSnapshot: {
+      ts: 100,
+      localization: { state: 'degraded', pose_fresh: true, confidence: 0.5 },
+    },
+  } as Partial<SSEState>)
+  const locAlerts = deriveSystemAlerts(degradedLoc, null, 100, 'zh')
+  assert.equal(locAlerts[0]?.id, 'loc-degraded')
+  assert.equal(locAlerts[0]?.action, 'relocalize')
+
+  const stripSource = readFileSync(new URL('../src/components/SystemAlertStrip.tsx', import.meta.url), 'utf8')
+  assert.match(stripSource, /alert\.action === 'relocalize'/)
+  assert.match(stripSource, /自动重定位/)
 })

@@ -10,13 +10,40 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def find_headless() -> Path:
     configured = os.environ.get("LINGTU_HEADLESS_EXE")
-    default = ("build/artifact-check/Release/octoplanner3d_headless.exe" if os.name == "nt"
-               else "build/nav_endpoint/octoplanner3d_runtime/octoplanner3d_headless")
-    candidates = [Path(configured)] if configured else [ROOT / default]
+    if configured:
+        candidates = [Path(configured)]
+    else:
+        exe = "octoplanner3d_headless.exe" if os.name == "nt" else "octoplanner3d_headless"
+        candidates = [
+            ROOT / "build/cargo-target/release" / exe,
+            ROOT / "build/cargo-target/debug" / exe,
+            ROOT / "target/release" / exe,
+            ROOT / "target/debug" / exe,
+        ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     raise unittest.SkipTest("build octoplanner3d_headless or set LINGTU_HEADLESS_EXE")
+
+
+def write_floor_pcd(path: Path) -> None:
+    points = [
+        f"{(x + 0.5) * 0.2:.3f} {(y + 0.5) * 0.2:.3f} 0.0"
+        for x in range(-10, 11)
+        for y in range(-6, 7)
+    ]
+    header = [
+        "VERSION 0.7",
+        "FIELDS x y z",
+        "SIZE 4 4 4",
+        "TYPE F F F",
+        "COUNT 1 1 1",
+        f"WIDTH {len(points)}",
+        "HEIGHT 1",
+        f"POINTS {len(points)}",
+        "DATA ascii",
+    ]
+    path.write_text("\n".join(header + points) + "\n", encoding="utf-8")
 
 
 def invoke(headless: Path, request: dict) -> tuple[int, dict]:
@@ -41,7 +68,7 @@ class HeadlessBenchmarkTest(unittest.TestCase):
         for samples in [0, -1, 1.5, 2147483648]:
             with self.subTest(samples=samples):
                 code, result = invoke(self.headless, {
-                    "map_path": str(self.directory / "missing.ot"),
+                    "map_path": str(self.directory / "missing.pcd"),
                     "start": [0, 0, 0], "goal": [1, 0, 0],
                     "benchmark": {"samples": samples,
                                   "cache_directory": str(self.directory / "cache")},
@@ -54,19 +81,13 @@ class HeadlessBenchmarkTest(unittest.TestCase):
 
 
 def check_warm_query(headless: Path, tmp_path: Path) -> None:
-    suffix = headless.suffix
-    maker = headless.with_name("octoplanner3d_make_test_octomap" + suffix)
-    assert maker.is_file(), "build octoplanner3d_make_test_octomap for the fixture"
-    map_path = tmp_path / "map.bt"
-    subprocess.run(
-        [str(maker), "--output", str(map_path)],
-        capture_output=True, text=True, check=True, timeout=30,
-    )
+    map_path = tmp_path / "map.pcd"
+    write_floor_pcd(map_path)
     request = {
-        "map_path": str(map_path), "start": [-4.1, -.1, .45], "goal": [-3.1, -.1, .45],
-        "options": {"robot_radius": .1, "support_height_m": .35,
+        "map_path": str(map_path), "start": [-1.5, 0.1, 0.35], "goal": [1.5, 0.1, 0.35],
+        "options": {"robot_radius": .15, "support_height_m": .35,
                     "search_resolution_m": .2,
-                    "support_height_tolerance_m": .1, "max_slope": .7},
+                    "support_height_tolerance_m": .05, "max_slope": .7},
     }
     code, normal = invoke(headless, request)
     assert code == 0, normal

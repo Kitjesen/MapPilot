@@ -67,8 +67,9 @@ def _load_plan(environment: Mapping[str, str]) -> RunPlan:
         from lingtu.assembly.profiles import load_profile
 
         robot = str(environment.get("LINGTU_ROBOT") or "").strip() or None
-        raw_profile = str(environment.get("LINGTU_PROFILE") or "standard").strip().lower()
-        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else "standard")
+        default_profile = "semantic" if environment.get("LINGTU_AGENT_SIDECAR") == "1" else "standard"
+        raw_profile = str(environment.get("LINGTU_PROFILE") or default_profile).strip().lower()
+        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else default_profile)
         plan = compile_profile_run_plan(
             profile_spec.name,
             "real",

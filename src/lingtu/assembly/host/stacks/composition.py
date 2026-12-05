@@ -13,9 +13,7 @@ from runtime.host import HostBuilder, autoconnect
 
 from .conversation import conversation
 from .driver import driver
-from .exploration import exploration
 from .gateway import gateway
-from .lidar import lidar
 from .localization import slam
 from .measurements import measurements
 from .memory import DEFAULT_SEMANTIC_DIR, memory
@@ -26,8 +24,6 @@ from .perception import perception
 from .semantic_tasks import planner as planner_stack
 from .settings import (
     driver_stack_config,
-    exploration_stack_config,
-    needs_lidar_for_slam,
     perception_stack_config,
 )
 
@@ -67,16 +63,6 @@ def compose_full_stack_modules(
         enable_semantic=enable_semantic,
     )
     perception_config = perception_stack_config(config, driver_module=driver_module)
-    exploration_config = exploration_stack_config(config)
-    enable_lidar = _optional_bool(config.get("enable_lidar"))
-    if enable_lidar is None:
-        enable_lidar = needs_lidar_for_slam(slam_profile)
-    lidar_backend = str(
-        config.get(
-            "lidar_backend",
-            "mujoco" if driver_module == "MujocoDriverModule" else "mid360",
-        )
-    )
     services_config = dict(config)
     enable_goals = bool(services_config.pop("enable_goals", True))
     enable_semantic_planning = bool(
@@ -84,11 +70,6 @@ def compose_full_stack_modules(
     )
     return autoconnect(
         driver(robot, **driver_config) if enable_robot_driver else HostBuilder(),
-        lidar(
-            ip=config.get("lidar_ip"),
-            enabled=enable_lidar,
-            backend=lidar_backend,
-        ),
         slam(
             slam_profile,
             localization_adapter=localization_adapter_for_config(config) or None,
@@ -136,7 +117,6 @@ def compose_full_stack_modules(
             **services_config,
         ),
         navigation() if enable_navigation else HostBuilder(),
-        exploration(**exploration_config),
         gateway(
             gateway_port,
             mcp_port=config.get("mcp_port", 8090),
@@ -151,11 +131,3 @@ def compose_full_stack_modules(
         if enable_gateway
         else HostBuilder(),
     )
-
-
-def _optional_bool(value: Any) -> bool | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value.strip().lower() not in {"0", "false", "no", "off", ""}
-    return bool(value)

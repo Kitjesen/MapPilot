@@ -196,7 +196,7 @@ def test_non_go2_urdf_does_not_inherit_go2_joint_pose(tmp_path):
 def test_raised_go2_export_uses_installation_urdf_and_reports_missing_camera(tmp_path):
     raised = DEFAULT_URDF.with_name("go2_mid360_raised_frame.urdf")
     report = export_body(raised, tmp_path / "raised.body2")
-    assert report["urdf"] == "web/public/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf"
+    assert report["urdf"] == "tools/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf"
     assert report["model_report"]["urdf"] == report["urdf"]
     assert {"mid360_box", "mid360_lid", "livox_frame"} <= {part["link"] for part in report["parts"]}
     assert "mid360_base" not in {part["link"] for part in report["parts"]}

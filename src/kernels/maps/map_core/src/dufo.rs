@@ -516,6 +516,7 @@ fn erode_z(zm: u64, c: u64, zp: u64) -> u64 {
     c & neg & pos
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn erode_3x3x3_word(g: &[u64; 27]) -> u64 {
     // g is indexed by (dz+1)*9 + (dy+1)*3 + (dx+1)
@@ -530,8 +531,54 @@ fn erode_3x3x3_word(g: &[u64; 27]) -> u64 {
     erode_z(ey[0], ey[1], ey[2])
 }
 
+/// Computes the separable X-then-Y eroded 16x16 word slice at `z_idx in -1..=16`.
+fn erode_xy_slice(nb_blocks: &[Option<&BitBlock>; 27], z_idx: i32, out_ey: &mut [u64; 256]) {
+    let (bz_off, lz) = if z_idx < 0 {
+        (0usize, 15usize)
+    } else if z_idx >= 16 {
+        (2usize, 0usize)
+    } else {
+        (1usize, z_idx as usize)
+    };
+    let mut ex = [0u64; 18 * 16];
+    let z_shift = lz << 8;
+    for ey_idx in 0usize..18 {
+        let (by_off, ly) = if ey_idx == 0 {
+            (0usize, 15usize)
+        } else if ey_idx == 17 {
+            (2usize, 0usize)
+        } else {
+            (1usize, ey_idx - 1)
+        };
+        let nb_base = bz_off * 9 + by_off * 3;
+        let Some(mid) = nb_blocks[nb_base + 1] else {
+            continue;
+        };
+        let row_base = z_shift | (ly << 4);
+        let mw = &mid.words[row_base..row_base + 16];
+        let dst = &mut ex[ey_idx * 16..ey_idx * 16 + 16];
+        let xm0 = nb_blocks[nb_base].map_or(0, |b| b.words[row_base | 15]);
+        let xp15 = nb_blocks[nb_base + 2].map_or(0, |b| b.words[row_base]);
+        dst[0] = erode_x(xm0, mw[0], mw[1]);
+        for sx in 1..15 {
+            dst[sx] = erode_x(mw[sx - 1], mw[sx], mw[sx + 1]);
+        }
+        dst[15] = erode_x(mw[14], mw[15], xp15);
+    }
+    for sy in 0usize..16 {
+        let r0 = &ex[sy * 16..sy * 16 + 16];
+        let r1 = &ex[(sy + 1) * 16..(sy + 1) * 16 + 16];
+        let r2 = &ex[(sy + 2) * 16..(sy + 2) * 16 + 16];
+        let out_row = &mut out_ey[sy * 16..sy * 16 + 16];
+        for sx in 0..16 {
+            out_row[sx] = erode_y(r0[sx], r1[sx], r2[sx]);
+        }
+    }
+}
+
 /// Erodes a single pass of `free_grids` by radius 1 into `out_grids`,
 /// optionally masking out `hit_grids` (`apply_hits`).
+/// Uses separable X -> Y -> Z 1D erosion over an L1-resident rolling 3-slice window.
 fn erode_pass_radius1(
     free_grids: &FastHashMap<u64, BitBlock>,
     hit_grids: Option<&FastHashMap<u64, BitBlock>>,
@@ -539,6 +586,18 @@ fn erode_pass_radius1(
     mut pool: Option<&mut BlockPool>,
 ) {
     for (&bkey, free_blk) in free_grids.iter() {
+        let fw = &*free_blk.words;
+        let mut z_mask = 0u16;
+        for sz in 0usize..16 {
+            let z_base = sz << 8;
+            if fw[z_base..z_base + 256].iter().any(|&w| w != 0) {
+                z_mask |= 1u16 << sz;
+            }
+        }
+        if z_mask == 0 {
+            continue;
+        }
+
         let hit_blk = hit_grids.and_then(|h| h.get(&bkey));
         let (bx, by, bz) = unpack_block_key(bkey);
 
@@ -561,83 +620,34 @@ fn erode_pass_radius1(
         }
 
         let mut out_blk: Option<&mut BitBlock> = out_grids.get_mut(&bkey);
-        let fw = &*free_blk.words;
+        let mut ey_ring = [[0u64; 256]; 3];
+        let mut ey_z = [i32::MIN; 3];
 
         for sz in 0usize..16 {
-            let z_interior = sz > 0 && sz < 15;
-            for sy in 0usize..16 {
-                let y_interior = sy > 0 && sy < 15;
-                let row_base = (sz << 8) | (sy << 4);
-                for sx in 0usize..16 {
-                    let w = row_base | sx;
-                    let m = fw[w];
-                    if m == 0 {
+            if (z_mask & (1u16 << sz)) == 0 {
+                continue;
+            }
+            let sz_i = sz as i32;
+            for zi in (sz_i - 1)..=(sz_i + 1) {
+                let slot = (zi + 1) as usize % 3;
+                if ey_z[slot] != zi {
+                    erode_xy_slice(&nb_blocks, zi, &mut ey_ring[slot]);
+                    ey_z[slot] = zi;
+                }
+            }
+            let prev = &ey_ring[sz % 3];
+            let cur = &ey_ring[(sz + 1) % 3];
+            let next = &ey_ring[(sz + 2) % 3];
+            let z_base = sz << 8;
+
+            if let Some(hb) = hit_blk {
+                let hw = &hb.words[z_base..z_base + 256];
+                for i in 0..256 {
+                    let c = cur[i];
+                    if c == 0 {
                         continue;
                     }
-                    let not_hit = match hit_blk {
-                        Some(hb) => !hb.words[w],
-                        None => u64::MAX,
-                    };
-                    if (m & not_hit) == 0 {
-                        continue;
-                    }
-
-                    let eroded = if z_interior && y_interior && sx > 0 && sx < 15 {
-                        // Fast interior path: all 27 4x4x4 neighbors live in `fw`.
-                        let mut g = [0u64; 27];
-                        let mut gi = 0usize;
-                        for dz in 0..3usize {
-                            let zb = (sz + dz - 1) << 8;
-                            for dy in 0..3usize {
-                                let yb = zb | ((sy + dy - 1) << 4);
-                                g[gi] = fw[yb | (sx - 1)];
-                                g[gi + 1] = fw[yb | sx];
-                                g[gi + 2] = fw[yb | (sx + 1)];
-                                gi += 3;
-                            }
-                        }
-                        erode_3x3x3_word(&g) & not_hit
-                    } else {
-                        let mut g = [0u64; 27];
-                        let mut gi = 0usize;
-                        for dz in -1i32..=1 {
-                            let raw_z = sz as i32 + dz;
-                            let (bz_off, lz) = if raw_z < 0 {
-                                (0usize, 15usize)
-                            } else if raw_z >= 16 {
-                                (2usize, 0usize)
-                            } else {
-                                (1usize, raw_z as usize)
-                            };
-                            for dy in -1i32..=1 {
-                                let raw_y = sy as i32 + dy;
-                                let (by_off, ly) = if raw_y < 0 {
-                                    (0usize, 15usize)
-                                } else if raw_y >= 16 {
-                                    (2usize, 0usize)
-                                } else {
-                                    (1usize, raw_y as usize)
-                                };
-                                for dx in -1i32..=1 {
-                                    let raw_x = sx as i32 + dx;
-                                    let (bx_off, lx) = if raw_x < 0 {
-                                        (0usize, 15usize)
-                                    } else if raw_x >= 16 {
-                                        (2usize, 0usize)
-                                    } else {
-                                        (1usize, raw_x as usize)
-                                    };
-                                    let nb_idx = bz_off * 9 + by_off * 3 + bx_off;
-                                    if let Some(nb) = nb_blocks[nb_idx] {
-                                        g[gi] = nb.words[(lz << 8) | (ly << 4) | lx];
-                                    }
-                                    gi += 1;
-                                }
-                            }
-                        }
-                        erode_3x3x3_word(&g) & not_hit
-                    };
-
+                    let eroded = erode_z(prev[i], c, next[i]) & !hw[i];
                     if eroded != 0 {
                         if out_blk.is_none() {
                             let new_blk = match pool.as_deref_mut() {
@@ -648,7 +658,28 @@ fn erode_pass_radius1(
                             out_blk = out_grids.get_mut(&bkey);
                         }
                         if let Some(ref mut dst) = out_blk {
-                            dst.words[w] |= eroded;
+                            dst.words[z_base | i] |= eroded;
+                        }
+                    }
+                }
+            } else {
+                for i in 0..256 {
+                    let c = cur[i];
+                    if c == 0 {
+                        continue;
+                    }
+                    let eroded = erode_z(prev[i], c, next[i]);
+                    if eroded != 0 {
+                        if out_blk.is_none() {
+                            let new_blk = match pool.as_deref_mut() {
+                                Some(p) => p.acquire(),
+                                None => BitBlock::new_zeroed(),
+                            };
+                            out_grids.insert(bkey, new_blk);
+                            out_blk = out_grids.get_mut(&bkey);
+                        }
+                        if let Some(ref mut dst) = out_blk {
+                            dst.words[z_base | i] |= eroded;
                         }
                     }
                 }
@@ -762,7 +793,7 @@ fn cast_hit_ray(
     pool: &mut BlockPool,
     origin: [f32; 3],
     goal: [f32; 3],
-    mut k: [u32; 3],
+    k: [u32; 3],
     voxel_border: [f32; 3],
     dir: [f32; 3],
     grid_size: f32,
@@ -773,74 +804,66 @@ fn cast_hit_ray(
     let distance = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt();
 
     let step = [sgn_f32(dir[0]), sgn_f32(dir[1]), sgn_f32(dir[2])];
-    let half = grid_size / 2.0_f32;
-    let mut t_max = [
-        if step[0] != 0 {
-            (voxel_border[0] + (step[0] as f32) * half) / dir[0]
-        } else {
-            f32::MAX
-        },
-        if step[1] != 0 {
-            (voxel_border[1] + (step[1] as f32) * half) / dir[1]
-        } else {
-            f32::MAX
-        },
-        if step[2] != 0 {
-            (voxel_border[2] + (step[2] as f32) * half) / dir[2]
-        } else {
-            f32::MAX
-        },
-    ];
-    let t_delta = [
-        if step[0] != 0 {
-            grid_size / dir[0].abs()
-        } else {
-            f32::MAX
-        },
-        if step[1] != 0 {
-            grid_size / dir[1].abs()
-        } else {
-            f32::MAX
-        },
-        if step[2] != 0 {
-            grid_size / dir[2].abs()
-        } else {
-            f32::MAX
-        },
-    ];
-
-    let s0 = if step[0] != 0 {
-        ((distance - t_max[0]) / t_delta[0]).ceil().max(0.0_f32)
+    let half = grid_size * 0.5_f32;
+    let inv_grid = 1.0_f32 / grid_size;
+    let (mut tmx, tdx, s0) = if step[0] != 0 {
+        let inv_d = 1.0_f32 / dir[0];
+        let tm = (voxel_border[0] + (step[0] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[0].abs() * inv_grid)).ceil().max(0.0_f32);
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
-    let s1 = if step[1] != 0 {
-        ((distance - t_max[1]) / t_delta[1]).ceil().max(0.0_f32)
+    let (mut tmy, tdy, s1) = if step[1] != 0 {
+        let inv_d = 1.0_f32 / dir[1];
+        let tm = (voxel_border[1] + (step[1] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[1].abs() * inv_grid)).ceil().max(0.0_f32);
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
-    let s2 = if step[2] != 0 {
-        ((distance - t_max[2]) / t_delta[2]).ceil().max(0.0_f32)
+    let (mut tmz, tdz, s2) = if step[2] != 0 {
+        let inv_d = 1.0_f32 / dir[2];
+        let tm = (voxel_border[2] + (step[2] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[2].abs() * inv_grid)).ceil().max(0.0_f32);
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
     let mut steps = (s0 + s1 + s2) as usize;
+    let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
+    let (sx, sy, sz) = (step[0] as u32, step[1] as u32, step[2] as u32);
 
-    let mut cur_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
+    let mut cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
     let mut blk = get_or_insert_block(hits, pool, cur_bkey);
-    blk.set(k[0], k[1], k[2]);
+    blk.set(kx, ky, kz);
 
     while steps > 0 {
         steps -= 1;
-        let dim = min_element_index(t_max);
-        k[dim] = k[dim].wrapping_add(step[dim] as u32);
-        t_max[dim] += t_delta[dim];
-        let next_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
-        if next_bkey != cur_bkey {
-            cur_bkey = next_bkey;
+        let crossed = if tmx <= tmy && tmx <= tmz {
+            let prev = kx;
+            kx = prev.wrapping_add(sx);
+            tmx += tdx;
+            ((prev ^ kx) & !63u32) != 0
+        } else if tmy <= tmz {
+            let prev = ky;
+            ky = prev.wrapping_add(sy);
+            tmy += tdy;
+            ((prev ^ ky) & !63u32) != 0
+        } else {
+            let prev = kz;
+            kz = prev.wrapping_add(sz);
+            tmz += tdz;
+            ((prev ^ kz) & !63u32) != 0
+        };
+        if crossed {
+            cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
             blk = get_or_insert_block(hits, pool, cur_bkey);
         }
-        blk.set(k[0], k[1], k[2]);
+        blk.set(kx, ky, kz);
     }
 }
 
@@ -850,8 +873,8 @@ fn cast_miss_ray(
     misses: &mut FastHashMap<u64, BitBlock>,
     pool: &mut BlockPool,
     hits: &FastHashMap<u64, BitBlock>,
-    origin: [f32; 3],
-    goal: [f32; 3],
+    dir: [f32; 3],
+    raw_distance: f32,
     mut k: [u32; 3],
     voxel_border: [f32; 3],
     grid_size: f32,
@@ -859,119 +882,155 @@ fn cast_miss_ray(
     compensate_inflate_unknown: u32,
     ray_passthrough_hits: bool,
 ) {
-    let mut dir = [
-        goal[0] - origin[0],
-        goal[1] - origin[1],
-        goal[2] - origin[2],
-    ];
-    let mut distance = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if distance <= 0.0_f32 || !distance.is_finite() {
+    if raw_distance <= 0.0_f32 || !raw_distance.is_finite() {
         return;
     }
-    dir[0] /= distance;
-    dir[1] /= distance;
-    dir[2] /= distance;
-
-    distance = distance.min(max_distance);
+    let distance = raw_distance.min(max_distance);
 
     let step = [sgn_f32(dir[0]), sgn_f32(dir[1]), sgn_f32(dir[2])];
     if step[0] == 0 && step[1] == 0 && step[2] == 0 {
         return;
     }
 
-    let half = grid_size / 2.0_f32;
-    let mut t_max = [
-        if step[0] != 0 {
-            (voxel_border[0] + (step[0] as f32) * half) / dir[0]
-        } else {
-            f32::MAX
-        },
-        if step[1] != 0 {
-            (voxel_border[1] + (step[1] as f32) * half) / dir[1]
-        } else {
-            f32::MAX
-        },
-        if step[2] != 0 {
-            (voxel_border[2] + (step[2] as f32) * half) / dir[2]
-        } else {
-            f32::MAX
-        },
-    ];
-    let t_delta = [
-        if step[0] != 0 {
-            grid_size / dir[0].abs()
-        } else {
-            f32::MAX
-        },
-        if step[1] != 0 {
-            grid_size / dir[1].abs()
-        } else {
-            f32::MAX
-        },
-        if step[2] != 0 {
-            grid_size / dir[2].abs()
-        } else {
-            f32::MAX
-        },
-    ];
-
-    let s0 = if step[0] != 0 {
-        ((distance - t_max[0]) / t_delta[0]).ceil()
+    let half = grid_size * 0.5_f32;
+    let inv_grid = 1.0_f32 / grid_size;
+    let (mut tmx, tdx, s0) = if step[0] != 0 {
+        let inv_d = 1.0_f32 / dir[0];
+        let tm = (voxel_border[0] + (step[0] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[0].abs() * inv_grid)).ceil();
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
-    let s1 = if step[1] != 0 {
-        ((distance - t_max[1]) / t_delta[1]).ceil()
+    let (mut tmy, tdy, s1) = if step[1] != 0 {
+        let inv_d = 1.0_f32 / dir[1];
+        let tm = (voxel_border[1] + (step[1] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[1].abs() * inv_grid)).ceil();
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
-    let s2 = if step[2] != 0 {
-        ((distance - t_max[2]) / t_delta[2]).ceil()
+    let (mut tmz, tdz, s2) = if step[2] != 0 {
+        let inv_d = 1.0_f32 / dir[2];
+        let tm = (voxel_border[2] + (step[2] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = ((distance - tm) * (dir[2].abs() * inv_grid)).ceil();
+        (tm, td, sc)
     } else {
-        0.0_f32
+        (f32::MAX, f32::MAX, 0.0_f32)
     };
     let mut steps = (s0 + s1 + s2).max(0.0_f32) as usize;
+    let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
+    let (sx, sy, sz) = (step[0] as u32, step[1] as u32, step[2] as u32);
 
-    let mut cur_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
+    let mut cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
     let mut blk = get_or_insert_block(misses, pool, cur_bkey);
-    blk.set(k[0], k[1], k[2]);
+    blk.set(kx, ky, kz);
 
     if ray_passthrough_hits {
         while steps > 0 {
             steps -= 1;
-            let dim = min_element_index(t_max);
-            k[dim] = k[dim].wrapping_add(step[dim] as u32);
-            t_max[dim] += t_delta[dim];
-            let next_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
-            if next_bkey != cur_bkey {
-                cur_bkey = next_bkey;
+            let crossed = if tmx <= tmy && tmx <= tmz {
+                let prev = kx;
+                kx = prev.wrapping_add(sx);
+                tmx += tdx;
+                ((prev ^ kx) & !63u32) != 0
+            } else if tmy <= tmz {
+                let prev = ky;
+                ky = prev.wrapping_add(sy);
+                tmy += tdy;
+                ((prev ^ ky) & !63u32) != 0
+            } else {
+                let prev = kz;
+                kz = prev.wrapping_add(sz);
+                tmz += tdz;
+                ((prev ^ kz) & !63u32) != 0
+            };
+            if crossed {
+                cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
                 blk = get_or_insert_block(misses, pool, cur_bkey);
             }
-            blk.set(k[0], k[1], k[2]);
+            blk.set(kx, ky, kz);
         }
     } else {
         let mut hit_blk = hits.get(&cur_bkey);
-        while steps > 0 {
+        let (mut cur_w, mut cur_b) = BitBlock::word_and_bit(kx, ky, kz);
+        'ray: while steps > 0 {
             if let Some(hb) = hit_blk {
-                if hb.test(k[0], k[1], k[2]) {
-                    break;
+                while steps > 0 {
+                    if (hb.words[cur_w] & (1u64 << cur_b)) != 0 {
+                        break 'ray;
+                    }
+                    steps -= 1;
+                    let crossed = if tmx <= tmy && tmx <= tmz {
+                        let prev = kx;
+                        kx = prev.wrapping_add(sx);
+                        tmx += tdx;
+                        ((prev ^ kx) & !63u32) != 0
+                    } else if tmy <= tmz {
+                        let prev = ky;
+                        ky = prev.wrapping_add(sy);
+                        tmy += tdy;
+                        ((prev ^ ky) & !63u32) != 0
+                    } else {
+                        let prev = kz;
+                        kz = prev.wrapping_add(sz);
+                        tmz += tdz;
+                        ((prev ^ kz) & !63u32) != 0
+                    };
+                    let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
+                    cur_w = w;
+                    cur_b = b;
+                    if crossed {
+                        cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
+                        blk = get_or_insert_block(misses, pool, cur_bkey);
+                        hit_blk = hits.get(&cur_bkey);
+                        blk.words[w] |= 1u64 << b;
+                        continue 'ray;
+                    }
+                    blk.words[w] |= 1u64 << b;
+                }
+            } else {
+                while steps > 0 {
+                    steps -= 1;
+                    let crossed = if tmx <= tmy && tmx <= tmz {
+                        let prev = kx;
+                        kx = prev.wrapping_add(sx);
+                        tmx += tdx;
+                        ((prev ^ kx) & !63u32) != 0
+                    } else if tmy <= tmz {
+                        let prev = ky;
+                        ky = prev.wrapping_add(sy);
+                        tmy += tdy;
+                        ((prev ^ ky) & !63u32) != 0
+                    } else {
+                        let prev = kz;
+                        kz = prev.wrapping_add(sz);
+                        tmz += tdz;
+                        ((prev ^ kz) & !63u32) != 0
+                    };
+                    let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
+                    cur_w = w;
+                    cur_b = b;
+                    if crossed {
+                        cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
+                        blk = get_or_insert_block(misses, pool, cur_bkey);
+                        hit_blk = hits.get(&cur_bkey);
+                        blk.words[w] |= 1u64 << b;
+                        continue 'ray;
+                    }
+                    blk.words[w] |= 1u64 << b;
                 }
             }
-            steps -= 1;
-            let dim = min_element_index(t_max);
-            k[dim] = k[dim].wrapping_add(step[dim] as u32);
-            t_max[dim] += t_delta[dim];
-            let next_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
-            if next_bkey != cur_bkey {
-                cur_bkey = next_bkey;
-                blk = get_or_insert_block(misses, pool, cur_bkey);
-                hit_blk = hits.get(&cur_bkey);
-            }
-            blk.set(k[0], k[1], k[2]);
         }
     }
 
     if compensate_inflate_unknown > 0 {
+        k = [kx, ky, kz];
+        let mut t_max = [tmx, tmy, tmz];
+        let t_delta = [tdx, tdy, tdz];
         let last = k;
         let mut advance_dim = 0usize;
         while last[advance_dim].abs_diff(k[advance_dim]) != compensate_inflate_unknown {
@@ -979,11 +1038,12 @@ fn cast_miss_ray(
             if step[advance_dim] == 0 {
                 break;
             }
-            k[advance_dim] = k[advance_dim].wrapping_add(step[advance_dim] as u32);
+            let prev = k[advance_dim];
+            let next = prev.wrapping_add(step[advance_dim] as u32);
+            k[advance_dim] = next;
             t_max[advance_dim] += t_delta[advance_dim];
-            let next_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
-            if next_bkey != cur_bkey {
-                cur_bkey = next_bkey;
+            if ((prev ^ next) & !63u32) != 0 {
+                cur_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
                 blk = get_or_insert_block(misses, pool, cur_bkey);
             }
             blk.set(k[0], k[1], k[2]);
@@ -997,7 +1057,7 @@ fn cast_miss_ray(
 
 struct ScanScratch {
     codes: Vec<u64>,
-    goals: Vec<[f32; 3]>,
+    goal_rays: Vec<([f32; 3], [f32; 3], f32)>,
     hits: FastHashMap<u64, BitBlock>,
     misses: FastHashMap<u64, BitBlock>,
     pool: BlockPool,
@@ -1007,7 +1067,7 @@ impl ScanScratch {
     fn new() -> Self {
         Self {
             codes: Vec::new(),
-            goals: Vec::new(),
+            goal_rays: Vec::new(),
             hits: fast_map_with_capacity(128),
             misses: fast_map_with_capacity(128),
             pool: BlockPool::new(),
@@ -1070,15 +1130,24 @@ impl ScanScratch {
         self.codes.sort_unstable();
         self.codes.dedup();
 
-        self.goals.clear();
-        self.goals.reserve(self.codes.len());
+        self.goal_rays.clear();
+        self.goal_rays.reserve(self.codes.len());
         for &code in &self.codes {
             let (kx, ky, kz) = unpack_voxel_key(code);
-            self.goals.push([
+            let goal = [
                 to_coord_axis(kx, cfg.resolution_m),
                 to_coord_axis(ky, cfg.resolution_m),
                 to_coord_axis(kz, cfg.resolution_m),
-            ]);
+            ];
+            let dx = goal[0] - origin[0];
+            let dy = goal[1] - origin[1];
+            let dz = goal[2] - origin[2];
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+            if distance > 0.0_f32 && distance.is_finite() {
+                let inv_d = 1.0_f32 / distance;
+                self.goal_rays
+                    .push((goal, [dx * inv_d, dy * inv_d, dz * inv_d], distance));
+            }
         }
 
         self.pool.recycle_map(&mut self.hits);
@@ -1087,15 +1156,10 @@ impl ScanScratch {
         let grid_size = cfg.resolution_m as f32;
 
         // Pass 1: Inflate hits along `[goal - dir * inflate_hits_dist, goal]`.
-        for &goal in &self.goals {
-            let dx = goal[0] - origin[0];
-            let dy = goal[1] - origin[1];
-            let dz = goal[2] - origin[2];
-            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-            if cfg.min_range_m > distance || distance <= 0.0_f32 {
+        for &(goal, dir, distance) in &self.goal_rays {
+            if cfg.min_range_m > distance {
                 continue;
             }
-            let dir = [dx / distance, dy / distance, dz / distance];
             let hit_origin = [
                 goal[0] - dir[0] * cfg.inflate_hits_dist_m,
                 goal[1] - dir[1] * cfg.inflate_hits_dist_m,
@@ -1124,13 +1188,13 @@ impl ScanScratch {
         }
 
         // Pass 2: Cast free-space rays from sensor origin toward each voxel goal.
-        for &goal in &self.goals {
+        for &(_, dir, distance) in &self.goal_rays {
             cast_miss_ray(
                 &mut self.misses,
                 &mut self.pool,
                 &self.hits,
-                origin,
-                goal,
+                dir,
+                distance,
                 origin_key,
                 origin_border,
                 grid_size,
@@ -1323,40 +1387,48 @@ impl DufoMap {
         }
         self.scratch.codes.sort_unstable();
         self.scratch.codes.dedup();
-        self.scratch.goals.clear();
-        self.scratch.goals.reserve(self.scratch.codes.len());
+        self.scratch.goal_rays.clear();
+        self.scratch.goal_rays.reserve(self.scratch.codes.len());
         for &code in &self.scratch.codes {
             let (kx, ky, kz) = unpack_voxel_key(code);
-            self.scratch.goals.push([
+            let goal = [
                 to_coord_axis(kx, cfg.resolution_m),
                 to_coord_axis(ky, cfg.resolution_m),
                 to_coord_axis(kz, cfg.resolution_m),
-            ]);
+            ];
+            let dx = goal[0] - origin[0];
+            let dy = goal[1] - origin[1];
+            let dz = goal[2] - origin[2];
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+            if distance > 0.0_f32 && distance.is_finite() {
+                let inv_d = 1.0_f32 / distance;
+                self.scratch
+                    .goal_rays
+                    .push((goal, [dx * inv_d, dy * inv_d, dz * inv_d], distance));
+            }
         }
 
-        let goals = &self.scratch.goals;
-        let threads = cfg.num_threads.min(goals.len().div_ceil(1024)).max(1);
-        let chunk_size = goals.len().div_ceil(threads);
+        let goal_rays = &self.scratch.goal_rays;
+        if goal_rays.is_empty() {
+            return Ok(());
+        }
+        let threads = cfg.num_threads.min(goal_rays.len().div_ceil(1024)).max(1);
+        let chunk_size = goal_rays.len().div_ceil(threads);
         let grid_size = cfg.resolution_m as f32;
 
         // Parallel Pass 1: build hit grids per chunk, then merge.
         let mut hits = fast_map_with_capacity::<u64, BitBlock>(128);
         let partial_hits: Vec<FastHashMap<u64, BitBlock>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = goals
+            let handles: Vec<_> = goal_rays
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || {
                         let mut local_hits = fast_map_with_capacity::<u64, BitBlock>(64);
                         let mut local_pool = BlockPool::new();
-                        for &goal in chunk {
-                            let dx = goal[0] - origin[0];
-                            let dy = goal[1] - origin[1];
-                            let dz = goal[2] - origin[2];
-                            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-                            if cfg.min_range_m > distance || distance <= 0.0_f32 {
+                        for &(goal, dir, distance) in chunk {
+                            if cfg.min_range_m > distance {
                                 continue;
                             }
-                            let dir = [dx / distance, dy / distance, dz / distance];
                             let hit_origin = [
                                 goal[0] - dir[0] * cfg.inflate_hits_dist_m,
                                 goal[1] - dir[1] * cfg.inflate_hits_dist_m,
@@ -1397,19 +1469,19 @@ impl DufoMap {
         let hits_ref = &hits;
         let mut misses = fast_map_with_capacity::<u64, BitBlock>(128);
         let partial_misses: Vec<FastHashMap<u64, BitBlock>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = goals
+            let handles: Vec<_> = goal_rays
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || {
                         let mut local_misses = fast_map_with_capacity::<u64, BitBlock>(64);
                         let mut local_pool = BlockPool::new();
-                        for &goal in chunk {
+                        for &(_, dir, distance) in chunk {
                             cast_miss_ray(
                                 &mut local_misses,
                                 &mut local_pool,
                                 hits_ref,
-                                origin,
-                                goal,
+                                dir,
+                                distance,
                                 origin_key,
                                 origin_border,
                                 grid_size,

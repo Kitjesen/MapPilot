@@ -125,44 +125,6 @@ def test_compose_full_stack_modules_can_disable_local_lidar_driver() -> None:
     assert "SlamBridgeModule" not in names
 
 
-def test_compose_full_stack_modules_does_not_pass_lidar_transport() -> None:
-    bp = compose_full_stack_modules(
-        robot="thunder",
-        driver_module="ThunderDriver",
-        slam_profile="none",
-        detector="yoloe",
-        llm="mock",
-        gateway_port=5050,
-        enable_semantic=False,
-        enable_gateway=False,
-        config={
-            "enable_robot_driver": False,
-            "enable_lidar": True,
-        },
-    )
-
-    assert "transport" not in _entry_config(bp, "lidar")
-
-
-def test_compose_full_stack_modules_uses_mujoco_lidar_backend_for_mujoco_driver() -> None:
-    bp = compose_full_stack_modules(
-        robot="sim_mujoco",
-        driver_module="MujocoDriverModule",
-        slam_profile="none",
-        detector="yoloe",
-        llm="mock",
-        gateway_port=5050,
-        enable_semantic=False,
-        enable_gateway=False,
-        config={
-            "enable_lidar": True,
-        },
-    )
-
-    assert "lidar" in _entry_names(bp)
-    assert _entry_config(bp, "MujocoDriverModule")["publish_lidar"] is False
-
-
 def test_compose_full_stack_modules_keeps_mujoco_driver_sensor_publish_off_by_default() -> None:
     bp = compose_full_stack_modules(
         robot="sim_mujoco",

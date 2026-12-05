@@ -180,8 +180,8 @@ python3 scripts/deploy/thunder/verify_gateway_grpc_preflight.py \
 ```
 
 `LINGTU_GRPC_REQUIRE_API_KEY` must be the string `true`. A Doso ARM64 build
-needs BrainstemClient 0.6 installed before `lingtu_driver` is configured; see
-[the field driver notes](../../src/drivers/real/motion/README.md).
+compiles the pure-Rust `lingtu_driver` via `scripts/build/build_driver.sh`; see
+[the real drivers guide](../../src/drivers/real/README.md).
 
 `bash scripts/deploy/thunder/install_services.sh field-cpp` installs
 `lt-host.service` and leaves boot enablement disabled. That unit has no

@@ -5,6 +5,7 @@ import pytest
 import decision.modules.visual_servo as visual_servo_module
 from decision.modules.visual_servo import VisualServoModule
 from lingtu.assembly.compile_plan import (
+    compile_profile_run_plan,
     compile_run_plan,
     host_builder_from_run_plan,
 )
@@ -68,11 +69,11 @@ def test_host_config_reaches_visual_servo_person_encoders() -> None:
     }
 
 
-@pytest.mark.parametrize("product", ("nav", "inspection"))
+@pytest.mark.parametrize("product", ("nav",))
 def test_product_model_config_reaches_all_semantic_clients(product: str) -> None:
     config = resolve_product_host_config(
         product, "real", robot="unitree/go2",
-        product_variant="semantic" if product == "nav" else None,
+        product_variant="semantic",
     )
     config.update(
         llm="qwen",
@@ -294,11 +295,14 @@ def test_dino_provider_passes_explicit_cpu_threads(
 
 
 def test_dino_cpu_threads_survive_immutable_run_plan(allow_unbuilt_process_artifacts) -> None:
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
         overrides={"person_appearance_cpu_threads": 8},
     )
 
@@ -309,10 +313,12 @@ def test_dino_cpu_threads_survive_immutable_run_plan(allow_unbuilt_process_artif
 
 
 def test_tracking_only_requests_people_without_changing_other_product_vocabularies() -> None:
-    tracking = resolve_product_host_config("tracking", "real", robot="unitree/go2")
-    inspection = resolve_product_host_config("inspection", "real", robot="unitree/go2")
-    assert tracking["default_classes"] == "person"
-    assert "default_classes" not in inspection
+    standard = resolve_product_host_config("nav", "real", robot="unitree/go2")
+    semantic = resolve_product_host_config(
+        "nav", "real", robot="unitree/go2", product_variant="semantic"
+    )
+    assert "default_classes" not in standard
+    assert "person" in semantic["default_classes"]
 
 
 @pytest.mark.parametrize("product", ("teleop", "map", "nav"))
@@ -325,8 +331,10 @@ def test_real_product_host_builds_without_python_robot_driver(product: str) -> N
 
 
 def test_inspection_product_only_loads_declared_semantic_planning_modules() -> None:
-    config = resolve_product_host_config("inspection", "real", robot="unitree/go2")
-    builder = host_builder(config, product="inspection")
+    config = resolve_product_host_config(
+        "nav", "real", robot="unitree/go2", product_variant="semantic"
+    )
+    builder = host_builder(config, product="nav")
     names = builder.export_graph().module_names
 
     assert "SemanticPlannerModule" in names
@@ -373,9 +381,10 @@ def test_tracking_product_builds_person_following_and_conversation(
         classmethod(lambda cls, root, path: cls(str(path))),
     )
     plan = compile_run_plan(
-        "tracking",
+        "nav",
         env,
         robot=robot,
+        product_variant="semantic",
         env_config=env_config,
     )
     host_builder = host_builder_from_run_plan(plan)
@@ -397,15 +406,6 @@ def test_tracking_product_builds_person_following_and_conversation(
         "nav.commands",
         "nav.goals",
     } <= names
-    assert not {
-        "SemanticPlannerModule",
-        "SemanticMapperModule",
-        "EpisodicMemoryModule",
-        "TaggedLocationsModule",
-        "VectorMemoryModule",
-        "TemporalMemoryModule",
-        "InspectionEvidenceModule",
-    }.intersection(names)
     assert "LLMModule" in names
     llm_entries = [entry for entry in host_builder._entries if entry.alias == "LLMModule"]
     assert len(llm_entries) == 1

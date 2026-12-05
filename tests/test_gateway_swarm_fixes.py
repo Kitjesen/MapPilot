@@ -59,7 +59,7 @@ class _StrictExploreCommands:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.reject_stop = reject_stop
 
-    def stop_motion(self, reason: str = "stop") -> bool:
+    def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
         self.calls.append(("stop_motion", {"reason": reason}))
         return True
 
@@ -208,6 +208,7 @@ def test_begin_exploration_passes_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # P0 #7: switching out of explore resolves sim explore.status.json and fails closed if stop fails.
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
 def test_mode_switch_stops_explore_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sim_root = tmp_path / "sim"
     sim_root.mkdir()
@@ -324,6 +325,7 @@ def test_bad_map_preserves_live_slam_uds(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
 
 # P0 #8: rejected map stage never triggers destructive _fallback_to_safe_standby (_mapctl clear).
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
 def test_stage_reject_skips_fallback() -> None:
     map_ops: list[tuple[str, str | None]] = []
 
@@ -640,7 +642,10 @@ def test_state_snapshot_includes_mode() -> None:
 
 
 # P1 #28: resolve_slam_status_path supports sim/env overrides and hold release waits for epoch advance.
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
 def test_slam_path_and_hold_epoch_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingtu import mode_controller
+
     assert resolve_slam_status_path(env="sim", environment={"LINGTU_SESSION_ROOT": str(tmp_path)}) == (
         tmp_path / "slam.status.json"
     )
@@ -657,29 +662,25 @@ def test_slam_path_and_hold_epoch_guard(tmp_path: Path, monkeypatch: pytest.Monk
     )
 
     resumes: list[str] = []
-    poll_count = 0
+    stale_checked = threading.Event()
+    hold_released = threading.Event()
 
     class _NavWithResume(_StrictExploreCommands):
         def resume_autonomy_with_receipt(self, reason: str) -> dict[str, Any]:
             resumes.append(reason)
+            if len(resumes) == 2:
+                hold_released.set()
             return {"accepted": True}
 
-    real_sleep = time.sleep
+    status_advanced = mode_controller._slam_status_advanced
 
-    def _fast_sleep(_sec: float) -> None:
-        nonlocal poll_count
-        poll_count += 1
-        if poll_count == 3:
-            # Map B finishes loading and advances source_epoch to 5.
-            slam_file.write_text(
-                json.dumps(
-                    {"mode": "localization", "map_loaded": True, "relocalization_state": "localized", "source_epoch": 5}
-                ),
-                encoding="utf-8",
-            )
-        real_sleep(0.0)
+    def check_epoch(pre_marker, current, cur_mtime_ns):
+        advanced = status_advanced(pre_marker, current, cur_mtime_ns)
+        if not advanced:
+            stale_checked.set()
+        return advanced
 
-    monkeypatch.setattr("lingtu.mode_controller.time.sleep", _fast_sleep)
+    monkeypatch.setattr(mode_controller, "_slam_status_advanced", check_epoch)
     ctrl = RuntimeModeController(
         env="sim",
         initial_mode="nav",
@@ -690,8 +691,15 @@ def test_slam_path_and_hold_epoch_guard(tmp_path: Path, monkeypatch: pytest.Monk
     )
     state = ctrl.switch_mode("nav", map_name="map_b")
     assert state.map_name == "map_b"
-    # Must wait through stale source_epoch=4 polls before issuing the post-relocalization resume.
-    assert poll_count >= 3
+    assert state.relocalization_pending
+    assert stale_checked.wait(2.0)
+    assert len(resumes) == 1
+
+    slam_file.write_text(
+        json.dumps({"mode": "localization", "map_loaded": True, "relocalization_state": "localized", "source_epoch": 5}),
+        encoding="utf-8",
+    )
+    assert hold_released.wait(2.0)
     assert len(resumes) == 2
 
 

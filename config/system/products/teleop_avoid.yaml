@@ -53,5 +53,4 @@ critical_modules:
   - nav.commands
   - GatewayModule
 forbidden_modules:
-  - SimEndpointDriverModule
   - SemanticPlannerModule

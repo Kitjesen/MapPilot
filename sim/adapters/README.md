@@ -8,7 +8,6 @@ lifecycle.
 | Path | Responsibility |
 | --- | --- |
 | `shm/` | Carry RobotSimUE RGB/depth frames through camera shared memory. |
-| `gazebo/` | Keep the explicit ROS/Gazebo compatibility bridge and TF smoke surface. |
 
 Native typed Zenoh/DDS MuJoCo simulation adapters now live in the pure-Rust
 workspace crate `src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`), built

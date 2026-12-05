@@ -37,8 +37,6 @@ _DIRECT_PLATFORM_PROCESS_FIELDS = frozenset({*_PROCESS_BASE_FIELDS, "provides", 
 _PROCESS_PLATFORMS = frozenset({"linux", "windows"})
 _DIRECT_COMMAND_FIELDS = frozenset({"argv", "cwd", "env", "artifact", "readiness"})
 _DIRECT_COMMAND_WITH_SHUTDOWN_FIELDS = _DIRECT_COMMAND_FIELDS | {"shutdown"}
-_DIRECT_COMMAND_WITH_DEPENDENCIES_FIELDS = _DIRECT_COMMAND_FIELDS | {"dependencies"}
-_DIRECT_COMMAND_WITH_DEPENDENCIES_AND_SHUTDOWN_FIELDS = _DIRECT_COMMAND_WITH_SHUTDOWN_FIELDS | {"dependencies"}
 _ENV_ARTIFACT_FIELDS = frozenset({"path"})
 _READINESS_PROCESS_FIELDS = frozenset({"kind"})
 _READINESS_FILE_FIELDS = frozenset({"kind", "target"})
@@ -460,8 +458,6 @@ def resolve_processes(
 
     names = _process_names(product_spec.get("processes"), product=product)
     optional_roles = optional_process_roles(product_spec, product=product)
-    if optional_roles and expected_manager != "systemd":
-        raise ValueError(f"env {env} does not support optional Product processes")
     definitions = implementation.get("processes")
     if not isinstance(definitions, Mapping):
         raise ValueError(f"env {env} has no process mapping")
@@ -474,17 +470,22 @@ def resolve_processes(
         implementation.get("support_processes", []),
         owner=f"env {env}",
     )
+    provided_roles = _name_tuple(
+        implementation.get("provided_roles"),
+        owner=f"env {env}",
+        field="provided_roles",
+    )
+    if optional_roles and expected_manager != "systemd":
+        names = tuple(role for role in names if role not in optional_roles or role in provided_roles)
+        optional_roles = frozenset(role for role in optional_roles if role in names)
+        if optional_roles:
+            raise ValueError(f"env {env} does not support optional Product processes")
     product_support_overlap = sorted(set(names) & set(support_processes))
     if product_support_overlap:
         raise ValueError(
             f"product {product} must declare logical roles, not support process names: "
             f"{', '.join(product_support_overlap)}"
         )
-    provided_roles = _name_tuple(
-        implementation.get("provided_roles"),
-        owner=f"env {env}",
-        field="provided_roles",
-    )
     support_role_overlap = sorted(set(support_processes) & set(provided_roles))
     if support_role_overlap:
         raise ValueError(

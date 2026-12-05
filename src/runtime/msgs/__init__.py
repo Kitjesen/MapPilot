@@ -1,9 +1,7 @@
 """runtime.msgs — unified message types for inter-module data flow.
 
 All Module In/Out ports use these types. No ROS2 dependency.
-
-Wire messages satisfy :class:`LingtuMsg`: ``msg_name`` + ``encode()`` +
-``decode()``. Host-local observation bundles share references without encoding.
+Host-local observation bundles share references without encoding.
 """
 
 from .geometry import Pose, PoseStamped, Quaternion, Transform, Twist, TwistStamped, Vector3
@@ -11,8 +9,6 @@ from .map import (
     MapCloudFrame,
     MapObservationFrame,
     SemanticLabelsFrame,
-    SemanticSaveRequest,
-    SemanticSaveResult,
 )
 from .nav import (
     ExplorationRunEvent,
@@ -39,11 +35,9 @@ from .nav import (
     VisualGoalCancel,
     VisualGoalRequest,
 )
-from .protocol import LingtuMsg
 from .semantic import (
     Detection3D,
     GoalResult,
-    NavigationCommand,
     Region,
     Relation,
     SceneGraph,
@@ -65,10 +59,8 @@ __all__ = [
     "InspectionTaskEventKind",
     "InspectionTaskState",
     "JointState",
-    "LingtuMsg",
     "MapCloudFrame",
     "MapObservationFrame",
-    "NavigationCommand",
     "NavigationCommandKind",
     "NavigationCommandReceipt",
     "NavigationControlMode",
@@ -94,8 +86,6 @@ __all__ = [
     "SceneGraph",
     "SemanticLabelsFrame",
     "SemanticObservation",
-    "SemanticSaveRequest",
-    "SemanticSaveResult",
     "Transform",
     "Twist",
     "TwistStamped",

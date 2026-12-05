@@ -19,7 +19,6 @@ algorithms.
 | request and response schemas | `schemas.py` |
 | shared transport, control receipts, and cross-domain snapshots | `services/` |
 | inspection HTTP surface | `routes/inspection.py` plus native inspection/evidence service adapters |
-| dashboard templates and static assets | `templates/` |
 | separate MCP server authentication | `auth.py` |
 
 The Web dashboard, main Gateway HTTP API, SSE and WebSocket streams open
@@ -101,7 +100,6 @@ deletes locations using HTTP DELETE with an encoded location name.
 | `routes/` | Other FastAPI route registration and request handlers |
 | `services/` | Shared control receipts, snapshots, transport, and remaining domain helpers |
 | `../../tests/gateway/` | Gateway-owned tests |
-| `templates/` | Dashboard HTML templates |
 
 ## Navigation: start here
 
@@ -144,14 +142,12 @@ teleoperation, and other operator commands; they are not separate task owners.
 | How does Gateway talk to mapd? | `maps/transport.py`: stateless request adaptation and artifact descriptors |
 | Which environment layers are available and fresh? | `maps/status.py`, exposed at `/api/v1/maps/environment/layers` |
 | Add a tagged navigation location bound to the active map? | `maps/locations.py`: `/api/v1/locations` |
-| Provision or resolve a semantic place? | `maps/places.py`: `/api/v1/places` |
 | Inspect aggregate state, scene, or localization? | `routes/status.py`: `/api/v1/state`, `/api/v1/scene_graph`, `/api/v1/localization/status` |
 | Is the process live, ready, or healthy? | `routes/health.py`: `/health`, `/ready`, `/api/v1/health`, `/api/v1/readiness`, `/api/v1/metrics` |
 | Inspect topic observations and plan an SSE subscription? | `routes/diagnostics.py`: `/api/v1/runtime/dataflow*` |
 | Receive live updates? | `routes/realtime.py`: `/api/v1/events` and `/ws/*` |
 
-Tagged locations and semantic places remain distinct existing stores; sharing a
-directory does not merge their identities or persistence. Native `mapd` owns
+Native `mapd` owns
 map state, save jobs, and artifacts. ProductControl owns active-map switching.
 Gateway validates the HTTP boundary and projects those owners' results.
 
@@ -226,7 +222,6 @@ TCP buffering can still add delay on a constrained connection.
 | `GET /api/v1/camera/status` | Source availability, color/depth rates and stale age, JPEG cache metadata |
 | `GET /api/v1/camera/snapshot` | One JPEG image |
 | `GET /api/v1/webrtc/status` | Selected backend, WHEP/source availability, native snapshot, ICE and rotation |
-| `GET /api/v1/webrtc/go2rtc/status` | Reference go2rtc availability |
 | `POST /api/v1/webrtc/whep?src=cam` | SDP offer/answer signalling, not the video bytes |
 | `DELETE /api/v1/webrtc/sessions/{resource_path}` | Release the returned media session |
 
@@ -241,33 +236,9 @@ Inspect media status and `lt-video.service` logs if unavailable. A stale source
 withdraws old media and waits for fresh frames; fatal errors remain visible.
 The native process does not restart the camera, navigation or Host.
 
-`config/go2rtc.yaml` remains an Annex-B reference consumer of the same color
-SHM branch, not another physical camera owner. It is not needed by the native
-WHEP chain. Snapshot clients continue to use `GET /api/v1/camera/snapshot`.
-
 ## Boundary Rule
 
 Gateway may ask other modules or native endpoint adapters for work or state.
 Gateway should not import planner, SLAM, driver, inspection executor, or
 perception internals to do the work itself. Put that logic in the owning package
 and expose it through Module ports, typed commands, skills, or runtime status.
-
-## Nearby BLE discovery
-
-On a Linux robot with BlueZ `bluetoothctl`, an already powered LE controller,
-advertising and GATT support, and permission to register both, set the existing
-`DOSO_DEVICE_ID` to the device's canonical UUID v4 and run
-`PYTHONPATH=src python -m gateway.discovery`. The command keeps its BlueZ
-service and advertisement alive until Ctrl+C or SIGTERM. Registration has a
-10-second deadline and success is reported only after BlueZ accepts both.
-Stopping the process closes its D-Bus client and removes its registrations.
-
-The shared discovery service UUID is
-`81343a98-47b3-4a0b-af0c-d42d87c7070f` and the local name is `DOSO`. The short
-name keeps the packet within the legacy 31-byte budget. Its read-only GATT
-characteristic `44cecaf8-0fab-4594-96f9-6e864f1dedf2` returns the 16 bytes of
-the configured UUID in network byte order. This public value identifies an
-unverified candidate: it is not a manufacturing signature or account binding.
-The command changes no adapter name, power, pairing or discovery settings and
-has no automatic startup integration. BlueZ 5.64 command behavior was checked
-against its official source. Robot radio behavior still requires field verification.

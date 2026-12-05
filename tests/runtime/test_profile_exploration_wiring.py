@@ -46,9 +46,12 @@ def _product_graph(
 
 
 def test_exploration_package_has_one_canonical_import_surface():
-    from explore.tare.module import TAREExplorerModule
+    from pathlib import Path
 
-    assert TAREExplorerModule.__module__ == "explore.tare.module"
+    root = Path(__file__).resolve().parents[2]
+    assert not (root / "src/explore").exists()
+    assert (root / "src/kernels/explore/explore_core/Cargo.toml").is_file()
+    assert (root / "src/kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs").is_file()
 
 
 def test_explore_product_delegates_frontier_execution_to_native_navd():

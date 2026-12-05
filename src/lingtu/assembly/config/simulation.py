@@ -87,16 +87,4 @@ def compile_simulation_snapshot(
     }
 
 
-def _string_tuple(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, str):
-        return (value,)
-    if isinstance(value, set | frozenset):
-        return tuple(sorted(str(item) for item in value))
-    if isinstance(value, list | tuple):
-        return tuple(str(item) for item in value)
-    return ()
-
-
 __all__ = ["compile_simulation_snapshot"]

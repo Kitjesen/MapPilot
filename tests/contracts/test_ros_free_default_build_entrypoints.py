@@ -103,8 +103,9 @@ def test_makefile_exposes_the_native_product_workflow() -> None:
     assert "package-web: build-web" in makefile
     assert "$(PYTHON) -m pytest" in makefile
     assert "scripts/deploy/thunder/install_services.sh field-cpp" in makefile
-    assert "$(PYTHON) -m lingtu.control switch map" in makefile
-    assert "$(PYTHON) -m lingtu.control switch nav" in makefile
+    assert "$(PYTHON) -m lingtu.control up --profile" in makefile
+    assert "$(PYTHON) -m lingtu.control mode map" in makefile
+    assert "$(PYTHON) -m lingtu.control mode nav" in makefile
     assert '--map "$(MAP)"' in makefile
 
 

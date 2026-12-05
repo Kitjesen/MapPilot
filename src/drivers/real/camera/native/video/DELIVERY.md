@@ -17,10 +17,9 @@ or build path exists; it is not field qualification.
 | Thunder at `192.168.66.64` | Linux aarch64, Orbbec Gemini 335 USB (`2bc5:0800`) | `orbbec_native` + Orbbec SDK v2.8.7 arm64, `lingtu_camera_dds` | Native color/depth/intrinsics SHM plus a read-only Go2RTC/WHEP edge path with timestamped MPEG-TS pacing. Local Edge acceptance reached 30 decoded fps with zero packet loss. | On 2026-11-13 the old `rdk-gs130w-camera.service` was disabled. `lt-camera.service`, `go2rtc.service` and `lt-video-gateway.service` were enabled in the last reachable deployment. The Gateway status and WHEP signalling returned 200 while the camera was present. Sunrise is currently unreachable, so the final `cam_stream.py` replacement and a fresh field check remain pending. No motion Product or Brainstem control owner was started. |
 | G20 receiver | Exact Android/native APK identity must be recorded at installation | Receives color video; does not own the robot camera | DOSO App source uses `react-native-webrtc` 155.0.1 | App behavior tests and standalone Android module compilation passed. A complete new APK, actual decoding, latency and recovery have not been accepted. |
 
-Sources: [dependency lock](../../../../../../scripts/build/locks/video.json),
-[operations guide](../../../../../../docs/operations.md),
-[camera drivers](../camera_record.hpp), and
-[device declarations](../../../../../../config/devices.yaml).
+Sources: [camera_rt crate](../../../../../kernels/media/camera_rt/Cargo.toml),
+[operations guide](../../../../../../docs/operations.md), and
+[camera drivers](../record_writer.hpp).
 Keep OS/BSP, camera firmware, selected SDK/runtime and encoder versions in the
 actual release evidence. A version label or architecture override does not
 cross-compile a binary or establish hardware acceleration.

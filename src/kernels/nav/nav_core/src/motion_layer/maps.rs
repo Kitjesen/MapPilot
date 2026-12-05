@@ -1331,3 +1331,39 @@ impl LocalBitGrid3D {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct DenseSlot {
+    pub(super) gen: u32,
+    pub(super) idx: u32,
+    pub(super) height: f32,
+}
+
+/// Generation-stamped flat 3D index grid: O(1) zero-memset clear and direct
+/// array indexing for bounded local inflation/coarsening without hash probes.
+#[derive(Clone, Default)]
+pub(super) struct DenseIndexGrid3D {
+    pub(super) slots: Vec<DenseSlot>,
+    pub(super) gen: u32,
+}
+
+impl DenseIndexGrid3D {
+    pub(super) fn prepare(&mut self, total_cells: usize) -> u32 {
+        if self.slots.len() < total_cells {
+            self.slots.resize(total_cells, DenseSlot::default());
+        }
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            for s in &mut self.slots {
+                s.gen = 0;
+            }
+            self.gen = 1;
+        }
+        self.gen
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.gen = 0;
+    }
+}
+

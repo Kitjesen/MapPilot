@@ -5,22 +5,18 @@ import pytest
 from runtime.msgs.geometry import Pose, Quaternion, Transform, Vector3
 from runtime.msgs.map import (
     MAP_CLOUD_FRAME_SCHEMA,
-    MAP_CONTROL_REQUEST_SCHEMA,
     MAP_OBSERVATION_FRAME_SCHEMA,
     MAP_SCENE_FRAME_SCHEMA,
     MapCloudFrame,
-    MapControlRequest,
     MapObservationFrame,
     MapSceneFrame,
     SemanticLabelsFrame,
-    SemanticSaveRequest,
-    SemanticSaveResult,
 )
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2
 
 
-def test_map_cloud_frame_encode_round_trip():
+def test_map_cloud_frame_dict_round_trip():
     frame = MapCloudFrame(
         points=np.array([[1.0, 2.0, 0.1, 7.0]], dtype=np.float32),
         mode="keyframe",
@@ -31,7 +27,7 @@ def test_map_cloud_frame_encode_round_trip():
         metadata={"quality": "ok"},
     )
 
-    decoded = MapCloudFrame.decode(frame.encode())
+    decoded = MapCloudFrame.from_dict(frame.to_dict(include_points=True))
 
     assert decoded.schema_version == MAP_CLOUD_FRAME_SCHEMA
     assert decoded.mode == "KEYFRAME"
@@ -42,35 +38,6 @@ def test_map_cloud_frame_encode_round_trip():
     assert decoded.metadata == {"quality": "ok"}
     assert decoded.points.shape == (1, 4)
     assert decoded.points.dtype == np.float32
-
-
-def test_map_control_request_is_typed_and_transport_round_trips():
-    request = MapControlRequest.from_mapping(
-        {
-            "action": "save",
-            "name": "warehouse",
-            "request_id": "save-17",
-            "minimum_point_count": 100,
-        }
-    )
-
-    decoded = MapControlRequest.decode(request.encode())
-
-    assert decoded.schema_version == MAP_CONTROL_REQUEST_SCHEMA
-    assert decoded.action == "save"
-    assert decoded.request_id == "save-17"
-    assert decoded.params == {
-        "name": "warehouse",
-        "minimum_point_count": 100,
-    }
-    assert decoded.to_mapping()["request_id"] == "save-17"
-
-
-def test_map_control_request_rejects_untyped_payloads():
-    with pytest.raises(ValueError, match="action is required"):
-        MapControlRequest.from_mapping({"name": "warehouse"})
-    with pytest.raises(TypeError, match="must be a mapping"):
-        MapControlRequest.from_mapping("save")  # type: ignore[arg-type]
 
 
 def test_map_cloud_frame_rejects_unknown_mode():
@@ -109,7 +76,7 @@ def test_map_observation_frame_accepts_geometry_only_incremental_scan():
         source="native_slam:ltlio:registered_cloud_body",
     )
 
-    decoded = MapObservationFrame.decode(frame.encode())
+    decoded = MapObservationFrame.from_dict(frame.to_dict(include_points=True))
 
     assert decoded.schema_version == MAP_OBSERVATION_FRAME_SCHEMA
     assert decoded.observation_kind == "INCREMENTAL"
@@ -179,7 +146,7 @@ def test_map_observation_frame_rejects_malformed_or_non_incremental_data():
         )
 
 
-def test_semantic_labels_frame_is_uint16_and_transport_round_trips():
+def test_semantic_labels_frame_is_uint16_and_dict_serializes():
     frame = SemanticLabelsFrame(
         labels=[0, 3, 65535],
         confidence=[0.0, 0.75, 1.0],
@@ -191,14 +158,14 @@ def test_semantic_labels_frame_is_uint16_and_transport_round_trips():
         source="semantic_projection",
     )
 
-    decoded = SemanticLabelsFrame.decode(frame.encode())
+    data = frame.to_dict(include_labels=True)
 
-    assert decoded.labels.dtype == np.uint16
-    assert decoded.labels.tolist() == [0, 3, 65535]
-    assert decoded.confidence.tolist() == pytest.approx([0.0, 0.75, 1.0])
-    assert decoded.sequence == 42
-    assert decoded.frame_id == "body"
-    assert decoded.taxonomy_version == 2
+    assert frame.labels.dtype == np.uint16
+    assert data["labels"] == [0, 3, 65535]
+    assert data["confidence"] == pytest.approx([0.0, 0.75, 1.0])
+    assert data["sequence"] == 42
+    assert data["frame_id"] == "body"
+    assert data["taxonomy_version"] == 2
 
 
 def test_semantic_labels_frame_rejects_invalid_contract() -> None:
@@ -219,26 +186,6 @@ def test_semantic_labels_frame_rejects_invalid_contract() -> None:
             taxonomy="lingtu.semantic",
             taxonomy_version=1,
         )
-
-
-def test_semantic_save_messages_round_trip_and_resolve() -> None:
-    request = SemanticSaveRequest(
-        request_id="req-7",
-        map_id="warehouse",
-        path="/maps/warehouse/semantic_map.bin",
-    )
-    result = SemanticSaveResult(
-        request_id="req-7",
-        map_id="warehouse",
-        path=request.path,
-        success=True,
-        generation=9,
-        voxel_count=123,
-        message="committed",
-    )
-
-    assert SemanticSaveRequest.decode(request.encode()) == request
-    assert SemanticSaveResult.decode(result.encode()) == result
 
 
 def test_map_scene_frame_strips_heavy_payload_from_dict():
@@ -266,7 +213,3 @@ def test_map_scene_frame_strips_heavy_payload_from_dict():
     assert compact["layers"][0]["id"] == "maps.voxel_cloud"
     assert "payload" not in compact["layers"][0]
     assert full["layers"][0]["payload"] is cloud
-    decoded = MapSceneFrame.decode(frame.encode())
-    assert decoded.sequence == 7
-    assert decoded.layers[0]["id"] == "maps.voxel_cloud"
-    assert "payload" not in decoded.layers[0]

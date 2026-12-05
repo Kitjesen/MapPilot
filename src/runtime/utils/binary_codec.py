@@ -89,6 +89,28 @@ class DecodedPointCloudFrame:
     stream_kind: str
 
 
+def _as_contig_xyz_f32(pts: np.ndarray) -> np.ndarray:
+    if (
+        pts.ndim == 2
+        and pts.shape[1] == 3
+        and pts.dtype == np.float32
+        and pts.flags.c_contiguous
+    ):
+        return pts
+    return np.ascontiguousarray(pts[:, :3], dtype=np.float32)
+
+
+def _as_contig_rgb_u8(colors: np.ndarray) -> np.ndarray:
+    if (
+        colors.ndim == 2
+        and colors.shape[1] == 3
+        and colors.dtype == np.uint8
+        and colors.flags.c_contiguous
+    ):
+        return colors
+    return np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
+
+
 class _NativeCodec:
     def __init__(self, lib: ctypes.CDLL) -> None:
         self._lib = lib
@@ -183,11 +205,11 @@ class _NativeCodec:
         pts_ptr = 0
         rgb: np.ndarray | None = None
         if pts.size > 0:
-            pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
+            pts = _as_contig_xyz_f32(pts)
             count = int(pts.shape[0])
             pts_ptr = pts.ctypes.data
             if colors is not None and len(colors) == count:
-                rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
+                rgb = _as_contig_rgb_u8(colors)
 
         out = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
@@ -247,11 +269,11 @@ class _NativeCodec:
         pts_ptr = 0
         rgb: np.ndarray | None = None
         if pts.size > 0:
-            pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
+            pts = _as_contig_xyz_f32(pts)
             count = int(pts.shape[0])
             pts_ptr = pts.ctypes.data
             if colors is not None and len(colors) == count:
-                rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
+                rgb = _as_contig_rgb_u8(colors)
 
         out = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
@@ -499,30 +521,53 @@ def encode_pointcloud(
             )
         return _empty_header()
 
-    pts = np.ascontiguousarray(pts[:, :3], dtype=np.float32)
-    if not np.isfinite(pts).all():
+    pts = _as_contig_xyz_f32(pts)
+    count = int(pts.shape[0])
+    # Per-column 1D reductions avoid NumPy's slow non-SIMD axis=0 loop on (N, 3) arrays.
+    px, py, pz = pts[:, 0], pts[:, 1], pts[:, 2]
+    min_x, max_x = float(px.min()), float(px.max())
+    min_y, max_y = float(py.min()), float(py.max())
+    min_z, max_z = float(pz.min()), float(pz.max())
+    if not (
+        math.isfinite(min_x)
+        and math.isfinite(max_x)
+        and math.isfinite(min_y)
+        and math.isfinite(max_y)
+        and math.isfinite(min_z)
+        and math.isfinite(max_z)
+    ):
         raise ValueError("point cloud contains non-finite coordinates")
-    bounds_min = pts.min(axis=0).astype(np.float64)
-    bounds_max = pts.max(axis=0).astype(np.float64)
-    origin = bounds_min + (bounds_max - bounds_min) * 0.5
-    half_extent = float(np.max((bounds_max - bounds_min) * 0.5))
+    hx = (max_x - min_x) * 0.5
+    hy = (max_y - min_y) * 0.5
+    hz = (max_z - min_z) * 0.5
+    ox = min_x + hx
+    oy = min_y + hy
+    oz = min_z + hz
+    origin = np.array((ox, oy, oz), dtype=np.float64)
+    half_extent = max(hx, hy, hz)
     effective_scale = max(float(scale), half_extent / 32766.0)
-    quantized = np.rint((pts - origin) / effective_scale)
-    if np.any(quantized < -32768) or np.any(quantized > 32767):
+
+    # Reuse one float64 scratch buffer and pack directly into the output buffer
+    # to avoid intermediate quant/bytes/join copies while preserving f64 parity.
+    work = pts.astype(np.float64)
+    work[:, 0] -= ox
+    work[:, 1] -= oy
+    work[:, 2] -= oz
+    np.divide(work, effective_scale, out=work)
+    np.rint(work, out=work)
+    if float(work.min()) < -32768.0 or float(work.max()) > 32767.0:
         raise ValueError("point cloud extent exceeds int16 quantization range")
-    quant = quantized.astype(np.int16)
 
     flags = 0
-    rgb_bytes: bytes | None = None
-    if colors is not None and len(colors) == len(pts):
+    rgb: np.ndarray | None = None
+    if colors is not None and len(colors) == count:
         flags |= FLAG_HAS_COLOR
-        rgb = np.ascontiguousarray(colors[:, :3], dtype=np.uint8)
-        rgb_bytes = rgb.tobytes()
+        rgb = np.asarray(colors[:, :3], dtype=np.uint8)
 
     if use_v2:
         header = _pack_v2_header(
             flags=flags,
-            count=len(pts),
+            count=count,
             scale=effective_scale,
             origin=origin,
             frame_id=frame_id or "",
@@ -538,22 +583,31 @@ def encode_pointcloud(
             VERSION,
             flags,
             0,
-            len(pts),
+            count,
             effective_scale,
             float(origin[0]),
             float(origin[1]),
             float(origin[2]),
         )
-    if rgb_bytes is not None:
-        return b"".join((header, quant.tobytes(), rgb_bytes))
-    return header + quant.tobytes()
 
-
-def decode_pointcloud(buf: bytes) -> tuple[np.ndarray, np.ndarray | None]:
-    """Decode a v1 or v2 cloud while preserving the legacy return shape."""
-
-    frame = decode_pointcloud_frame(buf)
-    return frame.points, frame.colors
+    header_len = len(header)
+    pos_bytes = count * 6
+    color_bytes = count * 3 if rgb is not None else 0
+    out = bytearray(header_len + pos_bytes + color_bytes)
+    out[:header_len] = header
+    pos_view = np.frombuffer(out, dtype="<i2", count=count * 3, offset=header_len).reshape(count, 3)
+    np.copyto(pos_view, work, casting="unsafe")
+    del pos_view
+    if rgb is not None:
+        rgb_view = np.frombuffer(
+            out,
+            dtype=np.uint8,
+            count=count * 3,
+            offset=header_len + pos_bytes,
+        ).reshape(count, 3)
+        np.copyto(rgb_view, rgb, casting="unsafe")
+        del rgb_view
+    return bytes(out)
 
 
 def decode_pointcloud_frame(buf: bytes) -> DecodedPointCloudFrame:
@@ -632,11 +686,12 @@ def decode_pointcloud_frame(buf: bytes) -> DecodedPointCloudFrame:
             f"invalid payload size: expected {required_bytes} bytes, got {len(buf)}",
         )
 
-    pos = np.frombuffer(buf, dtype=np.int16, count=count * 3, offset=payload_offset)
-    xyz = pos.reshape(-1, 3).astype(np.float32) * scale + np.array(
-        [ox, oy, oz],
-        dtype=np.float32,
-    )
+    pos = np.frombuffer(buf, dtype="<i2", count=count * 3, offset=payload_offset).reshape(-1, 3)
+    xyz = pos.astype(np.float32)
+    xyz *= np.float32(scale)
+    xyz[:, 0] += np.float32(ox)
+    xyz[:, 1] += np.float32(oy)
+    xyz[:, 2] += np.float32(oz)
 
     colors: np.ndarray | None = None
     if flags & FLAG_HAS_COLOR:

@@ -500,7 +500,6 @@ pub unsafe extern "C" fn lt_scene_cache_configure(
             return -1;
         }
         if !voxel_size.is_finite() || voxel_size <= 0.0 || max_points == 0 {
-            (*cache).set_last_error(-2);
             return -2;
         }
         (*cache).configure(
@@ -510,19 +509,7 @@ pub unsafe extern "C" fn lt_scene_cache_configure(
             stale_grace,
             max_stale_drops as usize,
         );
-        (*cache).set_last_error(0);
         0
-    }))
-    .unwrap_or(-99)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lt_scene_cache_last_error(cache: *const LtCloudSceneCache) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if cache.is_null() {
-            return -1;
-        }
-        (*cache).last_error()
     }))
     .unwrap_or(-99)
 }
@@ -552,13 +539,11 @@ pub unsafe extern "C" fn lt_scene_cache_ingest(
         }
         let c = &mut *cache;
         if count > 0 && xyz.is_null() {
-            c.set_last_error(-2);
             return -2;
         }
         let count_usize = count as usize;
         let pts: &[[f32; 3]] = if count_usize > 0 {
             if checked_slice_bytes::<[f32; 3]>(count_usize).is_none() {
-                c.set_last_error(-4);
                 return -4;
             }
             core::slice::from_raw_parts(xyz as *const [f32; 3], count_usize)
@@ -575,11 +560,9 @@ pub unsafe extern "C" fn lt_scene_cache_ingest(
             LT_SCENE_INGEST_PROMOTE_HITS => c.promote_hits(pts, false),
             LT_SCENE_INGEST_PROMOTE_HITS_REPLACE_XY => c.promote_hits(pts, true),
             _ => {
-                c.set_last_error(-3);
                 return -3;
             }
         }
-        c.set_last_error(0);
         if !out_point_count.is_null() {
             *out_point_count = c.point_count() as u32;
         }

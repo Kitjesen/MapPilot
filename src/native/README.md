@@ -5,8 +5,7 @@ it is neither a portable compute kernel nor owned by one domain package.
 
 | Path | Owns |
 | --- | --- |
-| `recording/` | Native recording and replay support. |
-| `snapshot_file.hpp` | Shared snapshot-file utility for native services. |
+| `recording/` | Native recording and replay specification. |
 
 Domain algorithms stay under their owning `src/<domain>/` tree. Portable
 Rust/C ABI compute stays under `src/kernels/`. Product selection and lifecycle

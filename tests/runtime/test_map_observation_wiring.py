@@ -11,7 +11,6 @@ def test_slam_adapter_does_not_fan_out_to_retired_python_map_layers() -> None:
                 "SlamAdapterModule",
                 "maps.service",
                 "GatewayModule",
-                "ReconstructionModule",
             }
         ),
         driver_module="driver",
@@ -35,16 +34,16 @@ def test_slam_adapter_does_not_fan_out_to_retired_python_map_layers() -> None:
         and spec.out_port == "map_cloud_frame"
     }
 
-    assert observation_targets == {"ReconstructionModule", "GatewayModule"}
+    assert observation_targets == {"GatewayModule"}
     assert frame_targets == set()
     assert not any(spec.out_port == "map_cloud" or spec.in_port == "map_cloud" for spec in specs)
 
 
-def test_only_mujoco_driver_publishes_reconstruction_map_observations() -> None:
+def test_only_mujoco_driver_publishes_gateway_map_observations() -> None:
     def specs_for(driver: str):
         return map_specs(
             WiringContext(
-                names=frozenset({driver, "ReconstructionModule", "GatewayModule"}),
+                names=frozenset({driver, "GatewayModule"}),
                 driver_module=driver,
                 slam_module="",
                 camera_src=driver,
@@ -54,7 +53,7 @@ def test_only_mujoco_driver_publishes_reconstruction_map_observations() -> None:
         )
 
     mujoco = specs_for("MujocoDriverModule")
-    endpoint = specs_for("SimEndpointDriverModule")
+    stub = specs_for("StubDogModule")
 
     assert any(spec.out_port == "map_observation" for spec in mujoco)
-    assert not any(spec.out_port == "map_observation" for spec in endpoint)
+    assert not any(spec.out_port == "map_observation" for spec in stub)

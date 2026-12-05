@@ -803,7 +803,7 @@ impl IncrementalGraph {
         self.sg_synced = false;
         if repair.global_fallback {
             let rebuilt =
-                build_graph_with_cache_occupied(cells, config, &[], occupied_clearance).0;
+                build_graph_with_cache_occupied(cells.to_vec(), config, &[], occupied_clearance).0;
             let (removed_nodes, added_nodes, reused_edges, rebuilt_edges) =
                 self.replace_from_graph(rebuilt);
             return GraphRepairReport {
@@ -850,17 +850,23 @@ impl IncrementalGraph {
             config.max_link_cells.max(1),
         );
         let (graph_window, wall_window) = crate::edge_repair::repair_windows(window, config);
+        let step_cells = config.max_link_cells.max(1);
         let wall_pad = (config.wall_clearance_cells.max(0) + config.wall_buffer_cells.max(0))
             .max(2)
             .saturating_add(2);
+        let wall_z_pad = wall_pad.saturating_mul(step_cells);
         let adj_spec = self.adjacency_spec_for(config);
         let shell_pad = adj_spec.max_rise_reach();
-        let own_dirty_expanded = region.expand(wall_pad, 0);
+        let shell_z_pad = shell_pad.saturating_mul(step_cells);
+        let own_dirty_expanded = region.expand(wall_pad, wall_z_pad);
         let own_resolved_in_window = own_dirty_expanded.min_x > graph_window.min_x
             && own_dirty_expanded.max_x < graph_window.max_x
             && own_dirty_expanded.min_y > graph_window.min_y
-            && own_dirty_expanded.max_y < graph_window.max_y;
+            && own_dirty_expanded.max_y < graph_window.max_y
+            && own_dirty_expanded.min_z >= graph_window.min_z
+            && own_dirty_expanded.max_z <= graph_window.max_z;
 
+        let dirty_phys = region.expand(4, 4_i32.saturating_mul(step_cells));
         let wall_seed_owned = wall_base.as_deref().and_then(|base| {
             if !own_resolved_in_window {
                 return None;
@@ -868,26 +874,27 @@ impl IncrementalGraph {
             let mut dirty_expanded: Vec<RegionBounds> = Vec::with_capacity(base.dirty.len() + 1);
             dirty_expanded.push(own_dirty_expanded);
             for &d in &base.dirty {
-                dirty_expanded.push(d.expand(wall_pad, 0));
+                dirty_expanded.push(d.expand(wall_pad, wall_z_pad));
             }
             let border_clean = dirty_expanded.iter().all(|d| {
                 d.min_x > graph_window.min_x
                     && d.max_x < graph_window.max_x
                     && d.min_y > graph_window.min_y
                     && d.max_y < graph_window.max_y
+                    && d.min_z >= graph_window.min_z
+                    && d.max_z <= graph_window.max_z
             });
             if !border_clean {
                 return None;
             }
             let shell_bounds: Vec<RegionBounds> = dirty_expanded
                 .iter()
-                .map(|d| d.expand(shell_pad, 0))
+                .map(|d| d.expand(shell_pad, shell_z_pad))
                 .collect();
-            Some((region.expand(4, 0), dirty_expanded, shell_bounds))
+            Some((dirty_phys, dirty_expanded, shell_bounds))
         });
         let seeded = wall_seed_owned.is_some();
-        let dirty_phys = region.expand(4, 0);
-        let phys_halo = dirty_phys.expand(4, 0);
+        let phys_halo = dirty_phys.expand(4, 4_i32.saturating_mul(step_cells));
         // When seeded on a map with existing walls, physical-wall tests only run
         // inside `dirty_phys` and inspect at most 4 cells out (`phys_halo`). If
         // `phys_halo` already fits inside `graph_window`, `local_cells` itself is
@@ -897,7 +904,9 @@ impl IncrementalGraph {
             && phys_halo.min_x >= graph_window.min_x
             && phys_halo.max_x <= graph_window.max_x
             && phys_halo.min_y >= graph_window.min_y
-            && phys_halo.max_y <= graph_window.max_y;
+            && phys_halo.max_y <= graph_window.max_y
+            && phys_halo.min_z >= graph_window.min_z
+            && phys_halo.max_z <= graph_window.max_z;
 
         let (wall_context_cells, local_cells): (Option<Vec<SurfaceCell>>, Vec<SurfaceCell>) =
             if reuse_local_as_ctx {
@@ -1031,7 +1040,7 @@ impl IncrementalGraph {
             let full_occ =
                 (!occupied_sorted.is_empty()).then(|| ColumnGrid::from_sorted_z(occupied_sorted));
             let rebuilt = build_graph_with_cache_occupied(
-                &all_cells,
+                all_cells,
                 config,
                 &[],
                 full_occ.as_ref().map(|grid| (grid, clearance_cells)),
@@ -1071,11 +1080,13 @@ impl IncrementalGraph {
                     }
                 }
                 base.dirty.retain(|d| {
-                    let de = d.expand(wall_pad, 0);
+                    let de = d.expand(wall_pad, wall_z_pad);
                     !(de.min_x > graph_window.min_x
                         && de.max_x < graph_window.max_x
                         && de.min_y > graph_window.min_y
-                        && de.max_y < graph_window.max_y)
+                        && de.max_y < graph_window.max_y
+                        && de.min_z >= graph_window.min_z
+                        && de.max_z <= graph_window.max_z)
                 });
                 if !own_resolved_in_window && !base.dirty.contains(&region) {
                     base.dirty.push(region);

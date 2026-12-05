@@ -12,7 +12,7 @@ INSPECTION_TESTS = INSPECTION_CORE / "src" / "tests.rs"
 NAV_RT = ROOT / "src" / "kernels" / "nav" / "nav_rt"
 NAV_RT_CARGO = NAV_RT / "Cargo.toml"
 NAVD_BIN = NAV_RT / "src" / "bin" / "navd.rs"
-NAV_CLIENT_C_API = NAV_RT / "src" / "nav_client_c_api.rs"
+NAV_CLIENT_C_API = ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "nav_client_c_api.rs"
 BUILD_SCRIPT = ROOT / "scripts" / "build" / "build_nav_endpoint.sh"
 INSPECTION_README = ROOT / "src" / "nav" / "inspection" / "README.md"
 
@@ -70,8 +70,8 @@ def test_nav_rt_cargo_builds_inspection_core_into_navd() -> None:
 def test_linux_endpoint_build_script_runs_inspection_core_cargo_tests() -> None:
     script = _read(BUILD_SCRIPT)
 
-    assert "cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
+    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in script
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
     assert "lingtu_inspection" in script
 
 

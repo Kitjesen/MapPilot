@@ -386,7 +386,26 @@ impl LocalEsdf3d {
             && (gfp_s - self.gfp_sin).abs() <= 1e-12;
         let dx = center_planning[0] - self.window_center[0];
         let dy = center_planning[1] - self.window_center[1];
+        let span_z = (self.nz as f64) * (self.res as f64);
+        let z_in_window = if !self.valid {
+            false
+        } else if !z_min_planning.is_finite() || !z_max_planning.is_finite() {
+            true
+        } else {
+            let off_z = if self.gfp_identity { 0.0 } else { self.gfp_trans[2] };
+            let z_lo_g = off_z + z_min_planning.min(z_max_planning);
+            let z_hi_g = off_z + z_min_planning.max(z_max_planning);
+            let cg_z = off_z + center_planning[2];
+            let min_origin_z = cg_z - (span_z - 0.30).max(0.20);
+            let max_origin_z = cg_z - 0.30_f64.min(0.5 * span_z);
+            let out_lo = z_lo_g < self.origin_grid[2] + 0.05
+                && self.origin_grid[2] > min_origin_z + (self.res as f64);
+            let out_hi = z_hi_g > self.origin_grid[2] + span_z - 0.05
+                && self.origin_grid[2] < max_origin_z - (self.res as f64);
+            !(out_lo || out_hi)
+        };
         let cache_valid = self.valid
+            && z_in_window
             && self.last_generation == map_generation
             && self.last_geofence_rev == geofence_rev
             && self.last_check_obstacle == view.grid.check_obstacle()
@@ -468,12 +487,25 @@ impl LocalEsdf3d {
 
         let center_grid = self.to_grid_point(center_planning);
         let res_f64 = self.res as f64;
+        let span_z = (self.nz as f64) * res_f64;
+        let mut z0 = center_grid[2] + self.z_min_offset_m as f64;
+        if z_min_planning.is_finite() && z_max_planning.is_finite() {
+            let off_z = if self.gfp_identity { 0.0 } else { self.gfp_trans[2] };
+            let gz_lo = off_z + z_min_planning.min(z_max_planning);
+            let gz_hi = off_z + z_min_planning.max(z_max_planning);
+            if gz_lo < z0 + 0.10 || gz_hi > z0 + span_z - 0.10 {
+                let desired_z0 = 0.5 * (gz_lo + gz_hi) - 0.5 * span_z;
+                let lo_bound = center_grid[2] - (span_z - 0.30).max(0.20);
+                let hi_bound = center_grid[2] - 0.30_f64.min(0.5 * span_z);
+                z0 = desired_z0.clamp(lo_bound, hi_bound);
+            }
+        }
         // Snap window origin onto multiples of `res` so stationary walls do not shimmer
         // across ESDF cell boundaries as the robot moves.
         self.origin_grid = [
             ((center_grid[0] - 0.5 * (self.nx as f64) * res_f64) / res_f64).floor() * res_f64,
             ((center_grid[1] - 0.5 * (self.ny as f64) * res_f64) / res_f64).floor() * res_f64,
-            ((center_grid[2] + self.z_min_offset_m as f64) / res_f64).floor() * res_f64,
+            (z0 / res_f64).floor() * res_f64,
         ];
         let half_res = 0.5 * res_f64;
         self.origin_center = [
@@ -1630,7 +1662,7 @@ fn edt_1d_u16_to_dist(
 
     for q in 1..n {
         let fq = f[q];
-        if fq >= INF_SQ_U16 {
+        if fq == INF_SQ_U16 {
             continue;
         }
         if !has_finite {
@@ -2130,5 +2162,44 @@ mod tests {
         let g_cv = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 0), Vec::new(), Vec::new(), Vec::new(), None, None);
         assert!(esdf.update_if_needed(&g_cv.view(bits), [0.0, 0.0, 0.45], 7, 1));
         assert_eq!(esdf.rebuild_count(), 4);
+    }
+
+    // Steep descent dynamically shifts the Z window downward to cover pos[2] - 1.35 m
+    // without allocating extra vertical slices.
+    #[test]
+    fn steep_descent_shifts_z_window() {
+        let (sx, sy, sz) = (120usize, 120usize, 64usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+
+        // Post at (x=1.20, y=0.0, z=0.60..0.80), which is 1.35 m below robot pos[2]=2.00 m.
+        let gx_obs = ((1.20 - (-3.0)) / res) as usize;
+        let gy_mid = ((0.0 - (-3.0)) / res) as usize;
+        for gz in 12..16 {
+            set_voxel(&mut meas, sx, sy, gx_obs, gy_mid, gz);
+        }
+        let grid = make_grid(sx as i32, sy as i32, sz as i32, res, Vec::new());
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+
+        let mut esdf = LocalEsdf3d::default();
+        assert!(esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 2.00], 0.65, 2.00, 1, 0));
+        // Repeated steep-descent query is cached cleanly without thrashing.
+        assert!(!esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 2.00], 0.65, 2.00, 1, 0));
+
+        let d_hit = esdf.distance_m([1.225, 0.025, 0.65]);
+        assert!(
+            d_hit <= 0.06,
+            "obstacle at pos[2]-1.35 m must be resolved by shifted Z window: got {d_hit}"
+        );
+        let d_approach = esdf.distance_m([0.425, 0.025, 0.65]);
+        assert!(
+            (d_approach - 0.80).abs() <= 0.14,
+            "approach distance at z=0.65 should be ~0.80 m: got {d_approach}"
+        );
     }
 }

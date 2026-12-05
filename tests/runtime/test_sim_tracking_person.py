@@ -8,7 +8,7 @@ import pytest
 from sim.runtime.scenario.runtime import parse_scenario_plan
 
 from decision.modules.visual_servo import VisualServoModule
-from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.compile_plan import compile_profile_run_plan
 from lingtu.assembly.graph.processes import ProcessArtifact
 from perception.detection.sim_scene_observer import SimSceneObserver
 from perception.pipeline import to_runtime_detections
@@ -26,11 +26,14 @@ def _ignore_process_artifact_presence(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_tracking_sim_uses_walking_person_scenario() -> None:
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
     )
 
     assert plan.simulation["session_source"] == "sim/sessions/products/doso/thunder_v4/tracking.yaml"
@@ -49,11 +52,14 @@ def test_tracking_sim_uses_walking_person_scenario() -> None:
 
 
 def test_sim_person_can_be_selected_by_id_and_publish_a_goal() -> None:
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
     )
     observer = SimSceneObserver(
         world=plan.host_config["world"],

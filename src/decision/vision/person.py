@@ -229,7 +229,7 @@ class PersonTracker:
         self._reacquire_crop_timestamps: list[float | None] = []
 
         # OSNet Re-ID encoder (W3-5): primary Re-ID signal.
-        # Initialised lazily via set_osnet_encoder() or enable_osnet_reid().
+        # Initialised lazily via set_osnet_encoder().
         self._osnet_encoder = None
         self._dino_encoder = None
         self._dino_min_similarity = float(dino_min_similarity)
@@ -310,24 +310,9 @@ class PersonTracker:
             return self._dino_encoder is not None
 
     def set_osnet_encoder(self, encoder) -> None:
-        """Inject a pre-constructed OSNetReIDEncoder (primary Re-ID signal).
-
-        Allows callers to share a single encoder instance across modules.
-        """
+        """Inject a pre-constructed OSNet Re-ID encoder."""
         self._osnet_encoder = encoder
         logger.info("PersonTracker: OSNet Re-ID encoder injected (backend=%s)", getattr(encoder, "backend", "unknown"))
-
-    def enable_osnet_reid(self) -> bool:
-        """Enable osnet reid."""
-        try:
-            from .reid import OSNetReIDEncoder
-
-            self._osnet_encoder = OSNetReIDEncoder()
-            logger.info("PersonTracker: OSNet Re-ID enabled (backend=%s)", self._osnet_encoder.backend)
-            return True
-        except Exception as exc:
-            logger.info("PersonTracker: OSNet Re-ID unavailable (%s), will use CLIP-only Re-ID", exc)
-            return False
 
     _CLIP_SELECT_MIN_SIM = 0.2  # below this, CLIP is not confident enough to lock
 

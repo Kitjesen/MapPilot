@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 from fastapi import Request as HttpRequest
 from fastapi.responses import JSONResponse
 
-from gateway.maps.transport import mapd_request
+from gateway.maps.transport import map_management_available, mapd_request
 from gateway.navigation.commands import navigation_commands
 from gateway.services.stop import is_estop_active
 
@@ -31,16 +33,31 @@ _MODE_CONTROLLER_INIT_LOCK = threading.Lock()
 def _assert_gateway_map_save_idle(gw: Any) -> None:
     """Check mapd SaveMap operations in-process without loopback HTTP."""
 
+    require_mapd = (
+        map_management_available(gw)
+        or getattr(gw, "_map_client", None) is not None
+        or str(getattr(gw, "_compiled_env", "") or "").strip().lower() == "real"
+    )
+    if not require_mapd:
+        return
+
+    from lingtu.mode_controller import ModeSwitchError
+
     try:
         response = mapd_request(gw, {"action": "list_operations", "limit": 1000})
-    except Exception:
-        # When maps.service is absent in a unit test or minimal sim, do not block teleop switches.
-        return
-    if not isinstance(response, Mapping):
-        return
-    operations = response.get("operations")
-    if not isinstance(operations, list):
-        return
+    except Exception as exc:
+        raise ModeSwitchError(
+            "map_save_status_unavailable",
+            f"Failed to verify active SaveMap operations: {exc}",
+            status_code=503,
+        ) from exc
+    if not isinstance(response, Mapping) or not isinstance(response.get("operations"), list):
+        raise ModeSwitchError(
+            "map_save_status_unavailable",
+            "mapd returned invalid SaveMap operation listing",
+            status_code=503,
+        )
+    operations = response["operations"]
     active: list[str] = []
     for op in operations:
         if not isinstance(op, Mapping):
@@ -94,6 +111,26 @@ def mode_status_payload(gw: Any) -> dict[str, Any]:
     return _mode_payload(controller, controller.current_mode(), gw=gw)
 
 
+def _clear_gateway_paths(gw: Any) -> None:
+    lock = getattr(gw, "_state_lock", None)
+    if lock is not None:
+        with lock:
+            gw._last_path = []
+            gw._last_local_path = []
+            gw._last_path_meta = None
+            gw._last_local_path_meta = None
+            gw._local_path_last_sent_mono = -1.0
+    else:
+        gw._last_path = []
+        gw._last_local_path = []
+        gw._last_path_meta = None
+        gw._last_local_path_meta = None
+        gw._local_path_last_sent_mono = -1.0
+    empty_meta = {"frame_id": None, "stamp_s": None, "receive_sequence": None}
+    gw.push_event({"type": "global_path", "points": [], **empty_meta})
+    gw.push_event({"type": "local_path", "points": [], **empty_meta})
+
+
 def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
     try:
         controller = getattr(gw, "_mode_controller", None)
@@ -104,9 +141,13 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
             zenoh_bridge.notify_state_changed()
         if state.switching:
             return
+        _clear_gateway_paths(gw)
         voice_bridge = getattr(gw, "_voice_cue_bridge", None)
         if voice_bridge is not None:
-            voice_bridge.notify_mode(state.mode)
+            voice_bridge.notify_mode(
+                state.mode,
+                teleop_avoid=getattr(state, "teleop_avoid", None),
+            )
         from gateway.services.session_view import refresh_session_projection, session_snapshot
 
         refresh_session_projection(gw)
@@ -115,39 +156,119 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
         logger.debug("Failed to broadcast mode change event", exc_info=True)
 
 
+def _env_max_age(key: str, default_s: float) -> float:
+    raw = str(os.environ.get(key) or "").strip()
+    if not raw:
+        return default_s
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default_s
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else default_s
+
+
+def _read_fresh_status(
+    path: Path,
+    *,
+    max_age_s: float,
+    stamp_keys: tuple[str, ...] = ("stamp_s",),
+) -> Mapping[str, Any] | None:
+    try:
+        stat = path.stat()
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    ref_time: float | None = None
+    for key in stamp_keys:
+        raw = payload.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed):
+            ref_time = parsed
+            break
+    if ref_time is None:
+        ref_time = stat.st_mtime
+    age_s = time.time() - ref_time
+    if not (-0.5 <= age_s <= max_age_s):
+        return None
+    return payload
+
+
 def _recover_live_mode(
     gw: Any,
     default_mode: str,
     *,
     env: str | None = None,
-) -> tuple[str, str | None]:
-    """Recover live mode and map from resident slamd/mapd after a Gateway-only restart."""
+) -> tuple[str, str | None, bool | None]:
+    """Recover live mode, map, and avoid flag from resident daemons after a Gateway-only restart."""
 
-    from lingtu.mode_controller import resolve_slam_status_path
+    from lingtu.mode_controller import (
+        _explore_snapshot_active,
+        resolve_explore_status_path,
+        resolve_nav_status_path,
+        resolve_slam_status_path,
+    )
 
-    slam_path = resolve_slam_status_path(env=env)
-    try:
-        stat = slam_path.stat()
-        if time.time() - stat.st_mtime > 15.0:
-            return default_mode, None
-        slam = json.loads(slam_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
-        return default_mode, None
-    if not isinstance(slam, Mapping) or slam.get("alive") is not True:
-        return default_mode, None
-    slam_mode = str(slam.get("mode") or "").strip().lower()
-    if slam_mode == "localization":
-        from gateway.maps.transport import active_map as read_active_map
+    explore = _read_fresh_status(
+        resolve_explore_status_path(),
+        max_age_s=_env_max_age("LINGTU_EXPLORE_STATUS_MAX_AGE_S", 6.0),
+    )
+    nav = _read_fresh_status(
+        resolve_nav_status_path(env=env),
+        max_age_s=_env_max_age("LINGTU_NAV_STATUS_MAX_AGE_S", 15.0),
+    )
+    slam = _read_fresh_status(
+        resolve_slam_status_path(env=env),
+        max_age_s=15.0,
+        stamp_keys=("snapshot_written_at_s",),
+    )
 
-        active = read_active_map(gw)
-        if active:
-            return "nav", active
-    elif slam_mode == "mapping":
-        gm = slam.get("global_mapping")
-        gm_state = str(gm.get("state") or "").strip().lower() if isinstance(gm, Mapping) else ""
-        if gm_state != "odometry_only":
-            return "map", None
-    return default_mode, None
+    nav_ctrl = str(nav.get("control_mode") or "").strip().lower() if nav is not None else ""
+    nav_map_id = str(nav.get("map_id") or "").strip() if nav is not None else ""
+
+    if explore is not None and _explore_snapshot_active(explore):
+        route = str(explore.get("route") or "").strip().lower()
+        exp_map = explore.get("map")
+        exp_map_id = str(exp_map.get("map_id") or "").strip() if isinstance(exp_map, Mapping) else ""
+        slam_is_loc = (
+            slam is not None
+            and slam.get("alive") is True
+            and str(slam.get("mode") or "").strip().lower() == "localization"
+        )
+        if route == "map" or exp_map_id or slam_is_loc:
+            from gateway.maps.transport import active_map as read_active_map
+
+            recovered_map = exp_map_id or nav_map_id or read_active_map(gw) or None
+            return "explore", recovered_map, True
+        return "explore", None, True
+
+    if slam is not None and slam.get("alive") is True:
+        slam_mode = str(slam.get("mode") or "").strip().lower()
+        if slam_mode == "localization":
+            from gateway.maps.transport import active_map as read_active_map
+
+            active = nav_map_id or read_active_map(gw)
+            if active:
+                if nav_ctrl in {"teleop", "teleop_avoid"}:
+                    return "map", active, nav_ctrl != "teleop"
+                return "nav", active, True
+        elif slam_mode == "mapping":
+            gm = slam.get("global_mapping")
+            gm_state = str(gm.get("state") or "").strip().lower() if isinstance(gm, Mapping) else ""
+            if gm_state != "odometry_only":
+                if nav_ctrl == "autonomy":
+                    return "explore", None, True
+                return "map", None, (nav_ctrl != "teleop")
+
+    if nav_ctrl == "teleop":
+        return "teleop", None, False
+    return default_mode, None, None
 
 
 def ensure_mode_controller(gw: Any) -> RuntimeModeController:
@@ -179,8 +300,11 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
         compiled_product = str(getattr(gw, "_compiled_product", "") or "").strip().lower()
         initial_mode = compiled_product if compiled_product in MODES else DEFAULT_MODE
         initial_map_name: str | None = None
+        initial_teleop_avoid: bool | None = None
         if compiled_product in {"", DEFAULT_MODE} and navigation_commands(gw) is not None:
-            initial_mode, initial_map_name = _recover_live_mode(gw, initial_mode, env=env)
+            initial_mode, initial_map_name, initial_teleop_avoid = _recover_live_mode(
+                gw, initial_mode, env=env
+            )
         session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
 
         controller = RuntimeModeController(
@@ -189,6 +313,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
             session_id=session_id,
             initial_mode=initial_mode,
             initial_map_name=initial_map_name,
+            initial_teleop_avoid=initial_teleop_avoid,
             nav_commands_provider=lambda: navigation_commands(gw),
             map_save_check=lambda: _assert_gateway_map_save_idle(gw),
             estop_check=lambda: is_estop_active(gw),
@@ -290,6 +415,88 @@ def _clear_follow_auto_standby(gw: Any) -> None:
     gw._follow_auto_task_id = None
 
 
+def execute_mode_switch(
+    gw: Any,
+    body: Mapping[str, Any],
+    *,
+    client_id: str = "unknown",
+    default_reason: str = "operator_switch",
+) -> tuple[int, dict[str, Any]]:
+    """Validate lease, E-STOP, and payload before running one online mode switch."""
+
+    mode = body.get("mode")
+    if not isinstance(mode, str) or not mode.strip():
+        return 400, {"ok": False, "error": "mode_required", "message": "mode field is required"}
+
+    clean_client = str(client_id or "unknown").strip() or "unknown"
+    lease = getattr(gw, "_lease", None)
+    if lease is not None and callable(getattr(lease, "check", None)) and not lease.check(clean_client):
+        return 403, {
+            "ok": False,
+            "error": "control_lease",
+            "message": "Another operator currently owns motion control.",
+            "detail": {"lease": lease.to_dict()},
+        }
+    if is_estop_active(gw):
+        return 409, {
+            "ok": False,
+            "error": "estop_latched",
+            "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
+        }
+
+    map_name = body.get("map_name")
+    if map_name is None and "map" in body:
+        map_name = body.get("map")
+    initial_pose = body.get("initial_pose")
+    teleop_avoid = body.get("teleop_avoid")
+    reset_map = bool(body.get("reset_map", False))
+    allow_mapless = bool(body.get("allow_mapless", False))
+    reason = str(body.get("reason") or default_reason)
+
+    controller = ensure_mode_controller(gw)
+    from lingtu.mode_controller import ModeSwitchError
+
+    try:
+        state = controller.switch_mode(
+            mode,
+            map_name=map_name,
+            initial_pose=initial_pose,
+            teleop_avoid=teleop_avoid,
+            reset_map=reset_map,
+            allow_mapless=allow_mapless,
+            reason=reason,
+        )
+    except ModeSwitchError as exc:
+        return exc.status_code, exc.to_dict()
+    _clear_follow_auto_standby(gw)
+    return 200, {"ok": True, **state.to_dict()}
+
+
+def execute_mode_stop(
+    gw: Any,
+    *,
+    reason: str = "operator_stop",
+) -> tuple[int, dict[str, Any]]:
+    """Validate E-STOP and return to safe teleop_avoid standby."""
+
+    if is_estop_active(gw):
+        return 409, {
+            "ok": False,
+            "error": "estop_latched",
+            "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
+        }
+
+    controller = ensure_mode_controller(gw)
+    from lingtu.mode_controller import ModeSwitchError
+
+    try:
+        state = controller.stop_to_standby(reason=reason)
+    except ModeSwitchError as exc:
+        return exc.status_code, exc.to_dict()
+    _clear_follow_auto_standby(gw)
+    return 200, {"ok": True, **state.to_dict()}
+
+
 def register_mode_routes(app: FastAPI, gw: Any) -> None:
     """Register direct /api/v1/mode routes on the persistent Gateway app."""
 
@@ -312,65 +519,18 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
                 status_code=400,
             )
 
-        mode = body.get("mode")
-        if not isinstance(mode, str) or not mode.strip():
-            return JSONResponse(
-                {"ok": False, "error": "mode_required", "message": "mode field is required"},
-                status_code=400,
-            )
-
         client_id = (
             str(request.headers.get("X-Operator-Id") or body.get("client_id") or "unknown").strip()
             or "unknown"
         )
-        lease = getattr(gw, "_lease", None)
-        if lease is not None and callable(getattr(lease, "check", None)) and not lease.check(client_id):
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "control_lease",
-                    "message": "Another operator currently owns motion control.",
-                    "detail": {"lease": lease.to_dict()},
-                },
-                status_code=403,
-            )
-        if is_estop_active(gw):
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "estop_latched",
-                    "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
-                },
-                status_code=409,
-            )
-
-        map_name = body.get("map_name")
-        if map_name is None and "map" in body:
-            map_name = body.get("map")
-        initial_pose = body.get("initial_pose")
-        teleop_avoid = body.get("teleop_avoid")
-        reset_map = bool(body.get("reset_map", False))
-        allow_mapless = bool(body.get("allow_mapless", False))
-        reason = str(body.get("reason") or "operator_switch")
-
-        controller = ensure_mode_controller(gw)
-        from lingtu.mode_controller import ModeSwitchError
-
-        try:
-            state = await asyncio.to_thread(
-                controller.switch_mode,
-                mode,
-                map_name=map_name,
-                initial_pose=initial_pose,
-                teleop_avoid=teleop_avoid,
-                reset_map=reset_map,
-                allow_mapless=allow_mapless,
-                reason=reason,
-            )
-        except ModeSwitchError as exc:
-            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
-        _clear_follow_auto_standby(gw)
-        return {"ok": True, **state.to_dict()}
+        status_code, payload = await asyncio.to_thread(
+            execute_mode_switch,
+            gw,
+            body,
+            client_id=client_id,
+            default_reason="operator_switch",
+        )
+        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
 
     @app.post("/api/v1/mode/stop", summary="Stop active task and return to safe teleop_avoid standby")
     async def mode_stop(request: HttpRequest):
@@ -386,30 +546,15 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
                 {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
                 status_code=400,
             )
-        if is_estop_active(gw):
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "estop_latched",
-                    "message": "Mode switch blocked while E-STOP is latched; clear E-STOP first",
-                },
-                status_code=409,
-            )
-
-        controller = ensure_mode_controller(gw)
-        from lingtu.mode_controller import ModeSwitchError
-
-        try:
-            state = await asyncio.to_thread(controller.stop_to_standby, reason=reason)
-        except ModeSwitchError as exc:
-            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
-        _clear_follow_auto_standby(gw)
-        return {"ok": True, **state.to_dict()}
+        status_code, payload = await asyncio.to_thread(execute_mode_stop, gw, reason=reason)
+        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
 
 
 __all__ = [
     "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
+    "execute_mode_stop",
+    "execute_mode_switch",
     "follow_mode_blocker",
     "mode_status_payload",
     "register_mode_routes",

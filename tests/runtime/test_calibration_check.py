@@ -189,6 +189,12 @@ class TestCameraExtrinsics(unittest.TestCase):
         report = self._run(cfg)
         self.assertTrue(any("very large" in w.lower() for w in report.warnings))
 
+    # Forward-facing optical-frame mounts (e.g. Thunder V4 roll=-110 deg, yaw=-90 deg) must not warn.
+    def test_optical_forward_mount_no_large_warn(self):
+        cfg = MockRobotConfig(camera=MockCameraConfig(roll=-1.92, pitch=0.0, yaw=-1.57))
+        report = self._run(cfg)
+        self.assertFalse(any("very large" in w.lower() for w in report.warnings))
+
 
 class TestLidarExtrinsics(unittest.TestCase):
     def _run(self, config, **kw):

@@ -6,7 +6,7 @@ from gateway.services.cloud_viewer import CloudViewerService
 from runtime.msgs.map import MapSceneFrame
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2
-from runtime.utils.binary_codec import decode_pointcloud
+from runtime.utils.binary_codec import decode_pointcloud_frame
 
 
 def _queue_put_latest(q, buf, loop, record_delivery):
@@ -81,7 +81,8 @@ def test_map_scene_semantic_labels_color_pointcloud_and_emit_metadata() -> None:
 
     svc.on_map_scene(frame)
 
-    _points, colors = decode_pointcloud(_latest_cloud_bytes(svc))
+    frame = decode_pointcloud_frame(_latest_cloud_bytes(svc))
+    colors = frame.colors
     assert colors is not None
     assert colors.tolist() == [[16, 32, 48], [64, 160, 32], [16, 32, 48]]
     assert svc.latest_cloud_metadata()["semantic_colors"] is True
@@ -117,7 +118,8 @@ def test_map_scene_without_labels_remains_geometry_only() -> None:
         )
     )
 
-    _points, colors = decode_pointcloud(_latest_cloud_bytes(svc))
+    frame = decode_pointcloud_frame(_latest_cloud_bytes(svc))
+    colors = frame.colors
     assert colors is None
     assert svc.latest_cloud_metadata()["semantic_colors"] is False
     assert events[-1]["layers"][0]["has_labels"] is False
@@ -154,7 +156,8 @@ def test_map_scene_keeps_semantic_colors_aligned_when_invalid_points_are_filtere
         )
     )
 
-    points, colors = decode_pointcloud(_latest_cloud_bytes(svc))
+    frame = decode_pointcloud_frame(_latest_cloud_bytes(svc))
+    points, colors = frame.points, frame.colors
     assert points.shape == (2, 3)
     assert colors is not None
     assert colors.tolist() == [[16, 32, 48], [112, 128, 144]]
@@ -191,7 +194,8 @@ def test_map_scene_keeps_semantic_colors_aligned_through_voxel_downsampling() ->
         )
     )
 
-    points, colors = decode_pointcloud(_latest_cloud_bytes(svc))
+    frame = decode_pointcloud_frame(_latest_cloud_bytes(svc))
+    points, colors = frame.points, frame.colors
     assert points.shape == (2, 3)
     assert colors is not None
     assert colors.tolist() == [[16, 32, 48], [112, 128, 144]]

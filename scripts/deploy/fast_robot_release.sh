@@ -19,9 +19,43 @@ export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
 export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
 export LINGTU_BUILD_JOBS="${LINGTU_BUILD_JOBS:-6}"
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-${LINGTU_BUILD_JOBS}}"
-export LINGTU_DRIVER_BACKEND="${LINGTU_DRIVER_BACKEND:-go2}"
-export LINGTU_CAMERA_DRIVER="${LINGTU_CAMERA_DRIVER:-realsense_native}"
-export LINGTU_PACKAGE_ROBOT="${LINGTU_PACKAGE_ROBOT:-unitree/go2}"
+# Resolve robot identity, driver backend, and camera driver from the active RobotConfig
+# unless explicitly overridden by the caller (never hard-code one robot model).
+_resolve_robot_defaults() {
+  local py=""
+  if [[ -f "${WORK}/scripts/deploy/python-runtime.sh" ]]; then
+    # shellcheck source=scripts/deploy/python-runtime.sh
+    source "${WORK}/scripts/deploy/python-runtime.sh"
+    py="$(resolve_lingtu_python 2>/dev/null || true)"
+  fi
+  if [[ -z "${py}" ]]; then
+    py="$(command -v python3 || command -v python || true)"
+  fi
+  if [[ -z "${py}" ]]; then
+    return 1
+  fi
+  PYTHONPATH="${WORK}/src:${PYTHONPATH:-}" "${py}" - <<'PY'
+import os, sys
+from lingtu.assembly.config.product import resolve_env_spec
+
+robot_arg = (os.environ.get("LINGTU_PACKAGE_ROBOT") or os.environ.get("LINGTU_ROBOT") or "").strip()
+if not robot_arg:
+    sys.exit(1)
+spec = resolve_env_spec("real", robot=robot_arg)
+cfg = spec.robot_config
+print(spec.robot, cfg.driver.backend, cfg.camera.capture_driver)
+PY
+}
+if [[ -z "${LINGTU_DRIVER_BACKEND:-}" || -z "${LINGTU_CAMERA_DRIVER:-}" || -z "${LINGTU_PACKAGE_ROBOT:-}" ]]; then
+  if read -r _def_robot _def_backend _def_cam < <(_resolve_robot_defaults); then
+    export LINGTU_PACKAGE_ROBOT="${LINGTU_PACKAGE_ROBOT:-${_def_robot}}"
+    export LINGTU_DRIVER_BACKEND="${LINGTU_DRIVER_BACKEND:-${_def_backend}}"
+    export LINGTU_CAMERA_DRIVER="${LINGTU_CAMERA_DRIVER:-${_def_cam}}"
+  else
+    echo "ERROR: set LINGTU_PACKAGE_ROBOT (or LINGTU_ROBOT) to resolve RobotConfig defaults, or set LINGTU_PACKAGE_ROBOT, LINGTU_DRIVER_BACKEND, and LINGTU_CAMERA_DRIVER explicitly." >&2
+    exit 64
+  fi
+fi
 export LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${WORK}"
 
 mkdir -p "${STAGE_PARENT}"
@@ -58,11 +92,7 @@ needs_cpp_build() {
   if [[ "${FORCE_CPP}" == "1" || ! -x "${binary}" ]]; then
     return 0
   fi
-  # Rebuild if any source/header under the target's watched paths or liblingtu_zenoh_bus.so is newer.
-  local zenoh_lib="${CARGO_TARGET_DIR}/release/liblingtu_zenoh_bus.so"
-  if [[ -f "${zenoh_lib}" && "${zenoh_lib}" -nt "${binary}" ]]; then
-    return 0
-  fi
+  # Rebuild if any source/header under the target's watched paths is newer.
   local watch
   for watch in "$@"; do
     [[ -e "${watch}" ]] || continue
@@ -95,53 +125,75 @@ if [[ "${LINGTU_CARGO_OFFLINE:-1}" == "1" ]]; then
   CARGO_OFFLINE_FLAG=(--offline)
 fi
 
+# Auto-enable fast Linux/ARM64 linker (mold -> lld) and sccache when installed.
+if [[ -f "${WORK}/scripts/build/rust_env.sh" ]]; then
+  # shellcheck source=scripts/build/rust_env.sh
+  source "${WORK}/scripts/build/rust_env.sh"
+fi
+
+# Opt-in ARM64 NEON/native SIMD tuning on robot hosts; set LINGTU_RUST_TARGET_CPU=off to disable.
+if [[ "$(uname -m)" == "aarch64" \
+    && "${LINGTU_RUST_TARGET_CPU:-native}" != "off" \
+    && "${RUSTFLAGS:-}" != *"target-cpu="* ]]; then
+  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=${LINGTU_RUST_TARGET_CPU:-native}"
+fi
+
+DRIVER_CARGO_ARGS=(-p lingtu_motion_core_rs --bin lingtu_driver)
+if [[ "${LINGTU_DRIVER_BACKEND}" == "go2" ]]; then
+  export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+  DRIVER_CARGO_ARGS+=(--features lingtu_motion_core_rs/go2)
+fi
+
+VIDEO_CARGO_ARGS=()
+if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+  VIDEO_CARGO_ARGS=(-p lingtu_whep --bin lingtu_whep --bin lingtu_camera_webrtc --bin lingtu_video_enc)
+fi
+
 run_stage "rust_workspace_unified" \
   cargo build --release "${CARGO_OFFLINE_FLAG[@]}" --jobs "${LINGTU_BUILD_JOBS}" \
     -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
-    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
+    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_map_core_rs \
     -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_whep \
+    -p lingtu_livox_lidar \
+    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_camera_rt \
+    -p lingtu_gateway \
+    "${DRIVER_CARGO_ARGS[@]}" \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
     --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin lingtu_whep
+    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin livox_sdk2_stream \
+    --bin lingtu_camera_dds --bin lingtu_gateway \
+    "${VIDEO_CARGO_ARGS[@]}"
 
 stage_all_rust() {
-  bash scripts/build/build_nav_endpoint.sh
-  bash scripts/build/build_mapd.sh
-  bash scripts/build/build_slam_core.sh
-  bash scripts/build/build_map_opt.sh
-  bash scripts/build/build_dds_probe.sh
-  bash scripts/build/build_gnss_dds.sh
-  bash scripts/build/build_native_recording.sh
-  bash scripts/build/build_python_kernels.sh
+  # Explicitly propagate every wrapper exit code because `run_stage` invokes this
+  # function inside `if "$@"`, where Bash disables `set -e`.
+  local wrappers=(
+    scripts/build/build_nav_endpoint.sh
+    scripts/build/build_mapd.sh
+    scripts/build/build_slam_core.sh
+    scripts/build/build_map_opt.sh
+    scripts/build/build_dds_probe.sh
+    scripts/build/build_gnss_dds.sh
+    scripts/build/build_livox_sdk2_stream.sh
+    scripts/build/build_driver.sh
+    scripts/build/build_camera_dds.sh
+  )
+  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
+    wrappers+=(scripts/build/build_camera_video.sh)
+  fi
+  wrappers+=(scripts/build/build_native_recording.sh)
+  if [[ -f "${WORK}/scripts/build/build_gateway_rt.sh" ]]; then
+    wrappers+=(scripts/build/build_gateway_rt.sh)
+  fi
+  wrappers+=(scripts/build/build_python_kernels.sh)
+
+  local w
+  for w in "${wrappers[@]}"; do
+    bash "${w}" || return $?
+  done
 }
 run_stage "stage_rust_wrappers" stage_all_rust
-
-run_cpp_if_dirty "cpp_livox_sdk2_stream" \
-  "build/livox_sdk2_stream/livox_sdk2_stream" \
-  "scripts/build/build_livox_sdk2_stream.sh" \
-  "src/drivers/real/lidar" "src/transport/zenoh" "src/message/generated"
-
-run_cpp_if_dirty "cpp_driver" \
-  "build/driver/lingtu_driver" \
-  "scripts/build/build_driver.sh" \
-  "src/drivers/real/motion" "src/transport/zenoh" "src/message/generated"
-
-run_cpp_if_dirty "cpp_camera_dds" \
-  "build/camera_dds/lingtu_camera_dds" \
-  "scripts/build/build_camera_dds.sh" \
-  "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated"
-
-if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-  if needs_cpp_build "build/camera_video/lingtu_camera_webrtc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_video_enc" "src/drivers/real/camera" "src/transport/zenoh" "src/message/generated" \
-      || needs_cpp_build "build/camera_video/lingtu_whep" "src/kernels/media/whep_server" "src/message/generated"; then
-    run_stage "cpp_camera_video" bash "scripts/build/build_camera_video.sh"
-  else
-    echo "[TIMING] cpp_camera_video=0.00s (up-to-date)" | { [[ -n "${TIMING_FILE}" ]] && tee -a "${TIMING_FILE}" || cat; }
-  fi
-fi
 
 if [[ "${LINGTU_CAMERA_DRIVER}" == "realsense_native" ]]; then
   run_cpp_if_dirty "cpp_realsense_native" \

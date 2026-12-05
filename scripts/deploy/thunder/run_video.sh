@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the Product-scoped native WebRTC preview (str0m + Zenoh + C++ encoder) over color SHM.
-# Product launch settings are supplied by session.env.
+# Run the pure-Rust WebRTC preview (lingtu_camera_webrtc + lingtu_video_enc + lingtu_whep) over color SHM.
+# Runtime video settings are supplied by session.env.
 
 set -euo pipefail
 

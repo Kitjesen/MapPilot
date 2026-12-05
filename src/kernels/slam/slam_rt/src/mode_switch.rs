@@ -81,13 +81,7 @@ pub fn execute_slam_mode_command(
         if state.odometry_only && state.runtime_mode == SlamMode::Mapping && !has_track_map_path {
             result.status = Status::ok("odometry_already_active");
         } else {
-            result.status = backend.reset();
-            if result.status.ok {
-                result.status = backend.set_mode(SlamMode::Mapping, "");
-            }
-            if result.status.ok {
-                result.status = backend.pause_mapping(true);
-            }
+            result.status = backend.start_odometry();
             if result.status.ok {
                 state.runtime_mode = SlamMode::Mapping;
                 state.resume_after_alignment = false;
@@ -545,5 +539,45 @@ mod tests {
             assert_eq!(backend.cancel_calls, 0);
             assert!(backend.relocalize_async_in_flight());
         }
+    }
+
+    // Verify start_odometry via SlamBackend sets LtlioBackend odometry_only and start_mapping clears it.
+    #[test]
+    fn start_odometry_sets_backend_flag() {
+        let mut backend = crate::ltlio_backend::LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        let mut manual = ManualRelocalization::new();
+        let mut state = SlamModeRuntimeState::default();
+
+        let res = execute_slam_mode_command(
+            &mut backend,
+            &mut manual,
+            &mut state,
+            "start_odometry",
+            "",
+            false,
+            false,
+        );
+        assert!(res.status.ok);
+        assert!(state.odometry_only);
+        let out = backend.outputs();
+        assert_eq!(out.mode, "odometry");
+        assert_eq!(out.global_map_state, "odometry_only");
+        assert!(out.map_odom_tf.is_some());
+
+        let res_map = execute_slam_mode_command(
+            &mut backend,
+            &mut manual,
+            &mut state,
+            "start_mapping",
+            "",
+            false,
+            false,
+        );
+        assert!(res_map.status.ok);
+        assert!(!state.odometry_only);
+        let out_map = backend.outputs();
+        assert_eq!(out_map.mode, "mapping");
+        assert_ne!(out_map.global_map_state, "odometry_only");
     }
 }

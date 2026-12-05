@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, Check, CircleAlert, CircleCheck, EyeOff, LoaderCircle, LocateFixed, MapPinned, Pencil, RefreshCw, Save, Trash2, X } from 'lucide-react'
-import type { Locale } from '../../i18n'
+import { Activity, Check, CircleAlert, CircleCheck, EyeOff, LoaderCircle, LocateFixed, MapPinned, Navigation, Pencil, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { text, type Locale } from '../../i18n'
 import type {
   LocationEntry,
   MapInfo,
@@ -70,6 +70,9 @@ export interface SceneToolsDrawerProps {
   onLoadMaps: () => Promise<void>
   onContinueSave: (name: string, existing: api.SaveMapResult & { operation_id: string }) => void
   onDismissSaveStatus?: () => void
+  onNavigateMap?: (name: string) => void
+  productSwitchAllowed?: boolean
+  productSwitchReason?: string
   onOpenSavedMap: (name: string | null) => void
   onRenameMap: (name: string) => void
   onDeleteMap: (name: string) => void
@@ -87,7 +90,7 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
     yaw, poseLabel, canSendGoal, goalDisabledReason, goalAcceptanceRadius, goalMaxSpeed,
     savedMapRelocalizeSupported, relocalizeUnavailableMessage, pickedRelocPoint, onPickedRelocPointConsumed, requiredSavedMapLod,
     savedMapChunkFocus, locale, showToast, onClose, onClearSavedMap, onSelectTool,
-    onLoadMaps, onContinueSave, onDismissSaveStatus, onOpenSavedMap, onRenameMap, onDeleteMap,
+    onLoadMaps, onContinueSave, onDismissSaveStatus, onNavigateMap, productSwitchAllowed = true, productSwitchReason = '', onOpenSavedMap, onRenameMap, onDeleteMap,
     onLocationsOverride, onRequestDeleteLocation, onSavedMapLoaded,
   } = props
 
@@ -464,6 +467,19 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
                   ))}
                 </ol>
 
+                {saveStatus.state === 'saved' && !observe && onNavigateMap && (
+                  <button
+                    type="button"
+                    className={styles.saveContinueBtn}
+                    data-primary="true"
+                    disabled={!productSwitchAllowed}
+                    title={productSwitchReason || text(locale, 'Navigate on saved map', '立即使用此图导航')}
+                    onClick={() => onNavigateMap(saveStatus.name)}
+                  >
+                    <Navigation size={13} aria-hidden="true" />
+                    {text(locale, 'Navigate now', '立即导航')}
+                  </button>
+                )}
                 {saveStatus.state === 'pending' && saveStatus.operation && (
                   <button className={styles.saveContinueBtn} onClick={() => onContinueSave(saveStatus.name, saveStatus.operation!)}>
                     <RefreshCw size={13} />继续查询

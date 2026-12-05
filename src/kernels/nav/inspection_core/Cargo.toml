@@ -7,6 +7,6 @@ license = "Apache-2.0"
 
 [lib]
 name = "lingtu_inspection_core_rs"
-crate-type = ["staticlib", "rlib", "cdylib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]

@@ -5,13 +5,27 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from runtime.tf.frames import map_frame_id, normalize_frame_id, odom_frame_id
 
 from ..msgs.geometry import Quaternion, Transform, Vector3
-from .buffer import TFMessage
 from .tree import FrameError
+
+
+@dataclass(frozen=True)
+class TFMessage:
+    transforms: tuple[Transform, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"transforms": [transform.to_dict() for transform in self.transforms]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TFMessage:
+        return cls(
+            tuple(Transform.from_dict(item) for item in data.get("transforms", []))
+        )
 
 
 def stamp_seconds(header: Any, *, default: float | None = None) -> float:
@@ -301,6 +315,7 @@ def tf_message_from_any(value: Any) -> TFMessage:
 
 
 __all__ = [
+    "TFMessage",
     "iter_tf_transforms",
     "map_from_odom_transform_from_mapping",
     "map_from_odom_transform_from_stamped",

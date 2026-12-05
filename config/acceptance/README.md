@@ -6,17 +6,6 @@ part of the Product runtime graph and does not define field evidence.
 [`official_global_planner.json`](official_global_planner.json) fixes the source
 and cases for the [offline official-PCD regression](../../tools/bench/README.md).
 
-[`elevator_native.yaml`](elevator_native.yaml) is the public Elevator-LIO
-sensor and upstream-parameter control profile for `ltlio_replay`. It runs the
-same sole `ltlio_core` as the runtime and has no estimator selector. It uses
-dataset MID360 calibration, not a field robot's extrinsics. Additional native
-stationary constraints are disabled for the upstream numerical control; a
-transport-off control changes only `elevator_mode` to `off`. The former
-`elevator_ltlio.yaml` belongs to the retired 24-state implementation and is
-archived in `build/ltlio-unified-20261017/retired-elevator-ltlio.yaml`, not offered
-as a second supported core. See the
-[localization documentation](../../src/localization/README.md).
-
 MuJoCo manifests live in [`mujoco/`](mujoco/). Their filenames omit
 `mujoco`, `native`, and `acceptance` because those meanings are already expressed
 by this directory. Each manifest continues to be run by its existing consumer;

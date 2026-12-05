@@ -974,3 +974,171 @@ def test_native_distance_reaches_gateway_without_map_pose_recount(native_distanc
         assert gateway._runtime_cache._odom["session_distance_m"] == native_distance
         expected_source = "slam_odom" if native_distance is not None else None
         assert events[-1]["data"]["session_distance_source"] == expected_source
+
+
+# Low confidence with a live odometry stream must keep pose_fresh=True instead of triggering stale-pose fallback.
+def test_low_confidence_live_snapshot_keeps_pose_fresh(monkeypatch) -> None:
+    from gateway.services.runtime_status import classify_pose_freshness
+
+    monkeypatch.delenv("LINGTU_SLAM_STATUS_STALE_AFTER_S", raising=False)
+    adapter = CppSlamStatusAdapterModule()
+    assert adapter._status_snapshot_stale_after_s == pytest.approx(2.0)
+
+    seen: list[dict] = []
+    adapter.localization_status.subscribe(seen.append)
+
+    payload = _status_payload()
+    payload["confidence"] = 0.25
+    payload["localization_quality"] = 0.25
+    adapter._publish_status_snapshot(payload)
+
+    assert seen[-1]["pose_fresh"] is True
+    assert seen[-1]["odom_age_ms"] == 0.0
+    assert classify_pose_freshness(seen[-1]) == (True, "fresh")
+
+    # Faulted/lost snapshot explicitly marks pose_fresh=False.
+    lost_payload = _status_payload()
+    lost_payload["stamp_s"] = 124.0
+    lost_payload["scan_end_s"] = 124.0
+    lost_payload["state"] = "LOST"
+    adapter._publish_status_snapshot(lost_payload)
+    assert seen[-1]["pose_fresh"] is False
+    assert classify_pose_freshness(seen[-1]) == (False, "lost")
+
+
+# Unchanged status snapshots and identical-byte rewrites skip redundant json.loads while updates propagate immediately.
+def test_status_poll_skips_unchanged(tmp_path, monkeypatch) -> None:
+    import os
+
+    import localization.adapters.status as status_mod
+
+    path = tmp_path / "slam_status.json"
+    first = _status_payload()
+    first["observation_sequence"] = 1
+    path.write_text(json.dumps(first), encoding="utf-8")
+
+    parse_calls = 0
+    real_loads = status_mod.json.loads
+
+    def counted_loads(data, *args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(status_mod.json, "loads", counted_loads)
+    adapter = CppSlamStatusAdapterModule(status_snapshot_path=str(path))
+    statuses: list[dict] = []
+    adapter.localization_status.subscribe(statuses.append)
+
+    assert adapter._poll_status_snapshot() is True
+    assert parse_calls == 1
+    assert len(statuses) == 1
+
+    # Repeated polls on unchanged file skip file read and json.loads completely.
+    for _ in range(10):
+        assert adapter._poll_status_snapshot() is False
+    assert parse_calls == 1
+    assert len(statuses) == 1
+
+    # Touching mtime with identical bytes also skips json.loads.
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert adapter._poll_status_snapshot() is False
+    assert parse_calls == 1
+
+    # Updating payload content propagates immediately.
+    second = _status_payload()
+    second["observation_sequence"] = 2
+    second["stamp_s"] = 124.0
+    second["scan_end_s"] = 124.0
+    path.write_text(json.dumps(second), encoding="utf-8")
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    assert adapter._poll_status_snapshot() is True
+    assert parse_calls == 2
+    assert len(statuses) == 2
+    assert statuses[-1]["observation_sequence"] == 2
+
+
+# Same-mtime updates that change size or inode (atomic rename) still trigger an immediate reload.
+def test_status_poll_same_mtime_update(tmp_path) -> None:
+    import os
+
+    path = tmp_path / "slam_status.json"
+    first = _status_payload()
+    first["observation_sequence"] = 1
+    path.write_text(json.dumps(first), encoding="utf-8")
+    fixed_ns = os.stat(path).st_mtime_ns
+
+    adapter = CppSlamStatusAdapterModule(status_snapshot_path=str(path))
+    statuses: list[dict] = []
+    adapter.localization_status.subscribe(statuses.append)
+    assert adapter._poll_status_snapshot() is True
+    assert statuses[-1]["observation_sequence"] == 1
+
+    # Same mtime_ns + different file size (in-place overwrite) reloads immediately.
+    second = _status_payload()
+    second["observation_sequence"] = 2000
+    second["stamp_s"] = 124.0
+    second["scan_end_s"] = 124.0
+    path.write_text(json.dumps(second), encoding="utf-8")
+    os.utime(path, ns=(fixed_ns, fixed_ns))
+    assert adapter._poll_status_snapshot() is True
+    assert statuses[-1]["observation_sequence"] == 2000
+
+    # Same mtime_ns + identical size via atomic rename (new inode) reloads immediately.
+    third = _status_payload()
+    third["observation_sequence"] = 3000
+    third["stamp_s"] = 125.0
+    third["scan_end_s"] = 125.0
+    tmp_file = tmp_path / "slam_status.json.tmp"
+    tmp_file.write_text(json.dumps(third), encoding="utf-8")
+    os.utime(tmp_file, ns=(fixed_ns, fixed_ns))
+    os.replace(tmp_file, path)
+    os.utime(path, ns=(fixed_ns, fixed_ns))
+    assert adapter._poll_status_snapshot() is True
+    assert statuses[-1]["observation_sequence"] == 3000
+
+
+# Unchanged cloud snapshots skip redundant PointCloud2.decode while same-mtime replacements reload.
+def test_cloud_poll_skips_unchanged(tmp_path, monkeypatch) -> None:
+    import os
+
+    cloud_path = tmp_path / "map_cloud.bin"
+    c1 = PointCloud2(points=[[1.0, 2.0, 3.0]], frame_id="map", ts=10.0)
+    cloud_path.write_bytes(c1.encode())
+    fixed_ns = os.stat(cloud_path).st_mtime_ns
+
+    decode_calls = 0
+    real_decode = PointCloud2.decode
+
+    def counted_decode(raw: bytes) -> PointCloud2:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(raw)
+
+    monkeypatch.setattr(PointCloud2, "decode", classmethod(lambda cls, raw: counted_decode(raw)))
+    adapter = CppSlamStatusAdapterModule(cloud_snapshot_dir=str(tmp_path))
+    frames = []
+    adapter.map_cloud_frame.subscribe(frames.append)
+
+    adapter._poll_cloud_snapshots()
+    assert decode_calls == 1
+    assert len(frames) == 1
+
+    for _ in range(5):
+        adapter._poll_cloud_snapshots()
+    assert decode_calls == 1
+    assert len(frames) == 1
+
+    # Atomic replace with same mtime_ns (new inode) reloads immediately.
+    c2 = PointCloud2(points=[[4.0, 5.0, 6.0]], frame_id="map", ts=11.0)
+    tmp_cloud = tmp_path / "map_cloud.bin.tmp"
+    tmp_cloud.write_bytes(c2.encode())
+    os.utime(tmp_cloud, ns=(fixed_ns, fixed_ns))
+    os.replace(tmp_cloud, cloud_path)
+    os.utime(cloud_path, ns=(fixed_ns, fixed_ns))
+
+    adapter._poll_cloud_snapshots()
+    assert decode_calls == 2
+    assert len(frames) == 2
+    assert frames[-1].points[0, 0] == pytest.approx(4.0)

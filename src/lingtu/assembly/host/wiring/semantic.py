@@ -5,7 +5,6 @@ from __future__ import annotations
 from runtime.wiring import WireSpec
 
 from .context import (
-    RECON_RECORDERS,
     SEMANTIC_CAMERA_CONSUMERS,
     WiringContext,
 )
@@ -66,7 +65,6 @@ def semantic_scene_specs() -> tuple[WireSpec, ...]:
     return (
         WireSpec("PerceptionModule", "scene_graph", "GatewayModule", "scene_graph"),
         WireSpec("PerceptionModule", "scene_graph", "MCPServerModule", "scene_graph"),
-        WireSpec("PerceptionModule", "scene_graph", "ReconstructionModule", "scene_graph"),
         WireSpec("PerceptionModule", "scene_graph", "SemanticMapperModule", "scene_graph"),
         WireSpec("PerceptionModule", "scene_graph", "EpisodicMemoryModule", "scene_graph"),
         WireSpec("PerceptionModule", "scene_graph", "VectorMemoryModule", "scene_graph"),
@@ -75,21 +73,6 @@ def semantic_scene_specs() -> tuple[WireSpec, ...]:
         WireSpec("SemanticMapperModule", "topo_summary", "SemanticPlannerModule", "topo_summary"),
         WireSpec("SemanticMapperModule", "room_graph", "SemanticPlannerModule", "room_graph"),
     )
-
-
-def recorder_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
-    """Wire sensor feeds to reconstruction recorders."""
-    specs: list[WireSpec] = []
-    for recorder in RECON_RECORDERS:
-        specs.extend(
-            [
-                WireSpec(ctx.camera_src, ctx.color_out, recorder, "color_image"),
-                WireSpec(ctx.camera_src, "depth_image", recorder, "depth_image"),
-                WireSpec(ctx.camera_src, "camera_info", recorder, "camera_info"),
-                WireSpec(ctx.nav_odom_src, "odometry", recorder, "odometry"),
-            ]
-        )
-    return tuple(specs)
 
 
 def visual_servo_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
@@ -105,17 +88,3 @@ def visual_servo_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
         WireSpec("VisualServoModule", "servo_status", "GatewayModule", "visual_servo_status"),
     ]
     return tuple(specs)
-
-
-def vla_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
-    """VLA module input/output wiring."""
-    return (
-        WireSpec(ctx.camera_src, ctx.color_out, "VLAModule", "color_image"),
-        WireSpec(ctx.camera_src, "depth_image", "VLAModule", "depth_image"),
-        WireSpec(ctx.camera_src, "camera_info", "VLAModule", "camera_info"),
-        WireSpec(ctx.nav_odom_src, "odometry", "VLAModule", "odometry"),
-        WireSpec("PerceptionModule", "scene_graph", "VLAModule", "scene_graph"),
-        WireSpec("GatewayModule", "instruction", "VLAModule", "instruction"),
-        WireSpec("MCPServerModule", "instruction", "VLAModule", "instruction"),
-        WireSpec("VLAModule", "goal_pose", "nav.goals", "goal_request"),
-    )

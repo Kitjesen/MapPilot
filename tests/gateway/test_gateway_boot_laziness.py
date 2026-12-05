@@ -55,7 +55,7 @@ def test_import_gateway_module_keeps_fastapi_schemas_and_services_lazy() -> None
     )
     assert payload["loaded"] == []
     assert payload["has_ports"] is True
-    assert payload["port_count"] >= 28
+    assert payload["port_count"] >= 26
 
 
 def test_gateway_init_and_setup_keep_optional_heavy_stacks_lazy() -> None:
@@ -89,7 +89,6 @@ def test_gateway_init_and_setup_keep_optional_heavy_stacks_lazy() -> None:
             "diagnostics.runtime_contract",
             "gateway.services.conversation_tools",
             "gateway.services.agent_workspace",
-            "gateway.services.agent_environment",
             "gateway.services.explore_runs",
             "gateway.services.recording_media",
             "gateway.services.recording_files",
@@ -109,7 +108,7 @@ def test_gateway_init_and_setup_keep_optional_heavy_stacks_lazy() -> None:
     )
     assert payload["loaded_after_init"] == []
     assert payload["loaded_after_setup"] == []
-    assert payload["ports_in"] >= 25
+    assert payload["ports_in"] >= 23
     assert payload["ports_out"] == 3
     assert payload["routes"] >= 100
 
@@ -150,7 +149,7 @@ def test_import_products_and_schemas_do_not_call_load_runtime_graph() -> None:
         import lingtu.products as products
 
         calls_after_import = calls
-        lifecycle = products.OPERATOR_PRODUCT_LIFECYCLES["nav"]
+        lifecycle = products.product_lifecycle("nav")
         narrowed = products.product_name("nav")
         print(json.dumps({
             "calls_after_import": calls_after_import,

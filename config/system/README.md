@@ -31,8 +31,8 @@ real/sim implementations under `envs/`.
 | 机器人尺寸、设备标定、驱动限制 | `config/robots/<vendor>/<model>/robot.yaml` |
 | 实机 IMU 噪声、雷达到 IMU 的外参 | `config/robots/<vendor>/<model>/sensors/*.yaml` |
 | 仿真定位算法的专用参数 | `config/system/settings/sim_mid360*.yaml` |
-| 相机设备、标定和明确指定的采集参数 | 选定机器人的 RobotConfig；`config/devices.yaml` 用于兼容驱动 |
-| 设备侧视频编码器和可选视频服务 | `config/video.env.example`、`config/go2rtc.yaml` |
+| 相机设备、标定和明确指定的采集参数 | 选定机器人的 RobotConfig |
+| 设备侧视频编码器和可选视频服务 | `config/video.env.example` |
 | DDS 消息类型、话题名称和 QoS | `src/message/topics/*.yaml` |
 | 语义类别和评分 | `config/semantics/` |
 
@@ -64,8 +64,7 @@ Products select functions and keep intentional mode-specific overrides. Camera
 variants explicitly select preview processes and interfaces. `camera.yaml` owns
 the acquisition/transport defaults for every camera role, including perception
 without preview; explicit RobotConfig capture overrides take precedence. Physical
-camera selection and calibration remain with the robot. The field launcher does
-not read `devices.yaml`; that file remains a compatibility-driver input.
+camera selection and calibration remain with the robot.
 Capture dimensions control the stream, while RobotConfig intrinsic dimensions
 describe the calibration. The frame name comes from `runtime.tf.frames`, and
 status-file paths come from the real service catalogue used by readiness checks.
@@ -137,8 +136,9 @@ older SLAM binaries do not load the new common-profile reference, and older
 mapd binaries do not read all of the newly wired environment parameters.
 Products keep their actual interface differences: map
 activation, saved/cumulative cloud outputs, goal status and traversability are
-not enabled merely because a related process exists. Inspection-only interfaces
-stay in `products/inspection.yaml`; no empty per-feature files are introduced.
+not enabled merely because a related process exists. Inspection and tracking
+interfaces live as skills under `nav` (`semantic` profile/variant); no empty
+per-feature files are introduced.
 
 Both exploration variants explicitly include `limits`, `local` and `explore`.
 Variant `parameters` replace the entire base section, so splitting these values
@@ -153,7 +153,7 @@ list; use the existing `topics_add` for an incremental variant.
 
 `global.yaml` lists all 23 platform-independent OctoPlanner algorithm settings and the
 selected planner, plus `/nav/global_path` and the existing preview request/result
-topics. `nav`, `inspection`, `tracking`, and both `explore` variants load it.
+topics. `nav` and both `explore` variants load it.
 The `nav` Product explicitly keeps its existing 0.15 m terminal tolerances;
 other Products retain the shared 0.5 / 0.35 / 0.75 m values. Robot radius,
 support height/tolerance, slope limit and upper/lower body clearance are documented there
@@ -285,33 +285,30 @@ order and omitting duplicates; they are expanded before validation and are
 not stored in RunPlan. Declare only differences:
 `standard: {}` retains the base Product, and camera variants inherit its Host
 configuration when they do not change it.
-Public selection uses `python -m lingtu.control switch PRODUCT --variant NAME`.
+Public lifecycle selection uses `python -m lingtu.control up --profile NAME` and
+`python -m lingtu.control mode MODE`.
 For `nav`, `standard` is the default; `camera` adds native camera and video processes
 and the Host preview relay while retaining the same navigation configuration.
-The real-only `semantic` variant keeps that native navigation and camera process
-set, then adds RGB-D perception plus semantic and Agent planning in the Host.
-It selects the `yolo_world` detector and the shared `kimi` model entry.
-Simulation supports only `standard`.
-For `tracking`, `standard` keeps the existing RGB-D perception and Follow graph;
-`camera` adds video preview over that same camera source. It does not add a
-second camera or change the selected local planner, identity checks or calibration.
-The Product explicitly selects the `bpu` pedestrian detector on the real target.
-The Product declares `optional_processes: [video]`; only the preview may degrade
-without blocking activation. RunPlan stores this as `required: false`. The real
-runner reports that failure and continues core startup; stopping and rollback
-still own the video process. Missing mappings and invalid core-role declarations
-remain errors. The sim map/nav/tracking backends support only `standard`.
-The release installer preserves the selected variant when restoring a Product.
+The `semantic` profile/variant keeps that native navigation and camera process
+set, then adds RGB-D perception, visual tracking, inspection evidence, and Agent
+planning in the Host. It selects the `yolo_world` detector and the shared `kimi`
+model entry.
+The `video` process is declared optional (`optional_processes: [video]`); only
+the preview may degrade without blocking activation. RunPlan stores this as
+`required: false`. The real runner reports that failure and continues core
+startup; stopping and rollback still own the video process. Missing mappings and
+invalid core-role declarations remain errors. The sim map/nav backends support
+only `standard` via direct Product compilation and all profiles via
+`compile_profile_run_plan`.
+The release installer preserves the selected profile when restoring the stack.
 
 ### Host models
 
-`nav/semantic` and `tracking` select `kimi` in [models.yaml](models.yaml).
-This entry sets `kimi-k2.5`, `https://api.moonshot.cn/v1`, `MOONSHOT_API_KEY`
-and a 30-second timeout. Tracking uses the vision-capable client for person
-selection. Inspection selects `qwen`, which sets `qwen-turbo`,
-`DASHSCOPE_API_KEY`, the SDK's default endpoint and a 10-second timeout.
-Calling Qwen requires the DashScope SDK, which the current LLM extra does not
-install.
+`nav/semantic` and the `semantic` profile select `kimi` in [models.yaml](models.yaml).
+This entry sets `kimi-k3.1-pro`, `https://api.moonshot.cn/v1`, `MOONSHOT_API_KEY`
+and a 30-second timeout. Qwen (`qwen-turbo`, `DASHSCOPE_API_KEY`, 10-second timeout)
+remains available as a selectable entry in `models.yaml`; calling Qwen requires
+the DashScope SDK, which the current LLM extra does not install.
 
 Assembly resolves the selected backend once. Explicit Product fields override
 the shared values, Env Host fields override Product fields, and permitted

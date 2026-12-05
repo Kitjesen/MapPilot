@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import Mock
 
 import lingtu.control as control_mod
 
@@ -41,6 +42,15 @@ def test_cli_mode_sends_http_switch_request(monkeypatch, capsys) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "nav"
     assert out["active_map"] == "warehouse"
+
+
+def test_mode_dry_run_no_http(monkeypatch, capsys) -> None:
+    request = Mock(return_value={"ok": True})
+    monkeypatch.setattr(control_mod, "_gateway_json_request", request)
+    rc = control_mod.main(["mode", "map", "--dry-run", "--json"])
+    request.assert_not_called()
+    assert rc == 2
+    assert "--dry-run" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_cli_mode_map_toggle_avoid_flag(monkeypatch) -> None:
@@ -83,3 +93,21 @@ def test_cli_rejects_retired_switch_and_serve_actions() -> None:
             assert exc.code == 2
         else:
             raise AssertionError(f"retired action {retired!r} should be rejected")
+
+
+# Verify --gateway-impl passthrough on `up` in real env and rejection in sim env.
+def test_cli_up_gateway_impl(capsys) -> None:
+    rc = control_mod.main(
+        ["up", "--profile", "standard", "--robot", "doso/thunder_v4", "--env", "real", "--gateway-impl", "rust", "--dry-run", "--json"]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["gateway_impl"] == "rust"
+
+    rc_sim = control_mod.main(
+        ["up", "--profile", "standard", "--robot", "doso/thunder_v4", "--env", "sim", "--gateway-impl", "rust", "--dry-run", "--json"]
+    )
+    assert rc_sim == 2
+    err = json.loads(capsys.readouterr().out)
+    assert "--gateway-impl is only valid with --env real" in err["error"]

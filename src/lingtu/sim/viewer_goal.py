@@ -176,6 +176,7 @@ class ViewerGoal:
         with self._connection_lock:
             if self._closed:
                 raise OSError("Viewer closed; request cancelled")
+        response: http.client.HTTPResponse | None = None
         try:
             connection.connect()
             with self._connection_lock:
@@ -207,6 +208,8 @@ class ViewerGoal:
                 pass
             raise ValueError(f"HTTP {response.status}: {detail[:240]}")
         finally:
+            if response is not None:
+                response.close()
             with self._connection_lock:
                 self._socket = None
             connection.close()

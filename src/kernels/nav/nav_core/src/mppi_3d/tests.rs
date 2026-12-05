@@ -3494,8 +3494,8 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         esdf: &esdf,
     };
 
-    // CW rotation (~-0.65 rad) swings front cylinder into no-go box while still in margin -> FLAT_FAST must reject.
-    let seq_cw = [[0.0, 0.0, -0.45]; HORIZON_STEPS];
+    // CW rotation while creeping forward swings front cylinder into no-go box while still in margin -> FLAT_FAST must reject.
+    let seq_cw = [[0.08, 0.0, -0.45]; HORIZON_STEPS];
     let eval_cw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
         &seq_cw,
         &ctx,
@@ -3506,8 +3506,8 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         "FLAT_FAST must reject CW rotation into no_go_box using true rotated yaw"
     );
 
-    // Symmetric CCW rotation (~+0.65 rad) keeps both front and rear cylinders clear of no-go box.
-    let seq_ccw = [[0.0, 0.0, 0.45]; HORIZON_STEPS];
+    // Symmetric CCW arc keeps both cylinders clear of no-go box and escapes the rear wall margin.
+    let seq_ccw = [[0.08, 0.0, 0.45]; HORIZON_STEPS];
     let eval_ccw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
         &seq_ccw,
         &ctx,
@@ -3802,4 +3802,193 @@ fn dynamic_evasion_parity_50hz_and_100hz() {
             "dt={dt}: minimum separation {min_ped_dist:.3} m too close to pedestrian"
         );
     }
+}
+
+// Once physically pinned in front of a blocked path for >= 1.5x stall_timeout (3.0 s) or
+// stationary >= stall_timeout (2.0 s), follow-up ticks stay latched in Blocked instead of flapping.
+#[test]
+fn hard_stall_stays_latched() {
+    let mut pts = Vec::new();
+    // Obstacle directly on centerline at x = 1.15 m with narrow side gap that tempts bypass rollouts.
+    push_wall(&mut pts, 1.15, -0.45, 1.15, 0.45);
+    let pos = [0.0, 0.0, 0.44];
+    let yaw = 0.0;
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let cfg = Mppi3dConfig::default();
+    let ref_path = [[0.0, 0.0, 0.44], [3.5, 0.0, 0.44]];
+    let goal = [3.5, 0.0, 0.44];
+
+    // Case A: stationary measured velocity triggers and stays latched at >= 2.0 s.
+    let mut ctrl = Mppi3dController::new();
+    let _ = ctrl.step(pos, yaw, LtNavTwist::default(), &ref_path, goal, None, false, 1.0, &cfg, &view, &esdf);
+    for k in 0..6 {
+        let t = 3.05 + (k as f64) * 0.02;
+        let out = ctrl.step(pos, yaw, LtNavTwist::default(), &ref_path, goal, None, false, t, &cfg, &view, &esdf);
+        assert!(
+            matches!(out, Mppi3dStepOutcome::Blocked("mppi_local_minima_stall")),
+            "tick {k} at t={t:.2} should stay latched in stall, got {out:?}"
+        );
+    }
+
+    // Case B: non-zero vibration velocity without progress latches at >= 1.5x stall_timeout (3.0 s).
+    let mut ctrl2 = Mppi3dController::new();
+    let jitter_vel = LtNavTwist { vx: 0.12, vy: 0.0, wz: 0.0 };
+    let _ = ctrl2.step(pos, yaw, jitter_vel, &ref_path, goal, None, false, 1.0, &cfg, &view, &esdf);
+    for k in 0..6 {
+        let t = 4.05 + (k as f64) * 0.02;
+        let out = ctrl2.step(pos, yaw, jitter_vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf);
+        assert!(
+            matches!(out, Mppi3dStepOutcome::Blocked("mppi_local_minima_stall")),
+            "hard-stall tick {k} at t={t:.2} should stay latched, got {out:?}"
+        );
+    }
+}
+
+// Margin-start robot pinned between tight parallel walls must not emit a non-escaping Command.
+#[test]
+fn margin_trapped_never_reports_escape() {
+    let mut pts = Vec::new();
+    // 0.62 m corridor (wall at y = +/- 0.31 m): robot starts in inflation margin with no exit.
+    push_wall(&mut pts, -1.5, 0.31, 3.0, 0.31);
+    push_wall(&mut pts, -1.5, -0.31, 3.0, -0.31);
+    let pos = [0.0, 0.0, 0.44];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 1.5);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let mut ctrl = Mppi3dController::new();
+    let cfg = Mppi3dConfig::default();
+    let ref_path = [[0.0, 0.0, 0.44], [2.5, 0.0, 0.44]];
+    let out = ctrl.step(
+        pos,
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        [2.5, 0.0, 0.44],
+        None,
+        false,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    assert!(
+        matches!(out, Mppi3dStepOutcome::Blocked(_)),
+        "pinned margin-start without free exit must block, got {out:?}"
+    );
+}
+
+// Low task speed cap (0.20 m/s) must bound reverse yield speed too instead of flooring at 0.30 m/s.
+#[test]
+fn low_speed_reverse_respects_cap() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -2.0, 0.65, 3.0, 0.65);
+    push_wall(&mut pts, -2.0, -0.65, 3.0, -0.65);
+    let ped = LtScanPrediction {
+        start_x: 0.70,
+        start_y: 0.0,
+        end_x: -0.30,
+        end_y: 0.0,
+        radius: 0.35,
+        min_z: 0.0,
+        max_z: 1.5,
+    };
+    let pos = [0.0, 0.0, 0.44];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, vec![ped], 1.5);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let mut cfg = Mppi3dConfig::default();
+    cfg.max_speed_mps = 0.20;
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 0.0, 0.44], [2.5, 0.0, 0.44]];
+    let out = ctrl.step(
+        pos,
+        0.0,
+        LtNavTwist::default(),
+        &ref_path,
+        [2.5, 0.0, 0.44],
+        None,
+        false,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    if let Mppi3dStepOutcome::Command { twist, .. } = out {
+        assert!(
+            twist.vx >= -cfg.max_speed_mps - 1e-6 && twist.vx <= cfg.max_speed_mps + 1e-6,
+            "low-speed cap violated during reverse yield: vx={:.3}",
+            twist.vx
+        );
+    }
+}
+
+// Paired with margin_trapped_never_reports_escape: grazing a real-dimension 0.98 m doorway jamb
+// must escape margin cleanly and transit the doorway without measured collision.
+#[test]
+fn narrow_doorway_margin_escape_passes() {
+    let mut pts = Vec::new();
+    // Doorway at x = 0.80 with 0.98 m opening (y in [-0.49, +0.49]) plus +Y entry wall.
+    push_wall(&mut pts, 0.80, 0.49, 0.80, 2.20);
+    push_wall(&mut pts, 0.80, -2.20, 0.80, -0.49);
+    push_wall(&mut pts, -0.40, 0.49, 0.80, 0.49);
+
+    let mut pos = [0.0, 0.25, 0.44];
+    let mut yaw = 0.0_f64;
+    let ref_path = [[0.0, 0.25, 0.44], [0.80, 0.0, 0.44], [2.20, 0.0, 0.44]];
+    let goal = [2.20, 0.0, 0.44];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [0.80, 0.0, 0.44], 0.0, Vec::new(), 0.0);
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut saw_margin_escape = false;
+    let mut cleared_margin = false;
+    let dt = 0.02;
+
+    for tick in 1..=260 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => break,
+            Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => {
+                if tick == 1 {
+                    assert!(margin_escaping, "tick 1 grazing doorway jamb must enter margin escape");
+                    saw_margin_escape = true;
+                }
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.45 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                let occ = view.inflated_occupancy(pos, yaw);
+                if occ == 0 {
+                    cleared_margin = true;
+                } else if cleared_margin {
+                    panic!("re-entered inflated obstacle after margin escape at {pos:?} yaw={yaw:.2}");
+                }
+                assert!(
+                    esdf.distance_m(pos) >= 0.14,
+                    "wall collision during narrow doorway escape at {pos:?} esdf={:.3}",
+                    esdf.distance_m(pos)
+                );
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("unexpected doorway block ({r}) at {pos:?}"),
+        }
+    }
+    assert!(saw_margin_escape && cleared_margin, "expected margin escape into free space");
+    assert!(pos[0] >= 1.7, "expected doorway transit past x=1.7, got {pos:?}");
 }

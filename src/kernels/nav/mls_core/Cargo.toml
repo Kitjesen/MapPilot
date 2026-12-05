@@ -7,7 +7,7 @@ license = "Apache-2.0"
 autobins = false
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "octoplanner3d_headless"

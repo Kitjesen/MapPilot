@@ -90,24 +90,6 @@ lingtu_sync_build_artifacts() {
   done
 }
 
-lingtu_discover_gtsam_prefix() {
-  local root="$1"
-  if [[ ":${CMAKE_PREFIX_PATH:-}:" == *gtsam* ]]; then
-    return 0
-  fi
-  local gtsam_ver
-  gtsam_ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${root}/scripts/build/locks/gtsam.json" 2>/dev/null || echo "4.3.0")"
-  local candidate
-  for candidate in \
-    "${HOME}/.cache/lingtu-gtsam-${gtsam_ver}/sdk-relocated" \
-    "${root}/build/deps/gtsam-${gtsam_ver}"; do
-    if [[ -f "${candidate}/lib/cmake/GTSAM/GTSAMConfig.cmake" ]]; then
-      export CMAKE_PREFIX_PATH="${candidate}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-      return 0
-    fi
-  done
-}
-
 lingtu_cmake_fast_args() {
   local build_dir="$1"
   local using_ninja=0

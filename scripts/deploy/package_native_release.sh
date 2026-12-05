@@ -59,6 +59,9 @@ MAPD_EXECUTABLES=(
 MAP_OPT_EXECUTABLES=(
   build/map_optimization/lt_pgo
 )
+GATEWAY_EXECUTABLES=(
+  build/gateway_rt/lingtu_gateway
+)
 
 write_run_fixture() {
   local kind="$1"
@@ -173,6 +176,7 @@ run_self_test() {
   local mapd_tar_listing
   local mapd_missing_output
   local map_optimization_missing_output
+  local gateway_missing_output
   local preflight_output
   local unexpected_root_output
   local fake_control
@@ -352,6 +356,23 @@ PY
   printf '#!/usr/bin/env bash\nprintf "map optimizer fixture\\n"\n' \
     > "${install_prefix}/bin/lt_pgo"
   chmod 0755 "${install_prefix}/bin/lt_pgo"
+
+  install -m 0755 /dev/null "${test_root}/source/scripts/build/build_gateway_rt.sh"
+  if gateway_missing_output="$(
+    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+      SOURCE_DATE_EPOCH=1704067200 \
+      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-gateway-missing" 2>&1
+  )"; then
+    echo "packager accepted a Gateway build without lingtu_gateway" >&2
+    return 1
+  fi
+  grep -Fq \
+    "Standard install prefix is missing executable: ${install_prefix}/bin/lingtu_gateway" \
+    <<<"${gateway_missing_output}"
+  printf '#!/usr/bin/env bash\nprintf "Gateway fixture\\n"\n' > "${install_prefix}/bin/lingtu_gateway"
+  chmod 0755 "${install_prefix}/bin/lingtu_gateway"
 
   mkdir -p "${install_prefix}/include"
   : > "${install_prefix}/include/internal.hpp"
@@ -590,6 +611,8 @@ PY
   cmp "${install_prefix}/bin/lt_pgo" "${extracted_package}/bin/lt_pgo"
   cmp "${install_prefix}/bin/lt_pgo" \
     "${extracted_package}/build/map_optimization/lt_pgo"
+  test -x "${extracted_package}/bin/lingtu_gateway"
+  cmp "${install_prefix}/bin/lingtu_gateway" "${extracted_package}/bin/lingtu_gateway"
   bash "${extracted_package}/install_nav.sh" \
     --dry-run \
     --package-dir "${extracted_package}" \
@@ -1021,7 +1044,11 @@ fi
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 INSTALL_PREFIX="${LINGTU_NATIVE_RELEASE_INSTALL_SOURCE:-${ROOT}/install/${PLATFORM}-${ARCH}/${BUILD_TYPE}}"
 
-for command_name in cmake git install python3 rsync sha256sum tar gzip; do
+REQUIRED_PACKAGING_COMMANDS=(git install python3 rsync sha256sum tar gzip)
+if [[ "${CAMERA_DRIVER}" == realsense_native ]]; then
+  REQUIRED_PACKAGING_COMMANDS+=(cmake)
+fi
+for command_name in "${REQUIRED_PACKAGING_COMMANDS[@]}"; do
   if ! command -v "${command_name}" >/dev/null 2>&1; then
     echo "Required packaging command is missing: ${command_name}" >&2
     exit 2
@@ -1116,9 +1143,6 @@ list_checkout_files "${ROOT}" \
   --include='/docs/operations.md' \
   --include='/docs/getting-started.md' \
   --exclude='/docs/***' \
-  --exclude='/integrations/***' \
-  --exclude='/launch/***' \
-  --exclude='/research/***' \
   --include='/sim/' \
   --include='/sim/__init__.py' \
   --include='/sim/runtime/' \
@@ -1151,7 +1175,6 @@ list_checkout_files "${ROOT}" \
   --exclude='/src/nav/inspection/*.h' \
   --exclude='/src/nav/inspection/*.hpp' \
   --exclude='/src/nav/inspection/README.md' \
-  --exclude='/scripts/deploy/s100p/***' \
   "${ROOT}/" "${PACKAGE_ROOT}/"
 
 if [[ -e "${PACKAGE_ROOT}/src/nav/cpp" ]]; then
@@ -1235,15 +1258,12 @@ prepare_default_install_prefix() {
     reset_install_directory "${INSTALL_PREFIX}/${directory}"
   done
 
-  local cmake_components=(livox_sdk2_stream camera_dds driver)
+  install_pure_rust_bin_list "${ROOT}/build/livox_sdk2_stream" livox_sdk2_stream
+  install_pure_rust_bin_list "${ROOT}/build/driver" lingtu_driver
+  install_pure_rust_bin_list "${ROOT}/build/camera_dds" lingtu_camera_dds
   if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-    cmake_components+=(camera_video)
-  fi
-  for component in "${cmake_components[@]}"; do
-    install_cmake_tree "${ROOT}/build/${component}"
-  done
-  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-    install_pure_rust_bin_list "${ROOT}/build/camera_video" lingtu_whep
+    install_pure_rust_bin_list "${ROOT}/build/camera_video" \
+      lingtu_camera_webrtc lingtu_video_enc lingtu_whep
   fi
 
   install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl
@@ -1263,13 +1283,12 @@ prepare_default_install_prefix() {
   if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
     install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify
   fi
+  if [[ -f "${ROOT}/scripts/build/build_gateway_rt.sh" ]]; then
+    install_pure_rust_bin_list "${ROOT}/build/gateway_rt" lingtu_gateway
+  fi
 
-  install -m 0755 \
-    "${ROOT}/build/dds_probe/lingtu_dds_probe" \
-    "${INSTALL_PREFIX}/bin/lingtu_dds_probe"
-  install -m 0755 \
-    "${ROOT}/build/gnss_dds/lingtu_gnss_dds" \
-    "${INSTALL_PREFIX}/bin/lingtu_gnss_dds"
+  install_pure_rust_bin_list "${ROOT}/build/dds_probe" lingtu_dds_probe
+  install_pure_rust_bin_list "${ROOT}/build/gnss_dds" lingtu_gnss_dds
   if [[ "${CAMERA_DRIVER}" == realsense_native ]]; then
     install_cmake_tree "${ROOT}/build/realsense_native"
   else
@@ -1374,6 +1393,11 @@ if git -C "${ROOT}" ls-files --error-unmatch -- \
 fi
 if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
   for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
+    require_install_executable "$(basename "${relative}")"
+  done
+fi
+if [[ -f "${ROOT}/scripts/build/build_gateway_rt.sh" ]]; then
+  for relative in "${GATEWAY_EXECUTABLES[@]}"; do
     require_install_executable "$(basename "${relative}")"
   done
 fi

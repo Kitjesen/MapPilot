@@ -268,7 +268,7 @@ real saved production map, verified camera calibration, simulation, or a field r
 | `vision/` | Person tracking, VLM helpers, bbox and appearance logic | Used by visual tasks and replay tools. |
 | `llm/` | Model clients and prompt builders | Shared boundary and helper clients; Product wiring depends on RunPlan. |
 
-`FrontierScorer`, `SGNavReasoner`, and `verify_and_reselect` are not proof of a
+`FrontierScorer` and `verify_and_reselect` are not proof of a
 live exploration planner merely because unit tests pass. The native semantic
 view bridge is a LingTu product adaptation, not a complete VL-Nav reproduction. See [Architecture](../../docs/architecture.md) and [Roadmap](../../docs/roadmap.md#current-delivery-cycle).
 

@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { lingtuToThree } from '../../../services/coordinateFrame.ts'
 
-export const PATH_COLORS = { global: 0x2563eb, local: 0x059669, trail: 0x64748b } as const
+export const PATH_COLORS = { global: 0x2563eb, local: 0x047857, trail: 0x64748b } as const
 
 export interface DisplayPathPoint {
   x: number

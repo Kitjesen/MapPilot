@@ -8,7 +8,7 @@ from runtime.tf.frames import TOPIC_ALLOWED_FRAME_IDS
 
 def test_inspection_profile_does_not_enable_python_patrol_runtime() -> None:
     config = resolve_product_host_config(
-        "inspection", "real", robot="doso/thunder_v4"
+        "nav", "real", robot="doso/thunder_v4", product_variant="semantic"
     )
 
     assert "enable_patrol_routes" not in config

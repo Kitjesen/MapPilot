@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from runtime.host import HostBuilder
-from runtime.plugin_resolution import optional_stack_module, stack_module
+from runtime.plugin_resolution import stack_module
 
 from .conversation import conversation
 from .memory import DEFAULT_SEMANTIC_DIR
@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 def planner(
     llm: str = "kimi",
     save_dir: str = "",
-    vla_backend: str = "",
     enable_semantic_planning: bool = True,
     *,
     llm_model: str = "",
@@ -102,19 +101,5 @@ def planner(
         person_appearance_min_similarity=person_appearance_min_similarity,
         person_appearance_margin=person_appearance_margin,
     )
-
-    if vla_backend:
-        VLAModule = optional_stack_module(
-            "vla",
-            "default",
-            seed_group="decision",
-            fallback="decision.modules.vla.VLAModule",
-        )
-        if VLAModule is not None:
-            bp.add(
-                VLAModule,
-                alias="VLAModule",
-                backend=vla_backend,
-            )
 
     return bp

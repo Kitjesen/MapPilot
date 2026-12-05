@@ -72,12 +72,12 @@ current run.
 
 | Owner | Canonical source | Owns |
 | --- | --- | --- |
-| LiDAR/IMU | `src/drivers/real/lidar/sdk2_stream/` | MID-360 ingestion and typed DDS publication |
+| LiDAR/IMU | `src/kernels/drivers/livox_lidar/` | MID-360 / MID-360S ingestion and typed Zenoh publication |
 | SLAM | `src/kernels/slam/slam_rt/` | Mapping/localization, status, snapshot, and relocalization |
-| Maps | `src/maps/cpp/mapd/` | Live layers, scene, SaveMap, artifacts, and saved-map lifecycle |
-| Traversability | `src/nav/cpp/endpoint/` | Unique `/nav/traversability` control-risk writer |
-| Navigation | `src/nav/cpp/endpoint/` and `src/nav/cpp/navigation/` | Goal lifecycle, planning, tracking, and final command arbitration |
-| Driver | `src/drivers/real/motion/` | Unique robot hardware writer |
+| Maps | `src/kernels/maps/maps_rt/` | Live layers, scene, SaveMap, artifacts, and saved-map lifecycle |
+| Traversability | `src/kernels/nav/nav_rt/` | Unique `/nav/traversability` control-risk writer |
+| Navigation | `src/kernels/nav/nav_rt/` and `src/kernels/nav/nav_core/` | Goal lifecycle, planning, tracking, and final command arbitration |
+| Driver | `src/kernels/drivers/motion_core/` | Unique robot hardware writer |
 | Host | `src/runtime/` and `src/gateway/` | Gateway, Agent, MCP, semantic behavior, and low-rate adapters |
 
 Deployed roles use `lt-lidar`, `lt-slam`, `lt-maps`, `lt-terrain`, `lt-nav`,
@@ -219,8 +219,8 @@ failures retain their existing behavior. Measured obstacle evidence stays in
 in-memory local planning, temporary blockage overlays (`blocked_regions_`), and
 in-memory `LiveClearTracker` obstacle clearing without rewriting saved `map.pcd`
 or `.nav/` artifacts. Detailed native behavior and tuning belong in the
-[navigation implementation guide](../src/nav/cpp/README.md) and
-[`src/nav/cpp/navigation/README.md`](../src/nav/cpp/navigation/README.md).
+[native compute kernels](../src/kernels/README.md) and
+[`src/nav/README.md`](../src/nav/README.md).
 
 ### Go2 navigation parameter reference
 

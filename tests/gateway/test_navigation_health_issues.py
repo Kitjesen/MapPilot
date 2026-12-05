@@ -51,6 +51,6 @@ def test_motion_worker_failure_is_degrading_until_input_gate_expires():
 
 
 def test_numeric_registry_is_published_in_the_handbook():
-    handbook = (Path(__file__).resolve().parents[2] / "docs" / "error-codes.md").read_text()
+    handbook = (Path(__file__).resolve().parents[2] / "docs" / "operations.md").read_text(encoding="utf-8")
     for code in ERROR_DEFINITIONS:
         assert f"| `{int(code)}` |" in handbook

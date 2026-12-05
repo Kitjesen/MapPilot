@@ -18,8 +18,17 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import HTTPException, Query
-from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from gateway.maps.minimap import (
+    DEFAULT_MINIMAP_MAX_DIM,
+    DEFAULT_MINIMAP_RESOLUTION_M,
+    MAX_MINIMAP_MAX_DIM,
+    MAX_MINIMAP_RESOLUTION_M,
+    MIN_MINIMAP_MAX_DIM,
+    MIN_MINIMAP_RESOLUTION_M,
+    render_minimap_cached,
+)
 from gateway.maps.status import EnvironmentMapFeedback
 from gateway.maps.transport import (
     active_map,
@@ -611,6 +620,85 @@ def _claim_prewarm_slot(gw: Any, map_id: str, content_epoch: int) -> bool:
         return True
 
 
+def _notify_map_save_voice(
+    gw: Any,
+    resp: Any,
+    *,
+    operation_id: str = "",
+    fallback_map_id: str = "",
+    allow_implicit_succeeded: bool = False,
+    force_failed: bool = False,
+) -> None:
+    """Notify VoiceCueBridge once per terminal SaveMap outcome, independent of nav prewarm."""
+    voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+    notify = getattr(voice_bridge, "notify_map_saved", None)
+    if not callable(notify):
+        return
+    status = resp if isinstance(resp, dict) else {}
+    if isinstance(resp, dict):
+        status = next(
+            (
+                candidate
+                for key in ("status", "operation", "job")
+                if isinstance((candidate := resp.get(key)), dict)
+            ),
+            resp,
+        )
+    state = str(status.get("state") or (resp.get("state") if isinstance(resp, dict) else "") or "").strip().upper()
+    if force_failed or state in {"FAILED", "ERROR"}:
+        ok = False
+    elif state == "SUCCEEDED" or (
+        allow_implicit_succeeded and state == "" and isinstance(resp, dict) and resp.get("success") is True
+    ):
+        ok = True
+    else:
+        return
+
+    job_id = str(
+        operation_id
+        or status.get("job_id")
+        or status.get("operation_id")
+        or (resp.get("operation_id") if isinstance(resp, dict) else "")
+        or (resp.get("job_id") if isinstance(resp, dict) else "")
+        or ""
+    ).strip()
+    dedup_key: tuple[str, bool] | None = None
+    if job_id:
+        dedup_key = (f"job:{job_id}", ok)
+    else:
+        map_id = str(
+            status.get("map_id")
+            or (resp.get("map_id") if isinstance(resp, dict) else "")
+            or fallback_map_id
+            or ""
+        ).strip()
+        epoch = _positive_int(status.get("content_epoch")) or (
+            _positive_int(resp.get("content_epoch")) if isinstance(resp, dict) else None
+        )
+        if map_id and epoch is not None:
+            dedup_key = (f"map:{map_id}:{epoch}", ok)
+
+    if dedup_key is not None:
+        with _PREWARM_DEDUP_LOCK:
+            seen = getattr(gw, "_voice_map_save_notified", None)
+            if not isinstance(seen, dict):
+                seen = {}
+                try:
+                    gw._voice_map_save_notified = seen
+                except (AttributeError, TypeError):
+                    seen = None
+            if seen is not None:
+                if dedup_key in seen:
+                    return
+                if len(seen) >= _PREWARM_DEDUP_MAX:
+                    seen.pop(next(iter(seen)))
+                seen[dedup_key] = None
+    try:
+        notify(ok)
+    except Exception:
+        logger.debug("VoiceCueBridge notify_map_saved failed", exc_info=True)
+
+
 def _maybe_trigger_save_map_prewarm(
     gw: Any,
     resp: Any,
@@ -672,6 +760,7 @@ async def get_operation(gw: Any, operation_id: str):
         {"action": "get_save_map_status", "job_id": operation_id},
     )
     if resp.get("success") is True:
+        _notify_map_save_voice(gw, resp, operation_id=operation_id)
         _maybe_trigger_save_map_prewarm(gw, resp)
     return _external_operation_service_response(
         resp,
@@ -763,6 +852,7 @@ async def save_map(gw: Any, body: MapSaveRequest):
             },
         )
     except HTTPException as exc:
+        _notify_map_save_voice(gw, {}, fallback_map_id=name, force_failed=True)
         return _external_operation_lifecycle_response(
             False,
             status_code=int(exc.status_code),
@@ -799,11 +889,26 @@ async def save_map(gw: Any, body: MapSaveRequest):
         payload["success"] = None
         return _external_operation_json_response(payload, status_code=202)
     if ok:
+        _notify_map_save_voice(
+            gw,
+            resp,
+            operation_id=operation_id,
+            fallback_map_id=name,
+            allow_implicit_succeeded=True,
+        )
         _maybe_trigger_save_map_prewarm(
             gw,
             resp,
             fallback_map_id=name,
             allow_implicit_succeeded=True,
+        )
+    else:
+        _notify_map_save_voice(
+            gw,
+            resp,
+            operation_id=operation_id,
+            fallback_map_id=name,
+            force_failed=True,
         )
     message_lower = str(resp.get("message", "")).lower()
     status_code = 200 if ok else 409 if "unsupported" in message_lower or "not supported" in message_lower else 500
@@ -1159,7 +1264,7 @@ def _artifact_response(
     return StreamingResponse(body, media_type=artifact.media_type, headers=headers)
 
 
-def _register_save_operation_routes(app, gw) -> None:
+def _register_save_operation_routes(app, gw, *, profile: str = "full") -> None:
     """Register the public map-save operation API."""
 
     @app.get(
@@ -1233,73 +1338,74 @@ def _register_save_operation_routes(app, gw) -> None:
             status_code=202 if accepted else 409,
         )
 
-    @app.post(
-        "/api/v1/maps/operations/{operation_id}/process",
-        summary="Process an already saved point cloud",
-        response_model=MapSaveOperationResponse,
-    )
-    async def process_map_operation(operation_id: str):
-        if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
-            return _external_operation_lifecycle_response(
-                False, status_code=400, reason_code="invalid_operation_id",
-                message="invalid map operation id",
+    if profile != "compact":
+        @app.post(
+            "/api/v1/maps/operations/{operation_id}/process",
+            summary="Process an already saved point cloud",
+            response_model=MapSaveOperationResponse,
+        )
+        async def process_map_operation(operation_id: str):
+            if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
+                return _external_operation_lifecycle_response(
+                    False, status_code=400, reason_code="invalid_operation_id",
+                    message="invalid map operation id",
+                )
+            resp = await asyncio.to_thread(
+                _mapd_http_request, gw, {"action": "process_save_map", "job_id": operation_id},
             )
-        resp = await asyncio.to_thread(
-            _mapd_http_request, gw, {"action": "process_save_map", "job_id": operation_id},
-        )
-        accepted = resp.get("accepted") is True
-        return _external_operation_service_response(
-            {**resp, "success": accepted}, status_code=202 if accepted else 409,
-        )
-
-    @app.post(
-        "/api/v1/maps/operations/{operation_id}/reoptimize",
-        summary="Realign archived scans and rebuild the navigation map",
-        response_model=MapSaveOperationResponse,
-    )
-    async def reoptimize_map_operation(operation_id: str, body: MapReoptimizeRequest):
-        if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
-            return _external_operation_lifecycle_response(
-                False, status_code=400, reason_code="invalid_operation_id",
-                message="invalid map operation id",
+            accepted = resp.get("accepted") is True
+            return _external_operation_service_response(
+                {**resp, "success": accepted}, status_code=202 if accepted else 409,
             )
-        resp = await asyncio.to_thread(
-            _mapd_http_request, gw, {
-                "action": "reoptimize_save_map", "job_id": operation_id,
-                "request_id": body.request_id,
-            },
-        )
-        accepted = resp.get("accepted") is True
-        return _external_operation_json_response(
-            {**resp, "schema_version": 1, "ok": accepted,
-             "success": None if accepted else False, "ts": time.time()},
-            status_code=202 if accepted else 409,
-        )
 
-    @app.get(
-        "/api/v1/maps/operations/{operation_id}/source/pcd",
-        summary="Download the point cloud archived by this save operation",
-    )
-    async def get_operation_source(operation_id: str):
-        if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
-            raise HTTPException(400, detail={"reason_code": "invalid_operation_id"})
-        try:
-            artifact = await asyncio.to_thread(open_save_source, gw, operation_id)
-        except MapClientError as exc:
-            if exc.reason_code in {"job_not_found", "saved_source_missing"}:
-                raise HTTPException(404, detail={
-                    "reason_code": "saved_source_missing", "message": "Saved point cloud is unavailable.",
+        @app.post(
+            "/api/v1/maps/operations/{operation_id}/reoptimize",
+            summary="Realign archived scans and rebuild the navigation map",
+            response_model=MapSaveOperationResponse,
+        )
+        async def reoptimize_map_operation(operation_id: str, body: MapReoptimizeRequest):
+            if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
+                return _external_operation_lifecycle_response(
+                    False, status_code=400, reason_code="invalid_operation_id",
+                    message="invalid map operation id",
+                )
+            resp = await asyncio.to_thread(
+                _mapd_http_request, gw, {
+                    "action": "reoptimize_save_map", "job_id": operation_id,
+                    "request_id": body.request_id,
+                },
+            )
+            accepted = resp.get("accepted") is True
+            return _external_operation_json_response(
+                {**resp, "schema_version": 1, "ok": accepted,
+                 "success": None if accepted else False, "ts": time.time()},
+                status_code=202 if accepted else 409,
+            )
+
+        @app.get(
+            "/api/v1/maps/operations/{operation_id}/source/pcd",
+            summary="Download the point cloud archived by this save operation",
+        )
+        async def get_operation_source(operation_id: str):
+            if MAP_OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
+                raise HTTPException(400, detail={"reason_code": "invalid_operation_id"})
+            try:
+                artifact = await asyncio.to_thread(open_save_source, gw, operation_id)
+            except MapClientError as exc:
+                if exc.reason_code in {"job_not_found", "saved_source_missing"}:
+                    raise HTTPException(404, detail={
+                        "reason_code": "saved_source_missing", "message": "Saved point cloud is unavailable.",
+                    }) from exc
+                logger.warning("saved point cloud open failed for operation %r: %s", operation_id, exc)
+                raise HTTPException(503, detail={
+                    "reason_code": "mapd_unavailable", "message": "Saved point cloud service is unavailable.",
                 }) from exc
-            logger.warning("saved point cloud open failed for operation %r: %s", operation_id, exc)
-            raise HTTPException(503, detail={
-                "reason_code": "mapd_unavailable", "message": "Saved point cloud service is unavailable.",
-            }) from exc
-        except (OSError, RuntimeError) as exc:
-            logger.warning("saved point cloud endpoint unavailable for operation %r: %s", operation_id, exc)
-            raise HTTPException(503, detail={
-                "reason_code": "mapd_unavailable", "message": "Saved point cloud service is unavailable.",
-            }) from exc
-        return _artifact_response(artifact, "map.source.pcd", operation_id=operation_id)
+            except (OSError, RuntimeError) as exc:
+                logger.warning("saved point cloud endpoint unavailable for operation %r: %s", operation_id, exc)
+                raise HTTPException(503, detail={
+                    "reason_code": "mapd_unavailable", "message": "Saved point cloud service is unavailable.",
+                }) from exc
+            return _artifact_response(artifact, "map.source.pcd", operation_id=operation_id)
 
 
 async def preview_map_edits_request(gw: Any, name: str, body: dict[str, Any]):
@@ -1368,25 +1474,26 @@ async def set_no_go_request(gw: Any, name: str, body: NoGoRequest):
     return JSONResponse(result, status_code=200 if result.get("success") else _map_mutation_status_code(result))
 
 
-def register_map_routes(app, gw) -> None:
+def register_map_routes(app, gw, *, profile: str = "full") -> None:
     """Register saved-map query and lifecycle routes on the Gateway app."""
 
     command_service = ControlCommandService(gw)
-    _register_save_operation_routes(app, gw)
+    _register_save_operation_routes(app, gw, profile=profile)
 
-    @app.get("/api/v1/maps/{name}/surface", summary="Preview native observed and inferred support surfaces")
-    async def get_surface_map(name: str, headroom_m: float | None = None, radius_m: float | None = None,
-                              max_hole_area_m2: float | None = None, max_slope: float | None = None):
-        error = public_map_name_error(name)
-        if error:
-            raise HTTPException(400, detail=error)
-        command = {"action": "get_surface_map", "map_id": name}
-        command.update({key: value for key, value in {
-            "headroom_m": headroom_m, "radius_m": radius_m,
-            "max_hole_area_m2": max_hole_area_m2, "max_slope": max_slope,
-        }.items() if value is not None})
-        result = await asyncio.to_thread(_mapd_http_request, gw, command)
-        return JSONResponse(result, status_code=200 if result.get("success") else _map_mutation_status_code(result))
+    if profile != "compact":
+        @app.get("/api/v1/maps/{name}/surface", summary="Preview native observed and inferred support surfaces")
+        async def get_surface_map(name: str, headroom_m: float | None = None, radius_m: float | None = None,
+                                  max_hole_area_m2: float | None = None, max_slope: float | None = None):
+            error = public_map_name_error(name)
+            if error:
+                raise HTTPException(400, detail=error)
+            command = {"action": "get_surface_map", "map_id": name}
+            command.update({key: value for key, value in {
+                "headroom_m": headroom_m, "radius_m": radius_m,
+                "max_hole_area_m2": max_hole_area_m2, "max_slope": max_slope,
+            }.items() if value is not None})
+            result = await asyncio.to_thread(_mapd_http_request, gw, command)
+            return JSONResponse(result, status_code=200 if result.get("success") else _map_mutation_status_code(result))
 
     @app.get("/api/v1/maps/{name}/no_go", summary="Read independent 3D no-go regions")
     async def get_no_go(name: str):
@@ -1470,113 +1577,114 @@ def register_map_routes(app, gw) -> None:
             reason_code="map_not_found" if missing else None,
         )
 
-    @app.post(
-        "/api/v1/maps/import_pcd",
-        summary="Import a PCD file into a LingTu map package",
-        response_model=MapLifecycleResponse,
-    )
-    async def import_pcd_map(body: dict[str, Any]):
-        payload = body
-        name = str(payload.get("name") or "")
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        try:
-            source_path = resolve_exchange_path(
-                payload.get("source_path") or payload.get("path") or "",
-                root=map_import_root(),
-                must_exist=True,
-                require_file=True,
-                suffixes=(".pcd",),
-            )
-        except ValueError as exc:
-            return _map_lifecycle_response(False, message=str(exc), status_code=400)
-        command: dict[str, Any] = {
-            "action": "import_pcd",
-            "map_id": name,
-            "source_path": str(source_path),
-            "voxel_size": payload.get("voxel_size", 0.0),
-            "bounds": payload.get("bounds"),
-        }
-        if payload.get("operations") is not None:
-            command["operations"] = payload.get("operations")
-        resp = await asyncio.to_thread(_mapd_http_request, gw, command)
-        return _customer_map_lifecycle_response(
-            resp,
-            name=name,
-            status_code=_map_mutation_status_code(resp),
-            success_message="Map imported.",
-            failure_message="Map could not be imported.",
+    if profile != "compact":
+        @app.post(
+            "/api/v1/maps/import_pcd",
+            summary="Import a PCD file into a LingTu map package",
+            response_model=MapLifecycleResponse,
         )
-
-    @app.post("/api/v1/maps/{name}/edit_preview", summary="Preview edits on the complete saved point cloud")
-    async def preview_map_edits(name: str, body: dict[str, Any]):
-        return await preview_map_edits_request(gw, name, body)
-
-    @app.post(
-        "/api/v1/maps/{name}/save_as",
-        summary="Copy a saved source, optionally applying point-cloud subset edits",
-    )
-    async def save_edited_map_as(name: str, body: dict[str, Any]):
-        return await save_edited_map_as_request(gw, name, body)
-
-    @app.post(
-        "/api/v1/maps/{name}/crop",
-        summary="Crop a saved map point cloud and invalidate derived artifacts",
-        response_model=MapLifecycleResponse,
-    )
-    async def crop_saved_map(name: str, body: dict[str, Any]):
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        payload = body
-        resp = await asyncio.to_thread(
-            _mapd_http_request,
-            gw,
-            {
-                "action": "crop_pcd",
+        async def import_pcd_map(body: dict[str, Any]):
+            payload = body
+            name = str(payload.get("name") or "")
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            try:
+                source_path = resolve_exchange_path(
+                    payload.get("source_path") or payload.get("path") or "",
+                    root=map_import_root(),
+                    must_exist=True,
+                    require_file=True,
+                    suffixes=(".pcd",),
+                )
+            except ValueError as exc:
+                return _map_lifecycle_response(False, message=str(exc), status_code=400)
+            command: dict[str, Any] = {
+                "action": "import_pcd",
                 "map_id": name,
-                "bounds": payload.get("bounds") or payload,
-                "invert": payload.get("invert", False),
+                "source_path": str(source_path),
                 "voxel_size": payload.get("voxel_size", 0.0),
-            },
-        )
-        ok = resp.get("success") is True
-        if ok:
-            gw.clear_map_cloud_cache(reason="saved_map_crop")
-        return _customer_map_lifecycle_response(
-            resp,
-            name=name,
-            status_code=_map_mutation_status_code(resp),
-            success_message="Map cropped.",
-            failure_message="Map could not be cropped.",
-            live_cloud_reset=ok,
-        )
-
-    @app.post(
-        "/api/v1/maps/{name}/mark_zone",
-        summary="Mark occupied/free/preblocked/traversable zones in the saved OctoMap",
-        response_model=MapLifecycleResponse,
-    )
-    async def mark_saved_map_zone(name: str, body: dict[str, Any]):
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        cmd = dict(body or {})
-        if voxel_edit_center(cmd) is None:
-            return _map_lifecycle_response(
-                False, message="voxel edit center is required", status_code=400
+                "bounds": payload.get("bounds"),
+            }
+            if payload.get("operations") is not None:
+                command["operations"] = payload.get("operations")
+            resp = await asyncio.to_thread(_mapd_http_request, gw, command)
+            return _customer_map_lifecycle_response(
+                resp,
+                name=name,
+                status_code=_map_mutation_status_code(resp),
+                success_message="Map imported.",
+                failure_message="Map could not be imported.",
             )
-        cmd["action"] = "edit_octomap_voxels"
-        cmd["map_id"] = name
-        resp = await asyncio.to_thread(_mapd_http_request, gw, cmd)
-        return _customer_map_lifecycle_response(
-            resp,
-            name=name,
-            status_code=_map_mutation_status_code(resp),
-            success_message="Map zone updated.",
-            failure_message="Map zone could not be updated.",
+
+        @app.post("/api/v1/maps/{name}/edit_preview", summary="Preview edits on the complete saved point cloud")
+        async def preview_map_edits(name: str, body: dict[str, Any]):
+            return await preview_map_edits_request(gw, name, body)
+
+        @app.post(
+            "/api/v1/maps/{name}/save_as",
+            summary="Copy a saved source, optionally applying point-cloud subset edits",
         )
+        async def save_edited_map_as(name: str, body: dict[str, Any]):
+            return await save_edited_map_as_request(gw, name, body)
+
+        @app.post(
+            "/api/v1/maps/{name}/crop",
+            summary="Crop a saved map point cloud and invalidate derived artifacts",
+            response_model=MapLifecycleResponse,
+        )
+        async def crop_saved_map(name: str, body: dict[str, Any]):
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            payload = body
+            resp = await asyncio.to_thread(
+                _mapd_http_request,
+                gw,
+                {
+                    "action": "crop_pcd",
+                    "map_id": name,
+                    "bounds": payload.get("bounds") or payload,
+                    "invert": payload.get("invert", False),
+                    "voxel_size": payload.get("voxel_size", 0.0),
+                },
+            )
+            ok = resp.get("success") is True
+            if ok:
+                gw.clear_map_cloud_cache(reason="saved_map_crop")
+            return _customer_map_lifecycle_response(
+                resp,
+                name=name,
+                status_code=_map_mutation_status_code(resp),
+                success_message="Map cropped.",
+                failure_message="Map could not be cropped.",
+                live_cloud_reset=ok,
+            )
+
+        @app.post(
+            "/api/v1/maps/{name}/mark_zone",
+            summary="Mark occupied/free/preblocked/traversable zones in the saved OctoMap",
+            response_model=MapLifecycleResponse,
+        )
+        async def mark_saved_map_zone(name: str, body: dict[str, Any]):
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            cmd = dict(body or {})
+            if voxel_edit_center(cmd) is None:
+                return _map_lifecycle_response(
+                    False, message="voxel edit center is required", status_code=400
+                )
+            cmd["action"] = "edit_octomap_voxels"
+            cmd["map_id"] = name
+            resp = await asyncio.to_thread(_mapd_http_request, gw, cmd)
+            return _customer_map_lifecycle_response(
+                resp,
+                name=name,
+                status_code=_map_mutation_status_code(resp),
+                success_message="Map zone updated.",
+                failure_message="Map zone could not be updated.",
+            )
 
     @app.post(
         "/api/v1/maps/{name}/build_occupancy",
@@ -1635,34 +1743,35 @@ def register_map_routes(app, gw) -> None:
             occupancy_ok=ok,
         )
 
-    @app.post(
-        "/api/v1/maps/{name}/build_octomap",
-        summary="Build OctoPlanner3D octomap.ot from saved map.pcd",
-        response_model=MapLifecycleResponse,
-    )
-    async def build_saved_map_octomap(name: str, body: dict[str, Any] | None = None):
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        command = {"action": "build_octomap_artifact", "map_id": name}
-        if body is not None:
-            command.update({key: body[key] for key in (
-                "resolution", "frame_id", "source_profile", "data_source", "slam_source",
-                "localization_source", "mapping_source",
-            ) if key in body})
-        resp = await asyncio.to_thread(_mapd_http_request, gw, command)
-        ok = resp.get("success") is True
-        artifact = resp.get("octomap_result") or {}
-        report = artifact.get("report", artifact)
-        return _customer_map_lifecycle_response(
-            resp,
-            name=name,
-            status_code=_map_mutation_status_code(resp),
-            success_message="OctoMap built.",
-            failure_message="OctoMap could not be built.",
-            octomap_ok=ok,
-            **{key: report[key] for key in ("resolution", "frame_id") if key in report},
+    if profile != "compact":
+        @app.post(
+            "/api/v1/maps/{name}/build_octomap",
+            summary="Build OctoPlanner3D octomap.ot from saved map.pcd",
+            response_model=MapLifecycleResponse,
         )
+        async def build_saved_map_octomap(name: str, body: dict[str, Any] | None = None):
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            command = {"action": "build_octomap_artifact", "map_id": name}
+            if body is not None:
+                command.update({key: body[key] for key in (
+                    "resolution", "frame_id", "source_profile", "data_source", "slam_source",
+                    "localization_source", "mapping_source",
+                ) if key in body})
+            resp = await asyncio.to_thread(_mapd_http_request, gw, command)
+            ok = resp.get("success") is True
+            artifact = resp.get("octomap_result") or {}
+            report = artifact.get("report", artifact)
+            return _customer_map_lifecycle_response(
+                resp,
+                name=name,
+                status_code=_map_mutation_status_code(resp),
+                success_message="OctoMap built.",
+                failure_message="OctoMap could not be built.",
+                octomap_ok=ok,
+                **{key: report[key] for key in ("resolution", "frame_id") if key in report},
+            )
 
     @app.post(
         "/api/v1/maps/{name}/validate_plan",
@@ -1690,65 +1799,66 @@ def register_map_routes(app, gw) -> None:
         payload.update({"map_id": name, "active": active, "motion_published": False})
         return sanitize_dict(payload)
 
-    @app.get(
-        "/api/v1/maps/{name}/chunks",
-        summary="Stream robot-centered spatial point-cloud chunks for large saved maps",
-    )
-    async def get_map_chunks(
-        name: str,
-        x: float = 0.0,
-        y: float = 0.0,
-        radius: float = 30.0,
-        max_points: int = 60000,
-        format: Literal["binary", "json"] = "binary",
-    ):
-        error = public_map_name_error(name)
-        if error is not None:
-            raise HTTPException(
-                status_code=400,
-                detail={"reason_code": "invalid_map_id", "message": "Invalid map ID."},
-            )
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)):
-            raise HTTPException(
-                status_code=400,
-                detail={"reason_code": "invalid_chunk_query", "message": "Chunk query coordinates must be finite."},
-            )
-        clamped_radius = max(1.0, min(float(radius), 200.0))
-        clamped_points = max(1, min(int(max_points), 200000))
-        try:
-            payload, meta = await asyncio.to_thread(
-                _read_spatial_map_chunks,
-                name,
-                center_x=float(x),
-                center_y=float(y),
-                radius_m=clamped_radius,
-                max_points=clamped_points,
-                binary=(format == "binary"),
-            )
-        except FileNotFoundError as exc:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "reason_code": "chunks_not_available",
-                    "message": "Spatial chunks are not built for this map yet.",
-                },
-            ) from exc
-        except (OSError, ValueError) as exc:
-            raise HTTPException(
-                status_code=500,
-                detail={"reason_code": "chunks_unreadable", "message": str(exc)},
-            ) from exc
-        if format == "binary":
-            assert isinstance(payload, bytes)
-            return Response(
-                payload,
-                media_type="application/octet-stream",
-                headers={
-                    "Cache-Control": "no-store",
-                    "X-Lingtu-Map-Chunks": json.dumps(meta, separators=(",", ":")),
-                },
-            )
-        return JSONResponse({"schema_version": 1, "ok": True, **meta, "points": payload, "ts": time.time()})
+    if profile != "compact":
+        @app.get(
+            "/api/v1/maps/{name}/chunks",
+            summary="Stream robot-centered spatial point-cloud chunks for large saved maps",
+        )
+        async def get_map_chunks(
+            name: str,
+            x: float = 0.0,
+            y: float = 0.0,
+            radius: float = 30.0,
+            max_points: int = 60000,
+            format: Literal["binary", "json"] = "binary",
+        ):
+            error = public_map_name_error(name)
+            if error is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"reason_code": "invalid_map_id", "message": "Invalid map ID."},
+                )
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)):
+                raise HTTPException(
+                    status_code=400,
+                    detail={"reason_code": "invalid_chunk_query", "message": "Chunk query coordinates must be finite."},
+                )
+            clamped_radius = max(1.0, min(float(radius), 200.0))
+            clamped_points = max(1, min(int(max_points), 200000))
+            try:
+                payload, meta = await asyncio.to_thread(
+                    _read_spatial_map_chunks,
+                    name,
+                    center_x=float(x),
+                    center_y=float(y),
+                    radius_m=clamped_radius,
+                    max_points=clamped_points,
+                    binary=(format == "binary"),
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "reason_code": "chunks_not_available",
+                        "message": "Spatial chunks are not built for this map yet.",
+                    },
+                ) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"reason_code": "chunks_unreadable", "message": str(exc)},
+                ) from exc
+            if format == "binary":
+                assert isinstance(payload, bytes)
+                return Response(
+                    payload,
+                    media_type="application/octet-stream",
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Lingtu-Map-Chunks": json.dumps(meta, separators=(",", ":")),
+                    },
+                )
+            return JSONResponse({"schema_version": 1, "ok": True, **meta, "points": payload, "ts": time.time()})
 
     @app.get(
         "/api/v1/maps/{name}/pcd",
@@ -1768,54 +1878,55 @@ def register_map_routes(app, gw) -> None:
             requested_epoch=epoch,
         )
 
-    @app.get(
-        "/api/v1/maps/{name}/octomap",
-        summary="Serve the native navigation OctoMap for inline preview",
-    )
-    async def get_map_octomap(name: str):
-        return await stream_map_artifact(name, "global_planning_3d", "octomap.ot")
-
-    @app.get(
-        "/api/v1/maps/{name}/scene-assets",
-        summary="Describe optional 3D visual scene assets (structural GLB / 3DGS splat) for a saved map",
-    )
-    async def get_map_scene_assets(name: str):
-        return await asyncio.to_thread(_describe_map_scene_assets, name)
-
-    @app.get(
-        "/api/v1/maps/{name}/scene.glb",
-        summary="Stream saved structural or textured glTF 2.0 scene mesh",
-        responses={200: {"content": {"model/gltf-binary": {"schema": {"type": "string", "format": "binary"}}}}},
-    )
-    async def get_map_scene_glb(name: str, v: str | None = None):
-        return await asyncio.to_thread(
-            _stream_map_scene_file,
-            name,
-            "scene.glb",
-            "model/gltf-binary",
-            requested_version=v,
+    if profile != "compact":
+        @app.get(
+            "/api/v1/maps/{name}/octomap",
+            summary="Serve the native navigation OctoMap for inline preview",
         )
+        async def get_map_octomap(name: str):
+            return await stream_map_artifact(name, "global_planning_3d", "octomap.ot")
 
-    @app.get(
-        "/api/v1/maps/{name}/scene.splat",
-        summary="Stream saved 3D Gaussian Splatting scene",
-        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
-    )
-    async def get_map_scene_splat(name: str, v: str | None = None):
-        return await asyncio.to_thread(
-            _stream_map_scene_file,
-            name,
-            "scene.splat",
-            "application/octet-stream",
-            requested_version=v,
+        @app.get(
+            "/api/v1/maps/{name}/scene-assets",
+            summary="Describe optional 3D visual scene assets (structural GLB / 3DGS splat) for a saved map",
         )
+        async def get_map_scene_assets(name: str):
+            return await asyncio.to_thread(_describe_map_scene_assets, name)
 
-    @app.post(
-        "/api/v1/maps/{name}/scene/build-structure",
-        summary="Build CPU structural scene.glb directly from saved map.pcd",
-    )
-    async def build_map_scene_structure(name: str):
-        return await asyncio.to_thread(_build_map_scene_structure, name)
+        @app.get(
+            "/api/v1/maps/{name}/scene.glb",
+            summary="Stream saved structural or textured glTF 2.0 scene mesh",
+            responses={200: {"content": {"model/gltf-binary": {"schema": {"type": "string", "format": "binary"}}}}},
+        )
+        async def get_map_scene_glb(name: str, v: str | None = None):
+            return await asyncio.to_thread(
+                _stream_map_scene_file,
+                name,
+                "scene.glb",
+                "model/gltf-binary",
+                requested_version=v,
+            )
+
+        @app.get(
+            "/api/v1/maps/{name}/scene.splat",
+            summary="Stream saved 3D Gaussian Splatting scene",
+            responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+        )
+        async def get_map_scene_splat(name: str, v: str | None = None):
+            return await asyncio.to_thread(
+                _stream_map_scene_file,
+                name,
+                "scene.splat",
+                "application/octet-stream",
+                requested_version=v,
+            )
+
+        @app.post(
+            "/api/v1/maps/{name}/scene/build-structure",
+            summary="Build CPU structural scene.glb directly from saved map.pcd",
+        )
+        async def build_map_scene_structure(name: str):
+            return await asyncio.to_thread(_build_map_scene_structure, name)
 
     async def stream_map_artifact(
         name: str,
@@ -1956,6 +2067,132 @@ def register_map_routes(app, gw) -> None:
         return preview
 
     @app.get(
+        "/api/v1/maps/{name}/minimap",
+        summary="2D top-down raster minimap PNG or JSON for mobile/App tap-to-navigate",
+        responses={
+            200: {
+                "content": {
+                    "image/png": {"schema": {"type": "string", "format": "binary"}},
+                    "application/json": {},
+                }
+            }
+        },
+    )
+    async def get_saved_map_minimap(
+        name: str,
+        format: Literal["png", "json"] = "png",
+        resolution_m: float = Query(
+            default=DEFAULT_MINIMAP_RESOLUTION_M,
+            ge=MIN_MINIMAP_RESOLUTION_M,
+            le=MAX_MINIMAP_RESOLUTION_M,
+        ),
+        max_dim: int = Query(
+            default=DEFAULT_MINIMAP_MAX_DIM,
+            ge=MIN_MINIMAP_MAX_DIM,
+            le=MAX_MINIMAP_MAX_DIM,
+        ),
+        z_min: float | None = None,
+        z_max: float | None = None,
+        content_epoch: int | None = Query(default=None, gt=0),
+        max_points: int = Query(default=60000, ge=100, le=200000),
+    ):
+        if public_map_name_error(name) is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_map_id", "message": "Invalid map ID."},
+            )
+        if z_min is not None and not math.isfinite(z_min):
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_z_bounds", "message": "z_min must be finite."},
+            )
+        if z_max is not None and not math.isfinite(z_max):
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_z_bounds", "message": "z_max must be finite."},
+            )
+        if z_min is not None and z_max is not None and z_min >= z_max:
+            raise HTTPException(
+                status_code=400,
+                detail={"reason_code": "invalid_z_bounds", "message": "z_min must be less than z_max."},
+            )
+
+        resp = await asyncio.to_thread(
+            _mapd_http_request,
+            gw,
+            {"action": "get_map_points", "map_id": name, "max_points": int(max_points)},
+        )
+        if resp.get("success") is not True:
+            reason = str(resp.get("reason_code") or "map_minimap_unavailable")
+            status = 400
+            if reason in {"map_not_found", "map_pcd_not_found"}:
+                status = 404
+            elif reason in {"map_write_in_progress", "map_build_in_progress"}:
+                status = 409
+            raise HTTPException(
+                status_code=status,
+                detail={"reason_code": reason, "message": "Saved map minimap is unavailable."},
+            )
+        if resp.get("map_id") != name:
+            raise HTTPException(status_code=409, detail="Saved map minimap identity changed; retry")
+        actual_epoch = resp.get("content_epoch")
+        if isinstance(actual_epoch, bool) or not isinstance(actual_epoch, int) or actual_epoch <= 0:
+            raise HTTPException(status_code=502, detail="Saved map content_epoch is invalid.")
+        if content_epoch is not None and actual_epoch != content_epoch:
+            raise HTTPException(
+                status_code=409,
+                detail="Saved map minimap content changed; refresh the map list",
+            )
+
+        frame_id = normalize_frame_id(resp.get("frame_id")) or "map"
+        points = resp.get("points") if isinstance(resp.get("points"), list) else []
+        point_count = int(resp.get("point_count") or len(points))
+
+        rendered = await asyncio.to_thread(
+            render_minimap_cached,
+            map_id=name,
+            content_epoch=actual_epoch,
+            points=points,
+            resolution_m=resolution_m,
+            max_dim=max_dim,
+            z_min=z_min,
+            z_max=z_max,
+        )
+        cache_control = (
+            "private, max-age=31536000, immutable"
+            if content_epoch is not None and actual_epoch == content_epoch
+            else "no-store"
+        )
+        meta = rendered.metadata(
+            map_id=name,
+            content_epoch=actual_epoch,
+            frame_id=frame_id,
+            point_count=point_count,
+        )
+        if format == "json":
+            return JSONResponse(
+                rendered.json_payload(
+                    map_id=name,
+                    content_epoch=actual_epoch,
+                    frame_id=frame_id,
+                    point_count=point_count,
+                    ts=time.time(),
+                ),
+                headers={"Cache-Control": cache_control},
+            )
+        return Response(
+            content=rendered.png_bytes,
+            media_type="image/png",
+            headers={
+                "Cache-Control": cache_control,
+                "X-Lingtu-Map-Id": name,
+                "X-Lingtu-Content-Epoch": str(actual_epoch),
+                "X-Lingtu-Frame-Id": frame_id,
+                "X-Lingtu-Minimap-Meta": json.dumps(meta, separators=(",", ":")),
+            },
+        )
+
+    @app.get(
         "/api/v1/maps/{name}/points",
         summary="Saved map point cloud as JSON",
         response_model=MapPointsResponse,
@@ -2048,69 +2285,70 @@ def register_map_routes(app, gw) -> None:
             "ts": time.time(),
         }
 
-    @app.post(
-        "/api/v1/maps/{name}/voxels/edit",
-        summary="Edit saved OctoMap voxels for OctoPlanner3D",
-        response_model=MapLifecycleResponse,
-        responses={
-            400: {"model": MapLifecycleResponse},
-            404: {"model": MapLifecycleResponse},
-            503: {"model": MapLifecycleResponse},
-        },
-    )
-    async def edit_saved_map_voxels(name: str, body: dict[str, Any]):
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        cmd = dict(body or {})
-        if voxel_edit_center(cmd) is None:
-            return _map_lifecycle_response(
-                False, message="voxel edit center is required", status_code=400
-            )
-        cmd["action"] = "edit_octomap_voxels"
-        cmd["map_id"] = name
-        resp = await asyncio.to_thread(_mapd_http_request, gw, cmd)
-        if resp.get("success") is not True:
-            message = str(resp.get("message") or "voxel edit failed")
-            return _customer_map_lifecycle_response(
-                resp,
-                name=name,
-                status_code=_map_mutation_status_code(resp),
-                success_message="Map voxels updated.",
-                failure_message=message,
-            )
-        legacy = dict(resp)
-        legacy.pop("success", None)
-        return map_lifecycle_payload(True, **legacy)
-
-    @app.get(
-        "/api/v1/maps/{name}/voxels/edits",
-        summary="Saved OctoMap voxel edit overlay",
-    )
-    async def get_saved_map_voxel_edits(name: str):
-        err = public_map_name_error(name)
-        if err is not None:
-            return _map_lifecycle_response(False, message=err, status_code=400)
-        resp = await asyncio.to_thread(
-            _mapd_http_request,
-            gw,
-            {"action": "get_voxel_edits", "map_id": name},
+    if profile != "compact":
+        @app.post(
+            "/api/v1/maps/{name}/voxels/edit",
+            summary="Edit saved OctoMap voxels for OctoPlanner3D",
+            response_model=MapLifecycleResponse,
+            responses={
+                400: {"model": MapLifecycleResponse},
+                404: {"model": MapLifecycleResponse},
+                503: {"model": MapLifecycleResponse},
+            },
         )
-        if resp.get("success") is not True:
-            message = str(resp.get("message") or "voxel edit overlay unavailable")
-            code = 404 if resp.get("reason_code") == "map_not_found" else 400
-            return _map_lifecycle_response(
-                False,
-                message=message,
-                status_code=code,
+        async def edit_saved_map_voxels(name: str, body: dict[str, Any]):
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            cmd = dict(body or {})
+            if voxel_edit_center(cmd) is None:
+                return _map_lifecycle_response(
+                    False, message="voxel edit center is required", status_code=400
+                )
+            cmd["action"] = "edit_octomap_voxels"
+            cmd["map_id"] = name
+            resp = await asyncio.to_thread(_mapd_http_request, gw, cmd)
+            if resp.get("success") is not True:
+                message = str(resp.get("message") or "voxel edit failed")
+                return _customer_map_lifecycle_response(
+                    resp,
+                    name=name,
+                    status_code=_map_mutation_status_code(resp),
+                    success_message="Map voxels updated.",
+                    failure_message=message,
+                )
+            legacy = dict(resp)
+            legacy.pop("success", None)
+            return map_lifecycle_payload(True, **legacy)
+
+        @app.get(
+            "/api/v1/maps/{name}/voxels/edits",
+            summary="Saved OctoMap voxel edit overlay",
+        )
+        async def get_saved_map_voxel_edits(name: str):
+            err = public_map_name_error(name)
+            if err is not None:
+                return _map_lifecycle_response(False, message=err, status_code=400)
+            resp = await asyncio.to_thread(
+                _mapd_http_request,
+                gw,
+                {"action": "get_voxel_edits", "map_id": name},
             )
-        return {
-            "schema_version": 1,
-            "ok": True,
-            "success": True,
-            "map_id": name,
-            "edits": resp.get("edits") if isinstance(resp.get("edits"), list) else [],
-        }
+            if resp.get("success") is not True:
+                message = str(resp.get("message") or "voxel edit overlay unavailable")
+                code = 404 if resp.get("reason_code") == "map_not_found" else 400
+                return _map_lifecycle_response(
+                    False,
+                    message=message,
+                    status_code=code,
+                )
+            return {
+                "schema_version": 1,
+                "ok": True,
+                "success": True,
+                "map_id": name,
+                "edits": resp.get("edits") if isinstance(resp.get("edits"), list) else [],
+            }
 
     @app.get(
         "/api/v1/map/points",
@@ -2143,17 +2381,6 @@ def register_map_routes(app, gw) -> None:
             True,
             message="Accumulated map cloud cleared",
         )
-
-    @app.get("/map/viewer", summary="Open the product map page", status_code=307, response_class=RedirectResponse)
-    async def map_viewer(map: str = ""):
-        if map:
-            error = public_map_name_error(map)
-            if error is not None:
-                raise HTTPException(status_code=400, detail=error)
-        location = "/?tab=map"
-        if map:
-            location += f"&map={quote(map, safe='')}"
-        return RedirectResponse(location)
 
     @app.post(
         "/api/v1/map/rename",
@@ -2227,15 +2454,16 @@ def register_map_routes(app, gw) -> None:
     async def save_map_now(body: MapSaveRequest = MapSaveRequest()):
         return await save_map(gw, body)
 
-    @app.get(
-        "/api/v1/maps/environment/layers",
-        summary="Operator-facing environment map layer state",
-    )
-    async def get_environment_map_layers():
-        feedback = getattr(gw, "_environment_map_feedback", None)
-        if not isinstance(feedback, EnvironmentMapFeedback):
-            raise HTTPException(status_code=503, detail="environment_map_feedback_unavailable")
-        return feedback.snapshot(
-            traversability_status=read_traversability_status(),
-            nav_endpoint_status=read_navigation_status(),
+    if profile != "compact":
+        @app.get(
+            "/api/v1/maps/environment/layers",
+            summary="Operator-facing environment map layer state",
         )
+        async def get_environment_map_layers():
+            feedback = getattr(gw, "_environment_map_feedback", None)
+            if not isinstance(feedback, EnvironmentMapFeedback):
+                raise HTTPException(status_code=503, detail="environment_map_feedback_unavailable")
+            return feedback.snapshot(
+                traversability_status=read_traversability_status(),
+                nav_endpoint_status=read_navigation_status(),
+            )

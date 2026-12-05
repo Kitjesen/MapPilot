@@ -1,20 +1,17 @@
-name: Navigation portable and Rust tests
+name: Navigation Rust tests
 
 on:
   push:
     paths:
-      - 'src/nav/cpp/**'
       - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/nav_client/**'
       - 'src/kernels/nav/nav_core/**'
       - 'src/kernels/nav/nav_rt/**'
       - 'src/kernels/nav/inspection_core/**'
       - 'src/kernels/explore/explore_core/**'
-      - 'src/maps/**'
+      - 'src/kernels/maps/map_core/**'
+      - 'src/kernels/maps/maps_rt/**'
       - 'config/system/settings/**'
-      - 'scripts/build/settings.py'
-      - 'scripts/build/cmake/settings.cmake'
-      - 'tests/nav/cpp/**'
-      - 'tests/explore/cpp/**'
       - 'src/drivers/sim/mujoco/**'
       - 'tests/sim/test_mujoco_runtime.py'
       - 'config/acceptance/official_global_planner.json'
@@ -22,18 +19,15 @@ on:
       - '.github/workflows/nav-core-tests.yml'
   pull_request:
     paths:
-      - 'src/nav/cpp/**'
       - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/nav_client/**'
       - 'src/kernels/nav/nav_core/**'
       - 'src/kernels/nav/nav_rt/**'
       - 'src/kernels/nav/inspection_core/**'
       - 'src/kernels/explore/explore_core/**'
-      - 'src/maps/**'
+      - 'src/kernels/maps/map_core/**'
+      - 'src/kernels/maps/maps_rt/**'
       - 'config/system/settings/**'
-      - 'scripts/build/settings.py'
-      - 'scripts/build/cmake/settings.cmake'
-      - 'tests/nav/cpp/**'
-      - 'tests/explore/cpp/**'
       - 'src/drivers/sim/mujoco/**'
       - 'tests/sim/test_mujoco_runtime.py'
       - 'config/acceptance/official_global_planner.json'
@@ -52,31 +46,8 @@ jobs:
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install native test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            python3-yaml \
-            libeigen3-dev \
-            libgtest-dev \
-            liboctomap-dev
-
-      - name: Configure portable native tests
-        run: |
-          cmake -S src/nav/cpp -B build/nav-cpp \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DLINGTU_NAV_CPP_BUILD_TESTS=ON
-
-      - name: Build
-        run: cmake --build build/nav-cpp --parallel 4
-
-      - name: Run C++ portable tests
-        run: ctest --test-dir build/nav-cpp --output-on-failure
-
       - name: Test Rust navigation and exploration crates
-        run: cargo test -p lingtu_nav_rt -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs
+        run: cargo test -p lingtu_nav_rt -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client -p lingtu_maps_rt -p lingtu_map_core_rs
 
   global:
     runs-on: ubuntu-22.04
@@ -86,29 +57,26 @@ jobs:
           lfs: true
           submodules: false
 
-      - name: Install global planner dependencies
+      - name: Configure stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python YAML dependency
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake python3-yaml liboctomap-dev
+          sudo apt-get install -y --no-install-recommends python3-yaml
 
       - name: Test Rust MLS
         run: cargo test -p lingtu_mls_core
 
-      - name: Build global planner
-        run: |
-          cmake -S src/nav/cpp/planning/global/octoplanner -B build/global \
-            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-          cmake --build build/global --parallel 4
-
-      - name: Test global planner
-        run: ctest --test-dir build/global --output-on-failure --parallel 2
+      - name: Build global planner binaries
+        run: cargo build --release -p lingtu_mls_core --bins
 
       # Real public point clouds with pinned endpoints; synthetic smokes alone
       # missed the 2026-11-17 vertex-pivot regression.
       - name: Public-map global planner acceptance
         run: |
           python3 tools/bench/official_global_planner.py \
-            --build-dir build/global --output-dir build/official-global --download
+            --build-dir build/cargo-target/release --output-dir build/official-global --download
 
       - name: Upload global planner acceptance results
         if: failure()

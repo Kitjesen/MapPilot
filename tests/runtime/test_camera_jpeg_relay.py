@@ -96,6 +96,7 @@ def test_camera_images_wake_encoder_only_with_a_viewer() -> None:
 
 def test_upright_nv12_skips_duplicate_relay_rotation() -> None:
     import numpy as np
+
     from runtime.msgs.sensor import Image, ImageFormat
 
     relay = CameraJpegRelayModule()
@@ -109,3 +110,34 @@ def test_upright_nv12_skips_duplicate_relay_rotation() -> None:
     raw, apply_rot = relay._extract_bgr_for_encode()
     assert raw.shape == (4, 4, 3)
     assert apply_rot is False
+
+
+def test_encode_loop_throttles_frames_to_stream_fps(monkeypatch) -> None:
+    import time
+
+    import numpy as np
+
+    encodes: list[float] = []
+
+    class FakeGateway:
+        def push_jpeg(self, data: bytes) -> None:
+            encodes.append(len(data))
+
+    relay = CameraJpegRelayModule(stream_fps=10.0)
+    relay.on_system_modules({"GatewayModule": FakeGateway()})
+    relay.on_camera_client_connect()
+    monkeypatch.setattr(relay, "_encode", lambda _raw, _cv2, *, apply_rotation=True: b"jpg")
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    relay.start()
+    try:
+        for _ in range(12):
+            with relay._raw_lock:
+                relay._latest_raw = frame
+                relay._latest_image = None
+            relay._new_frame.set()
+            time.sleep(0.02)
+    finally:
+        relay.stop()
+
+    assert 1 <= len(encodes) <= 4

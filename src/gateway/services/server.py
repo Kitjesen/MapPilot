@@ -28,13 +28,15 @@ def run_server(gw: Any, stop_event: threading.Event | None = None) -> bool:
             return False
         server = None
         try:
+            ws_protocols = getattr(getattr(uvicorn, "config", None), "WS_PROTOCOLS", ())
+            ws_impl = "websockets-sansio" if "websockets-sansio" in ws_protocols else "auto"
             config = uvicorn.Config(
                 gw._app,
                 host=gw._host,
                 port=gw._port,
                 log_level="warning",
                 loop="auto",
-                ws="auto",
+                ws=ws_impl,
                 lifespan="off",
                 timeout_keep_alive=30,
                 timeout_graceful_shutdown=5,

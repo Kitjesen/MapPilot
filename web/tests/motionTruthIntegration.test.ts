@@ -54,14 +54,8 @@ test('active task controls survive route editing and workspace changes', () => {
 })
 
 test('estop reset UI warns that an old task never resumes implicitly', () => {
-  const camera = source('components/CameraFeed.tsx')
   const app = source('App.tsx')
-  assert.match(camera, /onClick=\{onResetEstop\}/)
-  assert.match(camera, /disabled=\{resetBusy \|\| !resetAllowed\}/)
-  assert.match(camera, /estop && <div className=\{styles\.estopOverlay\}/)
-  assert.match(camera, /旧任务不会自动恢复/)
   assert.match(app, /<Topbar[^>]*onStop=\{handleStop\}/)
-  assert.doesNotMatch(camera, /onStop|btnStop/)
   assert.match(app, /if \(!estopResetGate\.allowed\)/)
   assert.ok(app.indexOf('if (!confirmed) return') < app.indexOf('await api.resetEstop()'))
 })
@@ -84,7 +78,7 @@ test('scene preview is read-only and single-goal admission belongs to navigation
   assert.match(preview, /if \(previewDisabledReason\)/)
   assert.doesNotMatch(preview, /canSendGoal|api\.sendGoal|showToast/)
   assert.match(preview, /window\.setTimeout\(\(\) => \{\s*void handlePendingGoal\(pendingGoal\.x, pendingGoal\.y, pendingGoal\.z\)\s*\}, 220\)/)
-  assert.match(preview, /rawReason === 'empty_path'[\s\S]*?'未找到可行路线'/)
+  assert.match(preview, /rawReason === 'empty_path'[\s\S]*?'无可用路线'/)
   assert.match(goalCard, /event\.defaultPrevented \|\| goalSendPending \|\| document\.fullscreenElement\) return/)
   assert.doesNotMatch(goalCard, /event\.defaultPrevented \|\| goalSendPending \|\| goalPreviewPending/)
   const dispatch = previewHook.slice(previewHook.indexOf('const handleConfirmGoal ='), previewHook.indexOf('const handleDirectedExploration ='))

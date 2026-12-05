@@ -11,7 +11,7 @@ import pytest
 from sim.runtime.coordinator.run_allocation import load_run_allocation
 from sim.runtime.coordinator.unreal_process import UnrealProcess
 
-from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.compile_plan import compile_profile_run_plan
 from lingtu.assembly.graph import ProcessArtifact
 from lingtu.run_plan import RunPlan
 
@@ -75,7 +75,15 @@ class Publisher:
 def plan():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ProcessArtifact, "from_repository_path", classmethod(lambda cls, root, path: cls(str(path))))
-        return compile_run_plan("tracking", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
+        return compile_profile_run_plan(
+            "semantic",
+            "sim",
+            robot="doso/thunder_v4",
+            env_config={
+                "backend": "mujoco",
+                "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+            },
+        )
 
 
 @pytest.fixture

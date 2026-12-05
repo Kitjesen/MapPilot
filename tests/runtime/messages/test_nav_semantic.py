@@ -10,7 +10,6 @@ from runtime.msgs.nav import OccupancyGrid, Odometry, Path
 from runtime.msgs.semantic import (
     Detection3D,
     GoalResult,
-    NavigationCommand,
     Region,
     Relation,
     SceneGraph,
@@ -30,21 +29,6 @@ class TestOdometry:
         assert odom.vx == pytest.approx(0.5)
         assert odom.vy == pytest.approx(0.1)
         assert odom.wz == pytest.approx(0.3)
-
-    def test_encode_decode_roundtrip(self):
-        odom = Odometry(
-            pose=Pose(Vector3(1.5, -2.3, 0.1), Quaternion(0, 0, 0.383, 0.924)),
-            twist=Twist(Vector3(0.8, 0, 0), Vector3(0, 0, -0.2)),
-            ts=1234567890.123,
-            frame_id="odom",
-            child_frame_id="body",
-        )
-        data = odom.encode()
-        restored = Odometry.decode(data)
-        assert restored.x == pytest.approx(odom.x)
-        assert restored.vx == pytest.approx(odom.vx)
-        assert restored.frame_id == "odom"
-        assert restored.child_frame_id == "body"
 
     def test_to_from_dict(self):
         odom = Odometry(
@@ -144,16 +128,6 @@ class TestOccupancyGrid:
         assert og.OCCUPIED == 100
         assert og.UNKNOWN == -1
 
-    def test_encode_decode_roundtrip(self):
-        data = np.array([[0, 100, -1], [50, 0, 100]], dtype=np.int8)
-        og = OccupancyGrid(grid=data, resolution=0.05, ts=999.0, frame_id="map")
-        encoded = og.encode()
-        restored = OccupancyGrid.decode(encoded)
-        assert restored.width == 3
-        assert restored.height == 2
-        assert restored.resolution == pytest.approx(0.05)
-        np.testing.assert_array_equal(restored.grid, data)
-
 
 # ===== SceneGraph =====
 
@@ -189,13 +163,6 @@ class TestSceneGraph:
         assert len(restored.relations) == 1
         assert restored.relations[0].predicate == "near"
 
-    def test_encode_decode(self):
-        sg = self._make_sg()
-        data = sg.encode()
-        restored = SceneGraph.decode(data)
-        assert len(restored.objects) == 3
-        assert restored.get_object_by_id("obj_1").label == "chair"
-
 
 # ===== GoalResult =====
 
@@ -211,20 +178,6 @@ class TestGoalResult:
         assert ps.y == pytest.approx(5.0)
         assert ps.frame_id == "map"
 
-    def test_encode_decode(self):
-        gr = GoalResult(
-            action="explore", target_label="bed",
-            target_x=2.5, target_y=3.5,
-            confidence=0.8, is_valid=True, path="slow",
-            hint_room="bedroom", score_entropy=1.2,
-        )
-        data = gr.encode()
-        restored = GoalResult.decode(data)
-        assert restored.action == "explore"
-        assert restored.target_label == "bed"
-        assert restored.hint_room == "bedroom"
-        assert restored.score_entropy == pytest.approx(1.2)
-
 
 # ===== Detection3D =====
 
@@ -233,28 +186,3 @@ class TestDetection3D:
         a = Detection3D(id="a", position=Vector3(0, 0, 0))
         b = Detection3D(id="b", position=Vector3(3, 4, 0))
         assert a.distance_to(b) == pytest.approx(5.0)
-
-    def test_encode_decode_with_clip(self):
-        clip = np.random.randn(512).astype(np.float32)
-        det = Detection3D(
-            id="obj_99", label="door", confidence=0.92,
-            position=Vector3(1.1, 2.2, 0.3),
-            bbox_2d=[10.0, 20.0, 100.0, 200.0],
-            clip_feature=clip, ts=12345.0,
-        )
-        data = det.encode()
-        restored = Detection3D.decode(data)
-        assert restored.id == "obj_99"
-        assert restored.label == "door"
-        assert restored.confidence == pytest.approx(0.92)
-        np.testing.assert_allclose(restored.clip_feature, clip, rtol=1e-5)
-
-
-# ===== NavigationCommand =====
-
-class TestNavigationCommand:
-    def test_to_twist(self):
-        cmd = NavigationCommand(linear_x=0.5, angular_z=0.3)
-        tw = cmd.to_twist()
-        assert tw.linear.x == pytest.approx(0.5)
-        assert tw.angular.z == pytest.approx(0.3)

@@ -291,7 +291,16 @@ def test_formal_inspection_compiler_uses_headless_default_with_only_five_streams
     from lingtu.assembly.compile_plan import compile_run_plan
 
     monkeypatch.setattr("lingtu.assembly.graph.processes._host_process_platform", lambda: platform)
-    plan = compile_run_plan("inspection", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
+    plan = compile_run_plan(
+        "nav",
+        "sim",
+        robot="doso/thunder_v4",
+        product_variant="semantic",
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/default.yaml",
+        },
+    )
     simulation = plan.simulation
     assert simulation["session_source"] == "sim/sessions/products/doso/thunder_v4/default.yaml"
     assert simulation["session"]["robots"][0]["sensor_rig"] == "thunderv4_headless_navigation@1.1.0"

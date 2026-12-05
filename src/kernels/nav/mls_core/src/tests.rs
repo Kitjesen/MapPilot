@@ -99,660 +99,6 @@ fn graph_route_limited_avoiding_with_config(
 
 
 #[test]
-fn start_boundary() {
-    let occupied = (0..26)
-        .flat_map(|x| (-8..=8).map(move |y| SurfaceCell::new(x, y, -1)))
-        .collect();
-    let handle = LtMlsArtifactHandle {
-        state: PlannerState::new(
-            occupied,
-            Vec::new(),
-            SurfaceConfig {
-                clearance_cells: 11,
-                closing_passes: 4,
-                closing_radius_cells: 4.0,
-                ..SurfaceConfig::default()
-            },
-            GraphConfig {
-                node_spacing_cells: 2,
-                max_link_cells: 9,
-                max_step_cells: 9,
-                horizontal_hop_cells: 2,
-                wall_buffer_cells: 8,
-                wall_buffer_weight: 2.0,
-                ..GraphConfig::default()
-            },
-        ),
-        revision: 1,
-    };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: -0.02,
-            y: 0.025,
-            z: 0.35,
-        },
-        ..LtMlsPose::default()
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.975,
-            ..start.point
-        },
-        ..LtMlsPose::default()
-    };
-    let geometry = LtMlsGeometry {
-        config: LtMlsMetricConfig {
-            resolution: 0.05,
-            robot_radius: 0.1,
-            below: 0.1,
-            above: 0.2,
-            support_height: 0.35,
-            support_tolerance: 0.05,
-            max_step: 0.45,
-            ground_support: 1,
-            actual_start: 1,
-            start,
-            min: LtMlsPoint {
-                x: -0.5,
-                y: -0.5,
-                z: -0.1,
-            },
-            max: LtMlsPoint {
-                x: 1.55,
-                y: 0.55,
-                z: 0.85,
-            },
-            ..LtMlsMetricConfig::default()
-        },
-        regions: std::ptr::null(),
-        regions_len: 0,
-        preblocked: std::ptr::null(),
-        preblocked_len: 0,
-        cancel: None,
-        context: std::ptr::null_mut(),
-    };
-    let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-    let next_point = LtMlsPoint {
-        x: 0.025,
-        ..start.point
-    };
-    assert!(checker.segment_allowed(start.point, next_point));
-    assert!(checker.step_and_slope_allowed(start.point, next_point));
-    let mut route = LtMlsPoseBuffer::default();
-    assert_eq!(
-        unsafe {
-            lt_mls_artifact_query_metric(&handle, start, goal, 24, 10000, &geometry, &mut route)
-        },
-        0
-    );
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
-}
-
-#[test]
-fn standing_band_endpoints() {
-    let occupied = (-16..=16)
-        .flat_map(|x| {
-            (-8..=8).map(move |y| SurfaceCell::new(x, y, if x < 0 { -7 } else { -3 }))
-        })
-        .collect();
-    let state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 9,
-            ..SurfaceConfig::default()
-        },
-        GraphConfig {
-            max_link_cells: 5,
-            max_step_cells: 5,
-            horizontal_hop_cells: 2,
-            ..GraphConfig::default()
-        },
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    let lower = LtMlsPose {
-        point: LtMlsPoint {
-            x: -0.225_f64 as f32 as f64,
-            y: 0.025_f64 as f32 as f64,
-            z: 0.025_f64 as f32 as f64,
-        },
-        ..LtMlsPose::default()
-    };
-    let upper = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.225_f64 as f32 as f64,
-            y: 0.025_f64 as f32 as f64,
-            z: 0.225_f64 as f32 as f64,
-        },
-        ..LtMlsPose::default()
-    };
-    for (start, goal) in [(lower, upper), (upper, lower)] {
-        let geometry = LtMlsGeometry {
-            config: LtMlsMetricConfig {
-                resolution: 0.05,
-                robot_radius: 0.155,
-                below: 0.1,
-                above: 0.1,
-                support_height: 0.35,
-                support_tolerance: 0.05,
-                max_step: 0.25,
-                ground_support: 1,
-                actual_start: 1,
-                start,
-                min: LtMlsPoint {
-                    x: -1.0,
-                    y: -1.0,
-                    z: -1.0,
-                },
-                max: LtMlsPoint {
-                    x: 1.0,
-                    y: 1.0,
-                    z: 1.0,
-                },
-                ..LtMlsMetricConfig::default()
-            },
-            regions: std::ptr::null(),
-            regions_len: 0,
-            preblocked: std::ptr::null(),
-            preblocked_len: 0,
-            cancel: None,
-            context: std::ptr::null_mut(),
-        };
-        let mut route = LtMlsPoseBuffer::default();
-        assert_eq!(
-            unsafe {
-                lt_mls_artifact_query_metric(
-                    &handle, start, goal, 0, 5000, &geometry, &mut route,
-                )
-            },
-            0
-        );
-        let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-        assert_eq!(poses.first().unwrap().point, start.point);
-        assert_eq!(poses.last().unwrap().point, goal.point);
-        assert!(poses.windows(2).all(|p| p[0].point.x != p[1].point.x
-            || p[0].point.y != p[1].point.y
-            || p[0].point.z == p[1].point.z));
-        let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-        assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
-        assert!(poses.windows(2).all(|w| {
-            checker.segment_allowed(w[0].point, w[1].point)
-                && checker.step_and_slope_allowed(w[0].point, w[1].point)
-        }));
-        unsafe { lt_mls_free_pose_buffer(&mut route) };
-    }
-}
-
-#[test]
-fn goal_z_aligns_to_reached_surface_standing_height() {
-    let occupied = (0..=20)
-        .flat_map(|x| (-4..=4).map(move |y| SurfaceCell::new(x, y, -1)))
-        .collect();
-    let state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 4,
-            ..SurfaceConfig::default()
-        },
-        GraphConfig::default(),
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.25,
-            y: 0.0,
-            z: 0.44,
-        },
-        ..LtMlsPose::default()
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 3.6,
-            y: 0.0,
-            z: 0.30,
-        },
-        ..LtMlsPose::default()
-    };
-    let geometry = LtMlsGeometry {
-        config: LtMlsMetricConfig {
-            resolution: 0.2,
-            robot_radius: 0.4,
-            body_offset: 0.25,
-            below: 0.25,
-            above: 0.35,
-            support_height: 0.45,
-            support_tolerance: 0.11,
-            max_step: 0.45,
-            ground_support: 1,
-            actual_start: 1,
-            start,
-            min: LtMlsPoint {
-                x: -1.0,
-                y: -2.0,
-                z: -1.0,
-            },
-            max: LtMlsPoint {
-                x: 5.0,
-                y: 2.0,
-                z: 2.0,
-            },
-            ..LtMlsMetricConfig::default()
-        },
-        regions: std::ptr::null(),
-        regions_len: 0,
-        preblocked: std::ptr::null(),
-        preblocked_len: 0,
-        cancel: None,
-        context: std::ptr::null_mut(),
-    };
-    let mut route = LtMlsPoseBuffer::default();
-    assert_eq!(
-        unsafe {
-            lt_mls_artifact_query_metric(&handle, start, goal, 4, 5000, &geometry, &mut route)
-        },
-        0
-    );
-    let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-    let last = poses.last().unwrap().point;
-    assert!((last.x - goal.point.x).abs() < 1e-6);
-    assert!((last.y - goal.point.y).abs() < 1e-6);
-    assert!(
-        (last.z - start.point.z).abs() < 1e-6,
-        "expected terminal z to align to standing height {}, got {}",
-        start.point.z,
-        last.z
-    );
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
-}
-
-#[test]
-fn standing_height() {
-    let mut occupied = Vec::new();
-    for x in 0..24 {
-        for y in -12..12 {
-            let top = ((y as f64 + 0.5) * 55_f64.to_radians().tan()).round() as i32;
-            for z in -20..top {
-                occupied.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    let state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 16,
-            ..SurfaceConfig::default()
-        },
-        GraphConfig {
-            max_link_cells: 9,
-            max_step_cells: 9,
-            horizontal_hop_cells: 2,
-            max_slope: 0.57735026,
-            ..GraphConfig::default()
-        },
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    for height in [0.535, 0.585] {
-        let start = LtMlsPose {
-            point: LtMlsPoint {
-                x: 0.225,
-                y: 0.025,
-                z: height,
-            },
-            yaw: 0.0,
-            has_yaw: 1,
-        };
-        let goal = LtMlsPose {
-            point: LtMlsPoint {
-                x: 0.975,
-                ..start.point
-            },
-            ..start
-        };
-        let geometry = LtMlsGeometry {
-            config: LtMlsMetricConfig {
-                resolution: 0.05,
-                robot_radius: 0.32,
-                body_offset: 0.23,
-                below: 0.05,
-                above: 0.35,
-                support_height: 0.435,
-                support_tolerance: 0.1,
-                ground_support: 1,
-                actual_start: 1,
-                start,
-                max_step: 0.45,
-                max_slope: 0.577350269,
-                min: LtMlsPoint {
-                    x: -1.0,
-                    y: -1.0,
-                    z: -2.0,
-                },
-                max: LtMlsPoint {
-                    x: 3.0,
-                    y: 1.0,
-                    z: 2.0,
-                },
-                ..LtMlsMetricConfig::default()
-            },
-            regions: std::ptr::null(),
-            regions_len: 0,
-            preblocked: std::ptr::null(),
-            preblocked_len: 0,
-            cancel: None,
-            context: std::ptr::null_mut(),
-        };
-        let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-        assert!(checker.stance_allowed(start.point));
-        assert!(checker.stance_allowed(goal.point));
-        let mut route = LtMlsPoseBuffer::default();
-        assert_eq!(
-            unsafe {
-                lt_mls_artifact_query_metric(
-                    &handle, start, goal, 24, 10000, &geometry, &mut route,
-                )
-            },
-            0
-        );
-        let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-        assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
-        assert!(poses.windows(2).all(|w| {
-            checker.segment_allowed(w[0].point, w[1].point)
-                && checker.step_and_slope_allowed(w[0].point, w[1].point)
-        }));
-        assert!(poses
-            .iter()
-            .all(|pose| (pose.point.z - height).abs() < 1e-6));
-        unsafe { lt_mls_free_pose_buffer(&mut route) };
-    }
-}
-
-#[test]
-fn surface_top_height() {
-    for resolution in [0.1, 0.2] {
-        for level in [-2, -1, 0, 7] {
-            let cells = vec![SurfaceCell::new(0, 0, level), SurfaceCell::new(1, 0, level)];
-            let mut state = PlannerState::from_graph(
-                cells.clone(),
-                Vec::new(),
-                SurfaceGraph::default(),
-                GraphConfig::default(),
-            );
-            state.set_geometry(cells, Vec::new(), SurfaceConfig::default());
-            let handle = LtMlsArtifactHandle { state, revision: 1 };
-            let top = (level + 1) as f64 * resolution;
-            let start = LtMlsPose {
-                point: LtMlsPoint {
-                    x: 0.5 * resolution,
-                    y: 0.5 * resolution,
-                    z: top + 0.435,
-                },
-                ..LtMlsPose::default()
-            };
-            let goal = LtMlsPose {
-                point: LtMlsPoint {
-                    x: 1.5 * resolution,
-                    ..start.point
-                },
-                ..LtMlsPose::default()
-            };
-            let geometry = LtMlsGeometry {
-                config: LtMlsMetricConfig {
-                    resolution,
-                    robot_radius: 0.32,
-                    body_offset: 0.23,
-                    below: 0.05,
-                    above: 0.35,
-                    support_height: 0.435,
-                    support_tolerance: 0.1,
-                    ground_support: 1,
-                    min: LtMlsPoint {
-                        x: -1.0,
-                        y: -1.0,
-                        z: top - 1.0,
-                    },
-                    max: LtMlsPoint {
-                        x: 2.0,
-                        y: 2.0,
-                        z: top + 2.0,
-                    },
-                    ..LtMlsMetricConfig::default()
-                },
-                regions: std::ptr::null(),
-                regions_len: 0,
-                preblocked: std::ptr::null(),
-                preblocked_len: 0,
-                cancel: None,
-                context: std::ptr::null_mut(),
-            };
-            let mut route = LtMlsPoseBuffer::default();
-            assert_eq!(
-                unsafe {
-                    lt_mls_artifact_query_metric(
-                        &handle, start, goal, 0, 100, &geometry, &mut route,
-                    )
-                },
-                0
-            );
-            let route_poses =
-                unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-            assert!(route_poses
-                .iter()
-                .all(|pose| (pose.point.z - top - 0.435).abs() < 1e-12));
-            unsafe { lt_mls_free_pose_buffer(&mut route) };
-            let mut height = f64::NAN;
-            assert_eq!(
-                unsafe {
-                    lt_mls_artifact_height(
-                        &handle,
-                        0,
-                        0,
-                        top - 0.25 * resolution,
-                        0.3 * resolution,
-                        resolution,
-                        &mut height,
-                    )
-                },
-                1
-            );
-            assert!((height - top).abs() < 1e-12);
-            assert_eq!(
-                unsafe {
-                    lt_mls_artifact_height(
-                        &handle,
-                        0,
-                        0,
-                        top - 0.5 * resolution,
-                        0.0,
-                        resolution,
-                        &mut height,
-                    )
-                },
-                1
-            );
-            assert!((height - top).abs() < 1e-12);
-            for (expected, tolerance, accepted) in [
-                (top - 1.25 * resolution, 0.3 * resolution, 1),
-                (top - 1.5 * resolution, 0.3 * resolution, 0),
-                (top + 0.25 * resolution, 0.3 * resolution, 1),
-                (top + 0.5 * resolution, 0.3 * resolution, 0),
-            ] {
-                assert_eq!(
-                    unsafe {
-                        lt_mls_artifact_height(
-                            &handle,
-                            0,
-                            0,
-                            expected,
-                            tolerance,
-                            resolution,
-                            &mut height,
-                        )
-                    },
-                    accepted
-                );
-                if accepted == 1 {
-                    assert!((height - top).abs() < 1e-12);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn metric_route_turns_at_vertex_without_pivot() {
-    let corners = [
-        SurfaceCell::new(-10, 0, 4),
-        SurfaceCell::new(0, 0, 4),
-        SurfaceCell::new(0, 10, 4),
-        SurfaceCell::new(-10, 10, 4),
-    ];
-    let mut cells = Vec::new();
-    let mut edges = Vec::new();
-    let mut corridor_pool = Vec::new();
-    for (a, b) in [(0, 1), (1, 2), (0, 3), (3, 2)] {
-        let from = corners[a];
-        let to = corners[b];
-        let corridor = (0..=10)
-            .map(|i| {
-                SurfaceCell::new(
-                    from.x + (to.x - from.x) * i / 10,
-                    from.y + (to.y - from.y) * i / 10,
-                    4,
-                )
-            })
-            .collect::<Vec<_>>();
-        cells.extend_from_slice(&corridor);
-        let corridor_offset = corridor_pool.len() as u32;
-        let corridor_len = corridor.len() as u32;
-        corridor_pool.extend_from_slice(&corridor);
-        edges.push(Edge {
-            a: a as u32,
-            b: b as u32,
-            cost: 10.0,
-            corridor_offset,
-            corridor_len,
-        });
-    }
-    let graph = SurfaceGraph {
-        nodes: corners
-            .iter()
-            .enumerate()
-            .map(|(i, &cell)| Node { id: i as u32, cell })
-            .collect(),
-        edges,
-        corridor_pool,
-    };
-    let mut state = PlannerState::from_graph(cells, Vec::new(), graph, GraphConfig::default());
-    let original_graph = state.artifact.graph.clone();
-    state.set_geometry(
-        vec![SurfaceCell::new(3, 3, 4)],
-        Vec::new(),
-        SurfaceConfig::default(),
-    );
-    assert_eq!(state.artifact.graph, original_graph);
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: -0.95,
-            y: 0.05,
-            z: 0.5,
-        },
-        ..LtMlsPose::default()
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.05,
-            y: 1.05,
-            z: 0.5,
-        },
-        ..LtMlsPose::default()
-    };
-    let geometry = LtMlsGeometry {
-        config: LtMlsMetricConfig {
-            resolution: 0.1,
-            robot_radius: 0.05,
-            body_offset: 0.4,
-            below: 0.05,
-            above: 0.35,
-            min: LtMlsPoint {
-                x: -2.0,
-                y: -2.0,
-                z: -2.0,
-            },
-            max: LtMlsPoint {
-                x: 4.0,
-                y: 4.0,
-                z: 4.0,
-            },
-            ..LtMlsMetricConfig::default()
-        },
-        regions: std::ptr::null(),
-        regions_len: 0,
-        preblocked: std::ptr::null(),
-        preblocked_len: 0,
-        cancel: None,
-        context: std::ptr::null_mut(),
-    };
-    let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-    let world = |c: SurfaceCell| LtMlsPose {
-        point: LtMlsPoint {
-            x: (c.x as f64 + 0.5) * 0.1,
-            y: (c.y as f64 + 0.5) * 0.1,
-            z: 0.5,
-        },
-        ..LtMlsPose::default()
-    };
-    let first = query::plan(
-        &handle.state,
-        corners[0],
-        corners[2],
-        0,
-        2000,
-        true,
-        |a, b, kind| {
-            if kind == 3 {
-                1
-            } else {
-                i32::from(
-                    checker.segment_allowed(world(a).point, world(b).point)
-                        && checker.step_and_slope_allowed(world(a).point, world(b).point),
-                )
-            }
-        },
-    )
-    .unwrap();
-    let first_poses = first.iter().copied().map(world).collect::<Vec<_>>();
-    // A pivot at corner 1 would hit the wall cell; the shorter corner
-    // route is kept because vertices are not in-place turns.
-    assert!(first_poses.iter().all(|p| checker.stance_allowed(p.point)));
-    let mut route = LtMlsPoseBuffer::default();
-    let status = unsafe {
-        lt_mls_artifact_query_metric(&handle, start, goal, 0, 2000, &geometry, &mut route)
-    };
-    assert_eq!(status, 0);
-    let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-    assert!(poses
-        .iter()
-        .any(|p| (p.point.x - 0.05).abs() < 1e-12 && (p.point.y - 0.05).abs() < 1e-12));
-    let checker = unsafe { metric_checker(&handle.state, &geometry) }.unwrap();
-    assert!(poses.iter().all(|p| checker.stance_allowed(p.point)));
-    assert!(poses.windows(2).all(|w| {
-        checker.segment_allowed(w[0].point, w[1].point)
-            && checker.step_and_slope_allowed(w[0].point, w[1].point)
-    }));
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
-    assert_eq!(
-        unsafe {
-            lt_mls_artifact_query_metric(&handle, start, goal, 0, 2, &geometry, &mut route)
-        },
-        2
-    );
-    assert_eq!(route.len, 0);
-}
-
-#[test]
 fn preserves_multiple_heights_in_one_column() {
     let occupied = [
         SurfaceCell::new(0, 0, 0),
@@ -825,17 +171,13 @@ fn column_queries_preserve_layers_after_update() {
         SurfaceCell::new(1, 0, 50),
     ];
     let inferred = vec![SurfaceCell::new(0, 0, 5)];
-    let mut handle = LtMlsArtifactHandle {
-        state: PlannerState::from_surface(observed.clone(), inferred, GraphConfig::default()),
-        revision: 1,
-    };
-    handle
-        .state
-        .set_geometry(observed, Vec::new(), SurfaceConfig::default());
+    let mut state = PlannerState::from_surface(observed.clone(), inferred, GraphConfig::default());
+    state.set_geometry(observed, Vec::new(), SurfaceConfig::default());
     for pass in 0..2 {
+        let index = route_check::Index::new(&state);
         for x in -1..=2 {
             for z in -1..=52 {
-                let surface = &handle.state.artifact.surface;
+                let surface = &state.artifact.surface;
                 let expected = surface
                     .observed
                     .iter()
@@ -843,20 +185,21 @@ fn column_queries_preserve_layers_after_update() {
                     .filter(|cell| cell.x == x && cell.y == 0 && cell.z <= z)
                     .map(|cell| cell.z)
                     .max();
-                let mut found = -999;
-                let status = unsafe { lt_mls_artifact_below(&handle, x, 0, z, &mut found) };
-                assert_eq!(status, i32::from(expected.is_some()));
-                if let Some(expected) = expected {
-                    assert_eq!(found, expected);
-                }
+                let found = index.surface_entries(x, 0).and_then(|entries| {
+                    let end = entries.partition_point(|&(sz, _)| sz <= z);
+                    end.checked_sub(1).map(|pos| entries[pos].0)
+                });
+                assert_eq!(found, expected);
             }
         }
         if pass == 0 {
-            handle.state.update_region(
-                RegionBounds::new(0, 0, 0, 0, 8, 14),
-                &[SurfaceCell::new(0, 0, 12)],
-                &[],
-            ).unwrap();
+            state
+                .update_region(
+                    RegionBounds::new(0, 0, 0, 0, 8, 14),
+                    &[SurfaceCell::new(0, 0, 12)],
+                    &[],
+                )
+                .unwrap();
         }
     }
 }
@@ -1047,92 +390,6 @@ fn geometry_blocked_corridor_uses_rust_detour() {
     assert!(route.contains(&SurfaceCell::new(1, 1, 0)));
     assert_eq!(route.first(), Some(&SurfaceCell::new(0, 0, 0)));
     assert_eq!(route.last(), Some(&SurfaceCell::new(2, 0, 0)));
-}
-
-#[test]
-fn zero_support_height_and_start_nogo_rejection() {
-    let cells: Vec<_> = (0..6).map(|x| SurfaceCell::new(x, 0, 0)).collect();
-    let state = PlannerState::from_graph(
-        cells.clone(),
-        Vec::new(),
-        build_graph(&cells, GraphConfig::default()),
-        GraphConfig::default(),
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.1,
-            y: 0.1,
-            z: 0.2,
-        },
-        ..LtMlsPose::default()
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.9,
-            y: 0.1,
-            z: 0.2,
-        },
-        ..LtMlsPose::default()
-    };
-    let mut geometry = LtMlsGeometry {
-        config: LtMlsMetricConfig {
-            resolution: 0.2,
-            robot_radius: 0.15,
-            below: 0.1,
-            above: 0.2,
-            support_height: 0.0,
-            ground_support: 1,
-            min: LtMlsPoint {
-                x: -1.0,
-                y: -1.0,
-                z: -1.0,
-            },
-            max: LtMlsPoint {
-                x: 2.0,
-                y: 2.0,
-                z: 2.0,
-            },
-            ..LtMlsMetricConfig::default()
-        },
-        regions: std::ptr::null(),
-        regions_len: 0,
-        preblocked: std::ptr::null(),
-        preblocked_len: 0,
-        cancel: None,
-        context: std::ptr::null_mut(),
-    };
-    let mut route = LtMlsPoseBuffer::default();
-    assert_eq!(
-        unsafe {
-            lt_mls_artifact_query_metric(&handle, start, goal, 2, 200, &geometry, &mut route)
-        },
-        0
-    );
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
-
-    let nogo = [LtMlsMetricRegion {
-        min: LtMlsPoint {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        },
-        max: LtMlsPoint {
-            x: 0.2,
-            y: 0.2,
-            z: 0.5,
-        },
-    }];
-    geometry.regions = nogo.as_ptr();
-    geometry.regions_len = nogo.len() as u64;
-    assert_eq!(
-        unsafe {
-            lt_mls_artifact_query_metric(&handle, start, goal, 4, 200, &geometry, &mut route)
-        },
-        4
-    );
-    assert_eq!(route.failure_stage, LT_MLS_QUERY_START_ATTACH);
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
 }
 
 #[test]
@@ -1544,34 +801,13 @@ fn surface_and_cached_graph_artifacts_reject_source_updates() {
     let surface = PlannerState::from_surface(observed.clone(), inferred.clone(), config);
     let restored =
         PlannerState::from_graph(observed, inferred, surface.artifact.graph.clone(), config);
-    for state in [surface, restored] {
+    for mut state in [surface, restored] {
         let before = state.artifact.clone();
-        let mut handle = LtMlsArtifactHandle { state, revision: 7 };
-        assert!(handle
-            .state
+        assert!(state
             .update_region(RegionBounds::new(0, 0, 0, 0, 0, 0), &[], &[])
             .is_err());
-        let free = LtMlsCell { x: 0, y: 0, z: 0 };
-        let mut report = LtMlsUpdateReport {
-            revision: 99,
-            ..LtMlsUpdateReport::default()
-        };
-        let status = unsafe {
-            lt_mls_artifact_update(
-                &mut handle,
-                LtMlsRegion::default(),
-                std::ptr::null(),
-                0,
-                &free,
-                1,
-                &mut report,
-            )
-        };
-        assert_eq!(status, -2);
-        assert_eq!(handle.state.artifact, before);
-        assert!(handle.state.incremental_graph.is_none());
-        assert_eq!(handle.revision, 7);
-        assert_eq!(report.revision, 99);
+        assert_eq!(state.artifact, before);
+        assert!(state.incremental_graph.is_none());
     }
 }
 
@@ -1719,505 +955,6 @@ fn restored_ids() {
             assert_eq!(node.id, id);
         }
     }
-}
-
-#[test]
-fn ffi_create_from_pcd_bounds_and_ground_query() {
-    let mut pcd = String::from(
-        "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
-    );
-    for ix in 0..10 {
-        for iy in 0..6 {
-            pcd.push_str(&format!(
-                "{:.2} {:.2} 0.05\n",
-                ix as f64 * 0.2 + 0.1,
-                iy as f64 * 0.2 + 0.1
-            ));
-        }
-    }
-    let path = std::env::temp_dir().join(format!(
-        "lingtu_mls_ffi_test_{}.pcd",
-        std::process::id()
-    ));
-    std::fs::write(&path, pcd.as_bytes()).unwrap();
-    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-    let surface_cfg = LtMlsConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 0.0,
-    };
-    let graph_cfg = LtMlsGraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 2,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 0,
-        wall_buffer_weight: 0.0,
-        step_penalty_weight: 0.0,
-        max_slope: 0.57735,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-    };
-    let mut handle: *mut LtMlsArtifactHandle = std::ptr::null_mut();
-    let status = unsafe {
-        lt_mls_artifact_create_from_pcd(
-            c_path.as_ptr(),
-            0.20,
-            &surface_cfg,
-            &graph_cfg,
-            7,
-            &mut handle,
-        )
-    };
-    let _ = std::fs::remove_file(&path);
-    assert_eq!(status, 0);
-    assert!(!handle.is_null());
-
-    let mut bounds = LtMlsMetricRegion::default();
-    assert_eq!(unsafe { lt_mls_artifact_bounds(handle, &mut bounds) }, 1);
-    assert!((bounds.min.x - 0.1).abs() < 1e-6);
-    assert!((bounds.max.x - 1.9).abs() < 1e-6);
-
-    let gcfg = LtMlsGroundConfig {
-        robot_radius: 0.15,
-        ..LtMlsGroundConfig::default()
-    };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.1,
-            y: 0.5,
-            z: 0.00,
-        },
-        yaw: 0.0,
-        has_yaw: 0,
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 1.9,
-            y: 0.5,
-            z: 0.00,
-        },
-        yaw: 1.5,
-        has_yaw: 1,
-    };
-    let mut out = LtMlsPoseBuffer::default();
-    let qstatus = unsafe {
-        lt_mls_artifact_query_ground(
-            handle,
-            start,
-            goal,
-            &gcfg,
-            std::ptr::null(),
-            0,
-            None,
-            std::ptr::null_mut(),
-            &mut out,
-        )
-    };
-    assert_eq!(qstatus, 0);
-    assert_eq!(out.len, 2);
-    let poses = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
-    assert!((poses[0].point.z - 0.00).abs() < 1e-6);
-    assert!((poses[1].point.z - 0.00).abs() < 1e-6);
-    assert_eq!(poses[1].has_yaw, 1);
-
-    // Dynamic blocked region forces a detour via the exact same FFI call.
-    let blocked = [LtMlsMetricRegion {
-        min: LtMlsPoint {
-            x: 0.8,
-            y: 0.3,
-            z: 0.0,
-        },
-        max: LtMlsPoint {
-            x: 1.2,
-            y: 0.7,
-            z: 1.0,
-        },
-    }];
-    let qstatus2 = unsafe {
-        lt_mls_artifact_query_ground(
-            handle,
-            start,
-            goal,
-            &gcfg,
-            blocked.as_ptr(),
-            blocked.len() as u64,
-            None,
-            std::ptr::null_mut(),
-            &mut out,
-        )
-    };
-    assert_eq!(qstatus2, 0);
-    assert!(out.len > 2);
-
-    unsafe {
-        lt_mls_free_pose_buffer(&mut out);
-        lt_mls_artifact_free(handle);
-    }
-}
-
-#[test]
-fn ffi_cache_save_load_and_column_grid_occupied_lookup() {
-    assert_eq!(lt_mls_abi_version(), LT_MLS_ABI_VERSION);
-    assert_eq!(LT_MLS_ABI_VERSION, 14);
-    let occupied = (0..8)
-        .flat_map(|x| (0..6).map(move |y| SurfaceCell::new(x, y, 0)))
-        .chain([SurfaceCell::new(3, 3, 5), SurfaceCell::new(3, 3, 10)])
-        .collect();
-    let state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 3,
-            ..SurfaceConfig::default()
-        },
-        GraphConfig {
-            node_spacing_cells: 2,
-            max_link_cells: 2,
-            wall_clearance_cells: 1,
-            ..GraphConfig::default()
-        },
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 9 };
-
-    // ColumnGrid lookup in lt_mls_artifact_occupied.
-    unsafe {
-        assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 5, 5), 1);
-        assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 4, 6), 1);
-        assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 6, 9), 0);
-        assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 9, 10), 1);
-        assert_eq!(lt_mls_artifact_occupied(&handle, 3, 3, 6, 4), 0);
-        assert_eq!(lt_mls_artifact_occupied(&handle, 99, 99, -10, 10), 0);
-    }
-
-    let cache_path = std::env::temp_dir().join(format!(
-        "lingtu_mls_ffi_cache_{}.bin",
-        std::process::id()
-    ));
-    let c_path = std::ffi::CString::new(cache_path.to_str().unwrap()).unwrap();
-    let map_id = std::ffi::CString::new("campus_f1").unwrap();
-    let frame_id = std::ffi::CString::new("map").unwrap();
-    let profile = [0.20_f64, 0.25, 0.45];
-    let meta = LtMlsCacheMeta {
-        map_id: map_id.as_ptr(),
-        content_epoch: 11,
-        frame_id: frame_id.as_ptr(),
-        source_file_size: 4096,
-        source_mtime_ns: 123456789,
-        profile: profile.as_ptr(),
-        profile_len: profile.len() as u64,
-    };
-    assert_eq!(
-        unsafe { lt_mls_artifact_save_file(&handle, c_path.as_ptr(), &meta) },
-        0
-    );
-
-    let mut loaded: *mut LtMlsArtifactHandle = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { lt_mls_artifact_load_file(c_path.as_ptr(), &meta, &mut loaded) },
-        0
-    );
-    assert!(!loaded.is_null());
-    unsafe {
-        assert_eq!(lt_mls_artifact_occupied(loaded, 3, 3, 5, 5), 1);
-        assert_eq!(lt_mls_artifact_occupied(loaded, 3, 3, 6, 9), 0);
-        lt_mls_artifact_free(loaded);
-    }
-
-    // Mismatch returns 1 and leaves out null.
-    let mut wrong_meta = meta;
-    wrong_meta.content_epoch = 12;
-    loaded = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { lt_mls_artifact_load_file(c_path.as_ptr(), &wrong_meta, &mut loaded) },
-        1
-    );
-    assert!(loaded.is_null());
-
-    let _ = std::fs::remove_file(&cache_path);
-}
-
-#[test]
-fn metric_query_accepts_exact_f64_min_bound_at_point_nine() {
-    let occupied: Vec<_> = (9..=20)
-        .flat_map(|x| (-2..=2).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect();
-    let state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 5,
-            ..SurfaceConfig::default()
-        },
-        GraphConfig::default(),
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-    let start = LtMlsPose {
-        point: LtMlsPoint {
-            x: 0.90,
-            y: 0.05,
-            z: 0.45,
-        },
-        ..LtMlsPose::default()
-    };
-    let goal = LtMlsPose {
-        point: LtMlsPoint {
-            x: 1.90,
-            y: 0.05,
-            z: 0.45,
-        },
-        ..LtMlsPose::default()
-    };
-    let geometry = LtMlsGeometry {
-        config: LtMlsMetricConfig {
-            resolution: 0.10,
-            robot_radius: 0.05,
-            below: 0.05,
-            above: 0.30,
-            support_height: 0.35,
-            support_tolerance: 0.05,
-            max_step: 0.30,
-            ground_support: 1,
-            actual_start: 1,
-            start,
-            min: LtMlsPoint {
-                x: 0.90,
-                y: -0.20,
-                z: 0.0,
-            },
-            max: LtMlsPoint {
-                x: 2.10,
-                y: 0.30,
-                z: 2.0,
-            },
-            ..LtMlsMetricConfig::default()
-        },
-        regions: std::ptr::null(),
-        regions_len: 0,
-        preblocked: std::ptr::null(),
-        preblocked_len: 0,
-        cancel: None,
-        context: std::ptr::null_mut(),
-    };
-    let mut route = LtMlsPoseBuffer::default();
-    let status = unsafe {
-        lt_mls_artifact_query_metric(&handle, start, goal, 0, 5000, &geometry, &mut route)
-    };
-    assert_eq!(status, 0);
-    let poses = unsafe { std::slice::from_raw_parts(route.ptr, route.len as usize) };
-    assert_eq!(poses.first().unwrap().point.x, 0.90);
-    assert_eq!(poses.last().unwrap().point.x, 1.90);
-    unsafe { lt_mls_free_pose_buffer(&mut route) };
-}
-
-#[test]
-fn ffi_project_slice_matches_cell_by_cell_and_o1_geometry_queries() {
-    let mut occupied = Vec::new();
-    for x in -8..=8 {
-        for y in -6..=6 {
-            // Leave a 1-cell hole at (0, 0) on lower floor (repaired by closing)
-            // and a large unsupported hole in (-6..=-4, -4..=-2).
-            let big_hole = (-6..=-4).contains(&x) && (-4..=-2).contains(&y);
-            let small_hole = x == 0 && y == 0;
-            if !big_hole && !small_hole {
-                occupied.push(SurfaceCell::new(x, y, -1));
-            }
-            occupied.push(SurfaceCell::new(x, y, 10));
-        }
-    }
-    // Wall at x = 4, y = -2..=2, z = 0..=2 and overhead block at (-2, 2, 1).
-    for y in -2..=2 {
-        for z in 0..=2 {
-            occupied.push(SurfaceCell::new(4, y, z));
-        }
-    }
-    occupied.push(SurfaceCell::new(-2, 2, 1));
-
-    let state = PlannerState::new(
-        occupied.clone(),
-        Vec::new(),
-        SurfaceConfig {
-            clearance_cells: 3,
-            closing_passes: 1,
-            closing_radius_cells: 1.0,
-        },
-        GraphConfig::default(),
-    );
-    let handle = LtMlsArtifactHandle { state, revision: 1 };
-
-    // Verify O(1) below, occupied_below, region_occupied, and height against brute force.
-    for x in -8..=8 {
-        for y in -6..=6 {
-            let mut got_occ_below = 0i32;
-            let st = unsafe { lt_mls_artifact_occupied_below(&handle, x, y, 5, &mut got_occ_below) };
-            let exp_occ_below = occupied
-                .iter()
-                .filter(|c| c.x == x && c.y == y && c.z < 5)
-                .map(|c| c.z)
-                .max();
-            assert_eq!(st, i32::from(exp_occ_below.is_some()));
-            if let Some(v) = exp_occ_below {
-                assert_eq!(got_occ_below, v);
-            }
-        }
-    }
-    unsafe {
-        assert_eq!(
-            lt_mls_artifact_region_occupied(
-                &handle,
-                LtMlsRegion {
-                    min_x: 4,
-                    max_x: 4,
-                    min_y: 0,
-                    max_y: 0,
-                    min_z: 1,
-                    max_z: 2
-                }
-            ),
-            1
-        );
-        assert_eq!(
-            lt_mls_artifact_region_occupied(
-                &handle,
-                LtMlsRegion {
-                    min_x: -6,
-                    max_x: -5,
-                    min_y: -4,
-                    max_y: -3,
-                    min_z: -1,
-                    max_z: 5
-                }
-            ),
-            0
-        );
-    }
-
-    let res = 0.20_f64;
-    let rows = 13i32;
-    let cols = 17i32;
-    for &(ground_support, body_collision, ref_z_cell, low_z, high_z) in &[
-        (1u8, 1u8, 0i32, 0i32, 2i32),
-        (1u8, 0u8, 0i32, 0i32, 2i32),
-        (0u8, 1u8, 0i32, 1i32, 2i32), // ref_z_cell outside [low_z, high_z]
-        (0u8, 0u8, 1i32, 0i32, 2i32),
-    ] {
-        let cfg = LtMlsSliceConfig {
-            min_x: -8,
-            min_y: -6,
-            ref_z_cell,
-            low_z,
-            high_z,
-            rows,
-            cols,
-            resolution: res,
-            robot_radius: 0.25,
-            expected_ground: 0.0,
-            support_tolerance: 0.20,
-            ground_support,
-            body_collision,
-        };
-        let mut batched = vec![99u8; (rows * cols) as usize];
-        let status = unsafe {
-            lt_mls_artifact_project_slice(
-                &handle,
-                &cfg,
-                None,
-                std::ptr::null_mut(),
-                batched.as_mut_ptr(),
-                batched.len() as u64,
-            )
-        };
-        assert_eq!(status, 0);
-
-        // Reference cell-by-cell projection via lt_mls_artifact_occupied + lt_mls_artifact_height.
-        let radius_cells = ((cfg.robot_radius / res - 1e-9).ceil() as i32).max(0);
-        let radius_sq = cfg.robot_radius * cfg.robot_radius;
-        let mut expected = vec![0u8; (rows * cols) as usize];
-        for row in 0..rows {
-            for col in 0..cols {
-                let x = cfg.min_x + col;
-                let y = cfg.min_y + row;
-                let mut h = 0.0;
-                let supported = ground_support == 0
-                    || unsafe {
-                        lt_mls_artifact_height(
-                            &handle,
-                            x,
-                            y,
-                            cfg.expected_ground,
-                            cfg.support_tolerance,
-                            res,
-                            &mut h,
-                        )
-                    } == 1;
-                let mut blocked =
-                    unsafe { lt_mls_artifact_occupied(&handle, x, y, ref_z_cell, ref_z_cell) }
-                        != 0;
-                if !blocked && body_collision != 0 {
-                    'outer: for dx in -radius_cells..=radius_cells {
-                        for dy in -radius_cells..=radius_cells {
-                            if (dx as f64 * res).powi(2) + (dy as f64 * res).powi(2)
-                                > radius_sq + 1e-9
-                            {
-                                continue;
-                            }
-                            for gz in low_z..=high_z {
-                                if unsafe {
-                                    lt_mls_artifact_occupied(&handle, x + dx, y + dy, gz, gz)
-                                } != 0
-                                {
-                                    blocked = true;
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                }
-                expected[(row * cols + col) as usize] = if !blocked && supported {
-                    1
-                } else if blocked {
-                    2
-                } else {
-                    0
-                };
-            }
-        }
-        assert_eq!(
-            batched, expected,
-            "slice parity mismatch gs={ground_support} bc={body_collision} ref={ref_z_cell}"
-        );
-    }
-
-    // Cancellation returns 3 cleanly.
-    unsafe extern "C" fn always_cancel(_: *mut std::ffi::c_void) -> i32 {
-        1
-    }
-    let cfg = LtMlsSliceConfig {
-        min_x: -8,
-        min_y: -6,
-        ref_z_cell: 0,
-        low_z: 0,
-        high_z: 2,
-        rows,
-        cols,
-        resolution: res,
-        robot_radius: 0.25,
-        expected_ground: 0.0,
-        support_tolerance: 0.20,
-        ground_support: 1,
-        body_collision: 1,
-    };
-    let mut buf = vec![0u8; (rows * cols) as usize];
-    let cancelled = unsafe {
-        lt_mls_artifact_project_slice(
-            &handle,
-            &cfg,
-            Some(always_cancel),
-            std::ptr::null_mut(),
-            buf.as_mut_ptr(),
-            buf.len() as u64,
-        )
-    };
-    assert_eq!(cancelled, 3);
 }
 
 // Clearing confirmed static door obstacles with live floor support unlocks a
@@ -3302,6 +2039,216 @@ fn wall_patch_matches_full_rebuild() {
                     assert!(
                         (g - e).abs() < 1e-4,
                         "wall distance mismatch after removal at {c:?}: patched={g}, full={e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Verifies overlapping XY updates on two separate floors keep 1F dirty/overlay wall distances exact.
+#[test]
+fn wall_patch_multistory_xy_overlap() {
+    let mut occupied = Vec::new();
+    for x in 0..80 {
+        for y in 0..80 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+            occupied.push(SurfaceCell::new(x, y, 15));
+        }
+    }
+    // Initial 2x2 pillar on 1F plus a permanent wall nearby so wall distances are finite.
+    for x in 40..=41 {
+        for y in 40..=41 {
+            for z in 1..=3 {
+                occupied.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    for y in 36..=45 {
+        for z in 1..=3 {
+            occupied.push(SurfaceCell::new(43, y, z));
+        }
+    }
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        ..SurfaceConfig::default()
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 2,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        max_slope: 0.7,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+        ..GraphConfig::default()
+    };
+    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.31,
+        body_height: 0.60,
+        ..LtMlsGroundConfig::default()
+    };
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("initial 1F route");
+
+    // 1) Clear the 1F pillar (adds new 1F floor cells into overlay and marks 1F dirty).
+    let reg_1f = RegionBounds::new(40, 41, 40, 41, 0, 3);
+    let floor_1f = vec![
+        SurfaceCell::new(40, 40, 0),
+        SurfaceCell::new(40, 41, 0),
+        SurfaceCell::new(41, 40, 0),
+        SurfaceCell::new(41, 41, 0),
+    ];
+    state.update_region(reg_1f, &floor_1f, &[]).expect("clear 1F pillar");
+
+    // 2) Add a wider obstacle directly above on 2F whose XY graph_window encloses 1F's wall_pad.
+    let reg_2f = RegionBounds::new(38, 43, 38, 43, 15, 18);
+    let mut block_2f = Vec::new();
+    for x in 38..=43 {
+        for y in 38..=43 {
+            for z in 15..=18 {
+                block_2f.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    state.update_region(reg_2f, &block_2f, &[]).expect("add 2F block");
+
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("post-update 1F route");
+    let qs_patched = state.query_surface.get().expect("patched query surface");
+    assert!(!qs_patched.has_materialized_adjacency());
+    let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
+    let qs_full = full.query_surface.get().expect("full query surface");
+    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
+    for z in [0, 15] {
+        for x in 30..=52 {
+            for y in 30..=52 {
+                let c = SurfaceCell::new(x, y, z);
+                let got = qs_patched.wall_dist(c);
+                let exp = qs_full.wall_dist(c);
+                assert_eq!(got.is_some(), exp.is_some(), "presence mismatch at {c:?}");
+                if let (Some(g), Some(e)) = (got, exp) {
+                    if e <= band + 1e-3 || g <= band + 1e-3 || !g.is_finite() {
+                        assert!(
+                            (g - e).abs() < 1e-4,
+                            "wall distance mismatch at {c:?}: patched={g}, full={e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Verifies clearing an obstacle on a staircase updates adjacent lower/upper treads identically to a full rebuild.
+#[test]
+fn wall_patch_stairs_clear_parity() {
+    let mut occupied = Vec::new();
+    // Large flat surrounding deck so incremental patch stays well below the 50% full-rebuild cutoff.
+    for x in 0..80 {
+        for y in 0..80 {
+            if !(20..=35).contains(&x) || !(35..=44).contains(&y) {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+    }
+    // 16-step staircase rising +1 cell Z per +1 cell X across x=20..=35, y=35..=44.
+    for x in 20..=35 {
+        let z = x - 20;
+        for y in 35..=44 {
+            occupied.push(SurfaceCell::new(x, y, z));
+        }
+    }
+    // Initial obstacle sitting across mid-stair tread x=28 (z=8, obstacle voxels z=9..=11).
+    for y in 38..=41 {
+        for z in 9..=11 {
+            occupied.push(SurfaceCell::new(28, y, z));
+        }
+    }
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        ..SurfaceConfig::default()
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 2,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        max_slope: 1.1,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+        ..GraphConfig::default()
+    };
+    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.31,
+        body_height: 0.60,
+        max_slope: 1.1,
+        max_step: 0.40,
+        ..LtMlsGroundConfig::default()
+    };
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("initial query");
+
+    // Clear obstacle voxels above tread x=28 (z=8).
+    let clear_reg = RegionBounds::new(28, 28, 38, 41, 8, 11);
+    let tread_only: Vec<SurfaceCell> = (38..=41).map(|y| SurfaceCell::new(28, y, 8)).collect();
+    state
+        .update_region(clear_reg, &tread_only, &[])
+        .expect("clear stair obstacle");
+
+    let _ = state
+        .query_ground(
+            pt_pose(2.0, 2.0, 0.20),
+            pt_pose(14.0, 14.0, 0.20),
+            qcfg,
+            &[],
+            || false,
+        )
+        .expect("post-clear query");
+    let qs_patched = state.query_surface.get().expect("patched surface");
+    assert!(!qs_patched.has_materialized_adjacency());
+    let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
+    let qs_full = full.query_surface.get().expect("full surface");
+    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
+    for x in 20..=35 {
+        let z = x - 20;
+        for y in 35..=44 {
+            let c = SurfaceCell::new(x, y, z);
+            let got = qs_patched.wall_dist(c);
+            let exp = qs_full.wall_dist(c);
+            assert_eq!(got.is_some(), exp.is_some(), "presence mismatch at {c:?}");
+            if let (Some(g), Some(e)) = (got, exp) {
+                if e <= band + 1e-3 || g <= band + 1e-3 || !g.is_finite() {
+                    assert!(
+                        (g - e).abs() < 1e-4,
+                        "stair wall distance mismatch at {c:?}: patched={g}, full={e}"
                     );
                 }
             }

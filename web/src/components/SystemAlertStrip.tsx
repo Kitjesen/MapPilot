@@ -3,10 +3,12 @@ import { X } from 'lucide-react'
 import { text, type Locale } from '../i18n'
 import type { NavigationStatusResponse, SSEState } from '../types'
 import { deriveSystemAlerts, pruneDismissedAlerts, type SystemAlert } from '../services/systemAlerts.ts'
+import type { ModeSnapshot } from '../services/modeControl.ts'
 import styles from './SystemAlertStrip.module.css'
 
 export interface SystemAlertStripProps {
   sseState: SSEState
+  modeSnapshot?: ModeSnapshot | null
   liveNavigation: NavigationStatusResponse | null
   localNowS: number
   locale: Locale
@@ -14,11 +16,14 @@ export interface SystemAlertStripProps {
   hidden?: boolean
   canResetEstop: boolean
   onResetEstop: () => void
+  canRelocalize?: boolean
+  onRelocalize?: () => void
   onAlertsActivated?: (alerts: SystemAlert[]) => void
 }
 
 export const SystemAlertStrip = memo(function SystemAlertStrip({
   sseState,
+  modeSnapshot,
   liveNavigation,
   localNowS,
   locale,
@@ -26,13 +31,15 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
   hidden = false,
   canResetEstop,
   onResetEstop,
+  canRelocalize = false,
+  onRelocalize,
   onAlertsActivated,
 }: SystemAlertStripProps) {
   const [dismissed, setDismissed] = useState<Record<string, true>>({})
   const seenAlertIdsRef = useRef<Set<string>>(new Set())
   const alerts = useMemo(
-    () => deriveSystemAlerts(sseState, liveNavigation, localNowS, locale),
-    [sseState, liveNavigation, localNowS, locale],
+    () => deriveSystemAlerts(sseState, liveNavigation, localNowS, locale, modeSnapshot),
+    [sseState, liveNavigation, localNowS, locale, modeSnapshot],
   )
   const activeAlertKey = alerts.map(alert => alert.id).join('\0')
   const [prevAlertKey, setPrevAlertKey] = useState(activeAlertKey)
@@ -61,9 +68,22 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
         <div key={alert.id} className={styles.item} data-severity={alert.severity}>
           <span className={styles.dot} aria-hidden="true" />
           <span className={styles.label}>{alert.label}</span>
+          {typeof alert.progress === 'number' && Number.isFinite(alert.progress) && (
+            <span className={styles.progressTrack} aria-hidden="true">
+              <span
+                className={styles.progressFill}
+                style={{ width: `${Math.max(2, Math.min(100, Math.round(alert.progress * 100)))}%` }}
+              />
+            </span>
+          )}
           {alert.action === 'reset_estop' && !observe && canResetEstop && (
             <button type="button" className={styles.actionBtn} onClick={onResetEstop}>
               {text(locale, 'Release', '解除急停')}
+            </button>
+          )}
+          {alert.action === 'relocalize' && !observe && canRelocalize && onRelocalize && (
+            <button type="button" className={styles.actionBtn} onClick={onRelocalize}>
+              {text(locale, 'Relocalize', '自动重定位')}
             </button>
           )}
           {alert.dismissible && (

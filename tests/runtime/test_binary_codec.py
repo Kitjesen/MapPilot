@@ -11,7 +11,6 @@ from runtime.utils.binary_codec import (
     FLAG_HAS_COLOR,
     HEADER_SIZE,
     MAGIC,
-    decode_pointcloud,
     decode_pointcloud_frame,
     encode_pointcloud,
 )
@@ -34,11 +33,11 @@ def test_header_layout_is_stable():
 def test_round_trip_within_quantization_error():
     pts = _rand_cloud(2_000)
     buf = encode_pointcloud(pts, scale=0.005)
-    decoded, colors = decode_pointcloud(buf)
-    assert colors is None
-    assert decoded.shape == pts.shape
+    frame = decode_pointcloud_frame(buf)
+    assert frame.colors is None
+    assert frame.points.shape == pts.shape
     # 5 mm scale → max error half a step plus float epsilon.
-    assert np.max(np.abs(decoded - pts)) < 0.005
+    assert np.max(np.abs(frame.points - pts)) < 0.005
 
 
 def test_color_channel_round_trips():
@@ -46,17 +45,17 @@ def test_color_channel_round_trips():
     rgb = np.tile(np.arange(64, dtype=np.uint8)[:, None], (1, 3))
     buf = encode_pointcloud(pts, colors=rgb)
     assert buf[5] & FLAG_HAS_COLOR
-    decoded, colors = decode_pointcloud(buf)
-    assert colors is not None
-    np.testing.assert_array_equal(colors, rgb)
-    assert np.max(np.abs(decoded - pts)) < 0.005
+    frame = decode_pointcloud_frame(buf)
+    assert frame.colors is not None
+    np.testing.assert_array_equal(frame.colors, rgb)
+    assert np.max(np.abs(frame.points - pts)) < 0.005
 
 
 def test_empty_cloud_yields_header_only():
     buf = encode_pointcloud(np.empty((0, 3), dtype=np.float32))
     assert len(buf) == HEADER_SIZE
-    decoded, _ = decode_pointcloud(buf)
-    assert decoded.shape == (0, 3)
+    frame = decode_pointcloud_frame(buf)
+    assert frame.points.shape == (0, 3)
 
 
 def test_v2_cloud_frame_preserves_viewer_frame_and_epoch_metadata():
@@ -85,7 +84,7 @@ def test_v2_cloud_frame_preserves_viewer_frame_and_epoch_metadata():
 def test_long_outdoor_extent_does_not_saturate_int16_coordinates():
     pts = np.asarray([[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]], dtype=np.float32)
 
-    decoded, _ = decode_pointcloud(encode_pointcloud(pts, scale=0.005))
+    decoded = decode_pointcloud_frame(encode_pointcloud(pts, scale=0.005)).points
 
     assert np.max(np.abs(decoded - pts)) < 0.005
 
@@ -93,7 +92,7 @@ def test_long_outdoor_extent_does_not_saturate_int16_coordinates():
 def test_very_large_extent_adapts_wire_scale_instead_of_clipping():
     pts = np.asarray([[-500.0, 0.0, 0.0], [500.0, 0.0, 0.0]], dtype=np.float32)
 
-    decoded, _ = decode_pointcloud(encode_pointcloud(pts, scale=0.005))
+    decoded = decode_pointcloud_frame(encode_pointcloud(pts, scale=0.005)).points
 
     assert np.max(np.abs(decoded - pts)) < 0.02
 
@@ -110,7 +109,7 @@ def test_binary_is_dramatically_smaller_than_json():
 
 def test_bad_magic_raises():
     with pytest.raises(ValueError):
-        decode_pointcloud(b"XXXX" + b"\x00" * (HEADER_SIZE - 4))
+        decode_pointcloud_frame(b"XXXX" + b"\x00" * (HEADER_SIZE - 4))
 
 
 # V2 encoding falls back to pure-Python NumPy when a loaded native library lacks the v2 symbol.

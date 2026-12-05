@@ -54,11 +54,19 @@ def test_omitted_height_uses_fresh_map_pose_not_zero(agent):
     assert agent.goals[0].z == 1.3
 
 
-@pytest.mark.parametrize("pose", [None, PoseStamped(Pose(Vector3(0, 0, 1.3)), frame_id="odom"),
-                                  PoseStamped(Pose(Vector3(0, 0, 1.3)), frame_id="map", ts=1.0)])
+@pytest.mark.parametrize("pose", [None, PoseStamped(Pose(Vector3(0, 0, 1.3)), frame_id="odom")])
 def test_unknown_map_height_does_not_send_an_invented_floor(agent, pose):
     if pose is not None:
         agent.module.robot_pose._deliver(pose)
+    assert "map pose" in asyncio.run(agent.module._tool_navigate_to(1.0, 2.0)).lower()
+    assert agent.goals == []
+
+
+# A map pose that stopped arriving is stale by monotonic receipt age, whatever its sensor stamp.
+def test_stale_map_pose_does_not_send_floor(agent, monkeypatch):
+    agent.module.robot_pose._deliver(PoseStamped(Pose(Vector3(0, 0, 1.3)), frame_id="map", ts=1.0))
+    rx = agent.module._pose_rx_mono
+    monkeypatch.setattr("decision.modules.agent_planner.time.monotonic", lambda: rx + 2.0)
     assert "map pose" in asyncio.run(agent.module._tool_navigate_to(1.0, 2.0)).lower()
     assert agent.goals == []
 

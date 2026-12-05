@@ -3,8 +3,9 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerE
 import { Calendar, ChevronDown, ChevronUp, Globe2, GripVertical, Map, Navigation, Settings, Square, X } from 'lucide-react'
 import type { SSEState, Tab, ToastKind } from '../types'
 import type { ConversationOptions } from '../services/agentConversation.ts'
+import { controlOwnerBadge, resolveControlState, type ModeSnapshot } from '../services/modeControl.ts'
 import { isObservationMode } from '../services/observationMode.ts'
-import { mapLocalizationLabel, mapLocalizationState, shortMapLabel } from '../services/mapLabel.ts'
+import { formatRelocalizationShortLabel, mapLocalizationLabel, mapLocalizationState, readRelocalizationProgress, shortMapLabel } from '../services/mapLabel.ts'
 import { LingTuMark } from './LingTuMark'
 import { loadLayouts, saveLayouts } from './floatingWidgetLayout'
 import type { ResolvedTheme, Theme } from './useTheme'
@@ -19,6 +20,7 @@ const INITIAL_DOCK_WIDTH = 380
 
 interface TopbarProps {
   sseState: SSEState
+  modeSnapshot?: ModeSnapshot | null
   standby?: boolean
   localNowS: number
   activeTab: Tab
@@ -79,13 +81,22 @@ export function Topbar(props: TopbarProps) {
   const activeMap = sseState.session?.active_map?.trim() || null
   const mapLabel = shortMapLabel(activeMap) ?? text(locale, 'No active map', '未激活地图')
   const localizationState = mapLocalizationState(sseState, props.localNowS)
-  const localizationLabel = mapLocalizationLabel(localizationState, locale)
+  const relocProgress = readRelocalizationProgress(sseState, props.localNowS)
+  const relocalizing = localizationState === 'relocalizing' || Boolean(relocProgress?.active)
+  const localizationLabel = relocalizing
+    ? formatRelocalizationShortLabel(relocProgress, locale)
+    : mapLocalizationLabel(localizationState, locale)
   const compactTitle = observe
     ? text(locale, 'Observation', '只读监控')
     : activeMap
       ? mapLabel
       : localizationLabel
-  const compactContext = [compactTitle, activeMap ? localizationLabel : null].filter(Boolean).join(', ')
+  const controlState = sseState.connected ? resolveControlState(sseState, props.modeSnapshot) : null
+  const controlBadge = controlOwnerBadge(
+    sseState.safetyState?.estop ? 'estop' : controlState?.owner,
+    locale,
+  )
+  const compactContext = [compactTitle, activeMap ? localizationLabel : null, controlBadge?.label ?? null].filter(Boolean).join(', ')
   const connectionLabel = standby ? text(locale, 'Standby', '待机')
     : sseState.connected ? text(locale, 'Connected', '已连接')
       : text(locale, 'Disconnected', '未连接')
@@ -249,9 +260,12 @@ export function Topbar(props: TopbarProps) {
           <LingTuMark className={styles.compactMark} size={24} />
           <span className={styles.compactIdentity}>
             <span className={styles.compactTitleRow} aria-hidden="true">
-              <span className={styles.compactLocDot} data-state={sseState.connected ? localizationState : 'offline'} />
+              <span className={styles.compactLocDot} data-state={sseState.connected ? (relocalizing ? 'relocalizing' : localizationState) : 'offline'} />
               <span className={styles.compactMapName}>{compactTitle}</span>
               {!observe && activeMap && <span className={styles.compactLocMeta}>{localizationLabel}</span>}
+              {controlBadge && (
+                <span className={styles.controlBadge} data-owner={controlBadge.owner}>{controlBadge.label}</span>
+              )}
             </span>
             {connectionNotice && <span id="operator-connection-notice" className={styles.compactConnection} role="status">{connectionNotice}</span>}
           </span>
@@ -317,7 +331,11 @@ export function Topbar(props: TopbarProps) {
             {observe ? <a className={styles.pageButton} href="/" title={text(locale, 'Navigate', '进入导航')}>
               <Navigation size={16} />{text(locale, 'Navigate', '进入导航')}
             </a> : null}
-            {sseState.safetyState?.estop && <span className={styles.estop}>{text(locale, 'E-stop active', '急停中')}</span>}
+            {controlBadge && (
+              <span className={styles.controlBadge} data-owner={controlBadge.owner} role="status">
+                {controlBadge.label}
+              </span>
+            )}
             <button className={styles.iconButton} aria-label={text(locale, 'Settings', '设置')}
               aria-expanded={settingsOpen} onClick={() => {
                 if (settingsOpen) closeSettings()
@@ -346,7 +364,7 @@ export function Topbar(props: TopbarProps) {
       {!observe && createPortal(<button className={styles.emergencyStop} onClick={props.onStop}
         aria-label={text(locale, 'Emergency stop', '紧急停止机器人')}
         title={text(locale, 'Emergency stop', '紧急停止机器人')}>
-        <Square size={16} fill="currentColor" aria-hidden="true" />{text(locale, 'Stop', '停止')}
+        <Square size={16} fill="currentColor" aria-hidden="true" />{text(locale, 'E-Stop', '急停')}
       </button>, document.body)}
     </>
   )

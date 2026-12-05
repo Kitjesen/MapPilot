@@ -1,13 +1,11 @@
-"""Tests for active service and reconstruction Module conversions.
+"""Tests for active service Module conversions.
 
 Covers port declarations for the remaining Host service modules.
 """
 
 from drivers.real.camera import dds_module as camera_module
 from nav.services.goals import GoalService
-from perception.reconstruction.reconstruction_module import ReconstructionModule
-from runtime.msgs.semantic import SceneGraph
-from runtime.msgs.sensor import CameraIntrinsics, Image
+from runtime.msgs.sensor import CameraIntrinsics
 
 # ============================================================================
 # Port declaration tests
@@ -25,20 +23,6 @@ class TestPortDeclarations:
         assert set(m.ports_out) == {"goal_status", "task_status"}
         assert m.ports_out["goal_status"].msg_type is dict
         assert m.layer == 6
-
-    def test_reconstruction_ports(self):
-        m = ReconstructionModule()
-        assert "color_image" in m.ports_in
-        assert "depth_image" in m.ports_in
-        assert "camera_info" in m.ports_in
-        assert "scene_graph" in m.ports_in
-        assert "odometry" in m.ports_in
-        assert "semantic_cloud" in m.ports_out
-        assert "reconstruction_stats" in m.ports_out
-        assert m.ports_in["color_image"].msg_type is Image
-        assert m.ports_in["scene_graph"].msg_type is SceneGraph
-        assert m.ports_in["camera_info"].msg_type is CameraIntrinsics
-        assert m.layer == 3
 
 
 def test_camera_reader_starts_after_consumers_can_subscribe(monkeypatch, tmp_path):

@@ -1,4 +1,4 @@
-//! C ABI surface matching `include/lingtu_zenoh_bus.h`.
+//! C ABI surface (`cdylib`) consumed by Python `src/transport/zenoh_client.py`.
 
 use std::borrow::Cow;
 use std::cell::RefCell;

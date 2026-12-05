@@ -2,120 +2,6 @@ use super::*;
 use std::time::Instant;
 
 #[test]
-fn abi_probes_and_null_guards() {
-    assert_eq!(lt_slam_core_abi_version(), 6);
-    assert_eq!(lt_slam_raw_timed_point_size(), 32);
-    assert_eq!(lt_slam_point_size(), 32);
-    assert_eq!(lt_slam_extrinsic_size(), 96);
-    assert_eq!(lt_slam_imu_pose_size(), 136);
-    assert_eq!(lt_slam_end_state_size(), 56);
-    assert_eq!(lt_slam_deskew_config_size(), 24);
-    assert_eq!(lt_slam_scale_voxel_config_size(), 88);
-    assert_eq!(lt_slam_scale_voxel_stats_size(), 56);
-    assert_eq!(lt_slam_adaptive_voxel_config_size(), 32);
-    assert_eq!(lt_slam_plane_fit_size(), 80);
-    assert_eq!(lt_slam_probability_plane_size(), 352);
-    assert_eq!(lt_slam_icp_eval_result_size(), 40);
-    assert_eq!(lt_slam_icp_planar_config_size(), 40);
-    assert_eq!(lt_slam_icp_planar_result_size(), 96);
-    assert_eq!(lt_slam_icp_seed_config_size(), 72);
-    assert_eq!(lt_slam_icp_seed_result_size(), 120);
-    assert_eq!(lt_slam_ikd_box_size(), 24);
-    assert_eq!(lt_slam_ikdtree_config_size(), 12);
-    assert_eq!(lt_slam_ikdtree_stats_size(), 40);
-    assert_eq!(lt_slam_eskf_state_size(), 3720);
-    assert_eq!(lt_slam_eskf_noise_size(), 48);
-    assert_eq!(lt_slam_ikdmap_config_size(), 64);
-    assert_eq!(lt_slam_ikdmap_add_result_size(), 40);
-    assert_eq!(lt_slam_hybrid_map_point_size(), 96);
-    assert_eq!(lt_slam_hybrid_point_bucket_span_size(), 64);
-    assert_eq!(lt_slam_hybrid_point_match_size(), 128);
-    assert_eq!(lt_slam_plane_batch_counts_size(), 48);
-    assert_eq!(lt_slam_localizability_result_size(), 432);
-    assert_eq!(lt_slam_match_params_size(), 112);
-    assert_eq!(lt_slam_match_eval_result_size(), 368);
-    assert_eq!(lt_slam_chunk_point_size(), 16);
-    assert_eq!(lt_slam_map_metadata_size(), 64);
-    assert_eq!(lt_slam_pose3d_size(), 56);
-    assert_eq!(lt_slam_saved_candidate_eval_size(), 80);
-    assert_eq!(lt_slam_saved_select_result_size(), 120);
-    assert_eq!(lt_slam_door_config_size(), 48);
-    assert_eq!(lt_slam_door_output_size(), 16);
-    assert_eq!(lt_slam_self_exit_config_size(), 32);
-    assert_eq!(lt_slam_self_exit_frame_size(), 40);
-    assert_eq!(lt_slam_self_exit_output_size(), 40);
-
-    unsafe {
-        assert_eq!(
-            lt_slam_select_timed_points(
-                std::ptr::null(),
-                10,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut()
-            ),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_fit_plane_5pt(std::ptr::null(), 0.05, std::ptr::null_mut()),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_ikdtree_build(std::ptr::null_mut(), std::ptr::null(), 0),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_esekf_predict(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0.01,
-                1.0,
-                std::ptr::null(),
-                std::ptr::null_mut()
-            ),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_ikdmap_add(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut()
-            ),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_ikdmap_evaluate_matches_and_accumulate_pose6(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut()
-            ),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_slam_analyze_localizability(
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                std::ptr::null_mut()
-            ),
-            LT_SLAM_ERR_NULL_PTR
-        );
-        let err_cstr = std::ffi::CStr::from_ptr(lt_slam_last_error());
-        assert!(!err_cstr.to_bytes().is_empty());
-        lt_slam_clear_error();
-        let cleared = std::ffi::CStr::from_ptr(lt_slam_last_error());
-        assert!(cleared.to_bytes().is_empty());
-    }
-}
-
-#[test]
 fn deskew_recovers_rigid_world_point_under_rotation_and_translation() {
     // Stationary world point `P_W = [6.0, -2.5, 1.2]`.
     // Robot moves with constant velocity `v = [1.2, -0.4, 0.1]` m/s and yaw rate `wz = 0.5` rad/s
@@ -581,7 +467,7 @@ fn make_ikd_pt(x: f32, y: f32, z: f32) -> LtSlamPoint {
 }
 
 #[test]
-fn ikdtree_knn_tiebreak_downsample_box_delete_and_rebalance() {
+fn spatial_grid_knn_tiebreak_downsample_and_box_delete() {
     // 1. Canonical equidistant tie-break parity (wall/floor corner fixture).
     let center = make_ikd_pt(1.0, 0.0, 1.0);
     let mut corner = vec![center];
@@ -612,14 +498,14 @@ fn ikdtree_knn_tiebreak_downsample_box_delete_and_rebalance() {
             .then_with(|| a.3.total_cmp(&b.3))
     });
 
-    let mut tree = IkdTree::new(LtSlamIkdTreeConfig::default()).unwrap();
+    let mut store = SpatialPointGrid::new(0.2).unwrap();
     for rot in 0..corner.len() {
         let mut perm = corner.clone();
         perm.rotate_left(rot);
-        tree.build(&perm);
+        store.build(&perm);
         let mut out_pts = [LtSlamPoint::default(); 5];
         let mut out_d2 = [0.0_f32; 5];
-        let found = tree.nearest_search([center.x, center.y, center.z], 5, f64::INFINITY, &mut out_pts, &mut out_d2);
+        let found = store.nearest_search([center.x, center.y, center.z], 5, f64::INFINITY, &mut out_pts, &mut out_d2);
         assert_eq!(found, 5);
         for i in 0..5 {
             assert_eq!((out_d2[i], out_pts[i].x, out_pts[i].y, out_pts[i].z), expected[i]);
@@ -627,12 +513,7 @@ fn ikdtree_knn_tiebreak_downsample_box_delete_and_rebalance() {
     }
 
     // 2. Voxel downsampling selects canonical nearest-to-voxel-center point independent of order.
-    let mut ds_tree = IkdTree::new(LtSlamIkdTreeConfig {
-        delete_criterion_param: 0.5,
-        balance_criterion_param: 0.6,
-        downsample_size: 0.125,
-    })
-    .unwrap();
+    let mut ds_store = SpatialPointGrid::new(0.125).unwrap();
     let v_center = [0.0625_f32, 0.0625, 0.0625];
     let mut voxel_pts = Vec::new();
     for axis in 0..3 {
@@ -650,15 +531,15 @@ fn ikdtree_knn_tiebreak_downsample_box_delete_and_rebalance() {
     for rot in 0..voxel_pts.len() {
         let mut perm = voxel_pts.clone();
         perm.rotate_left(rot);
-        ds_tree.build(&perm);
-        ds_tree.add_points(&incoming, true);
+        ds_store.build(&perm);
+        ds_store.add_points(&incoming, true);
         let mut snap = vec![LtSlamPoint::default(); 16];
-        let n = ds_tree.snapshot_into(&mut snap);
+        let n = ds_store.snapshot_into(&mut snap);
         assert_eq!(n, 1);
         assert_eq!((snap[0].x, snap[0].y, snap[0].z), (0.03125, 0.0625, 0.0625));
     }
 
-    // 3. Box lazy deletion, restore (`add_point_boxes`), unbalanced tail rebalance, and brute-force k-NN parity.
+    // 3. Box deletion and brute-force k-NN parity across dense grid + far tail.
     let mut grid = Vec::new();
     for ix in 0..12 {
         for iy in 0..10 {
@@ -667,38 +548,29 @@ fn ikdtree_knn_tiebreak_downsample_box_delete_and_rebalance() {
             }
         }
     }
-    let mut dyn_tree = IkdTree::new(LtSlamIkdTreeConfig {
-        delete_criterion_param: 0.3,
-        balance_criterion_param: 0.55,
-        downsample_size: 0.2,
-    })
-    .unwrap();
-    dyn_tree.build(&grid);
-    assert_eq!(dyn_tree.tree_size(), grid.len());
-    assert_eq!(dyn_tree.valid_num(), grid.len());
+    let mut dyn_store = SpatialPointGrid::new(0.2).unwrap();
+    dyn_store.build(&grid);
+    assert_eq!(dyn_store.valid_num(), grid.len());
 
-    // Insert unbalanced tail to trigger arena subtree rebalancing.
     let tail: Vec<LtSlamPoint> = (0..180)
         .map(|i| make_ikd_pt(20.0 + i as f32 * 0.1, 0.0, 0.0))
         .collect();
-    dyn_tree.add_points(&tail, false);
-    assert!(dyn_tree.stats().rebuild_count >= 1, "unbalanced tail did not trigger rebalance");
-    assert_eq!(dyn_tree.valid_num(), grid.len() + tail.len());
+    dyn_store.add_points(&tail, false);
+    assert_eq!(dyn_store.valid_num(), grid.len() + tail.len());
 
-    // Box-delete half the grid and verify box search + k-NN against brute-force live set.
     let del_box = LtSlamIkdBox {
         vertex_min: [-1.0, -1.0, -1.0],
         vertex_max: [1.3, 10.0, 10.0],
     };
-    let deleted = dyn_tree.delete_point_boxes(&[del_box]);
+    let deleted = dyn_store.delete_point_boxes(&[del_box]);
     assert!(deleted > 0);
-    let mut live = vec![LtSlamPoint::default(); dyn_tree.valid_num()];
-    let live_n = dyn_tree.snapshot_into(&mut live);
-    assert_eq!(live_n, dyn_tree.valid_num());
+    let mut live = vec![LtSlamPoint::default(); dyn_store.valid_num()];
+    let live_n = dyn_store.snapshot_into(&mut live);
+    assert_eq!(live_n, dyn_store.valid_num());
     for q in [[0.5_f32, 0.5, 0.2], [2.1, 1.4, 0.6], [25.0, 0.1, 0.0]] {
         let mut got_pts = [LtSlamPoint::default(); 5];
         let mut got_d2 = [0.0_f32; 5];
-        let got_n = dyn_tree.nearest_search(q, 5, 50.0, &mut got_pts, &mut got_d2);
+        let got_n = dyn_store.nearest_search(q, 5, 50.0, &mut got_pts, &mut got_d2);
         let mut ref_cands: Vec<(f32, f32, f32, f32)> = live[..live_n]
             .iter()
             .map(|p| {
@@ -843,7 +715,7 @@ fn esekf_so3_log_predict_pose6_full21_and_joseph_parity() {
 }
 
 #[test]
-fn bench_ikdtree_100k_and_esekf_latencies() {
+fn bench_spatial_grid_100k_and_esekf_latencies() {
     const N_MAP: usize = 100_000;
     const N_INSERT: usize = 2_000;
     const N_KNN: usize = 2_000;
@@ -871,30 +743,25 @@ fn bench_ikdtree_100k_and_esekf_latencies() {
         ));
     }
 
-    let mut tree = IkdTree::new(LtSlamIkdTreeConfig {
-        delete_criterion_param: 0.5,
-        balance_criterion_param: 0.6,
-        downsample_size: 0.5,
-    })
-    .unwrap();
+    let mut store = SpatialPointGrid::new(0.5).unwrap();
 
     let t_build = Instant::now();
-    tree.build(&map_pts);
+    store.build(&map_pts);
     let build_ms = t_build.elapsed().as_secs_f64() * 1.0e3;
-    assert_eq!(tree.valid_num(), N_MAP);
+    assert_eq!(store.valid_num(), N_MAP);
 
     let t_knn = Instant::now();
     let mut out_pts = [LtSlamPoint::default(); 5];
     let mut out_d2 = [0.0_f32; 5];
     let mut total_found = 0usize;
     for q in &insert_pts[..N_KNN] {
-        total_found += tree.nearest_search([q.x, q.y, q.z], 5, 25.0, &mut out_pts, &mut out_d2);
+        total_found += store.nearest_search([q.x, q.y, q.z], 5, 25.0, &mut out_pts, &mut out_d2);
     }
     let knn_ms = t_knn.elapsed().as_secs_f64() * 1.0e3;
     assert!(total_found >= N_KNN * 4);
 
     let t_ins = Instant::now();
-    tree.add_points(&insert_pts, true);
+    store.add_points(&insert_pts, true);
     let ins_ms = t_ins.elapsed().as_secs_f64() * 1.0e3;
 
     // ESEKF propagation + Pose6 Woodbury step + Joseph update latency over 1000 runs.
@@ -942,10 +809,10 @@ fn bench_ikdtree_100k_and_esekf_latencies() {
     let jos_us = t_jos.elapsed().as_secs_f64() * 1.0e6 / (ESEKF_RUNS as f64);
 
     println!(
-        "\n[lingtu_slam_core Wave-3 ikd-Tree 100k & ESEKF Benchmark]\n  \
-         ikd-Tree Build ({N_MAP} pts): {build_ms:.2} ms\n  \
-         ikd-Tree 5-NN ({N_KNN} queries in {N_MAP}-pt map): {knn_ms:.2} ms ({:.2} us/query)\n  \
-         ikd-Tree Add_Points downsample ({N_INSERT} pts): {ins_ms:.2} ms ({:.2} us/pt)\n  \
+        "\n[lingtu_slam_core Wave-3 SpatialPointGrid 100k & ESEKF Benchmark]\n  \
+         SpatialPointGrid Build ({N_MAP} pts): {build_ms:.2} ms\n  \
+         SpatialPointGrid 5-NN ({N_KNN} queries in {N_MAP}-pt map): {knn_ms:.2} ms ({:.2} us/query)\n  \
+         SpatialPointGrid Add_Points downsample ({N_INSERT} pts): {ins_ms:.2} ms ({:.2} us/pt)\n  \
          ESEKF predict (21-state): {pred_us:.2} us/step\n  \
          ESEKF Pose6 Woodbury + cov finalize: {p6_us:.2} us/step\n  \
          ESEKF Joseph update (M=3, 21-state): {jos_us:.2} us/step",
@@ -2430,7 +2297,7 @@ fn livox_tag_rejects_low_reserved() {
     assert_eq!(strided_out[0].intensity, 0x15 as f32);
 }
 
-// Disabling check_livox_tag bypasses all tag and line filters across Rust and C ABI.
+// Disabling check_livox_tag bypasses all tag and line filters.
 #[test]
 fn livox_tag_bypass_when_disabled() {
     let raw: Vec<LtSlamRawTimedPoint> = (0u8..=255)
@@ -2444,35 +2311,196 @@ fn livox_tag_bypass_when_disabled() {
     let mut out = vec![LtSlamPoint::default(); raw.len()];
     let n = deskew::select_timed_points(&raw, &cfg, &mut out).unwrap();
     assert_eq!(n, 256);
-
-    let mut ffi_out = vec![LtSlamPoint::default(); raw.len()];
-    let mut ffi_n: usize = 0;
-    let rc = unsafe {
-        lt_slam_select_timed_points(
-            raw.as_ptr(),
-            raw.len(),
-            &cfg,
-            ffi_out.as_mut_ptr(),
-            ffi_out.len(),
-            &mut ffi_n,
-        )
-    };
-    assert_eq!(rc, LT_SLAM_OK);
-    assert_eq!(ffi_n, 256);
-    assert_eq!(ffi_out[..ffi_n], out[..n]);
 }
 
-// LtSlamDeskewConfig C ABI size, alignment, and field offsets remain unchanged.
+// LtSlamDeskewConfig layout remains compact and stable.
 #[test]
 fn deskew_config_abi_layout() {
     assert_eq!(std::mem::size_of::<LtSlamDeskewConfig>(), 24);
     assert_eq!(std::mem::align_of::<LtSlamDeskewConfig>(), 8);
-    assert_eq!(lt_slam_deskew_config_size(), 24);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, blind_m), 0);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, max_range_m), 8);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, stride), 16);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, skip_first), 20);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, check_livox_tag), 21);
     assert_eq!(std::mem::offset_of!(LtSlamDeskewConfig, _pad), 22);
+}
+
+#[test]
+#[ignore]
+fn bench_w6_slam_core() {
+    use std::hint::black_box;
+
+    fn median_us<F: FnMut()>(warmup: usize, samples: usize, inner_iters: usize, mut f: F) -> f64 {
+        for _ in 0..warmup {
+            f();
+        }
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let t0 = Instant::now();
+            for _ in 0..inner_iters {
+                f();
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1e6 / (inner_iters as f64));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times[samples / 2]
+    }
+
+    const N_RAW: usize = 20_000;
+    let mut raw_timed = Vec::with_capacity(N_RAW);
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    let mut next_f32 = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for i in 0..N_RAW {
+        let az = (i as f64) * 0.017 + (next_f32() as f64) * 0.01;
+        let el = -0.12 + ((i % 40) as f64) * 0.025;
+        let dist = 2.0 + ((i % 250) as f64) * 0.08;
+        let (s_az, c_az) = az.sin_cos();
+        let (s_el, c_el) = el.sin_cos();
+        raw_timed.push(LtSlamRawTimedPoint {
+            x: (dist * c_el * c_az) as f32,
+            y: (dist * c_el * s_az) as f32,
+            z: (dist * s_el) as f32,
+            intensity: ((i % 255) as f32) + 1.0,
+            offset_ns: ((i as u64) * 100_000_000) / (N_RAW as u64),
+            line: (i % 4) as u8,
+            tag: 0x10,
+            _pad: [0; 6],
+        });
+    }
+    let mut imu_poses = Vec::with_capacity(21);
+    for k in 0..21 {
+        let t = (k as f64) * 0.005;
+        let yaw = 0.35 * t;
+        imu_poses.push(LtSlamImuPose {
+            offset_time: t,
+            q_wxyz: [(0.5 * yaw).cos(), 0.0, 0.0, (0.5 * yaw).sin()],
+            p: [0.8 * t, -0.1 * t, 0.02 * t],
+            v: [0.8, -0.1, 0.02],
+            gyr: [0.01, -0.02, 0.35],
+            acc: [0.05, -0.03, 0.01],
+        });
+    }
+    let end_state = LtSlamEndState {
+        q_wxyz: imu_poses[20].q_wxyz,
+        p: imu_poses[20].p,
+    };
+    let extrinsic = LtSlamExtrinsic {
+        r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        t_il: [0.11, 0.0, 0.05],
+    };
+    let deskew_cfg = LtSlamDeskewConfig::default();
+
+    let mut selected = vec![LtSlamPoint::default(); N_RAW];
+    let mut sel_n = 0;
+    let select_us = median_us(2, 7, 20, || {
+        sel_n = deskew::select_timed_points(black_box(&raw_timed), &deskew_cfg, &mut selected).unwrap();
+        black_box(sel_n);
+    });
+
+    let mut work_pts = selected[..sel_n].to_vec();
+    let deskew_us = median_us(2, 7, 15, || {
+        work_pts.copy_from_slice(&selected[..sel_n]);
+        deskew::undistort_scan_points(black_box(&mut work_pts), &extrinsic, &imu_poses, &end_state).unwrap();
+        black_box(work_pts[0].x);
+    });
+
+    let mut scale_vox = ScaleAwareVoxelizer::new(LtSlamScaleVoxelConfig::default()).unwrap();
+    let mut map_pts_out = vec![LtSlamPoint::default(); sel_n];
+    let mut est_pts_out = vec![LtSlamPoint::default(); sel_n];
+    let mut t_scan = 1.0;
+    let vox_us = median_us(3, 7, 10, || {
+        t_scan += 0.1;
+        let st = scale_vox
+            .process_points(black_box(&work_pts), t_scan, 0.5, &mut map_pts_out, &mut est_pts_out)
+            .unwrap();
+        black_box(st.estimation_count);
+    });
+
+    // SpatialPointGrid kNN (3,000 queries on 50k room map)
+    const N_MAP: usize = 50_000;
+    let mut room_pts = Vec::with_capacity(N_MAP);
+    for i in 0..N_MAP {
+        let noise = (next_f32() - 0.5) * 0.004;
+        let pt = match i % 6 {
+            0 | 1 => make_ikd_pt(next_f32() * 40.0 - 20.0, next_f32() * 12.0 - 6.0, noise),
+            2 => make_ikd_pt(next_f32() * 40.0 - 20.0, next_f32() * 12.0 - 6.0, 3.0 + noise),
+            3 => make_ikd_pt(next_f32() * 40.0 - 20.0, -6.0 + noise, next_f32() * 3.0),
+            4 => make_ikd_pt(next_f32() * 40.0 - 20.0, 6.0 + noise, next_f32() * 3.0),
+            _ => make_ikd_pt(if (i / 6) % 2 == 0 { -20.0 } else { 20.0 } + noise, next_f32() * 12.0 - 6.0, next_f32() * 3.0),
+        };
+        room_pts.push(pt);
+    }
+    let mut spg = SpatialPointGrid::new(0.2).unwrap();
+    spg.build(&room_pts);
+    let mut scan_3k = Vec::with_capacity(3_000);
+    for i in 0..3_000 {
+        let j = (next_f32() - 0.5) * 0.01;
+        let pt = match i % 5 {
+            0 | 1 => make_ikd_pt(next_f32() * 20.0 - 10.0, next_f32() * 10.0 - 5.0, 0.015 + j),
+            2 => make_ikd_pt(next_f32() * 20.0 - 10.0, next_f32() * 10.0 - 5.0, 3.01 + j),
+            3 => make_ikd_pt(next_f32() * 20.0 - 10.0, -5.98 + j, next_f32() * 2.8 + 0.1),
+            _ => make_ikd_pt(next_f32() * 20.0 - 10.0, 6.02 + j, next_f32() * 2.8 + 0.1),
+        };
+        scan_3k.push(pt);
+    }
+    let mut out_knn = [LtSlamPoint::default(); 5];
+    let mut out_d2 = [0.0f32; 5];
+    let spg_knn_us = median_us(2, 7, 5, || {
+        let mut hits = 0usize;
+        for pt in &scan_3k {
+            hits += spg.nearest_search([pt.x, pt.y, pt.z], 5, 2.24, &mut out_knn, &mut out_d2);
+        }
+        black_box(hits);
+    });
+
+    // VoxelMap correspondence + pose6 accumulation (3,000 scan pts against 50k map)
+    let mut covs = vec![0.0_f64; room_pts.len() * 9];
+    for i in 0..room_pts.len() {
+        covs[i * 9] = 0.0004;
+        covs[i * 9 + 4] = 0.0004;
+        covs[i * 9 + 8] = 0.0004;
+    }
+    let mut ikd = IkdMap::new(LtSlamIkdMapConfig::default()).unwrap();
+    ikd.init(0.2);
+    ikd.enable_voxel_map(crate::voxel_map::VoxelMapConfig::default())
+        .unwrap();
+    ikd.add(&room_pts, Some(&covs)).unwrap();
+    let mut state = LtSlamEskfState::default();
+    for i in 0..21 {
+        state.cov[i * 21 + i] = 0.002;
+    }
+    let mparams = LtSlamMatchParams {
+        kd_research_en: 1,
+        ..Default::default()
+    };
+    let mut scache = ScanMatchCache::new();
+    scache.prepare(&scan_3k, &extrinsic).unwrap();
+    let ev0 = scache
+        .evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams)
+        .unwrap();
+    assert!(
+        ev0.effective_count > 1_000,
+        "expected >1000 voxel_map matches, got {}",
+        ev0.effective_count
+    );
+    let vm_corr_us = median_us(3, 7, 10, || {
+        let ev = scache.evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams).unwrap();
+        black_box(ev.effective_count);
+    });
+    let loc_us = median_us(3, 7, 20, || {
+        let r = scache.analyze_localizability(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(r.available, 1);
+        black_box(r.condition_number);
+    });
+
+    println!(
+        "[W6_BENCH slam_core] select_20k={select_us:.1}us | deskew_20k={deskew_us:.1}us | scale_vox_20k={vox_us:.1}us | spg_knn_3k={spg_knn_us:.1}us | vm_corr_pose6_3k={vm_corr_us:.1}us | localizability_3k={loc_us:.1}us"
+    );
 }
 

@@ -37,6 +37,7 @@ import sys
 import time
 from pathlib import Path
 
+
 # 鈹€鈹€ sys.path 璁剧疆 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 def find_repo_root(start: Path) -> Path:
     for path in (start, *start.parents):
@@ -47,8 +48,9 @@ def find_repo_root(start: Path) -> Path:
 
 _REPO_ROOT = find_repo_root(Path(__file__).resolve().parent)
 _SRC_DIR   = _REPO_ROOT / "src"
-if str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+for _path in (_REPO_ROOT, _SRC_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 
 def setup_logging(level: str) -> None:
@@ -61,10 +63,8 @@ def setup_logging(level: str) -> None:
 
 def cmd_reconstruct(args) -> int:
     """Run reconstruction from a recorded RGB-D dataset directory."""
-    from perception.reconstruction.dataset_io import (
-        load_dataset, dataset_stats, export_tum
-    )
-    from perception.reconstruction.server.backends.registry import get_backend, list_backends
+    from tools.reconstruction.dataset_io import dataset_stats, export_tum, load_dataset
+    from tools.reconstruction.server.backends.registry import get_backend, list_backends
 
     dataset_path = Path(args.dataset).expanduser()
     if not dataset_path.exists():
@@ -197,7 +197,7 @@ def cmd_from_bag(args) -> int:
 
 
 def cmd_list_backends(args) -> int:
-    from perception.reconstruction.server.backends.registry import list_backends, get_backend
+    from tools.reconstruction.server.backends.registry import get_backend, list_backends
     print("Available reconstruction backends:\n")
     for name in list_backends():
         cls  = get_backend(name)

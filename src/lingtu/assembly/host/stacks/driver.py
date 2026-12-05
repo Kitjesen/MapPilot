@@ -15,7 +15,7 @@ from runtime.host import HostBuilder
 from runtime.plugin_seed import seed_registered_plugins
 from runtime.registry import auto_select, get
 
-_SIM_DRIVER_KEYS = frozenset({"sim", "sim_mujoco", "mujoco_inproc", "sim_endpoint"})
+_SIM_DRIVER_KEYS = frozenset({"sim", "sim_mujoco", "mujoco_inproc"})
 _RETIRED_FIELD_DRIVER_KEYS = frozenset({"thunder", "thunder_remote", "grpc_brainstem"})
 _DRIVER_KEY_ALIASES = {
     "sim": "sim_mujoco",
@@ -27,7 +27,6 @@ _DRIVER_FALLBACK_MODULES: dict[str, tuple[str, ...]] = {
     "sim": ("drivers.sim.mujoco.driver",),
     "sim_mujoco": ("drivers.sim.mujoco.driver",),
     "mujoco_inproc": ("drivers.sim.mujoco.driver",),
-    "sim_endpoint": ("drivers.sim.endpoint",),
 }
 
 
@@ -106,7 +105,7 @@ def driver(robot: str = "stub", **config) -> HostBuilder:
     if "driver_backend" in config:
         raise TypeError(
             "driver_backend= was removed; pass a registered driver key as the "
-            "first argument (stub, sim_mujoco, or sim_endpoint). Real Products "
+            "first argument (stub or sim_mujoco). Real Products "
             "must use ProductControl and the native lingtu-driver"
         )
 

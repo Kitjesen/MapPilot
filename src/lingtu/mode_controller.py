@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from lingtu.switch_contracts import (
     MAP_ACTIVATION_TOKEN_SCHEMA,
@@ -57,6 +58,15 @@ SLAM_PROFILE_FOR_MODE: Mapping[str, str] = {
 _ACTIVE_RECORDING_STATES = frozenset({"preparing", "recording", "stopping"})
 _TERMINAL_RECORDING_STATES = frozenset({"idle", "completed", "failed"})
 _MAX_RECORDING_STATUS_BYTES = 5 * 1024 * 1024
+_STOP_CONFIRMATION_TIMEOUT_S = 4.0
+_STOP_STATUS_MAX_AGE_S = 1.0
+_STOP_POLL_INTERVAL_S = 0.05
+_RELOC_READY_STATES = frozenset({"completed", "localized"})
+_RELOC_FAILED_STATES = frozenset({"failed", "ambiguous", "cancelled"})
+# Match global BBS3D relocalization budget (45 s) so slow global search does not strand navd HELD.
+_RELOC_HOLD_TIMEOUT_S = 45.0
+_RELOC_POLL_INTERVAL_S = 0.1
+_RELOC_SETTLE_DELAY_S = 0.25
 
 
 class ModeSwitchError(RuntimeError):
@@ -97,6 +107,7 @@ class ModeState:
     session_id: str = "persistent"
     switching: bool = False
     target_mode: str | None = None
+    relocalization_pending: bool = False
     last_error: str | None = None
     updated_at: float = field(default_factory=time.time)
 
@@ -147,6 +158,7 @@ class ModeState:
             "session_id": self.session_id,
             "switching": self.switching,
             "target_mode": self.target_mode,
+            "relocalization_pending": self.relocalization_pending,
             "last_error": self.last_error,
             "updated_at": self.updated_at,
             "available_modes": list(MODES),
@@ -319,7 +331,7 @@ def _read_slam_marker(path: Path) -> dict[str, Any] | None:
     was_localized = (
         payload.get("mode") == "localization"
         and payload.get("map_loaded") is True
-        and reloc_state in {"completed", "localized", "failed", "idle"}
+        and reloc_state in _RELOC_READY_STATES
     )
     return {
         "was_localized": was_localized,
@@ -388,6 +400,7 @@ class RuntimeModeController:
         session_id: str = "persistent",
         initial_mode: str = DEFAULT_MODE,
         initial_map_name: str | None = None,
+        initial_teleop_avoid: bool | None = None,
         nav_commands: Any | None = None,
         nav_commands_provider: Callable[[], Any | None] | None = None,
         map_activator: Callable[[str, str | None, float], Mapping[str, Any]] | None = None,
@@ -415,6 +428,7 @@ class RuntimeModeController:
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._hold_release_cancel: threading.Event | None = None
+        self._state_dirty = False
         self._environment = environment if environment is not None else os.environ
         self._runner = runner
         self._wall_clock = wall_clock
@@ -430,12 +444,18 @@ class RuntimeModeController:
         self._on_mode_changed = on_mode_changed
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
         clean_map = (str(initial_map_name).strip() or None) if initial_map_name is not None else None
+        if clean_initial == "teleop":
+            resolved_avoid = False
+        elif clean_initial == "map" and initial_teleop_avoid is not None:
+            resolved_avoid = bool(initial_teleop_avoid)
+        else:
+            resolved_avoid = True
         self._state = ModeState(
             mode=clean_initial,
             profile=clean_profile,
             env=clean_env,
             map_name=clean_map if clean_initial in {"nav", "explore", "map"} else None,
-            teleop_avoid=(clean_initial != "teleop"),
+            teleop_avoid=resolved_avoid,
             explore_route=(("map" if clean_map else "live") if clean_initial == "explore" else None),
             session_id=str(session_id or "persistent").strip() or "persistent",
             updated_at=self._wall_clock(),
@@ -460,6 +480,7 @@ class RuntimeModeController:
         preserve_visual_servo: bool = False,
         preserve_odometry: bool = False,
         reason: str = "operator_switch",
+        _confirm_stop_on_noop: bool = False,
     ) -> ModeState:
         """Execute one serialized online mode switch across native daemons."""
 
@@ -475,23 +496,34 @@ class RuntimeModeController:
         if not self._lock.acquire(blocking=False):
             raise ModeSwitchError("mode_switch_in_progress", "Another mode switch is already in progress", status_code=409)
 
-        if self._hold_release_cancel is not None:
-            self._hold_release_cancel.set()
-            self._hold_release_cancel = None
-
         mutated_runtime = False
         try:
             current = self.current_mode()
-            # Preserve active SLAM mapping when only toggling obstacle avoidance inside map mode.
-            avoid_toggle_in_place = (
+            native_explore_active = target_mode != "explore" and self._native_explore_active()
+            # Preserve active SLAM state when only toggling obstacle avoidance inside map
+            # mode or between mapless teleop <-> teleop_avoid.
+            map_avoid_toggle = (
                 current.mode == "map"
                 and target_mode == "map"
                 and not reset_map
                 and target_map == current.map_name
                 and parsed_pose is None
+                and not native_explore_active
             )
+            teleop_avoid_toggle = (
+                current.mode in {"teleop", "teleop_avoid"}
+                and target_mode in {"teleop", "teleop_avoid"}
+                and current.mode != target_mode
+                and not reset_map
+                and current.map_name is None
+                and current.map_identity is None
+                and target_map is None
+                and parsed_pose is None
+                and not native_explore_active
+            )
+            avoid_toggle_candidate = map_avoid_toggle or teleop_avoid_toggle
             # Keep live odometry and local rolling map intact across mapless standby <-> nav switches.
-            preserve_odometry_in_place = (
+            preserve_odometry_candidate = (
                 preserve_odometry
                 and not reset_map
                 and current.mode in {"teleop", "teleop_avoid", "nav"}
@@ -501,15 +533,53 @@ class RuntimeModeController:
                 and target_mode in {"teleop", "teleop_avoid", "nav"}
                 and target_map is None
                 and parsed_pose is None
+                and not native_explore_active
             )
-            if (
-                current.mode == target_mode
+            same_mode_request = (
+                not self._state_dirty
+                and current.mode == target_mode
                 and current.map_name == target_map
                 and current.teleop_avoid == effective_avoid
                 and parsed_pose is None
                 and not reset_map
-            ):
+            )
+            slam_in_sync = (
+                self._slam_in_sync(current, target_mode=target_mode, target_map=target_map)
+                if (same_mode_request or avoid_toggle_candidate or preserve_odometry_candidate)
+                else True
+            )
+            avoid_toggle_in_place = avoid_toggle_candidate and slam_in_sync
+            skip_stop_motion = map_avoid_toggle and slam_in_sync
+            preserve_odometry_in_place = preserve_odometry_candidate and slam_in_sync
+            nav_in_sync = (
+                self._nav_in_sync(
+                    current,
+                    target_mode=target_mode,
+                    effective_avoid=effective_avoid,
+                    target_map=target_map,
+                )
+                if same_mode_request
+                else True
+            )
+            if same_mode_request and slam_in_sync and nav_in_sync and not native_explore_active:
+                if _confirm_stop_on_noop:
+                    if not preserve_visual_servo and self._visual_servo_stop is not None:
+                        try:
+                            self._visual_servo_stop(clean_reason)
+                        except Exception as exc:
+                            logger.warning("Stopping active visual servo on standby stop raised: %s", exc)
+                    nav = self._nav_commands or (self._nav_commands_provider() if self._nav_commands_provider else None)
+                    if nav is None:
+                        raise ModeSwitchError(
+                            "nav_stop_failed",
+                            "Resident navigation command client is unavailable for stop",
+                            status_code=503,
+                        )
+                    self._confirm_motion_stop(nav, clean_reason)
                 return current
+            nav_resync_only = (
+                same_mode_request and slam_in_sync and not nav_in_sync and not native_explore_active
+            )
 
             # Step 1: Safety preconditions (E-stop, SaveMap, recording, target map read-only check).
             self._assert_not_estopped()
@@ -518,44 +588,62 @@ class RuntimeModeController:
             nav = self._nav_commands or (self._nav_commands_provider() if self._nav_commands_provider else None)
             if nav is None:
                 raise ModeSwitchError("nav_commands_unavailable", "Native navigation command client is unavailable", status_code=503)
-            if target_map is not None and not avoid_toggle_in_place and not preserve_odometry_in_place:
+            if target_map is not None and not avoid_toggle_in_place and not preserve_odometry_in_place and not nav_resync_only:
                 self._prevalidate_target_map(target_map, require_occupancy=(target_mode == "explore"))
 
             self._set_state(
-                replace(current, switching=True, target_mode=target_mode, last_error=None, updated_at=self._wall_clock()),
+                replace(
+                    current,
+                    switching=True,
+                    target_mode=target_mode,
+                    relocalization_pending=False,
+                    last_error=None,
+                    updated_at=self._wall_clock(),
+                ),
                 notify=True,
             )
 
             # Step 2: Motion stop gate (stop active visual follow / exploration first, then zero-speed confirm).
-            # For avoid_toggle_in_place, mapd/slamd are untouched and navd's ConfigureMode
-            # executes handle_stop() atomically before updating control_mode.
-            if not avoid_toggle_in_place:
-                if self._visual_servo_stop is not None and not preserve_visual_servo:
-                    try:
-                        self._visual_servo_stop(f"mode_switch:{target_mode}")
-                    except Exception as exc:
-                        logger.warning("Stopping active visual servo before mode switch raised: %s", exc)
-                if current.mode == "explore":
-                    self._stop_active_exploration(nav, clean_reason)
+            # For map_avoid_toggle, mapd/slamd and visual tasks are untouched and navd's ConfigureMode
+            # stops motion atomically. For teleop <-> teleop_avoid, visual servo still cancels first
+            # while mapd/slamd stay untouched.
+            if self._visual_servo_stop is not None and not preserve_visual_servo and not (avoid_toggle_in_place and map_avoid_toggle):
                 try:
-                    nav.stop_motion(f"mode_switch:{target_mode}")
+                    self._visual_servo_stop(f"mode_switch:{target_mode}")
                 except Exception as exc:
-                    raise ModeSwitchError("motion_stop_failed", f"Failed to confirm zero-speed stop before mode switch: {exc}", status_code=503) from exc
+                    logger.warning("Stopping active visual servo before mode switch raised: %s", exc)
+            if not skip_stop_motion:
+                if current.mode == "explore" or native_explore_active:
+                    self._stop_active_exploration(nav, clean_reason)
+                self._confirm_motion_stop(nav, f"mode_switch:{target_mode}")
+
+            if self._hold_release_cancel is not None:
+                self._hold_release_cancel.set()
+                self._hold_release_cancel = None
 
             # Step 3: Map & SLAM online reconfiguration.
             # Set mutated_runtime only after mapd/slamd/navd state is actually altered so
             # failed map staging never triggers destructive fallback that wipes an unsaved map.
-            map_identity: MapIdentity | None = current.map_identity if avoid_toggle_in_place else None
+            map_identity: MapIdentity | None = (
+                current.map_identity if (avoid_toggle_in_place or nav_resync_only) else None
+            )
             pcd_path = ""
             occupancy_path = ""
             slam_status_path = resolve_slam_status_path(env=current.env, environment=self._environment)
             pre_slam = (
                 _read_slam_marker(slam_status_path)
-                if target_mode in {"nav", "explore"} and target_map is not None
+                if target_mode in {"nav", "explore"} and target_map is not None and not nav_resync_only
                 else None
             )
 
-            if not avoid_toggle_in_place and not preserve_odometry_in_place:
+            if nav_resync_only:
+                if target_map is not None:
+                    if map_identity is None:
+                        map_identity = self._stage_map(target_map)
+                    pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
+                    if target_mode == "explore":
+                        occupancy_path = self._artifact_path(occupancy_artifact(map_identity), map_identity.map_id)
+            elif not avoid_toggle_in_place and not preserve_odometry_in_place:
                 if target_mode in {"teleop", "teleop_avoid"}:
                     self._mapctl("clear")
                     mutated_runtime = True
@@ -579,6 +667,7 @@ class RuntimeModeController:
                     map_identity = self._stage_map(target_map)
                     mutated_runtime = True
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
+                    self._prewarm_nav_map(nav, map_identity, pcd_path, reason=f"mode_switch:{target_mode}")
                     self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
                 elif target_mode == "explore" and target_map is None:
                     self._mapctl("clear")
@@ -590,6 +679,7 @@ class RuntimeModeController:
                     mutated_runtime = True
                     pcd_path = self._artifact_path(pointcloud_artifact(map_identity), map_identity.map_id)
                     occupancy_path = self._artifact_path(occupancy_artifact(map_identity), map_identity.map_id)
+                    self._prewarm_nav_map(nav, map_identity, pcd_path, reason=f"mode_switch:{target_mode}")
                     self._slamctl("start-localization", pcd_path, initial_pose=parsed_pose, timeout_s=30.0, nav=nav)
 
             # Step 4: Reconfigure navd (and explore endpoint when entering explore).
@@ -628,15 +718,17 @@ class RuntimeModeController:
                     label="lingtu_explore_dds route switch",
                 )
 
-            if not avoid_toggle_in_place:
-                self._release_mode_switch_hold(
-                    nav,
-                    target_mode=target_mode,
-                    wait_relocalization=use_nav_map,
-                    pre_slam=pre_slam,
-                )
+            wait_reloc = (not avoid_toggle_in_place) and use_nav_map and not nav_resync_only
+            resume_fn = getattr(nav, "resume_autonomy_with_receipt", None)
+            nav_status_path = resolve_nav_status_path(env=current.env, environment=self._environment)
+            reloc_pending = bool(
+                wait_reloc
+                and callable(resume_fn)
+                and (slam_status_path.is_file() or nav_status_path.is_file())
+            )
 
-            # Step 5: Commit in-memory state and notify observers (SSE).
+            # Step 5: Commit in-memory state and notify observers before starting async hold watcher.
+            self._state_dirty = False
             committed = ModeState(
                 mode=target_mode,
                 profile=current.profile,
@@ -648,11 +740,20 @@ class RuntimeModeController:
                 session_id=current.session_id,
                 switching=False,
                 target_mode=None,
+                relocalization_pending=reloc_pending,
                 last_error=None,
                 updated_at=self._wall_clock(),
             )
             self._set_state(committed, notify=True)
-            return committed
+
+            if not avoid_toggle_in_place:
+                self._release_mode_switch_hold(
+                    nav,
+                    target_mode=target_mode,
+                    wait_relocalization=wait_reloc,
+                    pre_slam=pre_slam,
+                )
+            return self.current_mode()
         except Exception as exc:
             switch_err = (
                 exc
@@ -675,7 +776,78 @@ class RuntimeModeController:
     def stop_to_standby(self, *, reason: str = "operator_stop") -> ModeState:
         """Stop active autonomy/mapping and enter safe teleop_avoid standby."""
 
-        return self.switch_mode(DEFAULT_MODE, reason=reason)
+        return self.switch_mode(DEFAULT_MODE, reason=reason, _confirm_stop_on_noop=True)
+
+    def notify_relocalization_succeeded(
+        self,
+        *,
+        reason: str = "manual_relocalize",
+    ) -> ModeState:
+        """Release navd's hold and clear relocalization error after manual relocalization."""
+
+        with self._lock:
+            prev_cancel = self._hold_release_cancel
+            if prev_cancel is not None:
+                prev_cancel.set()
+                self._hold_release_cancel = None
+
+            current = self.current_mode()
+            if current.mode not in {"nav", "explore", "map"} or (
+                current.map_name is None and not current.relocalization_pending
+            ):
+                return current
+
+            nav = self._nav_commands
+            if nav is None and self._nav_commands_provider is not None:
+                try:
+                    nav = self._nav_commands_provider()
+                except Exception:
+                    nav = None
+            resume_fn = getattr(nav, "resume_autonomy_with_receipt", None) if nav is not None else None
+            if not callable(resume_fn):
+                return current
+
+            if _RELOC_SETTLE_DELAY_S > 0.0:
+                time.sleep(_RELOC_SETTLE_DELAY_S)
+
+            try:
+                receipt = resume_fn(reason)
+            except Exception as exc:
+                logger.warning("Manual relocalization hold release failed: %s", exc)
+                failed = replace(
+                    current,
+                    relocalization_pending=True,
+                    last_error=f"relocalization_hold_release_failed: {exc}",
+                    updated_at=self._wall_clock(),
+                )
+                self._set_state(failed, notify=True)
+                return failed
+
+            if isinstance(receipt, Mapping) and receipt.get("accepted") is False:
+                reject = str(receipt.get("reason") or "rejected")
+                logger.warning("Manual relocalization hold release rejected: %s", reject)
+                rejected = replace(
+                    current,
+                    relocalization_pending=True,
+                    last_error=f"relocalization_hold_release_rejected: {reject}",
+                    updated_at=self._wall_clock(),
+                )
+                self._set_state(rejected, notify=True)
+                return rejected
+
+            cleared_error = (
+                None
+                if current.last_error and current.last_error.startswith("relocalization_")
+                else current.last_error
+            )
+            updated = replace(
+                current,
+                relocalization_pending=False,
+                last_error=cleared_error,
+                updated_at=self._wall_clock(),
+            )
+            self._set_state(updated, notify=True)
+            return updated
 
     def _set_state(self, new_state: ModeState, *, notify: bool) -> None:
         with self._state_lock:
@@ -695,6 +867,109 @@ class RuntimeModeController:
         if isinstance(receipt, Mapping) and receipt.get("accepted") is False:
             reject_reason = str(receipt.get("reason") or "rejected")
             raise ModeSwitchError(reject_code, f"{label} rejected: {reject_reason}", status_code=409, detail={"reason": reject_reason})
+
+    def _nav_in_sync(
+        self,
+        current: ModeState,
+        *,
+        target_mode: str,
+        effective_avoid: bool,
+        target_map: str | None,
+    ) -> bool:
+        """Return False when a live navd status snapshot drifted or is stale/missing when configured."""
+
+        nav_path = resolve_nav_status_path(env=current.env, environment=self._environment)
+        explicit_path = bool(str(self._environment.get("LINGTU_NAV_STATUS_FILE") or "").strip())
+        try:
+            raw = nav_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return not explicit_path
+        except OSError:
+            return False
+        try:
+            snapshot = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            return False
+        if not isinstance(snapshot, Mapping):
+            return False
+        stamp_s = _optional_float(snapshot.get("stamp_s"))
+        max_age_s = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 2.0)
+        if stamp_s is None or max_age_s is None or max_age_s < 0.0:
+            return False
+        age_s = self._wall_clock() - stamp_s
+        if not (-0.5 <= age_s <= max_age_s):
+            return False
+        expected_ctrl = (
+            "autonomy"
+            if target_mode in {"nav", "explore"}
+            else ("teleop_avoid" if effective_avoid else "teleop")
+        )
+        live_ctrl = str(snapshot.get("control_mode") or "").strip().lower()
+        if not live_ctrl or live_ctrl != expected_ctrl:
+            return False
+        if target_mode in {"nav", "explore"} and target_map is not None:
+            live_map_path = str(snapshot.get("map_path") or "").strip()
+            live_map_id = str(snapshot.get("map_id") or "").strip()
+            if not live_map_path or (live_map_id and live_map_id != target_map):
+                return False
+        return True
+
+    def _slam_in_sync(
+        self,
+        current: ModeState,
+        *,
+        target_mode: str,
+        target_map: str | None,
+    ) -> bool:
+        """Return False when a fresh slamd status snapshot drifted (e.g. after lt-slam restart)."""
+
+        slam_path = resolve_slam_status_path(env=current.env, environment=self._environment)
+        try:
+            stat = slam_path.stat()
+            snapshot = json.loads(slam_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return True
+        if not isinstance(snapshot, Mapping):
+            return True
+        max_age_s = _optional_float(self._environment.get("LINGTU_SLAM_STATUS_MAX_AGE_S") or 5.0)
+        if max_age_s is None or max_age_s < 0.0:
+            return True
+        written_at = _optional_float(snapshot.get("snapshot_written_at_s"))
+        ref_time = written_at if written_at is not None else stat.st_mtime
+        age_s = self._wall_clock() - ref_time
+        if not (-0.5 <= age_s <= max_age_s):
+            return True
+        if snapshot.get("alive") is False:
+            return False
+        live_mode = str(snapshot.get("mode") or "").strip().lower()
+        if not live_mode:
+            return True
+        if live_mode != current.slam_mode:
+            # Restored map mode starts in localization until initial alignment resumes mapping.
+            if not (target_mode == "map" and target_map is not None and live_mode == "localization"):
+                return False
+        if target_map is not None and snapshot.get("map_loaded") is not True:
+            return False
+        return True
+
+    def _native_explore_active(self) -> bool:
+        """Return True when a fresh explore status snapshot shows active exploration."""
+
+        status_path = resolve_explore_status_path(self._environment)
+        try:
+            stat = status_path.stat()
+            snapshot = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return False
+        if not isinstance(snapshot, Mapping) or not _explore_snapshot_active(snapshot):
+            return False
+        max_age_s = _optional_float(self._environment.get("LINGTU_EXPLORE_STATUS_MAX_AGE_S") or 6.0)
+        if max_age_s is None or max_age_s <= 0.0:
+            return False
+        stamp_s = _optional_float(snapshot.get("stamp_s"))
+        ref_time = stamp_s if stamp_s is not None else stat.st_mtime
+        age_s = self._wall_clock() - ref_time
+        return -0.5 <= age_s <= max_age_s
 
     def _assert_not_estopped(self) -> None:
         if self._estop_check is not None:
@@ -727,6 +1002,43 @@ class RuntimeModeController:
         active_source = str(snapshot.get("active_cmd_source") or "").strip().lower()
         if estop_latched or active_source == "estop":
             raise ModeSwitchError("estop_latched", "Mode switch blocked while E-STOP is latched; clear E-STOP first", status_code=409)
+
+    def _confirm_motion_stop(self, nav: Any, reason: str) -> None:
+        request_id = uuid4().hex
+        try:
+            accepted = nav.stop_motion(reason, request_id=request_id)
+        except Exception as exc:
+            raise ModeSwitchError("motion_stop_failed", f"Failed to send navigation STOP: {exc}", status_code=503) from exc
+        if accepted is not True:
+            raise ModeSwitchError("motion_stop_failed", "Navigation STOP was not acknowledged", status_code=503)
+        self._wait_for_stop(request_id)
+
+    def _wait_for_stop(self, request_id: str) -> None:
+        path = resolve_nav_status_path(env=self._state.env, environment=self._environment)
+        deadline = time.monotonic() + _STOP_CONFIRMATION_TIMEOUT_S
+        while time.monotonic() < deadline:
+            try:
+                snapshot = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                snapshot = None
+            if isinstance(snapshot, Mapping):
+                stamp_s = _optional_float(snapshot.get("stamp_s"))
+                evidence = snapshot.get("motion_stop_evidence")
+                if (
+                    stamp_s is not None
+                    and 0.0 <= self._wall_clock() - stamp_s <= _STOP_STATUS_MAX_AGE_S
+                    and isinstance(evidence, Mapping)
+                    and evidence.get("request_id") == request_id
+                    and evidence.get("state") == "CONFIRMED"
+                ):
+                    return
+            time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+        raise ModeSwitchError(
+            "motion_stop_failed",
+            "Timed out waiting for driver zero-speed confirmation of navigation STOP",
+            status_code=503,
+            detail={"request_id": request_id},
+        )
 
     def _assert_map_save_idle(self) -> None:
         if self._map_save_check is None:
@@ -865,13 +1177,32 @@ class RuntimeModeController:
         if not slam_path.is_file() and not nav_path.is_file():
             return
 
-        deadline = time.monotonic() + 4.0
+        deadline = time.monotonic() + _RELOC_HOLD_TIMEOUT_S
         cancel_event = threading.Event()
         self._hold_release_cancel = cancel_event
 
+        def _update_reloc_state(*, pending: bool, error: str | None) -> None:
+            updated: ModeState | None = None
+            with self._state_lock:
+                if cancel_event.is_set() or self._state.switching or self._state.mode != target_mode:
+                    return
+                updated = replace(
+                    self._state,
+                    relocalization_pending=pending,
+                    last_error=error,
+                    updated_at=self._wall_clock(),
+                )
+                self._state = updated
+            if updated is not None and self._on_mode_changed is not None:
+                try:
+                    self._on_mode_changed(updated)
+                except Exception:
+                    logger.debug("mode change callback failed", exc_info=True)
+
         def _wait_and_release() -> None:
             while not cancel_event.is_set() and time.monotonic() < deadline:
-                reloc_done = False
+                reloc_outcome: str | None = None
+                reloc_detail = ""
                 try:
                     stat = slam_path.stat()
                     slam = json.loads(slam_path.read_text(encoding="utf-8"))
@@ -880,21 +1211,44 @@ class RuntimeModeController:
                         isinstance(slam, Mapping)
                         and slam.get("mode") == "localization"
                         and slam.get("map_loaded") is True
-                        and reloc_state in {"completed", "localized", "failed", "idle"}
                         and _slam_status_advanced(pre_slam, slam, stat.st_mtime_ns)
                     ):
-                        reloc_done = True
+                        if reloc_state in _RELOC_READY_STATES:
+                            reloc_outcome = "ready"
+                        elif reloc_state in _RELOC_FAILED_STATES:
+                            reloc_outcome = reloc_state
+                            reloc_detail = str(slam.get("last_relocalization_message") or "").strip()
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
-                if reloc_done:
-                    if cancel_event.wait(0.25):
+                if reloc_outcome == "ready":
+                    if cancel_event.wait(_RELOC_SETTLE_DELAY_S):
                         return
                     try:
-                        resume_fn(reason)
-                    except Exception:
-                        logger.debug("Post-relocalization hold release failed", exc_info=True)
+                        receipt = resume_fn(reason)
+                    except Exception as exc:
+                        logger.warning("Post-relocalization hold release failed: %s", exc)
+                        _update_reloc_state(pending=True, error=f"relocalization_hold_release_failed: {exc}")
+                        return
+                    if isinstance(receipt, Mapping) and receipt.get("accepted") is False:
+                        reject = str(receipt.get("reason") or "rejected")
+                        logger.warning("Post-relocalization hold release rejected: %s", reject)
+                        _update_reloc_state(pending=True, error=f"relocalization_hold_release_rejected: {reject}")
+                        return
+                    _update_reloc_state(pending=False, error=None)
                     return
-                cancel_event.wait(0.1)
+                if reloc_outcome is not None:
+                    err = (
+                        f"relocalization_{reloc_outcome}: {reloc_detail}"
+                        if reloc_detail
+                        else f"relocalization_{reloc_outcome}"
+                    )
+                    logger.warning("Keeping navd HELD after relocalization outcome=%s", err)
+                    _update_reloc_state(pending=True, error=err)
+                    return
+                cancel_event.wait(_RELOC_POLL_INTERVAL_S)
+            if not cancel_event.is_set():
+                logger.warning("Relocalization timed out in mode=%s; navd remains HELD", target_mode)
+                _update_reloc_state(pending=True, error="relocalization_timeout")
 
         threading.Thread(
             target=_wait_and_release,
@@ -949,6 +1303,24 @@ class RuntimeModeController:
             reject_code="explore_stop_rejected",
             label="lingtu_explore_dds stop",
         )
+
+    @staticmethod
+    def _prewarm_nav_map(nav: Any, map_identity: MapIdentity, pcd_path: str, *, reason: str) -> None:
+        """Overlap navd .nav cache loading with slamd's cold map load."""
+
+        prewarm_fn = getattr(nav, "prewarm_map", None)
+        if not callable(prewarm_fn) or not pcd_path:
+            return
+        try:
+            prewarm_fn(
+                map_path=pcd_path,
+                map_id=map_identity.map_id,
+                map_content_epoch=map_identity.content_epoch,
+                map_frame=map_identity.frame_id,
+                reason=reason,
+            )
+        except Exception:
+            logger.debug("Best-effort navd map prewarm failed", exc_info=True)
 
     def _stage_map(self, map_name: str) -> MapIdentity:
         payload = self._mapctl("stage", map_name, timeout_s=20.0)
@@ -1073,12 +1445,19 @@ class RuntimeModeController:
             except Exception:
                 nav = None
 
+        failed_steps: list[str] = []
         steps: list[tuple[str, Callable[[], Any]]] = []
-        if nav is not None:
-            steps.append(("stop_motion", lambda: nav.stop_motion("mode_switch_fallback")))
-        steps.append(("mapctl clear", lambda: self._mapctl("clear")))
-        steps.append(("slamctl start-odometry", lambda: self._slamctl("start-odometry", timeout_s=10.0, nav=nav)))
-        if nav is not None:
+        if nav is None:
+            failed_steps.append("nav_commands_unavailable")
+        else:
+            try:
+                self._confirm_motion_stop(nav, "mode_switch_fallback")
+            except ModeSwitchError as exc:
+                failed_steps.append(f"stop_motion: {exc}")
+                logger.warning("Fallback STOP not confirmed: %s", exc)
+        if not failed_steps:
+            steps.append(("mapctl clear", lambda: self._mapctl("clear")))
+            steps.append(("slamctl start-odometry", lambda: self._slamctl("start-odometry", timeout_s=10.0, nav=nav)))
             steps.append(
                 (
                     "navd configure_mode",
@@ -1096,10 +1475,32 @@ class RuntimeModeController:
             )
         for label, action in steps:
             try:
-                action()
-            except Exception:
+                result = action()
+                if isinstance(result, Mapping) and result.get("accepted") is False:
+                    reject = str(result.get("reason") or "rejected")
+                    failed_steps.append(f"{label}: {reject}")
+                    logger.warning("Fallback %s rejected: %s", label, reject)
+            except Exception as exc:
+                failed_steps.append(f"{label}: {exc}")
                 logger.warning("Fallback %s failed", label, exc_info=True)
 
+        if failed_steps:
+            self._state_dirty = True
+            combined_error = f"{error_message}; standby fallback incomplete ({'; '.join(failed_steps)})"
+            self._set_state(
+                replace(
+                    current,
+                    switching=False,
+                    target_mode=None,
+                    relocalization_pending=False,
+                    last_error=combined_error,
+                    updated_at=self._wall_clock(),
+                ),
+                notify=True,
+            )
+            return
+
+        self._state_dirty = False
         self._set_state(
             ModeState(
                 mode=DEFAULT_MODE,
@@ -1112,6 +1513,7 @@ class RuntimeModeController:
                 session_id=current.session_id,
                 switching=False,
                 target_mode=None,
+                relocalization_pending=False,
                 last_error=error_message,
                 updated_at=self._wall_clock(),
             ),

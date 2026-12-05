@@ -298,49 +298,5 @@ class TestKGBackedRoomPrediction(unittest.TestCase):
         self.assertEqual(predicted, "corridor")  # hand-coded fallback
 
 
-class TestTopologicalMemoryPersistence(unittest.TestCase):
-    """Test Topological Memory Persistence."""
-
-    def test_save_and_load(self):
-        import numpy as np
-
-        from memory.spatial.topological import TopologicalMemory
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "topo.json")
-
-            mem1 = TopologicalMemory(new_node_distance=2.0)
-            mem1.update_position(
-                np.array([0.0, 0.0, 0.0]),
-                visible_labels=["door", "sign"],
-                room_id=0,
-                room_name="corridor",
-            )
-            mem1.update_position(
-                np.array([5.0, 0.0, 0.0]),
-                visible_labels=["desk", "chair"],
-                room_id=1,
-                room_name="office",
-            )
-            self.assertTrue(mem1.save_to_file(path))
-
-            mem2 = TopologicalMemory(new_node_distance=2.0)
-            self.assertTrue(mem2.load_from_file(path))
-            self.assertEqual(len(mem2.nodes), 2)
-
-            # Check labels preserved
-            labels = set()
-            for n in mem2.nodes.values():
-                labels.update(n.visible_labels)
-            self.assertIn("door", labels)
-            self.assertIn("desk", labels)
-
-    def test_load_nonexistent(self):
-        from memory.spatial.topological import TopologicalMemory
-
-        mem = TopologicalMemory()
-        self.assertFalse(mem.load_from_file("/nonexistent.json"))
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -50,18 +50,27 @@ def _probe_brainstem() -> dict[str, Any]:
         max_age_s = 1.5
     stale = not math.isfinite(age_s) or age_s < -0.05 or age_s > max_age_s
     connected = payload.get("connected") is True
-    owner = str(adapter.get("control_owner") or "").strip()
+    owner = str(adapter.get("control_owner") or "").strip().lower()
+    owner_id = str(adapter.get("control_owner_id") or "").strip()
+    lease_valid = control.get("lease_valid") is True
+    external_owner = (
+        owner == "yunzhuo"
+        or (owner == "grpc" and bool(owner_id) and owner_id != "lingtu-driver")
+    )
     lease_held_externally = (
-        not connected
-        and bool(owner)
-        and (payload.get("last_error") == "lease_missing" or control.get("decision") == "lease_missing")
+        (
+            not connected
+            and bool(owner)
+            and (payload.get("last_error") == "lease_missing" or control.get("decision") == "lease_missing")
+        )
+        or (external_owner and not lease_valid)
     )
     if stale:
         status = "stale"
-    elif connected:
-        status = "connected"
     elif lease_held_externally:
         status = "standby"
+    elif connected:
+        status = "connected"
     else:
         status = "unreachable"
 

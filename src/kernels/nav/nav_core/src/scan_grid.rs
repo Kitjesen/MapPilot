@@ -181,16 +181,6 @@ pub struct LtScanGridConfig {
     pub prediction_count: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtScanBodyConfig {
-    pub parts: *const LtNavBodyPart,
-    pub part_count: usize,
-    pub margin_m: f64,
-    pub horizontal_margin_m: f64,
-    pub terrain_handle: *const crate::LtNavTerrainHandle,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScanBitmaps<'a> {
     pub inflated: &'a [u8],

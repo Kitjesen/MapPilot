@@ -1082,7 +1082,7 @@ def test_inspection_product_gnss_session_reaches_formal_feeder(monkeypatch, tmp_
     from lingtu.assembly.compile_plan import compile_run_plan
 
     plan = compile_run_plan(
-        "inspection", "sim", robot="doso/thunder_v4",
+        "nav", "sim", robot="doso/thunder_v4",
         env_config={"backend": "mujoco", "session": "sim/sessions/products/doso/thunder_v4/gnss.yaml"},
     )
     services = FakeServices(stop_after_readiness=False, stop_after_waits=50)

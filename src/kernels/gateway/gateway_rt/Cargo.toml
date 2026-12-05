@@ -1,0 +1,52 @@
+[package]
+name = "lingtu_gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust HTTP/WS/SSE Gateway Server for LingTu"
+
+[lib]
+name = "lingtu_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lingtu_gateway"
+path = "src/bin/lingtu_gateway.rs"
+
+[[bin]]
+name = "lingtu"
+path = "src/bin/lingtu.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "matched-path", "original-uri", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+libc = "0.2"
+mime = "0.3"
+parking_lot = "0.12"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+lingtu_camera_rt = { path = "../../media/camera_rt" }
+lingtu_inspection_core_rs = { path = "../../nav/inspection_core" }
+lingtu_map_core_rs = { path = "../../maps/map_core" }
+lingtu_nav_client = { path = "../../nav/nav_client" }
+lingtu_pointcloud_codec = { path = "../pointcloud_codec" }
+lingtu_recording_core_rs = { path = "../../recording/recording_core" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }

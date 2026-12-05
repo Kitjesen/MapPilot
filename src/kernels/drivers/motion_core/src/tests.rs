@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ffi::CStr;
 
 use crate::common::*;
 use crate::config::*;
@@ -9,7 +8,6 @@ use crate::posture::*;
 use crate::profile_switch::*;
 use crate::status::*;
 use crate::writer_gate::*;
-use crate::*;
 
 const MS: i64 = 1_000_000;
 const SEC: i64 = 1_000_000_000;
@@ -500,6 +498,7 @@ impl PostureBody for MockPostureBody {
             damp: false,
             motor_power: true,
             external_control: true,
+            control_lease: false,
         }
     }
     fn external_state(&self) -> ExternalState {
@@ -717,50 +716,4 @@ fn status_motion_run_and_json() {
     assert!(json.contains("\"odometry_to_command_ratio\": 0.466667"));
     assert!(json.contains("\"end_output_kind\": \"commanded_zero\""));
     assert_eq!(json_escape("a\"b\\c\n\x01中文"), "a\\\"b\\\\c\\n中文");
-}
-
-// --- C ABI Probe & Lifecycle Tests ---
-
-#[test]
-fn ffi_probes_and_core_handle() {
-    assert_eq!(lt_motion_core_abi_version(), LT_MOTION_CORE_ABI_VERSION);
-    assert!(lt_motion_core_state_size() > 0);
-    assert!(lt_motion_status_input_size() > 0);
-
-    let rc = lt_motion_core_validate_limits(std::ptr::null());
-    assert_eq!(rc, LT_MOTION_ERR_NULL_PTR);
-    assert_eq!(lt_motion_last_error_code(), LT_MOTION_ERR_NULL_PTR);
-    let err = unsafe { CStr::from_ptr(lt_motion_last_error()) }
-        .to_str()
-        .unwrap();
-    assert!(!err.is_empty());
-
-    let limits = LtMotionLimits {
-        max_linear_mps: 1.0,
-        max_angular_rps: 1.0,
-        command_timeout_ns: 200 * MS,
-    };
-    let handle = lt_motion_core_create(&limits, LtMotionStr::from_str("host-boot"));
-    assert!(!handle.is_null());
-
-    let mut has_action = 0u8;
-    let mut action = LtMotionAction::default();
-    assert_eq!(
-        lt_motion_core_handle_accept(
-            handle,
-            LtMotionStr::from_str("body"),
-            0.5,
-            0.0,
-            0.0,
-            1000 * MS,
-            &mut has_action,
-            &mut action,
-        ),
-        LT_MOTION_OK
-    );
-    assert_eq!(has_action, 1);
-    close(action.velocity.vx_mps, 0.5);
-
-    assert_eq!(lt_motion_core_handle_reset(handle), LT_MOTION_OK);
-    lt_motion_core_destroy(handle);
 }

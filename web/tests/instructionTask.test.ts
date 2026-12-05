@@ -569,12 +569,12 @@ test('non-scene workspaces hide the idle composer but retain active task control
   assert.doesNotMatch(active, /<input/)
   const visible = (changes: Partial<AgentTaskStatusResponse>) => render({ ...idle, task: { ...task, status: status(changes) } }).split('<details')[0]
   for (const state of ['FAILED', 'RECOVERING', 'PAUSED']) {
-    assert.match(visible({ navigation: { state, reason: 'local_blocked' } }), /局部路线受阻。/)
+    assert.match(visible({ navigation: { state, reason: 'local_blocked' } }), /局部受阻/)
   }
   assert.match(visible({ state: 'failed', failure_reason: 'llm_timeout' }), /模型响应超时，任务没有继续执行。/)
   assert.doesNotMatch(visible({ navigation: { state: 'EXECUTING', reason: 'path_active' } }), /Navigation status|导航状态/)
   const unconfirmed = render({ ...idle, task: { ...task, statusSource: 'ack', status: status({ navigation: { state: 'FAILED', reason: 'local_blocked' } }) } }).split('<details')[0]
-  assert.doesNotMatch(unconfirmed, /局部路线受阻。/)
+  assert.doesNotMatch(unconfirmed, /局部受阻/)
   assert.match(render({ ...idle, sending: true }), /正在发送指令/)
   assert.match(render({ ...idle, error: '服务未连接' }), /服务未连接/)
   const receipt = render({ ...idle, receipt: { instruction: '现在什么状态', operation: 'query', message: '当前空闲' } })

@@ -40,10 +40,7 @@ test('decode rate clears on disconnect or stream replacement', () => {
 })
 
 test('video decode rate is displayed only for WebRTC playback', async () => {
-  const feed = readFileSync(new URL('../src/components/CameraFeed.tsx', import.meta.url), 'utf8')
   const pip = readFileSync(new URL('../src/components/scene/CameraPip.tsx', import.meta.url), 'utf8')
-  assert.match(feed, /useVideoDecodeRate\(videoRef, whepStream, whepConnected\)/)
-  assert.match(feed, /videoFps=\{videoFps\}/)
   assert.match(pip, /cameraDecodeFps/)
 })
 

@@ -9,10 +9,9 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NATIVE = ROOT / "src" / "drivers" / "real" / "motion"
-DOSO = NATIVE / "robots" / "doso"
-PROTOCOL = DOSO / "protocol" / "brainstem_api"
-TESTS = ROOT / "tests" / "drivers" / "real" / "motion"
+LEGACY_NATIVE = ROOT / "src" / "drivers" / "real" / "motion"
+MOTION_CORE = ROOT / "src" / "kernels" / "drivers" / "motion_core"
+PROTOCOL = MOTION_CORE / "proto" / "brainstem_api"
 
 EXPECTED_SOURCE = {
     "url": "https://github.com/Kitjesen/brainstem_api.git",
@@ -40,7 +39,8 @@ def _sha256(path: Path) -> str:
 
 
 def test_native_driver_uses_one_pinned_brainstem_api_snapshot() -> None:
-    assert not (NATIVE / "brainstem.proto").exists()
+    assert not LEGACY_NATIVE.exists()
+    assert not (ROOT / "tests" / "drivers" / "real" / "motion").exists()
     assert (PROTOCOL / "VERSION").read_text(encoding="utf-8").strip() == "0.0.1"
 
     source = json.loads((PROTOCOL / "SOURCE.json").read_text(encoding="utf-8"))
@@ -50,25 +50,20 @@ def test_native_driver_uses_one_pinned_brainstem_api_snapshot() -> None:
 
 
 def test_doso_uses_the_brainstem_client_sdk() -> None:
-    cmake = (NATIVE / "CMakeLists.txt").read_text(encoding="utf-8")
-    doso_header = (DOSO / "doso.hpp").read_text(encoding="utf-8")
-    doso = (DOSO / "doso.cpp").read_text(encoding="utf-8")
-    test_io = (TESTS / "test_doso_io.cpp").read_text(encoding="utf-8")
+    cargo = (MOTION_CORE / "Cargo.toml").read_text(encoding="utf-8")
+    proto = (MOTION_CORE / "src" / "runtime" / "proto.rs").read_text(encoding="utf-8")
+    doso = (MOTION_CORE / "src" / "runtime" / "doso.rs").read_text(encoding="utf-8")
+    tests_rs = (MOTION_CORE / "src" / "runtime" / "tests.rs").read_text(encoding="utf-8")
 
-    assert "find_package(BrainstemClient CONFIG REQUIRED)" in cmake
-    assert "brainstem::client" in cmake
-    assert "protocol/brainstem_api" in cmake
-    assert "brainstem_api/cms.proto" in cmake
-    assert "brainstem_api/common.proto" in cmake
-    assert "brainstem_api/recovery.proto" in cmake
-    assert "brainstem.proto" not in cmake
-    assert "class Doso final" in doso_header
-    assert "DosoBackend" not in doso_header + doso
-    assert "ThunderBackend" not in doso_header + doso
-    assert '#include <brainstem/client.hpp>' in doso
-    assert "#include <grpc" not in doso
-    assert "grpc::" not in doso
-    assert "#include <google/protobuf" not in doso
-    assert "lease_token" not in doso
-    assert not (DOSO / "brainstem.cpp").exists()
-    assert '"brainstem_api/cms.grpc.pb.h"' in test_io
+    assert not LEGACY_NATIVE.exists()
+    assert not (MOTION_CORE / "src" / "ffi").exists()
+    assert not (MOTION_CORE / "include").exists()
+    assert 'name = "lingtu_driver"' in cargo
+    assert 'tonic = ' in cargo
+    assert 'prost = ' in cargo
+    assert "brainstem.api.v1.RobotControl" in proto
+    assert "brainstem.api.v1.RobotExternalControl" in proto
+    assert "DosoBody" in doso
+    assert "RobotControlClient" in doso
+    assert "ExternalControlClient" in doso
+    assert "DosoBody" in tests_rs

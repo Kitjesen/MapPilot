@@ -92,6 +92,46 @@ const _: () = {
     assert!(offset_of!(SlotHeader, guard_end) == 248);
 };
 
+struct ColorFrameLayout {
+    pixel_format: &'static str,
+    visible_row_bytes: usize,
+    row_count: usize,
+    expected_payload_bytes: usize,
+}
+
+fn color_frame_layout(
+    encoding: &str,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<ColorFrameLayout> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (pixel_format, visible_row_bytes, row_count) = match encoding {
+        "rgb8" => ("rgb24", (width as usize).checked_mul(3)?, height as usize),
+        "bgr8" => ("bgr24", (width as usize).checked_mul(3)?, height as usize),
+        "nv12" => {
+            if width % 2 != 0 || height % 2 != 0 {
+                return None;
+            }
+            let h = height as usize;
+            ("nv12", width as usize, h.checked_add(h / 2)?)
+        }
+        _ => return None,
+    };
+    if (stride as usize) < visible_row_bytes {
+        return None;
+    }
+    let expected_payload_bytes = (stride as usize).checked_mul(row_count)?;
+    Some(ColorFrameLayout {
+        pixel_format,
+        visible_row_bytes,
+        row_count,
+        expected_payload_bytes,
+    })
+}
+
 fn system_error(operation: &str, err: io::Error) -> RecError {
     RecError::runtime(format!("{operation} failed: {err}"))
 }
@@ -431,19 +471,15 @@ impl PosixShmCameraFrameSource {
         let encoding = std::str::from_utf8(&snapshot.encoding[..enc_len])
             .map_err(|_| RecError::runtime("camera SHM encoding field is invalid"))?
             .to_owned();
-        if encoding != "rgb8" && encoding != "bgr8" {
+        if encoding != "rgb8" && encoding != "bgr8" && encoding != "nv12" {
             return Err(RecError::runtime(
-                "camera recorder accepts only rgb8 or bgr8 SHM frames",
+                "camera recorder accepts only rgb8, bgr8, or nv12 SHM frames",
             ));
         }
         let frame_id = fixed_string(&snapshot.frame_id, "frame_id")?;
-        let min_stride = snapshot.width.checked_mul(3);
-        let expected_payload = (snapshot.stride as usize).checked_mul(snapshot.height as usize);
+        let layout = color_frame_layout(&encoding, snapshot.width, snapshot.height, snapshot.stride);
         if snapshot.timestamp_ns == 0
-            || snapshot.width == 0
-            || snapshot.height == 0
-            || min_stride.map_or(true, |ms| snapshot.stride < ms)
-            || expected_payload != Some(payload_len)
+            || layout.map_or(true, |l| l.expected_payload_bytes != payload_len)
         {
             return Err(RecError::runtime("camera SHM color geometry is invalid"));
         }
@@ -1040,12 +1076,10 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
         if self.child.is_some() || self.stdin.is_some() {
             return Err(RecError::logic("FFmpeg camera segment is already open"));
         }
-        let min_stride = input_stream.width.checked_mul(3);
         if path.as_os_str().is_empty()
             || input_stream.width == 0
             || input_stream.height == 0
-            || min_stride.map_or(true, |ms| input_stream.stride < ms)
-            || (input_stream.encoding != "rgb8" && input_stream.encoding != "bgr8")
+            || !matches!(input_stream.encoding.as_str(), "rgb8" | "bgr8" | "nv12")
             || !input_stream.nominal_fps.is_finite()
             || input_stream.nominal_fps <= 0.0
         {
@@ -1058,6 +1092,16 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
                 "FFmpeg camera encoder uses yuv420p and requires even frame dimensions",
             ));
         }
+        let Some(layout) = color_frame_layout(
+            &input_stream.encoding,
+            input_stream.width,
+            input_stream.height,
+            input_stream.stride,
+        ) else {
+            return Err(RecError::invalid_arg(
+                "FFmpeg camera stream description is invalid",
+            ));
+        };
         if path.exists() {
             return Err(RecError::runtime(format!(
                 "FFmpeg camera output already exists: {}",
@@ -1065,11 +1109,7 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
             )));
         }
 
-        let pixel_format = if input_stream.encoding == "rgb8" {
-            "rgb24"
-        } else {
-            "bgr24"
-        };
+        let pixel_format = layout.pixel_format;
         let video_size = format!("{}x{}", input_stream.width, input_stream.height);
         // Rust f64 formatting is always C-locale dot-decimal invariant.
         let fps = format!("{}", input_stream.nominal_fps);
@@ -1141,28 +1181,28 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
         let Some(stream) = self.stream.as_ref() else {
             return Err(RecError::logic("FFmpeg camera segment is not open"));
         };
-        let expected_len = (frame.stride as usize).checked_mul(frame.height as usize);
+        let layout = color_frame_layout(&frame.encoding, frame.width, frame.height, frame.stride);
         if frame.width != stream.width
             || frame.height != stream.height
             || frame.stride != stream.stride
             || frame.encoding != stream.encoding
-            || expected_len != Some(frame.payload.len())
+            || layout.as_ref().map_or(true, |l| l.expected_payload_bytes != frame.payload.len())
         {
             return Err(RecError::runtime(
                 "camera frame does not match the open FFmpeg stream",
             ));
         }
+        let layout = layout.unwrap();
         let Some(stdin) = self.stdin.as_ref() else {
             return Err(RecError::logic("FFmpeg camera segment is not open"));
         };
         let raw_fd = stdin.as_raw_fd();
-        let visible_row_size = (frame.width as usize) * 3;
-        let write_result = if frame.stride as usize == visible_row_size {
+        let write_result = if frame.stride as usize == layout.visible_row_bytes {
             write_all_no_sigpipe(raw_fd, &frame.payload)
         } else {
-            (0..frame.height as usize).try_for_each(|row| {
+            (0..layout.row_count).try_for_each(|row| {
                 let start = row * (frame.stride as usize);
-                write_all_no_sigpipe(raw_fd, &frame.payload[start..start + visible_row_size])
+                write_all_no_sigpipe(raw_fd, &frame.payload[start..start + layout.visible_row_bytes])
             })
         };
         if let Err(err) = write_result {

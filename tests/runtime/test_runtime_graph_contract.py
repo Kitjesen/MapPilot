@@ -11,8 +11,6 @@ from lingtu.assembly.config.validation import validate_product
 from lingtu.assembly.graph import (
     RuntimeGraph,
     load_runtime_graph,
-    render_env_mermaid,
-    render_product_markdown,
     resolve_env_implementation,
     resolve_processes,
     validate_runtime_graph,
@@ -156,8 +154,10 @@ def test_runtime_graph_contracts_are_valid() -> None:
     assert {product["schema_version"] for product in graph.products.values()} == {"lingtu.runtime_graph.product.v3"}
     assert "robot_config_ref" not in graph.envs["real"]
     assert set(graph.envs["sim"]["backends"]) == {"mujoco"}
-    assert "inspection" in graph.envs["sim"]["supported_products"]
-    assert "inspection" in graph.envs["sim"]["backends"]["mujoco"]["supported_products"]
+    assert "nav" in graph.envs["sim"]["supported_products"]
+    assert "nav" in graph.envs["sim"]["backends"]["mujoco"]["supported_products"]
+    assert "inspection" not in graph.envs["sim"]["supported_products"]
+    assert "tracking" not in graph.envs["sim"]["supported_products"]
     assert "default_backend" not in graph.envs["sim"]
     assert validate_runtime_graph(graph) == []
 
@@ -227,7 +227,7 @@ def test_camera_variant_keeps_base_processes_and_optional_video(camera_in_base: 
     }
     original = deepcopy(spec)
 
-    selected = resolve_product_variant_spec("tracking", spec)
+    selected = resolve_product_variant_spec("nav", spec)
 
     assert selected["processes"] == list(dict.fromkeys([*processes, "camera", "video"]))
     assert "traversability" in selected["processes"]
@@ -600,16 +600,19 @@ def test_nav_acceptance_selects_local_planner_without_creating_another_product()
 
 def test_inspection_reuses_scan_navigation_without_traversability_process() -> None:
     graph = load_runtime_graph()
-    inspection = graph.products["inspection"]
+    semantic_nav = resolve_product_variant_spec(
+        "nav", graph.products["nav"], product_variant="semantic"
+    )
 
-    assert inspection["native_nav"]["global_planner"] == "octoplanner3d"
-    assert inspection["native_nav"]["local_planner"] == "scan"
-    assert "local_planners" not in inspection["native_nav"]
-    assert inspection["native_nav"]["use_traversability_cost"] is False
-    assert "local_planner_collision_scoring" in inspection["capabilities"]
-    assert "local_planner_collision_and_traversability_scoring" not in inspection["capabilities"]
-    assert "/nav/traversability" not in inspection["topics"]
-    assert "traversability" not in inspection["processes"]
+    assert "inspection" not in graph.products
+    assert "tracking" not in graph.products
+    assert semantic_nav["native_nav"]["global_planner"] == "octoplanner3d"
+    assert semantic_nav["native_nav"]["local_planner"] == "scan"
+    assert semantic_nav["native_nav"]["use_traversability_cost"] is False
+    assert "local_planner_collision_scoring" in semantic_nav["capabilities"]
+    assert "local_planner_collision_and_traversability_scoring" not in semantic_nav["capabilities"]
+    assert "/nav/traversability" not in semantic_nav["topics"]
+    assert "traversability" not in semantic_nav["processes"]
 
 
 @pytest.mark.parametrize("mutation", ("missing", "unknown", "ambiguous"))
@@ -1568,7 +1571,7 @@ def test_operator_motion_observability_consumers_are_truthful() -> None:
     graph = load_runtime_graph()
     ack = graph.topic_contracts[TOPICS.operator_motion_ack]
     status = graph.topic_contracts[TOPICS.operator_motion_status]
-    client_rs = (REPO_ROOT / "src/kernels/nav/nav_rt/src/nav_client_c_api.rs").read_text(encoding="utf-8")
+    client_rs = (REPO_ROOT / "src/kernels/nav/nav_client/src/nav_client_c_api.rs").read_text(encoding="utf-8")
 
     assert ack["consumers"] == ["operator_motion_adapter"]
     assert {(binding["owner"], binding["direction"], binding["port"]) for binding in ack["port_bindings"]} == {
@@ -1691,8 +1694,7 @@ def test_tare_goal_status_is_a_field_endpoint_lifecycle_contract() -> None:
         ("explore", "live"),
         ("explore", "map"),
         ("nav", None),
-        ("inspection", None),
-        ("tracking", None),
+        ("nav", "semantic"),
     ):
         contract = resolve_product_variant_spec(
             product_name,
@@ -1735,8 +1737,8 @@ def test_directed_exploration_intent_reuses_the_existing_command_ack_boundary() 
 
 def test_inspection_product_requires_its_native_task_and_status_topics() -> None:
     graph = load_runtime_graph()
-    inspection = graph.products["inspection"]
-    contract = resolve_product_variant_spec("inspection", inspection)
+    nav = graph.products["nav"]
+    contract = resolve_product_variant_spec("nav", nav, product_variant="semantic")
 
     assert set(INSPECTION_DDS_TOPICS) <= set(contract["topics"])
 
@@ -1937,7 +1939,8 @@ def test_runtime_graph_checks_env_topic_closure_for_non_default_variant() -> Non
 def test_runtime_graph_rejects_duplicate_session_defaults() -> None:
     graph = load_runtime_graph()
     products = deepcopy(graph.products)
-    products["tracking"]["default_for_session_mode"] = True
+    products["nav_duplicate"] = deepcopy(products["nav"])
+    products["nav_duplicate"]["name"] = "nav_duplicate"
     broken = RuntimeGraph(
         root=graph.root,
         topics=graph.topics,
@@ -1987,40 +1990,3 @@ def test_real_product_rejects_noncanonical_or_duplicate_driver() -> None:
     assert "real_product_driver_boundary_drift" in codes
     assert "real_product_duplicate_driver" in codes
     assert {issue.scope for issue in issues} == {"product:nav"}
-
-
-def test_runtime_graph_renderers_emit_human_readable_contracts() -> None:
-    mermaid = render_env_mermaid(
-        "sim",
-        env_config={"backend": "mujoco"},
-    )
-    markdown = render_product_markdown("nav")
-
-    assert mermaid.startswith("flowchart LR")
-    assert 'env["sim"]' in mermaid
-    assert 'backend["mujoco"]' in mermaid
-    assert TOPICS.lidar_scan in mermaid
-    assert "# nav" in markdown
-    assert f"`{TOPICS.odometry}`" in markdown
-    assert "native localization" in markdown.lower()
-    assert "## Forbidden Modules" in markdown
-    assert "`SlamBridgeModule`" not in markdown
-
-
-def test_env_renderer_rejects_missing_endpoint_contract() -> None:
-    graph = load_runtime_graph()
-    envs = deepcopy(graph.envs)
-    del envs["sim"]["backends"]["mujoco"]["endpoints"]["contract"]
-    broken = RuntimeGraph(
-        root=graph.root,
-        topics=graph.topics,
-        products=graph.products,
-        envs=envs,
-    )
-
-    with pytest.raises(ValueError, match=r"endpoints\.contract"):
-        render_env_mermaid(
-            "sim",
-            graph=broken,
-            env_config={"backend": "mujoco"},
-        )

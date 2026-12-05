@@ -1,2 +1,2 @@
-"""Vision-grounded decision helpers for bbox servoing, VLM, and Re-ID."""
+"""Vision-grounded decision helpers for person tracking and visual servoing."""
 

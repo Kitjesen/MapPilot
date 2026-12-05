@@ -10,13 +10,11 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException, Query
 
 from gateway.schemas import (
-    AgentEnvironmentCreateRequest,
     AgentWorkspaceCheckpointRequest,
     AgentWorkspaceCreateRequest,
 )
 
 if TYPE_CHECKING:
-    from gateway.services.agent_environment import AgentEnvironmentStore
     from gateway.services.agent_workspace import AgentWorkspaceStore
 
 
@@ -43,41 +41,15 @@ def _run(operation):
         return operation()
     except WorkspaceError as exc:
         status = 404 if exc.reason.endswith("_not_found") else 409
-        if exc.reason in {"repository_not_found", "workspace_metadata_invalid", "environment_metadata_invalid"}:
+        if exc.reason in {"repository_not_found", "workspace_metadata_invalid"}:
             status = 503
         raise HTTPException(status, detail={"reason": exc.reason, "message": exc.message}) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise HTTPException(503, detail={"reason": "workspace_unavailable", "message": str(exc)}) from exc
 
 
-def _environment_store(gw) -> AgentEnvironmentStore:
-    from gateway.services.agent_environment import AgentEnvironmentStore
-
-    current = getattr(gw, "_agent_environment_store", None)
-    if current is not None:
-        return current
-    root = Path(os.environ.get("LINGTU_AGENT_REPO_ROOT") or Path.cwd()).resolve()
-    current = AgentEnvironmentStore(root / ".lingtu" / "agent-environments.json")
-    gw._agent_environment_store = current
-    return current
-
-
 def register_agent_workspace_routes(app, gw) -> None:
     """Expose only development workspaces; robot runtime has a separate owner."""
-
-    @app.get("/api/v1/agent/environments")
-    async def list_agent_environments():
-        return {"environments": _run(lambda: _environment_store(gw).list(_store(gw).repo_root))}
-
-    @app.post("/api/v1/agent/environments", status_code=201)
-    async def create_agent_environment(body: AgentEnvironmentCreateRequest):
-        return _run(lambda: _environment_store(gw).add(
-            body.name, body.endpoint, body.cwd, body.capabilities))
-
-    @app.delete("/api/v1/agent/environments/{environment_id}")
-    async def delete_agent_environment(environment_id: str):
-        _run(lambda: _environment_store(gw).delete(environment_id))
-        return {"environment_id": environment_id, "deleted": True}
 
     @app.get("/api/v1/agent/workspaces")
     async def list_agent_workspaces():

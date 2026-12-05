@@ -2,7 +2,6 @@
 //! power-law adaptive voxel size controller.
 
 use std::cell::RefCell;
-use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::deskew::LtSlamPoint;
@@ -110,12 +109,10 @@ fn pack_fast_voxel_key(x: i64, y: i64, z: i64) -> Option<u64> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn hash_packed_u64(k: u64) -> u64 {
-    let mut h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^ (h >> 31)
+    let h = k.wrapping_mul(0x517cc1b727220a95);
+    h ^ (h >> 32)
 }
 
 /// Reusable zero-allocation open-addressing voxel set using compact `u64` packed keys
@@ -126,6 +123,7 @@ struct FlatVoxelSet {
     stamps: Vec<u32>,
     generation: u32,
     mask: usize,
+    shift: u32,
     overflow_keys: Vec<[i64; 3]>,
 }
 
@@ -136,6 +134,7 @@ impl FlatVoxelSet {
             stamps: Vec::new(),
             generation: 1,
             mask: 0,
+            shift: 63,
             overflow_keys: Vec::new(),
         }
     }
@@ -149,6 +148,7 @@ impl FlatVoxelSet {
             self.stamps.resize(needed, 0);
             self.generation = 1;
             self.mask = needed - 1;
+            self.shift = 64 - needed.trailing_zeros();
         } else {
             self.generation = self.generation.wrapping_add(1);
             if self.generation == 0 {
@@ -158,11 +158,12 @@ impl FlatVoxelSet {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert(&mut self, key: [i64; 3]) -> bool {
         if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
-            let mut slot = (hash_packed_u64(pk) as usize) & self.mask;
+            let mut slot = ((pk.wrapping_mul(0x517cc1b727220a95)) >> self.shift) as usize;
             let gen = self.generation;
+            let mask = self.mask;
             loop {
                 if self.stamps[slot] != gen {
                     self.stamps[slot] = gen;
@@ -172,7 +173,7 @@ impl FlatVoxelSet {
                 if self.packed_keys[slot] == pk {
                     return false;
                 }
-                slot = (slot + 1) & self.mask;
+                slot = (slot + 1) & mask;
             }
         }
         if self.overflow_keys.contains(&key) {
@@ -182,15 +183,6 @@ impl FlatVoxelSet {
             true
         }
     }
-}
-
-#[inline]
-fn curvature_cmp(a: f32, b: f32) -> Ordering {
-    // Normalize signed zeros so equal ties preserve original order while
-    // guaranteeing a total order if any curvature sample is NaN.
-    let na = if a == 0.0 { 0.0_f32 } else { a };
-    let nb = if b == 0.0 { 0.0_f32 } else { b };
-    na.total_cmp(&nb)
 }
 
 pub struct ScaleAwareVoxelizer {
@@ -204,6 +196,7 @@ pub struct ScaleAwareVoxelizer {
     voxel_set: FlatVoxelSet,
     finite_indices: Vec<u32>,
     probe_ranges: Vec<f64>,
+    mapping_pairs: Vec<(f32, u32)>,
     mapping_scratch: Vec<u32>,
     estimation_scratch: Vec<u32>,
 }
@@ -230,6 +223,7 @@ impl ScaleAwareVoxelizer {
             voxel_set: FlatVoxelSet::new(),
             finite_indices: Vec::new(),
             probe_ranges: Vec::new(),
+            mapping_pairs: Vec::new(),
             mapping_scratch: Vec::new(),
             estimation_scratch: Vec::new(),
         })
@@ -317,7 +311,7 @@ impl ScaleAwareVoxelizer {
         (scale_indicator, setpoint, tracking_error)
     }
 
-    pub fn process_strided_indices(
+    fn process_strided_core(
         &mut self,
         buf: &[f32],
         point_count: usize,
@@ -326,8 +320,6 @@ impl ScaleAwareVoxelizer {
         curvature_offset: usize,
         scan_end_time: f64,
         blind_distance: f64,
-        mapping_out: &mut [u32],
-        estimation_out: &mut [u32],
     ) -> Result<LtSlamScaleVoxelStats, &'static str> {
         if stride_floats < 4 || xyz_offset + 3 > stride_floats || curvature_offset >= stride_floats {
             return Err("invalid strided point layout");
@@ -350,8 +342,13 @@ impl ScaleAwareVoxelizer {
             ..Default::default()
         };
 
+        // 1. Fused finite/blind filter + probe voxelization at current `leaf_size`.
+        let probe_leaf = self.leaf_size;
         self.finite_indices.clear();
         self.finite_indices.reserve(point_count);
+        self.voxel_set.prepare(point_count);
+        self.probe_ranges.clear();
+        self.probe_ranges.reserve(point_count);
         for i in 0..point_count {
             let base = i * stride_floats + xyz_offset;
             let x = buf[base] as f64;
@@ -360,30 +357,20 @@ impl ScaleAwareVoxelizer {
             let r2 = x * x + y * y + z * z;
             if r2.is_finite() && r2 >= blind_sq {
                 self.finite_indices.push(i as u32);
+                let key = [
+                    (x / probe_leaf).floor() as i64,
+                    (y / probe_leaf).floor() as i64,
+                    (z / probe_leaf).floor() as i64,
+                ];
+                if self.voxel_set.insert(key) {
+                    self.probe_ranges.push(r2);
+                }
             }
         }
         if self.finite_indices.is_empty() {
+            self.mapping_scratch.clear();
+            self.estimation_scratch.clear();
             return Ok(stats);
-        }
-
-        // 1. Probe voxelization at current `leaf_size` to measure range median & density.
-        let probe_leaf = self.leaf_size;
-        self.voxel_set.prepare(self.finite_indices.len());
-        self.probe_ranges.clear();
-        self.probe_ranges.reserve(self.finite_indices.len());
-        for &idx in &self.finite_indices {
-            let base = (idx as usize) * stride_floats + xyz_offset;
-            let x = buf[base] as f64;
-            let y = buf[base + 1] as f64;
-            let z = buf[base + 2] as f64;
-            let key = [
-                (x / probe_leaf).floor() as i64,
-                (y / probe_leaf).floor() as i64,
-                (z / probe_leaf).floor() as i64,
-            ];
-            if self.voxel_set.insert(key) {
-                self.probe_ranges.push(x * x + y * y + z * z);
-            }
         }
 
         let probe_count = self.probe_ranges.len();
@@ -395,28 +382,34 @@ impl ScaleAwareVoxelizer {
         let (scale_indicator, setpoint, tracking_error) =
             self.step_controller(probe_count, median_range, scan_end_time);
 
-        // 2. Dense mapping selection (`leaf_size * 0.5`), stable-sorted by curvature.
+        // 2. Dense mapping selection (`leaf_size * 0.5`), sorted by (curvature, original_idx)
+        //    in L1-hot 8-byte pairs with zero heap scratch (identical to stable curvature sort).
         let map_leaf = self.leaf_size * 0.5;
         self.voxel_set.prepare(self.finite_indices.len());
-        self.mapping_scratch.clear();
+        self.mapping_pairs.clear();
         for &idx in &self.finite_indices {
-            let base = (idx as usize) * stride_floats + xyz_offset;
+            let row = (idx as usize) * stride_floats;
+            let base = row + xyz_offset;
             let key = [
                 ((buf[base] as f64) / map_leaf).floor() as i64,
                 ((buf[base + 1] as f64) / map_leaf).floor() as i64,
                 ((buf[base + 2] as f64) / map_leaf).floor() as i64,
             ];
             if self.voxel_set.insert(key) {
-                self.mapping_scratch.push(idx);
+                let raw_c = buf[row + curvature_offset];
+                let norm_c = if raw_c == 0.0 { 0.0_f32 } else { raw_c };
+                self.mapping_pairs.push((norm_c, idx));
             }
         }
-        self.mapping_scratch.sort_by(|&a, &b| {
-            let ca = buf[(a as usize) * stride_floats + curvature_offset];
-            let cb = buf[(b as usize) * stride_floats + curvature_offset];
-            curvature_cmp(ca, cb)
-        });
+        self.mapping_pairs
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.mapping_scratch.clear();
+        self.mapping_scratch.reserve(self.mapping_pairs.len());
+        for &(_, idx) in &self.mapping_pairs {
+            self.mapping_scratch.push(idx);
+        }
 
-        // 3. Coarse estimation selection (`leaf_size`) from `mapping_scratch` (exact subset!).
+        // 3. Coarse estimation selection (`leaf_size`) from `mapping_scratch` (already sorted!).
         let est_leaf = self.leaf_size;
         self.voxel_set.prepare(self.mapping_scratch.len());
         self.estimation_scratch.clear();
@@ -431,19 +424,6 @@ impl ScaleAwareVoxelizer {
                 self.estimation_scratch.push(idx);
             }
         }
-        self.estimation_scratch.sort_by(|&a, &b| {
-            let ca = buf[(a as usize) * stride_floats + curvature_offset];
-            let cb = buf[(b as usize) * stride_floats + curvature_offset];
-            curvature_cmp(ca, cb)
-        });
-
-        if mapping_out.len() < self.mapping_scratch.len()
-            || estimation_out.len() < self.estimation_scratch.len()
-        {
-            return Err("output index capacity too small");
-        }
-        mapping_out[..self.mapping_scratch.len()].copy_from_slice(&self.mapping_scratch);
-        estimation_out[..self.estimation_scratch.len()].copy_from_slice(&self.estimation_scratch);
 
         stats.leaf_size = self.leaf_size;
         stats.median_range = median_range;
@@ -452,6 +432,35 @@ impl ScaleAwareVoxelizer {
         stats.tracking_error = tracking_error;
         stats.mapping_count = self.mapping_scratch.len();
         stats.estimation_count = self.estimation_scratch.len();
+        Ok(stats)
+    }
+
+    pub fn process_strided_indices(
+        &mut self,
+        buf: &[f32],
+        point_count: usize,
+        stride_floats: usize,
+        xyz_offset: usize,
+        curvature_offset: usize,
+        scan_end_time: f64,
+        blind_distance: f64,
+        mapping_out: &mut [u32],
+        estimation_out: &mut [u32],
+    ) -> Result<LtSlamScaleVoxelStats, &'static str> {
+        let stats = self.process_strided_core(
+            buf,
+            point_count,
+            stride_floats,
+            xyz_offset,
+            curvature_offset,
+            scan_end_time,
+            blind_distance,
+        )?;
+        if mapping_out.len() < stats.mapping_count || estimation_out.len() < stats.estimation_count {
+            return Err("output index capacity too small");
+        }
+        mapping_out[..stats.mapping_count].copy_from_slice(&self.mapping_scratch);
+        estimation_out[..stats.estimation_count].copy_from_slice(&self.estimation_scratch);
         Ok(stats)
     }
 
@@ -467,9 +476,7 @@ impl ScaleAwareVoxelizer {
         let float_slice = unsafe {
             std::slice::from_raw_parts(points.as_ptr() as *const f32, points.len() * 8)
         };
-        let mut map_idx = vec![0u32; points.len()];
-        let mut est_idx = vec![0u32; points.len()];
-        let stats = self.process_strided_indices(
+        let stats = self.process_strided_core(
             float_slice,
             points.len(),
             8,
@@ -477,21 +484,19 @@ impl ScaleAwareVoxelizer {
             7,
             scan_end_time,
             blind_distance,
-            &mut map_idx,
-            &mut est_idx,
         )?;
         if mapping_out.len() < stats.mapping_count || estimation_out.len() < stats.estimation_count {
             return Err("output point capacity too small");
         }
         for (dst, &idx) in mapping_out[..stats.mapping_count]
             .iter_mut()
-            .zip(&map_idx[..stats.mapping_count])
+            .zip(&self.mapping_scratch)
         {
             *dst = points[idx as usize];
         }
         for (dst, &idx) in estimation_out[..stats.estimation_count]
             .iter_mut()
-            .zip(&est_idx[..stats.estimation_count])
+            .zip(&self.estimation_scratch)
         {
             *dst = points[idx as usize];
         }

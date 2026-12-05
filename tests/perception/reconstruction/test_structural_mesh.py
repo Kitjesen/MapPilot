@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tools.reconstruction.video_scene_pipeline import align_sim3_icp, umeyama_sim3
 
 from perception.reconstruction.structural_mesh import (
     StructuralMeshConfig,
@@ -16,7 +17,6 @@ from perception.reconstruction.structural_mesh import (
     build_structural_glb_from_pcd,
     load_pcd_xyz,
 )
-from perception.reconstruction.video_scene_pipeline import align_sim3_icp, umeyama_sim3
 
 
 def _make_synthetic_room(rng: np.random.Generator) -> np.ndarray:

@@ -455,3 +455,43 @@ def test_status_ready_requires_fresh_rgb_and_odometry(tmp_path: Path) -> None:
     status = json.loads(status_file.read_text(encoding="utf-8"))
     assert status["ready"] is False
     assert status["readiness_reason"] == "rgb_stale"
+
+
+# Live odometry advancing at 1:1 rate behind NTP wall clock aligns; stalled stream still fails closed.
+def test_live_ntp_offset_odometry_aligns_and_stale_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [2000.0]
+    monkeypatch.setattr("perception.inspection.bridge_module.time.time", lambda: clock[0])
+    module = InspectionEvidenceModule(
+        evidence_root=tmp_path / "evidence", status_file=tmp_path / "status.json",
+        bridge_factory=FakeBridge, start_thread=False, jpeg_encoder=_jpeg,
+        max_frame_age_s=2.0, max_odom_age_s=1.0, max_rgb_odom_skew_s=0.2,
+    )
+    module.setup()
+    # Deliver 3 live odometry ticks lagging wall clock by 4.8s (FallbackTimestampClock after NTP step).
+    for step in range(3):
+        clock[0] = 2000.0 + step * 0.1
+        module.odometry._deliver(_odom(ts=clock[0] - 4.8))
+    module.color_image._deliver(_image(ts=clock[0]))
+    snap = module._snapshot(clock[0])
+    assert snap["blocker"] == ""
+    assert snap["rgb_odom_skew_s"] == pytest.approx(0.0, abs=1e-6)
+
+    # Once odometry stops arriving past max_odom_age_s, readiness still fails closed as odometry_stale.
+    clock[0] += 1.5
+    module.color_image._deliver(_image(ts=clock[0]))
+    assert module._snapshot(clock[0])["blocker"] == "odometry_stale"
+
+    # Replaying a frozen old timestamp while wall clock advances must not unlock offset alignment.
+    frozen = InspectionEvidenceModule(
+        evidence_root=tmp_path / "evidence2", status_file=tmp_path / "status2.json",
+        bridge_factory=FakeBridge, start_thread=False, jpeg_encoder=_jpeg,
+        max_frame_age_s=2.0, max_odom_age_s=1.0, max_rgb_odom_skew_s=0.2,
+    )
+    frozen.setup()
+    for step in range(4):
+        clock[0] = 2100.0 + step * 0.1
+        frozen.odometry._deliver(_odom(ts=2095.0))
+    frozen.color_image._deliver(_image(ts=clock[0]))
+    assert frozen._snapshot(clock[0])["blocker"] == "odometry_stale"

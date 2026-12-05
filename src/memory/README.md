@@ -52,13 +52,8 @@ The folders describe implementation responsibility rather than four different
 | --- | --- | --- |
 | `modules/` | Host adapters, subscriptions, skills, and outputs | The five modules listed above |
 | `spatial/` | Places, named locations, episodes, room inference, and semantic topology data structures | `places.py`, `tagged_locations.py`, `episodic.py`, `topology_graph.py` |
-| `knowledge/` | Industrial knowledge graph, room/object relations, semantic priors, and optional belief inference | `knowledge_graph.py`, `room_object_kg.py`, `semantic_prior.py`, `belief/` |
+| `knowledge/` | Room/object relations, semantic priors, and lateral belief propagation | `room_object_kg.py`, `semantic_prior.py`, `belief/` |
 | `storage/` | Persistence used by active consumers | `temporal_store.py` and the SQLite backend used by episodic memory |
-
-`scheduling/voi_scheduler.py` is an offline/research exploration helper. It is
-tested independently but is not added by the `memory()` Host stack. It should
-not be treated as part of the core navigation loop until a Product explicitly
-wires it.
 
 ## Two location stores that still need one owner
 

@@ -51,18 +51,6 @@ class TestImage:
         assert cropped.width == 4
         assert cropped.height == 5
 
-    def test_encode_decode_roundtrip(self):
-        arr = np.random.randint(0, 255, (8, 12, 3), dtype=np.uint8)
-        img = Image(data=arr, format=ImageFormat.BGR, ts=1234.5, frame_id="cam0")
-        raw = img.encode()
-        img2 = Image.decode(raw)
-        assert img2.format is ImageFormat.BGR
-        assert img2.encoding == "bgr8"
-        assert img2.frame_id == "cam0"
-        assert img2.step == arr.strides[0]
-        assert abs(img2.ts - 1234.5) < 1e-9
-        np.testing.assert_array_equal(img2.data, arr)
-
     def test_ros_dict_shape(self):
         arr = np.zeros((2, 3, 3), dtype=np.uint8)
         msg = Image(data=arr, format=ImageFormat.RGB, ts=1.25, frame_id="cam")
@@ -98,17 +86,6 @@ class TestCameraIntrinsics:
         assert abs(pt.x) < 1e-9
         assert abs(pt.y) < 1e-9
         assert abs(pt.z - 2.0) < 1e-9
-
-    def test_encode_decode_roundtrip(self):
-        ci = CameraIntrinsics(fx=525.0, fy=525.0, cx=319.5, cy=239.5,
-                              width=640, height=480, depth_scale=0.001)
-        raw = ci.encode()
-        ci2 = CameraIntrinsics.decode(raw)
-        assert ci2.fx == ci.fx
-        assert ci2.fy == ci.fy
-        assert ci2.width == ci.width
-        assert ci2.height == ci.height
-        assert abs(ci2.depth_scale - 0.001) < 1e-12
 
     def test_to_from_dict(self):
         ci = CameraIntrinsics(fx=500, fy=500, cx=320, cy=240, width=640, height=480)
@@ -232,7 +209,7 @@ class TestPointCloud2:
 # ---------------------------------------------------------------------------
 
 class TestImu:
-    def test_encode_decode_roundtrip(self):
+    def test_to_from_dict_roundtrip(self):
         imu = Imu(
             orientation=Quaternion(0.0, 0.0, 0.1, 0.995),
             orientation_covariance=[0.1] * 9,
@@ -243,8 +220,7 @@ class TestImu:
             ts=1000.0,
             frame_id="imu0",
         )
-        raw = imu.encode()
-        imu2 = Imu.decode(raw)
+        imu2 = Imu.from_dict(imu.to_dict())
         assert imu2.frame_id == "imu0"
         assert abs(imu2.ts - 1000.0) < 1e-9
         assert abs(imu2.orientation.w - 0.995) < 1e-9
@@ -252,10 +228,6 @@ class TestImu:
         assert imu2.orientation_covariance == [0.1] * 9
         assert imu2.angular_velocity_covariance == [0.2] * 9
         assert imu2.linear_acceleration_covariance == [0.3] * 9
-
-        imu3 = Imu.from_dict(imu2.to_dict())
-        assert imu3.frame_id == "imu0"
-        assert imu3.orientation_covariance == [0.1] * 9
 
     def test_default_orientation_covariance_marks_unavailable(self):
         imu = Imu()
@@ -272,21 +244,3 @@ class TestImu:
         }
         assert ros["header"] == {"stamp": {"sec": 4, "nanosec": 250_000_000}, "frame_id": "imu"}
         assert ros["orientation_covariance"][0] == -1.0
-
-    def test_decode_legacy_imu_binary(self):
-        import struct
-
-        raw = bytearray()
-        raw += struct.pack(
-            "<10d",
-            0.0, 0.0, 0.0, 1.0,
-            0.01, 0.02, 0.03,
-            0.0, 0.0, 9.81,
-        )
-        raw += struct.pack("<d", 10.0)
-        raw += struct.pack("<I", len(b"imu_legacy")) + b"imu_legacy"
-
-        imu = Imu.decode(bytes(raw))
-        assert imu.frame_id == "imu_legacy"
-        assert imu.orientation_covariance[0] == -1.0
-        assert abs(imu.linear_acceleration.z - 9.81) < 1e-9

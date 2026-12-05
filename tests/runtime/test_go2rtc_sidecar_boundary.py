@@ -33,18 +33,19 @@ def test_go2rtc_is_not_a_product_or_readiness_service() -> None:
     assert violations == []
 
 
-def test_go2rtc_installer_documents_machine_level_sidecar_boundary() -> None:
-    installer = _read("scripts/deploy/thunder/install_go2rtc.sh")
-    contract = " ".join(line.removeprefix("# ").strip() for line in installer.splitlines())
-
-    assert "optional machine-level external media sidecar" in contract
-    assert "stays outside ProductControl" in contract
-    assert "not part of any Product or RunPlan" in contract
-    assert "does not participate in Product readiness" in contract
-    assert "falls back to Gateway JPEG" in contract
-    assert "systemctl daemon-reload" in installer
-    assert "systemctl enable --now go2rtc" in installer
-    assert "systemctl restart go2rtc" in installer
+def test_retired_go2rtc_sidecar_files_are_absent() -> None:
+    for rel_path in (
+        "config/go2rtc.yaml",
+        "config/go2rtc.sunrise.yaml",
+        "config/video-gateway.env.example",
+        "scripts/deploy/thunder/go2rtc-lingtu.service",
+        "scripts/deploy/thunder/install_go2rtc.sh",
+        "scripts/deploy/thunder/lt-video-gateway.service",
+        "scripts/deploy/thunder/cam_stream.py",
+        "scripts/deploy/thunder/run_camera_video_mpegts.sh",
+        "scripts/deploy/thunder/shm_cam_mpegts.py",
+    ):
+        assert not (ROOT / rel_path).exists()
 
 
 def test_camera_transport_adr_locks_whep_and_jpeg_fallback_contract() -> None:

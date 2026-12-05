@@ -428,22 +428,6 @@ class BPUDetectorProvider:
         )
 
 
-@register("detector", "grounding_dino", description="GroundingDINO open-vocabulary detector")
-class GroundingDINODetectorProvider:
-    label = "GroundingDINODetector"
-
-    @staticmethod
-    def create(spec: DetectorSpec) -> Any:
-        from perception.detection.grounding_dino_detector import GroundingDINODetector
-
-        kwargs: dict[str, Any] = {"box_threshold": spec.confidence}
-        if spec.device:
-            kwargs["device"] = spec.device
-        if spec.model_path:
-            kwargs["weights_path"] = spec.model_path
-        return GroundingDINODetector(**kwargs)
-
-
 @register("detector", "remote", description="Shared remote RGB detector")
 class RemoteDetectorProvider:
     label = "RemoteDetector"

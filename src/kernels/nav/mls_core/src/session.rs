@@ -1362,16 +1362,6 @@ pub fn run_plan_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::{
-        lt_mls_free_string, lt_mls_live_clear_result_size, lt_mls_observed_clear_column_size,
-        lt_mls_run_plan_once, lt_mls_session_clear_observed, lt_mls_session_create,
-        lt_mls_session_free, lt_mls_session_free_plan_result, lt_mls_session_free_projection,
-        lt_mls_session_plan_result_size, lt_mls_session_prepare, lt_mls_session_project,
-        lt_mls_session_projection_size, lt_mls_session_run, lt_mls_session_run_request_size,
-        lt_mls_session_stats, lt_mls_session_stats_size, LtMlsSessionPlanResult,
-        LtMlsSessionProjection, LtMlsSessionRunRequest,
-    };
-    use std::ffi::{CStr, CString};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1780,112 +1770,6 @@ mod tests {
         assert!(!limited.available && limited.reason == "planning_map_grid_limit");
         let cancelled = session.project(&pcd, &id, &cfg, 0.35, 0, &[], || true).unwrap();
         assert!(!cancelled.available && cancelled.reason == "planning_map_cancelled");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // Exercises the entire LtMlsSession C FFI surface, struct-size probes, and error/cancel paths.
-    #[test]
-    fn ffi_session_abi_roundtrip() {
-        assert_eq!(lt_mls_observed_clear_column_size(), std::mem::size_of::<LtMlsObservedClearColumn>() as u64);
-        assert_eq!(lt_mls_live_clear_result_size(), std::mem::size_of::<LtMlsLiveClearResult>() as u64);
-        assert_eq!(lt_mls_session_stats_size(), std::mem::size_of::<LtMlsSessionStats>() as u64);
-        assert_eq!(lt_mls_session_run_request_size(), std::mem::size_of::<LtMlsSessionRunRequest>() as u64);
-        assert_eq!(lt_mls_session_plan_result_size(), std::mem::size_of::<LtMlsSessionPlanResult>() as u64);
-        assert_eq!(lt_mls_session_projection_size(), std::mem::size_of::<LtMlsSessionProjection>() as u64);
-
-        let dir = temp_dir("ffi");
-        let pcd = dir.join("map.pcd");
-        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
-        let c_pcd = CString::new(pcd.to_str().unwrap()).unwrap();
-        let c_cache = CString::new(dir.join(".nav").to_str().unwrap()).unwrap();
-        let c_id = CString::new("ffi-map").unwrap();
-        let c_frame = CString::new("map").unwrap();
-        let cfg = test_cfg();
-
-        unsafe {
-            let sess = lt_mls_session_create(c_cache.as_ptr());
-            assert!(!sess.is_null());
-
-            let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
-            assert_eq!(
-                lt_mls_session_prepare(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, None, std::ptr::null_mut(), &mut err),
-                0
-            );
-            assert!(err.is_null());
-
-            let mut stats = LtMlsSessionStats::default();
-            assert_eq!(lt_mls_session_stats(sess, &mut stats), 0);
-            assert_eq!(stats.map_load_count, 1);
-            assert_eq!(stats.prepare_count, 1);
-
-            let req = LtMlsSessionRunRequest {
-                start: pose(-1.5, 0.1, 0.35),
-                goal: pose(1.5, 0.1, 0.35),
-                config: cfg,
-                overlay_revision: 0,
-                overlay_frame_epoch: 0,
-                overlay_obstacle_generation: 0,
-                overlay_regions: std::ptr::null(),
-                overlay_regions_len: 0,
-                no_go_regions: std::ptr::null(),
-                no_go_regions_len: 0,
-            };
-            let mut res = LtMlsSessionPlanResult::default();
-            assert_eq!(
-                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
-                0
-            );
-            assert_eq!(res.ok, 0);
-            assert!(!res.failure_reason.is_null());
-
-            // Clear doorway via FFI and replan cleanly.
-            let cols: Vec<LtMlsObservedClearColumn> = (-2..=2)
-                .map(|y| LtMlsObservedClearColumn {
-                    x: 0.1,
-                    y: (y as f64 + 0.5) * 0.2,
-                    floor_z: 0.0,
-                    clear_min_z: 0.2,
-                    clear_max_z: 1.0,
-                })
-                .collect();
-            let mut clear_res = LtMlsLiveClearResult::default();
-            assert_eq!(
-                lt_mls_session_clear_observed(sess, c_id.as_ptr(), 1, cols.as_ptr(), cols.len() as u64, &mut clear_res),
-                0
-            );
-            assert_eq!(clear_res.applied, 1);
-
-            assert_eq!(
-                lt_mls_session_run(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err),
-                0
-            );
-            assert_eq!(res.ok, 1);
-            assert_eq!(res.reached_goal, 1);
-            assert!(res.poses_len >= 2);
-            lt_mls_session_free_plan_result(&mut res);
-
-            // Project slice via FFI.
-            let mut proj = LtMlsSessionProjection::default();
-            assert_eq!(
-                lt_mls_session_project(sess, c_pcd.as_ptr(), c_id.as_ptr(), 1, c_frame.as_ptr(), &cfg, 0.35, 0, std::ptr::null(), 0, None, std::ptr::null_mut(), &mut proj, &mut err),
-                0
-            );
-            assert_eq!(proj.available, 1);
-            assert!(proj.cells_len > 0);
-            lt_mls_session_free_projection(&mut proj);
-
-            // Stateless run_plan_once + error string handling on missing path.
-            let missing = CString::new(dir.join("missing.pcd").to_str().unwrap()).unwrap();
-            let rc = lt_mls_run_plan_once(missing.as_ptr(), &req, None, std::ptr::null_mut(), &mut res, &mut err);
-            assert!(rc < 0);
-            assert!(!err.is_null());
-            assert!(CStr::from_ptr(err).to_str().unwrap().contains("does not exist"));
-            lt_mls_free_string(err);
-            lt_mls_session_free_plan_result(&mut res);
-
-            lt_mls_session_free(sess);
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

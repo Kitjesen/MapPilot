@@ -6,8 +6,21 @@
 
 PYTHON ?= python3
 BUILD_TYPE ?= Release
-NATIVE_TEST_BUILD_DIR ?= build/nav-cpp
+PROFILE ?= standard
 LINGTU_CAMERA_DRIVER ?= orbbec_native
+
+ifeq ($(OS),)
+ifeq ($(shell uname -s 2>/dev/null),Linux)
+_LINGTU_RUSTFLAGS := $(shell bash scripts/build/rust_env.sh --print-rustflags)
+ifneq ($(_LINGTU_RUSTFLAGS),)
+export RUSTFLAGS := $(_LINGTU_RUSTFLAGS)
+endif
+_LINGTU_RUSTC_WRAPPER := $(shell bash scripts/build/rust_env.sh --print-wrapper)
+ifneq ($(_LINGTU_RUSTC_WRAPPER),)
+export RUSTC_WRAPPER := $(_LINGTU_RUSTC_WRAPPER)
+endif
+endif
+endif
 
 help:
 	@echo "LingTu — available targets"
@@ -20,14 +33,14 @@ help:
 	@echo "    make package-web - build and archive the operator UI under dist/"
 	@echo ""
 	@echo "  Test:"
-	@echo "    make test        - run Python and portable native C++ tests"
+	@echo "    make test        - run Python and native Rust workspace tests"
 	@echo "    make test-python - run the configured pytest suite"
-	@echo "    make test-native - build and run portable navigation C++ tests"
+	@echo "    make test-native - run native Rust workspace tests via Cargo"
 	@echo ""
 	@echo "  Ops:"
 	@echo "    make install     - install the canonical native field services"
-	@echo "    make mapping     - switch ProductControl to the map Product"
-	@echo "    make navigation MAP=<name> - switch to nav with a saved map"
+	@echo "    make mapping     - bring up the stack and switch to map mode"
+	@echo "    make navigation MAP=<name> - bring up the stack and switch to nav with a saved map"
 	@echo "    make health      - run the system health check"
 	@echo "    make clean       - remove local build artifacts"
 	@echo ""
@@ -38,16 +51,28 @@ help:
 
 build-rust:
 	@if command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ]; then \
-	  echo "Pre-building unified Rust workspace into $${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}..."; \
-	  CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
+	  target_dir="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}"; \
+	  echo "Pre-building unified Rust workspace into $${target_dir}..."; \
+	  extra_bins=""; \
+	  if [ "$$(uname -s 2>/dev/null)" != "Linux" ]; then \
+	    extra_bins="$$extra_bins --bin lingtu_explore_dds --bin lingtu_traversability_dds --bin lingtu_nav_control"; \
+	  fi; \
+	  video_args=""; \
+	  if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then \
+	    video_args="-p lingtu_whep --bin lingtu_whep --bin lingtu_video_enc --bin lingtu_camera_webrtc"; \
+	  fi; \
+	  CARGO_TARGET_DIR="$${target_dir}" cargo build $(if $(filter Debug debug,$(BUILD_TYPE)),,--release) \
 	    -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
-	    -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_map_core_rs \
-	    -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
-	    -p lingtu_slam_rt -p lingtu_map_opt_core \
+	    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt \
+	    -p lingtu_map_core_rs -p lingtu_maps_rt -p lingtu_recording_cli \
+	    -p lingtu_gnss_dds -p lingtu_livox_lidar -p lingtu_motion_core_rs \
+	    -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_camera_rt -p lingtu_gateway \
 	    --lib \
 	    --bin lingtu_dds_probe --bin slamd --bin slamctl \
-	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
-	    --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds; \
+	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin lingtu_operator_keyboard \
+	    --bin mapd --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds \
+	    --bin livox_sdk2_stream --bin lingtu_driver \
+	    --bin lingtu_camera_dds --bin lingtu_gateway $$extra_bins $$video_args; \
 	fi
 
 build:
@@ -58,6 +83,7 @@ build:
 	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_mapd.sh; fi
 	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_map_opt.sh; fi
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_dds_probe.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_gateway_rt.sh
 	@case "$(LINGTU_CAMERA_DRIVER)" in \
 	  orbbec_native) \
 	    if [ ! -d build/deps/orbbec-sdk/include/libobsensor ]; then bash scripts/build/fetch_orbbec_sdk.sh; fi; \
@@ -94,9 +120,7 @@ test-python:
 	@$(PYTHON) -m pytest
 
 test-native:
-	@cmake -S src/nav/cpp -B "$(NATIVE_TEST_BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DLINGTU_NAV_CPP_BUILD_TESTS=ON -DLINGTU_NAV_CPP_BUILD_ENDPOINT=OFF
-	@cmake --build "$(NATIVE_TEST_BUILD_DIR)" --parallel
-	@ctest --test-dir "$(NATIVE_TEST_BUILD_DIR)" --output-on-failure
+	@CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo test
 
 clean:
 	@echo "Cleaning local build artifacts..."
@@ -128,11 +152,13 @@ py-fix:
 	@ruff check --fix src/ tests/
 
 mapping:
-	@$(PYTHON) -m lingtu.control switch map --json
+	@$(PYTHON) -m lingtu.control up --profile "$(PROFILE)" --json
+	@$(PYTHON) -m lingtu.control mode map --json
 
 navigation:
 	$(if $(strip $(MAP)),,$(error MAP is required; use: make navigation MAP=<saved-map>))
-	@$(PYTHON) -m lingtu.control switch nav --map "$(MAP)" --json
+	@$(PYTHON) -m lingtu.control up --profile "$(PROFILE)" --json
+	@$(PYTHON) -m lingtu.control mode nav --map "$(MAP)" --json
 
 sync-version:
 	@bash scripts/deploy/sync_versions.sh

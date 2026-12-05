@@ -1495,6 +1495,56 @@ fn bridge_core_nav_scaling_coalescing_and_freshness() {
     assert!((out.walk.z * 1.5 - cmd.wz).abs() < 1e-12);
 }
 
+// Continuous zero-velocity streaming keeps zero_output true unless a nonzero command is active or queued.
+#[test]
+fn zero_output_stays_true_under_zero_stream() {
+    let start = 50 * SEC;
+    let mut core = MujocoDriverBridgeCore::new(bridge_config()).unwrap();
+    activate_ready(&mut core, start);
+    assert!(core.status(start + 3 * MS).zero_output);
+
+    let zero_nav = |arrival_ns: i64, seq: u64| NavCommand {
+        vx: 0.0,
+        vy: 0.0,
+        wz: 0.0,
+        ..nav_cmd(arrival_ns, seq, "producer-a")
+    };
+
+    // Pending zero + coalesced zero in latest must preserve zero_output = true.
+    let z1 = core.submit_nav(&zero_nav(start + 4 * MS, 1)).unwrap();
+    assert!(core.submit_nav(&zero_nav(start + 5 * MS, 2)).is_none());
+    let st_stream = core.status(start + 5 * MS);
+    assert!(st_stream.has_pending && st_stream.has_latest);
+    assert!(st_stream.zero_output);
+
+    // Queuing a nonzero command into latest clears zero_output immediately.
+    assert!(core.submit_nav(&nav_cmd(start + 6 * MS, 3, "producer-a")).is_none());
+    assert!(!core.status(start + 6 * MS).zero_output);
+
+    // Applying z1 promotes the queued nonzero cmd to pending.
+    let nz = core.on_applied(&applied_for(&z1, 3), start + 7 * MS).unwrap();
+    assert_ne!(nz.walk, BridgeWalk::default());
+    assert!(!core.status(start + 7 * MS).zero_output);
+
+    // Applying nonzero updates last_applied_walk; queuing zero stays false until applied.
+    assert!(core.on_applied(&applied_for(&nz, 4), start + 8 * MS).is_none());
+    assert!(!core.status(start + 8 * MS).zero_output);
+    let nz_seq = core.status(start + 8 * MS).accepted_sequence;
+
+    let z4 = core.submit_nav(&zero_nav(start + 9 * MS, 4)).unwrap();
+    assert!(!core.status(start + 9 * MS).zero_output);
+
+    // Next zero coalesces behind z4 and is immediately promoted to pending when z4 applies.
+    assert!(core.submit_nav(&zero_nav(start + 10 * MS, 5)).is_none());
+    let z5 = core.on_applied(&applied_for(&z4, 5), start + 11 * MS).unwrap();
+    let st_stopped = core.status(start + 11 * MS);
+    assert!(st_stopped.has_pending);
+    assert!(st_stopped.zero_output);
+    assert!(st_stopped.accepted_sequence > nz_seq);
+    assert!(core.on_applied(&applied_for(&z5, 6), start + 12 * MS).is_none());
+    assert!(core.status(start + 12 * MS).zero_output);
+}
+
 #[test]
 fn bridge_core_echo_deadlines_writers_and_shutdown() {
     // Every APPLIED echo field mismatch is terminal.

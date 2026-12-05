@@ -31,6 +31,7 @@ def test_product_build_plan_does_not_resolve_an_environment(monkeypatch) -> None
 
     assert "scripts/build/build_livox_sdk2_stream.sh" in scripts
     assert "scripts/build/build_camera_dds.sh" not in scripts
+    assert "scripts/build/build_gateway_rt.sh" in scripts
     assert scripts[-1] == "scripts/build/build_native_recording.sh"
 
 
@@ -90,6 +91,9 @@ def test_native_make_build_uses_selected_capture_without_running_builders(tmp_pa
     fake_bash = fake_bin / "bash"
     fake_bash.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$LINGTU_TEST_BUILD_LOG"\n', encoding="utf-8")
     fake_bash.chmod(0o755)
+    fake_cargo = fake_bin / "cargo"
+    fake_cargo.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cargo.chmod(0o755)
     log = tmp_path / "builders.log"
     env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}", "LINGTU_TEST_BUILD_LOG": str(log)}
 
@@ -104,5 +108,6 @@ def test_native_make_build_uses_selected_capture_without_running_builders(tmp_pa
     other = "orbbec_native" if camera_driver == "realsense_native" else "realsense_native"
     assert f"scripts/build/build_{other}.sh" not in builders
     assert "scripts/build/build_camera_dds.sh" in builders
+    assert "scripts/build/build_gateway_rt.sh" in builders
     if camera_driver == "realsense_native":
         assert "scripts/build/fetch_orbbec_sdk.sh" not in builders

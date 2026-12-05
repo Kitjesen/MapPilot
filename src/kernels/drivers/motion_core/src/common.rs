@@ -14,7 +14,7 @@ pub const K_DRIVER_MOTION_PRINCIPAL: &str = "lingtu-driver@robot";
 pub const K_LEASE_REFRESH_PERIOD_MS: i64 = 100;
 pub const K_MINIMUM_POLL_HZ: f64 = 1000.0 / (K_LEASE_REFRESH_PERIOD_MS as f64);
 
-/* Matches lingtu::message::NavigationCommandKind in src/message/generated/enums.hpp. */
+/* Matches NavigationCommandKind in src/kernels/transport/zenoh_bus/src/generated/enums.rs. */
 pub const CMD_STAND: i32 = 11;
 pub const CMD_SIT: i32 = 12;
 pub const CMD_ENABLE_MOTORS: i32 = 13;
@@ -119,6 +119,7 @@ pub struct Capabilities {
     pub damp: bool,
     pub motor_power: bool,
     pub external_control: bool,
+    pub control_lease: bool,
 }
 
 impl Capabilities {

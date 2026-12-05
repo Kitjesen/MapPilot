@@ -24,6 +24,7 @@ from gateway.schemas import (
     ConversationQueueEditRequest,
     ConversationUpdateRequest,
     DefaultModelRequest,
+    FollowStopActiveRequest,
     FollowTargetConfirmRequest,
     FollowTaskCancelRequest,
     GatewayErrorResponse,
@@ -59,10 +60,8 @@ LEASE_ERROR_RESPONSES = {
 }
 
 
-def register_command_routes(app, gw) -> None:
-    """Register Gateway navigation and direct-control command routes."""
-
-    command_service = ControlCommandService(gw)
+def _register_agent_workbench_routes(app, gw) -> None:
+    """Register PC Agent Studio / Codex / Conversation workbench routes."""
 
     @app.get("/api/v1/agent/options")
     async def get_conversation_options():
@@ -226,6 +225,14 @@ def register_command_routes(app, gw) -> None:
             conversations.call, gw, "cancel_conversation_turn", conversation_id, turn_id
         )
 
+
+def register_command_routes(app, gw, *, profile: str = "full") -> None:
+    """Register Gateway navigation and direct-control command routes."""
+
+    command_service = ControlCommandService(gw)
+
+    if profile != "compact":
+        _register_agent_workbench_routes(app, gw)
 
     @app.post(
         "/api/v1/stop",
@@ -439,14 +446,22 @@ def register_command_routes(app, gw) -> None:
         if body.mode == "stop":
             get_status = getattr(visual_servo, "get_servo_status", None)
             current = get_status() if callable(get_status) else {}
+            active_task_id = str(current.get("follow_task_id") or "").strip() if isinstance(current, dict) else ""
             active_follow = isinstance(current, dict) and (
                 current.get("mode") == "follow"
                 or (
-                    bool(current.get("follow_task_id"))
+                    bool(active_task_id)
                     and current.get("task_terminal") is False
                 )
             )
             if active_follow:
+                if body.force_active:
+                    return await _stop_active_follow_task(
+                        visual_servo,
+                        current=current,
+                        body=body,
+                        command_name="visual_servo",
+                    )
                 return command_service.rejected_response(
                     "visual_servo",
                     body,
@@ -482,6 +497,131 @@ def register_command_routes(app, gw) -> None:
             "visual_servo",
             body,
             _publish,
+        )
+
+    async def _stop_active_follow_task(
+        visual_servo: Any,
+        *,
+        current: dict[str, Any] | None,
+        body: Any,
+        command_name: str,
+    ):
+        status_dict = current if isinstance(current, dict) else {}
+        active_task_id = str(status_dict.get("follow_task_id") or "").strip()
+        active_session_id = str(
+            status_dict.get("product_session_id")
+            or getattr(gw, "_compiled_product_session_id", "")
+            or ""
+        ).strip()
+        is_active_follow = bool(active_task_id) and (
+            status_dict.get("mode") == "follow"
+            or status_dict.get("task_terminal") is False
+        )
+        reason = getattr(body, "reason", None) or "operator_cancel"
+        request_id = getattr(body, "request_id", None)
+        client_id = getattr(body, "client_id", "unknown")
+
+        if is_active_follow:
+            cancel_follow = getattr(visual_servo, "cancel_follow_task", None)
+            if not callable(cancel_follow):
+                return command_service.rejected_response(
+                    command_name,
+                    body,
+                    error="follow_lifecycle_unavailable",
+                    message="VisualServoModule does not expose the Follow lifecycle API.",
+                    detail=command_service.command_error_detail(
+                        reason_code="follow_lifecycle_unavailable",
+                        reason="VisualServoModule does not expose the Follow lifecycle API.",
+                        source="visual_servo",
+                        blockers=["follow_lifecycle_unavailable"],
+                    ),
+                )
+
+            def _cancel_active() -> dict[str, Any]:
+                from gateway.routes.mode import restore_follow_standby_mode
+
+                result = cancel_follow(
+                    active_task_id,
+                    active_session_id,
+                    reason=reason,
+                    request_id=request_id or "",
+                    client_id=client_id,
+                )
+                payload = dict(result) if isinstance(result, dict) else {"accepted": False}
+                payload.setdefault("status", str(payload.get("state") or "rejected"))
+                payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
+                payload.setdefault("mode", "follow")
+                payload.setdefault("task_id", active_task_id)
+                payload.setdefault("follow_task_id", active_task_id)
+                if active_session_id:
+                    payload.setdefault("product_session_id", active_session_id)
+                if payload.get("accepted") is True:
+                    restore_follow_standby_mode(
+                        gw,
+                        follow_task_id=active_task_id,
+                        reason=reason or "visual_follow_stopped",
+                    )
+                return payload
+
+            journal_body = CancelRequest(
+                reason=reason,
+                task_id=f"{active_session_id}:{active_task_id}" if active_session_id else active_task_id,
+                request_id=request_id,
+                client_id=client_id,
+            )
+            return await asyncio.to_thread(gw._run_control_command, command_name, journal_body, _cancel_active)
+
+        def _noop_stop() -> dict[str, Any]:
+            servo_port = getattr(gw, "servo_target", None)
+            if servo_port is not None and callable(getattr(servo_port, "publish", None)):
+                servo_port.publish("stop")
+            return {
+                "accepted": True,
+                "status": "idle",
+                "stage": "noop",
+                "already_stopped": True,
+                "mode": "stop",
+                "servo_target": "stop",
+            }
+
+        journal_body = CancelRequest(
+            reason=reason,
+            task_id="follow:active",
+            request_id=request_id,
+            client_id=client_id,
+        )
+        return await asyncio.to_thread(gw._run_control_command, command_name, journal_body, _noop_stop)
+
+    @app.post(
+        "/api/v1/follow/stop_active",
+        summary="Stop whichever Follow execution is currently active (mobile reconnect safe)",
+        response_model=ControlCommandResponse,
+        responses=CONTROL_COMMAND_ERROR_RESPONSES,
+    )
+    async def stop_active_follow(body: FollowStopActiveRequest | None = None):
+        req = body if body is not None else FollowStopActiveRequest()
+        modules = getattr(gw, "_all_modules", {}) or {}
+        visual_servo = modules.get("VisualServoModule")
+        if visual_servo is None:
+            return command_service.rejected_response(
+                "follow_stop_active",
+                req,
+                error="visual_servo_unavailable",
+                message="VisualServoModule is not loaded in the current runtime profile.",
+                detail=command_service.command_error_detail(
+                    reason_code="visual_servo_unavailable",
+                    reason="VisualServoModule is not loaded in the current runtime profile.",
+                    source="gateway_modules",
+                    blockers=["visual_servo_unavailable"],
+                ),
+            )
+        get_status = getattr(visual_servo, "get_servo_status", None)
+        current = get_status() if callable(get_status) else {}
+        return await _stop_active_follow_task(
+            visual_servo,
+            current=current if isinstance(current, dict) else {},
+            body=req,
+            command_name="follow_stop_active",
         )
 
     @app.get(

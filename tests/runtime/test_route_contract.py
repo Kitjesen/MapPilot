@@ -266,13 +266,20 @@ def test_route_name_loads_builtin_preset() -> None:
     assert contract.route.name == "robot"
 
 
-def test_dds_route_topics_match_generated_cpp_header() -> None:
+def test_dds_route_topics_match_generated_rust_bindings() -> None:
     from pathlib import Path
 
     from message.topics import dds_topic_name, topic_spec
 
-    cpp_topics = (
-        Path(__file__).resolve().parents[2] / "src" / "message" / "generated" / "topics.hpp"
+    rust_topics = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "kernels"
+        / "transport"
+        / "zenoh_bus"
+        / "src"
+        / "generated"
+        / "topics.rs"
     ).read_text(encoding="utf-8")
     contract = load_route_contract("robot")
     for topic in sorted(contract.topics):
@@ -281,5 +288,5 @@ def test_dds_route_topics_match_generated_cpp_header() -> None:
         spec = topic_spec(topic)
         assert spec is not None
         expected_channel = dds_topic_name(topic)
-        assert f'"{topic}", "{expected_channel}"' in cpp_topics
-        assert spec.idl_type in cpp_topics
+        assert f'topic: "{topic}",\n    wire_key: "{expected_channel}",' in rust_topics
+        assert f'idl_type: "{spec.idl_type}",' in rust_topics
