@@ -5,9 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-
-from decision.frontiers.scorer import FrontierScorer
-from decision.frontiers.vlnav import (
+from tools.datasets.vlnav import (
     Candidate,
     Cue,
     cue_from_box,
@@ -16,6 +14,8 @@ from decision.frontiers.vlnav import (
     unknown_ratio,
     vl_score,
 )
+
+from decision.frontiers.scorer import FrontierScorer
 
 
 def test_box_projection_preserves_left_right_and_resize_intrinsics():

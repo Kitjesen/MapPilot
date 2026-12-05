@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
-from .types import FREE_CELL, UNKNOWN_CELL, Frontier, angle_diff
+from decision.frontiers.types import FREE_CELL, UNKNOWN_CELL, Frontier, angle_diff
 
 
 @dataclass(frozen=True)

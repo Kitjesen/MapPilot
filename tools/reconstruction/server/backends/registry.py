@@ -66,11 +66,11 @@ def _load_builtin_backends() -> None:
     """Lazy-import built-in backends to populate the registry."""
     import importlib
     for module_name in (
-        "perception.reconstruction.server.backends.tsdf_backend",
-        "perception.reconstruction.server.backends.open3d_backend",
-        "perception.reconstruction.server.backends.nerfstudio_backend",
-        "perception.reconstruction.server.backends.gsfusion_backend",
-        "perception.reconstruction.server.backends.video_gs_backend",
+        "tools.reconstruction.server.backends.tsdf_backend",
+        "tools.reconstruction.server.backends.open3d_backend",
+        "tools.reconstruction.server.backends.nerfstudio_backend",
+        "tools.reconstruction.server.backends.gsfusion_backend",
+        "tools.reconstruction.server.backends.video_gs_backend",
     ):
         try:
             importlib.import_module(module_name)

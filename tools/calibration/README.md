@@ -29,8 +29,7 @@ tools/calibration/
 ├── camera_lidar/                   # Camera-LiDAR 标定工具集合
 │   ├── direct_visual_lidar_calibration/   # 第三方 koide3 ROS2 工具
 │   ├── livox_calib_standalone/            # ROS-free Livox wrapper/CLI
-│   ├── livox_camera_calib/                # 用户新增：HKU-MARS Livox targetless
-│   └── livox_camera_lidar_calibration/    # 用户新增：Livox 官方 target-based
+│   └── livox_camera_calib/                # 用户新增：HKU-MARS Livox targetless
 ├── apply_calibration.py            # 将标定结果写入 LingTu 配置
 ├── verify.py                       # 标定配置一致性检查
 └── README.md
@@ -39,7 +38,7 @@ tools/calibration/
 ## 运行边界
 
 - 产品运行时不依赖 ROS、rclpy、roslaunch 或 rosbag。
-- `allan_variance_ros2`、`LiDAR_IMU_Init`、`direct_visual_lidar_calibration`、`livox_camera_calib`、`livox_camera_lidar_calibration` 都应视为离线标定/对比工具。
+- `allan_variance_ros2`、`LiDAR_IMU_Init`、`direct_visual_lidar_calibration`、`livox_camera_calib` 都应视为离线标定/对比工具。
 - ROS1/ROS2 环境建议放在专用 Ubuntu 工位、容器或 WSL2，不要安装到 ThunderV4/S100P 的产品控制栈中。
 - 标定完成后的交付物是 YAML/JSON/TXT 参数文件，以及由 `apply_calibration.py` 写入的 LingTu 配置。
 
@@ -148,7 +147,6 @@ python tools/calibration/verify.py
 | `direct_visual_lidar_calibration` | [koide3](https://github.com/koide3/direct_visual_lidar_calibration) | MIT；可选 SuperGlue 路径另受非商业许可限制 | Camera-LiDAR target-less 外参 | 默认离线标定工具；商业流程使用手工初始化，除非另行取得 SuperGlue 授权 |
 | `livox_calib_standalone` | LingTu wrapper around Livox calibration code | GPL-2.0-only（派生适配） | ROS-free Livox Camera-LiDAR wrapper | vendor/离线验证；不要并入产品 runtime 或发布包 |
 | `livox_camera_calib` | [hku-mars](https://github.com/hku-mars/livox_camera_calib) | GPL-2.0-only | Livox 专用 target-less Camera-LiDAR 外参 | vendor 快照；仅离线对比，不并入产品 runtime 或发布包 |
-| `livox_camera_lidar_calibration` | [Livox-SDK](https://github.com/Livox-SDK/livox_camera_lidar_calibration) | MIT | Livox 官方 target-based Camera-LiDAR 外参 | vendor 快照；离线使用，需要标定板 |
 
 ## 标定参数最终写到哪里
 

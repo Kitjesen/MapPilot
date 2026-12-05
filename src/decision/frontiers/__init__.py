@@ -1,1 +1,1 @@
-"""Frontier scoring and VL-Nav exploration helpers."""
+"""Frontier extraction and scoring helpers."""

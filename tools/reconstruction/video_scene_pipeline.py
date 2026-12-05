@@ -24,8 +24,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .splat_io import SplatExportStats, load_3dgs_ply, ply_to_splat, write_splat_file
-from .structural_mesh import (
+from perception.reconstruction.splat_io import (
+    SplatExportStats,
+    load_3dgs_ply,
+    ply_to_splat,
+    write_splat_file,
+)
+from perception.reconstruction.structural_mesh import (
     StructuralMeshConfig,
     build_structural_glb,
     build_structural_glb_from_pcd,

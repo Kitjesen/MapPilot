@@ -1,4 +1,4 @@
-"""Offline 3D reconstruction utilities (structural mesh, splats, dataset I/O, server)."""
+"""Map 3D scene asset builders (structural GLB mesh and 3DGS splat I/O)."""
 
 from __future__ import annotations
 

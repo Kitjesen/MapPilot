@@ -12,8 +12,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
+from tools.datasets.vlnav import cue_from_box, vl_score
 
-from decision.frontiers.vlnav import cue_from_box, vl_score
 from perception.backends import DetectorSpec
 from runtime.registry import get
 

@@ -45,7 +45,7 @@ from typing import Any
 
 import numpy as np
 
-from perception.reconstruction.server.backends.base import Keyframe
+from tools.reconstruction.server.backends.base import Keyframe
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +174,7 @@ def read_rgb_d_bag(
             intrinsics = {"fx": 615, "fy": 615, "cx": 320, "cy": 240, "w": 640, "h": 480}
 
         # 保存彩色图
-        color_msg, color_ts = latest_color
+        color_msg, _color_ts = latest_color
         color_path = output_dir / "images" / f"{frame_count:06d}.jpg"
         try:
             import cv2  # type: ignore
@@ -225,7 +225,7 @@ def read_rgb_d_bag(
                 frame_count, output_dir)
 
     # 返回 Keyframe 对象列表
-    from perception.reconstruction.dataset_io import load_dataset
+    from tools.reconstruction.dataset_io import load_dataset
     return load_dataset(output_dir)
 
 
@@ -315,7 +315,7 @@ def read_lidar_bag(
         logger.info("bag_reader(lidar): %d points after voxel downsample", len(merged))
 
     # 写 PLY
-    from perception.reconstruction.ply_writer import save_ply
+    from tools.reconstruction.ply_writer import save_ply
     n = save_ply(merged, filepath=str(output_ply))
     logger.info("bag_reader(lidar): saved %d points to %s", n, output_ply)
     return output_ply

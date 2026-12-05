@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from perception.reconstruction.video_scene_pipeline import (
+from tools.reconstruction.video_scene_pipeline import (
     VideoReconOptions,
     probe_toolchain,
     reconstruct_from_keyframes,

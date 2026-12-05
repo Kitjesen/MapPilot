@@ -5,9 +5,9 @@ Provides:
                    from the robot and manages reconstruction jobs.
 
 Quick start:
-    python -m perception.reconstruction.server.recon_server --backend tsdf
-    python -m perception.reconstruction.server.recon_server --backend open3d
-    python -m perception.reconstruction.server.recon_server --backend nerfstudio
+    python -m tools.reconstruction.server.recon_server --backend tsdf
+    python -m tools.reconstruction.server.recon_server --backend open3d
+    python -m tools.reconstruction.server.recon_server --backend nerfstudio
 """
 
 from .recon_server import ReconServer, create_app

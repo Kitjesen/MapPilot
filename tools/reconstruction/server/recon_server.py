@@ -14,19 +14,19 @@ API:
 
 Quick start:
     # CPU-only TSDF (default, no GPU needed)
-    python -m perception.reconstruction.server.recon_server
+    python -m tools.reconstruction.server.recon_server
 
     # Open3D pipeline
-    python -m perception.reconstruction.server.recon_server --backend open3d
+    python -m tools.reconstruction.server.recon_server --backend open3d
 
     # NeRF via nerfstudio (needs GPU + nerfstudio installed)
-    python -m perception.reconstruction.server.recon_server --backend nerfstudio
+    python -m tools.reconstruction.server.recon_server --backend nerfstudio
 
     # GSFusion (needs CUDA GPU + GSFUSION_BIN env var)
-    python -m perception.reconstruction.server.recon_server --backend gsfusion
+    python -m tools.reconstruction.server.recon_server --backend gsfusion
 
     # Custom port / output dir
-    python -m perception.reconstruction.server.recon_server \\
+    python -m tools.reconstruction.server.recon_server \\
         --host 0.0.0.0 --port 7890 --output-dir /data/reconstructions
 
 Environment variables:
@@ -449,8 +449,8 @@ Available backends:
   gsfusion     GSFusion online Gaussian Splatting + TSDF (requires CUDA + binary)
 
 Examples:
-  python -m perception.reconstruction.server.recon_server
-  python -m perception.reconstruction.server.recon_server --backend nerfstudio --port 7891
+  python -m tools.reconstruction.server.recon_server
+  python -m tools.reconstruction.server.recon_server --backend nerfstudio --port 7891
   GSFUSION_BIN=/opt/gsfusion/build/GSFusion python -m ... --backend gsfusion
 """,
     )
