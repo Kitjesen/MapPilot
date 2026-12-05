@@ -43,8 +43,8 @@ const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_MAX_SEEDS: usize = 48;
-const K_MAX_REV_SEEDS: usize = 18;
+const K_MAX_SEEDS: usize = 64;
+const K_MAX_REV_SEEDS: usize = 26;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
@@ -864,6 +864,7 @@ impl Mppi3dController {
                 w_max,
                 on_stair_now,
                 bypass_lat,
+                start_esdf,
             );
             self.eval_range(
                 total_k..after_extra,
@@ -1125,7 +1126,24 @@ impl Mppi3dController {
             }
         }
 
-        if best_k.is_none() && has_preds && !in_choke {
+        let threat_hits_pos = has_preds && self.threat_hits_stationary(pos, start_cy, start_sy, cyl_off);
+        let wide_open_dyn = (start_esdf >= cyl_rad + 1.05 && ref_here_esdf >= cyl_rad + 1.05)
+            || (self.pred_cache_len >= 4 && !tight_lane_here && !narrow_bottleneck);
+        let frozen_under_threat = threat_hits_pos
+            && wide_open_dyn
+            && !in_choke
+            && !on_stair_now
+            && best_k.is_some_and(|bk| {
+                let c = &self.candidates[bk];
+                let avg_spd = 0.25
+                    * (c[0][0].hypot(c[0][1])
+                        + c[1][0].hypot(c[1][1])
+                        + c[2][0].hypot(c[2][1])
+                        + c[3][0].hypot(c[3][1]));
+                avg_spd < 0.15
+            });
+
+        if (best_k.is_none() || frozen_under_threat) && has_preds && !in_choke {
             // Distinguish tight corridors (<= ~1.92 m, where a centered actor leaves no passable
             // shoulder) from wide halls (>= 2.0 m) using centerline ESDF at/ahead of `start_s`.
             let tight_corridor = on_stair_now || tight_lane_here || ref_ahead_esdf < cyl_rad + 0.65;
@@ -1152,9 +1170,21 @@ impl Mppi3dController {
                     narrow_bottleneck,
                 )
             };
-            if tight_corridor {
-                // Tight 1.5-1.9 m corridor / stairs: try strict reverse-yield FIRST before
-                // relaxing any dynamic margin so we never charge head-on into an oncoming actor.
+            // Try strict collision-free reverse / threat-escape FIRST in tight corridors and in
+            // wide-open multi-obstacle scenes (preventing zero-speed freezing); in medium
+            // single-corridor halls (2.0-2.6 m), keep relaxed shoulder-dodge first so noisy
+            // single-actor tracking stays smoothly committed on the shoulder.
+            let try_strict_rev_first = tight_corridor || wide_open_dyn;
+            let saved_best = if frozen_under_threat {
+                Some((best_k, min_cost, feasible_count, best_eval))
+            } else {
+                None
+            };
+            if try_strict_rev_first {
+                let mut rev_min = INFEASIBLE_COST;
+                let mut rev_best: Option<usize> = None;
+                let mut rev_feas = 0usize;
+                let mut rev_eval = best_eval;
                 ctx.reverse_yield = true;
                 self.eval_range(
                     rev_start..rev_end,
@@ -1163,16 +1193,29 @@ impl Mppi3dController {
                     true,
                     false,
                     prune_margin,
-                    &mut min_cost,
-                    &mut best_k,
-                    &mut feasible_count,
-                    &mut best_eval,
+                    &mut rev_min,
+                    &mut rev_best,
+                    &mut rev_feas,
+                    &mut rev_eval,
                 );
-                if best_k.is_some() {
+                if let Some(rk) = rev_best {
+                    for f in &mut self.feasible[..rev_start] {
+                        *f = false;
+                    }
+                    best_k = Some(rk);
+                    min_cost = rev_min;
+                    feasible_count = rev_feas;
+                    best_eval = rev_eval;
                     reverse_yielding = true;
                     total_k = rev_end;
                 } else {
                     ctx.reverse_yield = false;
+                    if let Some((sb, sm, sf, se)) = saved_best {
+                        best_k = sb;
+                        min_cost = sm;
+                        feasible_count = sf;
+                        best_eval = se;
+                    }
                 }
             }
             if best_k.is_none() {
@@ -1191,21 +1234,29 @@ impl Mppi3dController {
                     &mut feasible_count,
                     &mut best_eval,
                 );
-                if best_k.is_none() {
+                let fwd_frozen = wide_open_dyn
+                    && best_k.is_some_and(|fk| {
+                        self.candidates[fk][0][0].hypot(self.candidates[fk][0][1]) < 0.12
+                    });
+                if best_k.is_none() || fwd_frozen {
+                    let mut rel_rev_min = INFEASIBLE_COST;
+                    let mut rel_rev_best: Option<usize> = None;
+                    let mut rel_rev_feas = 0usize;
+                    let mut rel_rev_eval = best_eval;
                     ctx.reverse_yield = true;
                     self.eval_range(
                         rev_start..rev_end,
                         &ctx,
                         flat_fast,
                         true,
-                        !tight_corridor,
+                        !tight_corridor && !wide_open_dyn,
                         prune_margin,
-                        &mut min_cost,
-                        &mut best_k,
-                        &mut feasible_count,
-                        &mut best_eval,
+                        &mut rel_rev_min,
+                        &mut rel_rev_best,
+                        &mut rel_rev_feas,
+                        &mut rel_rev_eval,
                     );
-                    if best_k.is_none() && !tight_corridor {
+                    if rel_rev_best.is_none() && (!tight_corridor || wide_open_dyn) {
                         self.eval_range(
                             rev_start..rev_end,
                             &ctx,
@@ -1213,13 +1264,25 @@ impl Mppi3dController {
                             true,
                             true,
                             prune_margin,
-                            &mut min_cost,
-                            &mut best_k,
-                            &mut feasible_count,
-                            &mut best_eval,
+                            &mut rel_rev_min,
+                            &mut rel_rev_best,
+                            &mut rel_rev_feas,
+                            &mut rel_rev_eval,
                         );
                     }
-                    if best_k.is_some() {
+                    let use_rev = match (best_k, rel_rev_best) {
+                        (None, Some(_)) => true,
+                        (Some(_), Some(_)) if fwd_frozen => rel_rev_min < min_cost + 50.0,
+                        _ => false,
+                    };
+                    if use_rev {
+                        for f in &mut self.feasible[..rev_start] {
+                            *f = false;
+                        }
+                        best_k = rel_rev_best;
+                        min_cost = rel_rev_min;
+                        feasible_count = rel_rev_feas;
+                        best_eval = rel_rev_eval;
                         reverse_yielding = true;
                         total_k = rev_end;
                     } else {
@@ -1536,19 +1599,20 @@ impl Mppi3dController {
             && measured_w < 0.12
             && max_eff_v < 0.03
             && max_eff_w < 0.08;
-        let no_motion = !has_corridor_preds
+        let has_active_threat = has_corridor_preds || threat_hits_pos;
+        let no_motion = !has_active_threat
             && !reverse_yielding
             && !star_eval.escaped_margin
             && (raw_still || deadband_still);
         let wall_to_wall_blocked =
-            ref_blocked_ahead && bypass_lat == 0.0 && !has_corridor_preds && !reverse_yielding;
+            ref_blocked_ahead && bypass_lat == 0.0 && !has_active_threat && !reverse_yielding;
         let progress_status = self.progress_checker.update(
             pos,
             yaw,
             start_yaw_err,
             measured_speed,
             now_s,
-            has_corridor_preds,
+            has_active_threat,
             wall_to_wall_blocked,
         );
         let s_gain = star_eval.end_s - start_s;
@@ -1625,7 +1689,7 @@ impl Mppi3dController {
             eff_w_acc,
             execution_frozen,
         );
-        if !has_corridor_preds
+        if !has_active_threat
             && !reverse_yielding
             && !static_backing_out
             && cmd.vx.hypot(cmd.vy) < 1e-3
@@ -1644,7 +1708,13 @@ impl Mppi3dController {
         // (when arcing cleanly, local heading matches body yaw; when turning in place, preserve
         // start_yaw_err so BlockageGate and safety checks see real alignment intent).
         // Check pre-shaper `raw_cmd.vx` so post-stop shaper ramp-up does not falsely latch `start_yaw_err`.
-        let exec_yaw_err = if reverse_yielding || static_backing_out {
+        let active_dyn_evade = has_preds
+            && !execution_frozen
+            && (raw_cmd.vx.hypot(raw_cmd.vy) >= 0.05
+                || raw_cmd.wz.abs() >= 0.12
+                || cmd.vx.hypot(cmd.vy) >= 0.05
+                || cmd.wz.abs() >= 0.12);
+        let exec_yaw_err = if reverse_yielding || static_backing_out || active_dyn_evade {
             0.0
         } else if execution_frozen || raw_cmd.vx < 0.08 {
             start_yaw_err

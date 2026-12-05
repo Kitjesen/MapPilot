@@ -3803,3 +3803,94 @@ fn dynamic_evasion_parity_50hz_and_100hz() {
         );
     }
 }
+
+// In an open hall with converging multi-actor threats, MPPI must execute a live escape velocity
+// instead of freezing at zero speed or reporting a large yaw error that triggers safety-stop loops.
+#[test]
+fn open_hall_multi_threat_escapes_without_freeze() {
+    let pts = Vec::new();
+    let pos = [0.0, 0.0, 0.45];
+    let yaw = 0.0;
+    let preds = vec![
+        LtScanPrediction {
+            start_x: 1.4,
+            start_y: 0.0,
+            end_x: 0.1,
+            end_y: 0.0,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 1.3,
+            start_y: 0.9,
+            end_x: 0.2,
+            end_y: 0.1,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 1.2,
+            start_y: -1.1,
+            end_x: 0.4,
+            end_y: -0.2,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 2.0,
+            start_y: 0.3,
+            end_x: 0.5,
+            end_y: -0.3,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+    ];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, preds, 1.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let ref_path = [[0.0, 0.0, 0.45], [5.0, 0.0, 0.45]];
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let outcome = ctrl.step(
+        pos,
+        yaw,
+        LtNavTwist::default(),
+        &ref_path,
+        [5.0, 0.0, 0.45],
+        None,
+        false,
+        0.10,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    match outcome {
+        Mppi3dStepOutcome::Command {
+            twist,
+            execution_frozen,
+            yaw_error_rad,
+            ..
+        } => {
+            assert!(!execution_frozen, "open-hall multi-threat escape must not freeze");
+            let motion = twist.vx.hypot(twist.vy) + twist.wz.abs();
+            assert!(
+                motion > 0.10,
+                "expected active escape command, got ({:.3},{:.3},{:.3})",
+                twist.vx,
+                twist.vy,
+                twist.wz
+            );
+            assert!(
+                yaw_error_rad.abs() <= 1e-6,
+                "active dynamic escape must suppress yaw-align safety stop (got {yaw_error_rad:.3})"
+            );
+        }
+        other => panic!("expected live escape Command, got {other:?}"),
+    }
+}

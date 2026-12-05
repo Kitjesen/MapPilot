@@ -395,6 +395,38 @@ impl Mppi3dController {
             if occ != 0 && departed_to_free {
                 return infeasible(last_s);
             }
+            // High-speed half-step midpoint occupancy guard for elongated footprints (`cyl_off >= 0.12`):
+            // prevents 1.0 m/s turns from grazing thin pillars between 0.10 s rollout samples.
+            if !HAS_PREDS
+                && t < 6
+                && cyl_off >= 0.12
+                && departed_to_free
+                && step_esdf <= esdf_safe_shell
+                && (exec_u[0] * exec_u[0] + exec_u[1] * exec_u[1]) > 0.30
+            {
+                let mrx_loc = (0.5 * (prev_x + x) - ctx.start_pos[0]) as f32;
+                let mry_loc = (0.5 * (prev_y + y) - ctx.start_pos[1]) as f32;
+                let mox = cyl_off * mc;
+                let moy = cyl_off * ms;
+                let mid_occ = if FLAT_FAST {
+                    focc_fast
+                        .unwrap()
+                        .twin_cylinder_local(mrx_loc, mry_loc, mox as f32, moy as f32)
+                } else if let Some(z_plane_off) = ctx.flat_occ_z {
+                    grid.cylinder_occupancy_flat(
+                        0.5 * (prev_x + x),
+                        0.5 * (prev_y + y),
+                        mox,
+                        moy,
+                        z_plane_off,
+                    )
+                } else {
+                    0
+                };
+                if mid_occ != 0 {
+                    return infeasible(last_s);
+                }
+            }
             let clearance = (step_esdf - cyl_rad).max(0.0);
             last_clearance = clearance;
             if clearance < min_clearance {
