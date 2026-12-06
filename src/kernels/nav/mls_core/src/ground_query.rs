@@ -645,14 +645,22 @@ fn string_pull_3d(
             if dz > base_rise + res + 1e-3 {
                 return false;
             }
-            let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) else {
-                return false;
-            };
             let base_len = prefix_len[j] - prefix_len[anchor];
+            let chord_len = run.hypot(dz);
+            if chord_len > base_len + 1e-5 {
+                return false;
+            }
             let base_cost = if prefix_inf_cost[j] > prefix_inf_cost[anchor] {
                 f64::INFINITY
             } else {
                 prefix_cost[j] - prefix_cost[anchor]
+            };
+            // `smooth_wall_penalty >= 1.0`, so `m.cost >= m.len == chord_len` always holds.
+            if chord_len > base_cost + 1e-3 {
+                return false;
+            }
+            let Some(m) = chord_metrics(index, surface, a, b, config, blocked_regions) else {
+                return false;
             };
             m.len <= base_len + 1e-5
                 && m.cost <= base_cost + 1e-3
@@ -871,9 +879,16 @@ fn elastic_smooth_3d(
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
     cancel: &mut impl FnMut() -> bool,
-) -> Result<Vec<LtMlsPose>, QueryError> {
+) -> Result<(Vec<LtMlsPose>, Vec<f64>), QueryError> {
     if route.len() < 3 {
-        return Ok(route);
+        let costs = route
+            .windows(2)
+            .map(|w| {
+                chord_metrics(index, surface, w[0].point, w[1].point, config, blocked_regions)
+                    .map_or(f64::INFINITY, |m| m.cost)
+            })
+            .collect();
+        return Ok((route, costs));
     }
     let res = config.resolution;
     let (step_tol, step_cells) = step_limits(config);
@@ -940,6 +955,14 @@ fn elastic_smooth_3d(
                 y: cand_xy.y,
                 z: nz,
             };
+            // Exact geometric lower-bound reject before 3D chord sampling: `m.cost >= m.len`.
+            let len_in = (cand.x - prev.x).hypot(cand.y - prev.y).hypot(cand.z - prev.z);
+            let len_out = (next.x - cand.x).hypot(next.y - cand.y).hypot(next.z - cand.z);
+            let budget_len = lens[i - 1] + lens[i] + 1e-5;
+            let budget_cost = costs[i - 1] + costs[i] - 1e-4;
+            if len_in + len_out > budget_len || len_in + len_out > budget_cost {
+                continue;
+            }
             // Exact fast reject: `chord_metrics(cand, next)` unconditionally tests `cand`
             // at k = 0 unless `cand` coincides with `next`.
             if (next.x - cand.x).hypot(next.y - cand.y) > EPS {
@@ -958,13 +981,14 @@ fn elastic_smooth_3d(
             else {
                 continue;
             };
+            if m_in.cost + len_out > budget_cost {
+                continue;
+            }
             let Some(m_out) = chord_metrics(index, surface, cand, next, config, blocked_regions)
             else {
                 continue;
             };
-            if m_in.cost + m_out.cost <= costs[i - 1] + costs[i] - 1e-4
-                && m_in.len + m_out.len <= lens[i - 1] + lens[i] + 1e-5
-            {
+            if m_in.cost + m_out.cost <= budget_cost && m_in.len + m_out.len <= budget_len {
                 pts[i].point = cand;
                 costs[i - 1] = m_in.cost;
                 costs[i] = m_out.cost;
@@ -980,13 +1004,14 @@ fn elastic_smooth_3d(
             break;
         }
     }
-    Ok(pts)
+    Ok((pts, costs))
 }
 
 fn prune_collinear_3d(
     index: &Index,
     surface: &query::Surface,
     route: Vec<LtMlsPose>,
+    seg_costs: &[f64],
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
     cancel: &mut impl FnMut() -> bool,
@@ -997,15 +1022,33 @@ fn prune_collinear_3d(
     let n = route.len();
     let mut prefix_cost = vec![0.0_f64; n];
     let mut prefix_inf = vec![0u32; n];
-    for k in 1..n {
-        if let Some(m) =
-            chord_metrics(index, surface, route[k - 1].point, route[k].point, config, blocked_regions)
-        {
-            prefix_cost[k] = prefix_cost[k - 1] + m.cost;
-            prefix_inf[k] = prefix_inf[k - 1];
-        } else {
-            prefix_cost[k] = prefix_cost[k - 1];
-            prefix_inf[k] = prefix_inf[k - 1] + 1;
+    if seg_costs.len() + 1 == n {
+        for k in 1..n {
+            let c = seg_costs[k - 1];
+            if c.is_finite() {
+                prefix_cost[k] = prefix_cost[k - 1] + c;
+                prefix_inf[k] = prefix_inf[k - 1];
+            } else {
+                prefix_cost[k] = prefix_cost[k - 1];
+                prefix_inf[k] = prefix_inf[k - 1] + 1;
+            }
+        }
+    } else {
+        for k in 1..n {
+            if let Some(m) = chord_metrics(
+                index,
+                surface,
+                route[k - 1].point,
+                route[k].point,
+                config,
+                blocked_regions,
+            ) {
+                prefix_cost[k] = prefix_cost[k - 1] + m.cost;
+                prefix_inf[k] = prefix_inf[k - 1];
+            } else {
+                prefix_cost[k] = prefix_cost[k - 1];
+                prefix_inf[k] = prefix_inf[k - 1] + 1;
+            }
         }
     }
     let mut out = vec![route[0]];
@@ -1110,8 +1153,17 @@ fn smooth_ground_route(
         blocked_regions,
         cancel,
     )?;
-    let elastic = elastic_smooth_3d(index, surface, pulled, config, blocked_regions, cancel)?;
-    let mut smoothed = prune_collinear_3d(index, surface, elastic, config, blocked_regions, cancel)?;
+    let (elastic, elastic_costs) =
+        elastic_smooth_3d(index, surface, pulled, config, blocked_regions, cancel)?;
+    let mut smoothed = prune_collinear_3d(
+        index,
+        surface,
+        elastic,
+        &elastic_costs,
+        config,
+        blocked_regions,
+        cancel,
+    )?;
     if begin > 0 {
         smoothed.insert(0, route[0]);
     }
@@ -1954,7 +2006,7 @@ mod tests {
         let surface = state.query_surface.get().unwrap();
         let pulled =
             string_pull_3d(index, surface, &raw, &raw_cfg, &[], &mut || false).expect("pulled");
-        let got = elastic_smooth_3d(index, surface, pulled.clone(), &raw_cfg, &[], &mut || false)
+        let (got, _) = elastic_smooth_3d(index, surface, pulled.clone(), &raw_cfg, &[], &mut || false)
             .expect("dirty elastic");
         let expected = elastic_smooth_3d_reference(index, surface, pulled, &raw_cfg, &[]);
         assert_eq!(got.len(), expected.len());

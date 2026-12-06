@@ -245,7 +245,7 @@ fn bench_20k_mid360_motion_layer() {
         pred_us / nf,
         (update_us + pred_us) / nf,
         layer.hit_cells.size(),
-        layer.hit_cells.slots.len(),
+        layer.hit_cells.slots_len(),
         layer.free_cells.size(),
     );
 }
@@ -718,5 +718,65 @@ fn confirmed_track_keeps_curved_match() {
         Some(clusters[0].id),
         confirmed_id,
         "confirmed continuity gate must preserve track ID across modest curve drift"
+    );
+}
+
+// A vertical column with two Z-separated segments bridged through a neighbor column must
+// emit each voxel exactly once (no double-counting when the second segment consumes `col_z`).
+#[test]
+fn split_column_no_double_emit() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.10;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 512;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_match_distance_m = 0.40;
+    cfg.dynamic_max_speed_mps = 3.5;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.8, valid: 1 };
+
+    // Clear the volume the C-shaped actor will traverse.
+    let mut clear_rays = Vec::new();
+    for iy in -12..=12 {
+        let y = iy as f32 * 0.10 + 0.05;
+        for iz in 2..=12 {
+            let z = iz as f32 * 0.10 + 0.05;
+            clear_rays.extend_from_slice(&[5.5, y, z, z]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    // Build a 10-voxel C-shape: column x=cx has two Z-separated segments (z=3..=4 and z=9..=10)
+    // linked through neighbor column x=cx+0.10 (z=5..=8), all in the same 5x5x5 component.
+    let make_c = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for iz in [3, 4, 9, 10] {
+            let z = iz as f32 * 0.10 + 0.05;
+            pts.extend_from_slice(&[cx, cy, z, z]);
+            pts.extend_from_slice(&[cx, cy + 0.10, z, z]);
+        }
+        for iz in [5, 6, 7, 8] {
+            let z = iz as f32 * 0.10 + 0.05;
+            pts.extend_from_slice(&[cx + 0.10, cy, z, z]);
+        }
+        pts
+    };
+
+    for (k, &y) in [-0.60_f32, -0.45, -0.30, -0.15].iter().enumerate() {
+        let t = 0.4 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_c(2.55, y), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    let cs = layer.observed_dynamic_clusters();
+    assert_eq!(cs.len(), 1, "C-shaped moving actor should confirm as 1 cluster");
+    assert_eq!(
+        cs[0].cells,
+        layer.stats().dynamic_cells,
+        "split-column BFS must not double-emit voxels (cluster.cells={} vs unique dynamic_cells={})",
+        cs[0].cells,
+        layer.stats().dynamic_cells
     );
 }

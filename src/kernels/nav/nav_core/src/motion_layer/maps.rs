@@ -148,14 +148,6 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     #[inline]
-    pub(super) fn find_mut(&mut self, key: VoxelKey) -> Option<&mut V> {
-        if !can_pack_key(key) {
-            return self.overflow.get_mut(&key);
-        }
-        self.find_packed_mut(pack_key(key))
-    }
-
-    #[inline]
     pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
         if self.slots.is_empty() {
             return None;
@@ -262,16 +254,30 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     // Incremental backshift-delete + swap-remove avoids full-table rehash on steady-state
-    // prunes (<33% expired), and visits every surviving entry once so stats fuse cleanly.
+    // prunes (<limit expired), while sampling skips doomed backshift work on bulk expiry.
     pub(super) fn erase_if_and_visit<F: FnMut(&V) -> bool, K: FnMut(&V)>(
         &mut self,
         mut pred: F,
         mut on_keep: K,
     ) {
-        if !self.slots.is_empty() && self.entries.len() > 64 {
+        let n_entries = self.entries.len();
+        let limit = (n_entries / 16).clamp(16, 1024);
+        let mut try_incremental = !self.slots.is_empty() && n_entries > 64;
+        if try_incremental && n_entries > 2048 {
+            let step = n_entries / 64;
+            let mut sample_expired = 0usize;
+            for k in 0..64 {
+                if pred(&self.entries[k * step].value) {
+                    sample_expired += 1;
+                }
+            }
+            if sample_expired.saturating_mul(n_entries) >= limit.saturating_mul(64) {
+                try_incremental = false;
+            }
+        }
+        if try_incremental {
             let mask = self.slots.len() - 1;
             let gen_u64 = self.gen as u64;
-            let limit = (self.entries.len() / 16).clamp(16, 1024);
             let mut erased = 0usize;
             let mut i = 0usize;
             let mut fallback = false;
@@ -339,17 +345,19 @@ impl<V: Clone> FlatVoxelMap<V> {
                     self.rehash(target);
                 }
             } else {
-                let mut write = i;
-                for read in i..self.entries.len() {
-                    if !pred(&self.entries[read].value) {
-                        if write != read {
-                            self.entries.swap(write, read);
-                        }
-                        on_keep(&self.entries[write].value);
-                        write += 1;
+                let mut cur = 0usize;
+                self.entries.retain(|e| {
+                    let pos = cur;
+                    cur += 1;
+                    if pos < i {
+                        true
+                    } else if pred(&e.value) {
+                        false
+                    } else {
+                        on_keep(&e.value);
+                        true
                     }
-                }
-                self.entries.truncate(write);
+                });
                 let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len()
                 {
                     Self::required_capacity(self.entries.len()).max(64)
@@ -422,6 +430,139 @@ impl<V: Clone> FlatVoxelMap<V> {
                 idx = (idx + 1) & mask;
             }
             self.slots[idx] = slot_tag_gen(gen, h) | (i as u64);
+        }
+    }
+}
+
+pub(super) const HIT_SHARDS: usize = 16;
+
+#[inline(always)]
+pub(super) fn shard_for_packed(packed: u64) -> usize {
+    // Use middle hash bits [35..32], independent of low bucket bits and high 22-bit slot tags.
+    ((hash_packed_key_u64(packed) >> 32) as usize) & (HIT_SHARDS - 1)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShardPruneStats {
+    pub(super) free_cells: usize,
+    pub(super) occupied_cells: usize,
+    pub(super) static_cells: usize,
+    pub(super) obstacle_cells: usize,
+    pub(super) cleared_cells: usize,
+    pub(super) unknown_cells: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct HitShard<V: Clone> {
+    pub(super) map: FlatVoxelMap<V>,
+    pub(super) new_cells: Vec<(usize, u64)>,
+    pub(super) cur_hits: Vec<u64>,
+    pub(super) cleared_bits: Vec<(usize, u64)>,
+    pub(super) cleared_count: usize,
+    pub(super) prune_stats: ShardPruneStats,
+}
+
+impl<V: Clone> Default for HitShard<V> {
+    fn default() -> Self {
+        Self {
+            map: FlatVoxelMap::default(),
+            new_cells: Vec::new(),
+            cur_hits: Vec::new(),
+            cleared_bits: Vec::new(),
+            cleared_count: 0,
+            prune_stats: ShardPruneStats::default(),
+        }
+    }
+}
+
+impl<V: Clone> HitShard<V> {
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.new_cells.clear();
+        self.cur_hits.clear();
+        self.cleared_bits.clear();
+        self.cleared_count = 0;
+        self.prune_stats = ShardPruneStats::default();
+    }
+}
+
+/// 16-shard L2-resident sparse voxel map enabling lock-free parallel ingest,
+/// ray-clearing phase-2 scans, and parallel compaction/rehash during prune.
+#[derive(Clone)]
+pub(super) struct ShardedVoxelMap<V: Clone> {
+    pub(super) shards: [HitShard<V>; HIT_SHARDS],
+    pub(super) overflow: HashMap<VoxelKey, V>,
+}
+
+impl<V: Clone> Default for ShardedVoxelMap<V> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| HitShard::default()),
+            overflow: HashMap::new(),
+        }
+    }
+}
+
+impl<V: Clone> ShardedVoxelMap<V> {
+    pub(super) fn clear(&mut self) {
+        for s in &mut self.shards {
+            s.clear();
+        }
+        self.overflow.clear();
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.overflow.is_empty() && self.shards.iter().all(|s| s.map.entries.is_empty())
+    }
+
+    #[inline]
+    pub(super) fn packed_len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.entries.len()).sum()
+    }
+
+    #[inline]
+    pub(super) fn size(&self) -> usize {
+        self.packed_len() + self.overflow.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn slots_len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.slots.len()).sum()
+    }
+
+    #[inline(always)]
+    pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
+        self.shards[shard_for_packed(packed)].map.find_packed(packed)
+    }
+
+    #[inline]
+    pub(super) fn find(&self, key: VoxelKey) -> Option<&V> {
+        if can_pack_key(key) {
+            self.find_packed(pack_key(key))
+        } else {
+            self.overflow.get(&key)
+        }
+    }
+
+    #[inline]
+    pub(super) fn find_mut(&mut self, key: VoxelKey) -> Option<&mut V> {
+        if can_pack_key(key) {
+            let packed = pack_key(key);
+            self.shards[shard_for_packed(packed)]
+                .map
+                .find_packed_mut(packed)
+        } else {
+            self.overflow.get_mut(&key)
+        }
+    }
+
+    #[inline]
+    pub(super) fn emplace_overflow(&mut self, key: VoxelKey, value: V) -> (&mut V, bool) {
+        use std::collections::hash_map::Entry;
+        match self.overflow.entry(key) {
+            Entry::Occupied(e) => (e.into_mut(), false),
+            Entry::Vacant(e) => (e.insert(value), true),
         }
     }
 }

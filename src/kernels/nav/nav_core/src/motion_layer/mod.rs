@@ -410,13 +410,58 @@ pub fn filter_predicted_cloud(
     appended
 }
 
+#[derive(Clone, Copy)]
+struct IngestAgg {
+    packed: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    height: f32,
+    dyn_h: f32,
+    hits: u32,
+}
+
+#[derive(Clone, Copy)]
+struct IngestOverflow {
+    key: VoxelKey,
+    x: f32,
+    y: f32,
+    z: f32,
+    height: f32,
+    dyn_h: f32,
+}
+
+#[derive(Clone)]
+struct ScatterLane {
+    buckets: [Vec<IngestAgg>; HIT_SHARDS],
+    overflow: Vec<IngestOverflow>,
+}
+
+impl Default for ScatterLane {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl ScatterLane {
+    fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.overflow.clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct MotionLayer {
     config: LtMotionLayerConfig,
     inv_voxel_size: f64,
     inflation_steps: i32,
     inflation_offsets: Vec<InflationOffset>,
-    hit_cells: FlatVoxelMap<Cell>,
+    hit_cells: ShardedVoxelMap<Cell>,
     free_cells: FreeVoxelMap,
     output_cells_scratch: FlatVoxelMap<OutputPoint>,
     reduced_cells_scratch: FlatVoxelMap<OutputPoint>,
@@ -434,6 +479,7 @@ pub struct MotionLayer {
     hit_tmp_plane: Vec<u64>,
     free_seen_grid: LocalBitGrid3D,
     free_seen_lanes: Vec<Vec<u64>>,
+    ingest_lanes: Vec<ScatterLane>,
     free_keys_scratch: Vec<VoxelKey>,
     current_dynamic_keys: FlatVoxelSet,
     candidate_nodes_scratch: Vec<CandidateNode>,
@@ -469,7 +515,7 @@ impl MotionLayer {
             inv_voxel_size: 1.0 / 0.08,
             inflation_steps: 0,
             inflation_offsets: Vec::new(),
-            hit_cells: FlatVoxelMap::default(),
+            hit_cells: ShardedVoxelMap::default(),
             free_cells: FreeVoxelMap::default(),
             output_cells_scratch: FlatVoxelMap::default(),
             reduced_cells_scratch: FlatVoxelMap::default(),
@@ -487,6 +533,7 @@ impl MotionLayer {
             hit_tmp_plane: Vec::new(),
             free_seen_grid: LocalBitGrid3D::default(),
             free_seen_lanes: Vec::new(),
+            ingest_lanes: Vec::new(),
             free_keys_scratch: Vec::new(),
             current_dynamic_keys: FlatVoxelSet::default(),
             candidate_nodes_scratch: Vec::new(),
@@ -599,6 +646,7 @@ impl MotionLayer {
         z: f32,
         height: f32,
         dyn_h: f32,
+        hit_count: i32,
         stamp_s: f64,
         static_min_frames: u32,
         decay_s: f64,
@@ -632,7 +680,7 @@ impl MotionLayer {
         }
         cell.last_hit_s = stamp_s;
         cell.dynamic_height = dyn_h;
-        cell.hits = (cell.hits + 1).min(1_000_000);
+        cell.hits = cell.hits.saturating_add(hit_count).min(1_000_000);
         if new_hit_frame {
             cell.hit_frames = (cell.hit_frames + 1).min(1_000_000);
         }
@@ -656,17 +704,19 @@ impl MotionLayer {
         z: f32,
         height: f32,
         dyn_h: f32,
+        hit_count: i32,
         stamp_s: f64,
-    ) -> usize {
-        let (entry_idx, inserted) = self
-            .hit_cells
+    ) -> (usize, usize) {
+        let sh = shard_for_packed(packed);
+        let (entry_idx, inserted) = self.hit_cells.shards[sh]
+            .map
             .emplace_packed_index_with(packed, Cell::default);
         let prior = if inserted {
             self.free_cells.take_if_present(key)
         } else {
             None
         };
-        let cell = &mut self.hit_cells.entries[entry_idx].value;
+        let cell = &mut self.hit_cells.shards[sh].map.entries[entry_idx].value;
         if Self::apply_hit_to_cell(
             cell,
             prior,
@@ -675,13 +725,14 @@ impl MotionLayer {
             z,
             height,
             dyn_h,
+            hit_count,
             stamp_s,
             self.config.static_min_frames,
             self.config.decay_s,
         ) {
             self.current_hit_packed.push(packed);
         }
-        entry_idx
+        (sh, entry_idx)
     }
 
     #[inline(never)]
@@ -696,7 +747,7 @@ impl MotionLayer {
         dyn_h: f32,
         stamp_s: f64,
     ) {
-        let (cell, inserted) = self.hit_cells.emplace(key, Cell::default());
+        let (cell, inserted) = self.hit_cells.emplace_overflow(key, Cell::default());
         let prior = if inserted {
             self.free_cells.take_if_present(key)
         } else {
@@ -710,6 +761,7 @@ impl MotionLayer {
             z,
             height,
             dyn_h,
+            1,
             stamp_s,
             self.config.static_min_frames,
             self.config.decay_s,
@@ -723,16 +775,17 @@ impl MotionLayer {
             self.free_cells.mark_free(key, stamp_s);
             return;
         };
-        Self::apply_free_to_hit_cell(&self.config, &mut self.stats, cell, stamp_s);
+        if Self::apply_free_to_hit_cell(&self.config, cell, stamp_s) {
+            self.stats.ray_cleared_cells += 1;
+        }
     }
 
     #[inline]
     fn apply_free_to_hit_cell(
         config: &LtMotionLayerConfig,
-        stats: &mut LtMotionLayerStats,
         cell: &mut Cell,
         stamp_s: f64,
-    ) {
+    ) -> bool {
         let had_obstacle = is_obstacle(cell.state);
         if cell.hits <= 0 {
             if !same_frame(cell.last_free_s, stamp_s) {
@@ -744,10 +797,10 @@ impl MotionLayer {
             }
             cell.last_free_s = stamp_s;
             cell.state = CellState::Free;
-            return;
+            return false;
         }
         if same_frame(cell.last_hit_s, stamp_s) {
-            return;
+            return false;
         }
         if !same_frame(cell.last_free_s, stamp_s) {
             cell.free_frames = (cell.free_frames + 1).min(1_000_000);
@@ -764,15 +817,14 @@ impl MotionLayer {
             if cell.free_frames >= 2 {
                 cell.strong_free_obs = true;
             }
-            if had_obstacle {
-                stats.ray_cleared_cells += 1;
-            }
+            return had_obstacle;
         } else if !had_obstacle {
             cell.had_free_obs = true;
             if cell.free_frames >= 2 {
                 cell.strong_free_obs = true;
             }
         }
+        false
     }
 
     fn has_neighbor_hit(&self, key: VoxelKey) -> bool {
@@ -815,21 +867,190 @@ impl MotionLayer {
         dynamic_heights: Option<&[f32]>,
         stamp_s: f64,
     ) {
-        let est_new = (count / 4).min(4096);
-        if self.hit_cells.slots.is_empty()
-            || (self.hit_cells.entries.len() + est_new) * 10 >= self.hit_cells.slots.len() * 6
-        {
-            self.hit_cells
-                .reserve(self.hit_cells.entries.len() + est_new);
-        }
         let inv_voxel = self.inv_voxel_size;
-        // 24 KB L1-resident direct-mapped cache + 1-register run-length check coalesce
-        // repeated points hitting recent voxels without probing the main hash table.
+        let threads = worker_pool::worker_threads();
+        // Two-stage parallel sharded ingest for dense scans:
+        // 1) Parallel chunk scatter with 512-slot L1 coalescing into 16 shard buckets.
+        // 2) Parallel L2-resident upsert across all 16 `hit_cells` shards (zero locks).
+        if count >= 4096 && threads > 1 {
+            let n_lanes = threads.min(count / 2048).max(2);
+            let mut lanes = std::mem::take(&mut self.ingest_lanes);
+            if lanes.len() < n_lanes {
+                lanes.resize_with(n_lanes, ScatterLane::default);
+            }
+            worker_pool::parallel_for_lanes(&mut lanes[..n_lanes], |lane_idx, total, lane| {
+                lane.clear();
+                let chunk = count.div_ceil(total);
+                let start = (lane_idx * chunk).min(count);
+                let end = (start + chunk).min(count);
+                const L1_SIZE: usize = 512;
+                const L1_MASK: usize = L1_SIZE - 1;
+                let mut cache_keys = [u64::MAX; L1_SIZE];
+                let mut cache_sh = [0u8; L1_SIZE];
+                let mut cache_idx = [0u32; L1_SIZE];
+                let mut prev_packed = u64::MAX;
+                let mut prev_sh = 0usize;
+                let mut prev_idx = 0usize;
+                for i in start..end {
+                    let base = i * 4;
+                    let x = xyzh[base];
+                    let y = xyzh[base + 1];
+                    let z = xyzh[base + 2];
+                    let height = xyzh[base + 3];
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !height.is_finite() {
+                        continue;
+                    }
+                    let key = make_key_for_inv(x, y, z, inv_voxel);
+                    let dyn_h = dynamic_heights
+                        .and_then(|dh| dh.get(i).copied())
+                        .unwrap_or(height);
+                    if can_pack_key(key) {
+                        let packed = pack_key(key);
+                        if packed == prev_packed {
+                            let e = &mut lane.buckets[prev_sh][prev_idx];
+                            if height > e.height {
+                                e.x = x;
+                                e.y = y;
+                                e.z = z;
+                                e.height = height;
+                            }
+                            e.dyn_h = dyn_h;
+                            e.hits = e.hits.saturating_add(1).min(1_000_000);
+                            continue;
+                        }
+                        let slot =
+                            ((packed ^ (packed >> 19) ^ (packed >> 38)) as usize) & L1_MASK;
+                        if cache_keys[slot] == packed {
+                            let sh = cache_sh[slot] as usize;
+                            let idx = cache_idx[slot] as usize;
+                            let e = &mut lane.buckets[sh][idx];
+                            if height > e.height {
+                                e.x = x;
+                                e.y = y;
+                                e.z = z;
+                                e.height = height;
+                            }
+                            e.dyn_h = dyn_h;
+                            e.hits = e.hits.saturating_add(1).min(1_000_000);
+                            prev_packed = packed;
+                            prev_sh = sh;
+                            prev_idx = idx;
+                            continue;
+                        }
+                        let sh = shard_for_packed(packed);
+                        let b = &mut lane.buckets[sh];
+                        let idx = b.len();
+                        b.push(IngestAgg {
+                            packed,
+                            x,
+                            y,
+                            z,
+                            height,
+                            dyn_h,
+                            hits: 1,
+                        });
+                        cache_keys[slot] = packed;
+                        cache_sh[slot] = sh as u8;
+                        cache_idx[slot] = idx as u32;
+                        prev_packed = packed;
+                        prev_sh = sh;
+                        prev_idx = idx;
+                    } else {
+                        lane.overflow.push(IngestOverflow {
+                            key,
+                            x,
+                            y,
+                            z,
+                            height,
+                            dyn_h,
+                        });
+                    }
+                }
+            });
+
+            let static_min_frames = self.config.static_min_frames;
+            let decay_s = self.config.decay_s;
+            let lanes_ro = &lanes[..n_lanes];
+            worker_pool::parallel_for_lanes(&mut self.hit_cells.shards, |sh, _, shard| {
+                shard.new_cells.clear();
+                shard.cur_hits.clear();
+                let mut total_in = 0usize;
+                for lane in lanes_ro {
+                    total_in += lane.buckets[sh].len();
+                }
+                if total_in == 0 {
+                    return;
+                }
+                let est_new = (total_in / 2).min(512);
+                if shard.map.slots.is_empty()
+                    || (shard.map.entries.len() + est_new) * 10 >= shard.map.slots.len() * 6
+                {
+                    shard.map.reserve(shard.map.entries.len() + est_new);
+                }
+                for lane in lanes_ro {
+                    for agg in &lane.buckets[sh] {
+                        let (entry_idx, inserted) = shard
+                            .map
+                            .emplace_packed_index_with(agg.packed, Cell::default);
+                        let cell = &mut shard.map.entries[entry_idx].value;
+                        let new_frame = Self::apply_hit_to_cell(
+                            cell,
+                            None,
+                            agg.x,
+                            agg.y,
+                            agg.z,
+                            agg.height,
+                            agg.dyn_h,
+                            agg.hits as i32,
+                            stamp_s,
+                            static_min_frames,
+                            decay_s,
+                        );
+                        if inserted {
+                            shard.new_cells.push((entry_idx, agg.packed));
+                        }
+                        if new_frame {
+                            shard.cur_hits.push(agg.packed);
+                        }
+                    }
+                }
+            });
+
+            // Apply prior free-space evidence strictly on brand-new cells (~10% of hits).
+            for shard in &mut self.hit_cells.shards {
+                for &(entry_idx, packed) in &shard.new_cells {
+                    if let Some(prior) = self.free_cells.take_if_present(unpack_key(packed)) {
+                        let cell = &mut shard.map.entries[entry_idx].value;
+                        cell.last_free_s = prior.last_free_s;
+                        let fresh_void = decay_s <= 0.0
+                            || prior.last_free_s < 0.0
+                            || (stamp_s - prior.last_free_s) <= decay_s;
+                        cell.had_free_obs = prior.free_frames >= if fresh_void { 1 } else { 2 };
+                        cell.strong_free_obs = prior.free_frames >= 2;
+                        cell.entered_free_on_last_hit = cell.had_free_obs;
+                    }
+                }
+                self.current_hit_packed.extend_from_slice(&shard.cur_hits);
+            }
+            for lane in &lanes[..n_lanes] {
+                for ov in &lane.overflow {
+                    self.mark_hit_overflow(
+                        ov.key, ov.x, ov.y, ov.z, ov.height, ov.dyn_h, stamp_s,
+                    );
+                }
+            }
+            self.ingest_lanes = lanes;
+            return;
+        }
+
+        // Small-cloud direct sequential path (L1-hot direct-mapped cache + 1-register run-length).
         const CACHE_SIZE: usize = 2048;
         const CACHE_MASK: usize = CACHE_SIZE - 1;
         let mut cache_keys = [u64::MAX; CACHE_SIZE];
+        let mut cache_sh = [0u8; CACHE_SIZE];
         let mut cache_idx = [0u32; CACHE_SIZE];
         let mut prev_packed = u64::MAX;
+        let mut prev_sh = 0usize;
         let mut prev_idx = 0usize;
 
         for i in 0..count {
@@ -848,7 +1069,7 @@ impl MotionLayer {
             if can_pack_key(key) {
                 let packed = pack_key(key);
                 if packed == prev_packed {
-                    let cell = &mut self.hit_cells.entries[prev_idx].value;
+                    let cell = &mut self.hit_cells.shards[prev_sh].map.entries[prev_idx].value;
                     if height > cell.height {
                         cell.x = x;
                         cell.y = y;
@@ -861,8 +1082,9 @@ impl MotionLayer {
                 }
                 let slot = ((packed ^ (packed >> 19) ^ (packed >> 38)) as usize) & CACHE_MASK;
                 if cache_keys[slot] == packed {
+                    let sh = cache_sh[slot] as usize;
                     let eidx = cache_idx[slot] as usize;
-                    let cell = &mut self.hit_cells.entries[eidx].value;
+                    let cell = &mut self.hit_cells.shards[sh].map.entries[eidx].value;
                     if height > cell.height {
                         cell.x = x;
                         cell.y = y;
@@ -872,13 +1094,17 @@ impl MotionLayer {
                     cell.dynamic_height = dyn_h;
                     cell.hits = (cell.hits + 1).min(1_000_000);
                     prev_packed = packed;
+                    prev_sh = sh;
                     prev_idx = eidx;
                     continue;
                 }
-                let entry_idx = self.mark_hit_packed(key, packed, x, y, z, height, dyn_h, stamp_s);
+                let (sh, entry_idx) =
+                    self.mark_hit_packed(key, packed, x, y, z, height, dyn_h, 1, stamp_s);
                 cache_keys[slot] = packed;
+                cache_sh[slot] = sh as u8;
                 cache_idx[slot] = entry_idx as u32;
                 prev_packed = packed;
+                prev_sh = sh;
                 prev_idx = entry_idx;
             } else {
                 self.mark_hit_overflow(key, x, y, z, height, dyn_h, stamp_s);
@@ -962,6 +1188,8 @@ impl MotionLayer {
             // Single scan over clearing rays: rotate start phase across frames when strided so
             // dense 64-beam clouds sweep all azimuth/elevation beams across the 3D free-space ring.
             self.scan_frame_count = self.scan_frame_count.wrapping_add(1);
+            let mut min_uz = f64::INFINITY;
+            let mut max_uz = f64::NEG_INFINITY;
             let mut i = if ray_stride > 1 {
                 self.scan_frame_count % ray_stride
             } else {
@@ -992,20 +1220,12 @@ impl MotionLayer {
                 let ux = dx * inv_range;
                 let uy = dy * inv_range;
                 let uz = dz * inv_range;
-                // Adapt observed sensor vertical FoV envelope beyond Mid-360 defaults (-7/+52 deg)
-                // so downward-scanning LiDARs (Velodyne/Ouster/Hesai -25 deg) do not misclassify
-                // mid-FoV actors at -4..-10 deg as lower-FoV-edge phantoms.
-                let elev = uz.clamp(-1.0, 1.0).asin();
-                if elev < self.sensor_min_elev_rad {
-                    self.sensor_min_elev_rad = elev;
-                } else if elev > self.sensor_max_elev_rad {
-                    self.sensor_max_elev_rad = elev;
+                // Track monotonic uz bounds in the hot loop; defer asin() to 2 calls after.
+                if uz < min_uz {
+                    min_uz = uz;
                 }
-                if elev < self.observed_min_elev_rad {
-                    self.observed_min_elev_rad = elev;
-                }
-                if elev > self.observed_max_elev_rad {
-                    self.observed_max_elev_rad = elev;
+                if uz > max_uz {
+                    max_uz = uz;
                 }
                 // Back off shallow descending ground/sidewalk rays so they stop ~1.5 voxels
                 // vertically above the ground plane instead of clearing inter-ring road gaps.
@@ -1033,6 +1253,25 @@ impl MotionLayer {
                     max_rz = max_rz.max(fk_z.clamp(min_allowed_z, max_allowed_z));
                 }
                 self.ray_scratch.push([ux, uy, uz, clear_range]);
+            }
+            if min_uz <= max_uz {
+                // Adapt observed sensor vertical FoV envelope beyond Mid-360 defaults (-7/+52 deg)
+                // so downward-scanning LiDARs (Velodyne/Ouster/Hesai -25 deg) do not misclassify
+                // mid-FoV actors at -4..-10 deg as lower-FoV-edge phantoms.
+                let min_elev = min_uz.clamp(-1.0, 1.0).asin();
+                let max_elev = max_uz.clamp(-1.0, 1.0).asin();
+                if min_elev < self.sensor_min_elev_rad {
+                    self.sensor_min_elev_rad = min_elev;
+                }
+                if max_elev > self.sensor_max_elev_rad {
+                    self.sensor_max_elev_rad = max_elev;
+                }
+                if min_elev < self.observed_min_elev_rad {
+                    self.observed_min_elev_rad = min_elev;
+                }
+                if max_elev > self.observed_max_elev_rad {
+                    self.observed_max_elev_rad = max_elev;
+                }
             }
 
             if use_window {
@@ -1530,23 +1769,69 @@ impl MotionLayer {
             // the 3D free ring.
             if use_window {
                 let config = &self.config;
-                let stats = &mut self.stats;
                 let seen_grid = &self.free_seen_grid;
-                let dilated_grid = &mut self.hit_dilated_grid;
-                for entry in &mut self.hit_cells.entries {
-                    if same_frame(entry.value.last_hit_s, stamp_s) {
-                        continue;
-                    }
-                    let hk = unpack_key(entry.packed);
-                    if seen_grid.contains(hk.x, hk.y, hk.z) {
-                        let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
-                        let wi = bit >> 6;
-                        let mask = 1u64 << (bit & 63);
-                        if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
-                            Self::apply_free_to_hit_cell(config, stats, &mut entry.value, stamp_s);
-                            dilated_grid.words[wi] |= mask;
+                if threads > 1 && self.hit_cells.packed_len() >= 2048 {
+                    let dilated_words: &[u64] = &self.hit_dilated_grid.words;
+                    worker_pool::parallel_for_lanes(&mut self.hit_cells.shards, |_, _, shard| {
+                        shard.cleared_bits.clear();
+                        let mut local_cleared = 0usize;
+                        for entry in &mut shard.map.entries {
+                            if same_frame(entry.value.last_hit_s, stamp_s) {
+                                continue;
+                            }
+                            let hk = unpack_key(entry.packed);
+                            if seen_grid.contains(hk.x, hk.y, hk.z) {
+                                let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                                let wi = bit >> 6;
+                                let mask = 1u64 << (bit & 63);
+                                if ((seen_grid.words[wi] & !dilated_words[wi]) & mask) != 0 {
+                                    if Self::apply_free_to_hit_cell(
+                                        config,
+                                        &mut entry.value,
+                                        stamp_s,
+                                    ) {
+                                        local_cleared += 1;
+                                    }
+                                    shard.cleared_bits.push((wi, mask));
+                                }
+                            }
+                        }
+                        shard.cleared_count = local_cleared;
+                    });
+                    let dilated_mut = &mut self.hit_dilated_grid.words;
+                    for shard in &self.hit_cells.shards {
+                        self.stats.ray_cleared_cells += shard.cleared_count;
+                        for &(wi, mask) in &shard.cleared_bits {
+                            dilated_mut[wi] |= mask;
                         }
                     }
+                } else {
+                    let dilated_grid = &mut self.hit_dilated_grid;
+                    let mut cleared = 0usize;
+                    for shard in &mut self.hit_cells.shards {
+                        for entry in &mut shard.map.entries {
+                            if same_frame(entry.value.last_hit_s, stamp_s) {
+                                continue;
+                            }
+                            let hk = unpack_key(entry.packed);
+                            if seen_grid.contains(hk.x, hk.y, hk.z) {
+                                let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                                let wi = bit >> 6;
+                                let mask = 1u64 << (bit & 63);
+                                if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
+                                    if Self::apply_free_to_hit_cell(
+                                        config,
+                                        &mut entry.value,
+                                        stamp_s,
+                                    ) {
+                                        cleared += 1;
+                                    }
+                                    dilated_grid.words[wi] |= mask;
+                                }
+                            }
+                        }
+                    }
+                    self.stats.ray_cleared_cells += cleared;
                 }
 
                 let row_words = self.free_seen_grid.row_words;
@@ -1658,29 +1943,78 @@ impl MotionLayer {
             dynamic_cells: self.current_dynamic_keys.size(),
             ..LtMotionLayerStats::default()
         };
-        self.hit_cells.erase_if_and_visit(
-            |cell| {
+        let prune_shard = |shard: &mut HitShard<Cell>| {
+            let mut ls = ShardPruneStats::default();
+            shard.map.erase_if_and_visit(
+                |cell| {
+                    let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
+                        cell.last_free_s
+                    } else {
+                        cell.last_hit_s
+                    };
+                    age_source >= 0.0 && now_s - age_source > decay_s
+                },
+                |cell| match cell.state {
+                    CellState::Free => ls.free_cells += 1,
+                    CellState::Occupied => {
+                        ls.occupied_cells += 1;
+                        ls.obstacle_cells += 1;
+                    }
+                    CellState::Static => {
+                        ls.static_cells += 1;
+                        ls.obstacle_cells += 1;
+                    }
+                    CellState::Cleared => ls.cleared_cells += 1,
+                    CellState::Unknown => ls.unknown_cells += 1,
+                },
+            );
+            shard.prune_stats = ls;
+        };
+        if worker_pool::worker_threads() > 1 && self.hit_cells.packed_len() >= 2048 {
+            worker_pool::parallel_for_lanes(&mut self.hit_cells.shards, |_, _, shard| {
+                prune_shard(shard);
+            });
+        } else {
+            for shard in &mut self.hit_cells.shards {
+                prune_shard(shard);
+            }
+        }
+        for shard in &self.hit_cells.shards {
+            let ls = shard.prune_stats;
+            s.free_cells += ls.free_cells;
+            s.occupied_cells += ls.occupied_cells;
+            s.static_cells += ls.static_cells;
+            s.obstacle_cells += ls.obstacle_cells;
+            s.cleared_cells += ls.cleared_cells;
+            s.unknown_cells += ls.unknown_cells;
+        }
+        if !self.hit_cells.overflow.is_empty() {
+            self.hit_cells.overflow.retain(|_, cell| {
                 let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
                     cell.last_free_s
                 } else {
                     cell.last_hit_s
                 };
-                age_source >= 0.0 && now_s - age_source > decay_s
-            },
-            |cell| match cell.state {
-                CellState::Free => s.free_cells += 1,
-                CellState::Occupied => {
-                    s.occupied_cells += 1;
-                    s.obstacle_cells += 1;
+                if age_source >= 0.0 && now_s - age_source > decay_s {
+                    false
+                } else {
+                    match cell.state {
+                        CellState::Free => s.free_cells += 1,
+                        CellState::Occupied => {
+                            s.occupied_cells += 1;
+                            s.obstacle_cells += 1;
+                        }
+                        CellState::Static => {
+                            s.static_cells += 1;
+                            s.obstacle_cells += 1;
+                        }
+                        CellState::Cleared => s.cleared_cells += 1,
+                        CellState::Unknown => s.unknown_cells += 1,
+                    }
+                    true
                 }
-                CellState::Static => {
-                    s.static_cells += 1;
-                    s.obstacle_cells += 1;
-                }
-                CellState::Cleared => s.cleared_cells += 1,
-                CellState::Unknown => s.unknown_cells += 1,
-            },
-        );
+            });
+        }
         s.cells = self.hit_cells.size() + self.free_cells.size();
         self.stats = s;
     }
@@ -1743,6 +2077,9 @@ impl MotionLayer {
         self.hit_tmp_plane.clear();
         self.free_seen_grid.clear();
         self.free_seen_lanes.clear();
+        for lane in &mut self.ingest_lanes {
+            lane.clear();
+        }
         self.free_keys_scratch.clear();
         self.current_dynamic_keys.clear();
         self.candidate_nodes_scratch.clear();
@@ -1831,8 +2168,10 @@ impl MotionLayer {
             CellState::Cleared => s.cleared_cells += 1,
             CellState::Unknown => s.unknown_cells += 1,
         };
-        for entry in &self.hit_cells.entries {
-            tally(&entry.value);
+        for shard in &self.hit_cells.shards {
+            for entry in &shard.map.entries {
+                tally(&entry.value);
+            }
         }
         for cell in self.hit_cells.overflow.values() {
             tally(cell);

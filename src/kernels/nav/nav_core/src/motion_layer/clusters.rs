@@ -83,18 +83,20 @@ impl MotionLayer {
         if self.inflation_steps == 0 {
             self.ranked_scratch.clear();
             self.ranked_scratch.reserve(self.stats.obstacle_cells);
-            for entry in &self.hit_cells.entries {
-                let cell = &entry.value;
-                if is_obstacle(cell.state) && cell.hits >= min_hits {
-                    self.ranked_scratch.push(RankedPoint {
-                        pt: OutputPoint {
-                            x: cell.x,
-                            y: cell.y,
-                            z: cell.z,
-                            height: cell.height,
-                        },
-                        distance_squared: 0.0,
-                    });
+            for shard in &self.hit_cells.shards {
+                for entry in &shard.map.entries {
+                    let cell = &entry.value;
+                    if is_obstacle(cell.state) && cell.hits >= min_hits {
+                        self.ranked_scratch.push(RankedPoint {
+                            pt: OutputPoint {
+                                x: cell.x,
+                                y: cell.y,
+                                z: cell.z,
+                                height: cell.height,
+                            },
+                            distance_squared: 0.0,
+                        });
+                    }
                 }
             }
             for cell in self.hit_cells.overflow.values() {
@@ -290,8 +292,10 @@ impl MotionLayer {
                     }
                 }
             };
-            for entry in &self.hit_cells.entries {
-                process_coarse(&entry.value);
+            for shard in &self.hit_cells.shards {
+                for entry in &shard.map.entries {
+                    process_coarse(&entry.value);
+                }
             }
             for cell in self.hit_cells.overflow.values() {
                 process_coarse(cell);
@@ -357,14 +361,16 @@ impl MotionLayer {
                 }
             };
 
-            for entry in &self.hit_cells.entries {
-                inflate_cell(
-                    &mut self.output_cells_scratch,
-                    &self.inflation_offsets,
-                    unpack_key(entry.packed),
-                    Some(entry.packed),
-                    &entry.value,
-                );
+            for shard in &self.hit_cells.shards {
+                for entry in &shard.map.entries {
+                    inflate_cell(
+                        &mut self.output_cells_scratch,
+                        &self.inflation_offsets,
+                        unpack_key(entry.packed),
+                        Some(entry.packed),
+                        &entry.value,
+                    );
+                }
             }
             for cell in self.hit_cells.overflow.values() {
                 inflate_cell(
@@ -755,32 +761,34 @@ impl MotionLayer {
         // verified free-space evidence (`cell.had_free_obs`) so moving actors never bridge
         // into sloped terrain, curbs, or newly-revealed static walls during 5x5x5 BFS.
         if !self.current_stamp_repeated
-            && self.current_hit_packed.len() * 4 >= self.hit_cells.entries.len()
+            && self.current_hit_packed.len() * 4 >= self.hit_cells.packed_len()
         {
-            for entry in &self.hit_cells.entries {
-                let cell = &entry.value;
-                if !same_frame(cell.last_hit_s, cur_stamp)
-                    || !is_obstacle(cell.state)
-                    || !cell.had_free_obs
-                {
-                    continue;
+            for shard in &self.hit_cells.shards {
+                for entry in &shard.map.entries {
+                    let cell = &entry.value;
+                    if !same_frame(cell.last_hit_s, cur_stamp)
+                        || !is_obstacle(cell.state)
+                        || !cell.had_free_obs
+                    {
+                        continue;
+                    }
+                    let dh = cell.dynamic_height as f64;
+                    if dh < dyn_min_h || dh > dyn_max_h {
+                        continue;
+                    }
+                    self.candidate_nodes_scratch.push(CandidateNode {
+                        key: unpack_key(entry.packed),
+                        x: cell.x,
+                        y: cell.y,
+                        z: cell.z,
+                        dynamic_height: cell.dynamic_height,
+                        next_in_col: u32::MAX,
+                        strong_free: cell.strong_free_obs,
+                        entered_free_this_frame: cell.entered_free_on_last_hit,
+                        visited: false,
+                        in_grid: false,
+                    });
                 }
-                let dh = cell.dynamic_height as f64;
-                if dh < dyn_min_h || dh > dyn_max_h {
-                    continue;
-                }
-                self.candidate_nodes_scratch.push(CandidateNode {
-                    key: unpack_key(entry.packed),
-                    x: cell.x,
-                    y: cell.y,
-                    z: cell.z,
-                    dynamic_height: cell.dynamic_height,
-                    next_in_col: u32::MAX,
-                    strong_free: cell.strong_free_obs,
-                    entered_free_this_frame: cell.entered_free_on_last_hit,
-                    visited: false,
-                    in_grid: false,
-                });
             }
         } else {
             for &packed in &self.current_hit_packed {
@@ -1015,7 +1023,6 @@ impl MotionLayer {
                     while col_z[s_xy] != 0 {
                         let col0 = col_z[s_xy];
                         let seg0 = expand_col_seg(col0 & col0.wrapping_neg(), col0);
-                        let all0 = seg0 == col0;
                         col_z[s_xy] = col0 & !seg0;
                         let s_ry = s_xy / sx_u;
                         let s_rx = s_xy - s_ry * sx_u;
@@ -1029,45 +1036,30 @@ impl MotionLayer {
                         let mut prior_free_cells = 0usize;
                         let mut strong_free_cells = 0usize;
 
-                        let mut emit_col_seg =
-                            |xy: usize, seg: u64, all_in_col: bool, members: &mut Vec<u32>| {
-                                let mut idx = col_head[xy];
-                                if all_in_col {
-                                    while idx != u32::MAX {
-                                        let n = &nodes[idx as usize];
-                                        sx += n.x as f64;
-                                        sy += n.y as f64;
-                                        sz += n.z as f64;
-                                        members.push(idx);
-                                        if n.entered_free_this_frame {
-                                            prior_free_cells += 1;
-                                        }
-                                        if n.strong_free {
-                                            strong_free_cells += 1;
-                                        }
-                                        idx = n.next_in_col;
+                        // Always test `(seg & bit) != 0`: `col_head[xy]` retains earlier segments
+                        // even after `col_z[xy]` clears them, so `seg == col_z[xy]` does NOT mean
+                        // the whole column belongs to this segment.
+                        let mut emit_col_seg = |xy: usize, seg: u64, members: &mut Vec<u32>| {
+                            let mut idx = col_head[xy];
+                            while idx != u32::MAX {
+                                let n = &nodes[idx as usize];
+                                let bit = 1u64 << ((n.key.z - min_z) as u32);
+                                if (seg & bit) != 0 {
+                                    sx += n.x as f64;
+                                    sy += n.y as f64;
+                                    sz += n.z as f64;
+                                    members.push(idx);
+                                    if n.entered_free_this_frame {
+                                        prior_free_cells += 1;
                                     }
-                                } else {
-                                    while idx != u32::MAX {
-                                        let n = &nodes[idx as usize];
-                                        let bit = 1u64 << ((n.key.z - min_z) as u32);
-                                        if (seg & bit) != 0 {
-                                            sx += n.x as f64;
-                                            sy += n.y as f64;
-                                            sz += n.z as f64;
-                                            members.push(idx);
-                                            if n.entered_free_this_frame {
-                                                prior_free_cells += 1;
-                                            }
-                                            if n.strong_free {
-                                                strong_free_cells += 1;
-                                            }
-                                        }
-                                        idx = n.next_in_col;
+                                    if n.strong_free {
+                                        strong_free_cells += 1;
                                     }
                                 }
-                            };
-                        emit_col_seg(s_xy, seg0, all0, &mut self.cluster_members_scratch);
+                                idx = n.next_in_col;
+                            }
+                        };
+                        emit_col_seg(s_xy, seg0, &mut self.cluster_members_scratch);
 
                         while q_head < self.seg_queue_scratch.len() {
                             let (ux_u16, uy_u16, seg) = self.seg_queue_scratch[q_head];
@@ -1096,14 +1088,8 @@ impl MotionLayer {
                                         continue;
                                     }
                                     let nseg = expand_col_seg(hit, col);
-                                    let all_col = nseg == col;
                                     col_z[nxy] = col & !nseg;
-                                    emit_col_seg(
-                                        nxy,
-                                        nseg,
-                                        all_col,
-                                        &mut self.cluster_members_scratch,
-                                    );
+                                    emit_col_seg(nxy, nseg, &mut self.cluster_members_scratch);
                                     self.seg_queue_scratch.push((nx as u16, ny as u16, nseg));
                                 }
                             }
@@ -1342,7 +1328,14 @@ impl MotionLayer {
             }
         }
 
-        candidates.sort_by(|a, b| b.cluster.cells.cmp(&a.cluster.cells));
+        candidates.sort_by(|a, b| {
+            b.cluster
+                .cells
+                .cmp(&a.cluster.cells)
+                .then_with(|| a.cluster.x.total_cmp(&b.cluster.x))
+                .then_with(|| a.cluster.y.total_cmp(&b.cluster.y))
+                .then_with(|| a.cluster.z.total_cmp(&b.cluster.z))
+        });
 
         let mut matched = vec![false; self.cluster_tracks.len()];
         let mut next_tracks = Vec::with_capacity(candidates.len() + self.cluster_tracks.len());
@@ -1707,6 +1700,12 @@ impl MotionLayer {
                     self.current_dynamic_keys.insert(n.key);
                     rim_queue.push((n.key, 0));
                 }
+                rim_queue.sort_unstable_by(|a, b| {
+                    a.0.z
+                        .cmp(&b.0.z)
+                        .then_with(|| a.0.y.cmp(&b.0.y))
+                        .then_with(|| a.0.x.cmp(&b.0.x))
+                });
                 let max_rim_r = (emitted.radius_xy + 0.55).min(emitted.radius_xy * 2.5 + 0.35);
                 let max_rim_r2 = max_rim_r * max_rim_r;
                 let max_rim_cells = (candidate.member_len * 4).max(96);

@@ -3,7 +3,8 @@ use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
 use crate::adjacency::{self, AdjacencySpec, CsrAdjacency};
-use crate::corridor::OrderedF32;
+use crate::alt::AltLandmarks;
+use crate::corridor::{OrderedF32, RadixAStarHeap};
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
@@ -14,7 +15,7 @@ use crate::{
 };
 
 const REVERSE_BIT: u32 = 1u32 << 31;
-const EDGE_MASK: u32 = !REVERSE_BIT;
+pub(crate) const EDGE_MASK: u32 = !REVERSE_BIT;
 const DEAD_CELL: SurfaceCell = SurfaceCell::new(i32::MIN, i32::MIN, i32::MIN);
 const MAX_DENSE_ID_RATIO: usize = 8;
 const MAX_DENSE_ID_SLACK: usize = 65_536;
@@ -137,7 +138,7 @@ fn compute_components(num_nodes: usize, node_links: &CsrNodeLinks) -> (Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct CsrNodeLinks {
+pub(crate) struct CsrNodeLinks {
     offsets: Vec<u32>,
     /// `(next_node_idx, edge_idx | (REVERSE_BIT if traversed b -> a))`.
     entries: Vec<(u32, u32)>,
@@ -147,7 +148,7 @@ struct CsrNodeLinks {
 
 impl CsrNodeLinks {
     #[inline]
-    fn neighbors(&self, node: usize) -> &[(u32, u32)] {
+    pub(crate) fn neighbors(&self, node: usize) -> &[(u32, u32)] {
         if !self.patched.is_empty() {
             if let Some(v) = self.patched.get(&(node as u32)) {
                 return v.as_slice();
@@ -274,6 +275,7 @@ pub(crate) struct Surface {
     node_links: CsrNodeLinks,
     component_id: Vec<u32>,
     next_comp_id: u32,
+    sparse_alt: OnceLock<AltLandmarks>,
     edge_aabbs: Vec<[i32; 6]>,
     graph_max_step_cells: i32,
     graph_max_slope_ratio: f64,
@@ -508,6 +510,7 @@ impl Surface {
             node_links,
             component_id,
             next_comp_id,
+            sparse_alt: OnceLock::new(),
             edge_aabbs,
             graph_max_step_cells,
             graph_max_slope_ratio,
@@ -1108,6 +1111,18 @@ impl Surface {
                 self.next_comp_id = next_comp_id;
             }
         }
+        if let Some(alt) = self.sparse_alt.get_mut() {
+            let ok = alt.try_patch_incremental(
+                graph,
+                &self.node_links,
+                &slot_ops.node_ops,
+                &slot_ops.upserted_edge_slots,
+                id_to_slot,
+            );
+            if !ok {
+                self.sparse_alt.take();
+            }
+        }
         self.adjacency.take();
         self.full_surface_graph = false;
         self.trusted_graph = self.trusted_source
@@ -1120,6 +1135,12 @@ impl Surface {
     pub(crate) fn adjacency(&self) -> &CsrAdjacency {
         self.adjacency
             .get_or_init(|| adjacency::build_adjacency_with_spec(&self.cells, &self.columns, &self.adj_spec))
+    }
+
+    #[inline]
+    fn sparse_alt(&self, graph: &SurfaceGraph) -> &AltLandmarks {
+        self.sparse_alt
+            .get_or_init(|| AltLandmarks::build_sparse(graph, &self.node_links, &self.component_id))
     }
 
     #[cfg(test)]
@@ -1751,6 +1772,99 @@ fn all_seeds_reached_node(tree: &Tree, seeds: &[(usize, f32)], surface: &Surface
     seeds.iter().all(|&(s, _)| attached.contains(&s))
 }
 
+#[derive(Clone, Copy)]
+struct SparseNodeState {
+    stamp: u32,
+    dist: f32,
+    prev_node: u32,
+    prev_edge: u32,
+}
+
+struct SparseScratch {
+    gen: u32,
+    states: Vec<SparseNodeState>,
+    queue: RadixAStarHeap,
+    goal_nodes: Vec<(usize, SurfaceCell, f32)>,
+    goal_comps: Vec<u32>,
+    start_entries: Vec<(usize, f32)>,
+    start_comps: Vec<u32>,
+    goal_seeds: Vec<(SurfaceCell, f32)>,
+    edge_admission: FastHashMap<u32, bool>,
+    corridor: Vec<SurfaceCell>,
+}
+
+impl SparseScratch {
+    fn new() -> Self {
+        Self {
+            gen: 0,
+            states: Vec::new(),
+            queue: RadixAStarHeap::new(),
+            goal_nodes: Vec::new(),
+            goal_comps: Vec::new(),
+            start_entries: Vec::new(),
+            start_comps: Vec::new(),
+            goal_seeds: Vec::new(),
+            edge_admission: FastHashMap::default(),
+            corridor: Vec::new(),
+        }
+    }
+
+    fn begin(&mut self, n_nodes: usize) {
+        if self.states.len() < n_nodes {
+            self.states.resize(
+                n_nodes,
+                SparseNodeState {
+                    stamp: 0,
+                    dist: f32::INFINITY,
+                    prev_node: u32::MAX,
+                    prev_edge: 0,
+                },
+            );
+        }
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            for s in &mut self.states {
+                s.stamp = 0;
+            }
+            self.gen = 1;
+        }
+        self.queue.clear();
+        self.goal_nodes.clear();
+        self.goal_comps.clear();
+        self.start_entries.clear();
+        self.start_comps.clear();
+        self.goal_seeds.clear();
+        self.edge_admission.clear();
+        self.corridor.clear();
+    }
+
+    #[inline(always)]
+    fn dist(&self, node: usize) -> f32 {
+        let s = self.states[node];
+        if s.stamp == self.gen {
+            s.dist
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, node: usize, dist: f32, prev_node: u32, prev_edge: u32) {
+        self.states[node] = SparseNodeState {
+            stamp: self.gen,
+            dist,
+            prev_node,
+            prev_edge,
+        };
+    }
+}
+
+std::thread_local! {
+    static TLS_SPARSE_SCRATCH: std::cell::RefCell<SparseScratch> =
+        std::cell::RefCell::new(SparseScratch::new());
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sparse_search(
     state: &PlannerState,
     surface: &Surface,
@@ -1761,51 +1875,93 @@ fn sparse_search(
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<(usize, usize), bool>,
 ) -> Result<SparseOutcome, QueryError> {
+    TLS_SPARSE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            sparse_search_with_scratch(
+                state,
+                surface,
+                starts,
+                goals,
+                budget,
+                policy,
+                check,
+                admitted,
+                &mut scratch,
+            )
+        } else {
+            let mut scratch = SparseScratch::new();
+            sparse_search_with_scratch(
+                state,
+                surface,
+                starts,
+                goals,
+                budget,
+                policy,
+                check,
+                admitted,
+                &mut scratch,
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_search_with_scratch(
+    state: &PlannerState,
+    surface: &Surface,
+    starts: &Tree,
+    goals: &Tree,
+    budget: &mut Budget,
+    policy: FastEdgePolicy<'_>,
+    check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
+    admitted: &mut FastHashMap<(usize, usize), bool>,
+    scratch: &mut SparseScratch,
+) -> Result<SparseOutcome, QueryError> {
     let graph = &state.artifact.graph;
     let node_cells = &surface.node_cells;
     let links = &surface.node_links;
 
-    let mut goal_nodes: Vec<(usize, SurfaceCell, f32)> = Vec::new();
-    let mut goal_comps: Vec<u32> = Vec::new();
+    scratch.begin(graph.nodes.len());
+
     goals.for_each_reached(|cell, dist| {
         let node_id = surface.cell_to_node[cell];
         if node_id != u32::MAX {
             let node = node_id as usize;
-            goal_nodes.push((node, surface.cells[cell], dist));
-            push_unique_u32(&mut goal_comps, surface.component_id[node]);
+            scratch.goal_nodes.push((node, surface.cells[cell], dist));
+            push_unique_u32(&mut scratch.goal_comps, surface.component_id[node]);
         }
     });
-    if goal_nodes.is_empty() {
+    if scratch.goal_nodes.is_empty() {
         return Ok(SparseOutcome::Exhausted);
     }
 
-    let mut start_entries: Vec<(usize, f32)> = Vec::new();
-    let mut start_comps: Vec<u32> = Vec::new();
     starts.for_each_reached(|cell, start_dist| {
         let node_id = surface.cell_to_node[cell];
         if node_id != u32::MAX {
             let node = node_id as usize;
-            start_entries.push((node, start_dist));
-            push_unique_u32(&mut start_comps, surface.component_id[node]);
+            scratch.start_entries.push((node, start_dist));
+            push_unique_u32(&mut scratch.start_comps, surface.component_id[node]);
         }
     });
-    if start_entries.is_empty() {
+    if scratch.start_entries.is_empty() {
         return Ok(SparseOutcome::Exhausted);
     }
-    if !start_comps.iter().any(|c| goal_comps.contains(c)) {
+    if !scratch
+        .start_comps
+        .iter()
+        .any(|c| scratch.goal_comps.contains(c))
+    {
         return Ok(SparseOutcome::Disjoint);
     }
 
     // For metric graphs (every edge cost >= 3-D Euclidean distance), Euclidean
-    // distance to the nearest goal node is an exact admissible heuristic, so
-    // we skip the full-map reverse Dijkstra completely. Imported non-metric
-    // graphs retain the exact reverse Dijkstra lower bound.
+    // + 16-landmark ALT is an exact admissible heuristic, skipping reverse Dijkstra.
     let cost_to_go = if surface.metric_costs {
         None
     } else {
         let mut ctg = vec![f32::INFINITY; graph.nodes.len()];
         let mut reverse_queue = BinaryHeap::<Reverse<(OrderedF32, usize)>>::new();
-        for &(node, _, cost) in &goal_nodes {
+        for &(node, _, cost) in &scratch.goal_nodes {
             if cost < ctg[node] {
                 ctg[node] = cost;
                 reverse_queue.push(Reverse((OrderedF32(cost), node)));
@@ -1835,68 +1991,78 @@ fn sparse_search(
         Some(ctg)
     };
 
-    // By triangle inequality, every cell `g` in `goals` reached from a seed `s`
-    // satisfies `extra(g) >= seed_cost(s) + ||g - s||_2`, so
-    // `min_s (||u - s||_2 + seed_cost(s))` is an exact admissible heuristic
-    // over O(1) seeds instead of O(radius^2) expanded goal-tree nodes.
-    let goal_seeds = if surface.metric_costs {
+    if surface.metric_costs {
         let seeds = goals.seed_costs(surface);
         if seeds.is_empty() {
-            goal_nodes.iter().map(|&(_, c, d)| (c, d)).collect()
+            scratch
+                .goal_seeds
+                .extend(scratch.goal_nodes.iter().map(|&(_, c, d)| (c, d)));
         } else {
-            seeds
-        }
-    } else {
-        Vec::new()
-    };
-
-    let heuristic = |node: usize| -> f32 {
-        if let Some(ref ctg) = cost_to_go {
-            return ctg[node];
-        }
-        let cell = graph.nodes[node].cell;
-        let mut best_h = f32::INFINITY;
-        for &(gcell, extra) in &goal_seeds {
-            let h = (squared_distance(cell, gcell) as f32).sqrt() + extra;
-            if h < best_h {
-                best_h = h;
-            }
-        }
-        best_h
-    };
-
-    let mut distance = vec![f32::INFINITY; graph.nodes.len()];
-    let mut previous = vec![(u32::MAX, 0u32); graph.nodes.len()];
-    let mut queue = BinaryHeap::<Reverse<(OrderedF32, OrderedF32, u32)>>::new();
-    for &(node, start_dist) in &start_entries {
-        let h = heuristic(node);
-        if h.is_finite() && start_dist < distance[node] {
-            distance[node] = start_dist;
-            queue.push(Reverse((
-                OrderedF32(start_dist + h),
-                OrderedF32(start_dist),
-                node as u32,
-            )));
+            scratch.goal_seeds.extend(seeds);
         }
     }
-    if queue.is_empty() {
+    let single_goal = if cost_to_go.is_none() && scratch.goal_seeds.len() == 1 {
+        Some(scratch.goal_seeds[0])
+    } else {
+        None
+    };
+
+    let sparse_alt = if cost_to_go.is_none() && graph.nodes.len() >= 128 {
+        let table = surface.sparse_alt(graph);
+        (table.count > 0).then(|| {
+            let (min_plus, max_minus, active) = table.prepare_multi_target(&scratch.goal_nodes);
+            (table, min_plus, max_minus, active)
+        })
+    } else {
+        None
+    };
+
+    let heuristic = |node: usize, goal_seeds: &[(SurfaceCell, f32)]| -> f32 {
+        let base_h = if let Some((gcell, extra)) = single_goal {
+            (squared_distance(graph.nodes[node].cell, gcell) as f32).sqrt() + extra
+        } else if let Some(ref ctg) = cost_to_go {
+            return ctg[node];
+        } else {
+            let cell = graph.nodes[node].cell;
+            let mut best_h = f32::INFINITY;
+            for &(gcell, extra) in goal_seeds {
+                let h = (squared_distance(cell, gcell) as f32).sqrt() + extra;
+                if h < best_h {
+                    best_h = h;
+                }
+            }
+            best_h
+        };
+        if let Some((table, ref min_plus, ref max_minus, active)) = sparse_alt {
+            let alt_h = table.lower_bound_multi_f32(node, min_plus, max_minus, active);
+            if alt_h > base_h {
+                return alt_h;
+            }
+        }
+        base_h
+    };
+
+    for i in 0..scratch.start_entries.len() {
+        let (node, start_dist) = scratch.start_entries[i];
+        let h = heuristic(node, &scratch.goal_seeds);
+        if h.is_finite() && start_dist < scratch.dist(node) {
+            scratch.set(node, start_dist, u32::MAX, 0);
+            scratch.queue.push(start_dist + h, start_dist, node as u32);
+        }
+    }
+    if scratch.queue.is_empty() {
         return Ok(SparseOutcome::Exhausted);
     }
 
+    let prune_tol = 1e-6_f32;
+
     let mut best = None::<(f32, usize)>;
-    let mut edge_admission = match policy {
-        FastEdgePolicy::Trusted { blocked_aabbs, .. } if blocked_aabbs.is_empty() => {
-            FastHashMap::default()
-        }
-        _ => fast_map_with_capacity::<u32, bool>(256),
-    };
-    let mut corridor = Vec::new();
-    while let Some(Reverse((OrderedF32(bound), OrderedF32(cost), current_u32))) = queue.pop() {
+    while let Some((bound, cost, current_u32)) = scratch.queue.pop() {
         let current = current_u32 as usize;
-        if cost > distance[current] + 1e-6 {
+        if cost > scratch.dist(current) + 1e-6 {
             continue;
         }
-        if best.is_some_and(|(best, _)| bound >= best - 1e-6) {
+        if best.is_some_and(|(best, _)| bound >= best - prune_tol) {
             break;
         }
         budget.spend()?;
@@ -1918,11 +2084,13 @@ fn sparse_search(
             let edge = (edge_and_rev & EDGE_MASK) as usize;
             let reverse = (edge_and_rev & REVERSE_BIT) != 0;
             let next_cost = cost + graph.edges[edge].cost;
-            let h_next = heuristic(next);
+            if next_cost + 1e-6 >= scratch.dist(next) {
+                continue;
+            }
+            let h_next = heuristic(next, &scratch.goal_seeds);
             let next_bound = next_cost + h_next;
-            if next_cost + 1e-6 >= distance[next]
-                || !next_bound.is_finite()
-                || best.is_some_and(|(best, _)| next_bound >= best - 1e-6)
+            if !next_bound.is_finite()
+                || best.is_some_and(|(best, _)| next_bound >= best - prune_tol)
             {
                 continue;
             }
@@ -1932,7 +2100,7 @@ fn sparse_search(
                         || !aabb_overlaps_any(surface.edge_aabbs[edge], blocked_aabbs)
                     {
                         true
-                    } else if let Some(&ok) = edge_admission.get(&edge_and_rev) {
+                    } else if let Some(&ok) = scratch.edge_admission.get(&edge_and_rev) {
                         ok
                     } else {
                         let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
@@ -1954,12 +2122,12 @@ fn sparse_search(
                                 }
                             }
                         }
-                        edge_admission.insert(edge_and_rev, ok);
+                        scratch.edge_admission.insert(edge_and_rev, ok);
                         ok
                     }
                 }
                 FastEdgePolicy::None => {
-                    if let Some(&allowed) = edge_admission.get(&edge_and_rev) {
+                    if let Some(&allowed) = scratch.edge_admission.get(&edge_and_rev) {
                         allowed
                     } else {
                         let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
@@ -1991,30 +2159,31 @@ fn sparse_search(
                                 false
                             }
                         } else {
-                            corridor.clear();
-                            corridor.push(a_cell);
+                            scratch.corridor.clear();
+                            scratch.corridor.push(a_cell);
                             if reverse {
-                                corridor.extend(raw_corridor.iter().rev().copied());
+                                scratch.corridor.extend(raw_corridor.iter().rev().copied());
                             } else {
-                                corridor.extend(raw_corridor.iter().copied());
+                                scratch.corridor.extend(raw_corridor.iter().copied());
                             }
-                            corridor.push(b_cell);
-                            corridor.dedup();
-                            corridor_allowed(surface, &corridor, check, admitted, budget)?
+                            scratch.corridor.push(b_cell);
+                            scratch.corridor.dedup();
+                            corridor_allowed(
+                                surface,
+                                &scratch.corridor,
+                                check,
+                                admitted,
+                                budget,
+                            )?
                         };
-                        edge_admission.insert(edge_and_rev, allowed);
+                        scratch.edge_admission.insert(edge_and_rev, allowed);
                         allowed
                     }
                 }
             };
             if allowed {
-                distance[next] = next_cost;
-                previous[next] = (current_u32, edge_and_rev);
-                queue.push(Reverse((
-                    OrderedF32(next_bound),
-                    OrderedF32(next_cost),
-                    next_u32,
-                )));
+                scratch.set(next, next_cost, current_u32, edge_and_rev);
+                scratch.queue.push(next_bound, next_cost, next_u32);
             }
         }
     }
@@ -2023,10 +2192,10 @@ fn sparse_search(
     };
     let mut node = finish;
     let mut segments = Vec::new();
-    while previous[node].0 != u32::MAX {
-        let (parent, edge_and_rev) = previous[node];
-        segments.push((edge_and_rev, node));
-        node = parent as usize;
+    while scratch.states[node].stamp == scratch.gen && scratch.states[node].prev_node != u32::MAX {
+        let s = scratch.states[node];
+        segments.push((s.prev_edge, node));
+        node = s.prev_node as usize;
     }
     let mut route = starts
         .path(node_cells[node] as usize)

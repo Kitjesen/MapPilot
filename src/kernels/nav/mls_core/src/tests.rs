@@ -3570,3 +3570,117 @@ fn sparse_grid_patch_keeps_cache() {
     assert!(state.query_surface.get().is_some());
     assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
 }
+
+// Slack-bounded incremental ALT patching must preserve shortest-path optimality when a
+// blocked doorway forces a detour and then reopens a shorter shortcut.
+#[test]
+fn slack_alt_matches_fresh_build() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.25,
+        step_penalty_weight: 0.0,
+        max_slope: 0.70,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+    };
+    let build_occ = |door_closed: bool| -> Vec<SurfaceCell> {
+        let mut occ = Vec::new();
+        for x in 0..60 {
+            for y in 0..24 {
+                occ.push(SurfaceCell::new(x, y, 0));
+                let border = x == 0 || x == 59 || y == 0 || y == 23;
+                let divider = x == 30 && y >= 7 && y <= 18;
+                let door = door_closed && x == 30 && y >= 1 && y <= 6;
+                if border || divider || door {
+                    for z in 1..=4 {
+                        occ.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        occ
+    };
+    let route_len = |route: &[LtMlsPose]| -> f64 {
+        route
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0].point, w[1].point);
+                (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z)
+            })
+            .sum()
+    };
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 200_000,
+        smooth: 0,
+    };
+    let mk = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk(1.0, 0.7);
+    let goal = mk(10.8, 0.7);
+
+    // Warm ALT on the initially open doorway.
+    let mut state = PlannerState::new(build_occ(false), Vec::new(), scfg, gcfg);
+    let init_route = state.query_ground(start, goal, qcfg, &[], || false).expect("open");
+    let init_len = route_len(&init_route);
+
+    // Close the doorway incrementally and compare against a fresh build.
+    let reg = RegionBounds::new(29, 31, 1, 6, 0, 4);
+    let mut wall = Vec::new();
+    for x in 29..=31 {
+        for y in 1..=6 {
+            wall.push(SurfaceCell::new(x, y, 0));
+            if x == 30 {
+                for z in 1..=4 {
+                    wall.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let _ = state.update_region(reg, &wall, &[]).expect("close door");
+    let detour_route = state.query_ground(start, goal, qcfg, &[], || false).expect("detour");
+    let fresh_closed = PlannerState::new(build_occ(true), Vec::new(), scfg, gcfg);
+    let fresh_detour = fresh_closed
+        .query_ground(start, goal, qcfg, &[], || false)
+        .expect("fresh detour");
+    assert!(route_len(&detour_route) > init_len + 1.0, "closed door must force detour");
+    assert!(
+        (route_len(&detour_route) - route_len(&fresh_detour)).abs() <= 0.45,
+        "patched detour len {:.3} diverged from fresh {:.3}",
+        route_len(&detour_route),
+        route_len(&fresh_detour)
+    );
+
+    // Reopen the doorway (creates a shorter shortcut across existing ALT potentials -> slack path).
+    let mut floor = Vec::new();
+    for x in 29..=31 {
+        for y in 1..=6 {
+            floor.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &floor, &[]).expect("reopen door");
+    let reopened = state.query_ground(start, goal, qcfg, &[], || false).expect("reopen");
+    assert!(
+        (route_len(&reopened) - init_len).abs() <= 0.45,
+        "slack-patched ALT shortcut len {:.3} diverged from fresh open len {:.3}",
+        route_len(&reopened),
+        init_len
+    );
+}
