@@ -17,16 +17,25 @@ exec > >(tee -a "$LOG") 2>&1
 
 echo "=== P0-01 Cold Boot - $(date) ==="
 
+AUTH_ARGS=()
+if [[ -n "${LINGTU_API_KEY:-}" ]]; then
+  AUTH_ARGS=(-H "X-API-Key: ${LINGTU_API_KEY}")
+fi
+ROBOT_ARGS=()
+if [[ -n "${LINGTU_ROBOT:-}" ]]; then
+  ROBOT_ARGS=(--robot "${LINGTU_ROBOT}")
+fi
+
 # 1. Start the mapping Product. ProductControl owns staging, process launch,
 # readiness, rollback, and current RunPlan commit.
 echo "[1/3] Starting persistent stack and switching to map mode ..."
-bash "$REPO_ROOT/scripts/lingtu" up --profile "${LINGTU_PROFILE:-standard}"
+bash "$REPO_ROOT/scripts/lingtu" up "${ROBOT_ARGS[@]}" --env real --profile "${LINGTU_PROFILE:-standard}"
 bash "$REPO_ROOT/scripts/lingtu" mode map
 
 # 2. Poll Gateway health (max 60s)
 echo "[2/3] Polling Gateway /api/v1/health ..."
 DEADLINE=$((SECONDS + 60))
-while ! curl -sf http://localhost:5050/api/v1/health > /dev/null; do
+while ! curl -sf "${AUTH_ARGS[@]}" http://localhost:5050/api/v1/health > /dev/null; do
   if [[ $SECONDS -gt $DEADLINE ]]; then
     echo "FAIL: Gateway not responsive after 60s"
     exit 2
@@ -39,7 +48,7 @@ echo "[3/3] 3-minute stability watch (polling every 15s) ..."
 LAST_MODULES_OK="?"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
   sleep 15
-  HEALTH_JSON="$(curl -s http://localhost:5050/api/v1/health)"
+  HEALTH_JSON="$(curl -s "${AUTH_ARGS[@]}" http://localhost:5050/api/v1/health)"
   MODULES_OK="$(echo "$HEALTH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("modules_ok", "?"))' 2>/dev/null || echo "?")"
   MODULES_FAIL="$(echo "$HEALTH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("modules_fail", "?"))' 2>/dev/null || echo "?")"
   LAST_MODULES_OK="$MODULES_OK"

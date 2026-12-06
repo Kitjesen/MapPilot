@@ -88,6 +88,15 @@ gates.
 | `21201` | `input_gate_not_ready`：导航输入缺失、过期或无效 | `motion_hold` | 最终输出保持零速度，等待输入恢复 |
 | `21301` | `resume_required`：接管或恢复确认尚未完成 | `motion_hold` | 完成既有恢复事务后才能继续 |
 | `21401` | `estop_latched`：软件急停已锁定 | `motion_blocking` | 完成急停释放事务前阻止新运动 |
+| `22001` | `battery_low`：电量低于返航阈值（≤ 25%） | `mission_preempt` | 建议暂停或结束当前任务并返航充电 |
+| `22002` | `battery_critical`：电量极低（≤ 12%） | `motion_blocking` | 阻止继续自主任务，立即安全停稳充电 |
+| `22101` | `motor_temp_high`：最高电机温度偏高（≥ 70 °C） | `motion_degrading` | 降载或暂停等待散热 |
+| `22102` | `motor_temp_critical`：最高电机温度超限（≥ 85 °C） | `motion_blocking` | 立即停稳趴下冷却 |
+| `24001` | `driver_hw_estop`：底盘物理急停激活 | `motion_blocking` | 复位物理急停并复核姿态前禁止运动 |
+| `24002` | `driver_tilt_fault`：机身滚转/俯仰角超限 | `motion_blocking` | 核查净空后再执行姿态恢复 |
+| `24003` | `driver_critical_fault`：底盘上报严重硬件故障 | `motion_blocking` | 排查并清除底盘硬件故障前禁止运动 |
+| `25001` | `runtime_drift_detected`：常驻守护进程状态漂移或重启 | `motion_hold` | 等待 Reconciler 收敛或触发 `/api/v1/mode/reconcile` |
+| `25002` | `runtime_reconcile_failed`：自动状态收敛失败 | `motion_degrading` | 检查收敛器错误与对应服务日志后再恢复自主 |
 
 `motion_update_last` is a completed worker-job duration. It is not the current
 control-thread work duration and it does not directly set `overrun_ms`. A slow

@@ -67,6 +67,8 @@ _RELOC_FAILED_STATES = frozenset({"failed", "ambiguous", "cancelled"})
 _RELOC_HOLD_TIMEOUT_S = 45.0
 _RELOC_POLL_INTERVAL_S = 0.1
 _RELOC_SETTLE_DELAY_S = 0.25
+DESIRED_STATE_SCHEMA = "lingtu.desired_state.v1"
+_RECONCILE_DEFAULT_INTERVAL_S = 1.5
 
 
 class ModeSwitchError(RuntimeError):
@@ -301,6 +303,56 @@ def resolve_explore_status_path(environment: Mapping[str, str] | None = None) ->
     return Path("/dev/shm/lingtu/explore_status.json")
 
 
+def resolve_desired_state_path(
+    *,
+    env: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve persisted desired-state path without touching host /run in unit tests."""
+
+    mapping = environment if environment is not None else os.environ
+    configured = str(mapping.get("LINGTU_DESIRED_STATE_FILE") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
+    if session_root:
+        return Path(session_root).expanduser() / "desired_state.json"
+    runtime_env = str(env or mapping.get("LINGTU_ENV") or "").strip().lower()
+    if runtime_env == "real":
+        run_dir = Path("/run/lingtu")
+        if run_dir.is_dir() and os.access(run_dir, os.W_OK):
+            return run_dir / "desired_state.json"
+    return None
+
+
+def load_desired_state(path: Path) -> dict[str, Any] | None:
+    """Load persisted desired_state.json when schema and mode are valid."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    if payload.get("schema_version") != DESIRED_STATE_SCHEMA:
+        return None
+    mode = str(payload.get("mode") or "").strip().lower()
+    if mode not in MODES:
+        return None
+    return dict(payload)
+
+
+def monotonic_boottime_ns() -> int:
+    """Host monotonic boottime in nanoseconds matching native status snapshots."""
+
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if os.name == "nt":
+        # Matches QueryPerformanceCounter used by native Rust now_boottime_ns().
+        return time.perf_counter_ns()
+    return time.monotonic_ns()
+
+
 def _optional_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -414,6 +466,8 @@ class RuntimeModeController:
         environment: Mapping[str, str] | None = None,
         runner: Callable[..., Any] = subprocess.run,
         wall_clock: Callable[[], float] = time.time,
+        boottime_clock: Callable[[], int] = monotonic_boottime_ns,
+        desired_state_path: Path | str | None = None,
     ) -> None:
         clean_env = str(env or "real").strip().lower()
         if clean_env not in {"real", "sim"}:
@@ -432,6 +486,7 @@ class RuntimeModeController:
         self._environment = environment if environment is not None else os.environ
         self._runner = runner
         self._wall_clock = wall_clock
+        self._boottime_clock = boottime_clock
         self._nav_commands = nav_commands
         self._nav_commands_provider = nav_commands_provider
         self._map_activator = map_activator
@@ -443,6 +498,21 @@ class RuntimeModeController:
         self._visual_servo_stop = visual_servo_stop
         self._on_mode_changed = on_mode_changed
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
+        self._controller_boot_id = f"mode-ctrl-{os.getpid()}-{self._boottime_clock()}"
+        self._desired_state_path: Path | None = (
+            Path(desired_state_path).expanduser()
+            if desired_state_path is not None
+            else resolve_desired_state_path(env=clean_env, environment=self._environment)
+        )
+        self._observed_nav_boot_id: str | None = None
+        self._observed_slam_instance_id: str | None = None
+        self._reconcile_count = 0
+        self._last_reconcile_reason: str | None = None
+        self._last_reconcile_at_s: float | None = None
+        self._last_reconcile_error: str | None = None
+        self._last_drifts: list[str] = []
+        self._reconciler_stop: threading.Event | None = None
+        self._reconciler_thread: threading.Thread | None = None
         clean_map = (str(initial_map_name).strip() or None) if initial_map_name is not None else None
         if clean_initial == "teleop":
             resolved_avoid = False
@@ -460,6 +530,8 @@ class RuntimeModeController:
             session_id=str(session_id or "persistent").strip() or "persistent",
             updated_at=self._wall_clock(),
         )
+        self._record_observed_identities()
+        self._persist_desired_state(self._state)
 
     def current_mode(self) -> ModeState:
         with self._state_lock:
@@ -745,6 +817,7 @@ class RuntimeModeController:
                 updated_at=self._wall_clock(),
             )
             self._set_state(committed, notify=True)
+            self._record_observed_identities()
 
             if not avoid_toggle_in_place:
                 self._release_mode_switch_hold(
@@ -852,11 +925,350 @@ class RuntimeModeController:
     def _set_state(self, new_state: ModeState, *, notify: bool) -> None:
         with self._state_lock:
             self._state = new_state
+        if not new_state.switching:
+            self._persist_desired_state(new_state)
         if notify and self._on_mode_changed is not None:
             try:
                 self._on_mode_changed(new_state)
             except Exception:
                 logger.debug("mode change callback failed", exc_info=True)
+
+    def _persist_desired_state(self, state: ModeState) -> None:
+        path = self._desired_state_path
+        if path is None:
+            return
+        payload = {
+            "schema_version": DESIRED_STATE_SCHEMA,
+            "mode": state.mode,
+            "profile": state.profile,
+            "env": state.env,
+            "map_name": state.map_name,
+            "map_identity": (
+                {
+                    "map_id": state.map_identity.map_id,
+                    "content_epoch": state.map_identity.content_epoch,
+                    "frame_id": state.map_identity.frame_id,
+                }
+                if state.map_identity is not None
+                else None
+            ),
+            "teleop_avoid": state.teleop_avoid,
+            "explore_route": state.explore_route,
+            "session_id": state.session_id,
+            "controller_boot_id": self._controller_boot_id,
+            "updated_at": state.updated_at,
+            "updated_boottime_ns": self._boottime_clock(),
+        }
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.debug("Failed to persist desired_state.json at %s", path, exc_info=True)
+
+    def _read_status_snapshot(
+        self,
+        path: Path,
+        *,
+        wall_keys: tuple[str, ...],
+        max_age_s: float,
+    ) -> tuple[Mapping[str, Any] | None, bool, bool]:
+        """Read a daemon status JSON; returns (payload, exists, fresh)."""
+
+        try:
+            stat = path.stat()
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None, False, False
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None, True, False
+        if not isinstance(payload, Mapping):
+            return None, True, False
+        age_s, _ = self._snapshot_age_s(payload, wall_keys=wall_keys, stat_mtime=stat.st_mtime)
+        fresh = age_s is not None and -0.5 <= age_s <= max_age_s
+        return payload, True, fresh
+
+    def _record_observed_identities(self) -> None:
+        current = self.current_mode()
+        nav_path = resolve_nav_status_path(env=current.env, environment=self._environment)
+        nav_max = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 2.0) or 2.0
+        nav_snap, _, nav_fresh = self._read_status_snapshot(nav_path, wall_keys=("stamp_s",), max_age_s=nav_max)
+        if nav_fresh and nav_snap is not None:
+            bid = str(nav_snap.get("boot_id") or "").strip()
+            if bid:
+                self._observed_nav_boot_id = bid
+
+        slam_path = resolve_slam_status_path(env=current.env, environment=self._environment)
+        slam_max = _optional_float(self._environment.get("LINGTU_SLAM_STATUS_MAX_AGE_S") or 5.0) or 5.0
+        slam_snap, _, slam_fresh = self._read_status_snapshot(
+            slam_path,
+            wall_keys=("snapshot_written_at_s",),
+            max_age_s=slam_max,
+        )
+        if slam_fresh and slam_snap is not None:
+            iid = str(slam_snap.get("runtime_instance_id") or "").strip()
+            if iid:
+                self._observed_slam_instance_id = iid
+
+    def observe_runtime_sync(self) -> dict[str, Any]:
+        """Compare desired ModeState against live navd/slamd status snapshots."""
+
+        current = self.current_mode()
+        drifts: list[str] = []
+        nav_boot_id: str | None = None
+        slam_instance_id: str | None = None
+
+        nav_path = resolve_nav_status_path(env=current.env, environment=self._environment)
+        nav_max = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 2.0) or 2.0
+        nav_snap, nav_exists, nav_fresh = self._read_status_snapshot(
+            nav_path, wall_keys=("stamp_s",), max_age_s=nav_max
+        )
+        if nav_exists:
+            if not nav_fresh or nav_snap is None:
+                drifts.append("nav_heartbeat_stale")
+            else:
+                nav_boot_id = str(nav_snap.get("boot_id") or "").strip() or None
+                if (
+                    nav_boot_id is not None
+                    and self._observed_nav_boot_id is not None
+                    and nav_boot_id != self._observed_nav_boot_id
+                ):
+                    drifts.append("nav_restarted")
+                expected_ctrl = (
+                    "autonomy"
+                    if current.mode in {"nav", "explore"}
+                    else ("teleop_avoid" if current.teleop_avoid else "teleop")
+                )
+                live_ctrl = str(nav_snap.get("control_mode") or "").strip().lower()
+                if live_ctrl != expected_ctrl:
+                    drifts.append("nav_mode_drift")
+                elif current.mode in {"nav", "explore"} and current.map_name is not None:
+                    live_map_path = str(nav_snap.get("map_path") or "").strip()
+                    live_map_id = str(nav_snap.get("map_id") or "").strip()
+                    if not live_map_path or (live_map_id and live_map_id != current.map_name):
+                        drifts.append("nav_map_drift")
+
+        slam_path = resolve_slam_status_path(env=current.env, environment=self._environment)
+        slam_max = _optional_float(self._environment.get("LINGTU_SLAM_STATUS_MAX_AGE_S") or 5.0) or 5.0
+        slam_snap, slam_exists, slam_fresh = self._read_status_snapshot(
+            slam_path, wall_keys=("snapshot_written_at_s",), max_age_s=slam_max
+        )
+        if slam_exists:
+            if not slam_fresh or slam_snap is None or slam_snap.get("alive") is False:
+                drifts.append("slam_heartbeat_stale")
+            else:
+                slam_instance_id = str(slam_snap.get("runtime_instance_id") or "").strip() or None
+                if (
+                    slam_instance_id is not None
+                    and self._observed_slam_instance_id is not None
+                    and slam_instance_id != self._observed_slam_instance_id
+                ):
+                    drifts.append("slam_restarted")
+                live_mode = str(slam_snap.get("mode") or "").strip().lower()
+                if live_mode and live_mode != current.slam_mode:
+                    if not (current.mode == "map" and current.map_name is not None and live_mode == "localization"):
+                        drifts.append("slam_mode_drift")
+                if current.map_name is not None and slam_snap.get("map_loaded") is not True:
+                    drifts.append("slam_map_unloaded")
+
+        with self._state_lock:
+            self._last_drifts = list(drifts)
+            return {
+                "in_sync": not drifts and not self._state_dirty,
+                "drifts": drifts,
+                "nav_boot_id": nav_boot_id,
+                "slam_instance_id": slam_instance_id,
+                "reconcile_count": self._reconcile_count,
+                "last_reconcile_reason": self._last_reconcile_reason,
+                "last_reconcile_at_s": self._last_reconcile_at_s,
+                "last_reconcile_error": self._last_reconcile_error,
+            }
+
+    def reconcile_status(self) -> dict[str, Any]:
+        """Return latest reconciler telemetry without mutating daemons."""
+
+        with self._state_lock:
+            return {
+                "in_sync": not self._last_drifts and not self._state_dirty,
+                "drifts": list(self._last_drifts),
+                "nav_boot_id": self._observed_nav_boot_id,
+                "slam_instance_id": self._observed_slam_instance_id,
+                "reconcile_count": self._reconcile_count,
+                "last_reconcile_reason": self._last_reconcile_reason,
+                "last_reconcile_at_s": self._last_reconcile_at_s,
+                "last_reconcile_error": self._last_reconcile_error,
+            }
+
+    def reconcile_once(self) -> dict[str, Any]:
+        """Converge drifted or restarted daemons back to desired ModeState (fail-safe)."""
+
+        if not self._lock.acquire(blocking=False):
+            return self.reconcile_status()
+        try:
+            current = self.current_mode()
+            if current.switching or not self.commands_available():
+                return self.reconcile_status()
+
+            obs = self.observe_runtime_sync()
+            drifts: list[str] = obs["drifts"]
+            if obs["nav_boot_id"] and self._observed_nav_boot_id is None:
+                self._observed_nav_boot_id = obs["nav_boot_id"]
+            if obs["slam_instance_id"] and self._observed_slam_instance_id is None:
+                self._observed_slam_instance_id = obs["slam_instance_id"]
+
+            if not drifts and not self._state_dirty:
+                return obs
+
+            # Do not issue RPCs while a daemon heartbeat is absent (still restarting).
+            actionable = [d for d in drifts if not d.endswith("_heartbeat_stale")]
+            if not actionable and not self._state_dirty:
+                return obs
+
+            # Respect motion/data safety gates: never disrupt E-STOP, SaveMap, or recording.
+            try:
+                self._assert_not_estopped()
+                self._assert_map_save_idle()
+                self._assert_recording_idle()
+            except ModeSwitchError as exc:
+                with self._state_lock:
+                    self._last_reconcile_error = exc.code
+                return self.reconcile_status()
+
+            nav = self._nav_commands or (
+                self._nav_commands_provider() if self._nav_commands_provider else None
+            )
+            if nav is None:
+                return self.reconcile_status()
+
+            reason = f"reconcile:{','.join(actionable) or 'dirty'}"
+            need_slam = any(d.startswith("slam_") for d in actionable) or self._state_dirty
+            nav_restarted = "nav_restarted" in actionable
+            need_nav = any(d.startswith("nav_") for d in actionable) or need_slam
+
+            try:
+                if "nav_heartbeat_stale" not in drifts:
+                    self._confirm_motion_stop(nav, reason)
+
+                map_identity = current.map_identity
+                pcd_path = ""
+                if need_slam and "slam_heartbeat_stale" not in drifts:
+                    if current.map_name is not None:
+                        map_identity = self._stage_map(current.map_name)
+                        pcd_path = self._artifact_path(
+                            pointcloud_artifact(map_identity), map_identity.map_id
+                        )
+                        if current.mode in {"nav", "explore"}:
+                            self._prewarm_nav_map(nav, map_identity, pcd_path, reason=reason)
+                            self._slamctl("start-localization", pcd_path, timeout_s=30.0, nav=nav)
+                        elif current.mode == "map":
+                            self._slamctl("restore-mapping", pcd_path, timeout_s=30.0, nav=nav)
+                    else:
+                        self._mapctl("clear")
+                        slam_action = "start-mapping" if current.slam_mode == "mapping" else "start-odometry"
+                        self._slamctl(slam_action, nav=nav)
+                elif map_identity is not None and current.mode in {"nav", "explore"}:
+                    pcd_path = self._artifact_path(
+                        pointcloud_artifact(map_identity), map_identity.map_id
+                    )
+
+                if need_nav and "nav_heartbeat_stale" not in drifts:
+                    use_nav_map = (
+                        current.mode in {"nav", "explore"}
+                        and map_identity is not None
+                        and bool(pcd_path)
+                    )
+                    self._call_native_receipt(
+                        lambda: nav.configure_mode(
+                            control_mode=_nav_control_mode_enum(current.mode, current.teleop_avoid),
+                            teleop_local_planner=current.teleop_avoid,
+                            map_path=pcd_path if use_nav_map else "",
+                            map_id=map_identity.map_id if use_nav_map and map_identity else "",
+                            map_content_epoch=(
+                                map_identity.content_epoch if use_nav_map and map_identity else 0
+                            ),
+                            map_frame=map_identity.frame_id if use_nav_map and map_identity else "map",
+                            mode_name=current.mode,
+                            reason=reason,
+                        ),
+                        fail_code="reconcile_nav_failed",
+                        reject_code="reconcile_nav_rejected",
+                        label="reconcile navd mode",
+                    )
+
+                # Fail-safe reboot invariant: after navd restarts in autonomy, keep motion HELD
+                # rather than calling resume_autonomy; after slamd-only restart, keep reloc pending.
+                reloc_pending = current.relocalization_pending or (
+                    need_slam and current.mode in {"nav", "explore"} and current.map_name is not None
+                )
+                reconcile_note = (
+                    "nav_restarted_hold_required"
+                    if nav_restarted and current.mode in {"nav", "explore"}
+                    else current.last_error
+                )
+                self._state_dirty = False
+                if obs["nav_boot_id"]:
+                    self._observed_nav_boot_id = obs["nav_boot_id"]
+                if obs["slam_instance_id"]:
+                    self._observed_slam_instance_id = obs["slam_instance_id"]
+                with self._state_lock:
+                    self._reconcile_count += 1
+                    self._last_reconcile_reason = reason
+                    self._last_reconcile_at_s = self._wall_clock()
+                    self._last_reconcile_error = None
+                    self._last_drifts = []
+                self._set_state(
+                    replace(
+                        current,
+                        map_identity=map_identity,
+                        relocalization_pending=reloc_pending,
+                        last_error=reconcile_note,
+                        updated_at=self._wall_clock(),
+                    ),
+                    notify=True,
+                )
+            except Exception as exc:
+                self._state_dirty = True
+                logger.warning("Mode reconciler convergence failed (%s): %s", reason, exc)
+                with self._state_lock:
+                    self._last_reconcile_reason = reason
+                    self._last_reconcile_at_s = self._wall_clock()
+                    self._last_reconcile_error = str(exc)
+            return self.reconcile_status()
+        finally:
+            self._lock.release()
+
+    def start_reconciler(self, *, interval_s: float = _RECONCILE_DEFAULT_INTERVAL_S) -> None:
+        """Start the background desired-vs-observed reconciliation loop."""
+
+        if self._reconciler_thread is not None and self._reconciler_thread.is_alive():
+            return
+        period = max(0.25, float(interval_s))
+        stop_ev = threading.Event()
+        self._reconciler_stop = stop_ev
+
+        def _loop() -> None:
+            while not stop_ev.wait(period):
+                try:
+                    self.reconcile_once()
+                except Exception:
+                    logger.debug("Reconciler tick failed", exc_info=True)
+
+        thread = threading.Thread(target=_loop, name="lingtu-mode-reconciler", daemon=True)
+        self._reconciler_thread = thread
+        thread.start()
+
+    def stop_reconciler(self) -> None:
+        """Stop the background reconciliation loop cleanly."""
+
+        stop_ev = self._reconciler_stop
+        thread = self._reconciler_thread
+        self._reconciler_stop = None
+        self._reconciler_thread = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
     @staticmethod
     def _call_native_receipt(call: Callable[[], Any], *, fail_code: str, reject_code: str, label: str) -> None:
@@ -867,6 +1279,26 @@ class RuntimeModeController:
         if isinstance(receipt, Mapping) and receipt.get("accepted") is False:
             reject_reason = str(receipt.get("reason") or "rejected")
             raise ModeSwitchError(reject_code, f"{label} rejected: {reject_reason}", status_code=409, detail={"reason": reject_reason})
+
+    def _snapshot_age_s(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        wall_keys: tuple[str, ...],
+        stat_mtime: float | None = None,
+    ) -> tuple[float | None, bool]:
+        """Compute snapshot age preferring monotonic boottime_ns over wall-clock fields."""
+
+        raw_bt = _optional_int(snapshot.get("boottime_ns"))
+        if raw_bt is not None and raw_bt > 0:
+            return (self._boottime_clock() - raw_bt) / 1e9, True
+        for key in wall_keys:
+            wall_ts = _optional_float(snapshot.get(key))
+            if wall_ts is not None:
+                return self._wall_clock() - wall_ts, False
+        if stat_mtime is not None:
+            return self._wall_clock() - stat_mtime, False
+        return None, False
 
     def _nav_in_sync(
         self,
@@ -892,11 +1324,10 @@ class RuntimeModeController:
             return False
         if not isinstance(snapshot, Mapping):
             return False
-        stamp_s = _optional_float(snapshot.get("stamp_s"))
         max_age_s = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 2.0)
-        if stamp_s is None or max_age_s is None or max_age_s < 0.0:
+        age_s, _ = self._snapshot_age_s(snapshot, wall_keys=("stamp_s",))
+        if age_s is None or max_age_s is None or max_age_s < 0.0:
             return False
-        age_s = self._wall_clock() - stamp_s
         if not (-0.5 <= age_s <= max_age_s):
             return False
         expected_ctrl = (
@@ -934,10 +1365,12 @@ class RuntimeModeController:
         max_age_s = _optional_float(self._environment.get("LINGTU_SLAM_STATUS_MAX_AGE_S") or 5.0)
         if max_age_s is None or max_age_s < 0.0:
             return True
-        written_at = _optional_float(snapshot.get("snapshot_written_at_s"))
-        ref_time = written_at if written_at is not None else stat.st_mtime
-        age_s = self._wall_clock() - ref_time
-        if not (-0.5 <= age_s <= max_age_s):
+        age_s, _ = self._snapshot_age_s(
+            snapshot,
+            wall_keys=("snapshot_written_at_s",),
+            stat_mtime=stat.st_mtime,
+        )
+        if age_s is None or not (-0.5 <= age_s <= max_age_s):
             return True
         if snapshot.get("alive") is False:
             return False
@@ -966,10 +1399,12 @@ class RuntimeModeController:
         max_age_s = _optional_float(self._environment.get("LINGTU_EXPLORE_STATUS_MAX_AGE_S") or 6.0)
         if max_age_s is None or max_age_s <= 0.0:
             return False
-        stamp_s = _optional_float(snapshot.get("stamp_s"))
-        ref_time = stamp_s if stamp_s is not None else stat.st_mtime
-        age_s = self._wall_clock() - ref_time
-        return -0.5 <= age_s <= max_age_s
+        age_s, _ = self._snapshot_age_s(
+            snapshot,
+            wall_keys=("stamp_s",),
+            stat_mtime=stat.st_mtime,
+        )
+        return age_s is not None and -0.5 <= age_s <= max_age_s
 
     def _assert_not_estopped(self) -> None:
         if self._estop_check is not None:
@@ -990,11 +1425,10 @@ class RuntimeModeController:
             return
         if not isinstance(snapshot, Mapping):
             return
-        stamp_s = _optional_float(snapshot.get("stamp_s"))
         max_age_s = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 1.0)
-        if stamp_s is None or max_age_s is None or max_age_s < 0.0:
+        age_s, _ = self._snapshot_age_s(snapshot, wall_keys=("stamp_s",))
+        if age_s is None or max_age_s is None or max_age_s < 0.0:
             return
-        age_s = self._wall_clock() - stamp_s
         if not (-0.05 <= age_s <= max_age_s):
             return
         authority = snapshot.get("control_authority")
@@ -1022,11 +1456,12 @@ class RuntimeModeController:
             except (OSError, ValueError):
                 snapshot = None
             if isinstance(snapshot, Mapping):
-                stamp_s = _optional_float(snapshot.get("stamp_s"))
+                age_s, used_mono = self._snapshot_age_s(snapshot, wall_keys=("stamp_s",))
                 evidence = snapshot.get("motion_stop_evidence")
+                min_age_s = -0.05 if used_mono else 0.0
                 if (
-                    stamp_s is not None
-                    and 0.0 <= self._wall_clock() - stamp_s <= _STOP_STATUS_MAX_AGE_S
+                    age_s is not None
+                    and min_age_s <= age_s <= _STOP_STATUS_MAX_AGE_S
                     and isinstance(evidence, Mapping)
                     and evidence.get("request_id") == request_id
                     and evidence.get("state") == "CONFIRMED"

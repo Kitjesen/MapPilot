@@ -3,6 +3,8 @@ Description=LingTu Python application host
 After=network-online.target
 Wants=network-online.target
 PartOf=lt-stack.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple

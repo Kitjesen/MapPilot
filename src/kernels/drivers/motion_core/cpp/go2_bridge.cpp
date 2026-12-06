@@ -59,11 +59,21 @@ struct LtGo2Bridge {
     LtGo2LowSample sample{};
     sample.tick = state.tick();
     const auto &motors = state.motor_state();
+    float max_temp = -1000.0f;
     for (std::size_t i = 0; i < 12; ++i) {
       sample.q[i] = motors[i].q();
       sample.dq[i] = motors[i].dq();
       sample.tau_est[i] = motors[i].tau_est();
+      const float temp = static_cast<float>(motors[i].temperature());
+      if (temp > max_temp) {
+        max_temp = temp;
+      }
     }
+    sample.battery_soc_pct = static_cast<float>(state.bms_state().soc());
+    sample.battery_voltage_v = state.power_v();
+    sample.battery_current_a = state.power_a();
+    sample.max_motor_temp_c = max_temp;
+    sample.bms_valid = 1;
     on_low(ctx, &sample);
   }
 };

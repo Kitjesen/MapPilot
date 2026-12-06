@@ -51,6 +51,12 @@ pub struct Go2LowSample {
     pub q: [f32; 12],
     pub dq: [f32; 12],
     pub tau_est: [f32; 12],
+    pub battery_soc_pct: f32,
+    pub battery_voltage_v: f32,
+    pub battery_current_a: f32,
+    pub max_motor_temp_c: f32,
+    pub bms_valid: u8,
+    pub _pad: [u8; 3],
 }
 
 fn ready_mode(mode: u8) -> bool {
@@ -143,6 +149,10 @@ struct JointSnapshot {
     state: Option<JointState>,
     tick: u32,
     received_at_ns: i64,
+    battery_soc_pct: Option<f64>,
+    battery_voltage_v: Option<f64>,
+    battery_current_a: Option<f64>,
+    max_motor_temp_c: Option<f64>,
 }
 
 /// Shared Go2 telemetry state updated by SDK DDS subscriber callbacks or mock tests.
@@ -190,6 +200,23 @@ impl Go2Telemetry {
         }
         j.tick = sample.tick;
         j.received_at_ns = steady_now_ns();
+        if sample.bms_valid != 0 {
+            j.battery_soc_pct = sample
+                .battery_soc_pct
+                .is_finite()
+                .then(|| f64::from(sample.battery_soc_pct));
+            j.battery_voltage_v = sample
+                .battery_voltage_v
+                .is_finite()
+                .then(|| f64::from(sample.battery_voltage_v));
+            j.battery_current_a = sample
+                .battery_current_a
+                .is_finite()
+                .then(|| f64::from(sample.battery_current_a));
+            j.max_motor_temp_c = (sample.max_motor_temp_c.is_finite()
+                && sample.max_motor_temp_c > -100.0)
+                .then(|| f64::from(sample.max_motor_temp_c));
+        }
         j.state = Some(JointState {
             stamp_s: wall_epoch_s(),
             robot_model: "go2".to_string(),
@@ -499,6 +526,25 @@ impl<T: Go2Transport> Body for Go2Body<T> {
             out.odometry_position_available = true;
             out.height_m = f64::from(s.body_height);
             out.height_available = true;
+            out.telemetry.roll_deg = s.roll.is_finite().then(|| f64::from(s.roll).to_degrees());
+            out.telemetry.pitch_deg = s.pitch.is_finite().then(|| f64::from(s.pitch).to_degrees());
+            if let Some(fault) = attitude_fault(s.roll, s.pitch, self.tilt_limit_cos) {
+                out.telemetry.fault_recoverable = Some(fault == "tilt_limit_exceeded");
+            }
+        }
+        drop(s);
+        let j = self
+            .telemetry
+            .joint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if j.received_at_ns > 0
+            && steady_now_ns().saturating_sub(j.received_at_ns) <= GO2_STATE_MAX_AGE_NS
+        {
+            out.telemetry.battery_soc_pct = j.battery_soc_pct;
+            out.telemetry.battery_voltage_v = j.battery_voltage_v;
+            out.telemetry.battery_current_a = j.battery_current_a;
+            out.telemetry.max_motor_temp_c = j.max_motor_temp_c;
         }
         out
     }

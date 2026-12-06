@@ -134,6 +134,18 @@ impl Capabilities {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HardwareTelemetry {
+    pub roll_deg: Option<f64>,
+    pub pitch_deg: Option<f64>,
+    pub battery_soc_pct: Option<f64>,
+    pub battery_voltage_v: Option<f64>,
+    pub battery_current_a: Option<f64>,
+    pub max_motor_temp_c: Option<f64>,
+    pub hw_estop_active: Option<bool>,
+    pub fault_recoverable: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyState {
     pub fresh: bool,
     pub observed_at_ns: i64,
@@ -144,6 +156,7 @@ pub struct BodyState {
     pub odometry_position_available: bool,
     pub height_m: f64,
     pub height_available: bool,
+    pub telemetry: HardwareTelemetry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

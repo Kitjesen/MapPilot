@@ -1301,3 +1301,50 @@ fn all_nan_cloud_does_not_refresh_freshness() {
     assert_eq!(scene.cloud_count, 1);
     assert_eq!(scene.last_cloud_mono_s, Some(11.0));
 }
+
+// Level-2 physical settling requires command-zero confirmation plus sustained low body speed.
+#[test]
+fn stop_evidence_physical_settled_proof() {
+    let mut ev = StopEvidence::default();
+    let driver_zero = msg::DriverControlState {
+        connected: true,
+        ready: true,
+        motors_enabled: true,
+        zero_output: true,
+        accepted_sequence: 10,
+        ..Default::default()
+    };
+    ev.on_stop_requested("req-1");
+    ev.on_cmd_published(true);
+    ev.on_driver_state(&driver_zero, 1.0);
+    assert_eq!(ev.evaluate(true, true, 1.0, 1.0).2, true);
+    // Without odometry, L1 is confirmed but L2 physical settling stays false.
+    let (settled, reason, _) = ev.physical_settled(true, true, 1.0, 1.0, 1.0);
+    assert!(!settled);
+    assert_eq!(reason, "odometry_missing");
+
+    // Moving body fails L2 even after L1 command-zero confirmation.
+    ev.on_odometry_twist([0.15, 0.0, 0.0], [0.0, 0.0, 0.0], 1.1);
+    let (settled, reason, _) = ev.physical_settled(true, true, 1.1, 1.0, 1.0);
+    assert!(!settled);
+    assert_eq!(reason, "body_still_moving");
+
+    // Quiet below thresholds must hold for at least SETTLED_HOLD_DURATION_S (0.40s).
+    ev.on_odometry_twist([0.005, 0.0, 0.0], [0.0, 0.0, 0.01], 1.2);
+    ev.on_driver_state(&driver_zero, 1.4);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.4, 1.0, 1.0);
+    assert!(!settled);
+    assert_eq!(reason, "settling_hold_pending");
+    assert!(dur >= 0.19 && dur < SETTLED_HOLD_DURATION_S);
+
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.65);
+    ev.on_driver_state(&driver_zero, 1.65);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.65, 1.0, 1.0);
+    assert!(settled);
+    assert_eq!(reason, "physical_settled");
+    assert!(dur >= SETTLED_HOLD_DURATION_S);
+
+    // Non-zero command publication resets the physical settling window.
+    ev.on_cmd_published(false);
+    assert!(ev.quiet_since_s.is_none());
+}

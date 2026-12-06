@@ -297,6 +297,63 @@ fn publish_cdr_shm<T: CdrEncode>(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn now_boottime_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn now_boottime_ns() -> u64 {
+    extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+    }
+    let mut counter: i64 = 0;
+    let mut freq: i64 = 0;
+    unsafe {
+        if QueryPerformanceCounter(&mut counter) != 0
+            && QueryPerformanceFrequency(&mut freq) != 0
+            && counter > 0
+            && freq > 0
+        {
+            let ticks = counter as u64;
+            let tps = freq as u64;
+            return (ticks / tps)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((((ticks % tps) as u128) * 1_000_000_000 / (tps as u128)) as u64);
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn now_boottime_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_status_snapshot(
     path: &PathBuf,
@@ -342,6 +399,7 @@ fn write_status_snapshot(
         "ready": ready,
         "status": status,
         "domain_id": domain_id,
+        "boottime_ns": now_boottime_ns(),
         "producer_boot_id": boot_id,
         "active_map_id": active_map_id,
         "running": running,

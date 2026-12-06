@@ -4,6 +4,9 @@ After=network-online.target
 Wants=network-online.target
 PartOf=lt-stack.target
 Conflicts=lingtu-driver.service lingtu-thunder-dds-endpoint.service thunder-dds-endpoint.service dds-endpoint.service driver.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+OnFailure=lt-safe-lockout.service
 
 [Service]
 Type=notify

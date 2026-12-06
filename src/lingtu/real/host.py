@@ -28,6 +28,11 @@ def run(stop_event: threading.Event | None = None) -> int:
 
         system.start()
 
+        if gateway is not None and os.environ.get("LINGTU_MODE_RECONCILER_ENABLED", "1") != "0":
+            start_reconciler = getattr(gateway, "start_mode_reconciler", None)
+            if callable(start_reconciler):
+                start_reconciler()
+
         if gateway is None or not callable(getattr(gateway, "_run_server", None)):
             event.wait()
             return 0

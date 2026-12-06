@@ -117,6 +117,7 @@ impl<'a> LoopState<'a> {
             stats: &self.stats,
             adapter: &adapter,
             stamp_s: wall_epoch_s(),
+            boottime_ns: crate::runtime::bus::boottime_ns(),
         };
         let _ = write_status_file(&self.cfg.status_file, &snap);
     }

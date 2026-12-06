@@ -705,10 +705,12 @@ fn status_motion_run_and_json() {
         stats: &stats,
         adapter: &adapter,
         stamp_s: 1787560707.125,
+        boottime_ns: 42_000_000_000,
     };
     let json = format_status_json(&snap);
     assert!(json.contains("\"schema_version\": \"lingtu.driver.status.v2\""));
     assert!(json.contains("\"stamp_s\": 1787560707.125000"));
+    assert!(json.contains("\"boottime_ns\": 42000000000"));
     assert!(json.contains("\"last_completed_motion_run\": {\"available\": true"));
     assert!(json.contains("\"duration_s\": 3.000000"));
     assert!(json.contains("\"commanded_distance_m\": 0.900000"));

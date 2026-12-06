@@ -1,0 +1,13 @@
+[Unit]
+Description=LingTu crash-storm motion lockout
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lingtu
+Group=lingtu
+WorkingDirectory=/opt/lingtu/current
+Environment=LINGTU_REPO=/opt/lingtu/current
+EnvironmentFile=-/etc/lingtu/stack.env
+EnvironmentFile=-/run/lingtu/session.env
+ExecStart=-/opt/lingtu/current/bin/lingtu_nav_control stop crash_storm_lockout --timeout-ms 5000

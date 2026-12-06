@@ -2067,3 +2067,34 @@ fn go2_joint_telemetry_order_dedup_nan_and_expiry() {
     assert!(body.joint_state().is_some());
     assert!(sdk.lock().unwrap().calls.is_empty());
 }
+
+// Go2 body state surfaces real roll/pitch degrees, recoverability, BMS, and motor temp telemetry.
+#[test]
+fn go2_hardware_telemetry_projection() {
+    let (body, _sdk, telemetry) = make_mock_go2();
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.4,
+        pitch: 0.4,
+        ..default_go2_sport()
+    });
+    let mut low = Go2LowSample {
+        tick: 99,
+        battery_soc_pct: 64.0,
+        battery_voltage_v: 29.4,
+        battery_current_a: -3.2,
+        max_motor_temp_c: 52.5,
+        bms_valid: 1,
+        ..Go2LowSample::default()
+    };
+    low.q[0] = 0.1;
+    telemetry.on_low(low);
+
+    let st = body.state();
+    assert!((st.telemetry.roll_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.pitch_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
+    assert_eq!(st.telemetry.fault_recoverable, Some(true));
+    assert_eq!(st.telemetry.battery_soc_pct, Some(64.0));
+    assert!((st.telemetry.battery_voltage_v.unwrap() - 29.4).abs() < 1e-4);
+    assert!((st.telemetry.battery_current_a.unwrap() - (-3.2)).abs() < 1e-4);
+    assert!((st.telemetry.max_motor_temp_c.unwrap() - 52.5).abs() < 1e-4);
+}

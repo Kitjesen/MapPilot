@@ -1,6 +1,12 @@
 from pathlib import Path
 
-from gateway.services.health_issues import ERROR_DEFINITIONS, navigation_health_advisories, navigation_health_issues
+from gateway.services.health_issues import (
+    ERROR_DEFINITIONS,
+    driver_health_issues,
+    navigation_health_advisories,
+    navigation_health_issues,
+    reconcile_health_issues,
+)
 
 
 def test_slow_motion_worker_is_diagnostic_only():
@@ -54,3 +60,43 @@ def test_numeric_registry_is_published_in_the_handbook():
     handbook = (Path(__file__).resolve().parents[2] / "docs" / "operations.md").read_text(encoding="utf-8")
     for code in ERROR_DEFINITIONS:
         assert f"| `{int(code)}` |" in handbook
+
+
+# Driver hardware telemetry maps low battery, high temp, hw estop, and tilt fault into 22xxx/24xxx codes.
+def test_driver_health_classification():
+    issues = driver_health_issues({
+        "telemetry": {
+            "battery_soc_pct": 10.0,
+            "max_motor_temp_c": 88.0,
+            "hw_estop_active": True,
+            "roll_deg": 35.0,
+            "pitch_deg": 5.0,
+            "fault_recoverable": True,
+        },
+        "health": {"reason": "tilt_limit_exceeded"},
+    })
+    by_code = {item["code"]: item for item in issues}
+    assert by_code[22002]["impact"] == "motion_blocking"
+    assert by_code[22102]["impact"] == "motion_blocking"
+    assert by_code[24001]["impact"] == "motion_blocking"
+    assert by_code[24002]["fault_recoverable"] is True
+
+    warn_issues = driver_health_issues({
+        "telemetry": {"battery_soc_pct": 20.0, "max_motor_temp_c": 74.0},
+        "control": {"critical_fault": True},
+    })
+    warn_codes = {item["code"]: item for item in warn_issues}
+    assert warn_codes[22001]["impact"] == "mission_preempt"
+    assert warn_codes[22101]["impact"] == "motion_degrading"
+    assert warn_codes[24003]["impact"] == "motion_blocking"
+
+
+# Reconciler drifts and convergence errors surface as 25001/25002 system health issues.
+def test_reconcile_health_classification():
+    issues = reconcile_health_issues({
+        "drifts": ["slam_restarted", "slam_mode_drift"],
+        "last_reconcile_error": "slamctl_start-localization_failed",
+    })
+    by_code = {item["code"]: item for item in issues}
+    assert by_code[25001]["impact"] == "motion_hold"
+    assert by_code[25002]["impact"] == "motion_degrading"

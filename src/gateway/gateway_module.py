@@ -455,7 +455,22 @@ class GatewayModule(Module, layer=6):
 
         return report_drift(self, xy=xy, y_abs=y_abs, v=v, stop_event=stop_event)
 
+    def start_mode_reconciler(self, *, interval_s: float = 1.5) -> None:
+        from gateway.routes.mode import ensure_mode_controller
+
+        controller = ensure_mode_controller(self)
+        start_fn = getattr(controller, "start_reconciler", None)
+        if callable(start_fn):
+            start_fn(interval_s=interval_s)
+
+    def stop_mode_reconciler(self) -> None:
+        controller = self.__dict__.get("_mode_controller")
+        stop_fn = getattr(controller, "stop_reconciler", None) if controller is not None else None
+        if callable(stop_fn):
+            stop_fn()
+
     def stop(self) -> None:
+        self.stop_mode_reconciler()
         stop_background_threads(self)
         self._recording.close_streams()
         imu_monitor = self.__dict__.get("_imu_monitor")

@@ -2,9 +2,14 @@
 
 use super::*;
 
+pub const SETTLED_LINEAR_SPEED_MPS: f64 = 0.02;
+pub const SETTLED_ANGULAR_SPEED_RAD_S: f64 = 0.03;
+pub const SETTLED_HOLD_DURATION_S: f64 = 0.40;
+
 /// Freshness- and sequence-correlated motion stop confirmation evidence.
 /// Defaults fail-closed (`driver_zero_output = false`) until a fresh driver
 /// confirmation arrives after a zero-velocity command is published.
+/// Also tracks measured body velocity for Level-2 physical-settling proof.
 #[derive(Clone, Debug, Default)]
 pub struct StopEvidence {
     pub request_id: String,
@@ -19,6 +24,11 @@ pub struct StopEvidence {
     pub zero_cmd_published: bool,
     pub zero_cmd_driver_count: u64,
     pub last_nonzero_driver_seq: Option<u64>,
+    pub odom_seen: bool,
+    pub odom_at_s: f64,
+    pub measured_linear_mps: f64,
+    pub measured_angular_rad_s: f64,
+    pub quiet_since_s: Option<f64>,
 }
 
 impl StopEvidence {
@@ -61,14 +71,67 @@ impl StopEvidence {
             self.request_id.clear();
             self.zero_cmd_published = false;
             self.zero_cmd_driver_count = self.driver_sample_count;
+            self.quiet_since_s = None;
         } else if !self.zero_cmd_published {
             self.zero_cmd_published = true;
             self.zero_cmd_driver_count = self.driver_sample_count;
         }
     }
 
+    /// Record measured 3D linear and angular body velocity for physical-settling proof.
+    pub fn on_odometry_twist(&mut self, linear: [f64; 3], angular: [f64; 3], mono_s: f64) {
+        if !linear.iter().all(|v| v.is_finite()) || !angular.iter().all(|v| v.is_finite()) {
+            self.quiet_since_s = None;
+            return;
+        }
+        let lin = (linear[0] * linear[0] + linear[1] * linear[1] + linear[2] * linear[2]).sqrt();
+        let ang =
+            (angular[0] * angular[0] + angular[1] * angular[1] + angular[2] * angular[2]).sqrt();
+        self.odom_seen = true;
+        self.odom_at_s = mono_s;
+        self.measured_linear_mps = lin;
+        self.measured_angular_rad_s = ang;
+        if lin < SETTLED_LINEAR_SPEED_MPS && ang < SETTLED_ANGULAR_SPEED_RAD_S {
+            self.quiet_since_s.get_or_insert(mono_s);
+        } else {
+            self.quiet_since_s = None;
+        }
+    }
+
     pub fn driver_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
         self.driver_seen && (mono_s - self.driver_state_at_s) <= max_age_s.max(0.05)
+    }
+
+    /// Level-2 physical-settling proof: requires Level-1 command-zero confirmation
+    /// plus fresh measured body speed below thresholds for `SETTLED_HOLD_DURATION_S`.
+    /// Returns `(physical_settled, reason, settled_duration_s)`.
+    pub fn physical_settled(
+        &self,
+        zero_output: bool,
+        publish_cmd_vel: bool,
+        mono_s: f64,
+        driver_max_age_s: f64,
+        odom_max_age_s: f64,
+    ) -> (bool, &'static str, f64) {
+        let (_, stop_reason, cmd_zero_confirmed) =
+            self.evaluate(zero_output, publish_cmd_vel, mono_s, driver_max_age_s);
+        if !cmd_zero_confirmed {
+            return (false, stop_reason, 0.0);
+        }
+        if !self.odom_seen {
+            return (false, "odometry_missing", 0.0);
+        }
+        if (mono_s - self.odom_at_s) > odom_max_age_s.max(0.1) {
+            return (false, "odometry_stale", 0.0);
+        }
+        let Some(since) = self.quiet_since_s else {
+            return (false, "body_still_moving", 0.0);
+        };
+        let dur = (mono_s - since).max(0.0);
+        if dur < SETTLED_HOLD_DURATION_S {
+            return (false, "settling_hold_pending", dur);
+        }
+        (true, "physical_settled", dur)
     }
 
     /// Returns `(state, reason, confirmed_driver_zero)`.

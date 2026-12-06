@@ -2267,6 +2267,14 @@ impl NavdRuntime {
             mono_s,
             self.cfg.driver_control_max_age_s,
         );
+        let (physical_settled, physical_settled_reason, settled_duration_s) =
+            self.stop_evidence.physical_settled(
+                zero_output,
+                self.cfg.publish_cmd_vel,
+                mono_s,
+                self.cfg.driver_control_max_age_s,
+                self.cfg.odom_max_age_s,
+            );
         let driver_fresh = self
             .stop_evidence
             .driver_fresh(mono_s, self.cfg.driver_control_max_age_s);
@@ -2386,6 +2394,13 @@ impl NavdRuntime {
             "driver_fresh": driver_fresh,
             "driver_zero_output": self.stop_evidence.driver_zero_output,
             "driver_accepted_sequence": self.stop_evidence.driver_accepted_seq,
+            "physical_settled": physical_settled,
+            "physical_settled_reason": physical_settled_reason,
+            "settled_duration_s": settled_duration_s,
+            "measured_linear_speed_mps": self.stop_evidence.measured_linear_mps,
+            "measured_angular_speed_rad_s": self.stop_evidence.measured_angular_rad_s,
+            "linear_speed_threshold_mps": lingtu_nav_rt::navd::SETTLED_LINEAR_SPEED_MPS,
+            "angular_speed_threshold_radps": lingtu_nav_rt::navd::SETTLED_ANGULAR_SPEED_RAD_S,
         });
         let operator_takeover_latched = self.control_mode == enums::NavigationControlMode::AUTONOMY
             && self.operator.has_authority;
@@ -2454,6 +2469,7 @@ impl NavdRuntime {
             "ready": gate_ready,
             "navigation_ready": gate_ready && !self.estop && !resume_required,
             "stamp_s": now_s,
+            "boottime_ns": now_boottime_ns(),
             "domain_id": self.cfg.domain_id,
             "boot_id": self.boot_id,
             "host_boot_id": self.host_boot_id,
@@ -2899,6 +2915,19 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     vy: odom.twist.twist.linear.y,
                     wz: odom.twist.twist.angular.z,
                 };
+                rt.stop_evidence.on_odometry_twist(
+                    [
+                        odom.twist.twist.linear.x,
+                        odom.twist.twist.linear.y,
+                        odom.twist.twist.linear.z,
+                    ],
+                    [
+                        odom.twist.twist.angular.x,
+                        odom.twist.twist.angular.y,
+                        odom.twist.twist.angular.z,
+                    ],
+                    mono_s,
+                );
                 rt.counters.odom_rx += 1;
                 let odom_stamp = (odom.header.stamp.sec as f64)
                     + (odom.header.stamp.nanosec as f64) * 1e-9;

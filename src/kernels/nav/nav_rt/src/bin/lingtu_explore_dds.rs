@@ -15,6 +15,7 @@ use lingtu_explore_core_rs::{
     DirectedTarget, ExploreDecision, ExploreInput, ExploreMapIdentity, LtExplorePose2D,
     LtExploreTareConfig, TarePolicy,
 };
+use lingtu_nav_rt::navd::now_boottime_ns;
 use lingtu_nav_rt::explore::{
     canonical_snapshot_binding, extract_map_odom_tf, goal_state_name, is_known_goal_state,
     is_terminal_segment_state, load_saved_coverage_grid, map_pose_from_odometry,
@@ -1377,6 +1378,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     "product": cfg.product,
                     "product_session_id": cfg.product_session_id,
                     "stamp_s": now_s,
+                    "boottime_ns": now_boottime_ns(),
                     "domain_id": cfg.domain_id,
                     "route": cfg.route.as_str(),
                     "map": {
@@ -1482,6 +1484,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             "product": cfg.product,
             "product_session_id": cfg.product_session_id,
             "stamp_s": now_s,
+            "boottime_ns": now_boottime_ns(),
             "domain_id": cfg.domain_id,
             "route": cfg.route.as_str(),
             "map": {

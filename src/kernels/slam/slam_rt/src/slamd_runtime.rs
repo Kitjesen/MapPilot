@@ -79,6 +79,20 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn now_boottime_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
+        if let Some(tok) = raw.split_whitespace().next() {
+            if let Ok(secs) = tok.parse::<f64>() {
+                if secs.is_finite() && secs > 0.0 {
+                    return (secs * 1_000_000_000.0) as u64;
+                }
+            }
+        }
+    }
+    0
+}
+
 pub fn runtime_instance_id() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| {
@@ -1198,6 +1212,7 @@ pub fn status_snapshot_json(
 \"alive\":{},\
 \"has_odom\":{},\
 \"snapshot_written_at_s\":{},\
+\"boottime_ns\":{},\
 \"stamp_s\":{},\
 \"confidence\":{},\
 \"localization_quality\":{},\
@@ -1274,6 +1289,7 @@ pub fn status_snapshot_json(
         out.alive,
         out.odometry_odom_body.is_some(),
         finite_json_number(now_seconds()),
+        now_boottime_ns(),
         finite_json_number(out.stamp_s),
         finite_json_number(health.confidence),
         finite_json_number(localization_quality),

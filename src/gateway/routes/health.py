@@ -14,7 +14,12 @@ from fastapi import Query
 from fastapi.responses import JSONResponse
 
 from gateway.schemas import HealthResponse, LivenessResponse, ReadinessResponse
-from gateway.services.health_issues import navigation_health_advisories, navigation_health_issues
+from gateway.services.health_issues import (
+    driver_health_issues,
+    navigation_health_advisories,
+    navigation_health_issues,
+    reconcile_health_issues,
+)
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
 from gateway.services.readiness import build_readiness_snapshot
@@ -42,12 +47,20 @@ def _probe_brainstem() -> dict[str, Any]:
     control = payload.get("control")
     control = dict(control) if isinstance(control, Mapping) else {}
     try:
-        stamp_s = float(payload.get("stamp_s"))
         max_age_s = float(os.environ.get("LINGTU_DRIVER_STATUS_MAX_AGE_S", "1.5") or "1.5")
-        age_s = time.time() - stamp_s
     except (TypeError, ValueError):
-        age_s = math.inf
         max_age_s = 1.5
+    raw_bt = payload.get("boottime_ns")
+    if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0:
+        from lingtu.mode_controller import monotonic_boottime_ns
+
+        age_s = (monotonic_boottime_ns() - raw_bt) / 1e9
+    else:
+        try:
+            stamp_s = float(payload.get("stamp_s"))
+            age_s = time.time() - stamp_s
+        except (TypeError, ValueError):
+            age_s = math.inf
     stale = not math.isfinite(age_s) or age_s < -0.05 or age_s > max_age_s
     connected = payload.get("connected") is True
     owner = str(adapter.get("control_owner") or "").strip().lower()
@@ -91,6 +104,8 @@ def _probe_brainstem() -> dict[str, Any]:
             "last_error": payload.get("last_error"),
             "status_age_s": round(age_s, 3) if math.isfinite(age_s) else None,
             "stale": stale,
+            "telemetry": dict(payload["telemetry"]) if isinstance(payload.get("telemetry"), Mapping) else None,
+            "health": dict(payload["health"]) if isinstance(payload.get("health"), Mapping) else None,
         }
     )
     return info
@@ -376,6 +391,11 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
     brainstem_info = await _brainstem_health(gw, force_live=details)
     navigation_status = read_navigation_status() or {}
     issues = navigation_health_issues(navigation_status)
+    if isinstance(brainstem_info, Mapping) and brainstem_info.get("stale") is not True:
+        issues.extend(driver_health_issues(brainstem_info))
+    mode_ctrl = getattr(gw, "_mode_controller", None)
+    if mode_ctrl is not None and callable(getattr(mode_ctrl, "reconcile_status", None)):
+        issues.extend(reconcile_health_issues(mode_ctrl.reconcile_status()))
     advisories = navigation_health_advisories(navigation_status)
 
     return {

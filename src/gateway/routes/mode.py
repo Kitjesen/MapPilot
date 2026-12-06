@@ -94,6 +94,12 @@ def _mode_payload(controller: Any, state: ModeState, gw: Any | None = None) -> d
     commands_available = getattr(controller, "commands_available", None)
     available = bool(commands_available()) if callable(commands_available) else True
     payload = {"available": available, **state.to_dict()}
+    reconcile_fn = getattr(controller, "reconcile_status", None)
+    if callable(reconcile_fn):
+        try:
+            payload["reconcile"] = reconcile_fn()
+        except Exception:
+            logger.debug("Failed to attach reconcile status to mode payload", exc_info=True)
     if gw is not None:
         try:
             from gateway.services.control_state import build_control_state
@@ -180,6 +186,12 @@ def _read_fresh_status(
         return None
     if not isinstance(payload, Mapping):
         return None
+    raw_bt = payload.get("boottime_ns")
+    if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0:
+        from lingtu.mode_controller import monotonic_boottime_ns
+
+        age_s = (monotonic_boottime_ns() - raw_bt) / 1e9
+        return payload if -0.5 <= age_s <= max_age_s else None
     ref_time: float | None = None
     for key in stamp_keys:
         raw = payload.get(key)
@@ -268,6 +280,16 @@ def _recover_live_mode(
 
     if nav_ctrl == "teleop":
         return "teleop", None, False
+    from lingtu.mode_controller import load_desired_state, resolve_desired_state_path
+
+    desired_path = resolve_desired_state_path(env=env)
+    if desired_path is not None:
+        persisted = load_desired_state(desired_path)
+        if persisted is not None:
+            p_mode = str(persisted.get("mode") or default_mode)
+            p_map = str(persisted.get("map_name") or "").strip() or None
+            p_avoid = persisted.get("teleop_avoid")
+            return p_mode, p_map, (bool(p_avoid) if isinstance(p_avoid, bool) else None)
     return default_mode, None, None
 
 
@@ -548,6 +570,15 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
             )
         status_code, payload = await asyncio.to_thread(execute_mode_stop, gw, reason=reason)
         return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
+
+    @app.post("/api/v1/mode/reconcile", summary="Trigger desired-vs-observed mode reconciliation")
+    async def mode_reconcile():
+        controller = ensure_mode_controller(gw)
+        reconcile_fn = getattr(controller, "reconcile_once", None)
+        if not callable(reconcile_fn):
+            return {"ok": True, "reconcile": {"in_sync": True, "drifts": []}}
+        result = await asyncio.to_thread(reconcile_fn)
+        return {"ok": True, "reconcile": result, **controller.current_mode().to_dict()}
 
 
 __all__ = [

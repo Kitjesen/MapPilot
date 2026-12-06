@@ -468,3 +468,19 @@ def test_watchdog_uses_monotonic_clock() -> None:
     assert "date +%s" not in watchdog
     assert "/proc/uptime" in camera
     assert "date +%s" not in camera
+
+
+# Persistent stack units declare crash-storm start limits and motion-critical units trigger lockout.
+def test_crash_storm_limits_and_lockout() -> None:
+    lockout = _read("lt-safe-lockout.service")
+    assert "Type=oneshot" in lockout
+    assert "lingtu_nav_control stop crash_storm_lockout" in lockout
+    assert "lt-safe-lockout.service" in _read("install_services.sh")
+
+    for unit_name in (*PRODUCT_MODE_UNITS, "lt-driver.service"):
+        text = _read(unit_name)
+        assert "StartLimitIntervalSec=60" in text
+        assert "StartLimitBurst=5" in text
+
+    for critical in ("lt-driver.service", "lt-nav.service", "lt-slam.service"):
+        assert "OnFailure=lt-safe-lockout.service" in _read(critical)

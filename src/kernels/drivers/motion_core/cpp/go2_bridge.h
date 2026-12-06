@@ -26,6 +26,12 @@ typedef struct LtGo2LowSample {
   float q[12];
   float dq[12];
   float tau_est[12];
+  float battery_soc_pct;
+  float battery_voltage_v;
+  float battery_current_a;
+  float max_motor_temp_c;
+  uint8_t bms_valid;
+  uint8_t _pad[3];
 } LtGo2LowSample;
 
 typedef void (*LtGo2SportCb)(void *ctx, const LtGo2SportSample *sample);

@@ -89,6 +89,8 @@ install_stack_target() {
     local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
     sudo cp "${SCRIPT_DIR}/lt-stack.target" "${systemd_dir}/lt-stack.target"
     sudo chmod 0644 "${systemd_dir}/lt-stack.target"
+    sudo cp "${SCRIPT_DIR}/lt-safe-lockout.service" "${systemd_dir}/lt-safe-lockout.service"
+    sudo chmod 0644 "${systemd_dir}/lt-safe-lockout.service"
 }
 
 catalog_services_for_mode() {

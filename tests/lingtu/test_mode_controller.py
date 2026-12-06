@@ -126,6 +126,7 @@ def _make_controller(
     visual_servo_stop: Any = None,
     events: list[ModeState] | None = None,
     nav_status: Path | None = None,
+    desired_state_path: Path | None = None,
 ) -> tuple[RuntimeModeController, _FakeNavCommands, _FakeMapActivator]:
     nav_obj = nav or _FakeNavCommands()
     act_obj = activator or _FakeMapActivator()
@@ -143,6 +144,7 @@ def _make_controller(
         visual_servo_stop=visual_servo_stop,
         on_mode_changed=events.append if events is not None else None,
         environment=environment,
+        desired_state_path=desired_state_path,
     )
     return controller, nav_obj, act_obj
 
@@ -1112,6 +1114,215 @@ def test_idempotent_switch_preserves_reloc_watcher(tmp_path, monkeypatch):
         time.sleep(0.03)
     assert controller.current_mode().relocalization_pending is False
     assert resumed == ["mode_switch:nav", "mode_switch:nav"]
+
+
+# Monotonic boottime_ns keeps stop confirmation and sync checks immune to NTP wall-clock jumps.
+def test_boottime_resists_wall_clock_jump(tmp_path: Path, live_stop_confirmation) -> None:
+    nav_status = tmp_path / "nav_status.json"
+    bt_ns = 500_000_000_000
+    wall_s = 1_700_000_000.0
+
+    def write_stop(_reason: str, req_id: str) -> bool:
+        # Deliberately write a stale wall-clock stamp (+600s behind jumped wall_clock)
+        # while boottime_ns stays fresh.
+        nav_status.write_text(
+            json.dumps({
+                "stamp_s": wall_s - 600.0,
+                "boottime_ns": bt_ns - 50_000_000,
+                "boot_id": "nav-boot-1",
+                "control_mode": "teleop",
+                "motion_stop_evidence": {"request_id": req_id, "state": "CONFIRMED"},
+            }),
+            encoding="utf-8",
+        )
+        return True
+
+    nav = _FakeNavCommands(stop_status=write_stop)
+    ctrl = RuntimeModeController(
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+        wall_clock=lambda: wall_s,
+        boottime_clock=lambda: bt_ns,
+    )
+    state = ctrl.switch_mode("map")
+    assert state.mode == "map"
+    assert ctrl.observe_runtime_sync()["drifts"] == ["nav_mode_drift"]
+
+
+# Committed switches persist desired_state.json atomically and reload cleanly.
+def test_desired_state_persisted(tmp_path: Path) -> None:
+    from lingtu.mode_controller import load_desired_state
+
+    desired_path = tmp_path / "desired_state.json"
+    ctrl, _, _ = _make_controller(desired_state_path=desired_path)
+    ctrl.switch_mode("nav", map_name="hall")
+    saved = load_desired_state(desired_path)
+    assert saved is not None
+    assert saved["mode"] == "nav"
+    assert saved["map_name"] == "hall"
+    assert saved["updated_boottime_ns"] > 0
+
+
+# Reconciler detects slamd restart back to odometry and reloads active map with reloc pending.
+def test_reconcile_slam_restart(tmp_path: Path) -> None:
+    nav_status = tmp_path / "nav_status.json"
+    slam_status = tmp_path / "slam_status.json"
+    bt_ns = 900_000_000_000
+
+    def write_stop(_reason: str, req_id: str) -> bool:
+        nav_status.write_text(
+            json.dumps({
+                "stamp_s": 100.0,
+                "boottime_ns": bt_ns,
+                "boot_id": "nav-1",
+                "control_mode": "autonomy",
+                "map_id": "office",
+                "map_path": "/var/lib/lingtu/maps/office/map.pcd",
+                "motion_stop_evidence": {"request_id": req_id, "state": "CONFIRMED"},
+            }),
+            encoding="utf-8",
+        )
+        return True
+
+    slam_status.write_text(
+        json.dumps({
+            "alive": True,
+            "mode": "localization",
+            "map_loaded": True,
+            "runtime_instance_id": "slam-1",
+            "boottime_ns": bt_ns,
+        }),
+        encoding="utf-8",
+    )
+    nav = _FakeNavCommands(stop_status=write_stop)
+    maps = _FakeMapActivator()
+    ctrl = RuntimeModeController(
+        nav_commands=nav,
+        map_activator=maps,
+        environment={
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+        boottime_clock=lambda: bt_ns,
+    )
+    ctrl.switch_mode("nav", map_name="office")
+    nav.calls.clear()
+    maps.calls.clear()
+
+    # Simulate lt-slam crash + restart into default odometry mode without map loaded.
+    slam_status.write_text(
+        json.dumps({
+            "alive": True,
+            "mode": "odometry",
+            "map_loaded": False,
+            "runtime_instance_id": "slam-2",
+            "boottime_ns": bt_ns,
+        }),
+        encoding="utf-8",
+    )
+    rec = ctrl.reconcile_once()
+    assert rec["reconcile_count"] == 1
+    assert "slam_restarted" in (rec["last_reconcile_reason"] or "")
+    assert ("stage", "office") in maps.calls
+    assert any(name == "slam_command" and args["action"] == "start-localization" for name, args in nav.calls)
+    assert ctrl.current_mode().relocalization_pending is True
+
+
+# Reconciler re-syncs restarted navd in autonomy while keeping fail-safe hold (no auto-resume).
+def test_reconcile_nav_restart_holds(tmp_path: Path) -> None:
+    nav_status = tmp_path / "nav_status.json"
+    bt_ns = 900_000_000_000
+    resumed: list[str] = []
+
+    class _Nav(_FakeNavCommands):
+        def resume_autonomy_with_receipt(self, reason: str = "") -> dict[str, Any]:
+            resumed.append(reason)
+            return {"accepted": True}
+
+    def write_stop(_reason: str, req_id: str) -> bool:
+        nav_status.write_text(
+            json.dumps({
+                "stamp_s": 100.0,
+                "boottime_ns": bt_ns,
+                "boot_id": "nav-1",
+                "control_mode": "autonomy",
+                "map_id": "office",
+                "map_path": "/var/lib/lingtu/maps/office/map.pcd",
+                "motion_stop_evidence": {"request_id": req_id, "state": "CONFIRMED"},
+            }),
+            encoding="utf-8",
+        )
+        return True
+
+    nav = _Nav(stop_status=write_stop)
+    ctrl = RuntimeModeController(
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+        boottime_clock=lambda: bt_ns,
+    )
+    ctrl.switch_mode("nav", map_name="office")
+    resumed.clear()
+    nav.calls.clear()
+
+    # Simulate lt-nav restart with new boot_id in default teleop mode.
+    nav_status.write_text(
+        json.dumps({
+            "stamp_s": 101.0,
+            "boottime_ns": bt_ns,
+            "boot_id": "nav-2",
+            "control_mode": "teleop",
+            "map_id": "",
+            "map_path": "",
+            "motion_stop_evidence": {"request_id": "", "state": "CONFIRMED"},
+        }),
+        encoding="utf-8",
+    )
+    rec = ctrl.reconcile_once()
+    assert rec["reconcile_count"] == 1
+    assert any(name == "configure_mode" and args["mode_name"] == "nav" for name, args in nav.calls)
+    assert resumed == []
+    assert ctrl.current_mode().last_error == "nav_restarted_hold_required"
+
+
+# Reconciler stays fail-closed when E-STOP is latched.
+def test_reconcile_skips_during_estop(tmp_path: Path) -> None:
+    nav_status = tmp_path / "nav_status.json"
+    bt_ns = 900_000_000_000
+    nav_status.write_text(
+        json.dumps({
+            "stamp_s": 100.0,
+            "boottime_ns": bt_ns,
+            "boot_id": "nav-2",
+            "control_mode": "teleop",
+        }),
+        encoding="utf-8",
+    )
+    nav = _FakeNavCommands()
+    ctrl = RuntimeModeController(
+        initial_mode="map",
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        estop_check=lambda: True,
+        environment={
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+        boottime_clock=lambda: bt_ns,
+    )
+    rec = ctrl.reconcile_once()
+    assert rec["reconcile_count"] == 0
+    assert rec["last_reconcile_error"] == "estop_latched"
+    assert nav.calls == []
+
 
 
 

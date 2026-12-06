@@ -377,7 +377,8 @@ impl NavdRuntime {
             self.abort_pending_posture("driver_posture_timeout", posture_req_pub, ack_pub);
             return;
         }
-        // Require a correlated, fresh driver zero-output confirmation before committing posture.
+        // Require correlated driver zero-output confirmation and, when odometry is live,
+        // physical body settling before committing a posture transition.
         let zero_output =
             linear_speed(self.last_final_cmd) < 1e-4 && self.last_final_cmd.wz.abs() < 1e-4;
         let (_, _, driver_zero_confirmed) = self.stop_evidence.evaluate(
@@ -386,6 +387,15 @@ impl NavdRuntime {
             mono_s,
             self.cfg.driver_control_max_age_s,
         );
+        let (physical_settled, _, _) = self.stop_evidence.physical_settled(
+            zero_output,
+            self.cfg.publish_cmd_vel,
+            mono_s,
+            self.cfg.driver_control_max_age_s,
+            self.cfg.odom_max_age_s,
+        );
+        let posture_stop_ready =
+            driver_zero_confirmed && (!self.stop_evidence.odom_seen || physical_settled);
         let stop_req_matches = self
             .pending_posture
             .as_ref()
@@ -401,7 +411,7 @@ impl NavdRuntime {
                 }
                 PosturePhase::WaitZeroStop => {
                     if p.zero_barrier_until.is_none_or(|dl| now >= dl)
-                        && driver_zero_confirmed
+                        && posture_stop_ready
                         && stop_req_matches
                     {
                         p.phase = PosturePhase::Commit;

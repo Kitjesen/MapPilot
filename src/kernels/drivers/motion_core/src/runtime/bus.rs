@@ -41,7 +41,32 @@ pub fn boottime_ns() -> u64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn boottime_ns() -> u64 {
+    extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+    }
+    let mut counter: i64 = 0;
+    let mut freq: i64 = 0;
+    // SAFETY: `counter` and `freq` are valid aligned stack out-pointers.
+    unsafe {
+        if QueryPerformanceCounter(&mut counter) != 0
+            && QueryPerformanceFrequency(&mut freq) != 0
+            && counter > 0
+            && freq > 0
+        {
+            let ticks = counter as u64;
+            let tps = freq as u64;
+            return (ticks / tps)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((((ticks % tps) as u128) * 1_000_000_000 / (tps as u128)) as u64);
+        }
+    }
+    fallback_monotonic_ns()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn boottime_ns() -> u64 {
     fallback_monotonic_ns()
 }
