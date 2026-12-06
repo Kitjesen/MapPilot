@@ -528,6 +528,65 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "refine_score_thresh") {
         reloc.map_icp.refine_score_thresh = v;
     }
+    if let Some(v) = yaml_f64(doc, "global_relocalization_max_fitness") {
+        if v > 0.0 && v.is_finite() {
+            reloc.global_max_fitness = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "global_relocalization_min_overlap") {
+        if (0.0..=1.0).contains(&v) {
+            reloc.global_min_overlap = v;
+        }
+    }
+    if let Some(sec) = doc.get("bbs3d") {
+        if let Some(v) = yaml_f64(sec, "min_level_res") {
+            if v > 0.0 && v.is_finite() {
+                reloc.bbs3d.min_level_res = v;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "max_level") {
+            if v >= 0 {
+                reloc.bbs3d.max_level = (v as usize).min(10);
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "trans_search_margin") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.trans_search_margin = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "roll_pitch_margin_rad")
+            .or_else(|| yaml_f64(sec, "roll_pitch_margin"))
+        {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.roll_pitch_margin = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "score_threshold") {
+            if (0.0..=1.0).contains(&v) {
+                reloc.bbs3d.score_threshold = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "source_voxel_size") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.source_voxel_size = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "source_max_range") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.source_max_range = v;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "timeout_ms") {
+            if v >= 0 {
+                reloc.bbs3d.timeout_ms = v as u64;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "num_threads") {
+            if v >= 1 {
+                reloc.bbs3d.num_threads = (v as usize).min(16);
+            }
+        }
+    }
 
     if let Some(v) = yaml_f64(doc, "relocalization_map_bounds_margin_m") {
         if v >= 0.0 && v.is_finite() {
@@ -866,7 +925,7 @@ impl LtlioBackend {
 
     pub fn set_map_icp_config(&mut self, cfg: MapIcpConfig) {
         if let Ok(mut guard) = self.relocalizer.lock() {
-            let mut rcfg = NativeRelocalizerConfig::default();
+            let mut rcfg = guard.config();
             rcfg.map_icp = cfg;
             rcfg.chunk_size_m = self.chunk_size_m;
             rcfg.min_points_for_chunking = self.min_points_for_chunking;
@@ -886,7 +945,7 @@ impl LtlioBackend {
         self.chunk_size_m = chunk_size_m;
         self.min_points_for_chunking = min_points_for_chunking;
         if let Ok(mut guard) = self.relocalizer.lock() {
-            let mut rcfg = NativeRelocalizerConfig::default();
+            let mut rcfg = guard.config();
             rcfg.map_icp = self.map_icp.config();
             rcfg.chunk_size_m = chunk_size_m;
             rcfg.min_points_for_chunking = min_points_for_chunking;
@@ -2647,6 +2706,72 @@ mod tests {
         assert!(!completed.ok);
         assert_eq!(completed.message, "async_relocalization_transport_changed");
         assert!(backend.outputs().map_odom_tf.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // YAML bbs3d overrides merge over defaults and survive async map loads.
+    #[test]
+    fn profile_bbs3d_config_survives_async_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-bbs3d-cfg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(
+            dir.join("common.yaml"),
+            "slam:\n  global_relocalization_max_fitness: 0.0144\n  global_relocalization_min_overlap: 0.80\n  bbs3d:\n    min_level_res: 0.2\n    max_level: 5\n    trans_search_margin: 1.0\n    roll_pitch_margin_rad: 0.02\n    score_threshold: 0.75\n    source_voxel_size: 0.5\n    source_max_range: 8.0\n    timeout_ms: 30000\n    num_threads: 2\n",
+        )
+        .expect("write common yaml");
+        let cfg_path = dir.join("slam_outdoor.yaml");
+        fs::write(
+            &cfg_path,
+            "defaults: common.yaml\nglobal_relocalization_max_fitness: 0.04\nglobal_relocalization_min_overlap: 0.65\nbbs3d:\n  min_level_res: 0.5\n  max_level: 6\n  source_max_range: 20.0\n  roll_pitch_margin_rad: 0.05\n  score_threshold: 0.65\n  timeout_ms: 15000\n  num_threads: 4\n",
+        )
+        .expect("write yaml");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let mut backend = LtlioBackend::new();
+        let mut slam_cfg = SlamConfig::default();
+        slam_cfg.config_path = cfg_path.to_string_lossy().into_owned();
+        assert!(backend.configure(&slam_cfg).ok);
+
+        {
+            let reloc = backend.relocalizer.lock().unwrap();
+            let bbs = reloc.bbs3d_config().expect("bbs3d config");
+            assert!((bbs.source_max_range - 20.0).abs() < 1e-9);
+            assert!((bbs.min_level_res - 0.5).abs() < 1e-9);
+            assert_eq!(bbs.max_level, 6);
+            assert!((bbs.trans_search_margin - 1.0).abs() < 1e-9);
+            assert!((bbs.source_voxel_size - 0.5).abs() < 1e-9);
+            assert!((bbs.roll_pitch_margin - 0.05).abs() < 1e-9);
+            assert!((bbs.score_threshold - 0.65).abs() < 1e-9);
+            assert_eq!(bbs.timeout_ms, 15_000);
+            assert_eq!(bbs.num_threads, 4);
+            assert!((reloc.config().global_max_fitness - 0.04).abs() < 1e-9);
+            assert!((reloc.config().global_min_overlap - 0.65).abs() < 1e-9);
+        }
+
+        assert!(backend.start_load_map_async(map_pcd.to_str().unwrap()).ok);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(st) = backend.poll_load_map_async() {
+                assert!(st.ok, "async map load failed: {}", st.message);
+                break;
+            }
+            assert!(Instant::now() < deadline, "async map load timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let reloc = backend.relocalizer.lock().unwrap();
+        let bbs = reloc.bbs3d_config().expect("bbs3d config after async load");
+        assert!((bbs.source_max_range - 20.0).abs() < 1e-9);
+        assert_eq!(bbs.timeout_ms, 15_000);
+        assert_eq!(bbs.num_threads, 4);
         let _ = fs::remove_dir_all(&dir);
     }
 }

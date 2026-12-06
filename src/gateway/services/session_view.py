@@ -259,6 +259,11 @@ def session_snapshot(gw: Any) -> dict[str, Any]:
         "map_save_source": map_save_source,
         "relocalization_supported": bool(relocalization_supported),
         "saved_map_relocalization_supported": bool(saved_map_relocalization_supported),
+        "global_relocalization_supported": (
+            bool(localization_status["global_relocalization_supported"])
+            if localization_status.get("global_relocalization_supported") is not None
+            else None
+        ),
         "restart_recovery_supported": bool(restart_recovery_supported),
         "recovery_method": recovery_method,
         "relocalization_state": localization_status.get("relocalization_state"),

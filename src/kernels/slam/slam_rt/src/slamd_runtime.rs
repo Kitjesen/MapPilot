@@ -696,6 +696,7 @@ pub struct RuntimeMapTrackingStatus {
     pub waits: u64,
     pub last_success_age_s: f64,
     pub async_in_flight: bool,
+    pub global_cooldown_remaining_s: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1067,7 +1068,7 @@ pub fn health_json(
     let health = projected_health(out, tracking);
     let tf_json = map_odom_tf_json(out.map_odom_tf.as_ref(), out.stamp_s);
     format!(
-        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"implementation\":\"rust_zenoh_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
+        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"implementation\":\"rust_zenoh_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"global_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
         json_escape(runtime_instance_id()),
         json_escape(&out.mode),
         out.map_loaded,
@@ -1086,6 +1087,7 @@ pub fn health_json(
         health.degraded,
         out.relocalization_supported,
         out.saved_map_relocalization_supported,
+        out.global_relocalization_supported,
         json_escape(&out.relocalization_state),
         relocalization_progress_json(out),
         json_escape(&out.last_relocalization_message),
@@ -1256,7 +1258,8 @@ pub fn status_snapshot_json(
 \"map_frame_jump_sequence\":{},\
 \"relocalization_supported\":{},\
 \"saved_map_relocalization_supported\":{},\
-\"track_against_map\":{{\"enabled\":{},\"period_s\":{},\"consecutive_failures\":{},\"attempts\":{},\"successes\":{},\"rejections\":{},\"waits\":{},\"last_success_age_s\":{},\"async_in_flight\":{},\"stale_after_s\":{},\"degraded\":{}}},\
+\"global_relocalization_supported\":{},\
+\"track_against_map\":{{\"enabled\":{},\"period_s\":{},\"consecutive_failures\":{},\"attempts\":{},\"successes\":{},\"rejections\":{},\"waits\":{},\"last_success_age_s\":{},\"async_in_flight\":{},\"global_cooldown_remaining_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\
 \"relocalization_state\":\"{}\",\
 \"relocalization_progress\":{},\
 \"last_relocalization_message\":\"{}\",\
@@ -1335,6 +1338,7 @@ pub fn status_snapshot_json(
         out.map_frame_jump_sequence,
         out.relocalization_supported,
         out.saved_map_relocalization_supported,
+        out.global_relocalization_supported,
         tracking.enabled,
         finite_json_number(tracking.period_s),
         tracking.consecutive_failures,
@@ -1344,6 +1348,7 @@ pub fn status_snapshot_json(
         tracking.waits,
         finite_json_number(tracking.last_success_age_s),
         tracking.async_in_flight,
+        finite_json_number(tracking.global_cooldown_remaining_s),
         finite_json_number(health.stale_after_s),
         health.degraded,
         json_escape(&out.relocalization_state),
@@ -1584,6 +1589,14 @@ impl MapTrackingState {
         self.global_cooldown_until_s < 0.0 || now_s >= self.global_cooldown_until_s
     }
 
+    fn global_cooldown_remaining_s(&self, now_s: f64) -> f64 {
+        if self.global_cooldown_until_s < 0.0 {
+            0.0
+        } else {
+            (self.global_cooldown_until_s - now_s).max(0.0)
+        }
+    }
+
     fn note_global_failure(&mut self, now_s: f64) {
         self.global_failures = self.global_failures.saturating_add(1);
         let shift = (self.global_failures - 1).min(4);
@@ -1670,6 +1683,7 @@ impl MapTrackingState {
                 -1.0
             },
             async_in_flight,
+            global_cooldown_remaining_s: self.global_cooldown_remaining_s(now_s),
         }
     }
 }
@@ -2792,6 +2806,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 )
             {
                 backend.cancel_relocalize_async();
+                tracking.in_flight_global = false;
             }
             if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
                 let out = backend.outputs();
@@ -3159,6 +3174,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             if completed.status.ok {
                 tracking.enabled = repeat_track_against_map;
                 tracking.failures = 0;
+                tracking.reset_global_cooldown();
                 tracking.successes += 1;
                 tracking.last_success_s = mono_s();
                 tracking.last_attempt_s = tracking.last_success_s;
@@ -3703,6 +3719,8 @@ mod tests {
         );
         let status: Value = serde_json::from_str(&status_raw).expect("valid status JSON");
         assert_eq!(status["schema_version"], "lingtu.slam.status_snapshot.v1");
+        assert!(status.get("global_relocalization_supported").is_some());
+        assert_eq!(status["track_against_map"]["global_cooldown_remaining_s"], 0.0);
         assert_eq!(status["source"], "cpp_cyclone_slam");
         assert_eq!(status["backend"], "ltlio");
         assert_eq!(status["mode"], "mapping");

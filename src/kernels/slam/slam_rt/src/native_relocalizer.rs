@@ -126,6 +126,14 @@ pub trait GlobalLocalizer: Send + Sync {
     fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
         None
     }
+
+    fn update_bbs3d_config(&mut self, _cfg: &Bbs3dConfig) -> bool {
+        false
+    }
+
+    fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        None
+    }
 }
 
 fn chunk_points_to_f32(points: &[ChunkPoint]) -> Vec<[f32; 3]> {
@@ -289,6 +297,18 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
     fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.cancel_flag))
     }
+
+    fn update_bbs3d_config(&mut self, cfg: &Bbs3dConfig) -> bool {
+        if self.inner.config() == cfg {
+            return false;
+        }
+        self.inner = Bbs3dLocalizer::new(cfg.clone());
+        true
+    }
+
+    fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        Some(self.inner.config().clone())
+    }
 }
 
 /// Default fallback global localizer when no BBS3D backend is attached.
@@ -321,9 +341,10 @@ impl GlobalLocalizer for UnavailableGlobalLocalizer {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeRelocalizerConfig {
     pub map_icp: MapIcpConfig,
+    pub bbs3d: Bbs3dConfig,
     pub chunk_size_m: f32,
     pub chunk_load_radius_m: f64,
     pub min_points_for_chunking: usize,
@@ -336,6 +357,7 @@ impl Default for NativeRelocalizerConfig {
     fn default() -> Self {
         Self {
             map_icp: MapIcpConfig::default(),
+            bbs3d: Bbs3dConfig::indoor_field(),
             chunk_size_m: SpatialChunkStore::DEFAULT_CHUNK_SIZE_M,
             chunk_load_radius_m: SpatialChunkStore::DEFAULT_LOAD_RADIUS_M as f64,
             min_points_for_chunking: SpatialChunkStore::DEFAULT_MIN_POINTS_FOR_CHUNKING,
@@ -420,10 +442,12 @@ pub struct NativeRelocalizer {
 
 impl NativeRelocalizer {
     pub fn new(cfg: NativeRelocalizerConfig) -> Self {
-        Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::default()))
+        let bbs = cfg.bbs3d.clone();
+        Self::with_bbs3d(cfg, bbs)
     }
 
-    pub fn with_bbs3d(cfg: NativeRelocalizerConfig, bbs_cfg: Bbs3dConfig) -> Self {
+    pub fn with_bbs3d(mut cfg: NativeRelocalizerConfig, bbs_cfg: Bbs3dConfig) -> Self {
+        cfg.bbs3d = bbs_cfg.clone();
         Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::new(bbs_cfg)))
     }
 
@@ -474,12 +498,33 @@ impl NativeRelocalizer {
     }
 
     pub fn set_config(&mut self, cfg: NativeRelocalizerConfig) {
+        let map_icp_cfg = cfg.map_icp;
+        let bbs3d_cfg = cfg.bbs3d.clone();
         self.cfg = cfg;
-        self.map_icp.set_config(cfg.map_icp);
+        self.map_icp.set_config(map_icp_cfg);
+        if self.global_localizer.update_bbs3d_config(&bbs3d_cfg) && self.map_loaded {
+            if self.chunked {
+                if let Some(full_pts) = self
+                    .map_path
+                    .as_deref()
+                    .and_then(|p| load_finite_chunk_points(p))
+                {
+                    let _ = self.global_localizer.set_map(&full_pts);
+                } else if !self.direct_cloud.is_empty() {
+                    let _ = self.global_localizer.set_map(&self.direct_cloud);
+                }
+            } else if !self.direct_cloud.is_empty() {
+                let _ = self.global_localizer.set_map(&self.direct_cloud);
+            }
+        }
     }
 
     pub fn config(&self) -> NativeRelocalizerConfig {
-        self.cfg
+        self.cfg.clone()
+    }
+
+    pub fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        self.global_localizer.bbs3d_config()
     }
 
     pub fn map_icp(&self) -> &Arc<MapIcp> {

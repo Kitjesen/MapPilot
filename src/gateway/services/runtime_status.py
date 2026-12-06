@@ -419,6 +419,9 @@ def build_localization_status_from_parts(
         "map_save_source": map_save_source,
         "relocalization_supported": relocalization_supported,
         "saved_map_relocalization_supported": saved_map_relocalization_supported,
+        "global_relocalization_supported": _as_optional_bool(
+            diagnostics.get("global_relocalization_supported")
+        ),
         "restart_recovery_supported": restart_recovery_supported,
         "recovery_method": recovery_method,
         "relocalization_state": diagnostics.get("relocalization_state"),

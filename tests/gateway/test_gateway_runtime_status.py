@@ -1342,6 +1342,11 @@ def test_localizer_health_topic_recovered_marks_gateway_ready_when_icp_quality_i
             "localizer_health_fitness": 0.0215,
             "relocalization_supported": True,
             "saved_map_relocalization_supported": True,
+            "global_relocalization_supported": True,
+            "track_against_map": {
+                "enabled": True,
+                "global_cooldown_remaining_s": 12.5,
+            },
             "restart_recovery_supported": True,
             "recovery_method": "relocalize_service",
             "relocalization_state": "idle",
@@ -1359,6 +1364,8 @@ def test_localizer_health_topic_recovered_marks_gateway_ready_when_icp_quality_i
     assert payload["localizer_health_fitness"] == 0.0215
     assert payload["relocalization_supported"] is True
     assert payload["saved_map_relocalization_supported"] is True
+    assert payload["global_relocalization_supported"] is True
+    assert payload["map_tracking"]["global_cooldown_remaining_s"] == 12.5
     assert payload["restart_recovery_supported"] is True
     assert payload["recovery_method"] == "relocalize_service"
     assert payload["relocalization_state"] == "idle"

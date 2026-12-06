@@ -2012,6 +2012,7 @@ class LocalizationStatusResponse(GatewayResponseModel):
     map_save_source: str | None = None
     relocalization_supported: bool = True
     saved_map_relocalization_supported: bool | None = None
+    global_relocalization_supported: bool | None = None
     restart_recovery_supported: bool | None = None
     recovery_method: str | None = None
     relocalization_state: str | None = None
@@ -2133,6 +2134,7 @@ class SessionResponse(GatewayResponseModel):
     map_save_source: str | None = None
     relocalization_supported: bool = True
     saved_map_relocalization_supported: bool | None = None
+    global_relocalization_supported: bool | None = None
     restart_recovery_supported: bool | None = None
     recovery_method: str | None = None
     relocalization_state: str | None = None

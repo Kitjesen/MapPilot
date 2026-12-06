@@ -860,10 +860,18 @@ pub unsafe extern "C" fn lingtu_nav_client_slam_command(
         if req_id.is_empty() {
             req_id = make_request_id("slam");
         }
+        let action_str = opt_cstr(action);
+        let engine = match action_str.as_str() {
+            "global_relocalize" | "global-relocalize" => "bbs3d_gicp",
+            "relocalize" | "seeded_relocalize" | "relocalize-saved-map" | "relocalize_saved_map" => {
+                "seeded_gicp"
+            }
+            _ => "",
+        };
         let req = msg::RelocalizationRequest {
             request_id: req_id.clone(),
-            action: opt_cstr(action),
-            engine: String::new(),
+            action: action_str,
+            engine: engine.to_owned(),
             map_path: opt_cstr(map_path),
             has_initial_pose: has_initial_pose != 0,
             initial_pose: msg::Pose {

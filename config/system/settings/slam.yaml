@@ -75,6 +75,18 @@ slam:
   track_against_map_max_yaw_deg: 8.0
   track_against_map_max_tilt_deg: 5.0
   track_against_map_require_degeneracy_metrics: true
+  global_relocalization_max_fitness: 0.0144
+  global_relocalization_min_overlap: 0.80
+  bbs3d:
+    min_level_res: 0.2
+    max_level: 5
+    trans_search_margin: 1.0
+    roll_pitch_margin_rad: 0.02
+    score_threshold: 0.75
+    source_voxel_size: 0.5
+    source_max_range: 8.0
+    timeout_ms: 30000
+    num_threads: 2
 
   elevator_mode: "off"
   elevator_entry:

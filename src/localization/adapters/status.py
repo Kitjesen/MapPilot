@@ -495,6 +495,12 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             )
         if map_from_odom_transform is None and invalidation is not None:
             status["map_odom_tf"] = dict(invalidation)
+        if "global_relocalization_supported" in payload:
+            status["global_relocalization_supported"] = bool(
+                payload["global_relocalization_supported"]
+            )
+        if isinstance(payload.get("track_against_map"), Mapping):
+            status["track_against_map"] = dict(payload["track_against_map"])
         if isinstance(payload.get("gnss_fusion_health"), Mapping):
             status["gnss_fusion_health"] = dict(payload["gnss_fusion_health"])
         if isinstance(payload.get("elevator"), Mapping):

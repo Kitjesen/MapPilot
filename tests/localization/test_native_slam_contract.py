@@ -565,3 +565,31 @@ def test_native_message_topic_contract_stays_ros_free() -> None:
     )
     for marker in forbidden:
         assert marker not in header
+
+
+# Global relocalization capability and track_against_map cooldown survive the status adapter.
+def test_global_reloc_status_forwarded() -> None:
+    from localization.adapters.status import CppSlamStatusAdapterModule
+
+    adapter = CppSlamStatusAdapterModule()
+    statuses = []
+    adapter.localization_status._add_callback(statuses.append)
+    adapter._publish_status_snapshot({
+        "runtime_instance_id": "ltlio-bbs3d-telemetry",
+        "source_epoch": 1,
+        "observation_sequence": 1,
+        "stamp_s": 1.0,
+        "state": "TRACKING",
+        "alive": True,
+        "has_odom": True,
+        "global_relocalization_supported": True,
+        "track_against_map": {
+            "enabled": True,
+            "consecutive_failures": 2,
+            "global_cooldown_remaining_s": 18.5,
+        },
+    })
+    assert len(statuses) == 1
+    assert statuses[0]["global_relocalization_supported"] is True
+    assert statuses[0]["track_against_map"]["global_cooldown_remaining_s"] == 18.5
+
