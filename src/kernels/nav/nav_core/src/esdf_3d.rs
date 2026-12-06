@@ -1446,7 +1446,12 @@ impl LocalEsdf3d {
         let b0 = s1[0] + tx * (s1[1] - s1[0]);
         let b1 = s1[nx] + tx * (s1[nx + 1] - s1[nx]);
         let c1 = b0 + ty * (b1 - b0);
-        c0 + tz * (c1 - c0)
+        // Horizontal-per-Z ESDF jumps discontinuously across rock-ledge tops and overhang bottoms;
+        // cap linear Z interpolation by the nearest slice so an open adjacent slice (`max_dist_m`)
+        // cannot average out a zero-distance obstacle inside the current slice and skip voxel checks.
+        let lin = c0 + tz * (c1 - c0);
+        let c_near = if tz < 0.5 { c0 } else { c1 };
+        lin.min(c_near)
     }
 
     /// Fast flat-floor twin-cylinder distance using precomputed `EsdfZSlice` and offset `(ox, oy)`.
@@ -1869,7 +1874,7 @@ mod tests {
     fn floor_excluded_and_overhang_detected() {
         let (sx, sy, sz) = (120usize, 120usize, 40usize);
         let res = 0.05;
-        let bytes = (sx * sy * sz + 7) / 8;
+        let bytes = (sx * sy * sz).div_ceil(8);
         let mut meas = vec![0u8; bytes];
         let inf = vec![0u8; bytes];
 
@@ -1960,6 +1965,38 @@ mod tests {
         assert!(
             d_upper <= 0.05,
             "upper-deck pillar must block upper deck: got {d_upper}"
+        );
+    }
+
+    // Querying inside a solid ledge slice near an open neighbor slice must not average out to ghost clearance.
+    #[test]
+    fn ledge_z_cap_blocks_ghost_clearance() {
+        let (sx, sy, sz) = (120usize, 120usize, 40usize);
+        let res = 0.05;
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+
+        // Low rock ledge at x=0.50, y=0.0, z in [0.35, 0.40) (gz=7); with clearance_below=0.20,
+        // ESDF slice z=0.55 is occupied (0.0 m) while neighbor slice z=0.65 is open (~max_dist).
+        let gx = ((0.50 - (-3.0)) / res) as usize;
+        let gy = ((0.0 - (-3.0)) / res) as usize;
+        set_voxel(&mut meas, sx, sy, gx, gy, 7);
+
+        let grid = make_grid(sx as i32, sy as i32, sz as i32, res, Vec::new());
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let mut esdf = LocalEsdf3d::default();
+        esdf.rebuild(&view, [0.0, 0.0, 0.55], 1, 0);
+
+        // At z=0.58 (tz=0.30 between occupied z=0.55 and free z=0.65), distance must stay <= 0.05 m
+        // rather than linearly interpolating 0.30 * max_dist (~2.4 m) over the solid ledge.
+        let d_edge = esdf.distance_m([0.525, 0.025, 0.58]);
+        assert!(
+            d_edge <= 0.05,
+            "solid ledge slice must not average with open slice above: got {d_edge}"
         );
     }
 

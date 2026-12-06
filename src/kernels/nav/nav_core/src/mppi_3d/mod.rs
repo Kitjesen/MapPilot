@@ -202,6 +202,7 @@ struct RolloutCtx<'a> {
     inflight_u: [f64; 3],
     delay_frac: f64,
     start_s: f64,
+    z_ref_offset: f64,
     target_s: f64,
     target_pt: [f64; 3],
     goal_xyz: [f64; 3],
@@ -217,6 +218,7 @@ struct RolloutCtx<'a> {
     ref_blocked_ahead: bool,
     bypass_lat: f64,
     reverse_yield: bool,
+    start_esdf: f64,
     departure_floor: f64,
     esdf_valid: bool,
     esdf_safe_shell: f64,
@@ -647,8 +649,15 @@ impl Mppi3dController {
         let cyl_rad = grid.grid.cylinder_radius().max(0.10);
         let cyl_off = grid.grid.cylinder_offset().max(0.0);
         let (start_sy, start_cy) = yaw.sin_cos();
-        let (_, _, start_cross, start_tan_cos, start_tan_sin, _, start_slope_sin, _) =
+        let (_, _, start_cross, start_tan_cos, start_tan_sin, start_z_ref, start_slope_sin, _) =
             self.project_local(pos[0], pos[1], 0);
+        // Anchor near-field 3D rollout Z to actual pose elevation so static MLS-vs-odom Z
+        // quantization offsets cannot levitate rollouts over low rock ledges at t=0.
+        let z_ref_offset = if start_z_ref.is_finite() {
+            (pos[2] - start_z_ref).clamp(-0.30, 0.30)
+        } else {
+            0.0
+        };
         let start_z_half = if start_slope_sin.abs() > 0.02 {
             let cos_align = start_cy * start_tan_cos + start_sy * start_tan_sin;
             cyl_off * (start_slope_sin * cos_align).clamp(-0.65, 0.65)
@@ -735,6 +744,7 @@ impl Mppi3dController {
             self.find_bypass_lane(
                 pos,
                 start_s,
+                z_ref_offset,
                 start_cross,
                 cyl_off,
                 flat_occ_plane,
@@ -766,6 +776,7 @@ impl Mppi3dController {
             inflight_u,
             delay_frac,
             start_s,
+            z_ref_offset,
             target_s,
             target_pt,
             goal_xyz,
@@ -781,6 +792,7 @@ impl Mppi3dController {
             ref_blocked_ahead,
             bypass_lat,
             reverse_yield: false,
+            start_esdf,
             departure_floor,
             esdf_valid: esdf.valid(),
             esdf_safe_shell: cyl_rad + 0.75 * esdf_res_m + grid.grid.resolution() + 0.02,
@@ -2209,6 +2221,7 @@ impl Mppi3dController {
         &self,
         pos: [f64; 3],
         start_s: f64,
+        z_ref_offset: f64,
         start_cross: f64,
         cyl_off: f64,
         flat_occ_plane: Option<FlatOccPlane<'_>>,
@@ -2231,7 +2244,14 @@ impl Mppi3dController {
                     (cyl_off * ts) as f32,
                 )
             } else {
-                grid.cylinder_occupancy_pitched([px, py, base[2]], ts.atan2(tc), tc, ts, 0.0)
+                let decay = (1.0 - (s_val - start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                grid.cylinder_occupancy_pitched(
+                    [px, py, base[2] + z_ref_offset * decay],
+                    ts.atan2(tc),
+                    tc,
+                    ts,
+                    0.0,
+                )
             }
         };
 
