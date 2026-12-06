@@ -51,6 +51,7 @@ class ObservationBatch(Sequence[Detection3D]):
 
     detections: tuple[Detection3D, ...]
     observed_count: int
+    unprojected_people: tuple[Any, ...] = ()
 
     def __iter__(self) -> Iterator[Detection3D]:
         return iter(self.detections)
@@ -135,6 +136,12 @@ class RgbdObservationSource:
         set_source_ts = getattr(self._detector, "set_source_ts", None)
         if callable(set_source_ts):
             set_source_ts(float(color.ts))
+        set_stream_context = getattr(self._detector, "set_stream_context", None)
+        if callable(set_stream_context):
+            set_stream_context(
+                str(getattr(color, "frame_id", "") or "default"),
+                int(getattr(frame, "source_generation", 0) or 0),
+            )
         use_nv12 = (
             getattr(self._detector, "supports_nv12", False)
             and getattr(getattr(color, "format", None), "name", None) == "NV12"
@@ -142,11 +149,23 @@ class RgbdObservationSource:
         det_input = color if use_nv12 else color.to_bgr().data
         if self._detector_tracker is not None:
             try:
-                detections_2d = list(self._detector_tracker.track(det_input, text_prompt))
+                try:
+                    detections_2d = list(
+                        self._detector_tracker.track(
+                            det_input,
+                            text_prompt,
+                            source_ts=float(color.ts),
+                        )
+                    )
+                except TypeError:
+                    detections_2d = list(self._detector_tracker.track(det_input, text_prompt))
             except Exception as exc:
                 self._tracker_fallbacks += 1
                 logger.warning("2-D tracker failed; using raw detector output: %s", exc)
-                if use_nv12 and hasattr(self._detector, "detect_nv12"):
+                cached = list(getattr(self._detector_tracker, "_last_dets", ()) or ())
+                if cached:
+                    detections_2d = cached
+                elif use_nv12 and hasattr(self._detector, "detect_nv12"):
                     detections_2d = list(
                         self._detector.detect_nv12(
                             color.data, text_prompt, height=color.height, width=color.width
@@ -170,6 +189,7 @@ class RgbdObservationSource:
         K = intrinsics.K_matrix
         D = intrinsics.D_vector
         projected: list[Detection3D] = []
+        unprojected_people: list[Any] = []
         for detection in detections_2d:
             result = self._project_detection(
                 detection,
@@ -182,7 +202,18 @@ class RgbdObservationSource:
             )
             if result is not None:
                 projected.append(result)
-        return ObservationBatch(tuple(projected), observed_count=len(detections_2d))
+            elif str(getattr(detection, "label", "")).strip().casefold() in {
+                "person",
+                "people",
+                "human",
+                "pedestrian",
+            }:
+                unprojected_people.append(detection)
+        return ObservationBatch(
+            tuple(projected),
+            observed_count=len(detections_2d),
+            unprojected_people=tuple(unprojected_people),
+        )
 
     def _project_detection(
         self,
@@ -286,11 +317,21 @@ class RgbdObservationSource:
             track_id=getattr(detection, "track_id", None),
         )
 
+    def reset_tracking(self) -> None:
+        if self._detector_tracker is not None:
+            reset_fn = getattr(self._detector_tracker, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+        reset_internal = getattr(self._detector, "reset_tracker", None)
+        if callable(reset_internal):
+            reset_internal()
+
     def health(self) -> dict[str, Any]:
+        internal_tracker = bool(getattr(self._detector, "has_internal_tracker", False))
         info: dict[str, Any] = {
             "backend": self._name,
             "loaded": self._loaded and not self._closed,
-            "detector_tracker_ready": self._detector_tracker is not None,
+            "detector_tracker_ready": bool(self._detector_tracker is not None or internal_tracker),
             "detector_tracker_fallbacks": self._tracker_fallbacks,
         }
         if self._detector_tracker is not None:
@@ -303,6 +344,12 @@ class RgbdObservationSource:
                 self._detector_tracker,
                 "person_counts",
                 {},
+            )
+        elif internal_tracker:
+            info["detector_tracker_backend"] = getattr(
+                self._detector,
+                "tracker_backend_name",
+                "internal",
             )
         return info
 

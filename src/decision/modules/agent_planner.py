@@ -1468,10 +1468,58 @@ class AgentPlannerModule(Module, layer=4):
     async def _tool_find_object(self, target: str, *, run: AgentRun) -> str:
         return await self._tool_navigate_to_object(target, run=run)
 
+    def _start_owned_follow(
+        self,
+        run: AgentRun,
+        description: str,
+        *,
+        require_confirmation: bool,
+    ) -> tuple[dict, Any | None]:
+        """Admit a VisualServo follow task and bind its ownership to ``run``."""
+        with self._run_lock:
+            if not self._run_is_current(run) or self._motion_was_superseded(run):
+                raise asyncio.CancelledError
+            if (run.motion_submitted and not run.motion_success) or run.follow_ref is not None:
+                return {"accepted": False, "reason": "task_active"}, None
+            servo = self._backends.get("VisualServoModule") if self._backends else None
+            if servo is None:
+                return {"accepted": False, "reason": "visual_servo_unavailable"}, None
+            run.motion_attempted = True
+            run.motion_success = False
+            result = servo.start_follow(
+                description=description,
+                request_id=run.run_id,
+                client_id="agent",
+                require_confirmation=require_confirmation,
+            )
+            if result.get("accepted") is not True:
+                return result, None
+            run.planner = servo
+            run.follow_ref = {key: result[key] for key in ("follow_task_id", "product_session_id")}
+            run.motion_submitted = run.follow_submitted = True
+            run.persistent_task = not result["terminal"]
+            return result, servo
+
     async def _tool_follow_person(self, description: str, *, run: AgentRun) -> str:
-        run.motion_attempted, run.motion_success = True, False
-        run.follow_submitted = True
-        return await self._submit_motion(run, instruction=f"follow {description}")
+        if self._backends is None or self._backends.get("VisualServoModule") is None:
+            run.motion_attempted, run.motion_success = True, False
+            run.follow_submitted = True
+            return await self._submit_motion(run, instruction=f"follow {description}")
+        result, servo = self._start_owned_follow(run, description, require_confirmation=False)
+        if servo is None:
+            return _json.dumps(result, ensure_ascii=False)
+        status = self._motion_status(run) or result
+        while True:
+            if not self._run_is_current(run):
+                raise asyncio.CancelledError
+            if status.get("terminal") is True:
+                run.motion_success = status.get("success") is True
+                run.persistent_task = False
+                if str(status.get("state") or "").lower() == "cancelled":
+                    raise asyncio.CancelledError
+                return _json.dumps(status, ensure_ascii=False)
+            await asyncio.sleep(0.05)
+            status = self._motion_status(run) or {"terminal": True, "state": "cancelled"}
 
     async def _tool_start_follow_person(self, description: str, *, run: AgentRun) -> str:
         """Start a persistent follow task for conversation turns.
@@ -1479,30 +1527,15 @@ class AgentPlannerModule(Module, layer=4):
         The conversation turn must finish so a later control turn can stop the
         follow task. The native visual task remains owned by this Agent run.
         """
-        with self._run_lock:
-            if not self._run_is_current(run) or self._motion_was_superseded(run):
-                raise asyncio.CancelledError
-            if run.motion_submitted and not run.motion_success:
-                return _json.dumps({"accepted": False, "reason": "task_active"})
-            servo = self._backends.get("VisualServoModule") if self._backends else None
-            if servo is None:
-                return _json.dumps({"accepted": False, "reason": "visual_servo_unavailable"})
-            run.motion_attempted = True
-            run.motion_success = False
-            result = servo.start_follow(description=description, request_id=run.run_id, client_id="agent",
-                                        require_confirmation=True)
-            if result.get("accepted") is not True:
-                return _json.dumps(result, ensure_ascii=False)
-            run.planner = servo
-            run.follow_ref = {key: result[key] for key in ("follow_task_id", "product_session_id")}
-            run.motion_submitted = run.follow_submitted = True
-            run.persistent_task = not result["terminal"]
-            return _json.dumps({
-                **result,
-                "phase": self._motion_status(run).get("phase", ""),
-                "managed_by": "agent",
-                "run_id": run.run_id,
-            }, ensure_ascii=False)
+        result, servo = self._start_owned_follow(run, description, require_confirmation=True)
+        if servo is None:
+            return _json.dumps(result, ensure_ascii=False)
+        return _json.dumps({
+            **result,
+            "phase": self._motion_status(run).get("phase", ""),
+            "managed_by": "agent",
+            "run_id": run.run_id,
+        }, ensure_ascii=False)
 
     def _tool_stop_servo(self, *, run: AgentRun) -> str:
         with self._run_lock:

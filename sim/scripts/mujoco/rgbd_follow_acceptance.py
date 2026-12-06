@@ -101,6 +101,7 @@ def main():
     parser.add_argument("--with-map", action="store_true", help="Run saved-map localization follow instead of mapless odometry follow")
     parser.add_argument("--no-auto-switch-mode", action="store_true", help="Start directly in autonomy instead of standby teleop_avoid -> confirm -> autonomy")
     parser.add_argument("--lost-search-probe", action="store_true", help="Walk the person out of camera FOV to verify bounded in-place yaw search")
+    parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy", help="Select VisualServo engine: Python legacy or Rust TriLock")
     args = parser.parse_args()
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -110,6 +111,7 @@ def main():
     manifest["mapless"] = not args.with_map
     manifest["rgbd_follow_auto_switch_mode"] = not args.no_auto_switch_mode
     manifest["rgbd_follow_lost_search_enabled"] = True
+    manifest["rgbd_follow_engine"] = args.engine
     manifest["map_dir"] = str(Path.home() / "data/lingtu/maps/industrial_park_tracking")
     if args.lost_search_probe:
         # Walk rapidly left out of the front camera's FOV so VisualServo triggers in-place yaw search.

@@ -902,7 +902,7 @@ def test_switching_models_replays_output_messages_through_real_sdk_converter(tmp
 
 @pytest.mark.parametrize("permission", ["read_only", "default", "full_access"])
 def test_robot_analysis_uses_existing_permissions_and_no_motion_owner(agent, monkeypatch, permission):
-    from gateway.services.conversation_tools import workbench_tools
+    from gateway.services.agent.conversation_tools import workbench_tools
 
     tools, invoke = workbench_tools(SimpleNamespace())
     async def runner(invoke_tool, **kwargs):

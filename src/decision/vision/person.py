@@ -15,15 +15,9 @@ from runtime.msgs.numpy_compat import is_numpy_array, np
 
 logger = logging.getLogger(__name__)
 
-# OSNet Re-ID feature dimension
-_OSNET_FEAT_DIM = 512
-
 # Adaptive Re-ID thresholds based on crowd density
 _REID_THRESHOLD_SPARSE = 0.55
 _REID_THRESHOLD_DENSE = 0.70
-
-# Weight of CLIP secondary signal in appearance fusion (0.0 = OSNet only)
-_CLIP_FUSION_WEIGHT = 0.4
 
 # Motion prediction horizon (seconds)
 _MOTION_PREDICT_DT = 0.3
@@ -33,7 +27,7 @@ _MOTION_PREDICT_DT = 0.3
 class TrackedPerson:
     """Tracked target person."""
 
-    position: list[float]  # [x, y, z] EMA-smoothed, world frame
+    position: list[float] | None  # [x, y, z] EMA-smoothed, world frame
     # Last raw (unsmoothed) measurement, used for velocity finite-difference
     # so that the velocity estimator isn't doubly low-passed through the
     # position EMA.
@@ -41,17 +35,17 @@ class TrackedPerson:
     velocity: list[float] = field(default_factory=lambda: [0.0, 0.0])  # [vx, vy] m/s
     # Local arrival time is only for freshness and operator-visible status.
     last_seen: float = field(default_factory=time.time)
+    last_seen_mono: float = field(default_factory=time.monotonic)
     # Perception source time orders observations and determines velocity dt.
     observation_ts: float | None = None
     confidence: float = 1.0
     # Appearance features for Re-ID after occlusion
     appearance: np.ndarray | None = None  # CLIP image feature, shape (D,)
-    osnet_feat: np.ndarray | None = None  # OSNet 512-dim L2-normalised feature
     dino_feat: np.ndarray | None = None  # Independent image-only appearance space
     dino_reference: np.ndarray | None = None  # Original target; never adapted to later crops
     dino_verified_views: list[np.ndarray] = field(default_factory=list)
     bbox: list[int] | None = None  # Most recent [x1, y1, x2, y2]
-    obj_id: str | None = None  # Scene graph object ID (preferred for matching)
+    obj_id: str | None = None  # Current detector track ID
     identity_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -170,7 +164,6 @@ class PersonTracker:
     """Person Tracker."""
 
     LOST_TIMEOUT = 5.0
-    REID_TIMEOUT = 15.0
     EMA_ALPHA = 0.4
     APPEARANCE_ALPHA = 0.1
     MATCH_DIST_THRESHOLD = 2.0
@@ -180,10 +173,6 @@ class PersonTracker:
     # A new detector ID may continue the target without identity evidence only
     # across a detector break this short (camera motion, a few dropped frames).
     TRACK_CONTINUATION_GAP = 0.5
-    PROVISIONAL_RADIUS = 2.0  # m from the predicted loss position
-    # A provisional return must look as much like the target as its own tracked
-    # frames did; a lookalike scores above the absolute threshold but below this.
-    PROVISIONAL_SIMILARITY_DROP = 0.05
     MAX_PERSON_SPEED = 3.0  # m/s, with measurement noise allowed separately
     POSITION_NOISE = 0.2  # m
     MAX_VERIFIED_VIEWS = 8
@@ -193,33 +182,23 @@ class PersonTracker:
     IDENTITY_OTHER_RETRY_MAX = 1.2
     IDENTITY_SCORE_IMPROVEMENT = 0.08
     REFERENCE_CROP_DUPLICATE_SIMILARITY = 0.98
-    # A selected target already has an operator-confirmed appearance anchor.
-    # Strong local evidence can resume it without waiting for a remote VLM;
-    # ambiguous candidates still use the existing identity-verification gate.
-    LOCAL_REACQUIRE_MIN_SIMILARITY = 0.65
     LOCAL_REACQUIRE_MARGIN = 0.03
 
     def __init__(
         self, follow_distance: float = 1.5, lost_timeout: float = 5.0,
         dino_min_similarity: float = 0.65, dino_margin: float = 0.03,
-        provisional_min_similarity: float | None = None,
     ):
-        """``provisional_min_similarity`` enables following a strong DINO match that
-        reappears near the loss point after a long absence while the VLM verifies it;
-        ``None`` keeps every long-absence return gated on verification."""
         self.follow_distance = follow_distance
-        self._provisional_min_similarity = provisional_min_similarity
         self.lost_timeout = lost_timeout
         self._person: TrackedPerson | None = None
         self._description: str = ""  # user description e.g. "person in red"
-        self._target_selected: bool = False  # whether VLM has selected a target
+        self._target_selected: bool = False  # whether a target has been locked
         self._observation_context_valid = False
         self._context_reacquisition_pending = False
         self._observation_accepted = False
         self._observation_reason = ""
-        self._vlm_selecting: bool = False  # VLM selection in progress (re-entry guard)
         self._clip_encoder = None  # CLIP encoder (externally injected)
-        self._encoder_lock = threading.Lock()  # guards _clip_encoder injection/reads
+        self._encoder_lock = threading.Lock()  # guards _clip_encoder/_dino_encoder injection/reads
         self._lock = threading.Lock()
         self._reacquire_id: str | None = None
         self._reacquire_count = 0
@@ -228,9 +207,6 @@ class PersonTracker:
         self._reacquire_crops: list[np.ndarray] = []
         self._reacquire_crop_timestamps: list[float | None] = []
 
-        # OSNet Re-ID encoder (W3-5): primary Re-ID signal.
-        # Initialised lazily via set_osnet_encoder().
-        self._osnet_encoder = None
         self._dino_encoder = None
         self._dino_min_similarity = float(dino_min_similarity)
         self._dino_margin = float(dino_margin)
@@ -247,23 +223,14 @@ class PersonTracker:
         self._identity_retry_state: dict[str, dict] = {}
         # Track IDs seen in the same frame as the accepted target are other people.
         self._co_visible_ids: dict[str, float] = {}
-        # Provisionally followed candidate and the target state to restore if refused.
-        self._provisional: dict | None = None
-        self._provisional_refused: set[str] = set()
-        self._provisional_revoked = False
-        self._tracked_similarity: float | None = None  # EMA of accepted DINO scores
 
-        # Observability counters for Re-ID signal usage.
         self._reid_stats: dict = {
-            "osnet_match": 0,
             "clip_fallback": 0,
             "motion_dominant": 0,
             "lost": 0,
             "dino_match": 0,
             "dino_rejected": 0,
             "track_continuation": 0,
-            "provisional": 0,
-            "provisional_revoked": 0,
         }
 
     def set_dino_encoder(self, encoder) -> None:
@@ -282,17 +249,6 @@ class PersonTracker:
         with self._encoder_lock:
             self._clip_encoder = clip_encoder
 
-    def consume_provisional_revocation(self) -> bool:
-        """Report once that a provisionally followed candidate was withdrawn."""
-        with self._lock:
-            revoked, self._provisional_revoked = self._provisional_revoked, False
-            return revoked
-
-    def set_provisional_min_similarity(self, value: float | None) -> None:
-        """Enable provisional following only while a verifier can confirm it."""
-        with self._lock:
-            self._provisional_min_similarity = value
-
     @property
     def has_image_selector(self) -> bool:
         """Return whether the configured encoder can compare person crops."""
@@ -305,14 +261,21 @@ class PersonTracker:
 
     @property
     def has_dino_encoder(self) -> bool:
-        """Return whether DINO appearance matching is configured."""
+        """Return whether local/remote DINO encoding is configured."""
         with self._encoder_lock:
             return self._dino_encoder is not None
 
-    def set_osnet_encoder(self, encoder) -> None:
-        """Inject a pre-constructed OSNet Re-ID encoder."""
-        self._osnet_encoder = encoder
-        logger.info("PersonTracker: OSNet Re-ID encoder injected (backend=%s)", getattr(encoder, "backend", "unknown"))
+    def _has_precomputed_dino(self, persons: list[dict]) -> bool:
+        return any(obj.get("dino_feature") is not None for obj in persons)
+
+    def _dino_matching_active(self, persons: list[dict] | None = None) -> bool:
+        if self._person is None or self._person.dino_feat is None:
+            return False
+        with self._encoder_lock:
+            has_encoder = self._dino_encoder is not None
+        if has_encoder:
+            return True
+        return bool(persons and self._has_precomputed_dino(persons))
 
     _CLIP_SELECT_MIN_SIM = 0.2  # below this, CLIP is not confident enough to lock
 
@@ -324,17 +287,21 @@ class PersonTracker:
         prepared = [dict(obj, _appearance={}) for obj in scene_objects]
         persons = [obj for obj in prepared if obj.get("label", "").lower() in ("person", "people", "human", "pedestrian")]
         with self._encoder_lock:
-            clip, osnet, dino = self._clip_encoder, self._osnet_encoder, self._dino_encoder
+            clip, dino = self._clip_encoder, self._dino_encoder
         with self._lock:
             person = self._person
             current_id = None if person is None else person.obj_id
-            dino_active = description is None and dino is not None and person is not None and person.dino_feat is not None
+            dino_active = (
+                description is None
+                and person is not None
+                and person.dino_feat is not None
+                and (dino is not None or self._has_precomputed_dino(persons))
+            )
             eligible = self._eligible_dino_candidates(persons) if dino_active else []
             references = [] if not dino_active else [
                 person.dino_reference if person.dino_reference is not None else person.dino_feat,
                 *person.dino_verified_views,
             ]
-            pending = self._pending_identity is not None
             authorized = self._verified_identity
             rank_description = description
             if (
@@ -344,30 +311,41 @@ class PersonTracker:
             ):
                 rank_description = self._description
 
-        if frame is None or not persons:
+        if not persons:
             return prepared
 
         def encode(obj: dict, name: str, encoder) -> None:
-            if encoder is None:
+            if name == "dino":
+                try:
+                    provided = self._provided_dino_feature(obj)
+                except ValueError:
+                    obj["_appearance"]["dino"] = None
+                    return
+                if provided is not None:
+                    obj["_appearance"]["dino"] = provided
+                    return
+            if encoder is None or frame is None:
                 return
             crop = self._crop_person(frame, obj)
             if crop is None:
                 return
             obj["_appearance"][name] = None
             try:
-                feature = self._provided_dino_feature(obj) if name == "dino" else None
-                if feature is None:
-                    feature = encoder.encode_image(crop) if name == "clip" else encoder.encode(crop)
+                feature = encoder.encode_image(crop) if name == "clip" else encoder.encode(crop)
                 obj["_appearance"][name] = feature
             except Exception as exc:
                 logger.debug("Person %s preparation failed: %s", name, exc)
 
-        if dino_active and pending:
-            # Only the current track can match while a check is pending.
-            eligible = [item for item in eligible if item[1] == str(current_id or "")]
         if dino_active:
             encode_batch = getattr(dino, "encode_batch", None)
-            if authorized is None and len(eligible) > 1 and all(item[1] != str(current_id or "") for item in eligible) and callable(encode_batch):
+            if (
+                frame is not None
+                and dino is not None
+                and authorized is None
+                and len(eligible) > 1
+                and all(item[1] != str(current_id or "") for item in eligible)
+                and callable(encode_batch)
+            ):
                 batch = []
                 for obj, *_ in eligible:
                     try:
@@ -375,9 +353,12 @@ class PersonTracker:
                     except ValueError:
                         obj["_appearance"]["dino"] = None
                         continue
-                    if provided is None:
-                        batch.append((obj, self._crop_person(frame, obj)))
-                batch = [(obj, crop) for obj, crop in batch if crop is not None]
+                    if provided is not None:
+                        obj["_appearance"]["dino"] = provided
+                        continue
+                    crop = self._crop_person(frame, obj)
+                    if crop is not None:
+                        batch.append((obj, crop))
                 if batch:
                     try:
                         features = encode_batch([crop for _, crop in batch])
@@ -403,9 +384,10 @@ class PersonTracker:
                     break
                 if authorized is not None and candidate_id == str(authorized["object"].get("id")):
                     verified_ts = self._get_observation_ts(authorized["object"])
-                    reachable = timestamp is None or verified_ts is None or (
+                    verified_pos = self._optional_pos(authorized["object"])
+                    reachable = timestamp is None or verified_ts is None or position is None or verified_pos is None or (
                         timestamp > verified_ts
-                        and self._horizontal_distance(position, self._get_pos(authorized["object"]))
+                        and self._horizontal_distance(position, verified_pos)
                         <= self.MAX_PERSON_SPEED * (timestamp - verified_ts) + self.POSITION_NOISE
                     )
                     if reachable and max(
@@ -417,10 +399,9 @@ class PersonTracker:
             candidates = persons if description is not None or not exact else exact
             for obj in candidates:
                 encode(obj, "clip", clip)
-                encode(obj, "osnet", osnet)
                 encode(obj, "dino", dino)
 
-        if rank_description is not None:
+        if rank_description is not None and frame is not None:
             for obj in persons if description is not None else [obj for obj, *_ in eligible]:
                 if "clip" not in obj["_appearance"]:
                     encode(obj, "clip", clip)
@@ -662,18 +643,17 @@ class PersonTracker:
 
     def lock_target(self, obj: dict, crop: np.ndarray | None = None) -> None:
         """Lock a target selected by a trusted caller."""
-        pos = obj.get("position", [0, 0, 0])
-        if isinstance(pos, dict):
-            pos = [pos.get("x", 0), pos.get("y", 0), pos.get("z", 0)]
+        pos = self._optional_pos(obj)
 
         appearance = None
-        osnet_feat = None
         dino_feat = self._provided_dino_feature(obj)
+
+        with self._encoder_lock:
+            clip_encoder = self._clip_encoder
+            dino_encoder = self._dino_encoder
 
         if crop is not None:
             # Extract CLIP feature for secondary Re-ID signal
-            with self._encoder_lock:
-                clip_encoder = self._clip_encoder
             if clip_encoder is not None:
                 try:
                     feat = self._appearance_feature(obj, "clip", crop, clip_encoder)
@@ -683,24 +663,20 @@ class PersonTracker:
                 except Exception:
                     pass
 
-            # Extract OSNet feature as primary Re-ID signal
-            if self._osnet_encoder is not None:
-                try:
-                    osnet_feat = self._appearance_feature(obj, "osnet", crop, self._osnet_encoder)
-                except Exception as exc:
-                    logger.debug("OSNet encode on lock_target failed: %s", exc)
-            if self._dino_encoder is not None and dino_feat is None:
-                dino_feat = self._appearance_feature(obj, "dino", crop, self._dino_encoder)
+            if dino_encoder is not None and dino_feat is None:
+                dino_feat = self._appearance_feature(obj, "dino", crop, dino_encoder)
 
+        now_wall = time.time()
+        now_mono = time.monotonic()
         with self._lock:
             self._person = TrackedPerson(
-                position=list(pos[:3]),
-                last_raw_pos=list(pos[:3]),
-                last_seen=time.time(),
+                position=None if pos is None else list(pos[:3]),
+                last_raw_pos=None if pos is None else list(pos[:3]),
+                last_seen=now_wall,
+                last_seen_mono=now_mono,
                 observation_ts=self._get_observation_ts(obj),
                 confidence=obj.get("confidence", 1.0),
                 appearance=appearance,
-                osnet_feat=osnet_feat,
                 dino_feat=dino_feat,
                 dino_reference=None if dino_feat is None else dino_feat.copy(),
                 bbox=obj.get("bbox"),
@@ -719,9 +695,6 @@ class PersonTracker:
             self._identity_retry_until.clear()
             self._identity_retry_state.clear()
             self._co_visible_ids.clear()
-            self._provisional = None
-            self._provisional_refused.clear()
-            self._tracked_similarity = None
             self._reset_reacquire()
             self._frame_dino.clear()
             self._dino_event = "locked" if dino_feat is not None else "disabled"
@@ -741,9 +714,7 @@ class PersonTracker:
         if not persons:
             with self._lock:
                 self._reset_reacquire()
-                if self._provisional is None:
-                    # A provisional target keeps its in-flight check through a dropout.
-                    self._pending_identity = None
+                self._pending_identity = None
                 self._verified_identity = None
                 self._identity_retry_until = {
                     key: value for key, value in self._identity_retry_until.items()
@@ -754,7 +725,7 @@ class PersonTracker:
                     if self._person is not None and key == str(self._person.obj_id or "")
                 }
                 self._dino_similarity = None
-                if self._dino_encoder is not None:
+                if self._dino_matching_active() or self._dino_encoder is not None:
                     self._dino_event = "target_absent"
             return False
 
@@ -772,7 +743,6 @@ class PersonTracker:
             }
             if (
                 self._pending_identity is not None
-                and self._provisional is None
                 and str(self._pending_identity["object"].get("id")) not in visible_ids
             ):
                 self._pending_identity = None
@@ -780,32 +750,15 @@ class PersonTracker:
             if self._verified_identity is not None and str(self._verified_identity["object"].get("id")) not in visible_ids:
                 self._verified_identity = None
             if self._person is None:
-                best = max(persons, key=lambda p: p.get("confidence", 0))
-                self._init_person(best)
-                if self._dino_encoder is not None and rgb_frame is not None:
-                    self._person.dino_feat = self._dino_feature(rgb_frame, best)
-                    feature = self._person.dino_feat
-                    self._person.dino_reference = None if feature is None else feature.copy()
-                    self._reference_crop = self._crop_person(rgb_frame, best)
-                self._observation_accepted = True
-                return True
+                self._observation_accepted = False
+                self._observation_reason = "no_locked_target"
+                return False
 
             matched = self._match_person(persons, rgb_frame)
             if matched is not None:
                 self._observation_accepted = self._update_tracked(matched, rgb_frame)
                 if self._observation_accepted:
                     self._remember_co_visible(persons, matched)
-                return self._observation_accepted
-
-            if not self._target_selected and not self.has_identity_reference:
-                nearest = min(
-                    persons,
-                    key=lambda p: math.hypot(
-                        self._get_pos(p)[0] - self._person.position[0],
-                        self._get_pos(p)[1] - self._person.position[1],
-                    ),
-                )
-                self._observation_accepted = self._update_tracked(nearest, rgb_frame)
                 return self._observation_accepted
 
         return False
@@ -820,14 +773,14 @@ class PersonTracker:
         t = (n_candidates - 2) / 3.0
         return _REID_THRESHOLD_SPARSE + t * (_REID_THRESHOLD_DENSE - _REID_THRESHOLD_SPARSE)
 
-    def _predict_position(self, dt: float = _MOTION_PREDICT_DT) -> list[float]:
+    def _predict_position(self, dt: float = _MOTION_PREDICT_DT) -> list[float] | None:
         """Linear motion prediction: project current position forward by dt seconds.
 
         Uses the EMA-smoothed velocity stored in _person.velocity.
-        Returns the predicted [x, y, z] position.
+        Returns the predicted [x, y, z] position, or None without 3D state.
         """
-        if self._person is None:
-            return [0.0, 0.0, 0.0]
+        if self._person is None or self._person.position is None:
+            return None
         px = self._person.position[0] + self._person.velocity[0] * dt
         py = self._person.position[1] + self._person.velocity[1] * dt
         pz = self._person.position[2] if len(self._person.position) > 2 else 0.0
@@ -839,7 +792,7 @@ class PersonTracker:
             return None
 
         n_candidates = len(persons)
-        if self._dino_encoder is not None and self._person.dino_feat is not None:
+        if self._dino_matching_active(persons):
             return self._match_dino(persons, rgb_frame)
 
         # Strategy 1: obj_id exact match
@@ -852,29 +805,34 @@ class PersonTracker:
         # Strategy 2: motion match. A changed tracker ID is only a candidate;
         # _motion_reacquire decides whether the gap allows it to take over.
         motion_candidates: list[tuple[float, dict]] = []
-        for p in persons:
-            if str(p.get("id") or "") in self._co_visible_ids:
-                continue
-            timestamp = self._get_observation_ts(p)
-            previous_timestamp = self._person.observation_ts
-            if timestamp is not None and previous_timestamp is not None:
-                if timestamp <= previous_timestamp:
+        if self._person.position is not None:
+            for p in persons:
+                if str(p.get("id") or "") in self._co_visible_ids:
                     continue
-                gap = max(0.0, timestamp - previous_timestamp)
-            else:
-                gap = 0.0
-            predicted_pos = self._predict_position(min(gap, _MOTION_PREDICT_DT))
-            pos = self._get_pos(p)
-            dist = math.hypot(
-                pos[0] - predicted_pos[0],
-                pos[1] - predicted_pos[1],
-            )
-            radius = self.MATCH_DIST_THRESHOLD + self.MAX_PERSON_SPEED * max(
-                0.0, gap - _MOTION_PREDICT_DT
-            )
-            if dist < radius:
-                motion_candidates.append((dist, p))
-        motion_candidates.sort(key=lambda item: item[0])
+                pos = self._optional_pos(p)
+                if pos is None:
+                    continue
+                timestamp = self._get_observation_ts(p)
+                previous_timestamp = self._person.observation_ts
+                if timestamp is not None and previous_timestamp is not None:
+                    if timestamp <= previous_timestamp:
+                        continue
+                    gap = max(0.0, timestamp - previous_timestamp)
+                else:
+                    gap = 0.0
+                predicted_pos = self._predict_position(min(gap, _MOTION_PREDICT_DT))
+                if predicted_pos is None:
+                    continue
+                dist = math.hypot(
+                    pos[0] - predicted_pos[0],
+                    pos[1] - predicted_pos[1],
+                )
+                radius = self.MATCH_DIST_THRESHOLD + self.MAX_PERSON_SPEED * max(
+                    0.0, gap - _MOTION_PREDICT_DT
+                )
+                if dist < radius:
+                    motion_candidates.append((dist, p))
+            motion_candidates.sort(key=lambda item: item[0])
 
         if not self._person.obj_id and motion_candidates:
             # Without a detector identity, the nearest track is safe only
@@ -895,7 +853,7 @@ class PersonTracker:
             self._reset_reacquire()
             return anonymous_candidates[0]
 
-        # Strategy 3: appearance Re-ID across new tracker IDs.
+        # Strategy 3: appearance Re-ID across new tracker IDs (CLIP only).
         if rgb_frame is None:
             return self._motion_reacquire(motion_candidates)
 
@@ -904,62 +862,34 @@ class PersonTracker:
         best_reid_p = None
         best_reid_score = reid_threshold  # must exceed threshold to match
 
-        # Capture encoder reference once for thread-safe use within the loop.
         with self._encoder_lock:
             clip_encoder = self._clip_encoder
 
-        for p in persons:
-            if str(p.get("id") or "") in self._co_visible_ids:
-                continue
-            crop = self._crop_person(rgb_frame, p)
-            if crop is None:
-                continue
-
-            score = 0.0
-            osnet_sim: float | None = None
-            clip_sim: float | None = None
-
-            # OSNet primary signal
-            if self._osnet_encoder is not None and self._person.osnet_feat is not None:
-                try:
-                    osnet_feat = self._appearance_feature(p, "osnet", crop, self._osnet_encoder)
-                    if osnet_feat is not None:
-                        osnet_sim = float(np.dot(self._person.osnet_feat, osnet_feat))
-                        score = osnet_sim
-                except Exception as exc:
-                    logger.debug("OSNet encode failed: %s", exc)
-
-            if clip_encoder is not None and self._person.appearance is not None:
+        if clip_encoder is not None and self._person.appearance is not None:
+            for p in persons:
+                if str(p.get("id") or "") in self._co_visible_ids:
+                    continue
+                crop = self._crop_person(rgb_frame, p)
+                if crop is None:
+                    continue
                 try:
                     clip_feat = self._appearance_feature(p, "clip", crop, clip_encoder)
-                    if clip_feat is not None and clip_feat.size > 0:
-                        norm = np.linalg.norm(clip_feat)
-                        if norm > 0:
-                            clip_feat = clip_feat / norm
-                        clip_sim = float(np.dot(self._person.appearance, clip_feat))
-                        if osnet_sim is not None:
-                            # Fuse: OSNet (60%) + CLIP (40%)
-                            score = (1.0 - _CLIP_FUSION_WEIGHT) * osnet_sim + _CLIP_FUSION_WEIGHT * clip_sim
-                        else:
-                            # CLIP only (OSNet unavailable)
-                            score = clip_sim
+                    if clip_feat is None or clip_feat.size == 0:
+                        continue
+                    norm = np.linalg.norm(clip_feat)
+                    if norm > 0:
+                        clip_feat = clip_feat / norm
+                    score = float(np.dot(self._person.appearance, clip_feat))
                 except Exception:
-                    pass
-
-            if score > best_reid_score:
-                best_reid_score = score
-                best_reid_p = p
+                    continue
+                if score > best_reid_score:
+                    best_reid_score = score
+                    best_reid_p = p
 
         if best_reid_p is not None:
             if not self._confirm_reacquire(best_reid_p):
                 return None
-            # Attribute the winning signal type to stats
-            if self._osnet_encoder is not None and self._person.osnet_feat is not None:
-                self._reid_stats["osnet_match"] += 1
-            elif clip_encoder is not None:
-                self._reid_stats["clip_fallback"] += 1
-            else:
-                self._reid_stats["motion_dominant"] += 1
+            self._reid_stats["clip_fallback"] += 1
             logger.info(
                 "PersonTracker: Re-ID matched (score=%.3f, threshold=%.2f, candidates=%d)",
                 best_reid_score,
@@ -970,7 +900,7 @@ class PersonTracker:
 
         return self._motion_reacquire(motion_candidates)
 
-    def _dino_feature(self, frame: np.ndarray, obj: dict) -> np.ndarray | None:
+    def _dino_feature(self, frame: np.ndarray | None, obj: dict) -> np.ndarray | None:
         bbox = obj.get("bbox", [])
         if isinstance(bbox, dict):
             bbox = [bbox.get(name, 0) for name in ("x1", "y1", "x2", "y2")]
@@ -982,6 +912,8 @@ class PersonTracker:
                 if prepared is not None:
                     feature = np.asarray(prepared, dtype=np.float32)
             if feature is None:
+                if frame is None or self._dino_encoder is None:
+                    return None
                 crop = self._crop_person(frame, obj)
                 if crop is None:
                     return None
@@ -1044,9 +976,11 @@ class PersonTracker:
             gap = 0.0 if timestamp is None or previous is None else max(0.0, timestamp - previous)
             predicted = self._predict_position(min(gap, _MOTION_PREDICT_DT))
             radius = self.MATCH_DIST_THRESHOLD + self.MAX_PERSON_SPEED * max(0.0, gap - _MOTION_PREDICT_DT)
-            position = self._get_pos(candidate)
+            position = self._optional_pos(candidate)
             if (
                 self._observation_context_valid
+                and predicted is not None
+                and position is not None
                 and math.hypot(position[0] - predicted[0], position[1] - predicted[1]) >= radius
             ):
                 continue
@@ -1057,7 +991,10 @@ class PersonTracker:
     def _match_dino(self, persons: list[dict], frame: np.ndarray | None) -> dict | None:
         """Keep the original identity and expand reachability with elapsed source time."""
         self._dino_similarity = None
-        if frame is None:
+        has_precomputed = self._has_precomputed_dino(persons) or any(
+            person.get("_appearance", {}).get("dino") is not None for person in persons
+        )
+        if frame is None and not has_precomputed:
             self._pending_identity = None
             self._verified_identity = None
             self._reset_reacquire()
@@ -1077,15 +1014,12 @@ class PersonTracker:
             and current_id not in {str(person.get("id") or "") for person in persons}
             and current_id not in self._identity_retry_until
         )
-        if awaiting:
-            # A pending check concerns a different track. The original track
-            # returning within the short gap still matches below and cancels it.
-            eligible = [entry for entry in eligible if entry[1] == current_id]
 
         authorized = self._verified_identity
         encode_batch = getattr(self._dino_encoder, "encode_batch", None)
         if (
-            authorized is None
+            frame is not None
+            and authorized is None
             and len(eligible) > 1
             and all(candidate_id != current_id for _, candidate_id, *_ in eligible)
             and callable(encode_batch)
@@ -1149,11 +1083,16 @@ class PersonTracker:
                     continue
                 if authorized is not None and str(authorized["object"].get("id")) == candidate_id:
                     verified_ts = self._get_observation_ts(authorized["object"])
+                    verified_pos = self._optional_pos(authorized["object"])
                     if timestamp is not None and verified_ts is not None:
                         dt = timestamp - verified_ts
                         if dt <= 0:
                             continue
-                        if self._horizontal_distance(position, self._get_pos(authorized["object"])) > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE:
+                        if (
+                            position is not None
+                            and verified_pos is not None
+                            and self._horizontal_distance(position, verified_pos) > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE
+                        ):
                             self._verified_identity = None
                             self._reset_reacquire()
                             continue
@@ -1167,15 +1106,10 @@ class PersonTracker:
                     and retry_until is None
                     and score >= self._dino_min_similarity
                 ):
-                    if self._provisional is None:
-                        self._pending_identity = None
+                    self._pending_identity = None
                     self._reset_reacquire()
                     self._dino_similarity = score
-                    if self._provisional is None:
-                        self._tracked_similarity = score if self._tracked_similarity is None else (
-                            0.8 * self._tracked_similarity + 0.2 * score
-                        )
-                    self._dino_event = "provisional" if self._provisional is not None else "matched"
+                    self._dino_event = "matched"
                     self._reid_stats["dino_match"] += 1
                     return candidate
                 if (
@@ -1183,13 +1117,11 @@ class PersonTracker:
                     and retry_until is None
                     and gap <= self.TRACK_CONTINUATION_GAP
                     and score >= self._dino_min_similarity
+                    and position is not None
                     and self._near_predicted(position, gap)
                 ):
                     continuations.append((score, candidate))
                 candidates.append((score, candidate))
-        if awaiting:
-            self._dino_event = "awaiting_identity_verification"
-            return None
         if len(continuations) == 1:
             # Longer absences still require identity verification.
             score, candidate = continuations[0]
@@ -1202,7 +1134,10 @@ class PersonTracker:
         if not candidates:
             self._reset_reacquire()
             if self._dino_event != "encode_failed":
-                self._dino_event = "verification_backoff" if cooling_down else "no_candidate"
+                self._dino_event = (
+                    "awaiting_identity_verification" if awaiting
+                    else ("verification_backoff" if cooling_down else "no_candidate")
+                )
             return None
         score, best = candidates[0]
         self._dino_similarity = score
@@ -1210,7 +1145,7 @@ class PersonTracker:
         timestamps = [self._get_observation_ts(candidate) for _, candidate in candidates]
         long_absence = previous is not None and any(value is not None and value - previous > self.REACQUIRE_GAP for value in timestamps)
         text_ranked = False
-        if len(candidates) > 1 and long_absence and self._description and self.has_image_selector:
+        if frame is not None and len(candidates) > 1 and long_absence and self._description and self.has_image_selector:
             crops = [self._crop_person(frame, candidate) for _, candidate in candidates]
             if all(crop is not None for crop in crops):
                 text_scores = (
@@ -1227,22 +1162,33 @@ class PersonTracker:
             self._reid_stats["dino_rejected"] += 1
             self._dino_event = "ambiguous"
             return None
-        crop = self._crop_person(frame, best)
+
+        best_id = str(best.get("id") or "")
+        pending = self._pending_identity
+        if pending is not None:
+            pending_id = str(pending["object"].get("id") or "")
+            if best_id == pending_id or score < float(pending.get("score", 0.0)) + self._dino_margin:
+                self._dino_event = "awaiting_identity_verification"
+                return None
+
+        second_score = candidates[1][0] if len(candidates) > 1 else -1.0
+        local_match = (
+            not self._context_reacquisition_pending
+            and not text_ranked
+            and best_id not in self._identity_retry_until
+            and score >= self._dino_min_similarity
+            and (len(candidates) == 1 or score - second_score >= max(self._dino_margin, self.LOCAL_REACQUIRE_MARGIN))
+        )
+        crop = None if frame is None else self._crop_person(frame, best)
         feature = self._dino_feature(frame, best)
-        if crop is None or feature is None or self._reference_crop is None:
+        if feature is None or (not local_match and (frame is None or crop is None or self._reference_crop is None)):
             self._dino_event = "missing_image"
             return None
         if not self._confirm_reacquire(best, force=True, crop=crop, feature=feature):
             self._dino_event = "confirming"
             return None
-        second_score = candidates[1][0] if len(candidates) > 1 else -1.0
-        local_match = (
-            not self._context_reacquisition_pending
-            and not text_ranked
-            and score >= self.LOCAL_REACQUIRE_MIN_SIMILARITY
-            and (len(candidates) == 1 or score - second_score >= max(self._dino_margin, self.LOCAL_REACQUIRE_MARGIN))
-        )
         if local_match:
+            self._pending_identity = None
             self._reset_reacquire()
             self._dino_similarity = score
             self._dino_event = "matched_local"
@@ -1261,31 +1207,6 @@ class PersonTracker:
             "score": score,
         }
         self._reset_reacquire()
-        best_id = str(best.get("id") or "")
-        predicted = self._predict_position(_MOTION_PREDICT_DT)
-        position = self._get_pos(best)
-        if (
-            self._provisional_min_similarity is not None
-            and score >= max(self._provisional_min_similarity, self._dino_min_similarity)
-            and self._tracked_similarity is not None
-            and score >= self._tracked_similarity - self.PROVISIONAL_SIMILARITY_DROP
-            and best_id not in self._provisional_refused
-            and self._observation_context_valid
-            and math.hypot(position[0] - predicted[0], position[1] - predicted[1]) <= self.PROVISIONAL_RADIUS
-        ):
-            person = self._person
-            self._provisional = {
-                "id": best_id,
-                "restore": {
-                    "position": list(person.position), "last_raw_pos": person.last_raw_pos,
-                    "velocity": list(person.velocity), "last_seen": person.last_seen,
-                    "observation_ts": person.observation_ts, "confidence": person.confidence,
-                    "bbox": person.bbox, "obj_id": person.obj_id,
-                },
-            }
-            self._dino_event = "provisional"
-            self._reid_stats["provisional"] += 1
-            return best
         self._dino_event = "awaiting_identity_verification"
         return None
 
@@ -1320,13 +1241,11 @@ class PersonTracker:
             self._reset_reacquire()
             if verdict == "MATCH":
                 self._pending_identity = None
-                self._provisional = None
                 self._identity_retry_until.pop(str(candidate_id), None)
                 self._identity_retry_state.pop(str(candidate_id), None)
                 self._verified_identity = pending
                 self._dino_event = "identity_verified"
                 return True
-            self._revoke_provisional()
             self._pending_identity = None
             if source_ts is not None:
                 previous = self._identity_retry_state.get(str(candidate_id), {})
@@ -1344,20 +1263,6 @@ class PersonTracker:
             self._dino_event = "identity_rejected" if verdict == "OTHER" else "identity_unknown"
             return False
 
-    def _revoke_provisional(self) -> None:
-        """Undo a provisional takeover; the caller's lost-target handling then stops motion."""
-        if self._provisional is None:
-            return
-        for name, value in self._provisional["restore"].items():
-            setattr(self._person, name, value)
-        self._provisional_refused.add(self._provisional["id"])
-        self._provisional = None
-        self._provisional_revoked = True
-        self._observation_accepted = False
-        self._observation_reason = "provisional_identity_revoked"
-        self._dino_event = "provisional_revoked"
-        self._reid_stats["provisional_revoked"] += 1
-
     def _motion_reacquire(self, candidates: list[tuple[float, dict]]) -> dict | None:
         """Without identity evidence, motion may only continue a recent, unambiguous ID break."""
         if len(candidates) != 1:
@@ -1369,7 +1274,8 @@ class PersonTracker:
             timestamp = self._get_observation_ts(candidate)
             previous = self._person.observation_ts
             gap = 0.0 if timestamp is None or previous is None else max(0.0, timestamp - previous)
-            near = self._near_predicted(self._get_pos(candidate), gap)
+            pos = self._optional_pos(candidate)
+            near = pos is not None and self._near_predicted(pos, gap)
             if near and gap <= self.TRACK_CONTINUATION_GAP:
                 self._reset_reacquire()
                 self._reid_stats["track_continuation"] += 1
@@ -1388,9 +1294,11 @@ class PersonTracker:
 
     def _near_predicted(self, position: list[float], gap: float) -> bool:
         """Whether a position is reachable from the target's predicted position after ``gap`` s."""
-        if not self._observation_context_valid:
+        if not self._observation_context_valid or self._person is None or self._person.position is None:
             return False
         predicted = self._predict_position(min(gap, _MOTION_PREDICT_DT))
+        if predicted is None:
+            return False
         distance = math.hypot(position[0] - predicted[0], position[1] - predicted[1])
         return distance <= self.POSITION_NOISE + self.MAX_PERSON_SPEED * gap
 
@@ -1424,13 +1332,19 @@ class PersonTracker:
         if not candidate_id:
             self._reset_reacquire()
             return False
+        pos = self._optional_pos(candidate)
         if candidate_id == self._reacquire_id:
             timestamp = self._get_observation_ts(candidate)
             if timestamp is not None and self._reacquire_ts is not None and timestamp <= self._reacquire_ts:
                 return False
-            if timestamp is not None and self._reacquire_ts is not None and self._reacquire_pos is not None:
+            if (
+                timestamp is not None
+                and self._reacquire_ts is not None
+                and self._reacquire_pos is not None
+                and pos is not None
+            ):
                 dt = timestamp - self._reacquire_ts
-                if self._horizontal_distance(self._get_pos(candidate), self._reacquire_pos) > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE:
+                if self._horizontal_distance(pos, self._reacquire_pos) > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE:
                     self._reset_reacquire()
                     return False
             self._reacquire_count += 1
@@ -1439,7 +1353,7 @@ class PersonTracker:
             self._reacquire_id = candidate_id
             self._reacquire_count = 1
         self._reacquire_ts = self._get_observation_ts(candidate)
-        self._reacquire_pos = self._get_pos(candidate)
+        self._reacquire_pos = pos
         if crop is not None and feature is not None:
             self._reacquire_crops.append(crop.copy())
             self._reacquire_crop_timestamps.append(self._reacquire_ts)
@@ -1510,8 +1424,9 @@ class PersonTracker:
 
     def _update_tracked(self, obj: dict, rgb_frame: np.ndarray | None) -> bool:
         """Update position, velocity, and appearance features for the matched target."""
-        new_pos = self._get_pos(obj)
+        new_pos = self._optional_pos(obj)
         now = time.time()
+        now_mono = time.monotonic()
         observation_ts = self._get_observation_ts(obj)
         previous_observation_ts = self._person.observation_ts
 
@@ -1521,33 +1436,40 @@ class PersonTracker:
             self._observation_reason = "stale_observation"
             return False
 
-        old_smoothed = self._person.position
-        old_raw = self._person.last_raw_pos or old_smoothed
-        after_gap = False
+        if new_pos is not None:
+            old_smoothed = self._person.position
+            old_raw = self._person.last_raw_pos or old_smoothed
+            after_gap = False
 
-        if observation_ts is not None and previous_observation_ts is not None:
-            dt = observation_ts - previous_observation_ts
-            displacement = self._horizontal_distance(new_pos, old_raw)
-            if displacement > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE:
-                self._observation_reason = "position_rejected"
-                if self._dino_encoder is not None:
-                    self._dino_event = "position_rejected"
-                return False
-            after_gap = dt > self.REACQUIRE_GAP
-            self._person.velocity = [0.0, 0.0] if after_gap else [
-                (new_pos[0] - old_raw[0]) / dt * 0.3 + self._person.velocity[0] * 0.7,
-                (new_pos[1] - old_raw[1]) / dt * 0.3 + self._person.velocity[1] * 0.7,
-            ]
+            if old_smoothed is not None:
+                if observation_ts is not None and previous_observation_ts is not None and old_raw is not None:
+                    dt = observation_ts - previous_observation_ts
+                    displacement = self._horizontal_distance(new_pos, old_raw)
+                    if displacement > self.MAX_PERSON_SPEED * dt + self.POSITION_NOISE:
+                        self._observation_reason = "position_rejected"
+                        if self._dino_matching_active([obj]) or self._dino_encoder is not None:
+                            self._dino_event = "position_rejected"
+                        return False
+                    after_gap = dt > self.REACQUIRE_GAP
+                    self._person.velocity = [0.0, 0.0] if after_gap else [
+                        (new_pos[0] - old_raw[0]) / dt * 0.3 + self._person.velocity[0] * 0.7,
+                        (new_pos[1] - old_raw[1]) / dt * 0.3 + self._person.velocity[1] * 0.7,
+                    ]
 
-        # A new observation context has no previous spatial estimate to smooth.
-        a = 1.0 if after_gap or not self._observation_context_valid else self.EMA_ALPHA
-        self._person.position = [
-            a * new_pos[0] + (1 - a) * old_smoothed[0],
-            a * new_pos[1] + (1 - a) * old_smoothed[1],
-            a * new_pos[2] + (1 - a) * old_smoothed[2],
-        ]
-        self._person.last_raw_pos = list(new_pos[:3])
+                # A new observation context has no previous spatial estimate to smooth.
+                a = 1.0 if after_gap or not self._observation_context_valid else self.EMA_ALPHA
+                self._person.position = [
+                    a * new_pos[0] + (1 - a) * old_smoothed[0],
+                    a * new_pos[1] + (1 - a) * old_smoothed[1],
+                    a * new_pos[2] + (1 - a) * old_smoothed[2],
+                ]
+            else:
+                self._person.position = list(new_pos[:3])
+                self._person.velocity = [0.0, 0.0]
+            self._person.last_raw_pos = list(new_pos[:3])
+
         self._person.last_seen = now
+        self._person.last_seen_mono = now_mono
         self._person.observation_ts = observation_ts
         self._person.confidence = obj.get("confidence", 1.0)
         candidate_id = str(obj.get("id") or "").strip()
@@ -1561,56 +1483,44 @@ class PersonTracker:
             self._person.dino_verified_views = self._person.dino_verified_views[-self.MAX_VERIFIED_VIEWS:]
             self._person.dino_feat = verified["feature"].copy()
 
-        if rgb_frame is not None:
-            crop = self._crop_person(rgb_frame, obj)
-            if crop is not None:
-                if verified_commit:
-                    fresh_feature = self._dino_feature(rgb_frame, obj)
-                    if fresh_feature is not None:
-                        self._retain_reference_crop(crop, fresh_feature, observation_ts)
-                dino_active = self._dino_encoder is not None and self._person.dino_feat is not None
-                if not dino_active:
-                    # Maintain fallback appearance only while it owns association.
-                    with self._encoder_lock:
-                        clip_encoder = self._clip_encoder
-                    if clip_encoder is not None:
-                        try:
-                            feat = self._appearance_feature(obj, "clip", crop, clip_encoder)
-                            if feat is not None and feat.size > 0:
-                                norm = np.linalg.norm(feat)
-                                if norm > 0:
-                                    feat = feat / norm
-                                if self._person.appearance is not None:
-                                    aa = self.APPEARANCE_ALPHA
-                                    self._person.appearance = aa * feat + (1 - aa) * self._person.appearance
-                                else:
-                                    self._person.appearance = feat
-                        except Exception:
-                            pass
-
-                    if self._osnet_encoder is not None:
-                        try:
-                            osnet_feat = self._appearance_feature(obj, "osnet", crop, self._osnet_encoder)
-                            if osnet_feat is None:
-                                raise ValueError("OSNet appearance unavailable")
-                            if self._person.osnet_feat is not None:
+        dino_active = self._dino_matching_active([obj])
+        crop = None if rgb_frame is None else self._crop_person(rgb_frame, obj)
+        if crop is not None:
+            if verified_commit:
+                fresh_feature = self._dino_feature(rgb_frame, obj)
+                if fresh_feature is not None:
+                    self._retain_reference_crop(crop, fresh_feature, observation_ts)
+            if not dino_active:
+                # Maintain fallback appearance only while it owns association.
+                with self._encoder_lock:
+                    clip_encoder = self._clip_encoder
+                if clip_encoder is not None:
+                    try:
+                        feat = self._appearance_feature(obj, "clip", crop, clip_encoder)
+                        if feat is not None and feat.size > 0:
+                            norm = np.linalg.norm(feat)
+                            if norm > 0:
+                                feat = feat / norm
+                            if self._person.appearance is not None:
                                 aa = self.APPEARANCE_ALPHA
-                                updated = aa * osnet_feat + (1 - aa) * self._person.osnet_feat
-                                norm = np.linalg.norm(updated)
-                                self._person.osnet_feat = updated / norm if norm > 1e-9 else updated
+                                updated = aa * feat + (1 - aa) * self._person.appearance
+                                u_norm = float(np.linalg.norm(updated))
+                                self._person.appearance = updated / u_norm if u_norm > 1e-9 else updated
                             else:
-                                self._person.osnet_feat = osnet_feat
-                        except Exception as exc:
-                            logger.debug("OSNet update_tracked encode failed: %s", exc)
+                                self._person.appearance = feat
+                    except Exception:
+                        pass
 
-                if self._dino_encoder is not None and self._provisional is None:
-                    feature = self._dino_feature(rgb_frame, obj)
-                    if feature is not None:
-                        previous = self._person.dino_feat
-                        updated = feature if previous is None else (
-                            self.APPEARANCE_ALPHA * feature + (1 - self.APPEARANCE_ALPHA) * previous
-                        )
-                        self._person.dino_feat = updated / np.linalg.norm(updated)
+        if self._dino_encoder is not None or obj.get("dino_feature") is not None or obj.get("_appearance", {}).get("dino") is not None:
+            feature = self._dino_feature(rgb_frame, obj)
+            if feature is not None:
+                previous = self._person.dino_feat
+                updated = feature if previous is None else (
+                    self.APPEARANCE_ALPHA * feature + (1 - self.APPEARANCE_ALPHA) * previous
+                )
+                u_norm = float(np.linalg.norm(updated))
+                if u_norm > 1e-9:
+                    self._person.dino_feat = updated / u_norm
 
         if verified_commit:
             self._verified_identity = None
@@ -1621,11 +1531,12 @@ class PersonTracker:
 
     def _init_person(self, obj: dict) -> None:
         """Init person."""
-        pos = self._get_pos(obj)
+        pos = self._optional_pos(obj)
         self._person = TrackedPerson(
-            position=list(pos[:3]),
-            last_raw_pos=list(pos[:3]),
+            position=None if pos is None else list(pos[:3]),
+            last_raw_pos=None if pos is None else list(pos[:3]),
             last_seen=time.time(),
+            last_seen_mono=time.monotonic(),
             observation_ts=self._get_observation_ts(obj),
             confidence=obj.get("confidence", 1.0),
             obj_id=obj.get("id"),
@@ -1634,9 +1545,26 @@ class PersonTracker:
         self._observation_context_valid = True
 
     @staticmethod
+    def _optional_pos(obj: dict) -> list[float] | None:
+        """Extract [x, y, z] if present and finite; return None for 2D-only detections."""
+        pos = obj.get("position")
+        if pos is None:
+            return None
+        if isinstance(pos, dict):
+            values = [float(pos.get("x", 0.0)), float(pos.get("y", 0.0)), float(pos.get("z", 0.0))]
+        else:
+            seq = list(pos)
+            if len(seq) < 2:
+                return None
+            values = [float(seq[0]), float(seq[1]), float(seq[2]) if len(seq) >= 3 else 0.0]
+        return values if all(math.isfinite(value) for value in values) else None
+
+    @staticmethod
     def _get_pos(obj: dict) -> list[float]:
         """Get pos."""
         pos = obj.get("position", [0, 0, 0])
+        if pos is None:
+            return [0.0, 0.0, 0.0]
         if isinstance(pos, dict):
             return [pos.get("x", 0), pos.get("y", 0), pos.get("z", 0)]
         return list(pos[:3]) if len(pos) >= 3 else list(pos) + [0.0] * (3 - len(pos))
@@ -1680,6 +1608,7 @@ class PersonTracker:
         with self._lock:
             if (
                 self._person is None
+                or self._person.position is None
                 or not self._observation_context_valid
                 or self.is_lost()
             ):
@@ -1703,19 +1632,13 @@ class PersonTracker:
     def is_lost(self) -> bool:
         if self._person is None:
             return True
-        return (time.time() - self._person.last_seen) > self.lost_timeout
-
-    def needs_vlm_reselect(self) -> bool:
-        """Needs vlm reselect."""
-        if self._person is None:
-            return True
-        elapsed = time.time() - self._person.last_seen
-        return elapsed > self.REID_TIMEOUT
+        return (time.monotonic() - self._person.last_seen_mono) > self.lost_timeout
 
     def get_person_position(self) -> list[float] | None:
         with self._lock:
             if (
                 self._person
+                and self._person.position is not None
                 and self._observation_context_valid
                 and not self.is_lost()
             ):
@@ -1727,38 +1650,36 @@ class PersonTracker:
         with self._lock:
             if self._person is None:
                 return None
-            if self._dino_encoder is not None:
+            if self._dino_encoder is not None or self._person.dino_feat is not None:
                 appearance_backend = "dino"
+            elif self._clip_encoder is not None:
+                appearance_backend = "clip"
             else:
-                encoders = [
-                    name
-                    for name, encoder in (("clip", self._clip_encoder), ("osnet", self._osnet_encoder))
-                    if encoder is not None
-                ]
-                appearance_backend = "_".join(encoders) or "none"
+                appearance_backend = "none"
+            raw_pos = self._person.last_raw_pos or self._person.position
             return {
                 "id": self._person.obj_id,
                 "native_track_id": self._person.obj_id,
                 "identity_id": self._person.identity_id,
                 "position": (
                     [float(value) for value in self._person.position]
-                    if self._observation_context_valid
+                    if self._observation_context_valid and self._person.position is not None
                     else None
                 ),
                 "velocity": [float(value) for value in self._person.velocity],
                 "last_seen": float(self._person.last_seen),
+                "last_seen_mono": float(self._person.last_seen_mono),
                 "confidence": float(self._person.confidence),
                 "observation_accepted": self._observation_accepted,
                 "observation_reason": self._observation_reason,
                 "raw_position": (
-                    list(self._person.last_raw_pos or self._person.position)
-                    if self._observation_context_valid
+                    list(raw_pos)
+                    if self._observation_context_valid and raw_pos is not None
                     else None
                 ),
                 "appearance_backend": appearance_backend,
                 "dino_similarity": self._dino_similarity,
                 "dino_event": self._dino_event,
-                "identity_provisional": self._provisional is not None,
                 "identity_retry_until": dict(self._identity_retry_until),
                 "reid_stats": dict(self._reid_stats),
             }
@@ -1771,8 +1692,7 @@ class PersonTracker:
     def has_identity_reference(self) -> bool:
         """Whether a lost target can be compared with its original DINO appearance."""
         return bool(
-            self._dino_encoder is not None
-            and self._person is not None
+            self._person is not None
             and self._person.dino_reference is not None
         )
 
@@ -1789,7 +1709,6 @@ class PersonTracker:
             self._context_reacquisition_pending = False
             self._observation_accepted = False
             self._observation_reason = ""
-            self._vlm_selecting = False
             self._reset_reacquire()
             self._frame_dino.clear()
             self._reference_crop = None
@@ -1801,9 +1720,6 @@ class PersonTracker:
             self._identity_retry_until.clear()
             self._identity_retry_state.clear()
             self._co_visible_ids.clear()
-            self._provisional = None
-            self._provisional_refused.clear()
-            self._tracked_similarity = None
             self._dino_similarity = None
             self._dino_event = "ready" if self._dino_encoder is not None else "disabled"
 
@@ -1813,10 +1729,11 @@ class PersonTracker:
             person = self._person
             if person is None or person.dino_reference is None:
                 return False
-            person.position = [0.0, 0.0, 0.0]
+            person.position = None
             person.last_raw_pos = None
             person.velocity = [0.0, 0.0]
             person.last_seen = 0.0
+            person.last_seen_mono = 0.0
             person.observation_ts = None
             person.confidence = 0.0
             person.bbox = None
@@ -1832,9 +1749,6 @@ class PersonTracker:
             self._identity_retry_until.clear()
             self._identity_retry_state.clear()
             self._co_visible_ids.clear()
-            self._provisional = None
-            self._provisional_refused.clear()
-            self._tracked_similarity = None
             self._dino_similarity = None
             self._dino_event = "context_changed"
             return True

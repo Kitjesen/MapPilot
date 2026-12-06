@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
+from kernels.perception.vision_core.loader import load_vision_core
+
 _PERSON_LABELS = {"person", "people", "human", "pedestrian"}
 
 
@@ -31,12 +33,25 @@ class PersonTrackCounter:
     ) -> None:
         if not 0.0 <= line_y_ratio <= 1.0:
             raise ValueError("line_y_ratio must be between 0 and 1")
+        mod = load_vision_core()
+        cls = getattr(mod, "PersonTrackCounter", None) if mod is not None else None
+        self._rs = (
+            cls(
+                line_y_ratio=float(line_y_ratio),
+                hysteresis_px=max(0.0, float(hysteresis_px)),
+                min_crossing_gap_frames=max(0, int(min_crossing_gap_frames)),
+            )
+            if cls is not None
+            else None
+        )
         self.line_y_ratio = float(line_y_ratio)
         self.hysteresis_px = max(0.0, float(hysteresis_px))
         self.min_crossing_gap_frames = max(0, int(min_crossing_gap_frames))
         self.reset()
 
     def update(self, tracks: Iterable, *, frame_height: int) -> dict[str, int]:
+        if self._rs is not None:
+            return dict(self._rs.update(list(tracks), frame_height=max(0, int(frame_height))))
         self._frame_index += 1
         people = [track for track in tracks if self._is_person(track)]
         self._unique_track_ids.update(int(track.track_id) for track in people)
@@ -74,9 +89,13 @@ class PersonTrackCounter:
         return dict(self._latest)
 
     def snapshot(self) -> dict[str, int]:
+        if self._rs is not None:
+            return dict(self._rs.snapshot())
         return dict(self._latest)
 
     def reset(self) -> None:
+        if self._rs is not None:
+            self._rs.reset()
         self._frame_index = 0
         self._unique_track_ids: set[int] = set()
         self._crossing_states: dict[int, _CrossingState] = {}
