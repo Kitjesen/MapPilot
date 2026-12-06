@@ -994,7 +994,7 @@ Each source file has one complete table; the rows are the route contract.
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
 | `GET /api/v1/mode` | Current runtime mode and capabilities | `—` | `mode_status` |
-| `POST /api/v1/mode/stop` | Stop active task and return to safe teleop_avoid standby | `—` | `mode_stop` |
+| `POST /api/v1/mode/stop` | Stop active task and return to teleop standby | `—` | `mode_stop` |
 | `POST /api/v1/mode/switch` | Switch active runtime mode online | `—` | `mode_switch` |
 
 ### src/gateway/routes/observations.py

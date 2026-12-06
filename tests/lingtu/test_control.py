@@ -29,7 +29,7 @@ def test_profile_and_mode_declarations_load_cleanly() -> None:
     std = load_profile("standard")
     cam = load_profile("camera")
     sem = load_profile("semantic")
-    assert std.default_mode == "teleop_avoid"
+    assert std.default_mode == cam.default_mode == sem.default_mode == "teleop"
     assert std.gateway_port == 5050
     assert "camera" not in std.processes
     assert "camera" in cam.processes
@@ -61,13 +61,13 @@ def test_up_and_down_real_stack_via_product_control(tmp_path: Path, monkeypatch:
     assert up["ok"] is True
     assert up["action"] == "up"
     assert up["profile"] == "standard"
-    assert up["mode"] == "teleop_avoid"
-    assert runner.calls == ["apply:teleop_avoid"]
+    assert up["mode"] == up["product"] == "teleop"
+    assert runner.calls == ["apply:teleop"]
 
     down = control.down(state_dir=tmp_path)
     assert down["ok"] is True
     assert down["action"] == "down"
-    assert runner.calls == ["apply:teleop_avoid", "stop:teleop_avoid"]
+    assert runner.calls == ["apply:teleop", "stop:teleop"]
 
 
 def test_cli_mode_and_status_use_gateway_http(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -99,11 +99,13 @@ def test_cli_mode_and_status_use_gateway_http(monkeypatch: pytest.MonkeyPatch, c
 @pytest.mark.parametrize("profile", ["standard", "camera", "semantic"])
 def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: str) -> None:
     plan = compile_profile_run_plan(profile, "real", robot="unitree/go2")
-    assert plan.product == "teleop_avoid"
+    assert plan.product == "teleop"
     assert plan.product_variant == profile
-    assert plan.native_nav["control_mode"] == "teleop_avoid"
-    assert plan.native_nav["teleop_local_planner"] is True
+    assert plan.native_nav["control_mode"] == "teleop"
+    assert plan.native_nav["teleop_local_planner"] is False
     assert plan.lifecycle["slam_mode"] == "odometry"
+    assert plan.native_process_environment["LINGTU_NAV_CHECK_OBSTACLE"] == "1"
+    assert plan.native_process_environment["LINGTU_TELEOP_LOCAL_PLANNER"] == "0"
     assert plan.native_process_environment["LINGTU_EXPLORE_ROUTE"] == "live"
     for role in ("lidar", "imu", "slam", "maps", "traversability", "nav", "driver", "explore", "host"):
         assert plan.has_process(role), f"{profile} missing persistent role {role}"
@@ -138,10 +140,12 @@ def test_compile_profile_run_plan_sim_includes_persistent_processes(monkeypatch:
         classmethod(lambda cls, _root, path: cls(path)),
     )
     plan = compile_profile_run_plan("standard", "sim", robot="doso/thunder_v4")
-    assert plan.product == "teleop_avoid"
+    assert plan.product == "teleop"
     assert plan.product_variant == "standard"
-    assert plan.native_nav["control_mode"] == "teleop_avoid"
+    assert plan.native_nav["control_mode"] == "teleop"
     assert plan.native_process_environment["LINGTU_SLAM_MODE"] == "odometry"
+    assert plan.native_process_environment["LINGTU_NAV_CHECK_OBSTACLE"] == "1"
+    assert plan.native_process_environment["LINGTU_TELEOP_LOCAL_PLANNER"] == "0"
     assert plan.native_process_environment["LINGTU_EXPLORE_ROUTE"] == "live"
     for role in ("lidar", "imu", "slam", "maps", "traversability", "nav", "driver", "explore", "host"):
         assert plan.has_process(role)
@@ -163,7 +167,7 @@ def test_compile_profile_online_stack_preserves_autonomous_scan_vx_ceiling() -> 
     graph.products["nav"] = nav_spec
 
     plan = compile_profile_run_plan("standard", "real", robot="unitree/go2", graph=graph)
-    assert plan.native_nav["control_mode"] == "teleop_avoid"
+    assert plan.native_nav["control_mode"] == "teleop"
     assert plan.parameters["scan_follower.max_vx_mps"] == pytest.approx(1.0)
 
 

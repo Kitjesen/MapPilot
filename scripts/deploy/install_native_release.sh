@@ -361,7 +361,7 @@ product_control() {
     )
     PYTHONPATH="${repo}/src${PYTHONPATH:+:${PYTHONPATH}}" \
       "${up_command[@]}"
-    if [[ -n "${target_mode}" && ( "${target_mode}" != "teleop_avoid" || -n "${ACTIVE_MAP}" ) ]]; then
+    if [[ -n "${target_mode}" ]]; then
       mode_command=(
         "${PYTHON_BIN}" -m lingtu.control
         mode "${target_mode}"

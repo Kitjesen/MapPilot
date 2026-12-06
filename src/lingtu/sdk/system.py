@@ -84,7 +84,7 @@ class SystemClient:
         return self._client._request_json("/api/v1/mode/switch", body)
 
     def stop_mode(self, *, reason: str = "sdk_stop") -> dict[str, Any]:
-        """Stop active task and return to safe teleop_avoid standby."""
+        """Stop the active task and return to manual teleop standby."""
         return self._client._request_json("/api/v1/mode/stop", {"reason": reason})
 
     def set_mode(self, mode: str) -> CommandResult:

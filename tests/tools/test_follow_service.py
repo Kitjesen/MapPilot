@@ -52,12 +52,16 @@ class FakeTracker:
 class FakeDino:
     def __init__(self) -> None:
         self.crop_shapes = []
+        self.closed = False
 
     def encode_batch(self, crops):
         self.crop_shapes.append([crop.shape for crop in crops])
         feature = np.ones(384, dtype=np.float32)
         feature /= np.linalg.norm(feature)
         return [feature.copy() for _ in crops]
+
+    def shutdown(self) -> None:
+        self.closed = True
 
 
 class FakeClip:
@@ -204,3 +208,78 @@ def test_invalid_image_and_missing_embed_input_return_400() -> None:
         missing_text = client.post("/embed", json={"kind": "clip_text"})
         assert missing_text.status_code == 400
         assert missing_text.json()["detail"] == "clip_text_requires_texts"
+
+
+def test_close_shuts_down_dino_and_streams_isolate_tracks() -> None:
+    service = FollowInferenceService(
+        detector=FakeDetector(),
+        clip=FakeClip(),
+        dino=FakeDino(),
+        chat=FakeChat(),
+    )
+    image_b64 = _jpeg_b64(np.full((24, 24, 3), 90, dtype=np.uint8))
+
+    async def _run() -> tuple[int, int, int]:
+        from tools.inference.follow_service import ObserveRequest
+
+        first = await service.observe(
+            ObserveRequest(image_b64=image_b64, stream_id="cam-a", source_ts=1.0)
+        )
+        second = await service.observe(
+            ObserveRequest(image_b64=image_b64, stream_id="cam-b", source_ts=1.0)
+        )
+        gen2 = await service.observe(
+            ObserveRequest(
+                image_b64=image_b64, stream_id="cam-a", source_generation=1, source_ts=2.0
+            )
+        )
+        return (
+            first["detections"][0]["track_id"],
+            second["detections"][0]["track_id"],
+            gen2["detections"][0]["track_id"],
+        )
+
+    t1, t2, t3 = asyncio.run(_run())
+    assert (t1, t2, t3) == (1, 1, 1)
+    assert len(service._trackers) == 3
+
+    service.close()
+    assert service.detector.closed is True
+    assert service.clip.closed is True
+    assert service.dino.closed is True
+
+
+def test_slow_chat_does_not_block_observe() -> None:
+    gate = asyncio.Event()
+    chat_entered = asyncio.Event()
+
+    class _SlowChat:
+        async def chat(self, _messages):
+            chat_entered.set()
+            await gate.wait()
+            return "MATCH"
+
+    service = FollowInferenceService(
+        detector=FakeDetector(),
+        clip=FakeClip(),
+        dino=FakeDino(),
+        chat=_SlowChat(),
+    )
+    image_b64 = _jpeg_b64(np.full((24, 24, 3), 90, dtype=np.uint8))
+
+    async def _run() -> None:
+        from tools.inference.follow_service import ChatRequest, ObserveRequest
+
+        chat_task = asyncio.create_task(
+            service.chat(ChatRequest(messages=[{"role": "user", "content": "slow"}]))
+        )
+        await chat_entered.wait()
+        observed = await asyncio.wait_for(
+            service.observe(ObserveRequest(image_b64=image_b64, source_ts=1.0)),
+            timeout=1.0,
+        )
+        assert len(observed["detections"]) == 1
+        gate.set()
+        assert (await chat_task)["text"] == "MATCH"
+
+    asyncio.run(_run())

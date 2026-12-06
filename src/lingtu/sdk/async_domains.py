@@ -1012,7 +1012,7 @@ class AsyncSystemClient:
         )
 
     async def stop_mode(self, *, reason: str = "sdk_stop") -> dict[str, Any]:
-        """Stop active task and return to safe teleop_avoid standby."""
+        """Stop the active task and return to manual teleop standby."""
         return await asyncio.to_thread(self._client.system.stop_mode, reason=reason)
 
 

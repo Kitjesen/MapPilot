@@ -11,8 +11,9 @@ source /opt/lingtu/config/thunder-runtime-env.sh
 : "${LINGTU_NAV_SENSOR_OFFSET_Y_M:?Stack config is missing LINGTU_NAV_SENSOR_OFFSET_Y_M}"
 : "${LINGTU_NAV_SENSOR_OFFSET_Z_M:?Stack config is missing LINGTU_NAV_SENSOR_OFFSET_Z_M}"
 : "${LINGTU_NAV_LOCAL_PLANNER_BACKEND:=scan}"
-: "${LINGTU_NAV_CONTROL_MODE:=teleop_avoid}"
-: "${LINGTU_TELEOP_LOCAL_PLANNER:=1}"
+: "${LINGTU_NAV_CONTROL_MODE:=teleop}"
+: "${LINGTU_TELEOP_LOCAL_PLANNER:=0}"
+export LINGTU_NAV_CONTROL_MODE LINGTU_TELEOP_LOCAL_PLANNER
 : "${LINGTU_SLAM_MODE:=odometry}"
 if [ "${LINGTU_NAV_LOCAL_PLANNER_BACKEND}" != scan ]; then
     echo "ERROR: local planner must be scan, got ${LINGTU_NAV_LOCAL_PLANNER_BACKEND}" >&2

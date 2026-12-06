@@ -50,7 +50,7 @@ Environment=LINGTU_SCAN_VIEWER_MAX_POINTS=5000
 Environment=LINGTU_SLAM_LIDAR_SCAN_INTERVAL_S=0.005
 Environment=LINGTU_GATEWAY_PORT=5050
 Environment=LINGTU_PROFILE=standard
-Environment=LINGTU_MODE_DEFAULT=teleop_avoid
+Environment=LINGTU_MODE_DEFAULT=teleop
 Environment=LINGTU_PRODUCT_SESSION_ID=persistent
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env

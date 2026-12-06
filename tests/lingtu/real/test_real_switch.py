@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.compile_plan import compile_profile_run_plan, compile_run_plan
 from lingtu.real.switch import (
     build_session_environment,
     session_env_path,
@@ -58,8 +58,8 @@ class _FakeControl:
         return self._runner
 
 
-def test_build_session_environment_defaults_to_persistent_teleop_avoid(tmp_path: Path) -> None:
-    plan = compile_run_plan("teleop_avoid", "real", robot="unitree/go2")
+def test_profile_session_environment(tmp_path: Path) -> None:
+    plan = compile_profile_run_plan("camera", "real", robot="unitree/go2")
     plan_path = plan.write(tmp_path / "plan.json")
     env = build_session_environment(
         run_plan_path=plan_path,
@@ -69,7 +69,7 @@ def test_build_session_environment_defaults_to_persistent_teleop_avoid(tmp_path:
     )
     assert env["LINGTU_ENV"] == "real"
     assert env["LINGTU_PROFILE"] == "camera"
-    assert env["LINGTU_MODE"] == "teleop_avoid"
+    assert env["LINGTU_MODE"] == "teleop"
     assert env["LINGTU_SLAM_MODE"] == "odometry"
     assert env["LINGTU_SLAM_MAP"] == ""
     assert env["OCTOPLANNER_MAP_PATH"] == ""
@@ -204,8 +204,6 @@ def test_stop_native_motion_rejects_unconfirmed_stop(tmp_path: Path) -> None:
 
 
 def test_start_real_stack_clears_webrtc_url_when_optional_video_binary_is_missing(tmp_path: Path) -> None:
-    from lingtu.assembly.compile_plan import compile_profile_run_plan
-
     plan = compile_profile_run_plan("semantic", "real", robot="doso/thunder_v4")
     runner = _FakeRunner()
     env = {
@@ -214,7 +212,7 @@ def test_start_real_stack_clears_webrtc_url_when_optional_video_binary_is_missin
     }
     start_real_stack(
         _FakeControl(runner),
-        SwitchRequest(target_product="teleop_avoid", variant="semantic"),
+        SwitchRequest(target_product="teleop", variant="semantic"),
         environment=env,
         state_dir=tmp_path,
         resolved_plan=plan,
@@ -231,7 +229,7 @@ def test_start_real_stack_clears_webrtc_url_when_optional_video_binary_is_missin
     }
     start_real_stack(
         _FakeControl(runner),
-        SwitchRequest(target_product="teleop_avoid", variant="semantic"),
+        SwitchRequest(target_product="teleop", variant="semantic"),
         environment=env_present,
         state_dir=tmp_path / "with_bin_state",
         resolved_plan=plan,
@@ -242,8 +240,6 @@ def test_start_real_stack_clears_webrtc_url_when_optional_video_binary_is_missin
 
 # Verify gateway_impl session env wiring and lt-agent sidecar sync on rust+semantic.
 def test_session_env_gateway_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from lingtu.assembly.compile_plan import compile_profile_run_plan
-
     plan_std = compile_profile_run_plan("standard", "real", robot="doso/thunder_v4")
     plan_std_path = plan_std.write(tmp_path / "plan-std.json")
     env_std = build_session_environment(
@@ -281,7 +277,7 @@ def test_session_env_gateway_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     env = {"LINGTU_SESSION_ROOT": str(tmp_path / "sem")}
     start_real_stack(
         _FakeControl(runner),
-        SwitchRequest(target_product="teleop_avoid", variant="semantic"),
+        SwitchRequest(target_product="teleop", variant="semantic"),
         environment=env,
         state_dir=tmp_path / "sem",
         resolved_plan=plan_sem,

@@ -75,7 +75,7 @@ def build_session_environment(
         "LINGTU_ROBOT": plan.robot,
         "LINGTU_PROFILE": resolved_profile,
         "LINGTU_PRODUCT": plan.product,
-        "LINGTU_MODE": "teleop_avoid",
+        "LINGTU_MODE": plan.product,
         "LINGTU_RUN_PLAN": str(run_plan_path),
         "LINGTU_SESSION_ROOT": str(run_plan_path.parent),
         "LINGTU_PRODUCT_SESSION_ID": product_session_id,
@@ -200,7 +200,7 @@ def start_real_stack(
     resolved_plan: RunPlan,
     gateway_impl: str | None = None,
 ) -> SwitchReport:
-    """Launch the persistent real systemd stack once in default teleop_avoid mode."""
+    """Launch the persistent real systemd stack in the profile's default mode."""
 
     env = environment if environment is not None else os.environ
     target_product = product_name(str(request.target_product or resolved_plan.product).strip())

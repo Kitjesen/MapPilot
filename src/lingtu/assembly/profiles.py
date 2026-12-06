@@ -41,7 +41,7 @@ def load_profile(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> Profi
     return ProfileSpec(
         name=str(raw["name"]),
         summary=str(raw.get("summary") or ""),
-        default_mode=str(raw.get("default_mode") or "teleop_avoid"),
+        default_mode=raw["default_mode"],
         gateway_port=int(raw.get("gateway_port") or 5050),
         processes=tuple(raw["processes"]),
         optional_processes=tuple(raw["optional_processes"]),
@@ -56,13 +56,14 @@ def load_mode(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ModeSpec
     if not path.is_file():
         raise ValueError(f"unknown runtime mode: {name!r}")
     data = load_yaml(path)
+    control_mode = str(data.get("control_mode") or data.get("nav_control_mode") or "teleop")
     return ModeSpec(
         name=str(data["name"]),
         summary=str(data.get("summary") or ""),
         session_mode=str(data["session_mode"]),
         slam_mode=str(data["slam_mode"]),
-        nav_control_mode=str(data.get("control_mode") or data.get("nav_control_mode") or "teleop_avoid"),
-        teleop_local_planner=bool(data.get("teleop_local_planner", True)),
+        nav_control_mode=control_mode,
+        teleop_local_planner=bool(data.get("teleop_local_planner", control_mode != "teleop")),
         requires_map=bool(data.get("requires_map", False)),
         map_save_allowed=bool(data.get("map_save_allowed", False)),
     )
@@ -91,7 +92,7 @@ def _load_profile_chain(name: str, profiles_dir: Path, *, seen: set[str]) -> dic
     return {
         "name": str(data.get("name") or name),
         "summary": str(data.get("summary") or ""),
-        "default_mode": str(data.get("default_mode") or "teleop_avoid"),
+        "default_mode": str(data.get("default_mode") or "teleop"),
         "gateway_port": int(data.get("gateway_port") or 5050),
         "processes": processes,
         "optional_processes": optional,

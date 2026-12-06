@@ -341,7 +341,7 @@ def test_mode_switch_reaches_direct_mode_routes(monkeypatch):
 
     class _FakeController:
         def __init__(self) -> None:
-            self._state = ModeState(mode="teleop_avoid", env="sim", profile="standard")
+            self._state = ModeState(env="sim", profile="standard")
 
         def current_mode(self) -> ModeState:
             return self._state
@@ -359,7 +359,7 @@ def test_mode_switch_reaches_direct_mode_routes(monkeypatch):
 
         def stop_to_standby(self, *, reason: str = "operator_stop") -> ModeState:
             calls.append(("stop", {"reason": reason}))
-            self._state = ModeState(mode="teleop_avoid", env="sim", profile="standard")
+            self._state = ModeState(env="sim", profile="standard")
             return self._state
 
     app = FastAPI()
@@ -369,14 +369,14 @@ def test_mode_switch_reaches_direct_mode_routes(monkeypatch):
         monkeypatch.setattr("urllib.request.urlopen", lambda request, **kwargs: _transport(http, request, **kwargs))
         system = LingTuClient().system
         assert system.mode_status()["available"] is True
-        assert system.mode_status()["mode"] == "teleop_avoid"
+        assert system.mode_status()["mode"] == "teleop"
         pose = {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.2}
         switched = system.switch_mode("nav", map_name="hall", initial_pose=pose)
         assert switched["ok"] is True
         assert switched["mode"] == "nav"
         assert switched["active_map"] == "hall"
         stopped = system.stop_mode(reason="sdk_done")
-        assert stopped["mode"] == "teleop_avoid"
+        assert stopped["mode"] == "teleop"
         assert calls[0][0] == "switch" and calls[0][1]["map_name"] == "hall"
         assert calls[1] == ("stop", {"reason": "sdk_done"})
 
@@ -442,7 +442,7 @@ def test_recording_management_reaches_actual_routes(monkeypatch, tmp_path):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_recording_stop_preserves_session_and_owner_rejection(monkeypatch, legacy):
     from gateway.routes.operations import register_operation_routes
-    from gateway.services.recording import NativeRecordingError, RecordingSnapshot
+    from gateway.services.recording.recording import NativeRecordingError, RecordingSnapshot
 
     calls = []
     def stop(**options):
@@ -571,8 +571,8 @@ async def test_async_workflows_preserve_optional_fields_and_results():
     sync.system.resume_motion = Mock(return_value={"accepted": True})
     assert await robot.system.resume_motion(request_id="resume_1", client_id="operator") == {"accepted": True}
     sync.system.resume_motion.assert_called_once_with(request_id="resume_1", client_id="operator")
-    sync.system.stop_mode = Mock(return_value={"mode": "teleop_avoid"})
-    assert await robot.system.stop_mode(reason="operator_stop") == {"mode": "teleop_avoid"}
+    sync.system.stop_mode = Mock(return_value={"mode": "teleop"})
+    assert await robot.system.stop_mode(reason="operator_stop") == {"mode": "teleop"}
     sync.system.stop_mode.assert_called_once_with(reason="operator_stop")
     operation = {"mode": "nav", "ok": True}
     sync.system.switch_mode = Mock(return_value=operation)

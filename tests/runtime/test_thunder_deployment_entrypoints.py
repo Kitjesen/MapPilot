@@ -900,11 +900,19 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
     assert session["OCTOPLANNER_MAP_PATH"] == ""
 
 
+def test_standby_unit_defaults() -> None:
+    host = _read("scripts/deploy/thunder/lt-host.service").splitlines()
+    nav = _read("scripts/deploy/thunder/lt-nav.service").splitlines()
+    assert "Environment=LINGTU_MODE_DEFAULT=teleop" in host
+    assert "Environment=LINGTU_NAV_CONTROL_MODE=teleop" in nav
+    assert "Environment=LINGTU_TELEOP_LOCAL_PLANNER=0" in nav
+
+
 def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
     config_source = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    status = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    status = _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     assert "Description=LingTu native navigation DDS endpoint" in text
     assert "Wants=network-online.target lt-terrain.service" not in text
@@ -919,8 +927,6 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "NAV_GLOBAL_PLANNER=octoplanner3d" in text
     assert "OCTOPLANNER_MAP_PATH=" not in text
     assert "FAR_OCCUPANCY_PATH=" not in text
-    assert "LINGTU_NAV_CONTROL_MODE=teleop_avoid" in text
-    assert "LINGTU_TELEOP_LOCAL_PLANNER=1" in text
     assert "LINGTU_SLAM_MODE=odometry" in text
     assert "LINGTU_NAV_STATUS_FILE=/dev/shm/lingtu/nav_endpoint_status.json" in text
     assert "User=lingtu" in text
@@ -960,7 +966,7 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert 'env_f64("LINGTU_NAV_STATUS_S")' in config_source
     assert 'parse_bool(&v, "LINGTU_NAV_CHECK_OBSTACLE")' in config_source
     assert "motion_layer" in config_source
-    assert "last_sensor_origin" in status
+    assert "last_sensor_origin" in _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
     assert "dynamic_clusters" in status
     assert "predicted_volumes" in status
     assert "scan_spline_active" in status

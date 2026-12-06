@@ -78,7 +78,8 @@ def semantic_scene_specs() -> tuple[WireSpec, ...]:
 def visual_servo_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
     """Wire visual servo inputs and outputs."""
     specs = [
-        WireSpec("PerceptionModule", "observation", "VisualServoModule", "observation"),
+        WireSpec("PerceptionModule", "follow_observation", "VisualServoModule", "observation"),
+        WireSpec("host.bus", "navigation_state", "VisualServoModule", "navigation_state"),
         WireSpec("GatewayModule", "servo_target", "VisualServoModule", "servo_target"),
         WireSpec("SemanticPlannerModule", "servo_target", "VisualServoModule", "servo_target"),
         WireSpec("VisualServoModule", "goal_pose", "nav.goals", "visual_goal_request"),

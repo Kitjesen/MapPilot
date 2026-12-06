@@ -91,7 +91,7 @@ Use the following terms with exactly one meaning:
 
 - Startup hardware assembly (`Profile`: `standard`, `camera`, `semantic` under
   `config/system/profiles/`) is launched once and stays resident (`lingtu up` /
-  `lt-stack.target` on port `5050`). Default boot mode is `teleop_avoid`.
+  `lt-stack.target` on port `5050`). Default boot mode is `teleop`.
 - Runtime mode transitions (`teleop`, `teleop_avoid`, `map`, `nav`, `explore`
   under `config/system/modes/`) run online without restarting services through
   `RuntimeModeController` (`src/lingtu/mode_controller.py`), exposed directly
@@ -102,7 +102,7 @@ Use the following terms with exactly one meaning:
 - Every online mode switch preserves motion-safety gates: block while
   `SaveMap` or `lingtu_recorder` is active, confirm `navd` zero-speed stop
   before reconfiguring `mapd`/`slamd`/`navd`/`lingtu_explore_dds`, and fall
-  back safely to stationary `teleop_avoid` on failure.
+  back safely to stationary `teleop` on failure.
 - `lingtu.assembly` resolves startup configuration without side effects.
 - Field lifecycle commands call `python -m lingtu.control` (`up`, `mode`,
   `status`, `down`) directly or via `scripts/lingtu`. Do not put mode policy

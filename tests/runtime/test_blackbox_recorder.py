@@ -1,4 +1,4 @@
-"""Tests for gateway.services.blackbox_recorder — drift watchdog crash recorder."""
+"""Tests for gateway.services.recording.blackbox_recorder — drift watchdog crash recorder."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from gateway.services.blackbox_recorder import BlackBoxRecorder, _json_default
+from gateway.services.recording.blackbox_recorder import BlackBoxRecorder, _json_default
 
 
 class TestBlackBoxRecorderBasics(unittest.TestCase):

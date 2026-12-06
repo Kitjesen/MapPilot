@@ -61,6 +61,7 @@ MAP_OPT_EXECUTABLES=(
 )
 GATEWAY_EXECUTABLES=(
   build/gateway_rt/lingtu_gateway
+  build/gateway_rt/lingtu
 )
 
 write_run_fixture() {
@@ -358,21 +359,24 @@ PY
   chmod 0755 "${install_prefix}/bin/lt_pgo"
 
   install -m 0755 /dev/null "${test_root}/source/scripts/build/build_gateway_rt.sh"
-  if gateway_missing_output="$(
-    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
-      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
-      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
-      SOURCE_DATE_EPOCH=1704067200 \
-      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-gateway-missing" 2>&1
-  )"; then
-    echo "packager accepted a Gateway build without lingtu_gateway" >&2
-    return 1
-  fi
-  grep -Fq \
-    "Standard install prefix is missing executable: ${install_prefix}/bin/lingtu_gateway" \
-    <<<"${gateway_missing_output}"
-  printf '#!/usr/bin/env bash\nprintf "Gateway fixture\\n"\n' > "${install_prefix}/bin/lingtu_gateway"
-  chmod 0755 "${install_prefix}/bin/lingtu_gateway"
+  for relative in lingtu_gateway lingtu; do
+    if gateway_missing_output="$(
+      LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
+        LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
+        LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
+        SOURCE_DATE_EPOCH=1704067200 \
+        bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-${relative}-missing" 2>&1
+    )"; then
+      echo "packager accepted a Gateway build without ${relative}" >&2
+      return 1
+    fi
+    grep -Fxq \
+      "Standard install prefix is missing executable: ${install_prefix}/bin/${relative}" \
+      <<<"${gateway_missing_output}"
+    printf '#!/usr/bin/env bash\nprintf "%s fixture\\n"\n' "${relative}" \
+      > "${install_prefix}/bin/${relative}"
+    chmod 0755 "${install_prefix}/bin/${relative}"
+  done
 
   mkdir -p "${install_prefix}/include"
   : > "${install_prefix}/include/internal.hpp"
@@ -611,8 +615,10 @@ PY
   cmp "${install_prefix}/bin/lt_pgo" "${extracted_package}/bin/lt_pgo"
   cmp "${install_prefix}/bin/lt_pgo" \
     "${extracted_package}/build/map_optimization/lt_pgo"
-  test -x "${extracted_package}/bin/lingtu_gateway"
-  cmp "${install_prefix}/bin/lingtu_gateway" "${extracted_package}/bin/lingtu_gateway"
+  for relative in lingtu_gateway lingtu; do
+    test -x "${extracted_package}/bin/${relative}"
+    cmp "${install_prefix}/bin/${relative}" "${extracted_package}/bin/${relative}"
+  done
   bash "${extracted_package}/install_nav.sh" \
     --dry-run \
     --package-dir "${extracted_package}" \
@@ -1285,7 +1291,7 @@ prepare_default_install_prefix() {
     install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify
   fi
   if [[ -f "${ROOT}/scripts/build/build_gateway_rt.sh" ]]; then
-    install_pure_rust_bin_list "${ROOT}/build/gateway_rt" lingtu_gateway
+    install_pure_rust_bin_list "${ROOT}/build/gateway_rt" lingtu_gateway lingtu
   fi
 
   install_pure_rust_bin_list "${ROOT}/build/dds_probe" lingtu_dds_probe

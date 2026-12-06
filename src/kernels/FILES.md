@@ -31,6 +31,8 @@ sync with root [`Cargo.toml`](../../Cargo.toml)).
 | `nav/nav_client/` | Navigation client C FFI library (`lingtu_nav_client`) |
 | `nav/nav_core/` | Local map, traversability, SCAN planner & path follower (`lingtu_nav_core`) |
 | `nav/nav_rt/` | Navigation runtime daemon (`navd`, `lingtu_traversability_dds`, `lingtu_nav_control`, `lingtu_operator_keyboard`) |
+| `perception/follow_core/` | Pure-Rust (`#![forbid(unsafe_code)]`) VisualServo & Person-Following engine, ByteTrack2D, JPEG encoder, candidate review & depth projection (`lingtu_follow_core`) |
+| `perception/follow_rt/` | Native Rust person-following daemon & runtime (`lingtu_follow_rt`, `lingtu_followd`, TensorRT FFI, HTTP vision/VLM, RGB-D intake) |
 | `perception/vision_core/` | Safe (`#![forbid(unsafe_code)]`) Rust PyO3 zero-copy `PyBuffer` perception, tracking, BPU/TRT postprocess, scene-graph, goal & frontier kernel (`lingtu_vision_core`) |
 | `recording/recording_core/` | Native DDS/camera recording engine |
 | `recording/recording_cli/` | Native recording CLI & daemon (`lingtu_recorder`) |

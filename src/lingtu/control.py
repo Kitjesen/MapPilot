@@ -16,7 +16,7 @@ from typing import Any
 import lingtu.sim.switch as sim_switch
 from lingtu.assembly.compile_plan import compile_profile_run_plan, compile_run_plan
 from lingtu.assembly.config.native_navigation import local_planner_name
-from lingtu.mode_controller import DEFAULT_MODE, DEFAULT_PROFILE, MODES, PROFILES, parse_initial_pose
+from lingtu.mode_controller import DEFAULT_PROFILE, MODES, PROFILES, parse_initial_pose
 from lingtu.product_lock import (
     CURRENT_RUN_FILE_NAME,
     ProductControlLock,
@@ -136,7 +136,7 @@ class ProductControl:
         state_dir: str | Path | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Launch the persistent runtime stack once in default teleop_avoid mode."""
+        """Launch the persistent runtime stack in the profile's default mode."""
 
         clean_profile = str(profile or DEFAULT_PROFILE).strip().lower()
         if clean_profile not in PROFILES:
@@ -160,7 +160,7 @@ class ProductControl:
         self._require_plan_robot(plan)
         report = self._switch(
             SwitchRequest(
-                target_product=product_name(DEFAULT_MODE),
+                target_product=plan.product,
                 variant=clean_profile,
             ),
             state_dir=state_dir,
@@ -173,7 +173,7 @@ class ProductControl:
             "status": report.status,
             "action": "up",
             "profile": clean_profile,
-            "mode": DEFAULT_MODE,
+            "mode": plan.product,
             "robot": self.robot,
             "env": report.env,
             "product": report.target_product,

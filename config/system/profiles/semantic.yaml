@@ -2,7 +2,7 @@ schema_version: lingtu.runtime_graph.profile.v1
 name: semantic
 extends: camera
 summary: Persistent core stack with camera, semantic perception, visual tracking, and LLM planning skills.
-default_mode: teleop_avoid
+default_mode: teleop
 gateway_port: 5050
 topics_add:
   - /nav/semantic/views/request

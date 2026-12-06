@@ -26,7 +26,7 @@ from decision.tasks.decomposition import SubGoalAction, TaskDecomposer, TaskPlan
 from decision.vision.person import PersonTracker, identity_verdict, verify_candidate
 from perception.backends import DetectorSpec
 from perception.detection.detector_base import Detection2D
-from perception.tracking.native_byte_tracker import NativeByteTracker
+from perception.tracking.native_byte_tracker import NativeByteTracker, TrackerInput
 from runtime.registry import get
 
 Chat = Callable[[list[dict[str, Any]]], Awaitable[str]]
@@ -50,33 +50,6 @@ class PlanEvidence:
             "raw_response": self.raw_response,
             "plan": self.plan.to_dict(),
         }
-
-
-class TrackerInput:
-    """Minimal detector result surface consumed by NativeByteTracker."""
-
-    def __init__(self, detections: Sequence[Detection2D]) -> None:
-        if detections:
-            self.xyxy = np.asarray([detection.bbox for detection in detections], dtype=np.float32)
-            self.conf = np.asarray([detection.score for detection in detections], dtype=np.float32)
-        else:
-            self.xyxy = np.empty((0, 4), dtype=np.float32)
-            self.conf = np.empty((0,), dtype=np.float32)
-        # This experiment has one detector prompt, so all rows share one class.
-        self.cls = np.zeros(len(detections), dtype=np.int32)
-        self._orig_indices = np.arange(len(detections), dtype=np.int32)
-
-    def to_records(self) -> list[dict[str, Any]]:
-        """Return the exact detector rows passed to NativeByteTracker."""
-        return [
-            {
-                "bbox_xyxy": [float(value) for value in self.xyxy[index]],
-                "score": float(self.conf[index]),
-                "class_id": int(self.cls[index]),
-                "detection_index": int(self._orig_indices[index]),
-            }
-            for index in range(len(self.xyxy))
-        ]
 
 
 def validate_plan(plan: TaskPlan) -> tuple[SubGoalAction, str]:
@@ -106,7 +79,7 @@ async def parse_instruction(instruction: str, chat: Chat) -> PlanEvidence:
 
 def tracker_input(detections: Sequence[Detection2D]) -> TrackerInput:
     """Convert actual detector rows to the exact NativeByteTracker input."""
-    return TrackerInput(detections)
+    return TrackerInput(detections, single_class=True)
 
 
 def selected_track(tracks: np.ndarray, selected_id: int | None) -> np.ndarray | None:

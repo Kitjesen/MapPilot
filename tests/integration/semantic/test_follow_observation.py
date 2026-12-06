@@ -57,11 +57,15 @@ class Chain:
             max_odom_age_s=0.1, max_map_odom_age_s=0.5, product_session_id="run-a",
         )
         self.follow = VisualServoModule(product_session_id="run-a", lost_timeout=10.0)
+        self.follow_observations = []
         self.observations = []
+        self.detections_3d_batches = []
         self.goals = []
         self.cancels = []
-        self.perception.observation.subscribe(self.follow.observation._deliver)
+        self.perception.follow_observation.subscribe(self.follow.observation._deliver)
+        self.perception.follow_observation.subscribe(self.follow_observations.append)
         self.perception.observation.subscribe(self.observations.append)
+        self.perception.detections_3d.subscribe(self.detections_3d_batches.append)
         self.follow.goal_pose.subscribe(self.goals.append)
         self.follow.goal_cancel.subscribe(self.cancels.append)
         self.follow.setup()
@@ -169,3 +173,40 @@ def test_context_change_cancels_before_blocked_old_inference_returns(chain, chan
     assert len(chain.goals) == count
     task = chain.follow.get_follow_task(receipt["follow_task_id"], "run-a")
     assert task["state"] == "running"
+
+
+def test_unprojected_person_survives_for_selection_card_without_3d_goal(chain):
+    receipt = chain.follow.start_follow(description="person", require_confirmation=True)
+    ref = {"follow_task_id": receipt["follow_task_id"], "product_session_id": receipt["product_session_id"]}
+    stamp = time.time() + 5.0
+    info = CameraIntrinsics(
+        fx=100, fy=100, cx=32, cy=32, width=64, height=64,
+        depth_scale=0.001, ts=stamp, frame_id="camera_optical",
+        source_generation=100, source_sequence=99,
+    )
+    chain.perception.camera_info._deliver(info)
+    chain.perception.odometry._deliver(Odometry(
+        pose=Pose(position=Vector3(0, 0, 0)), ts=stamp, frame_id="map",
+    ))
+    chain.perception.depth_image._deliver(Image(
+        data=np.zeros((64, 64), dtype=np.uint16), format=ImageFormat.DEPTH_U16,
+        ts=stamp, frame_id="camera_optical", source_generation=100,
+        source_sequence=98,
+    ))
+    chain.perception.color_image._deliver(Image(
+        data=np.ones((64, 64, 3), dtype=np.uint8), format=ImageFormat.BGR,
+        ts=stamp, frame_id="camera_optical", source_generation=100,
+        source_sequence=97,
+    ))
+    wait_for(lambda: any(item.source_ts == stamp for item in chain.follow_observations))
+    obs = next(item for item in chain.follow_observations if item.source_ts == stamp)
+    assert obs.status == "degraded"
+    assert obs.reason == "projection_empty"
+    assert obs.scene_graph is None
+    assert len(obs.detections) == 1
+    assert obs.detections[0].position is None
+    assert chain.detections_3d_batches[-1] == []
+    selection = chain.follow.get_follow_selection(**ref)
+    assert selection.get("candidates")
+    assert selection["candidates"][0]["target_id"] == "track_7"
+    assert chain.goals == []

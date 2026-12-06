@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.services.loc_cache import LocCache
-from gateway.services.odometry import handle_odometry
+from gateway.services.telemetry.loc_cache import LocCache
+from gateway.services.telemetry.odometry import handle_odometry
 from lingtu.assembly.config.product import resolve_product_host_config
 from lingtu.assembly.host.build import host_builder
 from lingtu.assembly.host.stacks.localization import slam
@@ -978,7 +978,7 @@ def test_native_distance_reaches_gateway_without_map_pose_recount(native_distanc
 
 # Low confidence with a live odometry stream must keep pose_fresh=True instead of triggering stale-pose fallback.
 def test_low_confidence_live_snapshot_keeps_pose_fresh(monkeypatch) -> None:
-    from gateway.services.runtime_status import classify_pose_freshness
+    from gateway.services.runtime.runtime_status import classify_pose_freshness
 
     monkeypatch.delenv("LINGTU_SLAM_STATUS_STALE_AFTER_S", raising=False)
     adapter = CppSlamStatusAdapterModule()

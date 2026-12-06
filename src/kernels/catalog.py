@@ -126,7 +126,7 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
         "Encode/decode live PCLD v1/v2 websocket frames and accumulate/prune browser voxel scene cache",
         (
             "src/runtime/utils/binary_codec.py",
-            "src/gateway/services/cloud_scene_cache.py",
+            "src/gateway/services/viewer/cloud_scene_cache.py",
             "src/gateway/gateway_module.py",
         ),
         "src/kernels/gateway/pointcloud_codec",

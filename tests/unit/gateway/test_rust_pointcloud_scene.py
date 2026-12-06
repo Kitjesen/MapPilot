@@ -20,13 +20,14 @@ from drivers.sim.mujoco.sensors import (
     pack_livox_custom_points,
     pack_pointcloud2_bytes,
 )
-from gateway.services import cloud_scene_cache, cloud_viewer
-from gateway.services.cloud_scene_cache import (
+from gateway.services.viewer import cloud_scene_cache
+from gateway.services.viewer import cloud_viewer
+from gateway.services.viewer.cloud_scene_cache import (
     _VOXEL_KEY_BIAS,
     CloudSceneCache,
     scene_cache_backend,
 )
-from gateway.services.cloud_viewer import (
+from gateway.services.viewer.cloud_viewer import (
     _downsample_min_observed_z,
     _fallback_label_color,
     _occupancy_grid_contract,

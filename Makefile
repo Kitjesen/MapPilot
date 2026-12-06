@@ -72,7 +72,7 @@ build-rust:
 	    --bin lt_pgo --bin lt_loop_verify --bin navd --bin lingtu_operator_keyboard \
 	    --bin mapd --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds \
 	    --bin livox_sdk2_stream --bin lingtu_driver \
-	    --bin lingtu_camera_dds --bin lingtu_gateway $$extra_bins $$video_args; \
+	    --bin lingtu_camera_dds --bin lingtu_gateway --bin lingtu $$extra_bins $$video_args; \
 	fi
 
 build:

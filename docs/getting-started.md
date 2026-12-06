@@ -84,7 +84,7 @@ uv run --locked python -m lingtu.control up \
   --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
 ```
 
-This previews the `standard` assembly and its initial `teleop_avoid` mode.
+This previews the `standard` assembly and its initial `teleop` mode.
 The `mode` commands below send requests to the running Gateway.
 
 ## Run in simulation

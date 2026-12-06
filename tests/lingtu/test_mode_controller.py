@@ -187,7 +187,7 @@ def test_switch_requires_stop_proof(result, tmp_path, live_stop_confirmation):
     assert exc.value.code == "motion_stop_failed"
     assert nav.calls == [("stop_motion", {"reason": "mode_switch:map"})]
     assert activator.calls == []
-    assert controller.current_mode().mode == "teleop_avoid"
+    assert controller.current_mode().mode == "teleop"
     assert controller.current_mode().last_error == exc.value.message
     assert controller.current_mode().switching is False
 
@@ -221,12 +221,13 @@ def test_fallback_requires_new_stop(tmp_path, live_stop_confirmation):
     assert "standby fallback incomplete" in state.last_error
 
 
-def test_default_state_is_teleop_avoid():
+def test_default_teleop_state():
     controller, _, _ = _make_controller()
     state = controller.current_mode()
-    assert state.mode == DEFAULT_MODE == "teleop_avoid"
-    assert state.teleop_avoid is True
-    assert state.control_mode == "teleop_avoid"
+    assert state.mode == DEFAULT_MODE == "teleop"
+    assert state.teleop_avoid is False
+    assert state.control_mode == "teleop"
+    assert ModeState().control_mode == "teleop"
     assert state.session_mode == "idle"
     assert state.map_name is None
     assert state.to_dict()["available_modes"] == list(MODES)
@@ -240,7 +241,7 @@ def test_full_five_mode_cycle_and_map_avoid_toggle_preserves_slam():
         events=events,
     )
 
-    # 1. teleop_avoid -> map (live, default teleop_avoid=True)
+    # 1. teleop -> map (live, default teleop_avoid=True)
     s_map = controller.switch_mode("map")
     assert s_map.mode == "map"
     assert s_map.teleop_avoid is True
@@ -309,17 +310,19 @@ def test_full_five_mode_cycle_and_map_avoid_toggle_preserves_slam():
     assert nav.calls[-1][1]["route"] == "map"
     assert nav.calls[-1][1]["occupancy_path"] == "/var/lib/lingtu/maps/office/occupancy.bin"
 
-    # 7. Switch to pure teleop
-    s_teleop = controller.switch_mode("teleop")
-    assert s_teleop.mode == "teleop"
-    assert s_teleop.teleop_avoid is False
+    # 7. Select obstacle-avoiding teleop.
+    s_avoid = controller.switch_mode("teleop_avoid")
+    assert s_avoid.mode == "teleop_avoid"
+    assert s_avoid.teleop_avoid is True
+    assert nav.calls[-1][1]["control_mode"] == int(NavigationControlMode.TELEOP_AVOID)
+    assert nav.calls[-1][1]["teleop_local_planner"] is True
+
+    # 8. Stop returns to plain teleop.
+    s_standby = controller.stop_to_standby()
+    assert s_standby.mode == "teleop"
+    assert s_standby.teleop_avoid is False
     assert nav.calls[-1][1]["control_mode"] == int(NavigationControlMode.TELEOP)
     assert nav.calls[-1][1]["teleop_local_planner"] is False
-
-    # 8. stop_to_standby returns to teleop_avoid
-    s_standby = controller.stop_to_standby()
-    assert s_standby.mode == "teleop_avoid"
-    assert s_standby.teleop_avoid is True
     assert len(events) >= 8
 
 
@@ -359,23 +362,24 @@ def test_validation_and_safety_preconditions_block_switch():
     assert nav_rec.calls == []
 
 
-def test_failure_during_switch_falls_back_to_safe_teleop_avoid():
+def test_switch_failure_restores_teleop():
     nav = _FakeNavCommands(fail_slam_action="start-localization")
     controller, _, act = _make_controller(nav=nav)
+    controller.switch_mode("teleop_avoid")
 
     with pytest.raises(ModeSwitchError) as exc:
         controller.switch_mode("nav", map_name="office")
     assert exc.value.code == "slamctl_start-localization_rejected"
 
     state = controller.current_mode()
-    assert state.mode == "teleop_avoid"
-    assert state.teleop_avoid is True
+    assert state.mode == "teleop"
+    assert state.teleop_avoid is False
     assert state.map_name is None
     assert state.switching is False
     assert state.last_error is not None
     assert nav.calls[-1][0] == "configure_mode"
-    assert nav.calls[-1][1]["control_mode"] == int(NavigationControlMode.TELEOP_AVOID)
-    assert nav.calls[-1][1]["teleop_local_planner"] is True
+    assert nav.calls[-1][1]["control_mode"] == int(NavigationControlMode.TELEOP)
+    assert nav.calls[-1][1]["teleop_local_planner"] is False
     assert act.calls[-1] == ("clear", None)
     assert nav.calls[-2][0] == "slam_command"
     assert nav.calls[-2][1]["action"] == "start-odometry"
@@ -512,8 +516,8 @@ def test_mode_switch_cancels_visual_servo_before_stop_motion_except_in_place_avo
 
     controller.stop_to_standby(reason="operator_stop")
     assert order == [
-        ("visual_servo_stop", "mode_switch:teleop_avoid"),
-        ("stop_motion", "mode_switch:teleop_avoid"),
+        ("visual_servo_stop", "mode_switch:teleop"),
+        ("stop_motion", "mode_switch:teleop"),
     ]
 
 
@@ -663,10 +667,10 @@ def test_same_mode_resyncs_restarted_navd(tmp_path):
     nav.calls.clear()
     act.calls.clear()
 
-    # Simulate lt-nav restart: navd reverted to teleop_avoid with empty map_path.
+    # Simulate lt-nav restart with the boot control mode and empty map_path.
     nav_status.write_text(
         json.dumps({
-            "control_mode": "teleop_avoid",
+            "control_mode": "teleop",
             "map_path": "",
             "map_id": "office",
             "stamp_s": time.time(),
@@ -801,12 +805,12 @@ def test_switch_stops_active_native_explore(tmp_path):
     ctrl1.stop_to_standby(reason="operator_stop")
     assert hook_calls == ["operator_stop"]
 
-    # 2. Standalone without explore_stop callback: even in teleop_avoid, stop_to_standby stops active explorer.
+    # 2. Standalone without an explore_stop callback, stopping in standby still stops the active explorer.
     nav2 = _ExploreNav()
     ctrl2 = RuntimeModeController(
         env="real",
         profile="standard",
-        initial_mode="teleop_avoid",
+        initial_mode="teleop",
         nav_commands=nav2,
         map_activator=_FakeMapActivator(),
         environment={
@@ -830,7 +834,7 @@ def test_switch_stops_active_native_explore(tmp_path):
         "stop_exploration",
         {"run_id": "run-7", "session_id": "persistent", "reason": "operator_stop"},
     )
-    assert nav2.calls[1] == ("stop_motion", {"reason": "mode_switch:teleop_avoid"})
+    assert nav2.calls[1] == ("stop_motion", {"reason": "mode_switch:teleop"})
 
     # 3. Stale explore status is ignored: same-mode switch stays a no-op, while stop_to_standby confirms stop.
     nav2.calls.clear()
@@ -844,7 +848,7 @@ def test_switch_stops_active_native_explore(tmp_path):
         }),
         encoding="utf-8",
     )
-    ctrl2.switch_mode("teleop_avoid")
+    ctrl2.switch_mode("teleop")
     assert nav2.calls == []
     ctrl2.stop_to_standby(reason="operator_stop")
     assert nav2.calls == [("stop_motion", {"reason": "operator_stop"})]
@@ -931,12 +935,12 @@ def test_reloc_fail_timeout_keep_hold(tmp_path, monkeypatch):
     assert len(resumed) == 2
 
 
-# Incomplete standby fallback preserves error state instead of writing clean teleop_avoid.
+# Incomplete standby fallback preserves the last known mode and reports the error.
 def test_fallback_failure_keeps_error():
     nav = _FakeNavCommands(fail_configure_mode="navd_down")
     controller, _, _ = _make_controller(nav=nav)
 
-    # Switch to map first so current mode is not teleop_avoid.
+    # Begin the failed switch from an active mapping session.
     nav.fail_configure_mode = None
     controller.switch_mode("map")
     assert controller.current_mode().mode == "map"
@@ -981,25 +985,25 @@ def test_nav_sync_rejects_missing_stale(tmp_path):
     )
 
     # Missing file on explicit status path triggers resync instead of no-op.
-    controller.switch_mode("teleop_avoid")
+    controller.switch_mode("teleop")
     assert len([c for c in nav.calls if c[0] == "configure_mode"]) == 1
 
     # Stale file also triggers resync.
     nav.calls.clear()
     nav_status.write_text(
-        json.dumps({"control_mode": "teleop_avoid", "stamp_s": time.time() - 30.0}),
+        json.dumps({"control_mode": "teleop", "stamp_s": time.time() - 30.0}),
         encoding="utf-8",
     )
-    controller.switch_mode("teleop_avoid")
+    controller.switch_mode("teleop")
     assert len([c for c in nav.calls if c[0] == "configure_mode"]) == 1
 
     # Fresh matching file stays a no-op.
     nav.calls.clear()
     nav_status.write_text(
-        json.dumps({"control_mode": "teleop_avoid", "stamp_s": time.time()}),
+        json.dumps({"control_mode": "teleop", "stamp_s": time.time()}),
         encoding="utf-8",
     )
-    controller.switch_mode("teleop_avoid")
+    controller.switch_mode("teleop")
     assert nav.calls == []
 
 
@@ -1007,14 +1011,6 @@ def test_nav_sync_rejects_missing_stale(tmp_path):
 def test_teleop_avoid_toggle_in_place():
     controller, nav, act = _make_controller()
 
-    s_raw = controller.switch_mode("teleop", reason="operator_switch")
-    assert s_raw.mode == "teleop"
-    assert s_raw.teleop_avoid is False
-    assert act.calls == []
-    assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
-    assert nav.calls[1][1]["control_mode"] == int(NavigationControlMode.TELEOP)
-
-    nav.calls.clear()
     s_avoid = controller.switch_mode("teleop_avoid", reason="operator_switch")
     assert s_avoid.mode == "teleop_avoid"
     assert s_avoid.teleop_avoid is True
@@ -1022,13 +1018,20 @@ def test_teleop_avoid_toggle_in_place():
     assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
     assert nav.calls[1][1]["control_mode"] == int(NavigationControlMode.TELEOP_AVOID)
 
-    # Explicit stop_to_standby from teleop also confirms zero-speed stop without redundant map/slam reset.
-    controller.switch_mode("teleop", reason="operator_switch")
     nav.calls.clear()
-    s_stop = controller.stop_to_standby(reason="operator_stop")
-    assert s_stop.mode == "teleop_avoid"
+    s_raw = controller.switch_mode("teleop", reason="operator_switch")
+    assert s_raw.mode == "teleop"
+    assert s_raw.teleop_avoid is False
     assert act.calls == []
     assert [name for name, _ in nav.calls] == ["stop_motion", "configure_mode"]
+    assert nav.calls[1][1]["control_mode"] == int(NavigationControlMode.TELEOP)
+
+    # Explicit stop_to_standby from teleop also confirms zero-speed stop without redundant map/slam reset.
+    nav.calls.clear()
+    s_stop = controller.stop_to_standby(reason="operator_stop")
+    assert s_stop.mode == "teleop"
+    assert act.calls == []
+    assert nav.calls == [("stop_motion", {"reason": "operator_stop"})]
 
 
 # Entering nav with a saved map prewarms navd before waiting on slamd map loading.

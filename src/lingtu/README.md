@@ -2,10 +2,10 @@
 
 LingTu separates **boot-time hardware assembly (`Profile`)** from **online operating modes (`Mode`)**:
 
-- **Boot once (`lingtu up` / `lt-stack.target`)**: Launches the persistent native stack (`lidar`, `driver`, `slamd`, `mapd`, `traversability`, `navd`, `explore`, and `Host` listening directly on HTTP port `5050`) in default `teleop_avoid` mode. Profiles (`standard`, `camera`, `semantic` under `config/system/profiles/`) select hardware and perception modules.
+- **Boot once (`lingtu up` / `lt-stack.target`)**: Launches the persistent native stack (`lidar`, `driver`, `slamd`, `mapd`, `traversability`, `navd`, `explore`, and `Host` listening directly on HTTP port `5050`) in default `teleop` mode. Profiles (`standard`, `camera`, `semantic` under `config/system/profiles/`) select hardware and perception modules.
 - **Switch online (`lingtu mode` / `POST /api/v1/mode/switch`)**: `RuntimeModeController` (`src/lingtu/mode_controller.py`) transitions cleanly across the five first-class modes without restarting processes or dropping Web/SSE connections:
-  - `teleop`: direct manual teleoperation (no local obstacle avoidance)
-  - `teleop_avoid`: default standby; SCAN obstacle-avoiding teleop (hold `M` for raw manual escape)
+  - `teleop`: default standby with direct manual teleoperation (no local obstacle avoidance)
+  - `teleop_avoid`: SCAN obstacle-avoiding teleop (hold `M` for raw manual escape)
   - `map`: live mapping or resume mapping (`--map NAME`), with toggleable SCAN obstacle avoidance (`--avoid` / `--no-avoid`)
   - `nav`: saved-map localization + autonomous navigation (`--map NAME`, optional `--initial-pose`), absorbing `tracking` and `inspection` as nav tasks/skills
   - `explore`: autonomous exploration (live mapping when `--map` omitted; saved-map coverage when `--map` provided)
@@ -14,7 +14,7 @@ LingTu separates **boot-time hardware assembly (`Profile`)** from **online opera
 ## Quick Start
 
 ```bash
-# Start persistent stack once (defaults to teleop_avoid)
+# Start persistent stack once (defaults to teleop)
 scripts/lingtu up --robot doso/thunder_v4 --env real --profile standard
 
 # Switch modes online without restarting services
@@ -222,9 +222,9 @@ Runtime status and message conversion have separate owners:
 
 | Path | Responsibility |
 | --- | --- |
-| `gateway/services/runtime_facts.py` | Capture one lock-consistent set of Gateway runtime facts |
+| `gateway/services/runtime/runtime_facts.py` | Capture one lock-consistent set of Gateway runtime facts |
 | `gateway/navigation/status.py` | Evaluate navigation admission and publish the shared public navigation projection |
-| `gateway/services/runtime_status.py` | Project localization and runtime identity |
+| `gateway/services/runtime/runtime_status.py` | Project localization and runtime identity |
 | `runtime/endpoints/dds/adapters.py` | Convert DDS payloads into Python Module messages |
 | `assembly/host/native_state_bridge.py` | Receive, deduplicate, and publish those messages inside Host |
 

@@ -148,7 +148,7 @@ import_boundaries:
     - diagnostics/field/gateway_acceptance.py
     - runtime/msgs/scene.py
     - diagnostics/field/field_check.py
-    - gateway/maps/routes.py
+    - gateway/maps/routes/artifacts.py
   hardware_compat_forbidden_import_roots:
     - runtime.adapters.ros2
   hardware_compat_forbidden_dirs:

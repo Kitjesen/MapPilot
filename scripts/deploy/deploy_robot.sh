@@ -185,8 +185,6 @@ case "${target_mode}" in
         ;;
 esac
 bash "${REPO}/scripts/lingtu" --robot "${ROBOT}" --env real up --profile "${profile}"
-if [ "${target_mode}" != "teleop_avoid" ] || [ "${#mode_args[@]}" -gt 0 ]; then
-    bash "${REPO}/scripts/lingtu" mode "${target_mode}" "${mode_args[@]}"
-fi
+bash "${REPO}/scripts/lingtu" mode "${target_mode}" "${mode_args[@]}"
 
 echo "Deployment complete."

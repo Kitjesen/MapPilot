@@ -387,6 +387,8 @@ def compile_native_nav_config(
         local_planner = local_planner_name(native_nav_config.get("local_planner") or defaults["local_planner"])
     except ValueError as exc:
         raise ValueError("native_nav.local_planner must be scan") from exc
+    # navd keeps collision data for online switches. TELEOP bypasses its avoidance planner.
+    standalone_teleop = raw_control_mode == "teleop" and config.get("switch_policy") != "online"
     native_nav = {
         "control_mode": raw_control_mode,
         "global_planner": global_planner,
@@ -395,7 +397,7 @@ def compile_native_nav_config(
         "check_obstacle": _bool(
             native_nav_config,
             "check_obstacle",
-            raw_control_mode != "teleop",
+            not standalone_teleop,
         ),
         "use_traversability_cost": _bool(
             native_nav_config,
@@ -415,7 +417,7 @@ def compile_native_nav_config(
         "smoothing": _bool(native_nav_config, "smoothing"),
         "recovery": _recovery_config(native_nav_config, recovery_defaults),
     }
-    if raw_control_mode == "teleop" and (native_nav["check_obstacle"] or native_nav["use_traversability_cost"]):
+    if standalone_teleop and (native_nav["check_obstacle"] or native_nav["use_traversability_cost"]):
         raise ValueError("native_nav teleop mode must not enable obstacle or traversability checks")
     if raw_control_mode == "teleop_avoid" and (
         not native_nav["check_obstacle"]

@@ -2,7 +2,7 @@
 
 Hardware assembly (Profile) is launched once at startup and stays resident.
 This module owns runtime transitions across the five operator modes:
-  teleop | teleop_avoid (default) | map | nav | explore
+  teleop (default) | teleop_avoid | map | nav | explore
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from message.generated.enums import NavigationControlMode
 logger = logging.getLogger(__name__)
 
 MODES: tuple[str, ...] = ("teleop", "teleop_avoid", "map", "nav", "explore")
-DEFAULT_MODE = "teleop_avoid"
+DEFAULT_MODE = "teleop"
 PROFILES: tuple[str, ...] = ("standard", "camera", "semantic")
 DEFAULT_PROFILE = "standard"
 
@@ -102,7 +102,7 @@ class ModeState:
     env: str = "real"
     map_name: str | None = None
     map_identity: MapIdentity | None = None
-    teleop_avoid: bool = True
+    teleop_avoid: bool = False
     explore_route: str | None = None
     session_id: str = "persistent"
     switching: bool = False
@@ -774,7 +774,7 @@ class RuntimeModeController:
             self._lock.release()
 
     def stop_to_standby(self, *, reason: str = "operator_stop") -> ModeState:
-        """Stop active autonomy/mapping and enter safe teleop_avoid standby."""
+        """Stop active autonomy/mapping and enter teleop standby."""
 
         return self.switch_mode(DEFAULT_MODE, reason=reason, _confirm_stop_on_noop=True)
 
@@ -1435,7 +1435,7 @@ class RuntimeModeController:
         return payload
 
     def _fallback_to_safe_standby(self, error_message: str) -> None:
-        """Best-effort fail-safe fallback to stationary teleop_avoid after a partial switch failure."""
+        """Best-effort fallback to stationary teleop after a partial switch failure."""
 
         current = self.current_mode()
         nav = self._nav_commands
@@ -1462,8 +1462,8 @@ class RuntimeModeController:
                 (
                     "navd configure_mode",
                     lambda: nav.configure_mode(
-                        control_mode=int(NavigationControlMode.TELEOP_AVOID),
-                        teleop_local_planner=True,
+                        control_mode=int(NavigationControlMode.TELEOP),
+                        teleop_local_planner=False,
                         map_path="",
                         map_id="",
                         map_content_epoch=0,
@@ -1508,7 +1508,7 @@ class RuntimeModeController:
                 env=current.env,
                 map_name=None,
                 map_identity=None,
-                teleop_avoid=True,
+                teleop_avoid=False,
                 explore_route=None,
                 session_id=current.session_id,
                 switching=False,

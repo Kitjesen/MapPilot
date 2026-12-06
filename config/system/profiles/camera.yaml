@@ -2,7 +2,7 @@ schema_version: lingtu.runtime_graph.profile.v1
 name: camera
 extends: standard
 summary: Persistent core stack with RGB-D camera DDS publisher and WebRTC video preview.
-default_mode: teleop_avoid
+default_mode: teleop
 gateway_port: 5050
 processes_add:
   - camera

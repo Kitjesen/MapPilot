@@ -127,14 +127,9 @@ def compile_profile_run_plan(
             host_cfg["detector"] = robot_detector
     spec["host"] = host_cfg
 
-    native_nav = dict(spec.get("native_nav") or {})
-    teleop_cfg = dict(native_nav.get("teleop") or {})
-    teleop_cfg["planner"] = bool(mode_spec.teleop_local_planner)
-    teleop_cfg.setdefault("takeover", True)
-    native_nav["teleop"] = teleop_cfg
-    spec["native_nav"] = native_nav
+    spec["native_nav"]["teleop_local_planner"] = mode_spec.teleop_local_planner
 
-    # Persistent stack boots in teleop_avoid (odometry), where mapd.live is False until
+    # Persistent stack boots in teleop (odometry), where mapd.live is False until
     # the operator switches to map/nav/explore. Keep MapScene streaming enabled without
     # blocking startup readiness on an active map.
     merged_overrides = {
@@ -315,6 +310,7 @@ def compile_run_plan(
         {
             **resolved_config,
             "native_control_mode": lifecycle["native_control_mode"],
+            "switch_policy": lifecycle["switch_policy"],
             "native_nav": dict(native_nav),
             "maps": product_spec.get("maps"),
         },
@@ -366,7 +362,7 @@ def compile_run_plan(
             if axis in product_parameters:
                 product_parameters[axis] = min(float(product_parameters[axis]), path_speed)
         if product_spec.get("switch_policy") == "online":
-            # Online-switching stacks boot in teleop_avoid; keep autonomous speed budget available.
+            # Keep the autonomous speed budget available for online mode switches.
             forward_limit = max(
                 compiled_native_nav.parameters["teleop_max_speed_mps"],
                 compiled_native_nav.parameters["path_follower_max_speed_mps"],

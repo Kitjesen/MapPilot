@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pure-Rust LingTu Gateway Server binary (lingtu_gateway).
+# Build the pure-Rust LingTu Gateway and CLI binaries.
 
 set -euo pipefail
 
@@ -10,7 +10,6 @@ BUILD_TESTS="${LINGTU_GATEWAY_BUILD_TESTS:-ON}"
 if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
   BUILD_TESTS="OFF"
 fi
-BIN_OUT="${BUILD_DIR}/lingtu_gateway"
 
 if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME:-}/.cargo/bin/cargo" ]]; then
   PATH="${HOME}/.cargo/bin:${PATH}"
@@ -43,22 +42,24 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 (
   cd "${ROOT}"
   CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${OFFLINE_ARGS[@]}" "${PROFILE_ARGS[@]}" -p lingtu_gateway --bin lingtu_gateway
+    cargo build "${OFFLINE_ARGS[@]}" "${PROFILE_ARGS[@]}" \
+      -p lingtu_gateway --bin lingtu_gateway --bin lingtu
 )
 
-install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/lingtu_gateway${EXT}" "${BIN_OUT}${EXT}"
-
-if [[ ! -x "${BIN_OUT}${EXT}" ]]; then
-  echo "ERROR: lingtu_gateway binary missing after build: ${BIN_OUT}${EXT}" >&2
-  exit 1
-fi
-
-if [[ -z "${EXT}" ]] && command -v ldd >/dev/null 2>&1; then
-  if ldd "${BIN_OUT}" | grep -Eq 'libpython|libddsc|libpcl_|libvtk'; then
-    echo "ERROR: pure-Rust lingtu_gateway must not link libpython/CycloneDDS/PCL/VTK: ${BIN_OUT}" >&2
+for bin in lingtu_gateway lingtu; do
+  out="${BUILD_DIR}/${bin}${EXT}"
+  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/${bin}${EXT}" "${out}"
+  if [[ ! -x "${out}" ]]; then
+    echo "ERROR: ${bin} binary missing after build: ${out}" >&2
     exit 1
   fi
-fi
+  if [[ -z "${EXT}" ]] && command -v ldd >/dev/null 2>&1; then
+    if ldd "${out}" | grep -Eq 'libpython|libddsc|libpcl_|libvtk'; then
+      echo "ERROR: pure-Rust ${bin} must not link libpython/CycloneDDS/PCL/VTK: ${out}" >&2
+      exit 1
+    fi
+  fi
+done
 
 case "${BUILD_TESTS,,}" in
   1|on|true|yes)
@@ -70,4 +71,4 @@ case "${BUILD_TESTS,,}" in
     ;;
 esac
 
-echo "${BIN_OUT}${EXT}"
+printf '%s\n' "${BUILD_DIR}/lingtu_gateway${EXT}" "${BUILD_DIR}/lingtu${EXT}"
