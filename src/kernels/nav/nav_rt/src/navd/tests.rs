@@ -1126,7 +1126,8 @@ fn depth_confirm_and_ttl_expiry() {
         cy: 18.0,
         depth_scale: 0.001,
     };
-    let frame = make_test_depth_frame(48, 36, 0.35, 100.0);
+    let frame1 = make_test_depth_frame(48, 36, 0.35, 100.0);
+    let frame2 = make_test_depth_frame(48, 36, 0.35, 100.1);
     let eval = build_final_eval_input(
         &cfg,
         enums::NavigationControlMode::TELEOP_AVOID,
@@ -1143,14 +1144,14 @@ fn depth_confirm_and_ttl_expiry() {
     );
 
     // Frame 1 alone stays unconfirmed and does not block forward motion.
-    assert!(!scene.ingest_depth_frame(&frame, &intr, &map_body, 10.0));
+    assert!(!scene.ingest_depth_frame(&frame1, &intr, &map_body, 10.0));
     assert_eq!(scene.depth_stats().confirmed_voxels, 0);
     let dec1 = scene.evaluate_safety(&eval, &geofence, true, 10.0);
     assert_eq!(dec1.stopped, 0);
     assert_eq!(dec1.slowed, 0);
 
     // Frame 2 confirms the wall inside the braking envelope without touching cloud_fresh.
-    assert!(scene.ingest_depth_frame(&frame, &intr, &map_body, 10.1));
+    assert!(scene.ingest_depth_frame(&frame2, &intr, &map_body, 10.1));
     assert!(scene.depth_stats().confirmed_voxels > 0);
     assert_eq!(scene.cloud_count, 0);
     assert!(scene.last_cloud_mono_s.is_none());
@@ -1215,9 +1216,10 @@ fn depth_never_erases_lidar() {
         cy: 18.0,
         depth_scale: 0.001,
     };
-    let depth_frame = make_test_depth_frame(48, 36, 0.35, 10.1);
-    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.1);
-    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.2);
+    let depth_frame1 = make_test_depth_frame(48, 36, 0.35, 10.1);
+    let depth_frame2 = make_test_depth_frame(48, 36, 0.35, 10.2);
+    let _ = scene.ingest_depth_frame(&depth_frame1, &intr, &map_body, 10.1);
+    let _ = scene.ingest_depth_frame(&depth_frame2, &intr, &map_body, 10.2);
     assert!(scene.depth_stats().confirmed_voxels > 0);
     assert_eq!(scene.occupied_cells(), lidar_cells);
 
@@ -1242,4 +1244,80 @@ fn depth_never_erases_lidar() {
     let dec = scene.evaluate_safety(&eval, &geofence, true, 10.8);
     assert_eq!(dec.stopped, 1, "LiDAR wall must still block: {dec:?}");
     assert_eq!(dec.cmd.vx, 0.0);
+}
+
+// Downward-tilted depth points hitting a pit floor below LiDAR blind zone must feed negative-obstacle detection.
+#[test]
+fn depth_pit_triggers_negative_stop() {
+    use std::f64::consts::FRAC_PI_2;
+    use crate::depth_supplement::DepthIntrinsics;
+    use crate::navd::scene::ObstacleScene3D;
+
+    let mut cfg = NavdConfig::default();
+    cfg.depth_supplement.enabled = true;
+    // Nose camera pitched ~46 deg downward (-FRAC_PI_2 - 0.80) so d=1.65 m lands at (x~1.40, z~-0.68).
+    cfg.depth_supplement.camera_to_body = [0.25, 0.0, 0.05, -FRAC_PI_2 - 0.80, 0.0, -FRAC_PI_2];
+    cfg.depth_supplement.extrinsic_set = true;
+    cfg.depth_supplement.confirm_frames = 2;
+    cfg.depth_supplement.ttl_s = 0.60;
+    cfg.depth_supplement.max_hz = 20.0;
+    cfg.depth_supplement.pixel_stride = 1;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let pos = [0.0, 0.0, 0.45];
+    let map_body = RigidTransform {
+        tx: pos[0],
+        ty: pos[1],
+        tz: pos[2],
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 0.0,
+    };
+
+    // LiDAR sees flat floor around the robot and beyond the pit, missing the deep pit interior x in [0.85, 2.05].
+    let mut lidar_pts = Vec::new();
+    for ix in -16..=60 {
+        let x = ix as f32 * 0.05;
+        for iy in -24..=24 {
+            let y = iy as f32 * 0.05;
+            let in_pit = x > 0.85 && x < 2.05 && y.abs() < 0.60;
+            if !in_pit && (x.hypot(y) > 0.25) {
+                lidar_pts.push([x, y, 0.0]);
+            }
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.55], &make_test_cloud(&lidar_pts, 10.0), 10.0, 10.0);
+
+    // Without depth supplement, the pit interior has no sub-ground LiDAR hit and looks passable.
+    scene.with_grid_view(pos, 0.0, &geofence, true, |view| {
+        let g = view.expect("grid view");
+        assert!(g.pose_clear([1.40, 0.0, 0.45], 0.0), "LiDAR alone cannot see blind-zone pit");
+    });
+
+    let intr = DepthIntrinsics {
+        width: 48,
+        height: 36,
+        fx: 48.0,
+        fy: 48.0,
+        cx: 24.0,
+        cy: 18.0,
+        depth_scale: 0.001,
+    };
+    let pit_frame1 = make_test_depth_frame(48, 36, 1.65, 10.1);
+    let pit_frame2 = make_test_depth_frame(48, 36, 1.65, 10.2);
+    let _ = scene.ingest_depth_frame(&pit_frame1, &intr, &map_body, 10.1);
+    let _ = scene.ingest_depth_frame(&pit_frame2, &intr, &map_body, 10.2);
+    assert!(scene.depth_stats().confirmed_voxels > 0);
+
+    // Depth pit-floor points stamped before negative-obstacle detection synthesize a body-height barrier.
+    scene.with_grid_view(pos, 0.0, &geofence, true, |view| {
+        let g = view.expect("grid view");
+        assert!(
+            !g.pose_clear([1.40, 0.0, 0.45], 0.0),
+            "depth-observed pit floor must synthesize a body-height negative-obstacle barrier"
+        );
+    });
 }

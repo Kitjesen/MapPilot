@@ -1,4 +1,5 @@
 use super::*;
+use crate::body::LtNavBodyPart;
 use std::time::Instant;
 
 fn set_bit(buf: &mut [u8], sx: usize, sy: usize, x: usize, y: usize, z: usize) {

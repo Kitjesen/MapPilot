@@ -1,4 +1,5 @@
 use super::*;
+use crate::body::LtNavVec3;
 use std::time::Instant;
 
 fn ground_mode_config() -> LocalMapConfig {
@@ -1785,5 +1786,278 @@ fn brick_skip_matches_full_dda_exact() {
         assert_eq!(fast.known_free_bits, exact.known_free_bits, "frame {frame}: free_bits");
         assert_eq!(fast.inflated_bits, exact.inflated_bits, "frame {frame}: inf_bits");
         assert_eq!(fast.hit_bounds.len(), exact.hit_bounds.len(), "frame {frame}: hit_bounds len");
+    }
+}
+
+#[test]
+fn internal_negative_overlay_matches_packed() {
+    // Prove zero-copy internal known_free reading matches packed known_free bit-for-bit across
+    // non-zero (rx, ry, rz) ring rolls and a real cliff/drop-off scene.
+    let cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 96,
+        size_y: 88,
+        size_z: 64,
+        max_ray_range_m: 4.0,
+        min_range_m: 0.15,
+        inflation_radius_m: 0.25,
+        inflate_z_min_m: -0.75,
+        inflate_z_max_m: -0.15,
+        roll_slide_m: 0.05,
+    };
+    let mut map = LocalObstacleMap::new(cfg).unwrap();
+    // Roll ring along X, Y, Z to non-zero, non-byte-aligned offsets.
+    let _ = map.update([0.0, 0.0, 0.45], &[]);
+    let mut cloud = Vec::new();
+    let ox = 0.65;
+    let oy = -0.35;
+    let oz = 0.70;
+    let ground_z = 0.25;
+    for ix in -10..=10 {
+        for iy in -12..=12 {
+            push_pt(&mut cloud, ox + ix as f64 * 0.05, oy + iy as f64 * 0.05, ground_z);
+        }
+    }
+    // Deep cliff ahead (x in [ox+0.80, ox+1.80]): rays pass down to ground_z - 0.90.
+    for ix in 16..=36 {
+        for iy in -10..=10 {
+            push_pt(
+                &mut cloud,
+                ox + ix as f64 * 0.05,
+                oy + iy as f64 * 0.05,
+                ground_z - 0.90,
+            );
+        }
+    }
+    let meta = map.update([ox, oy, oz], &cloud);
+    assert!(map.ring[0] != 0 && map.ring[1] != 0 && map.ring[2] != 0);
+    assert!((map.ring[0] & 7) != 0, "exercise non-byte-aligned rx wrap");
+
+    let mut inf_packed = vec![0u8; meta.bitmap_bytes];
+    let mut meas_packed = vec![0u8; meta.bitmap_bytes];
+    let mut kf_packed = vec![0u8; meta.bitmap_bytes];
+    map.pack_inflated(&mut inf_packed);
+    map.pack_measured(&mut meas_packed);
+    map.pack_known_free(&mut kf_packed);
+
+    let mut inf_internal = inf_packed.clone();
+    let mut meas_internal = meas_packed.clone();
+
+    let n_packed = map.overlay_negative_obstacles_with_path(
+        ground_z,
+        [ox, oy],
+        &[],
+        0.45,
+        &mut inf_packed,
+        &mut meas_packed,
+        &kf_packed,
+    );
+    let n_internal = map.overlay_negative_obstacles_with_path_internal(
+        ground_z,
+        [ox, oy],
+        &[],
+        0.45,
+        &mut inf_internal,
+        &mut meas_internal,
+    );
+    assert!(n_packed > 5, "expected real cliff detections, got {n_packed}");
+    assert_eq!(n_internal, n_packed);
+    assert_eq!(inf_internal, inf_packed);
+    assert_eq!(meas_internal, meas_packed);
+}
+
+#[test]
+fn inverted_adj_free_and_occ_blocks_exact() {
+    // Prove occ_block_count/occ_block_bits stay exact across hits, misses, rolls, clear_box, and
+    // ghost pruning, and that inverted 64-bit adj_free_mask matches the brute-force 6-neighbor scan.
+    for (sx, sy, sz) in [(64usize, 64usize, 16usize), (73usize, 69usize, 19usize)] {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: sx,
+            size_y: sy,
+            size_z: sz,
+            max_ray_range_m: 2.5,
+            min_range_m: 0.10,
+            inflation_radius_m: 0.15,
+            inflate_z_min_m: -0.25,
+            inflate_z_max_m: -0.05,
+            roll_slide_m: 0.05,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut rng = 0x1357_9BDF_2468_ACE0u64;
+        let mut next_f = || -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        for frame in 0..10usize {
+            let ox = (frame as f64) * 0.13;
+            let oy = -(frame as f64) * 0.11;
+            let oz = 0.35 + (frame as f64) * 0.04;
+            let mut pts = Vec::with_capacity(600 * 4);
+            for _ in 0..600 {
+                let az = next_f() * std::f32::consts::TAU;
+                let el = -0.35 + next_f() * 0.75;
+                let r = 0.4 + next_f() * 1.4;
+                pts.extend_from_slice(&[
+                    ox as f32 + r * el.cos() * az.cos(),
+                    oy as f32 + r * el.cos() * az.sin(),
+                    oz as f32 + r * el.sin(),
+                    1.0,
+                ]);
+            }
+            let _ = map.update([ox, oy, oz], &pts);
+            if frame == 5 {
+                let _ = map.clear_occupied_box([ox + 0.2, oy - 0.2, oz - 0.1], [ox + 0.5, oy + 0.2, oz + 0.2]);
+            }
+            if frame == 7 {
+                let _ = map.prune_ray_adjacent_ghosts(1, -1.0, 2.0, [ox, oy, oz]);
+            }
+            // Verify occ_block_count and occ_block_bits match occupied_bits exactly.
+            let [bx_cnt, by_cnt, bz_cnt] = map.brick_dims;
+            let mut ref_occ_cnt = vec![0u16; bx_cnt * by_cnt * bz_cnt];
+            for pz in 0..sz {
+                for py in 0..sy {
+                    for px in 0..sx {
+                        let p = (pz * sy + py) * sx + px;
+                        if test_bit(&map.occupied_bits, p) {
+                            let bx = px >> 3;
+                            let by = py >> 3;
+                            let bz = pz >> 2;
+                            if bx < bx_cnt && by < by_cnt && bz < bz_cnt {
+                                ref_occ_cnt[(bz * by_cnt + by) * bx_cnt + bx] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(map.occ_block_count, ref_occ_cnt, "({sx},{sy},{sz}) frame {frame}: occ_block_count");
+            for (bi, &cnt) in ref_occ_cnt.iter().enumerate() {
+                assert_eq!(
+                    test_bit(&map.occ_block_bits, bi),
+                    cnt > 0,
+                    "({sx},{sy},{sz}) frame {frame}: occ_block_bits[{bi}]"
+                );
+            }
+        }
+    }
+
+    // Zero-circularity direct parity check of `update_stale_adj_free_from_rays` against the
+    // brute-force 6-neighbor loop across aligned, row-seam-crossing, and non-aligned grids.
+    for (sx, sy, sz) in [(64usize, 16usize, 8usize), (130usize, 18usize, 8usize), (37usize, 13usize, 7usize)] {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: sx,
+            size_y: sy,
+            size_z: sz,
+            ..LocalMapConfig::default()
+        };
+        let total = sx * sy * sz;
+        let plane = sx * sy;
+        let mut rng = 0xCAFE_BABE_9876_5432u64;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+        for &(rx, ry, rz) in &[(0, 0, 0), (1, 1, 1), (sx - 1, sy - 1, sz - 1), (sx / 2, sy / 2, sz / 2)] {
+            let mut map = LocalObstacleMap::new(cfg).unwrap();
+            map.ring = [rx, ry, rz];
+            map.initialized = true;
+            for p in 0..total {
+                let r = next_u64();
+                if (r & 7) == 0 {
+                    set_bit(&mut map.occupied_bits, p);
+                    let init_mask = ((r >> 4) & 0x3F) as u8;
+                    for d in 0..6 {
+                        if (init_mask & (1u8 << d)) != 0 {
+                            set_bit(&mut map.adj_free_bits[d], p);
+                        }
+                    }
+                    map.hit_bounds.insert(
+                        p as u32,
+                        HitCell {
+                            bounds: [0.0; 6],
+                            last_scan: if (r & 8) == 0 { 1 } else { 5 },
+                        },
+                    );
+                }
+                if ((r >> 12) & 3) == 0 {
+                    set_bit(&mut map.ray_seen_mask, p);
+                }
+                if ((r >> 16) & 1) == 0 {
+                    set_bit(&mut map.known_free_bits, p);
+                }
+            }
+            for wi in 0..map.ray_seen_mask.len() {
+                if map.ray_seen_mask[wi] != 0 {
+                    map.dirty_ray_words.push(wi as u32);
+                }
+            }
+            // Compute exact brute-force reference 6-bit mask per cell in `hit_bounds`.
+            let next_scan = 5u32;
+            let mut ref_masks = std::collections::HashMap::with_capacity(map.hit_bounds.len());
+            for (&phys_u32, cell) in &map.hit_bounds {
+                let p = phys_u32 as usize;
+                let mut adj = 0u8;
+                for d in 0..6 {
+                    if test_bit(&map.adj_free_bits[d], p) {
+                        adj |= 1u8 << d;
+                    }
+                }
+                if cell.last_scan >= next_scan {
+                    adj = 0;
+                } else if test_bit(&map.occupied_bits, p) {
+                    let pz = p / plane;
+                    let rem = p - pz * plane;
+                    let py = rem / sx;
+                    let px = rem - py * sx;
+                    let lx = unwrap_sub(px, rx, sx);
+                    let ly = unwrap_sub(py, ry, sy);
+                    let lz = unwrap_sub(pz, rz, sz);
+                    let nbs = [
+                        (lx > 0, (pz * sy + py) * sx + if px == 0 { sx - 1 } else { px - 1 }, 1u8),
+                        (lx + 1 < sx, (pz * sy + py) * sx + if px + 1 == sx { 0 } else { px + 1 }, 2u8),
+                        (ly > 0, (pz * sy + if py == 0 { sy - 1 } else { py - 1 }) * sx + px, 4u8),
+                        (ly + 1 < sy, (pz * sy + if py + 1 == sy { 0 } else { py + 1 }) * sx + px, 8u8),
+                        (lz > 0, ((if pz == 0 { sz - 1 } else { pz - 1 }) * sy + py) * sx + px, 16u8),
+                        (lz + 1 < sz, ((if pz + 1 == sz { 0 } else { pz + 1 }) * sy + py) * sx + px, 32u8),
+                    ];
+                    for (ok, np, bit) in nbs {
+                        if ok && test_bit(&map.ray_seen_mask, np) && test_bit(&map.known_free_bits, np) {
+                            adj |= bit;
+                        }
+                    }
+                }
+                ref_masks.insert(phys_u32, adj);
+            }
+            map.update_stale_adj_free_from_rays();
+            // Simulate current-scan hit clear (runs right after Phase 2 in `update`).
+            let cur_hits: Vec<usize> = map
+                .hit_bounds
+                .iter()
+                .filter_map(|(&p, c)| (c.last_scan >= next_scan).then_some(p as usize))
+                .collect();
+            for p in cur_hits {
+                for d in 0..6 {
+                    clear_bit(&mut map.adj_free_bits[d], p);
+                }
+            }
+            for &phys_u32 in map.hit_bounds.keys() {
+                let p = phys_u32 as usize;
+                let mut got = 0u8;
+                for d in 0..6 {
+                    if test_bit(&map.adj_free_bits[d], p) {
+                        got |= 1u8 << d;
+                    }
+                }
+                assert_eq!(
+                    got, ref_masks[&phys_u32],
+                    "adj_free_bits mismatch on ({sx},{sy},{sz}) ring=({rx},{ry},{rz}) p={phys_u32}"
+                );
+            }
+        }
     }
 }

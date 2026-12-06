@@ -155,8 +155,8 @@ def test_cpp_slam_adapter_forwards_ltlio_lidar_update_diagnostics_unchanged() ->
 def test_ltlio_degeneracy_reaches_gateway_sse_and_rest_without_semantic_policy() -> None:
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import LocalizationStatusResponse
-    from gateway.services.runtime_status import build_localization_status
-    from gateway.services.sse import subscribe
+    from gateway.services.runtime.runtime_status import build_localization_status
+    from gateway.services.viewer.sse import subscribe
 
     adapter = CppSlamStatusAdapterModule()
     gateway = GatewayModule()

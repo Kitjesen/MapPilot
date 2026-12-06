@@ -1,11 +1,9 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 
 pub const CELL_FREE: i8 = 0;
 pub const CELL_OCCUPIED: i8 = 100;
 pub const CELL_UNKNOWN: i8 = -1;
 
-const NEIGHBOR_4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const NEIGHBOR_8: [(i32, i32); 8] = [
     (-1, -1),
     (-1, 0),
@@ -149,19 +147,6 @@ pub fn cell_to_world(grid: &GridView<'_>, row: i32, col: i32) -> (f64, f64) {
 }
 
 #[inline]
-fn can_traverse(grid: &GridView<'_>, row: i32, col: i32, next_row: i32, next_col: i32) -> bool {
-    if !grid.is_free(next_row, next_col) {
-        return false;
-    }
-    let dr = next_row - row;
-    let dc = next_col - col;
-    if dr != 0 && dc != 0 {
-        return grid.is_free(row + dr, col) && grid.is_free(row, col + dc);
-    }
-    true
-}
-
-#[inline]
 pub(crate) fn mix64(mut value: u64) -> u64 {
     value ^= value >> 30;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -251,37 +236,74 @@ pub fn has_free_line_of_sight(grid: &GridView<'_>, from: LtExplorePose2D, to: Lt
     }
 }
 
-#[derive(Clone, Copy)]
-struct QueueEntry {
-    dist: f64,
-    row: i32,
-    col: i32,
+/// Monotone 65-bucket radix min-heap on non-negative `f64::to_bits()` for O(N) 2D Dijkstra.
+struct RadixMinHeapF64 {
+    buckets: [Vec<(u64, u32)>; 65],
+    non_empty: u128,
+    last: u64,
+    scratch: Vec<(u64, u32)>,
 }
 
-impl PartialEq for QueueEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.dist.to_bits() == other.dist.to_bits()
-            && self.row == other.row
-            && self.col == other.col
+impl RadixMinHeapF64 {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            non_empty: 0,
+            last: 0,
+            scratch: Vec::new(),
+        }
     }
-}
 
-impl Eq for QueueEntry {}
-
-impl PartialOrd for QueueEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    #[inline(always)]
+    fn bucket_of(key: u64, last: u64) -> usize {
+        let diff = key ^ last;
+        if diff == 0 {
+            0
+        } else {
+            (64 - diff.leading_zeros()) as usize
+        }
     }
-}
 
-impl Ord for QueueEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap matching C++ std::greater<std::tuple<double, int, int>>.
-        other
-            .dist
-            .total_cmp(&self.dist)
-            .then_with(|| other.row.cmp(&self.row))
-            .then_with(|| other.col.cmp(&self.col))
+    #[inline(always)]
+    fn push(&mut self, dist: f64, pos: u32) {
+        let key = dist.to_bits();
+        let bi = Self::bucket_of(key, self.last);
+        self.buckets[bi].push((key, pos));
+        self.non_empty |= 1u128 << bi;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(f64, u32)> {
+        if self.non_empty == 0 {
+            return None;
+        }
+        let bi = self.non_empty.trailing_zeros() as usize;
+        if bi == 0 {
+            let (k, p) = self.buckets[0].pop().unwrap();
+            if self.buckets[0].is_empty() {
+                self.non_empty &= !1u128;
+            }
+            return Some((f64::from_bits(k), p));
+        }
+        self.non_empty &= !(1u128 << bi);
+        std::mem::swap(&mut self.scratch, &mut self.buckets[bi]);
+        let mut min_k = u64::MAX;
+        for &(k, _) in &self.scratch {
+            if k < min_k {
+                min_k = k;
+            }
+        }
+        self.last = min_k;
+        for (k, p) in self.scratch.drain(..) {
+            let nb = Self::bucket_of(k, min_k);
+            self.buckets[nb].push((k, p));
+            self.non_empty |= 1u128 << nb;
+        }
+        let (k, p) = self.buckets[0].pop().unwrap();
+        if self.buckets[0].is_empty() {
+            self.non_empty &= !1u128;
+        }
+        Some((f64::from_bits(k), p))
     }
 }
 
@@ -311,27 +333,30 @@ where
     }
     result.robot_cell = robot_cell;
 
+    let w = grid.width as usize;
+    let h = grid.height as usize;
     let cell_count = grid.cells.len();
+    let cells = grid.cells;
     result.reachable = vec![0u8; cell_count];
     result.travel_distance_m = vec![f64::INFINITY; cell_count];
 
-    let mut queue = BinaryHeap::new();
+    let step_orth = grid.resolution;
+    let step_diag = DIAGONAL_COST * grid.resolution;
+    let mut queue = RadixMinHeapF64::new();
     let start_index = grid.index(robot_cell.row, robot_cell.col);
     result.travel_distance_m[start_index] = 0.0;
-    queue.push(QueueEntry {
-        dist: 0.0,
-        row: robot_cell.row,
-        col: robot_cell.col,
-    });
+    queue.push(0.0, start_index as u32);
 
     let mut iterations: usize = 0;
-    while let Some(entry) = queue.pop() {
-        let position = grid.index(entry.row, entry.col);
-        if entry.dist > result.travel_distance_m[position] + 1e-9 {
+    let reachable = &mut result.reachable;
+    let dists = &mut result.travel_distance_m;
+    while let Some((dist, pos_u32)) = queue.pop() {
+        let pos = pos_u32 as usize;
+        if dist > dists[pos] + 1e-9 {
             continue;
         }
-        if result.reachable[position] == 0 {
-            result.reachable[position] = 1;
+        if reachable[pos] == 0 {
+            reachable[pos] = 1;
             result.reachable_free_cells += 1;
         }
         iterations += 1;
@@ -340,50 +365,100 @@ where
             return result;
         }
 
-        for &(dr, dc) in &NEIGHBOR_8 {
-            let next_row = entry.row + dr;
-            let next_col = entry.col + dc;
-            if !can_traverse(grid, entry.row, entry.col, next_row, next_col) {
-                continue;
+        let row = pos / w;
+        let col = pos - row * w;
+        let has_u = row > 0;
+        let has_d = row + 1 < h;
+        let has_l = col > 0;
+        let has_r = col + 1 < w;
+
+        let free_u = has_u && cells[pos - w] == CELL_FREE;
+        let free_d = has_d && cells[pos + w] == CELL_FREE;
+        let free_l = has_l && cells[pos - 1] == CELL_FREE;
+        let free_r = has_r && cells[pos + 1] == CELL_FREE;
+
+        let nd_orth = dist + step_orth;
+        if free_u {
+            let np = pos - w;
+            if nd_orth + 1e-9 < dists[np] {
+                dists[np] = nd_orth;
+                queue.push(nd_orth, np as u32);
             }
-            let next_position = grid.index(next_row, next_col);
-            let step = (if dr != 0 && dc != 0 {
-                DIAGONAL_COST
-            } else {
-                1.0
-            }) * grid.resolution;
-            let next_distance = entry.dist + step;
-            if next_distance + 1e-9 < result.travel_distance_m[next_position] {
-                result.travel_distance_m[next_position] = next_distance;
-                queue.push(QueueEntry {
-                    dist: next_distance,
-                    row: next_row,
-                    col: next_col,
-                });
+        }
+        if free_d {
+            let np = pos + w;
+            if nd_orth + 1e-9 < dists[np] {
+                dists[np] = nd_orth;
+                queue.push(nd_orth, np as u32);
+            }
+        }
+        if free_l {
+            let np = pos - 1;
+            if nd_orth + 1e-9 < dists[np] {
+                dists[np] = nd_orth;
+                queue.push(nd_orth, np as u32);
+            }
+        }
+        if free_r {
+            let np = pos + 1;
+            if nd_orth + 1e-9 < dists[np] {
+                dists[np] = nd_orth;
+                queue.push(nd_orth, np as u32);
+            }
+        }
+
+        let nd_diag = dist + step_diag;
+        if free_u && free_l {
+            let np = pos - w - 1;
+            if cells[np] == CELL_FREE && nd_diag + 1e-9 < dists[np] {
+                dists[np] = nd_diag;
+                queue.push(nd_diag, np as u32);
+            }
+        }
+        if free_u && free_r {
+            let np = pos - w + 1;
+            if cells[np] == CELL_FREE && nd_diag + 1e-9 < dists[np] {
+                dists[np] = nd_diag;
+                queue.push(nd_diag, np as u32);
+            }
+        }
+        if free_d && free_l {
+            let np = pos + w - 1;
+            if cells[np] == CELL_FREE && nd_diag + 1e-9 < dists[np] {
+                dists[np] = nd_diag;
+                queue.push(nd_diag, np as u32);
+            }
+        }
+        if free_d && free_r {
+            let np = pos + w + 1;
+            if cells[np] == CELL_FREE && nd_diag + 1e-9 < dists[np] {
+                dists[np] = nd_diag;
+                queue.push(nd_diag, np as u32);
             }
         }
     }
 
     let mut frontier = vec![0u8; cell_count];
-    for row in 0..grid.height {
-        for col in 0..grid.width {
-            let position = grid.index(row, col);
+    for row in 0..h {
+        let row_off = row * w;
+        let has_u = row > 0;
+        let has_d = row + 1 < h;
+        for col in 0..w {
+            let position = row_off + col;
             if result.reachable[position] == 0 {
                 continue;
             }
-            for &(dr, dc) in &NEIGHBOR_4 {
-                let next_row = row + dr;
-                let next_col = col + dc;
-                if grid.in_bounds(next_row, next_col) && grid.at(next_row, next_col) == CELL_UNKNOWN
-                {
-                    frontier[position] = 1;
-                    result.frontier_cells += 1;
-                    if result.frontier_cells > max_frontier_cells {
-                        result.resource_limited = true;
-                        result.reason = "resource_limit_frontier_cells";
-                        return result;
-                    }
-                    break;
+            let touches_unknown = (has_u && cells[position - w] == CELL_UNKNOWN)
+                || (has_d && cells[position + w] == CELL_UNKNOWN)
+                || (col > 0 && cells[position - 1] == CELL_UNKNOWN)
+                || (col + 1 < w && cells[position + 1] == CELL_UNKNOWN);
+            if touches_unknown {
+                frontier[position] = 1;
+                result.frontier_cells += 1;
+                if result.frontier_cells > max_frontier_cells {
+                    result.resource_limited = true;
+                    result.reason = "resource_limit_frontier_cells";
+                    return result;
                 }
             }
         }

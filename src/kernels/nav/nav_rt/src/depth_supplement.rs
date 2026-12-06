@@ -201,6 +201,7 @@ pub struct DepthSupplementFilter {
     frame_counts: HashMap<(i32, i32, i32), u16>,
     stats: DepthStats,
     last_applied_mono_s: Option<f64>,
+    last_source_stamp_s: Option<f64>,
 }
 
 impl DepthSupplementFilter {
@@ -225,6 +226,7 @@ impl DepthSupplementFilter {
                 ..DepthStats::default()
             },
             last_applied_mono_s: None,
+            last_source_stamp_s: None,
         }
     }
 
@@ -257,6 +259,13 @@ impl DepthSupplementFilter {
         }
         if !intr.is_valid() || !mono_s.is_finite() {
             return false;
+        }
+        if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
+            if let Some(prev_stamp) = self.last_source_stamp_s {
+                if frame.stamp_s <= prev_stamp + 1e-9 {
+                    return false;
+                }
+            }
         }
         let min_period_s = 1.0 / self.cfg.max_hz.clamp(1.0, 30.0);
         if let Some(prev_s) = self.last_applied_mono_s {
@@ -429,6 +438,9 @@ impl DepthSupplementFilter {
         }
 
         self.last_applied_mono_s = Some(mono_s);
+        if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
+            self.last_source_stamp_s = Some(frame.stamp_s);
+        }
         self.stats.frames_applied += 1;
         self.stats.last_mono_s = Some(mono_s);
         self.rebuild_confirmed()
@@ -610,7 +622,9 @@ mod tests {
         let frame = make_u16_frame(24, 24, &depths, 100.0);
 
         for i in 0..3 {
-            let changed = filter.ingest_frame(&frame, &intr, &pose, 0.45, 10.0 + i as f64 * 0.1);
+            let mut f = frame.clone();
+            f.stamp_s = 100.0 + i as f64 * 0.1;
+            let changed = filter.ingest_frame(&f, &intr, &pose, 0.45, 10.0 + i as f64 * 0.1);
             assert!(!changed);
         }
         assert!(filter.confirmed_points().is_empty());
@@ -688,11 +702,12 @@ mod tests {
                 }
             }
         }
-        let frame = make_u16_frame(w, h, &depths, 100.0);
+        let frame_a = make_u16_frame(w, h, &depths, 100.0);
+        let frame_b = make_u16_frame(w, h, &depths, 100.15);
 
-        assert!(!filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.0));
+        assert!(!filter.ingest_frame(&frame_a, &intr, &map_body, support_h, 10.0));
         assert_eq!(filter.stats().confirmed_voxels, 0);
-        assert!(filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.15));
+        assert!(filter.ingest_frame(&frame_b, &intr, &map_body, support_h, 10.15));
 
         let box_hits: Vec<[f64; 3]> = filter
             .confirmed_points()
@@ -708,5 +723,48 @@ mod tests {
         assert!(filter.stats().ground_samples >= 15);
         assert!(filter.stats().ground_delta_z_m.unwrap().abs() < 0.04);
         assert!(filter.stats().ground_pitch_err_deg.unwrap().abs() < 2.0);
+    }
+
+    #[test]
+    fn duplicate_source_stamp_ignored() {
+        let pose6 = [0.423359, -0.000496, 0.113707, -1.919862, 0.0, -FRAC_PI_2];
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: pose6,
+            extrinsic_set: true,
+            pixel_stride: 2,
+            min_frame_hits: 1,
+            confirm_frames: 2,
+            max_hz: 30.0,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let intr = make_intr(32, 24, 30.0, 30.0);
+        let pose = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.39,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+        let depths = vec![0.8; 32 * 24];
+        let frame_a = make_u16_frame(32, 24, &depths, 100.0);
+        let frame_dup = make_u16_frame(32, 24, &depths, 100.0);
+        let frame_b = make_u16_frame(32, 24, &depths, 100.15);
+
+        assert!(!filter.ingest_frame(&frame_a, &intr, &pose, 0.39, 10.0));
+        assert_eq!(filter.stats().frames_applied, 1);
+
+        // Even past min_period_s, identical stamp_s must not count toward 2-frame confirmation.
+        assert!(!filter.ingest_frame(&frame_dup, &intr, &pose, 0.39, 10.2));
+        assert_eq!(filter.stats().frames_applied, 1);
+        assert_eq!(filter.stats().confirmed_voxels, 0);
+
+        assert!(filter.ingest_frame(&frame_b, &intr, &pose, 0.39, 10.35));
+        assert_eq!(filter.stats().frames_applied, 2);
+        assert!(filter.stats().confirmed_voxels > 0);
     }
 }

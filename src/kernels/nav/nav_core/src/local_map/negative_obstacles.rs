@@ -39,13 +39,60 @@ impl LocalObstacleMap {
         measured_out: &mut [u8],
         known_free: &[u8],
     ) -> usize {
+        if known_free.len() < self.bitmap_bytes {
+            return 0;
+        }
+        self.overlay_negative_obstacles_impl(
+            ground_z,
+            robot_xy,
+            mapped_path,
+            support_height_m,
+            inflated_out,
+            measured_out,
+            Some(known_free),
+        )
+    }
+
+    /// Zero-copy variant for in-process callers: reads `self.known_free_bits`
+    /// directly in the 3 m local horizon without unpacking a full 500 KB bitmap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay_negative_obstacles_with_path_internal(
+        &mut self,
+        ground_z: f64,
+        robot_xy: [f64; 2],
+        mapped_path: &[[f64; 3]],
+        support_height_m: f64,
+        inflated_out: &mut [u8],
+        measured_out: &mut [u8],
+    ) -> usize {
+        self.overlay_negative_obstacles_impl(
+            ground_z,
+            robot_xy,
+            mapped_path,
+            support_height_m,
+            inflated_out,
+            measured_out,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_negative_obstacles_impl(
+        &mut self,
+        ground_z: f64,
+        robot_xy: [f64; 2],
+        mapped_path: &[[f64; 3]],
+        support_height_m: f64,
+        inflated_out: &mut [u8],
+        measured_out: &mut [u8],
+        known_free: Option<&[u8]>,
+    ) -> usize {
         if !self.initialized
             || !ground_z.is_finite()
             || !robot_xy[0].is_finite()
             || !robot_xy[1].is_finite()
             || inflated_out.len() < self.bitmap_bytes
             || measured_out.len() < self.bitmap_bytes
-            || known_free.len() < self.bitmap_bytes
         {
             return 0;
         }
@@ -509,11 +556,16 @@ impl LocalObstacleMap {
 
         let mut raw_count = 0usize;
         if any_active_col {
-            let kf_len = known_free.len();
+            let kf_ring = &self.known_free_bits;
+            let rx = self.ring[0];
+            let ry = self.ring[1];
+            let rz = self.ring[2];
+            let first_x = sx - rx;
             for lz in drop_z0..=drop_z1 {
                 let lz_i16 = lz as i16;
                 let free_ok = lz_i16 <= max_free_base;
                 let z_off = lz * plane;
+                let p_plane = wrap_add(rz, lz, sz) * plane;
                 for r in 0..bh {
                     let aw_row = r * row_words;
                     if active_words[aw_row..aw_row + row_words]
@@ -524,6 +576,7 @@ impl LocalObstacleMap {
                     }
                     let ly = by0 + r;
                     let row_lin = z_off + ly * sx;
+                    let p_row = p_plane + wrap_add(ry, ly, sy) * sx;
                     let sub_row = r * bw;
                     for rw in 0..row_words {
                         let act = active_words[aw_row + rw];
@@ -532,7 +585,8 @@ impl LocalObstacleMap {
                         }
                         let c0 = rw << 6;
                         let count = (bw - c0).min(64);
-                        let bit_start = row_lin + bx0 + c0;
+                        let lx = bx0 + c0;
+                        let bit_start = row_lin + lx;
                         let byte_start = bit_start >> 3;
                         let bit_off = (bit_start & 7) as u32;
                         let read_aligned_u64 = |buf: &[u8]| -> u64 {
@@ -560,10 +614,23 @@ impl LocalObstacleMap {
                                 acc
                             }
                         };
-                        let fw = if free_ok && byte_start < kf_len {
-                            read_aligned_u64(known_free)
-                        } else {
+                        let fw = if !free_ok {
                             0
+                        } else if let Some(kf) = known_free {
+                            if byte_start < kf.len() {
+                                read_aligned_u64(kf)
+                            } else {
+                                0
+                            }
+                        } else if lx + count <= first_x {
+                            read_u64_bits(kf_ring, p_row + rx + lx, count)
+                        } else if lx >= first_x {
+                            read_u64_bits(kf_ring, p_row + (lx - first_x), count)
+                        } else {
+                            let n1 = first_x - lx;
+                            let n2 = count - n1;
+                            read_u64_bits(kf_ring, p_row + rx + lx, n1)
+                                | (read_u64_bits(kf_ring, p_row, n2) << n1)
                         };
                         let ow = if byte_start < meas_len {
                             read_aligned_u64(measured_out)
@@ -931,7 +998,7 @@ impl LocalObstacleMap {
             if !test_bit(&self.occupied_bits, p) {
                 continue;
             }
-            if self.scan_seq.saturating_sub(cell.last_scan) < min_age_scans {
+            if self.scan_seq.saturating_sub(u64::from(cell.last_scan)) < min_age_scans {
                 continue;
             }
             let pz = p / plane;
@@ -982,7 +1049,7 @@ impl LocalObstacleMap {
                     has_occ_neighbor = true;
                     break;
                 }
-                if (cell.adj_free_mask & (1u8 << dir_i)) != 0
+                if test_bit(&self.adj_free_bits[dir_i], p)
                     && test_bit(&self.known_free_bits, np)
                 {
                     free_neighbors += 1;
@@ -1000,6 +1067,7 @@ impl LocalObstacleMap {
             if test_bit(&self.occupied_bits, p) {
                 clear_bit(&mut self.occupied_bits, p);
                 self.occupied_count -= 1;
+                self.dec_occ_block(p);
                 self.hit_bounds.remove(&(p as u32));
                 self.inflation_dirty = true;
                 if !self.inf_all_dirty {
@@ -1593,7 +1661,7 @@ impl LocalObstacleMap {
             if !((phys_u32 >= p_lo1 && phys_u32 < p_hi1) || (z_second > 0 && phys_u32 < p_hi2)) {
                 continue;
             }
-            if self.scan_seq.saturating_sub(cell.last_scan) > MAX_LIVE_OBS_AGE_SCANS {
+            if self.scan_seq.saturating_sub(u64::from(cell.last_scan)) > MAX_LIVE_OBS_AGE_SCANS {
                 continue;
             }
             let p = phys_u32 as usize;
