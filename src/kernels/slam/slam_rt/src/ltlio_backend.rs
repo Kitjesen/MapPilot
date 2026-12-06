@@ -93,6 +93,7 @@ struct AsyncRelocalizeJob {
     global_cancel: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
     alignment_update: bool,
+    odom_body: Pose3d,
     started_at: Instant,
 }
 
@@ -1049,13 +1050,14 @@ impl LtlioBackend {
                 true,
             )
         };
-        self.apply_relocalize_outcome(outcome, true)
+        self.apply_relocalize_outcome(outcome, true, Some(odom_body))
     }
 
     fn apply_relocalize_outcome(
         &mut self,
         outcome: RelocalizeOutcome,
         alignment_update: bool,
+        odom_body: Option<Pose3d>,
     ) -> Status {
         let icp = &outcome.icp;
         self.outputs.relocalization_engine = outcome.engine.clone();
@@ -1121,6 +1123,11 @@ impl LtlioBackend {
         } else {
             &self.reloc_gate_cfg
         };
+        let current_map_body = if alignment_update {
+            odom_body.map(|ob| compose_poses(&current_map_odom, &ob))
+        } else {
+            None
+        };
         let gate_in = RelocalizationGateInput {
             converged: icp.converged,
             fitness: icp.fitness,
@@ -1130,6 +1137,8 @@ impl LtlioBackend {
             alignment_update,
             current_map_odom,
             candidate_map_odom: outcome.map_odom,
+            current_map_body,
+            candidate_map_body: current_map_body.map(|_| outcome.map_body),
         };
         let decision = evaluate_relocalization_gate(gate_cfg, &gate_in);
         if !decision.accepted {
@@ -1956,7 +1965,7 @@ impl SlamBackend for LtlioBackend {
                 _ => reloc.global_relocalize(&self.latest_registered_body, &odom_body),
             }
         };
-        self.apply_relocalize_outcome(outcome, alignment_update)
+        self.apply_relocalize_outcome(outcome, alignment_update, Some(odom_body))
     }
 
     fn start_relocalize_async(
@@ -2038,6 +2047,7 @@ impl SlamBackend for LtlioBackend {
             global_cancel: self.global_cancel.clone(),
             handle: Some(handle),
             alignment_update,
+            odom_body,
             started_at,
         });
         Status::ok("async_relocalization_started")
@@ -2069,7 +2079,7 @@ impl SlamBackend for LtlioBackend {
                 message: "async_relocalization_empty_result".to_owned(),
                 ..RelocalizeOutcome::default()
             });
-        Some(self.apply_relocalize_outcome(outcome, job.alignment_update))
+        Some(self.apply_relocalize_outcome(outcome, job.alignment_update, Some(job.odom_body)))
     }
 
     fn relocalize_async_in_flight(&self) -> bool {
@@ -2104,6 +2114,17 @@ impl SlamBackend for LtlioBackend {
         // Clear one-shot jump flag at the start of the next tick so downstream
         // consumers observe each discrete relocalization jump exactly once.
         self.outputs.map_frame_jump = false;
+        // Detect dead LiDAR while IMU keeps advancing stamp_s.
+        if self.frontend.is_imu_initialized()
+            && self.outputs.state == SlamState::Tracking
+            && self.last_lidar_stamp_s.is_finite()
+            && self.last_imu_stamp_s.is_finite()
+            && self.last_imu_stamp_s - self.last_lidar_stamp_s > 3.0
+        {
+            self.outputs.state = SlamState::Lost;
+            self.outputs.reason = "lidar_stream_stale".to_owned();
+            self.outputs.localization_quality = 0.0;
+        }
         Status::ok_default()
     }
 

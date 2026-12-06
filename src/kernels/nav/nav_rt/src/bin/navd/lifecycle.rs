@@ -204,6 +204,7 @@ impl NavdRuntime {
         self.pose = None;
         self.pose_tf = None;
         self.pose_buf.clear();
+        self.pending_cloud = None;
         self.last_odom_mono_s = -1.0;
         if clear_map_odom {
             self.map_odom_tf = None;

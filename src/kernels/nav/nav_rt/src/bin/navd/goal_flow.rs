@@ -265,7 +265,7 @@ impl NavdRuntime {
         };
         let start_to_goal_xy = (goal_xyz[0] - start_pos[0]).hypot(goal_xyz[1] - start_pos[1]);
         let keep_running = continue_motion
-            && self.active_goal.is_some()
+            && self.active_goal.as_ref().is_some_and(|g| !g.paused)
             && !self.nav_fsm.recovering()
             && self.tracker.has_path();
 
@@ -904,9 +904,9 @@ impl NavdRuntime {
                     if !matches {
                         continue;
                     }
-                    let (goal_epoch, was_replan) = {
+                    let (goal_epoch, was_replan, was_paused) = {
                         let g = self.active_goal.as_ref().unwrap();
-                        (g.goal_epoch, g.replan_in_flight)
+                        (g.goal_epoch, g.replan_in_flight, g.paused)
                     };
                     match result {
                         Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
@@ -952,28 +952,38 @@ impl NavdRuntime {
                                 Some(goal_yaw),
                                 align_yaw,
                             );
-                            if was_replan {
-                                let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
+                            if was_paused {
+                                // Keep the goal paused while storing the planned path for RESUME.
+                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
+                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                                self.planning_state = enums::NavigationPlanningState::READY;
+                                self.execution_state = enums::NavigationExecutionState::IDLE;
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                self.failure_code.clear();
                             } else {
-                                let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-                            }
-                            self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                            self.planning_state = enums::NavigationPlanningState::READY;
-                            self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                            self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                            self.failure_code.clear();
-                            self.emit_goal_status(
-                                goal_pub,
-                                &task_id,
-                                &request_id,
-                                goal_epoch,
-                                enums::NavigationGoalState::PATH_ACTIVE,
                                 if was_replan {
-                                    "path_replanned"
+                                    let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
                                 } else {
-                                    "path_active"
-                                },
-                            );
+                                    let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                                }
+                                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                                self.planning_state = enums::NavigationPlanningState::READY;
+                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                                self.failure_code.clear();
+                                self.emit_goal_status(
+                                    goal_pub,
+                                    &task_id,
+                                    &request_id,
+                                    goal_epoch,
+                                    enums::NavigationGoalState::PATH_ACTIVE,
+                                    if was_replan {
+                                        "path_replanned"
+                                    } else {
+                                        "path_active"
+                                    },
+                                );
+                            }
                         }
                         Ok(pr) => {
                             let reason = if !pr.failure_reason.is_empty() {
@@ -983,7 +993,15 @@ impl NavdRuntime {
                             } else {
                                 "plan_failed".to_owned()
                             };
-                            if was_replan {
+                            if was_replan && was_paused {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.replan_in_flight = false;
+                                }
+                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
+                                self.planning_state = enums::NavigationPlanningState::FAILED;
+                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                            } else if was_replan {
                                 self.prune_cleared_fsm_blockages(mono_s, None, true);
                                 let on_stair = self
                                     .pose
@@ -1049,7 +1067,15 @@ impl NavdRuntime {
                             }
                         }
                         Err(reason) => {
-                            if was_replan {
+                            if was_replan && was_paused {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.replan_in_flight = false;
+                                }
+                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
+                                self.planning_state = enums::NavigationPlanningState::FAILED;
+                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                            } else if was_replan {
                                 self.prune_cleared_fsm_blockages(mono_s, None, true);
                                 let on_stair = self
                                     .pose

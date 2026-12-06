@@ -71,6 +71,8 @@ struct LoopState<'a> {
     last_stop_log_key: String,
     last_stop_log_ns: i64,
     suppressed_stop_logs: u64,
+    last_nonzero_accepted_seq: u64,
+    zero_confirm_seq: u64,
 }
 
 impl<'a> LoopState<'a> {
@@ -96,11 +98,28 @@ impl<'a> LoopState<'a> {
             last_stop_log_key: String::new(),
             last_stop_log_ns: 0,
             suppressed_stop_logs: 0,
+            last_nonzero_accepted_seq: 0,
+            zero_confirm_seq: 0,
         })
     }
 
+    /// Advance the published stop-confirmation sequence when the driver enforces zero output
+    /// without a Brainstem `WalkChecked` RPC (lease lost, RC preemption, or motors disabled).
+    fn note_zero_without_walk(&mut self) {
+        let floor = self
+            .stats
+            .control
+            .accepted_sequence
+            .max(self.last_nonzero_accepted_seq);
+        if floor > 0 && self.zero_confirm_seq <= floor {
+            self.zero_confirm_seq = floor.saturating_add(1);
+        }
+    }
+
     fn publish_control_state(&self, bus: &mut dyn DriverBus) -> bool {
-        bus.write_control_state(&self.stats.control, self.stats.zero_output, wall_epoch_s())
+        let mut ctrl = self.stats.control.clone();
+        ctrl.accepted_sequence = ctrl.accepted_sequence.max(self.zero_confirm_seq);
+        bus.write_control_state(&ctrl, self.stats.zero_output, wall_epoch_s())
     }
 
     fn write_status(&self, body: &dyn Body) {
@@ -158,6 +177,7 @@ impl<'a> LoopState<'a> {
                 self.stats.control.lease_valid = false;
                 self.stats.control.reason = success_reason.to_string();
                 self.stats.zero_output = true;
+                self.note_zero_without_walk();
                 self.stats.last_error.clear();
                 return true;
             }
@@ -300,6 +320,7 @@ impl<'a> LoopState<'a> {
                 && !result.state.lease_valid
             {
                 self.stats.zero_output = true;
+                self.note_zero_without_walk();
                 self.stats.last_send_s = wall_epoch_s();
                 self.stats.last_output_kind = "preempted_zero".to_string();
                 self.idle_lease_since_ns = 0;
@@ -318,6 +339,12 @@ impl<'a> LoopState<'a> {
 
         self.stats.last_error.clear();
         self.stats.zero_output = action.velocity.is_zero();
+        self.zero_confirm_seq = self
+            .zero_confirm_seq
+            .max(self.stats.control.accepted_sequence);
+        if !self.stats.zero_output {
+            self.last_nonzero_accepted_seq = self.zero_confirm_seq;
+        }
         self.stats.last_send_s = wall_epoch_s();
         self.stats.last_output_kind = output_kind(action).to_string();
         let body_snap = self.stats.body;
@@ -586,6 +613,10 @@ pub fn run_driver_loop(
                     state.stats.backend_calls += u64::from(res.calls);
                     state.apply_result(body, res);
                     state.stats.ready = res.state.ready;
+                    if res.stop_confirmed {
+                        state.stats.zero_output = state.stats.connected;
+                        state.note_zero_without_walk();
+                    }
                 }
             }
             let _ = bus.write_posture_ack(&reply.ack, wall_epoch_s());
@@ -696,6 +727,7 @@ pub fn run_driver_loop(
                         state.stats.last_reason = action.reason.name().to_string();
                         state.stats.zero_output = state.stats.connected;
                         if state.stats.connected {
+                            state.note_zero_without_walk();
                             state.stats.last_send_s = wall_epoch_s();
                             state.stats.last_output_kind = "idle_no_lease".to_string();
                             let body_snap = state.stats.body;

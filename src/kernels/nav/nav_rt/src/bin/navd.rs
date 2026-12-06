@@ -874,6 +874,8 @@ impl NavdRuntime {
                 (true, "estop_cleared".to_owned())
             }
             enums::NavigationCommandKind::PAUSE_TASK => {
+                // Cancel any queued continue_motion replacement so it cannot supersede the pause.
+                self.cancel_pending_goal("paused", goal_pub);
                 if let Some(g) = self.active_goal.as_mut() {
                     g.paused = true;
                     let tid = g.task_id.clone();
@@ -2059,7 +2061,8 @@ impl NavdRuntime {
                             > self.cfg.heading_align_enter_rad
                         || self.scene.predicted_volume_count() > 0))))
             || (recovery_active && !recovery_escaping);
-        let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.to_pose6d().pitch);
+        // Safety gate cylinder tilt expects nose-up > 0, opposite to REP-103 +Y Euler pitch.
+        let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
         let support_h = self
             .cfg
             .octo_options
@@ -2900,7 +2903,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 rt.teleop_avoid.reset();
                 rt.operator.clear("map_frame_jump");
                 rt.smoother.reset();
-                rt.reset_spatial_state(false, Some(&global_path_pub));
+                // Clear stale pre-jump map->odom TF so odom/clouds wait for a post-jump /tf.
+                rt.reset_spatial_state(true, Some(&global_path_pub));
                 rt.last_tf_jump_mono_s = mono_s;
                 status_dirty = true;
             }

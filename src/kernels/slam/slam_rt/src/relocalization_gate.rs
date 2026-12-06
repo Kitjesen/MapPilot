@@ -47,6 +47,10 @@ pub struct RelocalizationGateInput {
     pub alignment_update: bool,
     pub current_map_odom: Pose3d,
     pub candidate_map_odom: Pose3d,
+    /// Optional body poses in `map` frame; when provided, translation jump checks
+    /// measure physical body displacement instead of lever-arm `map->odom` origin shift.
+    pub current_map_body: Option<Pose3d>,
+    pub candidate_map_body: Option<Pose3d>,
 }
 
 impl Default for RelocalizationGateInput {
@@ -60,6 +64,8 @@ impl Default for RelocalizationGateInput {
             alignment_update: false,
             current_map_odom: Pose3d::default(),
             candidate_map_odom: Pose3d::default(),
+            current_map_body: None,
+            candidate_map_body: None,
         }
     }
 }
@@ -173,9 +179,13 @@ pub fn evaluate_relocalization_gate(
         decision.reason = "relocalization_current_transform_invalid".to_owned();
         return decision;
     }
-    let dx = input.candidate_map_odom.x - input.current_map_odom.x;
-    let dy = input.candidate_map_odom.y - input.current_map_odom.y;
-    let dz = input.candidate_map_odom.z - input.current_map_odom.z;
+    let (ref_pos, cand_pos) = match (input.current_map_body, input.candidate_map_body) {
+        (Some(cur), Some(cand)) if cur.is_finite() && cand.is_finite() => (cur, cand),
+        _ => (input.current_map_odom, input.candidate_map_odom),
+    };
+    let dx = cand_pos.x - ref_pos.x;
+    let dy = cand_pos.y - ref_pos.y;
+    let dz = cand_pos.z - ref_pos.z;
     decision.correction_translation_m = (dx * dx + dy * dy + dz * dz).sqrt();
     decision.correction_yaw_rad = angle_distance(
         pose_yaw(&input.candidate_map_odom),
@@ -258,6 +268,8 @@ mod tests {
             alignment_update: true,
             current_map_odom: make_pose(0.0, 0.0, 0.0, 0.0),
             candidate_map_odom: make_pose(0.2, 0.05, 0.0, 0.0),
+            current_map_body: None,
+            candidate_map_body: None,
         };
         assert!(evaluate_relocalization_gate(&config, &update).accepted);
 
@@ -320,6 +332,45 @@ mod tests {
         assert_eq!(
             evaluate_relocalization_gate(&config, &update).reason,
             "relocalization_yaw_jump_rejected"
+        );
+    }
+
+    // Small yaw drift correction far from odom origin must not fail lever-arm map->odom shift.
+    #[test]
+    fn alignment_gate_uses_body_displacement() {
+        let config = RelocalizationGateConfig {
+            max_alignment_translation_m: 0.60,
+            max_alignment_yaw_rad: 8.0_f64.to_radians(),
+            ..RelocalizationGateConfig::default()
+        };
+        // Robot at x = 50 m in odom; 1 deg yaw correction shifts map->odom origin by ~0.87 m
+        // while physical robot body displacement in map is 0.05 m.
+        let dyaw = 1.0_f64.to_radians();
+        let mut cand_map_odom = make_pose(0.0, dyaw, 0.0, 0.0);
+        cand_map_odom.y = -50.0 * dyaw.sin();
+        let input = RelocalizationGateInput {
+            converged: true,
+            fitness: 0.02,
+            inliers: 100,
+            evaluated_points: 100,
+            pos_cov_trace: 0.05,
+            alignment_update: true,
+            current_map_odom: make_pose(0.0, 0.0, 0.0, 0.0),
+            candidate_map_odom: cand_map_odom,
+            current_map_body: Some(make_pose(50.0, 0.0, 0.0, 0.0)),
+            candidate_map_body: Some(make_pose(50.05, dyaw, 0.0, 0.0)),
+        };
+        let decision = evaluate_relocalization_gate(&config, &input);
+        assert!(decision.accepted, "unexpected reject: {}", decision.reason);
+        assert!((decision.correction_translation_m - 0.05).abs() < 1e-6);
+
+        let big_body_jump = RelocalizationGateInput {
+            candidate_map_body: Some(make_pose(50.8, dyaw, 0.0, 0.0)),
+            ..input
+        };
+        assert_eq!(
+            evaluate_relocalization_gate(&config, &big_body_jump).reason,
+            "relocalization_translation_jump_rejected"
         );
     }
 }

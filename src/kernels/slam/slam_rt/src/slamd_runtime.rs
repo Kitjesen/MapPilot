@@ -1537,7 +1537,7 @@ struct MapTrackingState {
     waits: u64,
     last_success_s: f64,
     last_attempt_s: f64,
-    last_scan_s: f64,
+    last_scan_sequence: u64,
     in_flight_global: bool,
     global_failures: u32,
     global_cooldown_until_s: f64,
@@ -1563,7 +1563,7 @@ impl MapTrackingState {
             waits: 0,
             last_success_s: -1.0,
             last_attempt_s: -1.0,
-            last_scan_s: -1.0,
+            last_scan_sequence: 0,
             in_flight_global: false,
             global_failures: 0,
             global_cooldown_until_s: -1.0,
@@ -1575,7 +1575,7 @@ impl MapTrackingState {
         self.successes = 0;
         self.last_success_s = -1.0;
         self.last_attempt_s = -1.0;
-        self.last_scan_s = -1.0;
+        self.last_scan_sequence = 0;
         self.reset_global_cooldown();
     }
 
@@ -3178,7 +3178,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 tracking.successes += 1;
                 tracking.last_success_s = mono_s();
                 tracking.last_attempt_s = tracking.last_success_s;
-                tracking.last_scan_s = -1.0;
+                tracking.last_scan_sequence = 0;
                 tracking.seed = None;
                 tracking.seed_explicit = false;
                 if !tracking.path.is_empty() {
@@ -3261,7 +3261,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 } else if out.observation_sequence == 0 {
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_unavailable");
-                } else if (out.stamp_s - tracking.last_scan_s).abs() <= 1.0e-6 {
+                } else if out.observation_sequence == tracking.last_scan_sequence {
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_stale");
                 } else if let Some(search) = map_tracking_search(
@@ -3274,7 +3274,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         tracking.waits += 1;
                         eprintln!("track_against_map waiting: global_relocalization_cooldown");
                     } else {
-                        tracking.last_scan_s = out.stamp_s;
+                        tracking.last_scan_sequence = out.observation_sequence;
                         tracking.attempts += 1;
                         let recovery_seed = if tracking.seed.is_none()
                             && search == RelocalizationSearch::Automatic
@@ -3319,7 +3319,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         }
                     }
                 } else {
-                    tracking.last_scan_s = out.stamp_s;
+                    tracking.last_scan_sequence = out.observation_sequence;
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: initial_pose_required");
                 }

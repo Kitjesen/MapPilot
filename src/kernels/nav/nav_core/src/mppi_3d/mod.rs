@@ -1195,12 +1195,15 @@ impl Mppi3dController {
                 );
                 if best_k.is_none() {
                     ctx.reverse_yield = true;
+                    // In tight corridors strict reverse already ran above, so escalate straight
+                    // to relaxed reverse; in open corridors try strict reverse before relaxed.
+                    relaxed_dyn = tight_corridor;
                     self.eval_range(
                         rev_start..rev_end,
                         &ctx,
                         flat_fast,
                         true,
-                        !tight_corridor,
+                        tight_corridor,
                         prune_margin,
                         &mut min_cost,
                         &mut best_k,
@@ -1208,6 +1211,7 @@ impl Mppi3dController {
                         &mut best_eval,
                     );
                     if best_k.is_none() && !tight_corridor {
+                        relaxed_dyn = true;
                         self.eval_range(
                             rev_start..rev_end,
                             &ctx,

@@ -156,9 +156,21 @@ def localizer_algorithm_healthy(
     health_source = (
         str(diagnostics.get("health_source") or diagnostics.get("localizer_health_source") or "").strip().lower()
     )
-    icp_fitness = _as_float(diagnostics.get("icp_fitness"), icp_quality)
+    is_native_confidence = health_source in {
+        "slam_runtime",
+        "cpp_slam_status_snapshot",
+        "cpp_slam_status_json",
+    }
+    icp_fitness = (
+        None
+        if is_native_confidence
+        else _as_float(diagnostics.get("icp_fitness"), icp_quality)
+    )
     health_fitness = _as_float(diagnostics.get("localizer_health_fitness"), None)
-    icp_ok = any(value is not None and 0.0 < value < 0.5 for value in (icp_fitness, health_fitness))
+    # Native SLAM emits [0, 1] confidence (higher is better), never residual fitness (< 0.5).
+    icp_ok = not is_native_confidence and any(
+        value is not None and 0.0 < value < 0.5 for value in (icp_fitness, health_fitness)
+    )
     pose_fresh, _ = classify_pose_freshness(diagnostics)
     cloud_fresh = _cloud_fresh(diagnostics)
     odom_cloud_ok = (
@@ -167,11 +179,16 @@ def localizer_algorithm_healthy(
         and cloud_fresh
         and reported in {"", *TRACKING_STATES}
     )
+    raw_confidence = diagnostics.get("quality")
+    if raw_confidence is None:
+        raw_confidence = diagnostics.get("confidence")
+    native_confidence = _as_float(raw_confidence, icp_quality)
     cpp_status_snapshot_ok = (
-        health_source in {"slam_runtime", "cpp_slam_status_snapshot", "cpp_slam_status_json"}
+        is_native_confidence
         and pose_fresh is not False
         and reported in TRACKING_STATES
-        and float(diagnostics.get("quality", diagnostics.get("confidence", 0.0)) or 0.0) >= 0.5
+        and native_confidence is not None
+        and native_confidence >= 0.5
     )
 
     return (

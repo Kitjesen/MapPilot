@@ -220,6 +220,12 @@ impl RigidTransform {
             yaw,
         }
     }
+
+    /// Forward-nose elevation angle (`> 0` when body `+X` tilts upward in world `+Z`).
+    /// Standard REP-103 `to_pose6d().pitch` is a right-handed `+Y` rotation (`< 0` nose-up).
+    pub fn nose_up_pitch(&self) -> f64 {
+        self.rot_matrix()[2][0].clamp(-1.0, 1.0).asin()
+    }
 }
 
 pub struct TransformBuffer {
@@ -1129,5 +1135,26 @@ mod tests {
         assert!((mid.tx - 1.0).abs() < 1e-6);
         assert!((mid.tz - 0.5).abs() < 1e-6);
         assert!((mid.to_pose6d().yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
+    }
+
+    // REP-103 uphill nose-up tilt yields negative Euler pitch but positive nose_up_pitch.
+    #[test]
+    fn nose_up_pitch_sign_matches_body_forward_z() {
+        let slope_rad = 0.5_f64.atan();
+        // Right-handed rotation about +Y by -slope_rad tilts body +X upward (+Z).
+        let half = -0.5 * slope_rad;
+        let tf = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.5,
+            qx: 0.0,
+            qy: half.sin(),
+            qz: 0.0,
+            qw: half.cos(),
+            stamp_s: 1.0,
+        };
+        assert!(tf.rotate([1.0, 0.0, 0.0])[2] > 0.44);
+        assert!((tf.to_pose6d().pitch + slope_rad).abs() < 1e-9);
+        assert!((tf.nose_up_pitch() - slope_rad).abs() < 1e-9);
     }
 }
