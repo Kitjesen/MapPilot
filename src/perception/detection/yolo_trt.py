@@ -3,30 +3,12 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from perception.detection.detector_base import Detection2D
-from perception.tracking.native_byte_tracker import NativeByteTracker
-
-
-@dataclass
-class _TrackedDetection(Detection2D):
-    track_id: int | None = None
-
-
-class _TrackerInput:
-    def __init__(self, detections: list[Detection2D]) -> None:
-        self.conf = np.asarray([item.score for item in detections], dtype=np.float32)
-        self.cls = np.zeros(len(detections), dtype=np.float32)
-        self.xyxy = (
-            np.stack([item.bbox for item in detections]).astype(np.float32, copy=False)
-            if detections
-            else np.empty((0, 4), dtype=np.float32)
-        )
-        self._orig_indices = np.arange(len(detections), dtype=np.int32)
+from perception.tracking.native_byte_tracker import NativeByteTracker, TrackerInput
 
 
 class YoloTensorRTDetector:
@@ -34,6 +16,8 @@ class YoloTensorRTDetector:
 
     INPUT_SIZE = 640
     OUTPUT_SHAPE = (5, 8400)
+    has_internal_tracker = True
+    tracker_backend_name = "native_bytetrack"
 
     def __init__(
         self,
@@ -110,13 +94,13 @@ class YoloTensorRTDetector:
             top=top,
         )
         timestamp, self._source_ts = self._source_ts, None
-        tracks = self._tracker.update(_TrackerInput(detections), bgr, timestamp=timestamp)
+        tracks = self._tracker.update(TrackerInput(detections), bgr, timestamp=timestamp)
         tracked: list[Detection2D] = []
         for row in tracks:
             detection_index = int(row[7])
             source = detections[detection_index]
             tracked.append(
-                _TrackedDetection(
+                Detection2D(
                     bbox=np.asarray(row[:4], dtype=np.float32),
                     score=float(row[5]),
                     label=source.label,
@@ -129,6 +113,10 @@ class YoloTensorRTDetector:
     def set_source_ts(self, source_ts: float) -> None:
         """Receive the next frame's source time so track motion follows real elapsed time."""
         self._source_ts = float(source_ts)
+
+    def reset_tracker(self) -> None:
+        """Reset internal 2-D tracks when the active camera stream restarts."""
+        self._tracker.reset()
 
     def shutdown(self) -> None:
         if self._handle is not None:

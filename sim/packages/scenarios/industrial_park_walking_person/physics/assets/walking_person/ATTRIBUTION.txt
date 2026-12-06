@@ -1,0 +1,10 @@
+Asset: Walking person (version 3)
+Author / Publisher: Open Robotics (OSRF), originally exported via MakeHuman
+Source: https://app.gazebosim.org/OpenRobotics/fuel/models/Walking%20person
+License: Creative Commons Zero v1.0 Universal (CC0 1.0)
+         https://creativecommons.org/publicdomain/zero/1.0/
+
+Local conversion:
+- Source COLLADA meshes/walking.dae converted to Wavefront OBJ sub-meshes per material.
+- Upright Z-up, soles grounded at z=0.0, uniform scaled to 1.72 m height, oriented facing +Y.
+- Diffuse textures converted to PNG (<=1024 px) for MuJoCo 2D texture mapping.

@@ -842,6 +842,10 @@ class InstanceTracker(BeliefPropagationMixin):
             return 0.0
         return float(np.dot(a, b) / (norm_a * norm_b))
 
+    def get_scene_graph_dict(self) -> dict:
+        """Export the current hierarchical scene graph directly without JSON round-tripping."""
+        return self._serializer.to_dict(self)
+
     def get_scene_graph_json(self) -> str:
         """
         导出完整场景图为 JSON (SG-Nav 风格)。

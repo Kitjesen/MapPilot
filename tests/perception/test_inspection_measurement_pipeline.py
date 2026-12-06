@@ -18,7 +18,7 @@ from sim.scripts.mujoco.formal_measurements import FormalMeasurements, planned_m
 from sim.scripts.mujoco.native_sensor_records import HEADER, RECORD_MEASUREMENT
 
 from gateway.routes.inspection import register_inspection_routes
-from gateway.services.inspection_task_lifecycle import InspectionTaskTimeline
+from gateway.services.inspection.inspection_task_lifecycle import InspectionTaskTimeline
 from perception.inspection.bridge_module import InspectionEvidenceModule
 from runtime.contracts.inspection_evidence import InspectionEvidenceStore
 from runtime.endpoints.dds.measurement import measurement_from_record

@@ -31,18 +31,15 @@ class TestPersonTrackerUpdate:
         assert tracker.status()["dino_event"] == "matched_local"
         assert tracker.identity_candidate() is None
 
-    def test_update_finds_person(self):
-        """Test update finds person."""
+    def test_unlocked_update_returns_false(self):
+        """Unlocked tracker must not implicitly auto-pick a person."""
         tracker = PersonTracker()
         objects = [
             _person_obj(5.0, 3.0),
             {"label": "chair", "position": [1, 2, 0], "confidence": 0.8},
         ]
-        assert tracker.update(objects) is True
-        pos = tracker.get_person_position()
-        assert pos is not None
-        assert abs(pos[0] - 5.0) < 0.01
-        assert abs(pos[1] - 3.0) < 0.01
+        assert tracker.update(objects) is False
+        assert tracker.get_person_position() is None
 
     def test_update_no_person_returns_false(self):
         """Test update no person returns false."""
@@ -54,23 +51,25 @@ class TestPersonTrackerUpdate:
         assert tracker.update(objects) is False
         assert tracker.get_person_position() is None
 
-    def test_update_picks_highest_confidence(self):
-        """Test update picks highest confidence."""
+    def test_update_tracks_locked_person_by_id(self):
+        """Locked tracker updates only the matched locked person."""
         tracker = PersonTracker()
+        tracker.lock_target({"id": "target", "label": "person", "position": [1.0, 1.0, 0.0], "confidence": 0.5, "ts": 1.0})
         objects = [
-            _person_obj(1.0, 1.0, conf=0.5),
-            _person_obj(10.0, 10.0, conf=0.95),
+            {"id": "target", "label": "person", "position": [1.1, 1.0, 0.0], "confidence": 0.5, "ts": 2.0},
+            {"id": "other", "label": "person", "position": [10.0, 10.0, 0.0], "confidence": 0.95, "ts": 2.0},
         ]
-        tracker.update(objects)
+        assert tracker.update(objects) is True
         pos = tracker.get_person_position()
         assert pos is not None
-        assert abs(pos[0] - 10.0) < 0.01
+        assert abs(pos[0] - 1.04) < 0.01
 
     def test_update_recognizes_synonyms(self):
         """Test update recognizes synonyms."""
         tracker = PersonTracker()
         for label in ("person", "people", "human", "pedestrian"):
             tracker.reset()
+            tracker.lock_target(_person_obj(1, 1, label=label))
             assert tracker.update([_person_obj(1, 1, label=label)]) is True
 
     def test_different_non_empty_track_id_cannot_replace_the_locked_person_by_distance(self):
@@ -253,9 +252,9 @@ class TestPersonTrackerUpdate:
     def test_ema_smoothing(self):
         """Test ema smoothing."""
         tracker = PersonTracker()
-        tracker.update([_person_obj(0.0, 0.0)])
+        tracker.lock_target(_person_obj(0.0, 0.0) | {"id": "p1"})
         time.sleep(0.02)
-        tracker.update([_person_obj(10.0, 0.0)])
+        tracker.update([_person_obj(10.0, 0.0) | {"id": "p1"}])
         pos = tracker.get_person_position()
         # EMA alpha=0.4: 0.4*10 + 0.6*0 = 4.0
         assert pos is not None
@@ -315,7 +314,7 @@ class TestPersonTrackerWaypoint:
     def test_get_follow_waypoint_basic(self):
         """Test get follow waypoint basic."""
         tracker = PersonTracker(follow_distance=2.0)
-        tracker.update([_person_obj(10.0, 0.0)])
+        tracker.lock_target(_person_obj(10.0, 0.0))
         wp = tracker.get_follow_waypoint([0.0, 0.0, 0.0])
         assert wp is not None
 
@@ -325,7 +324,7 @@ class TestPersonTrackerWaypoint:
     def test_get_follow_waypoint_behind_person(self):
         """Test get follow waypoint behind person."""
         tracker = PersonTracker(follow_distance=1.5)
-        tracker.update([_person_obj(5.0, 0.0)])
+        tracker.lock_target(_person_obj(5.0, 0.0))
         robot_pos = [0.0, 0.0, 0.0]
         wp = tracker.get_follow_waypoint(robot_pos)
         assert wp is not None
@@ -337,7 +336,7 @@ class TestPersonTrackerWaypoint:
     def test_get_follow_waypoint_returns_none_when_lost(self):
         """Test get follow waypoint returns none when lost."""
         tracker = PersonTracker(lost_timeout=0.05)
-        tracker.update([_person_obj(5.0, 3.0)])
+        tracker.lock_target(_person_obj(5.0, 3.0))
         time.sleep(0.1)
         wp = tracker.get_follow_waypoint([0.0, 0.0, 0.0])
         assert wp is None
@@ -351,7 +350,7 @@ class TestPersonTrackerWaypoint:
         """Test follow distance respected."""
         for dist in (1.0, 2.0, 3.0):
             tracker = PersonTracker(follow_distance=dist)
-            tracker.update([_person_obj(10.0, 0.0)])
+            tracker.lock_target(_person_obj(10.0, 0.0))
             wp = tracker.get_follow_waypoint([0.0, 0.0, 0.0], predict_dt=0.0)
             assert wp is not None
 
@@ -359,7 +358,7 @@ class TestPersonTrackerWaypoint:
 
     def test_person_inside_follow_distance_keeps_the_robot_in_place(self):
         tracker = PersonTracker(follow_distance=1.5)
-        tracker.update([_person_obj(1.0, 0.0, 1.2)])
+        tracker.lock_target(_person_obj(1.0, 0.0, 1.2))
 
         wp = tracker.get_follow_waypoint([0.0, 0.0, 0.2], predict_dt=0.0)
 
@@ -375,13 +374,13 @@ class TestPersonTrackerLostState:
     def test_not_lost_after_update(self):
         """Test not lost after update."""
         tracker = PersonTracker(lost_timeout=5.0)
-        tracker.update([_person_obj(1.0, 2.0)])
+        tracker.lock_target(_person_obj(1.0, 2.0))
         assert tracker.is_lost() is False
 
     def test_lost_after_timeout(self):
         """Test lost after timeout."""
         tracker = PersonTracker(lost_timeout=0.05)
-        tracker.update([_person_obj(1.0, 2.0)])
+        tracker.lock_target(_person_obj(1.0, 2.0))
         assert tracker.is_lost() is False
         time.sleep(0.1)
         assert tracker.is_lost() is True
@@ -389,7 +388,7 @@ class TestPersonTrackerLostState:
     def test_reset_clears_state(self):
         """Test reset clears state."""
         tracker = PersonTracker()
-        tracker.update([_person_obj(5.0, 5.0)])
+        tracker.lock_target(_person_obj(5.0, 5.0))
         assert tracker.get_person_position() is not None
         tracker.reset()
         assert tracker.get_person_position() is None
@@ -404,7 +403,7 @@ class TestVelocityPrediction:
         first = _person_obj(0.0, 0.0)
         first["id"] = "person-1"
         first["ts"] = 20.0
-        tracker.update([first])
+        tracker.lock_target(first)
 
         now[0] = 100.01
         second = _person_obj(1.0, 0.0)
@@ -456,7 +455,7 @@ class TestVelocityPrediction:
         """Test velocity prediction."""
         tracker = PersonTracker(follow_distance=1.5)
 
-        tracker.update([_person_obj(0.0, 0.0)])
+        tracker.lock_target(_person_obj(0.0, 0.0))
         time.sleep(0.05)
 
         tracker.update([_person_obj(5.0, 0.0)])
@@ -470,23 +469,17 @@ class TestVelocityPrediction:
 
 
 class TestPersonTrackerReID:
-    @pytest.mark.parametrize("clip,osnet,dino,expected", [
-        (False, False, False, "none"),
-        (True, False, False, "clip"),
-        (False, True, False, "osnet"),
-        (True, True, False, "clip_osnet"),
-        (False, False, True, "dino"),
-        (True, False, True, "dino"),
-        (False, True, True, "dino"),
-        (True, True, True, "dino"),
+    @pytest.mark.parametrize("clip,dino,expected", [
+        (False, False, "none"),
+        (True, False, "clip"),
+        (False, True, "dino"),
+        (True, True, "dino"),
     ])
-    def test_status_reports_attached_appearance_encoders(self, clip, osnet, dino, expected):
+    def test_status_reports_attached_appearance_encoders(self, clip, dino, expected):
         tracker = PersonTracker()
         tracker.lock_target(_person_obj(1.0, 0.0))
         if clip:
             tracker.set_clip_encoder(MagicMock())
-        if osnet:
-            tracker.set_osnet_encoder(MagicMock())
         if dino:
             tracker.set_dino_encoder(MagicMock())
 
@@ -498,25 +491,20 @@ class TestPersonTrackerReID:
         assert tracker._adaptive_reid_threshold(3) == pytest.approx(0.60)
         assert tracker._adaptive_reid_threshold(5) == pytest.approx(0.70)
 
-    def test_osnet_match_stat_increments_on_reidentification(self):
+    def test_clip_ema_remains_unit_normalized(self):
         tracker = PersonTracker()
-        feature = np.ones(512, dtype=np.float32) / math.sqrt(512)
-        tracker._osnet_encoder = MagicMock(encode=MagicMock(return_value=feature))
-        tracker._person = TrackedPerson(
-            position=[1.0, 1.0, 0.0],
-            velocity=[0.0, 0.0],
-            osnet_feat=feature.copy(),
-        )
-        candidates = [{
-            "id": "unknown",
-            "label": "person",
-            "position": [6.0, 6.0, 0.0],
-            "bbox": [100, 100, 200, 300],
-            "confidence": 0.9,
-        }]
-
-        tracker._match_person(candidates, np.zeros((480, 640, 3), dtype=np.uint8))
-        assert tracker._reid_stats["osnet_match"] == 1
+        clip_encoder = MagicMock()
+        clip_encoder.encode_image.side_effect = [
+            np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            np.array([0.0, 1.0, 1.0], dtype=np.float32),
+        ]
+        tracker.set_clip_encoder(clip_encoder)
+        crop = np.ones((20, 20, 3), dtype=np.uint8)
+        tracker.lock_target({"id": "p1", "label": "person", "position": [1.0, 0.0, 0.0], "bbox": [0, 0, 20, 20], "ts": 1.0}, crop)
+        for ts in (2.0, 3.0):
+            assert tracker.update([{"id": "p1", "label": "person", "position": [1.0, 0.0, 0.0], "bbox": [0, 0, 20, 20], "ts": ts}], crop) is True
+            assert np.linalg.norm(tracker._person.appearance) == pytest.approx(1.0, abs=1e-6)
 
     def test_motion_prediction_advances_by_velocity(self):
         tracker = PersonTracker()
@@ -525,13 +513,10 @@ class TestPersonTrackerReID:
 
     def test_reid_stats_start_at_zero(self):
         assert PersonTracker()._reid_stats == {
-            "osnet_match": 0,
             "clip_fallback": 0,
             "motion_dominant": 0,
             "lost": 0,
             "dino_match": 0,
             "dino_rejected": 0,
             "track_continuation": 0,
-            "provisional": 0,
-            "provisional_revoked": 0,
         }

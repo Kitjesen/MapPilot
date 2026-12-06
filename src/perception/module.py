@@ -40,6 +40,7 @@ class PerceptionModule(Module, layer=3):
     navigation_state: In[NavigationState]
 
     observation: Out[SemanticObservation]
+    follow_observation: Out[SemanticObservation]
     scene_graph: Out[SceneGraph]
     detections_3d: Out[list]
     robot_pose: Out[PoseStamped]
@@ -84,6 +85,7 @@ class PerceptionModule(Module, layer=3):
         self._context_revision = self._synchronizer.context_revision()
         self._observation_sequence = 0
         self._spatial_reset_pending = False
+        self._last_worker_generation: int | None = None
         self._worker: threading.Thread | None = None
         self._accepting = False
         self._shutdown = False
@@ -362,8 +364,27 @@ class PerceptionModule(Module, layer=3):
                 if reset_spatial_context:
                     self._pipeline.reset_spatial_context()
 
+                generation = int(getattr(frame, "source_generation", 0) or 0)
+                if self._last_worker_generation is not None and generation != self._last_worker_generation:
+                    reset_camera = getattr(self._pipeline, "reset_camera_tracking", None)
+                    if callable(reset_camera):
+                        reset_camera()
+                self._last_worker_generation = generation
+
+                observe_frame = getattr(self._pipeline, "observe_frame", None)
+                finalize_scene_graph = getattr(self._pipeline, "finalize_scene_graph", None)
+                staged_follow = False
+                shared_sequence: int | None = None
+
                 try:
-                    outcome = self._pipeline.process(frame)
+                    if callable(observe_frame) and callable(finalize_scene_graph):
+                        stage = observe_frame(frame)
+                        if stage.outcome is None and stage.status in _PUBLISHABLE_OUTCOMES:
+                            shared_sequence = self._publish_follow_stage(frame, stage)
+                            staged_follow = True
+                        outcome = finalize_scene_graph(stage)
+                    else:
+                        outcome = self._pipeline.process(frame)
                 except Exception as exc:
                     logger.exception("Perception frame processing failed")
                     self._record_outcome("failed", type(exc).__name__)
@@ -392,6 +413,7 @@ class PerceptionModule(Module, layer=3):
 
                 robot_pose, runtime_detections, scene_graph = payload
                 detections = list(runtime_detections)
+                detections_3d = [item for item in detections if item.position is not None]
                 stale_reason = self._frame_stale_reason(frame)
                 if stale_reason:
                     self._record_failure(stale_reason)
@@ -405,10 +427,32 @@ class PerceptionModule(Module, layer=3):
                     outcome,
                     robot_pose,
                     detections,
+                    detections_3d,
                     scene_graph,
+                    sequence=shared_sequence,
+                    publish_follow=not staged_follow,
                 )
         finally:
             self._close_pipeline_once()
+
+    def _publish_follow_stage(self, frame: SynchronizedFrame, stage: Any) -> int | None:
+        with self._publish_lock:
+            if not self._can_publish():
+                return None
+            stale_reason = self._frame_stale_reason(frame)
+            if stale_reason:
+                self._record_failure(stale_reason)
+                return None
+            follow_obs = self._new_observation(
+                status=stage.status,
+                reason=stage.reason,
+                frame=frame,
+                robot_pose=stage.robot_pose,
+                detections=tuple(stage.runtime_all),
+                scene_graph=None,
+            )
+            self.follow_observation.publish(follow_obs)
+            return follow_obs.sequence
 
     def _publish_outputs(
         self,
@@ -416,7 +460,11 @@ class PerceptionModule(Module, layer=3):
         outcome: PerceptionOutcome,
         robot_pose: PoseStamped,
         detections: list[Any],
+        detections_3d: list[Any],
         scene_graph: SceneGraph,
+        *,
+        sequence: int | None = None,
+        publish_follow: bool = True,
     ) -> None:
         with self._publish_lock:
             if not self._can_publish():
@@ -432,9 +480,12 @@ class PerceptionModule(Module, layer=3):
                 robot_pose=robot_pose,
                 detections=tuple(detections),
                 scene_graph=scene_graph,
+                sequence=sequence,
             )
             with self._condition:
                 self._latest_published_ts = float(frame.timestamp)
+            if publish_follow:
+                self.follow_observation.publish(observation)
             self.observation.publish(observation)
             if not self._can_publish():
                 return
@@ -442,7 +493,7 @@ class PerceptionModule(Module, layer=3):
             self.robot_pose.publish(robot_pose)
             if not self._can_publish():
                 return
-            self.detections_3d.publish(detections)
+            self.detections_3d.publish(detections_3d)
             if not self._can_publish():
                 return
             self.scene_graph.publish(scene_graph)
@@ -464,13 +515,13 @@ class PerceptionModule(Module, layer=3):
         with self._publish_lock:
             if not self._can_publish():
                 return
-            self.observation.publish(
-                self._new_observation(
-                    status="unavailable",
-                    reason=reason,
-                    source_ts=source_ts,
-                )
+            observation = self._new_observation(
+                status="unavailable",
+                reason=reason,
+                source_ts=source_ts,
             )
+            self.follow_observation.publish(observation)
+            self.observation.publish(observation)
 
     def _new_observation(
         self,
@@ -482,8 +533,11 @@ class PerceptionModule(Module, layer=3):
         robot_pose: PoseStamped | None = None,
         detections: tuple[Any, ...] = (),
         scene_graph: SceneGraph | None = None,
+        sequence: int | None = None,
     ) -> SemanticObservation:
-        self._observation_sequence += 1
+        if sequence is None:
+            self._observation_sequence += 1
+            sequence = self._observation_sequence
         source_generation, map_id, content_epoch = self._synchronizer.context_token()
         if frame is not None:
             source_ts = frame.timestamp
@@ -498,7 +552,7 @@ class PerceptionModule(Module, layer=3):
                 pass  # Failed projection evidence must not become a second publishing error.
         return SemanticObservation(
             product_session_id=self._product_session_id,
-            sequence=self._observation_sequence,
+            sequence=sequence,
             source_ts=float(source_ts),
             completed_ts=time.time(),
             source_generation=source_generation,

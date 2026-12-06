@@ -1,6 +1,31 @@
 # 场景与素材来源记录
 
-更新日期：2026-10-20。下载、入库、UE兼容和物理交互是不同状态。
+最近一次资源核对为 2026-12-05。下文保留各批次的获取日期和验证范围。
+
+## 2026-12-05 四足导航场景来源
+
+优先试用三个有代表性的空间：多房间公寓、工业仓库和带平台的双层楼梯。前两者用于建图、重定位、语义巡检和绕障，第三个用于暴露上下层重叠、楼梯转弯和净空问题。
+
+| 来源 | 可以拿到什么 | 许可与 LingTu 接入条件 |
+| --- | --- | --- |
+| 亮源新创 LightNav-0.5 | 12 月 3 日报告提出 Light World Engine，以程序描述场景，改变布局、物体、光照和交通等条件，并生成路线与标注。官方报告 10,000+ 环境、约 20,000 小时训练数据。公开仓库附 ProcTHOR `val_2` 公寓；本次未找到全量世界引擎或训练场景下载。 | 公寓几何与材质由 Ai2 提供，CC BY 4.0。MuJoCo 演示代码有独立 Apache-2.0 许可，0.5 模型另有 Light License。场景可以单独取用，无须下载模型权重。[技术报告](https://www.lightorigins.cn/blog/lightnav-0.5) · [公寓演示](https://github.com/lightorigins/LightNav-0.5/tree/56fceb8ee07b0cdbc46230719829bf0813a7fe33/mujoco_demo) · [授权说明](https://github.com/lightorigins/LightNav-0.5/blob/56fceb8ee07b0cdbc46230719829bf0813a7fe33/THIRD_PARTY_NOTICES.md) |
+| TUM / Physicl Scenes | 6,499 个人工场景，包括 4,999 个家庭房间、1,300 个公共室内和 200 个室外，约 11.5 万个独立资产。含米制几何、碰撞壳、部件语义、PBR；质量与惯量由部件材质推算。适合公共场所视觉、遮挡和光照变化。 | 官方 Data 栏仍为 Coming soon，未见可下载场景包及适用数据许可。论文测试的是静态场景中的移动抓放。后续优先抽样公共室内和室外路线。[项目与数据状态](https://liu115.github.io/physicl-scenes/#data) · [论文及局限](https://arxiv.org/abs/2611.33137) |
+| Ai2 MolmoSpaces | 230,000+ 场景定义及元数据；提供 MuJoCo MJCF 和 Isaac USD 资源，可按子集取用。首个公寓可直接沿用亮源样例，之后再取 ProcTHOR 验证集中的其他布局。 | 非 Objaverse 数据子集标注 CC BY 4.0；Objaverse 子库的汇编许可与单件许可并存。官方的 `commercial_safe` 在数据生成时筛对象，基准回放仍使用指定资产。[发布说明](https://allenai.org/blog/molmospaces) · [下载与数据卡](https://huggingface.co/datasets/allenai/molmospaces) · [资产级许可查询](https://github.com/allenai/molmospaces/blob/main/docs/assets.md) |
+| NVIDIA PhysicalAI-SimReady-Warehouse-01 | 一个完整仓库与 753 个 OpenUSD 资产，约 15 GB。主场景引用子文件，可抽取货架、装卸区及通道，组合巡检路线。 | 该数据集明确 CC BY 4.0。带 USDPhysics 碰撞体，动态物件仍需配置刚体。从一条通道开始核对比例、接触和点云，再扩展到整仓。[官方数据卡、目录和主场景](https://huggingface.co/datasets/nvidia/PhysicalAI-SimReady-Warehouse-01/blob/main/README.md) |
+| Open Robotics SubT Urban | `Urban Stairwell Platform` v9 与 `Urban 2 Story` v14，两件均为 SDF + DAE。一个连接高低平台，一个包含楼梯和电梯井，可专测同一 XY 上的多层支撑。 | 两个模型均为 CC BY 4.0。SDF 用 DAE 作静态碰撞；转 MuJoCo 时要保留每级踏面、平台和井口，单个凸包会填平凹处。材质还引用其他 Fuel 资源。[楼梯模型与许可](https://fuel.gazebosim.org/1.0/OpenRobotics/models/Urban%20Stairwell%20Platform) · [双层模型与许可](https://fuel.gazebosim.org/1.0/OpenRobotics/models/Urban%202%20Story) · [MuJoCo 网格接触](https://mujoco.readthedocs.io/en/stable/XMLreference.html#asset-mesh) |
+| Princeton Infinigen | 用可重复的种子生成室内布局、自然地形和植被。适合为固定路线改变植被遮挡，或为同一任务生成新布局。 | 主仓库 BSD-3-Clause，第三方组件随其许可。整室导出为无关节 USD，官方整室测试范围为 Isaac Sim 室内场景；MJCF 导出说明针对可动单体。进入 LingTu 前仍需准备三维接触几何。[项目](https://infinigen.org/) · [导出边界](https://github.com/princeton-vl/infinigen/blob/main/docs/source/ExportingToSimulators.md) |
+| ETH Zürich GrandTour | ANYmal D 四足实采 LiDAR、相机、IMU、机身状态和参考轨迹。可按任务找工厂、车站、林地的实测片段，比较仿真中的遮挡、点云和定位漂移。 | 实采记录可通过 Zarr 下载，数据 CC BY-SA 4.0。作为回放对照，独立于可互动三维世界数量。[项目、许可与下载](https://grand-tour.leggedrobotics.com/) |
+
+### 本次取得的样本
+
+- `build/asset-research/procthor-val2-mujoco.zip` 包含公寓 `scene.xml`、依赖文件、原始路径映射、署名、许可说明和本机加载记录。上游固定在 `56fceb8ee07b0cdbc46230719829bf0813a7fe33`。原始路径有 Windows 不支持的冒号及过长文件名，本地包用短路径重写 MJCF 文件引用，保留网格和纹理原始字节。MuJoCo 3.10.0 成功编译并执行一次 `mj_forward`，解析 3,448 个 geom、2,143 个 mesh 和 92 张纹理，几何位置均为有限值。本次验证范围是独立场景加载。
+- `build/asset-research/subt-urban/stairwell-v9.zip` 和 `two-story-v14.zip` 为 Fuel 原始包，同目录有单件来源与许可。已经读到 SDF 中的 `meshes/stairwell_platform.dae` 和 `meshes/2story.dae` 碰撞引用；材质包含外部引用。后续需要按踏面与平台准备 MuJoCo 接触几何。
+
+### 如何扩充场景和任务
+
+亮源的 INSIGHT-Bench v1 另有 1,097 条评测样例，涉及 210 个场景。发布包附带其中 10 个 Habitat-GS 场景和对应的 279 条样例，其他场景按上游条件获取。其自由相机、平面距离与终帧视野评分适合语义找物。四足路线需要另测支撑、净空和安全停止。[数据与许可](https://huggingface.co/datasets/LightOriginsHQ/Light-INSIGHT-Bench) · [评分说明](https://huggingface.co/datasets/LightOriginsHQ/Light-INSIGHT-Bench/blob/main/LICENSE-NOTES.md)
+
+首轮建议为每类空间选两条路线，分别测原始布局、移动一处障碍、改变照明，共 18 个待运行任务。场景几何、路线和随机种子分别计数，同一底图的变体放在同一训练或评测分组。沿用现有 [SimCatalog](../catalog/README.md) 和 [WorldImporter](../catalog/importers/world.py)。静态 MJCF 候选入口要求内联几何、来源映射和测量，不接受带外部文件引用的原始 MJCF。先选一小段同步准备 MuJoCo 接触和 UE 视觉，跑通建图、存图、重载定位、到点或安全停止后，再扩展布局。
 
 ## 已选定产品背景：Factory Environment Collection
 
@@ -140,3 +165,9 @@ Epic Games官方免费示例，包含Quixel森林资产和PCG场景。
 2. 正常应动的零件必须独立：轮子、门、手轮；贴图不能在拆分时默默丢失。
 3. 视觉网格与简化碰撞代理分开；质量/摩擦无实测时标注设计假设。
 4. UE真机预览、接触、驱动、受阻、Reset逐项验收后才晋升为可运行资产。
+
+## 场景动态行人：OpenRobotics Walking person v3
+
+- 来源：[Gazebo Fuel OpenRobotics / Walking person](https://app.gazebosim.org/OpenRobotics/fuel/models/Walking%20person)（v3），原始作者 OpenRobotics（OSRF / MakeHuman 导出），**CC0 v1.0 Universal**。
+- 本地转换脚本：`sim/tools/assets/prepare_walking_person_mjcf.py`（Blender 5.2 平滑减面 + 分材质 OBJ/PNG 导出）。
+- 本地产物：`sim/packages/scenarios/industrial_park_walking_person/physics/assets/walking_person/`（含 `ATTRIBUTION.txt`），接入 `person_rgbd.xml`（身高 1.72 m、面向 `+Y`、可视化网格在 group 0、胶囊碰撞体在 group 3）。

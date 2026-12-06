@@ -59,6 +59,22 @@ class PerceptionOutcome:
     scene_graph: SceneGraph | None
 
 
+@dataclass(frozen=True)
+class PerceptionStage:
+    """Fast per-frame result before scene-graph association and serialization."""
+
+    frame: Any
+    robot_pose: PoseStamped
+    map_id: str
+    content_epoch: int
+    projected_3d: tuple[Detection3D, ...]
+    runtime_3d: tuple[CoreDetection3D, ...]
+    runtime_all: tuple[CoreDetection3D, ...]
+    status: CompleteStatus
+    reason: str
+    outcome: PerceptionOutcome | None = None
+
+
 class PerceptionPipeline:
     """Detect, project, track and assemble a scene graph behind one interface."""
 
@@ -123,8 +139,17 @@ class PerceptionPipeline:
         self._tracker = self._new_tracker()
         _close_resource(previous)
 
-    def process(self, frame: Any) -> PerceptionOutcome:
-        """Process one synchronized frame without publishing side effects."""
+    def reset_camera_tracking(self) -> None:
+        """Reset 2-D tracker state when the active camera stream restarts."""
+
+        if not self._ready or self._source is None:
+            return
+        reset_fn = getattr(self._source, "reset_tracking", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    def observe_frame(self, frame: Any) -> PerceptionStage:
+        """Run blur gate, 2-D detection/tracking, and RGB-D projection without scene-graph work."""
         if not self._ready or self._source is None or self._tracker is None:
             raise RuntimeError("perception_pipeline_not_ready")
 
@@ -140,9 +165,31 @@ class PerceptionPipeline:
                     else frame.color.to_bgr().data
                 )
                 if _image_is_blurry(blur_input, threshold=self._settings.laplacian_threshold):
-                    return self._discard("dropped", "blurry_image", frame.timestamp)
+                    return PerceptionStage(
+                        frame=frame,
+                        robot_pose=robot_pose,
+                        map_id=map_id,
+                        content_epoch=content_epoch,
+                        projected_3d=(),
+                        runtime_3d=(),
+                        runtime_all=(),
+                        status="negative",
+                        reason="blurry_image",
+                        outcome=self._discard("dropped", "blurry_image", frame.timestamp),
+                    )
             except (TypeError, ValueError):
-                return self._discard("dropped", "invalid_color_image", frame.timestamp)
+                return PerceptionStage(
+                    frame=frame,
+                    robot_pose=robot_pose,
+                    map_id=map_id,
+                    content_epoch=content_epoch,
+                    projected_3d=(),
+                    runtime_3d=(),
+                    runtime_all=(),
+                    status="negative",
+                    reason="invalid_color_image",
+                    outcome=self._discard("dropped", "invalid_color_image", frame.timestamp),
+                )
 
         try:
             raw_batch = self._source.observe(frame, self._settings.default_classes)
@@ -154,21 +201,91 @@ class PerceptionPipeline:
         except ValueError as exc:
             reason = str(exc)
             if reason.startswith(("unsupported_depth_format", "invalid_u16_depth_scale")):
-                return self._discard("dropped", reason, frame.timestamp)
-            logger.warning("Perception observation rejected: %s", exc)
-            return self._discard("failed", "detector_error", frame.timestamp)
+                outcome = self._discard("dropped", reason, frame.timestamp)
+            else:
+                logger.warning("Perception observation rejected: %s", exc)
+                outcome = self._discard("failed", "detector_error", frame.timestamp)
+            return PerceptionStage(
+                frame=frame,
+                robot_pose=robot_pose,
+                map_id=map_id,
+                content_epoch=content_epoch,
+                projected_3d=(),
+                runtime_3d=(),
+                runtime_all=(),
+                status="negative",
+                reason=outcome.reason,
+                outcome=outcome,
+            )
         except Exception as exc:
             logger.warning("Perception observation failed: %s", exc)
-            return self._discard("failed", "detector_error", frame.timestamp)
+            outcome = self._discard("failed", "detector_error", frame.timestamp)
+            return PerceptionStage(
+                frame=frame,
+                robot_pose=robot_pose,
+                map_id=map_id,
+                content_epoch=content_epoch,
+                projected_3d=(),
+                runtime_3d=(),
+                runtime_all=(),
+                status="negative",
+                reason="detector_error",
+                outcome=outcome,
+            )
 
-        if batch.observed_count > 0 and not batch.detections:
-            return self._discard("dropped", "projection_empty", frame.timestamp)
+        unprojected_people = tuple(getattr(batch, "unprojected_people", ()) or ())
+        if batch.observed_count > 0 and not batch.detections and not unprojected_people:
+            return PerceptionStage(
+                frame=frame,
+                robot_pose=robot_pose,
+                map_id=map_id,
+                content_epoch=content_epoch,
+                projected_3d=(),
+                runtime_3d=(),
+                runtime_all=(),
+                status="negative",
+                reason="projection_empty",
+                outcome=self._discard("dropped", "projection_empty", frame.timestamp),
+            )
 
         detections = tuple(batch.detections)
-        runtime_detections = to_runtime_detections(
-            detections,
+        runtime_3d = to_runtime_detections(detections, source_ts=frame.timestamp)
+        unprojected_runtime = to_unprojected_runtime_detections(
+            unprojected_people,
             source_ts=frame.timestamp,
         )
+        runtime_all = (*runtime_3d, *unprojected_runtime)
+        if not detections and unprojected_runtime:
+            status: CompleteStatus = "degraded"
+            reason = "projection_empty"
+        else:
+            status = "positive" if detections else "negative"
+            reason = ""
+        return PerceptionStage(
+            frame=frame,
+            robot_pose=robot_pose,
+            map_id=map_id,
+            content_epoch=content_epoch,
+            projected_3d=detections,
+            runtime_3d=runtime_3d,
+            runtime_all=runtime_all,
+            status=status,
+            reason=reason,
+        )
+
+    def finalize_scene_graph(self, stage: PerceptionStage) -> PerceptionOutcome:
+        """Update InstanceTracker and build SceneGraph after Follow observations are emitted."""
+        if stage.outcome is not None:
+            return stage.outcome
+
+        frame = stage.frame
+        detections = stage.projected_3d
+        runtime_3d = stage.runtime_3d
+        runtime_all = stage.runtime_all
+        robot_pose = stage.robot_pose
+        map_id = stage.map_id
+        content_epoch = stage.content_epoch
+
         try:
             observed_objects = self._tracker.update(
                 list(detections),
@@ -183,9 +300,9 @@ class PerceptionPipeline:
                 "degraded",
                 "tracker_error",
                 robot_pose,
-                runtime_detections,
+                runtime_all,
                 _fallback_scene_graph(
-                    runtime_detections,
+                    runtime_3d,
                     frame_id=frame.frame_id,
                     source_ts=frame.timestamp,
                     map_id=map_id,
@@ -194,11 +311,17 @@ class PerceptionPipeline:
                 frame.timestamp,
             )
 
+        observed_by_object_id: dict[str, CoreDetection3D] = {}
+        if detections and len(observed_objects) == len(runtime_3d):
+            for obj, det_3d in zip(observed_objects, runtime_3d):
+                observed_by_object_id[str(obj.object_id)] = det_3d
+
         try:
             scene_graph = _scene_graph_from_tracker(
                 self._tracker,
-                runtime_detections,
+                runtime_3d,
                 observed_ids={str(obj.object_id) for obj in observed_objects} if detections else set(),
+                observed_by_object_id=observed_by_object_id,
                 frame_id=frame.frame_id,
                 source_ts=frame.timestamp,
                 map_id=map_id,
@@ -210,9 +333,9 @@ class PerceptionPipeline:
                 "degraded",
                 "scene_graph_error",
                 robot_pose,
-                runtime_detections,
+                runtime_all,
                 _fallback_scene_graph(
-                    runtime_detections,
+                    runtime_3d,
                     frame_id=frame.frame_id,
                     source_ts=frame.timestamp,
                     map_id=map_id,
@@ -221,15 +344,19 @@ class PerceptionPipeline:
                 frame.timestamp,
             )
 
-        status: CompleteStatus = "positive" if detections else "negative"
         return self._complete(
-            status,
-            "",
+            stage.status,
+            stage.reason,
             robot_pose,
-            runtime_detections,
+            runtime_all,
             scene_graph,
             frame.timestamp,
         )
+
+    def process(self, frame: Any) -> PerceptionOutcome:
+        """Process one synchronized frame without publishing side effects."""
+        stage = self.observe_frame(frame)
+        return self.finalize_scene_graph(stage)
 
     def _new_tracker(self) -> Any:
         from perception.tracking.instance_tracker import InstanceTracker
@@ -353,6 +480,37 @@ def to_runtime_detections(
     return tuple(converted)
 
 
+def to_unprojected_runtime_detections(
+    detections: list[Any] | tuple[Any, ...],
+    *,
+    source_ts: float,
+) -> tuple[CoreDetection3D, ...]:
+    """Convert 2-D detections whose depth failed into 2-D-only selection candidates."""
+    converted: list[CoreDetection3D] = []
+    for detection in detections:
+        feature = getattr(detection, "features", None)
+        has_feature = feature is not None and np.asarray(feature).size > 0
+        dino_feature = getattr(detection, "dino_feature", None)
+        track_id = getattr(detection, "track_id", None)
+        converted.append(
+            CoreDetection3D(
+                id=f"track_{track_id}" if track_id is not None else "",
+                label=str(getattr(detection, "label", "")),
+                confidence=float(getattr(detection, "score", 0.0)),
+                position=None,
+                bbox_2d=[float(value) for value in detection.bbox],
+                clip_feature=np.asarray(feature) if has_feature else None,
+                dino_feature=(
+                    np.asarray(dino_feature, dtype=np.float32)
+                    if dino_feature is not None
+                    else None
+                ),
+                ts=float(source_ts),
+            )
+        )
+    return tuple(converted)
+
+
 def _robot_pose(matrix: np.ndarray, source_ts: float, frame_id: str) -> PoseStamped:
     yaw = float(np.arctan2(matrix[1, 0], matrix[0, 0]))
     return PoseStamped(
@@ -398,13 +556,19 @@ def _scene_graph_from_tracker(
     latest_detections: tuple[CoreDetection3D, ...],
     *,
     observed_ids: set[str],
+    observed_by_object_id: dict[str, CoreDetection3D] | None = None,
     frame_id: str,
     source_ts: float,
     map_id: str,
     content_epoch: int,
 ) -> SceneGraph:
-    data = json.loads(tracker.get_scene_graph_json())
+    data = (
+        tracker.get_scene_graph_dict()
+        if hasattr(tracker, "get_scene_graph_dict")
+        else json.loads(tracker.get_scene_graph_json())
+    )
     objects: list[CoreDetection3D] = []
+    id_lookup = observed_by_object_id or {}
     for raw in data.get("objects", []):
         position = raw.get("position", [0.0, 0.0, 0.0])
         if isinstance(position, dict):
@@ -415,13 +579,18 @@ def _scene_graph_from_tracker(
             px, py, pz = (float(position[index]) for index in range(3))
         label = str(raw.get("label", ""))
         object_id = str(raw.get("id", ""))
-        matched = _match_detection(latest_detections, label, px, py, pz) if object_id in observed_ids else None
+        matched = None
+        if object_id in observed_ids:
+            matched = id_lookup.get(object_id) or _match_detection(latest_detections, label, px, py, pz)
         bbox_2d: list[float] = []
         clip_feature = None
+        dino_feature = None
         if matched is not None:
             bbox_2d = list(matched.bbox_2d)
             if matched.clip_feature is not None:
                 clip_feature = np.array(matched.clip_feature, copy=True)
+            if matched.dino_feature is not None:
+                dino_feature = np.array(matched.dino_feature, copy=True)
         objects.append(
             CoreDetection3D(
                 id=object_id,
@@ -430,6 +599,7 @@ def _scene_graph_from_tracker(
                 position=Vector3(px, py, pz),
                 bbox_2d=bbox_2d,
                 clip_feature=clip_feature,
+                dino_feature=dino_feature,
                 # Zero would be replaced with wall-clock time by Detection3D.
                 ts=float(raw["last_observed_time"]) or -1.0,
             )
@@ -531,15 +701,24 @@ def _clone_detection(detection: CoreDetection3D) -> CoreDetection3D:
         id=detection.id,
         label=detection.label,
         confidence=detection.confidence,
-        position=Vector3(
-            detection.position.x,
-            detection.position.y,
-            detection.position.z,
+        position=(
+            Vector3(
+                detection.position.x,
+                detection.position.y,
+                detection.position.z,
+            )
+            if detection.position is not None
+            else None
         ),
         bbox_2d=list(detection.bbox_2d),
         clip_feature=(
             np.array(detection.clip_feature, copy=True)
             if detection.clip_feature is not None
+            else None
+        ),
+        dino_feature=(
+            np.array(detection.dino_feature, copy=True)
+            if detection.dino_feature is not None
             else None
         ),
         ts=detection.ts,
@@ -557,6 +736,8 @@ def _match_detection(
     best_distance = 1.5
     label_lower = label.lower() if label else ""
     for detection in detections:
+        if detection.position is None:
+            continue
         if label_lower and detection.label.lower() != label_lower:
             continue
         distance = math.hypot(

@@ -318,6 +318,49 @@ def _installed_stop_handlers(stop_event: threading.Event) -> Iterator[None]:
             signal.signal(candidate, previous)
 
 
+def _stage_child_assets(
+    staged_assets: dict[str, bytes],
+    existing_assets: Mapping[str, bytes],
+    child: Any,
+    entity_id: str,
+    model_path: Path,
+) -> None:
+    """Copy file-backed meshes and textures from an attached scenario child into staged_assets."""
+    base_dir = model_path.parent.resolve()
+    for collection_attr, dir_attr in (("meshes", "meshdir"), ("textures", "texturedir")):
+        sub_dir = str(getattr(child, dir_attr, "") or "").strip()
+        for item in getattr(child, collection_attr, ()):
+            raw_file = str(getattr(item, "file", "") or "").strip()
+            if not raw_file:
+                continue
+            rel = Path(*PurePosixPath(raw_file).parts)
+            candidates = (
+                [base_dir / sub_dir / rel, base_dir / rel] if sub_dir else [base_dir / rel]
+            )
+            source = next((cand.resolve() for cand in candidates if cand.is_file()), None)
+            if source is None:
+                raise FormalFeederError(
+                    f"Missing MuJoCo scenario asset '{raw_file}' referenced by {model_path}"
+                )
+            payload = source.read_bytes()
+            staged = f"scenario_assets/{entity_id}/{source.name}"
+            taken = staged_assets.get(staged) or existing_assets.get(staged)
+            if taken is not None and taken != payload:
+                suffix_idx = 2
+                while (
+                    f"scenario_assets/{entity_id}/{source.stem}_{suffix_idx}{source.suffix}"
+                    in staged_assets
+                    or f"scenario_assets/{entity_id}/{source.stem}_{suffix_idx}{source.suffix}"
+                    in existing_assets
+                ):
+                    suffix_idx += 1
+                staged = f"scenario_assets/{entity_id}/{source.stem}_{suffix_idx}{source.suffix}"
+            staged_assets[staged] = payload
+            item.file = staged
+        if hasattr(child, dir_attr):
+            setattr(child, dir_attr, "")
+
+
 class _Services:
     """Small dependency boundary for platform I/O and deterministic tests."""
 
@@ -502,14 +545,18 @@ class _Services:
         import mujoco
 
         spec = mujoco.MjSpec.from_file(str(world_path))
+        staged_assets: dict[str, bytes] = {}
         for entity, model_path in entities:
             child = mujoco.MjSpec.from_file(str(model_path))
+            _stage_child_assets(staged_assets, spec.assets, child, entity.entity_id, model_path)
             frame = spec.worldbody.add_frame(
                 name=f"{entity.entity_id}__frame",
                 pos=entity.position_m,
                 quat=entity.quaternion_wxyz,
             )
             spec.attach(child, prefix=f"{entity.entity_id}__", frame=frame)
+        if staged_assets:
+            spec.assets = {**spec.assets, **staged_assets}
         destination = world_path.with_name(f"{world_path.stem}.scenario.xml")
         destination.write_text(spec.to_xml(), encoding="utf-8")
         for name, payload in spec.assets.items():

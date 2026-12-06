@@ -3752,6 +3752,8 @@ def _run_phase(
             rgbd_follow_cmd.append("--auto-switch-mode")
         if manifest.get("rgbd_follow_lost_search_enabled") is False:
             rgbd_follow_cmd.append("--no-lost-search")
+        if manifest.get("rgbd_follow_engine"):
+            rgbd_follow_cmd.extend(["--engine", str(manifest["rgbd_follow_engine"])])
         rgbd_follow = ManagedProcess(
             "rgbd_follow",
             rgbd_follow_cmd,

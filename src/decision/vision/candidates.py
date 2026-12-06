@@ -7,17 +7,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from kernels.perception.vision_core.loader import load_vision_fn
 from runtime.msgs.semantic import Detection3D, SemanticObservation
 from runtime.tf.frames import map_frame_id
 
 
-def candidate_geometry(observation: SemanticObservation | None, box: list[float], position: list[float]) -> dict:
+def candidate_geometry(observation: SemanticObservation | None, box: list[float], position: list[float] | None) -> dict:
     """Summarize the supplied observation; never fetch a different depth frame."""
-    point = np.asarray(position, dtype=float)
     geometry = {"frame_id": map_frame_id(), "position_m": None, "camera_position_m": None, "distance_m": None,
                 "depth": {"available": False, "reason": "missing_depth"}}
     if observation is None:
         return geometry
+    point = np.asarray(position, dtype=float) if position is not None else np.empty((0,), dtype=float)
     if (observation.map_id or observation.map_from_camera is not None) and point.shape == (3,) and np.isfinite(point).all():
         geometry["position_m"] = point.tolist()
         transform = observation.map_from_camera
@@ -41,6 +42,39 @@ def candidate_geometry(observation: SemanticObservation | None, box: list[float]
     x1, x2, y1, y2 = max(0, x1), min(w, x2), max(0, y1), min(h, y2)
     if x2 <= x1 or y2 <= y1:
         geometry["depth"]["reason"] = "invalid_bbox"
+        return geometry
+    rust_depth_fn = load_vision_fn("candidate_depth_stats", None)
+    if rust_depth_fn is not None:
+        intrinsics = observation.camera_info
+        is_f32 = np.issubdtype(depth.data.dtype, np.floating)
+        fx = float(intrinsics.fx) if intrinsics is not None else 0.0
+        fy = float(intrinsics.fy) if intrinsics is not None else 0.0
+        cx = float(intrinsics.cx) if intrinsics is not None else 0.0
+        cy = float(intrinsics.cy) if intrinsics is not None else 0.0
+        dist = None
+        if intrinsics is not None and getattr(intrinsics, "has_distortion", False):
+            d_vals = [float(x) for x in np.asarray(intrinsics.D_vector, dtype=float).reshape(-1)[:5]]
+            d_vals += [0.0] * (5 - len(d_vals))
+            dist = tuple(d_vals)
+        geometry["depth"] = json.loads(
+            rust_depth_fn(
+                np.ascontiguousarray(depth.data),
+                bool(is_f32),
+                int(w),
+                int(h),
+                float(depth.ts),
+                float(image.ts),
+                float(scale),
+                float(limits[0]),
+                float(limits[1]),
+                [float(v) for v in box],
+                fx,
+                fy,
+                cx,
+                cy,
+                dist,
+            )
+        )
         return geometry
     # A bounded grid keeps selection-time evidence independent of image resolution.
     u, v = np.meshgrid(np.linspace(x1, x2 - 1, min(32, x2 - x1)).astype(int),
@@ -166,11 +200,18 @@ class PersonReviewCache:
         record = self._rejected.get(str(identity))
         return {**record[1], "review_source": "track_cache"} if record else None
 
+    @property
+    def has_cached(self) -> bool:
+        return bool(self._rejected or self._current)
+
     def filter(self, detections: list[Detection3D]) -> list[Detection3D]:
         return [item for item in detections if str(item.id) not in self._rejected]
 
 
 def parse_person_review(response: str, target_ids: list[str]) -> dict[str, dict[str, str]]:
+    rust_fn = load_vision_fn("parse_person_review", None)
+    if rust_fn is not None:
+        return dict(rust_fn(str(response), [str(t) for t in target_ids]))
     result = {identity: {"kind": "unknown", "reason": "review_incomplete"} for identity in target_ids}
     text = response.strip()
     if text.startswith("```") and text.endswith("```"):

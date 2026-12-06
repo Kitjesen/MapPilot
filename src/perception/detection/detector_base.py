@@ -27,6 +27,8 @@ class Detection2D:
     class_id: int = -1        # 可选类别 ID
     features: np.ndarray = field(default_factory=lambda: np.array([]))  # 语义特征 (可选)
     mask: np.ndarray | None = None  # HxW bool 实例分割 mask (USS-Nav: mask→点云)
+    track_id: int | None = None
+    dino_feature: np.ndarray | None = None
 
 
 class DetectorBase(ABC):

@@ -20,7 +20,9 @@ box off its prediction and fragments track IDs.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -227,6 +229,7 @@ def _py_byte_tracker_step(
         track.predict(dt)
         if xf is not None:
             track.apply_camera_motion(xf)
+    tracks = [t for t in tracks if t.unobserved_s <= max_unobserved_s + 1e-9]
 
     high_indices = np.flatnonzero(scores >= track_high_thresh).tolist()
     low_indices = np.flatnonzero((scores >= track_low_thresh) & (scores < track_high_thresh)).tolist()
@@ -269,7 +272,6 @@ def _py_byte_tracker_step(
         )
         nid += 1
 
-    tracks = [t for t in tracks if t.unobserved_s <= max_unobserved_s + 1e-9]
     active = sorted((t for t in tracks if t.is_activated), key=lambda t: t.track_id)
     if active:
         active_rows = np.asarray(
@@ -350,6 +352,69 @@ class _CameraMotion:
 
     def reset(self) -> None:
         self._previous = None
+
+
+class TrackerInput:
+    """Adapter exposing Detection2D sequences to NativeByteTracker and Ultralytics trackers."""
+
+    def __init__(
+        self,
+        detections: Sequence[Any],
+        *,
+        default_class_id: int = -1,
+        single_class: bool = False,
+    ) -> None:
+        n = len(detections)
+        if n == 0:
+            self.conf = np.empty((0,), dtype=np.float32)
+            self.cls = np.empty((0,), dtype=np.float32)
+            self._xyxy = np.empty((0, 4), dtype=np.float32)
+            self._orig_indices = np.empty((0,), dtype=np.int32)
+        else:
+            self.conf = np.asarray([float(d.score) for d in detections], dtype=np.float32)
+            if single_class:
+                self.cls = np.zeros(n, dtype=np.float32)
+            else:
+                self.cls = np.asarray(
+                    [int(getattr(d, "class_id", default_class_id)) if int(getattr(d, "class_id", default_class_id)) >= 0 else 0 for d in detections],
+                    dtype=np.float32,
+                )
+            self._xyxy = np.vstack([np.asarray(d.bbox, dtype=np.float32).reshape(4) for d in detections])
+            self._orig_indices = np.arange(n, dtype=np.int32)
+
+    @property
+    def xywh(self) -> np.ndarray:
+        if len(self._xyxy) == 0:
+            return np.empty((0, 4), dtype=np.float32)
+        x1, y1, x2, y2 = self._xyxy[:, 0], self._xyxy[:, 1], self._xyxy[:, 2], self._xyxy[:, 3]
+        return np.stack([(x1 + x2) / 2.0, (y1 + y2) / 2.0, x2 - x1, y2 - y1], axis=-1)
+
+    @property
+    def xyxy(self) -> np.ndarray:
+        return self._xyxy
+
+    def __len__(self) -> int:
+        return len(self.conf)
+
+    def __getitem__(self, mask: Any) -> TrackerInput:
+        subset = TrackerInput.__new__(TrackerInput)
+        subset.conf = self.conf[mask]
+        subset.cls = self.cls[mask]
+        subset._xyxy = self._xyxy[mask]
+        subset._orig_indices = np.asarray(self._orig_indices[mask], dtype=np.int32)
+        return subset
+
+    def to_records(self) -> list[dict[str, Any]]:
+        """Serialize input rows prior to tracker association."""
+        return [
+            {
+                "bbox_xyxy": [float(value) for value in self._xyxy[index]],
+                "score": float(self.conf[index]),
+                "class_id": int(self.cls[index]),
+                "detection_index": int(self._orig_indices[index]),
+            }
+            for index in range(len(self._xyxy))
+        ]
 
 
 class NativeByteTracker:

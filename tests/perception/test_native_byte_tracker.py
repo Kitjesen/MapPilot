@@ -175,6 +175,58 @@ def test_lost_tracks_expire_after_source_time_not_update_count() -> None:
     assert int(returned[0, 4]) != int(first[0, 4])
 
 
+def test_direct_source_time_jump_past_buffer_expires_without_empty_frame() -> None:
+    from perception.tracking.native_byte_tracker import _py_byte_tracker_step
+
+    tracker = NativeByteTracker(track_buffer=30)  # 1.0 s buffer
+    first = tracker.update(_results(([10, 10, 50, 110], 0.9, 0)), timestamp=0.0)
+    jumped = tracker.update(_results(([10, 10, 50, 110], 0.9, 0)), timestamp=1.6)
+    assert int(jumped[0, 4]) != int(first[0, 4])
+
+    # Pure-Python reference step must match the Rust expiry behavior on the same jump.
+    py_step0 = _py_byte_tracker_step(
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0,), dtype=np.int64),
+        np.empty((0,), dtype=np.float32),
+        np.empty((0,), dtype=np.int32),
+        np.empty((0,), dtype=np.int32),
+        np.empty((0,), dtype=np.float64),
+        np.empty((0,), dtype=np.int64),
+        np.asarray([[10, 10, 50, 110]], dtype=np.float32),
+        np.asarray([0.9], dtype=np.float32),
+        np.asarray([0], dtype=np.int32),
+        np.asarray([0], dtype=np.int32),
+        1.0 / 30.0,
+        None,
+        1,
+        0.25,
+        0.1,
+        0.25,
+        0.8,
+        0.5,
+        1.0,
+    )
+    py_step1 = _py_byte_tracker_step(
+        *py_step0[1:10],
+        np.asarray([[10, 10, 50, 110]], dtype=np.float32),
+        np.asarray([0.9], dtype=np.float32),
+        np.asarray([0], dtype=np.int32),
+        np.asarray([0], dtype=np.int32),
+        1.6,
+        None,
+        py_step0[11],
+        0.25,
+        0.1,
+        0.25,
+        0.8,
+        0.5,
+        1.0,
+    )
+    assert int(py_step1[0][0, 4]) != int(py_step0[0][0, 4])
+
+
 def test_camera_motion_compensation_keeps_ids_while_the_image_pans() -> None:
     import cv2
 
