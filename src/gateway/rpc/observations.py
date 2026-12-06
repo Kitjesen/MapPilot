@@ -4,8 +4,8 @@ import math
 
 import grpc
 
-from gateway.services.media_status import build_camera_status
-from gateway.services.telemetry_normalizers import build_scene_graph_response
+from gateway.services.telemetry.media_status import build_camera_status
+from gateway.services.telemetry.telemetry_normalizers import build_scene_graph_response
 from runtime.contracts import CAMERA_ROLE
 
 from . import camera, cloud

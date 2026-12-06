@@ -28,17 +28,17 @@ from gateway.schemas import (
     StopRequest,
     SwitchProfileRequest,
 )
-from gateway.services.app_bootstrap import build_app_capabilities
-from gateway.services.body import change as change_body
-from gateway.services.instructions import cancel_run, get_run, send
-from gateway.services.native_status import read_json_snapshot
-from gateway.services.readiness import build_readiness_snapshot
-from gateway.services.resume import resume
-from gateway.services.runtime_status import build_localization_status, robot_model, runtime_identity
-from gateway.services.safety_status import safety_stop_active
-from gateway.services.state_snapshot import build_state_snapshot
-from gateway.services.stop import clear_emergency_stop, stop, stop_motion
-from gateway.services.telemetry_normalizers import build_path_response
+from gateway.services.host.app_bootstrap import build_app_capabilities
+from gateway.services.telemetry.body import change as change_body
+from gateway.services.agent.instructions import cancel_run, get_run, send
+from gateway.services.runtime.native_status import read_json_snapshot
+from gateway.services.runtime.readiness import build_readiness_snapshot
+from gateway.services.control.resume import resume
+from gateway.services.runtime.runtime_status import build_localization_status, robot_model, runtime_identity
+from gateway.services.runtime.safety_status import safety_stop_active
+from gateway.services.runtime.state_snapshot import build_state_snapshot
+from gateway.services.control.stop import clear_emergency_stop, stop, stop_motion
+from gateway.services.telemetry.telemetry_normalizers import build_path_response
 
 from . import (
     control,

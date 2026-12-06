@@ -8,7 +8,7 @@ import pytest
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from gateway.services.inspection_schedules import (
+from gateway.services.inspection.inspection_schedules import (
     BEIJING,
     InspectionScheduler,
     InspectionScheduleRequest,

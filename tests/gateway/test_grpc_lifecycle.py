@@ -7,7 +7,7 @@ import grpc
 from gateway.gateway_module import GatewayModule
 from gateway.rpc.generated import common_pb2 as common_pb
 from gateway.rpc.generated import system_pb2_grpc as system_rpc
-from gateway.services.lifecycle import start_background_threads, stop_background_threads
+from gateway.services.host.lifecycle import start_background_threads, stop_background_threads
 
 
 def test_listener_stops_with_gateway():

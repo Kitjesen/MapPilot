@@ -5,9 +5,9 @@ import base64
 import json
 import math
 
-from gateway.services import cloud_viewer as cloud_viewer_module
-from gateway.services.cloud_viewer import CloudViewerService
-from gateway.services.sse import subscribe, subscribe_with_event_id, unsubscribe
+from gateway.services.viewer import cloud_viewer as cloud_viewer_module
+from gateway.services.viewer.cloud_viewer import CloudViewerService
+from gateway.services.viewer.sse import subscribe, subscribe_with_event_id, unsubscribe
 from runtime.msgs.map import MapSceneFrame
 from runtime.msgs.numpy_compat import np
 
@@ -471,7 +471,7 @@ def test_latest_elevation_is_replayed_to_new_and_reconnecting_sse_subscribers() 
 
 
 def test_map_scene_is_declared_in_the_public_sse_event_catalog() -> None:
-    from gateway.services.traffic import SSE_EVENT_TYPES
+    from gateway.services.viewer.traffic import SSE_EVENT_TYPES
 
     assert "map_scene" in SSE_EVENT_TYPES
 

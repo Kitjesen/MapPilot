@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from gateway.services.yunzhuo_avoid_bridge import (
+from gateway.services.control.yunzhuo_avoid_bridge import (
     DEFAULT_ADMIN_URL,
     SOURCE_ID,
     YunzhuoAvoidBridge,
@@ -332,7 +332,7 @@ def test_center_unlock_voice_cue():
 
 # BrainstemRemoteClient attaches Bearer auth from env when configured and omits it otherwise.
 def test_remote_client_bearer_auth(monkeypatch):
-    from gateway.services.yunzhuo_avoid_bridge import BrainstemRemoteClient
+    from gateway.services.control.yunzhuo_avoid_bridge import BrainstemRemoteClient
 
     captured: list[dict[str, str]] = []
 
@@ -426,7 +426,7 @@ def test_delegation_degraded_alert():
 def test_cold_boot_probe_recovers_and_skips_non_brainstem_models(monkeypatch):
     import threading
 
-    import gateway.services.yunzhuo_avoid_bridge as ymod
+    import gateway.services.control.yunzhuo_avoid_bridge as ymod
 
     monkeypatch.delenv("LINGTU_BRAINSTEM_ADMIN_URL", raising=False)
     monkeypatch.delenv("LINGTU_YUNZHUO_AVOID_BRIDGE", raising=False)
@@ -465,7 +465,7 @@ def test_cold_boot_probe_recovers_and_skips_non_brainstem_models(monkeypatch):
 def test_cold_boot_probe_quiet_on_error(monkeypatch, caplog):
     import logging
 
-    import gateway.services.yunzhuo_avoid_bridge as ymod
+    import gateway.services.control.yunzhuo_avoid_bridge as ymod
 
     class _RefusedConn:
         def __init__(self, _host: str, _port: int, timeout: float = 0.25) -> None:
@@ -487,7 +487,7 @@ def test_cold_boot_probe_quiet_on_error(monkeypatch, caplog):
 def test_policy_refusal_backoff(caplog):
     import logging
 
-    import gateway.services.yunzhuo_avoid_bridge as ymod
+    import gateway.services.control.yunzhuo_avoid_bridge as ymod
 
     gw, _, pub = _make_gw(mode="teleop_avoid", teleop_avoid=True)
     client = _FakeRemoteClient()

@@ -5,8 +5,8 @@ import math
 import numpy as np
 import pytest
 
-from gateway.services import cloud_viewer as cloud_viewer_module
-from gateway.services.cloud_viewer import CloudViewerService
+from gateway.services.viewer import cloud_viewer as cloud_viewer_module
+from gateway.services.viewer.cloud_viewer import CloudViewerService
 from runtime.msgs.geometry import Pose, Quaternion, Transform, Vector3
 from runtime.msgs.map import MapObservationFrame
 from runtime.msgs.sensor import PointCloud2

@@ -67,7 +67,7 @@ def test_update_current_location_requires_a_fresh_map_pose(monkeypatch, conditio
 
 def test_location_normalizer_exposes_map_binding_fields():
     from gateway.schemas import LocationEntry
-    from gateway.services.telemetry_normalizers import build_locations_response
+    from gateway.services.telemetry.telemetry_normalizers import build_locations_response
 
     payload = build_locations_response(
         [

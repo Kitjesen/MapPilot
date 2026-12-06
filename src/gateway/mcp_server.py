@@ -33,11 +33,11 @@ from gateway.maps.locations import upsert_location
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.navigation.status import build_navigation_status
 from gateway.schemas import InstructionRequest, LocationUpsertRequest
-from gateway.services.control_commands import ControlCommandService
-from gateway.services.instructions import instruction_control, submit_instruction
-from gateway.services.media_status import build_camera_status
-from gateway.services.native_control import estop as native_estop
-from gateway.services.robot_tools import camera_snapshot
+from gateway.services.control.control_commands import ControlCommandService
+from gateway.services.agent.instructions import instruction_control, submit_instruction
+from gateway.services.telemetry.media_status import build_camera_status
+from gateway.services.control.native_control import estop as native_estop
+from gateway.services.agent.robot_tools import camera_snapshot
 from runtime.module import Module, skill
 from runtime.msgs.nav import Odometry
 from runtime.msgs.semantic import SceneGraph

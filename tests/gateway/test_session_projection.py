@@ -9,7 +9,7 @@ pytest.importorskip("fastapi")
 from fastapi import FastAPI
 
 from gateway.routes.session import register_session_routes
-from gateway.services.session_view import refresh_session_projection
+from gateway.services.runtime.session_view import refresh_session_projection
 
 
 def _gateway(*, mode: str, requires_map: bool = False):

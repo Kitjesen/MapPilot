@@ -3,7 +3,7 @@
 import pytest
 
 from gateway.schemas import InspectionTaskReportResponse
-from gateway.services.inspection_report import build_inspection_task_report
+from gateway.services.inspection.inspection_report import build_inspection_task_report
 
 
 def _report(*, review=None, analysis=None, evidence_status="VERIFIED"):

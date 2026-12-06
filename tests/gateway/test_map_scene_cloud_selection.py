@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from gateway.services.cloud_viewer import CloudViewerService
+from gateway.services.viewer.cloud_viewer import CloudViewerService
 from runtime.msgs.map import MapSceneFrame
 from runtime.msgs.sensor import PointCloud2
 from runtime.utils.binary_codec import decode_pointcloud_frame
@@ -185,7 +185,7 @@ def test_http_snapshot_sampling_is_stable_and_spans_the_cached_cloud() -> None:
 @pytest.mark.parametrize("replacement", [[[8.0, 0.0, 0.0], [9.0, 0.0, 0.0]], [[8.0, 0.0, 0.0]]])
 def test_native_snapshot_publishes_changed_geometry_without_point_count_growth(replacement, monkeypatch) -> None:
     clock = [1000.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: clock[0])
     service = _service([])
     service.configure(cloud_viewer_min_interval_s=0.25, cloud_viewer_min_point_delta=100,
                       cloud_viewer_force_interval_s=2.0)
@@ -198,7 +198,7 @@ def test_native_snapshot_publishes_changed_geometry_without_point_count_growth(r
 
 def test_http_cloud_retains_source_time_even_when_reads_and_ws_throttling_continue(monkeypatch) -> None:
     clock = [1000.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: clock[0])
     service = _service([])
     service.configure(cloud_viewer_min_interval_s=1000.0)
     service.on_map_scene(_frame(_cloud_layer("voxel", [[1.0, 0.0, 0.0]])))

@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 
 from gateway.routes.recordings import register_recording_routes
-from gateway.services.recording import NativeRecordingService
-from gateway.services.recording_media import recording_camera_frame, recording_scene_info
+from gateway.services.recording.recording import NativeRecordingService
+from gateway.services.recording.recording_media import recording_camera_frame, recording_scene_info
 
 ORIGIN = 1792902000000000000
 
@@ -134,13 +134,13 @@ def test_camera_only_declared_segments_can_be_selected(tmp_path):
 def test_camera_decode_selects_recorded_ordinal_and_reports_source_time(tmp_path, monkeypatch, exact, requested, ordinal, selected, timing):
     service = _Recording(tmp_path, exact=exact)
     calls = []
-    monkeypatch.setattr("gateway.services.recording_media.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("gateway.services.recording.recording_media.shutil.which", lambda _name: "ffmpeg")
 
     def run(arguments, **kwargs):
         calls.append((arguments, kwargs))
         return _decoded_frames(arguments, range(3))
 
-    monkeypatch.setattr("gateway.services.recording_media.subprocess.run", run)
+    monkeypatch.setattr("gateway.services.recording.recording_media.subprocess.run", run)
     response = _client(service).get("/api/v1/recordings/media/camera-frame", params={"t": requested, "segment": 0})
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/jpeg"
@@ -159,7 +159,7 @@ def test_camera_decode_selects_recorded_ordinal_and_reports_source_time(tmp_path
 
 def test_camera_uncovered_cursor_does_not_decode_or_freeze_last_frame(tmp_path, monkeypatch):
     service = _Recording(tmp_path)
-    monkeypatch.setattr("gateway.services.recording_media.subprocess.run", lambda *_args, **_kwargs: pytest.fail("uncovered time must not decode"))
+    monkeypatch.setattr("gateway.services.recording.recording_media.subprocess.run", lambda *_args, **_kwargs: pytest.fail("uncovered time must not decode"))
     assert recording_camera_frame(service, "media", t=5.0, segment=0) is None
     assert _client(service).get("/api/v1/recordings/media/camera-frame", params={"t": 1, "segment": 0}).status_code == 204
 
@@ -177,8 +177,8 @@ def test_camera_last_frame_covers_one_period_without_stretching_recording_gap(tm
     info = recording_scene_info(service, "media")
     assert info["camera"]["segments"][0]["end_s"] == 4.0
     assert info["camera"]["segments"][0]["coverage_end_s"] == expected_end
-    monkeypatch.setattr("gateway.services.recording_media.shutil.which", lambda _name: "ffmpeg")
-    monkeypatch.setattr("gateway.services.recording_media.subprocess.run", lambda args, **kwargs: _decoded_frames(args, range(3)))
+    monkeypatch.setattr("gateway.services.recording.recording_media.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("gateway.services.recording.recording_media.subprocess.run", lambda args, **kwargs: _decoded_frames(args, range(3)))
     result = recording_camera_frame(service, "media", t=cursor, segment=0)
     assert (result is not None) is covered
     if covered:
@@ -188,13 +188,13 @@ def test_camera_last_frame_covers_one_period_without_stretching_recording_gap(tm
 def test_camera_reuses_decoded_ordinal_but_never_returns_cached_image_after_file_removal(tmp_path, monkeypatch):
     service = _Recording(tmp_path)
     calls = []
-    monkeypatch.setattr("gateway.services.recording_media.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("gateway.services.recording.recording_media.shutil.which", lambda _name: "ffmpeg")
 
     def run(args, **kwargs):
         calls.append(args)
         return _decoded_frames(args, range(3))
 
-    monkeypatch.setattr("gateway.services.recording_media.subprocess.run", run)
+    monkeypatch.setattr("gateway.services.recording.recording_media.subprocess.run", run)
     first = recording_camera_frame(service, "media", t=2.1, segment=0)
     native_calls = len(service.camera_calls)
     second = recording_camera_frame(service, "media", t=3.1, segment=0)
@@ -214,13 +214,13 @@ def test_camera_final_short_block_preserves_ordinal_and_each_frame_pts(tmp_path,
         frame_timestamps_ns=[str(ORIGIN + value * 1_000_000_000) for value in range(2, 8)],
     )
     calls = []
-    monkeypatch.setattr("gateway.services.recording_media.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("gateway.services.recording.recording_media.shutil.which", lambda _name: "ffmpeg")
 
     def run(args, **kwargs):
         calls.append(args)
         return _decoded_frames(args, [4, 5])
 
-    monkeypatch.setattr("gateway.services.recording_media.subprocess.run", run)
+    monkeypatch.setattr("gateway.services.recording.recording_media.subprocess.run", run)
     fourth = recording_camera_frame(service, "media", t=6.1, segment=0)
     fifth = recording_camera_frame(service, "media", t=7.1, segment=0)
     assert len(calls) == 1

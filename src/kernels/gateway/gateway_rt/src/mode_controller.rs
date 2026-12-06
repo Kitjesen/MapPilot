@@ -2,7 +2,7 @@
 //!
 //! Enforces mutex-serialized transitions, E-stop/SaveMap/recording motion-safety gates,
 //! zero-speed stop confirmation prior to daemon reconfiguration, and safe fallback to
-//! stationary `teleop_avoid` on partial failure.
+//! stationary `teleop` on partial failure.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,14 +11,15 @@ use std::time::Instant;
 
 use http::StatusCode;
 use lingtu_zenoh_bus::generated::enums;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::http_util::{is_safe_id, unix_now_s};
 use crate::state::{GatewayState, MapActivationOp};
 
-pub const DEFAULT_MODE: &str = "teleop_avoid";
+pub const DEFAULT_MODE: &str = "teleop";
 pub const SUPPORTED_MODES: &[&str] = &["teleop", "teleop_avoid", "map", "nav", "explore"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +60,7 @@ fn default_slam_mode() -> String {
     "odometry".to_owned()
 }
 fn default_control_mode() -> String {
-    "teleop_avoid".to_owned()
+    "teleop".to_owned()
 }
 fn default_true() -> bool {
     true
@@ -135,8 +136,8 @@ impl ModeStatus {
             default_mode: DEFAULT_MODE.to_owned(),
             session_mode: "idle".to_owned(),
             slam_mode: "odometry".to_owned(),
-            control_mode: "teleop_avoid".to_owned(),
-            teleop_local_planner: true,
+            control_mode: "teleop".to_owned(),
+            teleop_local_planner: false,
             map_name: None,
             map_save_allowed: false,
             switching: false,
@@ -167,9 +168,18 @@ impl ModeSwitchError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FollowAutonomyLease {
+    token: String,
+    follow_task_id: Option<String>,
+    restore_mode: String,
+}
+
 pub struct RuntimeModeController {
     specs: BTreeMap<String, ModeSpec>,
     status: RwLock<ModeStatus>,
+    follow_lease: Mutex<Option<FollowAutonomyLease>>,
+    follow_standby_restore_error: RwLock<Option<String>>,
     transition_lock: tokio::sync::Mutex<()>,
 }
 
@@ -194,6 +204,8 @@ impl RuntimeModeController {
         Self {
             specs,
             status: RwLock::new(ModeStatus::standby()),
+            follow_lease: Mutex::new(None),
+            follow_standby_restore_error: RwLock::new(None),
             transition_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -204,6 +216,7 @@ impl RuntimeModeController {
 
     pub fn status_json(&self) -> Value {
         let st = self.status.read().clone();
+        let restore_err = self.follow_standby_restore_error.read().clone();
         let modes: Vec<&ModeSpec> = SUPPORTED_MODES
             .iter()
             .filter_map(|m| self.specs.get(*m))
@@ -223,14 +236,163 @@ impl RuntimeModeController {
             "target_mode": st.target_mode,
             "last_error": st.last_error,
             "last_switched_at": st.last_switched_at,
+            "follow_standby_restore_error": restore_err,
             "available_modes": modes,
         })
+    }
+
+    pub fn follow_mode_blocker(&self) -> Option<&'static str> {
+        let st = self.status.read();
+        if st.switching {
+            return Some("mode_switch_in_progress");
+        }
+        match st.mode.as_str() {
+            "nav" | "teleop" | "teleop_avoid" => None,
+            _ => Some("follow_mode_incompatible"),
+        }
+    }
+
+    pub fn bind_follow_autonomy_task(&self, token: &str, follow_task_id: &str) {
+        let mut lease = self.follow_lease.lock();
+        if let Some(ref mut cur) = *lease {
+            if cur.token == token {
+                cur.follow_task_id = Some(follow_task_id.to_owned());
+            }
+        }
+    }
+
+    pub fn clear_follow_lease(&self) {
+        *self.follow_lease.lock() = None;
+    }
+
+    pub async fn acquire_follow_autonomy_mode(
+        &self,
+        state: &Arc<GatewayState>,
+        follow_task_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if state.is_estop_latched() {
+            return Err("estop_latched".to_owned());
+        }
+        let current = self.current_status();
+        if current.switching {
+            return Err("mode_switch_in_progress".to_owned());
+        }
+        if current.mode == "nav" {
+            return Ok(None);
+        }
+        if !matches!(current.mode.as_str(), "teleop" | "teleop_avoid") {
+            return Err("follow_mode_incompatible".to_owned());
+        }
+        let req = ModeSwitchRequest {
+            mode: "nav".to_owned(),
+            map_name: None,
+            initial_pose: None,
+            allow_mapless: true,
+            teleop_local_planner: Some(true),
+            reset_map: false,
+            reason: Some("visual_follow_autonomy".to_owned()),
+        };
+        self.switch_internal(state, req, true, true)
+            .await
+            .map_err(|e| e.code.to_owned())?;
+        let token = Uuid::new_v4().simple().to_string();
+        *self.follow_standby_restore_error.write() = None;
+        *self.follow_lease.lock() = Some(FollowAutonomyLease {
+            token: token.clone(),
+            follow_task_id: follow_task_id.map(str::to_owned),
+            restore_mode: current.mode,
+        });
+        Ok(Some(token))
+    }
+
+    pub async fn restore_follow_standby_mode(
+        &self,
+        state: &Arc<GatewayState>,
+        lease_token: Option<&str>,
+        follow_task_id: Option<&str>,
+        reason: &str,
+    ) {
+        let matched = {
+            let mut guard = self.follow_lease.lock();
+            let matches = match guard.as_ref() {
+                None => false,
+                Some(cur) => {
+                    let tok_ok = lease_token.is_none_or(|t| cur.token == t);
+                    let id_ok = match (&cur.follow_task_id, follow_task_id) {
+                        (Some(a), Some(b)) => a == b,
+                        (Some(_), None) if lease_token.is_none() => false,
+                        _ => true,
+                    };
+                    tok_ok && id_ok
+                }
+            };
+            if matches {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(lease) = matched else {
+            return;
+        };
+        if self.current_status().mode != "nav" || state.is_estop_latched() {
+            return;
+        }
+        let req = ModeSwitchRequest {
+            mode: lease.restore_mode,
+            map_name: None,
+            initial_pose: None,
+            allow_mapless: false,
+            teleop_local_planner: None,
+            reset_map: false,
+            reason: Some(reason.to_owned()),
+        };
+        if let Err(err) = self.switch_internal(state, req, true, true).await {
+            *self.follow_standby_restore_error.write() = Some(err.message);
+        } else {
+            *self.follow_standby_restore_error.write() = None;
+        }
+    }
+
+    pub fn schedule_follow_standby_restore(
+        &self,
+        state: &Arc<GatewayState>,
+        follow_task_id: &str,
+        reason: &str,
+    ) {
+        let has_matching_lease = self.follow_lease.lock().as_ref().is_some_and(|l| {
+            l.follow_task_id.as_deref() == Some(follow_task_id)
+        });
+        if !has_matching_lease {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state_cl = Arc::clone(state);
+            let tid = follow_task_id.to_owned();
+            let reason_owned = reason.to_owned();
+            handle.spawn(async move {
+                state_cl
+                    .mode_controller
+                    .restore_follow_standby_mode(&state_cl, None, Some(&tid), &reason_owned)
+                    .await;
+            });
+        }
     }
 
     pub async fn switch(
         &self,
         state: &Arc<GatewayState>,
         req: ModeSwitchRequest,
+    ) -> Result<Value, ModeSwitchError> {
+        self.switch_internal(state, req, false, false).await
+    }
+
+    async fn switch_internal(
+        &self,
+        state: &Arc<GatewayState>,
+        req: ModeSwitchRequest,
+        preserve_visual_servo: bool,
+        preserve_odometry: bool,
     ) -> Result<Value, ModeSwitchError> {
         let _guard = self.transition_lock.try_lock().map_err(|_| {
             ModeSwitchError::new(
@@ -366,17 +528,15 @@ impl RuntimeModeController {
         let reason = req
             .reason
             .unwrap_or_else(|| format!("mode switch to {target_mode}"));
-        let effective_avoid = req
-            .teleop_local_planner
-            .unwrap_or(spec.teleop_local_planner);
-        let effective_control_mode = if spec.name == "map" {
-            if effective_avoid {
-                "teleop_avoid"
-            } else {
-                "teleop"
-            }
+        if !preserve_visual_servo {
+            let _ = state.follow.cancel_for_mode_switch(&reason).await;
+            self.clear_follow_lease();
+        }
+        let (effective_control_mode, effective_avoid) = if spec.name == "map" {
+            let avoid = req.teleop_local_planner.unwrap_or(spec.teleop_local_planner);
+            (if avoid { "teleop_avoid" } else { "teleop" }, avoid)
         } else {
-            spec.control_mode.as_str()
+            (spec.control_mode.as_str(), spec.teleop_local_planner)
         };
         let current = self.current_status();
         // Preserve active SLAM state when only toggling avoidance in map mode or
@@ -423,6 +583,7 @@ impl RuntimeModeController {
                 effective_control_mode,
                 effective_avoid,
                 avoid_toggle_in_place,
+                preserve_odometry,
                 map_name.as_deref(),
                 &resolved_map_path,
                 initial_pose,
@@ -482,10 +643,10 @@ impl RuntimeModeController {
                     st.updated_at = Instant::now();
                     (false, err_msg)
                 } else {
-                    let fallback = self.fallback_to_safe_teleop_avoid(state, &err_msg).await;
+                    let fallback = self.fallback_to_standby(state, &err_msg).await;
                     let applied = fallback.is_ok();
                     let msg = match fallback {
-                        Ok(()) => format!("{err_msg}; fell back to stationary teleop_avoid"),
+                        Ok(()) => format!("{err_msg}; fell back to stationary {DEFAULT_MODE}"),
                         Err(fallback_err) => {
                             let detail =
                                 format!("{err_msg}; standby fallback incomplete: {fallback_err}");
@@ -519,6 +680,8 @@ impl RuntimeModeController {
         state: &Arc<GatewayState>,
         reason: &str,
     ) -> Result<Value, ModeSwitchError> {
+        let _ = state.follow.cancel_for_mode_switch(reason).await;
+        self.clear_follow_lease();
         // Immediate motion stop prior to mode transition; propagate failure rather than
         // returning 200 OK when navd rejects or fails to confirm STOP.
         if let Err(err) = self.confirm_stationary_stop(state, reason).await {
@@ -545,7 +708,7 @@ impl RuntimeModeController {
                 map_name: None,
                 initial_pose: None,
                 allow_mapless: false,
-                teleop_local_planner: Some(true),
+                teleop_local_planner: Some(false),
                 reset_map: false,
                 reason: Some(reason.to_owned()),
             },
@@ -610,20 +773,25 @@ impl RuntimeModeController {
         effective_control_mode: &str,
         teleop_avoid: bool,
         avoid_toggle_in_place: bool,
+        preserve_odometry: bool,
         map_name: Option<&str>,
         map_path: &str,
         initial_pose: Option<[f64; 4]>,
         reason: &str,
     ) -> Result<(String, bool), String> {
         let has_map = map_name.is_some();
-        let slam_mode = if has_map {
+        let slam_mode = if preserve_odometry {
+            "odometry".to_owned()
+        } else if has_map {
             spec.slam_mode_with_map
                 .clone()
                 .unwrap_or_else(|| spec.slam_mode.clone())
         } else {
             spec.slam_mode.clone()
         };
-        let map_save_allowed = if has_map {
+        let map_save_allowed = if preserve_odometry {
+            false
+        } else if has_map {
             spec.map_save_allowed_with_map.unwrap_or(spec.map_save_allowed)
         } else {
             spec.map_save_allowed_live.unwrap_or(spec.map_save_allowed)
@@ -645,9 +813,10 @@ impl RuntimeModeController {
         let map_path_owned = map_path.to_owned();
         let reason_owned = reason.to_owned();
         let backend = Arc::clone(&state.backend);
+        let skip_map_and_slam = avoid_toggle_in_place || preserve_odometry;
 
         tokio::task::spawn_blocking(move || {
-            if !avoid_toggle_in_place {
+            if !skip_map_and_slam {
                 // 1) mapd activation/clear
                 let map_op = if !map_id.is_empty() {
                     MapActivationOp::Stage
@@ -716,7 +885,7 @@ impl RuntimeModeController {
         Ok((slam_mode, map_save_allowed))
     }
 
-    async fn fallback_to_safe_teleop_avoid(
+    async fn fallback_to_standby(
         &self,
         state: &Arc<GatewayState>,
         cause: &str,
@@ -727,15 +896,16 @@ impl RuntimeModeController {
         self.apply_runtime_target(
             state,
             spec,
-            spec.control_mode.as_str(),
-            spec.teleop_local_planner,
+            "teleop",
+            false,
+            false,
             false,
             None,
             "",
             None,
             &reason,
         )
-            .await?;
+        .await?;
         {
             let mut st = self.status.write();
             *st = ModeStatus::standby();
@@ -744,8 +914,8 @@ impl RuntimeModeController {
         }
         {
             let mut tel = state.telemetry.write();
-            tel.nav.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
-            tel.nav.teleop_local_planner = true;
+            tel.nav.control_mode = enums::NavigationControlMode::TELEOP;
+            tel.nav.teleop_local_planner = false;
             tel.nav.map_id.clear();
             tel.map_runtime.active_map_id = None;
         }
@@ -766,7 +936,7 @@ mod tests {
 
         let fallback = state
             .mode_controller
-            .fallback_to_safe_teleop_avoid(&state, "mode configure failed")
+            .fallback_to_standby(&state, "mode configure failed")
             .await;
 
         assert!(fallback.is_err());
@@ -866,7 +1036,7 @@ fn builtin_mode_specs() -> BTreeMap<String, ModeSpec> {
         ModeSpec {
             name: "teleop".to_owned(),
             summary: "Direct manual teleoperation without obstacle avoidance.".to_owned(),
-            default: false,
+            default: true,
             session_mode: "idle".to_owned(),
             slam_mode: "odometry".to_owned(),
             slam_mode_with_map: None,
@@ -884,8 +1054,8 @@ fn builtin_mode_specs() -> BTreeMap<String, ModeSpec> {
         "teleop_avoid".to_owned(),
         ModeSpec {
             name: "teleop_avoid".to_owned(),
-            summary: "Default standby mode with SCAN obstacle-avoiding teleop.".to_owned(),
-            default: true,
+            summary: "Manual teleoperation with SCAN obstacle avoidance.".to_owned(),
+            default: false,
             session_mode: "idle".to_owned(),
             slam_mode: "odometry".to_owned(),
             slam_mode_with_map: None,

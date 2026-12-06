@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from gateway.services.rate_limit import RateLimitMiddleware
+from gateway.services.control.rate_limit import RateLimitMiddleware
 
 
 async def _ok_app(scope, receive, send):

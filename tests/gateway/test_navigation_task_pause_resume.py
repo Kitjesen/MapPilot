@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from gateway.gateway_module import GatewayModule
 from gateway.navigation.status import handle_navigation_goal_status
-from gateway.services.sse import subscribe, unsubscribe
+from gateway.services.viewer.sse import subscribe, unsubscribe
 
 
 class _TaskControls:

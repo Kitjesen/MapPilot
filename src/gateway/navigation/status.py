@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from gateway.navigation.projection import project_navigation_status
-from gateway.services.native_control import endpoint_only_enabled
-from gateway.services.native_control import status_is_fresh as native_control_status_is_fresh
-from gateway.services.native_status import read_navigation_status
-from gateway.services.runtime_status import (
+from gateway.services.control.native_control import endpoint_only_enabled
+from gateway.services.control.native_control import status_is_fresh as native_control_status_is_fresh
+from gateway.services.runtime.native_status import read_navigation_status
+from gateway.services.runtime.runtime_status import (
     LOST_STATES,
     POSE_FRESH_MAX_ODOM_AGE_MS,
     _active_recovery_signal,
@@ -23,7 +23,7 @@ from gateway.services.runtime_status import (
     compiled_session_context,
     safe_session,
 )
-from gateway.services.safety_status import safety_stop_active
+from gateway.services.runtime.safety_status import safety_stop_active
 
 logger = logging.getLogger(__name__)
 NAVIGATION_STATUS_SCHEMA_VERSION = 3
@@ -346,7 +346,7 @@ def evaluate_navigation_gate(
     """Summarize cached navigation readiness for presentation and diagnostics."""
 
     if facts is None:
-        from gateway.services.runtime_facts import capture_runtime_facts
+        from gateway.services.runtime.runtime_facts import capture_runtime_facts
 
         facts = capture_runtime_facts(gw)
     now = float(facts["ts"])
@@ -407,12 +407,12 @@ def evaluate_navigation_gate(
     active_source = str(native_endpoint.get("active_cmd_source") or "").strip().lower()
     if native_endpoint.get("status_available") is True:
         estop_latched = authority.get("estop_latched") is True or active_source == "estop"
-        from gateway.services.stop import reconcile_gw_estop_mode
+        from gateway.services.control.stop import reconcile_gw_estop_mode
 
         reconcile_gw_estop_mode(gw, estop_latched)
     elif navigation_state_fresh:
         estop_latched = safety_stop_active(safety)
-        from gateway.services.stop import reconcile_gw_estop_mode
+        from gateway.services.control.stop import reconcile_gw_estop_mode
 
         reconcile_gw_estop_mode(gw, estop_latched)
     else:
@@ -530,7 +530,7 @@ def _publish_navigation_status(gw: Any) -> None:
 
 
 def handle_navigation_state(gw: Any, state: Any) -> None:
-    from gateway.services.event_handlers import json_payload
+    from gateway.services.host.event_handlers import json_payload
 
     data = state.to_dict() if hasattr(state, "to_dict") else json_payload(state)
     if not isinstance(data, dict):
@@ -541,7 +541,7 @@ def handle_navigation_state(gw: Any, state: Any) -> None:
 
 
 def handle_navigation_goal_status(gw: Any, status: Any) -> None:
-    from gateway.services.event_handlers import json_payload
+    from gateway.services.host.event_handlers import json_payload
 
     data = status.to_dict() if hasattr(status, "to_dict") else json_payload(status)
     if not isinstance(data, dict):
@@ -579,7 +579,7 @@ def handle_navigation_goal_status(gw: Any, status: Any) -> None:
             statuses.popitem(last=False)
         gw._latest_navigation_goal_status = dict(data)
     _publish_navigation_status(gw)
-    from gateway.services.event_handlers import _publish_bound_activity
+    from gateway.services.host.event_handlers import _publish_bound_activity
 
     lifecycle = str(data.get("lifecycle_state_name") or data.get("state_name") or data.get("phase") or "").upper()
     activity_state = {

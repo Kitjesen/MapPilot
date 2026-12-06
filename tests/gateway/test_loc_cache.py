@@ -1,4 +1,4 @@
-from gateway.services.loc_cache import LocCache
+from gateway.services.telemetry.loc_cache import LocCache
 
 
 def test_cache_preserves_native_distance_across_map_corrections() -> None:

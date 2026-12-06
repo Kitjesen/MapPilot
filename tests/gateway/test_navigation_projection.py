@@ -518,7 +518,7 @@ def test_http_sse_and_snapshot_share_one_navigation_projection(monkeypatch) -> N
     from gateway.gateway_module import GatewayModule
     from gateway.navigation import status
     from gateway.navigation.routes import register_navigation_routes
-    from gateway.services.state_snapshot import build_state_snapshot
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
 
     gateway = GatewayModule()
     gate = {**_facts(), "ts": 123.0}

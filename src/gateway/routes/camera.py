@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 from gateway.schemas import GatewayErrorResponse
-from gateway.services.media_status import build_camera_status
+from gateway.services.telemetry.media_status import build_camera_status
 from runtime.registry import auto_select, get
 
 

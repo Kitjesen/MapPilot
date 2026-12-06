@@ -6,7 +6,7 @@ import time
 
 import grpc
 
-from gateway.services.runtime_status import (
+from gateway.services.runtime.runtime_status import (
     POSE_FRESH_MAX_ODOM_AGE_MS,
     build_localization_status,
     classify_pose_freshness,

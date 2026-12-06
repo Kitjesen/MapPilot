@@ -177,7 +177,7 @@ def test_environment_map_cache_reset_clears_public_scene_feedback() -> None:
 
 def test_localization_reset_clears_public_environment_map_feedback() -> None:
     from gateway.gateway_module import GatewayModule
-    from gateway.services.pose_recovery import clear_localization_runtime_cache
+    from gateway.services.telemetry.pose_recovery import clear_localization_runtime_cache
 
     gateway = GatewayModule()
     gateway.setup()

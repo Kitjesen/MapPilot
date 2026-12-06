@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-import gateway.services.exploration as exploration
-from gateway.services.explore_runs import ExploreRunJournalUnavailable, ExploreRuns
+import gateway.services.exploration.exploration as exploration
+from gateway.services.exploration.explore_runs import ExploreRunJournalUnavailable, ExploreRuns
 
 RUN_ID = "01K1M9S4FX27T8XMY6QJNBAV3W"
 
@@ -416,7 +416,7 @@ def test_live_map_save_allows_no_run_only_when_native_endpoint_is_idle(
 def test_native_run_event_is_persisted_before_exact_sse_projection(
     configured: tuple[_Gateway, _Commands],
 ) -> None:
-    from gateway.services.event_handlers import handle_exploration_run_event
+    from gateway.services.host.event_handlers import handle_exploration_run_event
 
     gw, _commands = configured
     gw._explore_runs.reserve_start(
@@ -446,7 +446,7 @@ def test_native_run_event_journal_failure_requests_one_fail_safe_stop(
     configured: tuple[_Gateway, _Commands], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import gateway.navigation.commands as command_boundary
-    from gateway.services.event_handlers import handle_exploration_run_event
+    from gateway.services.host.event_handlers import handle_exploration_run_event
 
     gw, commands = configured
 
@@ -474,7 +474,7 @@ def test_rejected_false_terminal_requests_stop_for_the_known_active_run(
     configured: tuple[_Gateway, _Commands], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import gateway.navigation.commands as command_boundary
-    from gateway.services.event_handlers import handle_exploration_run_event
+    from gateway.services.host.event_handlers import handle_exploration_run_event
 
     gw, commands = configured
     exploration.start_exploration_run(gw, "request-a")

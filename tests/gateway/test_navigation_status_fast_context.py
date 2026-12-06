@@ -11,7 +11,7 @@ import pytest
 from gateway.gateway_module import GatewayModule
 from gateway.navigation.projection import project_navigation_status
 from gateway.navigation.status import evaluate_navigation_gate, handle_navigation_state
-from gateway.services.runtime_status import compiled_session_context
+from gateway.services.runtime.runtime_status import compiled_session_context
 
 
 @pytest.fixture

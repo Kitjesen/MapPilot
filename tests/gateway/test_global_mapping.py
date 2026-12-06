@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 
 from gateway.maps import routes as map_routes
-from gateway.services.global_mapping import global_mapping_points
+from gateway.services.exploration.global_mapping import global_mapping_points
 from runtime.msgs.sensor import PointCloud2
 from runtime.utils.binary_codec import decode_pointcloud_frame
 

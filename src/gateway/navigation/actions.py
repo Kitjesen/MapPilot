@@ -23,7 +23,7 @@ from gateway.schemas import (
     NavigationTaskResumeRequest,
     NavigationTaskSpeedLimitRequest,
 )
-from gateway.services.control_commands import ControlCommandService
+from gateway.services.control.control_commands import ControlCommandService
 
 
 def _new_navigation_task_id() -> str:

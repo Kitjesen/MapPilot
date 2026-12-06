@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from gateway.services.health_issues import ERROR_DEFINITIONS, navigation_health_advisories, navigation_health_issues
+from gateway.services.runtime.health_issues import ERROR_DEFINITIONS, navigation_health_advisories, navigation_health_issues
 
 
 def test_slow_motion_worker_is_diagnostic_only():

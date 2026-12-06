@@ -104,8 +104,8 @@ def test_mode_routes_get_switch_and_stop():
     assert resp.status_code == 200
     body = resp.json()
     assert body["available"] is True
-    assert body["mode"] == "teleop_avoid"
-    assert body["teleop_avoid"] is True
+    assert body["mode"] == "teleop"
+    assert body["teleop_avoid"] is False
 
     # Switch to map with teleop_avoid enabled
     resp_map = client.post("/api/v1/mode/switch", json={"mode": "map", "teleop_avoid": True})
@@ -139,12 +139,13 @@ def test_mode_routes_get_switch_and_stop():
     assert resp_exp.json()["mode"] == "explore"
     assert resp_exp.json()["explore_route"] == "map"
 
-    # Stop returns to teleop_avoid standby
+    # Stop returns to teleop standby
     resp_stop = client.post("/api/v1/mode/stop", json={"reason": "user_done"})
     assert resp_stop.status_code == 200
-    assert resp_stop.json()["mode"] == "teleop_avoid"
-    assert resp_stop.json()["teleop_avoid"] is True
-    assert any(name == "configure_mode" for name, _ in nav.calls)
+    assert resp_stop.json()["mode"] == "teleop"
+    assert resp_stop.json()["teleop_avoid"] is False
+    assert nav.calls[-1][0] == "configure_mode"
+    assert nav.calls[-1][1]["teleop_local_planner"] is False
 
 
 def test_mode_routes_reject_invalid_payloads():
@@ -212,11 +213,11 @@ def test_mode_switch_cancels_gateway_visual_servo_module():
     register_mode_routes(app, gw)
     client = TestClient(app)
 
-    resp = client.post("/api/v1/mode/switch", json={"mode": "teleop"})
+    resp = client.post("/api/v1/mode/switch", json={"mode": "teleop_avoid"})
     assert resp.status_code == 200
-    assert resp.json()["mode"] == "teleop"
-    assert servo_reasons == ["mode_switch:teleop"]
-    assert nav.calls[0] == ("stop_motion", {"reason": "mode_switch:teleop"})
+    assert resp.json()["mode"] == "teleop_avoid"
+    assert servo_reasons == ["mode_switch:teleop_avoid"]
+    assert nav.calls[0] == ("stop_motion", {"reason": "mode_switch:teleop_avoid"})
 
 
 # Confirming follow in standby auto-switches to mapless nav and restores standby on cancel,
@@ -226,16 +227,16 @@ def test_follow_auto_switch_and_restore_preserves_loaded_map():
 
     client, gw, nav = _make_client()
 
-    # 1. Standby teleop_avoid -> mapless nav without resetting SLAM.
-    ok, err = ensure_follow_autonomy_mode(gw, follow_task_id="follow-1")
-    assert ok is True and err is None
-    assert gw._mode_controller.current_mode().mode == "nav"
-    assert gw._mode_controller.current_mode().map_name is None
-    assert not any(name == "slam_command" for name, _ in nav.calls)
-
-    # Restore returns to teleop_avoid when follow stops.
-    assert restore_follow_standby_mode(gw, follow_task_id="follow-1", reason="cancel") is True
-    assert gw._mode_controller.current_mode().mode == "teleop_avoid"
+    # Follow preserves odometry and restores the operator's selected teleop mode.
+    for mode in ("teleop", "teleop_avoid"):
+        assert client.post("/api/v1/mode/switch", json={"mode": mode}).status_code == 200
+        ok, err = ensure_follow_autonomy_mode(gw, follow_task_id="follow-1")
+        assert ok is True and err is None
+        assert gw._mode_controller.current_mode().mode == "nav"
+        assert gw._mode_controller.current_mode().map_name is None
+        assert restore_follow_standby_mode(gw, follow_task_id="follow-1", reason="cancel") is True
+        assert gw._mode_controller.current_mode().mode == mode
+        assert not any(name == "slam_command" for name, _ in nav.calls)
 
     # 2. Loaded map in nav stays untouched across follow start and cancel.
     resp_nav = client.post("/api/v1/mode/switch", json={"mode": "nav", "map_name": "hall"})
@@ -248,8 +249,8 @@ def test_follow_auto_switch_and_restore_preserves_loaded_map():
     assert gw._mode_controller.current_mode().mode == "nav"
     assert gw._mode_controller.current_mode().active_map if hasattr(gw._mode_controller.current_mode(), "active_map") else gw._mode_controller.current_mode().map_name == "hall"
 
-    # 3. Active mapping, explore, and raw teleop modes block follow instead of silently switching.
-    for blocked_mode in ("map", "explore", "teleop"):
+    # 3. Mapping and exploration block follow.
+    for blocked_mode in ("map", "explore"):
         assert client.post("/api/v1/mode/switch", json={"mode": blocked_mode}).status_code == 200
         ok, err = ensure_follow_autonomy_mode(gw, follow_task_id=f"follow-{blocked_mode}")
         assert ok is False
@@ -259,7 +260,7 @@ def test_follow_auto_switch_and_restore_preserves_loaded_map():
 
 # Mapless nav (used by standby person follow) must not inherit saved_active_map as active_map.
 def test_runtime_projection_keeps_mapless_nav_without_saved_map(monkeypatch):
-    from gateway.services import session_view
+    from gateway.services.runtime import session_view
 
     client, gw, _nav = _make_client()
     monkeypatch.setattr(session_view, "read_active_map", lambda _gw: "stale_saved_map")
@@ -276,7 +277,8 @@ def test_runtime_projection_keeps_mapless_nav_without_saved_map(monkeypatch):
 
 
 # Gateway-only restart recovers live nav/map mode from resident slamd and mapd.
-def test_recover_live_mode_on_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("boot_mode", ["teleop", "teleop_avoid"])
+def test_recover_live_mode_on_restart(tmp_path, monkeypatch, boot_mode):
     import json
 
     from gateway.maps import transport as map_transport
@@ -289,7 +291,7 @@ def test_recover_live_mode_on_restart(tmp_path, monkeypatch):
 
     class _RestartedGw:
         _compiled_env = "real"
-        _compiled_product = "teleop_avoid"
+        _compiled_product = boot_mode
         _compiled_product_session_id = "persistent"
         _nav_commands = _FakeNav()
 
@@ -320,7 +322,7 @@ def test_recover_live_mode_nav_and_explore(tmp_path, monkeypatch):
     def _new_gw() -> Any:
         class _RestartedGw:
             _compiled_env = "real"
-            _compiled_product = "teleop_avoid"
+            _compiled_product = "teleop"
             _compiled_product_session_id = "persistent"
             _nav_commands = _FakeNav()
 
@@ -330,12 +332,13 @@ def test_recover_live_mode_nav_and_explore(tmp_path, monkeypatch):
         return _RestartedGw()
 
     now = time.time()
-    # 1. Raw teleop (slamd odometry + navd teleop) must recover teleop with teleop_avoid=False.
+    # 1. Odometry preserves the live teleop mode across a Gateway restart.
     slam_file.write_text(json.dumps({"alive": True, "mode": "odometry", "snapshot_written_at_s": now}), encoding="utf-8")
-    nav_file.write_text(json.dumps({"control_mode": "teleop", "stamp_s": now}), encoding="utf-8")
-    ctrl_teleop = ensure_mode_controller(_new_gw())
-    assert ctrl_teleop.current_mode().mode == "teleop"
-    assert ctrl_teleop.current_mode().teleop_avoid is False
+    for mode, avoid in (("teleop", False), ("teleop_avoid", True)):
+        nav_file.write_text(json.dumps({"control_mode": mode, "stamp_s": now}), encoding="utf-8")
+        state = ensure_mode_controller(_new_gw()).current_mode()
+        assert state.mode == mode
+        assert state.teleop_avoid is avoid
 
     # 2. Mapping with avoid OFF must recover map with teleop_avoid=False.
     slam_file.write_text(json.dumps({"alive": True, "mode": "mapping", "snapshot_written_at_s": now}), encoding="utf-8")
@@ -438,7 +441,7 @@ def test_mode_switch_clears_cached_paths():
 
 # Native LOCALIZING state without map pose must report relocalizing (not stale/no_odometry) while staying not-ready.
 def test_localizing_state_maps_to_relocalizing():
-    from gateway.services.runtime_status import build_localization_status_from_parts
+    from gateway.services.runtime.runtime_status import build_localization_status_from_parts
 
     status = build_localization_status_from_parts(
         None,
@@ -490,4 +493,43 @@ def test_mode_switch_fails_closed_when_mapd_unavailable(monkeypatch):
     payload = resp.json()
     assert payload["error"] == "map_save_status_unavailable"
 
+
+# Failed standby restore retains ownership and surfaces the blocker until retry succeeds.
+def test_restore_failure_keeps_ownership():
+    from gateway.routes.mode import acquire_follow_autonomy_mode, restore_follow_standby_mode
+    from lingtu.mode_controller import ModeSwitchError
+
+    client, gw, _nav = _make_client()
+    ok, err, token = acquire_follow_autonomy_mode(gw, follow_task_id="follow-1")
+    assert ok is True and err is None and token
+
+    controller = gw._mode_controller
+    controller._map_save_check = lambda: (_ for _ in ()).throw(
+        ModeSwitchError("map_save_in_progress", "SaveMap active", status_code=409)
+    )
+    assert restore_follow_standby_mode(gw, follow_task_id="follow-1", reason="cancel") is False
+    assert controller.current_mode().mode == "nav"
+    assert gw._follow_auto_standby_mode == "teleop"
+    assert gw._follow_auto_task_id == "follow-1"
+    assert client.get("/api/v1/mode").json()["follow_standby_restore_error"] == "map_save_in_progress"
+
+    controller._map_save_check = lambda: None
+    assert restore_follow_standby_mode(gw, follow_task_id="follow-1", reason="cancel") is True
+    assert controller.current_mode().mode == "teleop"
+    assert "follow_standby_restore_error" not in client.get("/api/v1/mode").json()
+
+
+# Empty or stale task references cannot release another Follow task's standby lease.
+def test_old_task_cannot_clear_standby():
+    from gateway.routes.mode import acquire_follow_autonomy_mode, restore_follow_standby_mode
+
+    _client, gw, _nav = _make_client()
+    ok, err, token = acquire_follow_autonomy_mode(gw, follow_task_id="follow-2")
+    assert ok is True and err is None and token
+
+    assert restore_follow_standby_mode(gw, follow_task_id="") is False
+    assert restore_follow_standby_mode(gw, follow_task_id="follow-1") is False
+    assert gw._mode_controller.current_mode().mode == "nav"
+    assert restore_follow_standby_mode(gw, lease_token=token) is True
+    assert gw._mode_controller.current_mode().mode == "teleop"
 

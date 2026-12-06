@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from gateway.gateway_module import GatewayModule
-from gateway.services.subscriptions import setup_subscriptions
+from gateway.services.host.subscriptions import setup_subscriptions
 
 
 @pytest.mark.parametrize('stream,handler', [

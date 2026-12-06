@@ -1,47 +1,22 @@
 # Gateway Services
 
 Services hold shared Gateway transport, control receipts, and cross-domain
-snapshots. Navigation-specific HTTP routes, command adaptation, task queries,
-and state projection live together in `../navigation/`. Map APIs, mapd transport,
-and environment-layer projection live in `../maps/`. Native navigation, mapd,
-and SLAM remain the execution owners.
+snapshots organized by domain subpackage. Navigation-specific HTTP routes,
+command adaptation, task queries, and state projection live in `../navigation/`.
+Map APIs, mapd transport, and environment-layer projection live in `../maps/`.
+Native navigation, mapd, and SLAM remain the execution owners.
 
-| File | Role |
-| --- | --- |
-| `app_bootstrap.py` | Startup payloads and frontend bootstrap state |
-| `cloud_viewer.py` | Live/saved/scan point-cloud viewer buffering and throttling |
-| `cloud_ws.py` | Binary point-cloud WebSocket helpers |
-| `commands.py` | Command idempotency, control lease, and client policy helpers |
-| `control_commands.py` | Teleop/control command helpers |
-| `drift.py` | SLAM drift watchdog classification and recovery |
-| `event_handlers.py` | Non-navigation Module callback serialization; navigation callbacks live in `../navigation/status.py` |
-| `exploration.py` | Native DDS exploration status, readiness, and start/stop adapters |
-| `init_state.py` | GatewayModule process-local state initialization helpers |
-| `lifecycle.py` | Gateway background thread startup and shutdown helpers |
-| `loc_cache.py` | Localization state cache |
-| `localization_status.py` | Localization status normalization and SSE forwarding |
-| `cloud_scene_cache.py` | Transient browser point-cloud cache; not a saved-map store |
-| `media_status.py` | Camera/media status helpers |
-| `module_refs.py` | Required Host module reference attachment |
-| `native_control.py` | Native endpoint control helpers for command/status surfaces |
-| `native_status.py` | Shared raw native snapshot reads; no freshness or permission inference |
-| `odometry.py` | Odometry validation, cache update, and SSE forwarding |
-| `pose_recovery.py` | Last-pose persistence, auto relocalization, map->odom TF, and reset helpers |
-| `readiness.py` | Readiness summaries |
-| `runtime_dataflow.py` | Read-only Gateway observability; never motion orchestration |
-| `runtime_facts.py` | Capture one lock-consistent set of runtime facts for state consumers |
-| `runtime_status.py` | Localization projection, session context, and runtime identity; no navigation gate or task projection |
-| `safety_status.py` | Safety status aggregation |
-| `server.py` | Uvicorn server runner |
-| `session_view.py` | Read-only Product run projection from RunPlan, mapd, and native status |
-| `slam_profile.py` | Current SLAM backend/profile and odometry-derived Hz helpers |
-| `sse.py` | Server-sent event queues, event ids, drop accounting, and raster throttling |
-| `state_snapshot.py` | Diagnostic state snapshot |
-| `subscriptions.py` | Gateway stream subscription wiring |
-| `teleop.py` | Gateway-side teleop transport state, UDP bridge, and typed DDS request publish |
-| `telemetry_normalizers.py` | Telemetry shape/unit normalization |
-| `traffic.py` | SSE/cloud traffic accounting |
-| `viewer_events.py` | Viewer SSE serialization for paths and native traversability |
+| Package | Scope | Modules |
+| --- | --- | --- |
+| `agent/` | Agent workspace, conversation/robot tools, instructions, analysis, voice cue bridge | `agent_workspace`, `conversation_tools`, `conversations`, `instructions`, `python_analysis`, `robot_tools`, `voice_cue_bridge` |
+| `control/` | Teleop, RC bridge, command idempotency/leases, rate limiting, stop/resume, native control | `commands`, `control_commands`, `control_state`, `native_control`, `rate_limit`, `resume`, `stop`, `teleop`, `yunzhuo_avoid_bridge` |
+| `exploration/` | Native DDS exploration runs, status, readiness, and global mapping orchestration | `exploration`, `explore_runs`, `global_mapping`, `native_exploration` |
+| `host/` | Gateway bootstrap, lifecycle threads, module refs, event handlers, subscriptions, Uvicorn/Zenoh wiring | `app_bootstrap`, `event_handlers`, `init_state`, `lifecycle`, `module_refs`, `server`, `subscriptions`, `zenoh_bridge` |
+| `inspection/` | Inspection boundary, guidance, schedules, reports, and task lifecycle | `inspection_boundary`, `inspection_guidance`, `inspection_report`, `inspection_schedules`, `inspection_task_lifecycle` |
+| `recording/` | Mission/stream/media/file recording and blackbox recorder | `blackbox_recorder`, `recording`, `recording_files`, `recording_media`, `recording_streams` |
+| `runtime/` | Runtime status, readiness, facts, dataflow observability, session view, safety/health snapshots | `_journal_file`, `health_issues`, `native_status`, `readiness`, `runtime_dataflow`, `runtime_facts`, `runtime_log`, `runtime_status`, `safety_status`, `session_view`, `state_snapshot` |
+| `telemetry/` | Odometry, localization cache/status, drift/pose recovery, IMU/body/brainstem/media telemetry, measurements | `body`, `brainstem_telemetry`, `drift`, `geography`, `imu_monitor`, `loc_cache`, `localization_status`, `measurement_preview`, `measurements`, `media_status`, `odometry`, `pose_recovery`, `slam_profile`, `telemetry_normalizers` |
+| `viewer/` | Point-cloud viewer, transient scene cache, WebSocket registry, SSE queues, traffic accounting | `cloud_scene_cache`, `cloud_viewer`, `cloud_ws`, `sse`, `traffic`, `viewer_events`, `ws_registry` |
 
 Map state, save coordination, artifact builds, validation, and activation data
 belong to the native C++ `mapd` process. Gateway only validates its HTTP seam and

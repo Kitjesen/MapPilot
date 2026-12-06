@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.services.event_handlers import handle_agent_message
+from gateway.services.host.event_handlers import handle_agent_message
 from tests.decision.test_agent_task_lifecycle import agent as agent
 from tests.decision.test_agent_task_lifecycle import script, tool
 from tests.decision.test_semantic_target_verification import harness as harness

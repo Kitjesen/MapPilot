@@ -1,6 +1,6 @@
 """Project the existing GNSS reader into the SDK geographic message."""
 
-from gateway.services import geography
+from gateway.services.telemetry import geography
 
 from .generated import localization_pb2 as pb
 

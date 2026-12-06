@@ -10,8 +10,8 @@ import pytest
 from fastapi import FastAPI
 
 from gateway.routes.operations import register_operation_routes
-from gateway.services import exploration
-from gateway.services.native_exploration import read_fresh_status, read_status, status_is_fresh
+from gateway.services.exploration import exploration
+from gateway.services.exploration.native_exploration import read_fresh_status, read_status, status_is_fresh
 
 
 class _Commands:

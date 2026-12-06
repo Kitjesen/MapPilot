@@ -5,7 +5,7 @@ import asyncio
 from fastapi import HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
-from gateway.services import robot_tools
+from gateway.services.agent import robot_tools
 
 
 def register_observation_routes(app, gw):

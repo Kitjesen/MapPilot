@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
 
-from gateway.services.inspection_schedules import BEIJING, InspectionScheduler, InspectionScheduleRequest
+from gateway.services.inspection.inspection_schedules import BEIJING, InspectionScheduler, InspectionScheduleRequest
 
 
 def register_inspection_schedule_routes(app, gw, dispatch, validate_route) -> None:

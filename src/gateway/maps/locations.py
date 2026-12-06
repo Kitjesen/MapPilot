@@ -11,8 +11,8 @@ from fastapi.responses import JSONResponse
 
 from gateway.maps.transport import mapd_request
 from gateway.schemas import LocationOperationResponse, LocationsResponse, LocationUpsertRequest
-from gateway.services.runtime_status import POSE_FRESH_MAX_ODOM_AGE_MS, classify_pose_freshness
-from gateway.services.telemetry_normalizers import build_locations_response
+from gateway.services.runtime.runtime_status import POSE_FRESH_MAX_ODOM_AGE_MS, classify_pose_freshness
+from gateway.services.telemetry.telemetry_normalizers import build_locations_response
 from runtime.tf.frames import map_frame_id
 
 _LOCATION_BINDING_METADATA_KEYS = frozenset(

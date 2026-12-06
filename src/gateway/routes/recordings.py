@@ -11,35 +11,35 @@ from typing import Any
 from fastapi import Query
 from pydantic import BaseModel, Field
 
-from gateway.services.recording import NativeRecordingError
+from gateway.services.recording.recording import NativeRecordingError
 
 
 def resolve_declared_artifact(service, *, session_id: str, artifact_name: str):
-    from gateway.services.recording_files import resolve_declared_artifact as _resolve
+    from gateway.services.recording.recording_files import resolve_declared_artifact as _resolve
 
     return _resolve(service, session_id=session_id, artifact_name=artifact_name)
 
 
 def recording_scene_info(service, session_id: str):
-    from gateway.services.recording_media import recording_scene_info as _scene_info
+    from gateway.services.recording.recording_media import recording_scene_info as _scene_info
 
     return _scene_info(service, session_id)
 
 
 def dds_scene_artifact(service, session_id: str):
-    from gateway.services.recording_media import dds_scene_artifact as _dds_scene_artifact
+    from gateway.services.recording.recording_media import dds_scene_artifact as _dds_scene_artifact
 
     return _dds_scene_artifact(service, session_id)
 
 
 def recording_camera_frame(service, session_id: str, **kwargs):
-    from gateway.services.recording_media import recording_camera_frame as _camera_frame
+    from gateway.services.recording.recording_media import recording_camera_frame as _camera_frame
 
     return _camera_frame(service, session_id, **kwargs)
 
 
 def clear_recording_media_cache() -> None:
-    from gateway.services.recording_media import clear_recording_media_cache as _clear
+    from gateway.services.recording.recording_media import clear_recording_media_cache as _clear
 
     _clear()
 

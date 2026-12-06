@@ -18,8 +18,8 @@ from gateway.rpc.generated import observations_pb2 as pb
 from gateway.rpc.generated import observations_pb2_grpc as rpc
 from gateway.rpc.generated import system_pb2_grpc as system_rpc
 from gateway.rpc.server import start
-from gateway.services.cloud_viewer import CloudViewerService
-from gateway.services.sse import call_queue_put_latest, running_loop_or_none
+from gateway.services.viewer.cloud_viewer import CloudViewerService
+from gateway.services.viewer.sse import call_queue_put_latest, running_loop_or_none
 from runtime.msgs.sensor import PointCloud2
 from runtime.utils.binary_codec import decode_pointcloud_frame, encode_pointcloud
 

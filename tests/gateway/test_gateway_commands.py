@@ -14,7 +14,7 @@ pytestmark = [pytest.mark.sim]
 from pydantic import ValidationError
 
 pytest.importorskip("fastapi")
-from gateway.services.sse import subscribe, unsubscribe
+from gateway.services.viewer.sse import subscribe, unsubscribe
 
 
 def _endpoint(gateway, path: str, method: str | None = None):
@@ -378,7 +378,7 @@ def test_constructed_goal_preview_preserves_the_submission_acceptance_radius():
 
 def test_plan_preview_uses_native_navigation_without_readiness_gate():
     from gateway.schemas import PlanPreviewRequest, PlanPreviewResponse
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     calls = []
 
@@ -463,7 +463,7 @@ def test_goal_candidate_route_forwards_acceptance_radius_to_native_preview():
 
 def test_plan_preview_explains_missing_native_preview():
     from gateway.schemas import PlanPreviewRequest
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     payload = ControlCommandService(SimpleNamespace()).preview_plan(
         PlanPreviewRequest(x=1.0, y=2.0)
@@ -476,7 +476,7 @@ def test_plan_preview_explains_missing_native_preview():
 
 def test_plan_preview_preserves_native_failure_reason():
     from gateway.schemas import PlanPreviewRequest
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     class Commands:
         def preview_plan(self, x, y, z, *, acceptance_radius_m=None):
@@ -493,7 +493,7 @@ def test_plan_preview_preserves_native_failure_reason():
 
 def test_inspection_candidate_preserves_preview_service_failure(monkeypatch):
     from gateway.routes.diagnostics import _inspection_candidate
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     monkeypatch.setattr(
         ControlCommandService,
@@ -702,7 +702,7 @@ def test_explicit_positive_action_signal_is_accepted_and_replayable(accepted_res
 
 
 def test_malformed_truthy_command_receipt_cannot_claim_ack_success():
-    from gateway.services.commands import publish_command_ack, run_control_command
+    from gateway.services.control.commands import publish_command_ack, run_control_command
 
     events: list[dict] = []
     class MalformedJournal:
@@ -1801,7 +1801,7 @@ def test_field_stop_reports_missing_native_boundary_without_local_cmd_vel():
 def test_field_emergency_stop_uses_native_estop_latch(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import ControlCommandResponse, StopRequest
-    from gateway.services import stop
+    from gateway.services.control import stop
 
     calls = []
     monkeypatch.setattr(
@@ -1825,7 +1825,7 @@ def test_field_emergency_stop_uses_native_estop_latch(monkeypatch):
 def test_native_stop_ack_does_not_block_gateway_event_loop(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import StopRequest
-    from gateway.services import stop
+    from gateway.services.control import stop
 
     entered = threading.Event()
     release = threading.Event()
@@ -1872,7 +1872,7 @@ def test_mode_estop_and_explicit_reset_use_native_boundary(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.routes import commands
     from gateway.schemas import ControlCommandResponse, ModeRequest, StopRequest
-    from gateway.services import stop as stop_service
+    from gateway.services.control import stop as stop_service
 
     calls = []
     monkeypatch.setattr(
@@ -1973,7 +1973,7 @@ def test_navigation_resume_releases_takeover_without_replaying_old_motion(
 ):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import ControlCommandResponse, StopRequest
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
 
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
@@ -2014,7 +2014,7 @@ def test_navigation_resume_in_teleop_avoid_requires_fresh_operator_command(
 ):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import StopRequest
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
 
     monkeypatch.setattr(commands, "native_resume_control", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -2048,7 +2048,7 @@ def test_navigation_resume_with_unknown_status_does_not_guess_goal_semantics(
     monkeypatch,
 ):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
 
     monkeypatch.setattr(commands, "native_resume_control", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -2074,7 +2074,7 @@ def test_navigation_resume_with_unknown_status_does_not_guess_goal_semantics(
 
 def test_navigation_resume_uses_authoritative_native_reason(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
     from runtime.msgs import NavigationCommandKind
 
     monkeypatch.setattr(
@@ -2116,7 +2116,7 @@ def test_navigation_resume_missing_boundary_is_unavailable(monkeypatch):
     from fastapi import HTTPException
 
     from gateway.gateway_module import GatewayModule
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
 
     monkeypatch.setattr(commands, "native_resume_control", lambda *_args, **_kwargs: False)
     gateway = GatewayModule()
@@ -2133,7 +2133,7 @@ def test_navigation_resume_missing_boundary_is_unavailable(monkeypatch):
 def test_active_control_lease_blocks_other_rest_resume_clients(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import StopRequest
-    from gateway.services import resume as commands
+    from gateway.services.control import resume as commands
 
     calls = []
     monkeypatch.setattr(
@@ -2166,7 +2166,7 @@ def test_active_control_lease_blocks_other_rest_resume_clients(monkeypatch):
 def test_commands_without_request_id_preserve_existing_execute_every_time_behavior(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import ControlCommandResponse
-    from gateway.services import stop
+    from gateway.services.control import stop
 
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
@@ -2367,7 +2367,7 @@ def test_non_holder_cannot_release_another_clients_control_lease():
 
 def test_bootstrap_and_health_expose_command_policy():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     gateway = GatewayModule()
 
@@ -2381,5 +2381,161 @@ def test_bootstrap_and_health_expose_command_policy():
     assert policy["acceptance_signal_policy"] == "explicit_positive_required"
     assert policy["rate_policy_hz"]["cmd_vel"] == 20.0
     assert health["gateway"]["commands"]["rate_policy_enforcement"] == "advisory"
-    assert policy["rate_policy_hz"]["cmd_vel"] == 20.0
-    assert health["gateway"]["commands"]["rate_policy_enforcement"] == "advisory"
+
+
+# A rejected follow_busy request must not tear down the active Follow task's auto-switched nav mode.
+def test_busy_follow_keeps_active_mode(mock_nav_stop_confirmation):
+    from decision.modules.visual_servo import VisualServoModule
+    from gateway.gateway_module import GatewayModule
+    from gateway.routes.mode import ensure_mode_controller
+    from gateway.schemas import FollowTaskCancelRequest, VisualServoRequest
+    from lingtu.mode_controller import RuntimeModeController
+
+    class _Nav:
+        def __init__(self) -> None:
+            self.modes: list[str] = []
+
+        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
+            return True
+
+        def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
+            self.modes.append(str(kwargs.get("control_mode") or kwargs.get("mode") or ""))
+            return {"accepted": True}
+
+        def slam_command(self, action: str, **kwargs: Any) -> dict[str, Any]:
+            return {"success": True}
+
+    nav = _Nav()
+    visual_servo = VisualServoModule(product_session_id="product-session-1")
+    visual_servo.setup()
+    gateway = GatewayModule(product_session_id="product-session-1")
+    gateway.setup()
+    gateway._compiled_env = "sim"
+    gateway._mode_controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=nav,
+        map_save_check=lambda: None,
+        estop_check=lambda: False,
+        explore_stop=lambda _r: None,
+        visual_servo_stop=visual_servo.cancel_for_mode_switch,
+    )
+    ensure_mode_controller(gateway)
+    gateway._all_modules = {
+        "VisualServoModule": visual_servo,
+        "PerceptionModule": SimpleNamespace(health=lambda: {"detector_ready": True}),
+    }
+    start = _endpoint(gateway, "/api/v1/visual_servo")
+    cancel = _endpoint(gateway, "/api/v1/follow/{follow_task_id}/cancel")
+
+    first = asyncio.run(
+        start(
+            VisualServoRequest(
+                mode="follow",
+                target_id="person-1",
+                request_id="follow-a",
+                client_id="web",
+            )
+        )
+    )
+    assert first["accepted"] is True
+    assert gateway._mode_controller.current_mode().mode == "nav"
+
+    busy_resp = asyncio.run(
+        start(
+            VisualServoRequest(
+                mode="follow",
+                target_id="person-2",
+                request_id="follow-b",
+                client_id="web",
+            )
+        )
+    )
+    assert busy_resp.status_code == 409
+    assert _payload(busy_resp)["reason"] == "follow_busy"
+    assert gateway._mode_controller.current_mode().mode == "nav"
+    assert gateway._follow_auto_task_id == first["follow_task_id"]
+    assert visual_servo.get_follow_task(first["follow_task_id"], first["product_session_id"])["state"] == "running"
+
+    cancel_resp = asyncio.run(
+        cancel(
+            first["follow_task_id"],
+            FollowTaskCancelRequest(
+                product_session_id=first["product_session_id"],
+                request_id="cancel-a",
+                client_id="web",
+            ),
+        )
+    )
+    assert cancel_resp["ok"] is True
+    assert gateway._mode_controller.current_mode().mode == "teleop"
+
+
+# Confirming a stale selection card must be rejected without touching runtime operating mode.
+def test_stale_confirm_keeps_standby_mode(mock_nav_stop_confirmation):
+    from decision.modules.visual_servo import VisualServoModule
+    from gateway.gateway_module import GatewayModule
+    from gateway.schemas import FollowTargetConfirmRequest, VisualServoRequest
+    from lingtu.mode_controller import RuntimeModeController
+
+    switch_calls = 0
+
+    class _Nav:
+        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
+            return True
+
+        def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
+            nonlocal switch_calls
+            switch_calls += 1
+            return {"accepted": True}
+
+    visual_servo = VisualServoModule(product_session_id="product-session-1")
+    visual_servo.setup()
+    gateway = GatewayModule(product_session_id="product-session-1")
+    gateway.setup()
+    gateway._compiled_env = "sim"
+    gateway._mode_controller = RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=_Nav(),
+        map_save_check=lambda: None,
+        estop_check=lambda: False,
+    )
+    gateway._all_modules = {
+        "VisualServoModule": visual_servo,
+        "PerceptionModule": SimpleNamespace(health=lambda: {"detector_ready": True}),
+    }
+    start = _endpoint(gateway, "/api/v1/visual_servo")
+    confirm = _endpoint(gateway, "/api/v1/follow/{follow_task_id}/confirm")
+
+    started = asyncio.run(
+        start(
+            VisualServoRequest(
+                mode="follow",
+                target="person",
+                require_confirmation=True,
+                request_id="follow-confirm-start",
+                client_id="web",
+            )
+        )
+    )
+    assert started["accepted"] is True
+    assert switch_calls == 0
+
+    rejected = asyncio.run(
+        confirm(
+            started["follow_task_id"],
+            FollowTargetConfirmRequest(
+                follow_task_id=started["follow_task_id"],
+                product_session_id=started["product_session_id"],
+                target_id="person-1",
+                observation_sequence=999,
+                request_id="confirm-stale",
+                client_id="web",
+            ),
+        )
+    )
+    assert rejected.status_code == 409
+    assert _payload(rejected)["reason"] == "selection_stale"
+    assert switch_calls == 0
+    assert gateway._mode_controller.current_mode().mode == "teleop"

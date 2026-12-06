@@ -7,7 +7,7 @@ from gateway.schemas import (
     AppCapabilitiesResponse,
     AppTrafficResponse,
 )
-from gateway.services.app_bootstrap import (
+from gateway.services.host.app_bootstrap import (
     build_app_bootstrap,
     build_app_capabilities,
     build_app_traffic,
@@ -24,7 +24,7 @@ def register_app_routes(app, gw, *, profile: str = "full") -> None:
     def geographic_location_snapshot():
         from fastapi.responses import JSONResponse
 
-        from gateway.services.geography import geographic_location
+        from gateway.services.telemetry.geography import geographic_location
 
         return JSONResponse(geographic_location(), headers={"Cache-Control": "no-store"})
 

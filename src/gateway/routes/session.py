@@ -7,7 +7,7 @@ from typing import Any
 
 from gateway.maps.transport import mapd_request
 from gateway.schemas import SessionResponse
-from gateway.services.native_control import endpoint_only_enabled
+from gateway.services.control.native_control import endpoint_only_enabled
 from lingtu.products import product_name
 
 logger = logging.getLogger(__name__)

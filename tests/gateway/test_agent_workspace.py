@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.agent_workspace import register_agent_workspace_routes
-from gateway.services.agent_workspace import AgentWorkspaceStore, WorkspaceError
+from gateway.services.agent.agent_workspace import AgentWorkspaceStore, WorkspaceError
 
 
 def git(path: Path, *args: str) -> str:

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.navigation.status import _native_endpoint_readiness
-from gateway.services.native_status import read_navigation_status, read_traversability_status
+from gateway.services.runtime.native_status import read_navigation_status, read_traversability_status
 from lingtu.assembly.compile_plan import compile_run_plan
 
 pytestmark = pytest.mark.usefixtures("allow_unbuilt_process_artifacts")

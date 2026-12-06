@@ -8,7 +8,7 @@ import time
 import pytest
 
 pytest.importorskip("fastapi")
-from gateway.services.sse import subscribe, subscribe_with_event_id, unsubscribe
+from gateway.services.viewer.sse import subscribe, subscribe_with_event_id, unsubscribe
 from runtime.msgs.nav import OperatorMotionAction, OperatorMotionReceipt
 from tests.runtime.numpy_guard import numpy_safe_skip_mark
 
@@ -63,7 +63,7 @@ def configure_map_viewer(
 
 def test_sse_slow_client_keeps_latest_events_and_drops_oldest():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.traffic import DROP_OLDEST_POLICY, SSE_EVENT_SCHEMA_VERSION
+    from gateway.services.viewer.traffic import DROP_OLDEST_POLICY, SSE_EVENT_SCHEMA_VERSION
 
     gateway = GatewayModule()
     queue = subscribe(gateway)
@@ -152,7 +152,7 @@ def test_threaded_cloud_handoff_is_bounded_before_event_loop_resumes():
 
 def test_cloud_slow_client_keeps_latest_frames_and_drops_oldest():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.traffic import DROP_OLDEST_POLICY
+    from gateway.services.viewer.traffic import DROP_OLDEST_POLICY
 
     gateway = GatewayModule()
     queue, latest = gateway._cloud_viewer.cloud_subscribe()
@@ -201,7 +201,7 @@ def test_cloud_stats_include_latest_frame_metadata():
 
 def test_scan_slow_client_keeps_latest_frames_and_drops_oldest():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.traffic import DROP_OLDEST_POLICY
+    from gateway.services.viewer.traffic import DROP_OLDEST_POLICY
 
     gateway = GatewayModule()
     queue, latest = gateway._cloud_viewer.scan_subscribe()
@@ -285,7 +285,7 @@ def test_current_scan_allows_kilometer_scale_odom_frame_coordinates():
 
 def test_gateway_health_and_bootstrap_expose_traffic_policy():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap, build_app_traffic
+    from gateway.services.host.app_bootstrap import build_app_bootstrap, build_app_traffic
 
     gateway = GatewayModule()
     subscribe(gateway)
@@ -310,7 +310,7 @@ def test_gateway_health_and_bootstrap_expose_traffic_policy():
 
 def test_app_traffic_reports_backpressure_warnings():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_traffic
+    from gateway.services.host.app_bootstrap import build_app_traffic
 
     gateway = GatewayModule()
     gateway._sse_queue_maxsize = 2
@@ -334,7 +334,7 @@ def test_app_traffic_reports_backpressure_warnings():
 
 
 def test_sse_message_format_keeps_eventsource_onmessage_contract():
-    from gateway.services.traffic import (
+    from gateway.services.viewer.traffic import (
         SSE_EVENT_SCHEMA_VERSION,
         format_sse_message,
         normalize_sse_event,
@@ -815,7 +815,7 @@ def test_teleop_client_counter_helpers_are_thread_safe():
 
 
 def test_websocket_registry_does_not_advertise_unimplemented_heartbeat_metrics():
-    from gateway.services.ws_registry import WebSocketRegistry
+    from gateway.services.viewer.ws_registry import WebSocketRegistry
 
     registry = WebSocketRegistry()
     registry.register("teleop-1", "/ws/teleop", client_id="operator-a")

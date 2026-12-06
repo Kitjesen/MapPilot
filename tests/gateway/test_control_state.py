@@ -5,9 +5,9 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
-from gateway.services.commands import ControlLease
-from gateway.services.control_state import build_control_state
-from gateway.services.teleop import NativeTeleopSession
+from gateway.services.control.commands import ControlLease
+from gateway.services.control.control_state import build_control_state
+from gateway.services.control.teleop import NativeTeleopSession
 
 
 class _FakeBridge:
@@ -136,6 +136,11 @@ def test_unavailable_bridge_not_delegated():
     )
     assert build_control_state(gw_teleop, nav_status={})["delegation_degraded"] is False
 
+    # Before the controller starts, standby uses direct RC control.
+    boot = build_control_state(SimpleNamespace(), nav_status={})
+    assert boot["mode"] == "teleop"
+    assert boot["delegated"] is False
+
     # Without a bridge (e.g. sim), mode policy fallback still applies.
     gw_no_bridge = _fake_gw(mode="nav", teleop_avoid=True, bridge_snap=None)
     no_bridge_snap = build_control_state(gw_no_bridge, nav_status={})
@@ -207,7 +212,7 @@ def test_web_teleop_session_takeover_displaces_old_tab():
 # Web takeover maps authority_held_by:* and forwards :takeover: on first native claim.
 def test_teleop_takeover_claim_and_authority_rejection():
     from gateway.routes.realtime import _public_control_rejection
-    from gateway.services.teleop import TeleopSessionResult
+    from gateway.services.control.teleop import TeleopSessionResult
     from runtime.msgs.nav import OperatorMotionAction, OperatorMotionReceipt
 
     rejected = _public_control_rejection(

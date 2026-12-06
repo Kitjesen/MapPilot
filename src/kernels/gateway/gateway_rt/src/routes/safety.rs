@@ -81,6 +81,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
         tel.safety.updated_at = Some(Instant::now());
     }
     state.yunzhuo.notify_wake();
+    let _ = state.follow.cancel_for_estop(reason).await;
+    state.mode_controller.clear_follow_lease();
 
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();

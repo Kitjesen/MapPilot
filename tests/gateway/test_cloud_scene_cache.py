@@ -5,8 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from gateway.services.cloud_scene_cache import _VOXEL_KEY_BIAS, CloudSceneCache
-from gateway.services.cloud_viewer import (
+from gateway.services.viewer.cloud_scene_cache import _VOXEL_KEY_BIAS, CloudSceneCache
+from gateway.services.viewer.cloud_viewer import (
     CloudViewerService,
     _fallback_label_color,
     _parse_color,
@@ -159,7 +159,7 @@ def test_semantic_colors_lut_parity() -> None:
 # Throttled handle_view_cloud skips snapshot copy and coarse downsampling while updating cache.
 def test_throttled_publish_skips_downsample(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [100.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: clock[0])
     svc = CloudViewerService(
         queue_put_latest=lambda q, d, l, r: q.put_nowait(d),
         current_loop=lambda: None,
@@ -202,7 +202,7 @@ def test_throttled_publish_skips_downsample(monkeypatch: pytest.MonkeyPatch) -> 
 # Throttled replace_snapshot must not call _fetch_native_points or snapshot_points.
 def test_throttled_replace_skips_native_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [100.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: clock[0])
     svc = CloudViewerService(
         queue_put_latest=lambda q, d, l, r: q.put_nowait(d),
         current_loop=lambda: None,
@@ -240,7 +240,7 @@ def test_throttled_obs_skips_transform(monkeypatch: pytest.MonkeyPatch) -> None:
     from runtime.msgs.map import MapObservationFrame
 
     clock = [100.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: clock[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: clock[0])
     svc = CloudViewerService(
         queue_put_latest=lambda q, d, l, r: q.put_nowait(d),
         current_loop=lambda: None,
@@ -295,7 +295,7 @@ def test_throttled_obs_skips_transform(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # Clean float32 (N, 3) clouds pass through _filter_valid_xyz with zero copy; NaN/Inf/outliers filter out.
 def test_filter_valid_xyz_zero_copy() -> None:
-    from gateway.services.cloud_viewer import _filter_valid_xyz
+    from gateway.services.viewer.cloud_viewer import _filter_valid_xyz
 
     clean = np.array([[1.0, 2.0, 3.0], [-4.0, 5.0, -6.0]], dtype=np.float32)
     out, mask = _filter_valid_xyz(clean, 1000.0)

@@ -9,7 +9,7 @@ from google.protobuf.struct_pb2 import Struct
 
 from gateway.rpc.generated import tasks_pb2_grpc as tasks_rpc
 from gateway.rpc.generated.messages import inspection_pb2 as inspection_pb
-from gateway.services.inspection_task_lifecycle import ensure_inspection_task_timeline
+from gateway.services.inspection.inspection_task_lifecycle import ensure_inspection_task_timeline
 from tests.gateway.test_gateway_inspection_routes import _client, _route, _task_event
 from tests.gateway.test_grpc_sdk import command, error_detail, serve
 

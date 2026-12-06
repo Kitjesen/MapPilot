@@ -35,19 +35,19 @@ from gateway.schemas import (
     InspectionTaskStartRequest,
     InspectionTaskStatusResponse,
 )
-from gateway.services.inspection_boundary import (
+from gateway.services.inspection.inspection_boundary import (
     InspectionBoundaryError,
     InspectionCommandRejected,
     invoke_inspection,
 )
-from gateway.services.inspection_guidance import build_inspection_guidance
-from gateway.services.inspection_report import build_inspection_task_report
-from gateway.services.inspection_task_lifecycle import (
+from gateway.services.inspection.inspection_guidance import build_inspection_guidance
+from gateway.services.inspection.inspection_report import build_inspection_task_report
+from gateway.services.inspection.inspection_task_lifecycle import (
     InspectionTaskJournalUnavailable,
     ensure_inspection_task_timeline,
 )
-from gateway.services.recording import NativeRecordingError
-from gateway.services.runtime_status import build_localization_status, runtime_identity
+from gateway.services.recording.recording import NativeRecordingError
+from gateway.services.runtime.runtime_status import build_localization_status, runtime_identity
 from runtime.contracts.inspection_evidence import (
     EvidenceIntegrityError,
     EvidenceValidationError,
@@ -1722,7 +1722,7 @@ def register_inspection_routes(app, gw, *, profile: str = "full") -> None:
         }
 
     from gateway.routes.inspection_schedules import register_inspection_schedule_routes
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     async def validate_scheduled_route(body):
         try:

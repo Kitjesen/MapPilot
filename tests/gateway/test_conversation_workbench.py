@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from gateway.schemas import ConversationMessageRequest
-from gateway.services.conversation_tools import workbench_tools
+from gateway.services.agent.conversation_tools import workbench_tools
 
 
 @pytest.mark.asyncio
@@ -23,7 +23,7 @@ async def test_view_map_returns_named_card_without_geometry_or_activation(monkey
     def request(gw, command):
         calls.append(command)
         return {"success": True, "record": {"content_epoch": 12, "state": "READY", "private_path": "/private/map.pcd"}}
-    monkeypatch.setattr("gateway.services.conversation_tools.mapd_request", request)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.mapd_request", request)
     tools, invoke = workbench_tools(SimpleNamespace())
     definition = next(item for item in tools if item["function"]["name"] == "view_saved_map")
     assert definition["writes"] is False
@@ -42,7 +42,7 @@ async def test_list_maps_exposes_only_map_id_and_name_to_conversation(monkeypatc
             "count": 1,
         }
 
-    monkeypatch.setattr("gateway.services.conversation_tools.list_maps", fake_list)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.list_maps", fake_list)
     _, invoke = workbench_tools(SimpleNamespace())
 
     result = await invoke("list_saved_maps", {})
@@ -67,7 +67,7 @@ async def test_conversation_can_submit_complete_inspection_route(monkeypatch):
             "revision": body.revision,
         }
 
-    monkeypatch.setattr("gateway.services.conversation_tools.start_task", fake_start)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.start_task", fake_start)
     tools, invoke = workbench_tools(SimpleNamespace())
     definition = next(item for item in tools if item["function"]["name"] == "start_inspection_route")
 
@@ -96,9 +96,9 @@ async def test_conversation_navigation_tools_use_native_gateway_owners(monkeypat
         calls.append(("status", task_id))
         return {"found": True, "task_id": task_id, "status": {"state_name": "EXECUTING"}}
 
-    monkeypatch.setattr("gateway.services.conversation_tools.ControlCommandService.preview_plan", fake_preview)
-    monkeypatch.setattr("gateway.services.conversation_tools.start_navigation", fake_start)
-    monkeypatch.setattr("gateway.services.conversation_tools.query_navigation_task_status", fake_status)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.ControlCommandService.preview_plan", fake_preview)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.start_navigation", fake_start)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.query_navigation_task_status", fake_status)
 
     tools, invoke = workbench_tools(SimpleNamespace())
     names = {tool["function"]["name"] for tool in tools}
@@ -119,7 +119,7 @@ async def test_conversation_can_read_inspection_task_status(monkeypatch):
     async def fake_get_task(_gw, task_id):
         return {"found": True, "task_id": task_id, "terminal": True, "current_state": "SUCCESS"}
 
-    monkeypatch.setattr("gateway.services.conversation_tools.get_task", fake_get_task)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.get_task", fake_get_task)
     _, invoke = workbench_tools(SimpleNamespace())
 
     result = await invoke("get_inspection_status", {"task_id": "inspection-task-1"})
@@ -150,8 +150,8 @@ async def test_navigation_control_tools_route_to_the_exact_task(monkeypatch):
         calls.append((action, route_task_id, body.task_id))
         return {"accepted": True, "task_id": route_task_id, "status": f"{action}_requested"}
 
-    monkeypatch.setattr("gateway.services.conversation_tools.cancel_navigation", fake_cancel)
-    monkeypatch.setattr("gateway.services.conversation_tools.control_task", fake_control)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.cancel_navigation", fake_cancel)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.control_task", fake_control)
     _, invoke = workbench_tools(SimpleNamespace(), client_id="bot")
 
     assert (await invoke("cancel_navigation", {"task_id": "task-1"}))["accepted"]
@@ -174,7 +174,7 @@ async def test_conversation_route_listing_uses_current_active_map(monkeypatch):
         calls.append(map_id)
         return {"ok": True, "routes": []}
 
-    monkeypatch.setattr("gateway.services.conversation_tools.list_routes", fake_list)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.list_routes", fake_list)
     tools, invoke = workbench_tools(SimpleNamespace())
     definition = next(item for item in tools if item["function"]["name"] == "list_inspection_routes")
 
@@ -189,7 +189,7 @@ async def test_conversation_route_listing_uses_current_active_map(monkeypatch):
 @pytest.mark.parametrize("response", [{"success": False, "reason_code": "map_not_found"},
     {"success": True, "record": "invalid"}])
 async def test_view_map_rejects_missing_map_and_invalid_record(monkeypatch, response):
-    monkeypatch.setattr("gateway.services.conversation_tools.mapd_request", lambda *_: response)
+    monkeypatch.setattr("gateway.services.agent.conversation_tools.mapd_request", lambda *_: response)
     _, invoke = workbench_tools(SimpleNamespace())
     result = await invoke("view_saved_map", {"map_id": "hall"})
     assert result["success"] is False and "map_view" not in result
@@ -331,7 +331,7 @@ async def test_runtime_mode_tools_read_switch_and_preserve_safety_gates():
     assert definitions["switch_runtime_mode"]["function"]["parameters"]["properties"]["mode"]["enum"] == list(MODES)
 
     current = await invoke("get_runtime_mode", {})
-    assert current["mode"] == "teleop_avoid"
+    assert current["mode"] == "teleop"
     assert current["available_modes"] == list(MODES)
 
     switched = await invoke(

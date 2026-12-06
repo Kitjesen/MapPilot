@@ -50,7 +50,7 @@ def register_measurement_routes(app: Any, gw: Any = None) -> None:
                 status_code=503 if sample is None else 409,
                 headers={"Cache-Control": "no-store"},
             )
-        from gateway.services.measurements import measurement_arrays
+        from gateway.services.telemetry.measurements import measurement_arrays
         from runtime.msgs.numpy_compat import np
 
         stream = BytesIO()
@@ -71,7 +71,7 @@ def register_measurement_routes(app: Any, gw: Any = None) -> None:
                 status_code=503 if sample is None else 409,
                 headers={"Cache-Control": "no-store"},
             )
-        from gateway.services.measurement_preview import measurement_preview
+        from gateway.services.telemetry.measurement_preview import measurement_preview
 
         return JSONResponse(
             {"measurement": status, "display": measurement_preview(sample)},

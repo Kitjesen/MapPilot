@@ -3,10 +3,18 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use lingtu_follow_core::{FollowConfig, GoalAdmissionUpdate};
+use lingtu_follow_rt::backends::{
+    AppearanceBackend, DetectorBackend, OpenAiVlmBackend, RemoteVisionBackend, TrtDinoBackend,
+    TrtYoloBackend, VlmBackend,
+};
+use lingtu_follow_rt::{
+    FollowGoalSink, FollowRuntime, FollowRuntimeConfig, LiveIntakeHandle,
+};
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
 use lingtu_pointcloud_codec::LtCloudSceneCache;
 use lingtu_recording_core_rs::recording_manager::{recording_state_name, RecordingState};
@@ -45,6 +53,15 @@ pub struct GatewayConfig {
     pub domain_id: u32,
     pub api_key: Option<String>,
     pub camera_shm_name: String,
+    pub depth_shm_name: String,
+    pub vision_service_url: Option<String>,
+    pub yolo_trt_engine: Option<PathBuf>,
+    pub dino_trt_engine: Option<PathBuf>,
+    pub vlm_url: Option<String>,
+    pub vlm_model: String,
+    pub vlm_api_key: Option<String>,
+    pub follow_distance: f64,
+    pub follow_lost_timeout_s: f64,
     pub teleop_deadman_ms: u64,
     pub profile: String,
     pub robot_name: String,
@@ -118,6 +135,36 @@ impl Default for GatewayConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/lingtu_camera_color".to_owned());
+        let depth_shm_name = std::env::var("LINGTU_CAMERA_DEPTH_SHM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/lingtu_camera_depth".to_owned());
+        let vision_service_url = std::env::var("LINGTU_VISION_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let yolo_trt_engine = std::env::var("LINGTU_YOLO_TRT_ENGINE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let dino_trt_engine = std::env::var("LINGTU_DINO_TRT_ENGINE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let vlm_url = std::env::var("LINGTU_VLM_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let vlm_model = std::env::var("LINGTU_VLM_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let vlm_api_key = std::env::var("LINGTU_VLM_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
         Self {
             host: "0.0.0.0".to_owned(),
@@ -135,6 +182,15 @@ impl Default for GatewayConfig {
             domain_id,
             api_key: AuthConfig::from_env().api_key,
             camera_shm_name,
+            depth_shm_name,
+            vision_service_url,
+            yolo_trt_engine,
+            dino_trt_engine,
+            vlm_url,
+            vlm_model,
+            vlm_api_key,
+            follow_distance: 1.5,
+            follow_lost_timeout_s: 5.0,
             teleop_deadman_ms: DEFAULT_TELEOP_DEADMAN_MS,
             profile,
             robot_name,
@@ -410,8 +466,8 @@ pub struct NavSnapshot {
 impl Default for NavSnapshot {
     fn default() -> Self {
         Self {
-            control_mode: enums::NavigationControlMode::TELEOP_AVOID,
-            teleop_local_planner: true,
+            control_mode: enums::NavigationControlMode::TELEOP,
+            teleop_local_planner: false,
             lifecycle_state: enums::NavigationLifecycle::IDLE,
             active_task_id: String::new(),
             active_request_id: String::new(),
@@ -797,6 +853,8 @@ pub struct GatewayState {
     pub backend: Arc<dyn RuntimeBackend>,
     pub mode_controller: RuntimeModeController,
     pub yunzhuo: Arc<YunzhuoBridgeHandle>,
+    pub follow: Arc<FollowRuntime>,
+    pub follow_intake: Mutex<Option<LiveIntakeHandle>>,
     pub runtime_logs: RuntimeLogBuffer,
     pub nav_tasks: RwLock<Vec<NavTaskRecord>>,
     pub map_operations: RwLock<Vec<Value>>,
@@ -834,30 +892,39 @@ impl GatewayState {
         );
         let (event_tx, _) = broadcast::channel(256);
         let (cloud_tx, _) = broadcast::channel(32);
+        let session_id = uuid::Uuid::new_v4().to_string();
 
-        Arc::new(Self {
-            config,
-            started_at: Instant::now(),
-            session_id: uuid::Uuid::new_v4().to_string(),
-            auth,
-            static_ui,
-            whep_upstream,
-            agent_upstream,
-            backend,
-            mode_controller,
-            yunzhuo,
-            runtime_logs,
-            nav_tasks: RwLock::new(Vec::new()),
-            map_operations: RwLock::new(Vec::new()),
-            blackbox_local: Mutex::new(BlackboxLocalState::default()),
-            telemetry: RwLock::new(LiveTelemetry::default()),
-            cloud: Mutex::new(CloudStreamState::default()),
-            event_tx,
-            cloud_tx,
-            event_seq: AtomicU64::new(1),
-            http_requests: AtomicU64::new(0),
-            ws_connections: AtomicU64::new(0),
-            shutdown_flag: AtomicBool::new(false),
+        Arc::new_cyclic(|weak| {
+            let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
+                state: weak.clone(),
+            });
+            let follow = build_follow_runtime(&config, &session_id, sink);
+            Self {
+                config,
+                started_at: Instant::now(),
+                session_id,
+                auth,
+                static_ui,
+                whep_upstream,
+                agent_upstream,
+                backend,
+                mode_controller,
+                yunzhuo,
+                follow,
+                follow_intake: Mutex::new(None),
+                runtime_logs,
+                nav_tasks: RwLock::new(Vec::new()),
+                map_operations: RwLock::new(Vec::new()),
+                blackbox_local: Mutex::new(BlackboxLocalState::default()),
+                telemetry: RwLock::new(LiveTelemetry::default()),
+                cloud: Mutex::new(CloudStreamState::default()),
+                event_tx,
+                cloud_tx,
+                event_seq: AtomicU64::new(1),
+                http_requests: AtomicU64::new(0),
+                ws_connections: AtomicU64::new(0),
+                shutdown_flag: AtomicBool::new(false),
+            }
         })
     }
 
@@ -888,12 +955,20 @@ impl GatewayState {
 
     pub fn mark_shutting_down(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(intake) = self.follow_intake.lock().take() {
+            intake.stop();
+        }
+        self.follow.shutdown();
         self.yunzhuo.notify_wake();
         self.backend.shutdown();
     }
 
     pub async fn shutdown_async(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(intake) = self.follow_intake.lock().take() {
+            intake.stop();
+        }
+        self.follow.shutdown();
         self.yunzhuo.shutdown().await;
         self.backend.shutdown();
     }
@@ -1236,6 +1311,7 @@ impl GatewayState {
                 "deadman_active": tel.teleop.deadman_active,
                 "manual_mode": tel.teleop.manual_mode,
             },
+            "follow": self.follow.status_json(),
         })
     }
 
@@ -1306,8 +1382,160 @@ impl GatewayState {
                 "exploration": true,
                 "video_whep": self.whep_upstream.is_some(),
                 "semantic_agent": self.agent_upstream.is_some(),
+                "native_follow": true,
                 "auth_enabled": self.auth.enabled(),
             }
         })
     }
+}
+
+struct GatewayFollowSink {
+    state: Weak<GatewayState>,
+}
+
+impl FollowGoalSink for GatewayFollowSink {
+    fn dispatch_goal(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f64,
+        task_id: &str,
+        request_id: &str,
+        _product_session_id: &str,
+    ) -> Result<GoalAdmissionUpdate, String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("gateway_shutting_down".to_owned());
+        };
+        let req = GoalDispatch {
+            x,
+            y,
+            z,
+            yaw: Some(yaw),
+            task_id: task_id.to_owned(),
+            acceptance_radius_m: 0.35,
+            max_speed_mps: 0.0,
+            continue_motion: true,
+        };
+        let outcome = state.backend.send_nav_goal(&req)?;
+        Ok(GoalAdmissionUpdate {
+            action: "visual_servo".to_owned(),
+            task_id: if outcome.task_id.is_empty() {
+                task_id.to_owned()
+            } else {
+                outcome.task_id
+            },
+            request_id: if outcome.request_id.is_empty() {
+                request_id.to_owned()
+            } else {
+                outcome.request_id
+            },
+            accepted: outcome.accepted,
+            admission_unconfirmed: false,
+            state: if outcome.accepted { "accepted" } else { "rejected" }.to_owned(),
+            reason: outcome.reason,
+        })
+    }
+
+    fn cancel_goals(&self, task_ids: &[String], reason: &str, _product_session_id: &str) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let targets: Vec<String> = if task_ids.is_empty() {
+            vec![String::new()]
+        } else {
+            task_ids.to_vec()
+        };
+        for tid in targets {
+            let res = state.backend.send_nav_simple(
+                enums::NavigationCommandKind::TASK_CANCEL,
+                &tid,
+                reason,
+            );
+            if !state.backend.is_live_zenoh()
+                && !tid.is_empty()
+                && res.as_ref().is_ok_and(|o| o.accepted)
+            {
+                let mut gst = lingtu_zenoh_bus::generated::messages::NavigationGoalStatus::default();
+                gst.task_id = tid;
+                gst.state = enums::NavigationGoalState::CANCELLED;
+                gst.reason = reason.to_owned();
+                state.follow.on_navigation_goal_status_sync(&gst);
+            }
+        }
+    }
+
+    fn on_status(&self, status: Value) {
+        if let Some(state) = self.state.upgrade() {
+            state.emit_event("servo_status", status);
+        }
+    }
+
+    fn on_task_terminated(&self, follow_task_id: &str, reason: &str) {
+        if let Some(state) = self.state.upgrade() {
+            state
+                .mode_controller
+                .schedule_follow_standby_restore(&state, follow_task_id, reason);
+        }
+    }
+}
+
+fn build_follow_runtime(
+    cfg: &GatewayConfig,
+    session_id: &str,
+    sink: Arc<dyn FollowGoalSink>,
+) -> Arc<FollowRuntime> {
+    let remote = cfg
+        .vision_service_url
+        .as_deref()
+        .and_then(|u| RemoteVisionBackend::new(u, Duration::from_secs(5)).ok())
+        .map(Arc::new);
+
+    let detector: Option<Arc<dyn DetectorBackend>> = if let Some(ref eng) = cfg.yolo_trt_engine {
+        let so = TrtYoloBackend::default_so_path(eng);
+        match TrtYoloBackend::load(so, eng) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::warn!("YOLO TensorRT load failed: {err}");
+                remote.clone().map(|r| r as Arc<dyn DetectorBackend>)
+            }
+        }
+    } else {
+        remote.clone().map(|r| r as Arc<dyn DetectorBackend>)
+    };
+
+    let appearance: Option<Arc<dyn AppearanceBackend>> = if let Some(ref eng) = cfg.dino_trt_engine {
+        let so = TrtDinoBackend::default_so_path(eng);
+        match TrtDinoBackend::load(so, eng) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::warn!("DINO TensorRT load failed: {err}");
+                remote.clone().map(|r| r as Arc<dyn AppearanceBackend>)
+            }
+        }
+    } else {
+        remote.clone().map(|r| r as Arc<dyn AppearanceBackend>)
+    };
+
+    let vlm: Option<Arc<dyn VlmBackend>> = cfg.vlm_url.as_deref().and_then(|u| {
+        OpenAiVlmBackend::new(
+            u,
+            cfg.vlm_model.clone(),
+            cfg.vlm_api_key.clone(),
+            Duration::from_secs(15),
+        )
+        .map(|v| Arc::new(v) as Arc<dyn VlmBackend>)
+        .ok()
+    });
+
+    let mut follow_cfg = FollowRuntimeConfig::default();
+    follow_cfg.follow = FollowConfig {
+        product_session_id: session_id.to_owned(),
+        follow_distance: cfg.follow_distance,
+        target_distance: cfg.follow_distance,
+        lost_timeout_s: cfg.follow_lost_timeout_s,
+        ..Default::default()
+    };
+
+    FollowRuntime::new(follow_cfg, detector, appearance, vlm, sink)
 }

@@ -405,7 +405,7 @@ def test_health_falls_back_to_cached_slam_rate_when_module_rate_missing(monkeypa
 
 
 def test_gateway_slam_rate_uses_existing_odometry_window(monkeypatch):
-    import gateway.services.slam_profile as slam_profile
+    import gateway.services.telemetry.slam_profile as slam_profile
     from gateway.gateway_module import GatewayModule
 
     gateway = GatewayModule()

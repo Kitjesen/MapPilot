@@ -37,13 +37,13 @@ from gateway.schemas import (
     StopRequest,
     VisualServoRequest,
 )
-from gateway.services import conversations
-from gateway.services.control_commands import ControlCommandService
-from gateway.services.instructions import cancel_run, get_run, send
-from gateway.services.native_control import (
+from gateway.services.agent import conversations
+from gateway.services.control.control_commands import ControlCommandService
+from gateway.services.agent.instructions import cancel_run, get_run, send
+from gateway.services.control.native_control import (
     estop as native_estop,
 )
-from gateway.services.stop import (
+from gateway.services.control.stop import (
     cancel_active_tasks_for_estop,
     clear_emergency_stop,
     is_estop_active,
@@ -266,6 +266,69 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
     async def cancel_agent_run(run_id: str, body: AgentTaskCancelRequest):
         return await asyncio.to_thread(cancel_run, gw, run_id, body)
 
+    def _follow_lifecycle_unavailable(command_name: str, req_body: Any):
+        return command_service.rejected_response(
+            command_name,
+            req_body,
+            error="follow_lifecycle_unavailable",
+            message="VisualServoModule does not expose the Follow lifecycle API.",
+            detail=command_service.command_error_detail(
+                reason_code="follow_lifecycle_unavailable",
+                reason="VisualServoModule does not expose the Follow lifecycle API.",
+                source="visual_servo",
+                blockers=["follow_lifecycle_unavailable"],
+            ),
+        )
+
+    def _normalize_follow_start(payload_raw: Any) -> dict[str, Any]:
+        payload = dict(payload_raw) if isinstance(payload_raw, dict) else {"accepted": False}
+        payload.setdefault("status", str(payload.get("state") or "rejected"))
+        payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
+        payload.setdefault("execution_confirmed", False)
+        payload.setdefault("mode", "follow")
+        if payload.get("follow_task_id"):
+            payload.setdefault("task_id", payload["follow_task_id"])
+        return payload
+
+    def _cancel_follow_and_restore(
+        cancel_follow: Any,
+        *,
+        follow_task_id: str,
+        product_session_id: str,
+        reason: str | None,
+        request_id: str | None,
+        client_id: str,
+        include_ref: bool = False,
+    ) -> dict[str, Any]:
+        from gateway.routes.mode import restore_follow_standby_mode
+
+        result = cancel_follow(
+            follow_task_id,
+            product_session_id,
+            reason=reason,
+            request_id=request_id or "",
+            client_id=client_id,
+        )
+        payload = dict(result) if isinstance(result, dict) else {"accepted": False}
+        payload.setdefault("status", str(payload.get("state") or "rejected"))
+        payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
+        payload.setdefault("mode", "follow")
+        payload.setdefault("task_id", follow_task_id)
+        if include_ref:
+            payload.setdefault("follow_task_id", follow_task_id)
+            if product_session_id:
+                payload.setdefault("product_session_id", product_session_id)
+        if payload.get("accepted") is True:
+            restore_follow_standby_mode(
+                gw,
+                follow_task_id=follow_task_id,
+                reason=reason or "visual_follow_stopped",
+            )
+            restore_error = getattr(gw, "_follow_auto_restore_error", None)
+            if restore_error:
+                payload["standby_restore_error"] = str(restore_error)
+        return payload
+
     @app.post(
         "/api/v1/visual_servo",
         summary="Set visual servo target",
@@ -328,25 +391,30 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         if body.mode == "follow":
             start_follow = getattr(visual_servo, "start_follow", None)
             if not callable(start_follow):
-                return command_service.rejected_response(
-                    "visual_servo",
-                    body,
-                    error="follow_lifecycle_unavailable",
-                    message="VisualServoModule does not expose the Follow lifecycle API.",
-                    detail=command_service.command_error_detail(
-                        reason_code="follow_lifecycle_unavailable",
-                        reason="VisualServoModule does not expose the Follow lifecycle API.",
-                        source="visual_servo",
-                        blockers=["follow_lifecycle_unavailable"],
-                    ),
-                )
+                return _follow_lifecycle_unavailable("visual_servo", body)
 
             def _start_follow() -> dict[str, Any]:
                 from gateway.routes.mode import (
-                    ensure_follow_autonomy_mode,
+                    acquire_follow_autonomy_mode,
+                    bind_follow_autonomy_task,
                     follow_mode_blocker,
                     restore_follow_standby_mode,
                 )
+
+                call_kwargs: dict[str, Any] = {
+                    "description": body.target or "",
+                    "target_id": body.target_id or "",
+                    "request_id": body.request_id or "",
+                    "client_id": body.client_id,
+                }
+                if body.require_confirmation:
+                    call_kwargs["require_confirmation"] = True
+
+                precheck = getattr(visual_servo, "precheck_start_follow", None)
+                if callable(precheck):
+                    early = precheck(**call_kwargs)
+                    if isinstance(early, dict):
+                        return _normalize_follow_start(early)
 
                 mode_blocker = follow_mode_blocker(gw)
                 if mode_blocker is not None:
@@ -359,9 +427,9 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
                         "reason": mode_blocker,
                     }
 
-                auto_switched = False
+                lease_token: str | None = None
                 if not body.require_confirmation:
-                    ok, err_code = ensure_follow_autonomy_mode(gw)
+                    ok, err_code, lease_token = acquire_follow_autonomy_mode(gw)
                     if not ok:
                         return {
                             "accepted": False,
@@ -371,28 +439,22 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
                             "error": err_code or "mode_switch_failed",
                             "reason": err_code or "mode_switch_failed",
                         }
-                    auto_switched = bool(getattr(gw, "_follow_auto_standby_mode", None))
 
-                call_kwargs: dict[str, Any] = {
-                    "description": body.target or "",
-                    "target_id": body.target_id or "",
-                    "request_id": body.request_id or "",
-                    "client_id": body.client_id,
-                }
-                if body.require_confirmation:
-                    call_kwargs["require_confirmation"] = True
-                result = start_follow(**call_kwargs)
-                payload = dict(result) if isinstance(result, dict) else {"accepted": False}
-                payload.setdefault("status", str(payload.get("state") or "rejected"))
-                payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
-                payload.setdefault("execution_confirmed", False)
-                payload.setdefault("mode", "follow")
-                if payload.get("follow_task_id"):
-                    payload.setdefault("task_id", payload["follow_task_id"])
-                    if auto_switched and payload.get("accepted") is True:
-                        gw._follow_auto_task_id = str(payload["follow_task_id"])
-                if auto_switched and payload.get("accepted") is not True:
-                    restore_follow_standby_mode(gw, reason="follow_start_rejected")
+                payload = _normalize_follow_start(start_follow(**call_kwargs))
+                accepted_active = (
+                    payload.get("accepted") is True
+                    and payload.get("terminal") is not True
+                    and payload.get("reason") != "replayed"
+                )
+                if lease_token is not None:
+                    if accepted_active and payload.get("follow_task_id"):
+                        bind_follow_autonomy_task(gw, lease_token, str(payload["follow_task_id"]))
+                    else:
+                        restore_follow_standby_mode(
+                            gw,
+                            lease_token=lease_token,
+                            reason="follow_start_rejected",
+                        )
                 return payload
 
             return await asyncio.to_thread(
@@ -405,41 +467,17 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         if body.mode == "stop" and body.follow_task_id:
             cancel_follow = getattr(visual_servo, "cancel_follow_task", None)
             if not callable(cancel_follow):
-                return command_service.rejected_response(
-                    "visual_servo",
-                    body,
-                    error="follow_lifecycle_unavailable",
-                    message="VisualServoModule does not expose the Follow lifecycle API.",
-                    detail=command_service.command_error_detail(
-                        reason_code="follow_lifecycle_unavailable",
-                        reason="VisualServoModule does not expose the Follow lifecycle API.",
-                        source="visual_servo",
-                        blockers=["follow_lifecycle_unavailable"],
-                    ),
-                )
+                return _follow_lifecycle_unavailable("visual_servo", body)
 
             def _cancel_follow() -> dict[str, Any]:
-                from gateway.routes.mode import restore_follow_standby_mode
-
-                result = cancel_follow(
-                    body.follow_task_id,
-                    body.product_session_id or "",
+                return _cancel_follow_and_restore(
+                    cancel_follow,
+                    follow_task_id=body.follow_task_id,
+                    product_session_id=body.product_session_id or "",
                     reason=body.reason,
-                    request_id=body.request_id or "",
+                    request_id=body.request_id,
                     client_id=body.client_id,
                 )
-                payload = dict(result) if isinstance(result, dict) else {"accepted": False}
-                payload.setdefault("status", str(payload.get("state") or "rejected"))
-                payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
-                payload.setdefault("mode", "follow")
-                payload.setdefault("task_id", body.follow_task_id)
-                if payload.get("accepted") is True:
-                    restore_follow_standby_mode(
-                        gw,
-                        follow_task_id=body.follow_task_id,
-                        reason=body.reason or "visual_follow_stopped",
-                    )
-                return payload
 
             return await asyncio.to_thread(gw._run_control_command, "visual_servo", body, _cancel_follow)
 
@@ -524,44 +562,18 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         if is_active_follow:
             cancel_follow = getattr(visual_servo, "cancel_follow_task", None)
             if not callable(cancel_follow):
-                return command_service.rejected_response(
-                    command_name,
-                    body,
-                    error="follow_lifecycle_unavailable",
-                    message="VisualServoModule does not expose the Follow lifecycle API.",
-                    detail=command_service.command_error_detail(
-                        reason_code="follow_lifecycle_unavailable",
-                        reason="VisualServoModule does not expose the Follow lifecycle API.",
-                        source="visual_servo",
-                        blockers=["follow_lifecycle_unavailable"],
-                    ),
-                )
+                return _follow_lifecycle_unavailable(command_name, body)
 
             def _cancel_active() -> dict[str, Any]:
-                from gateway.routes.mode import restore_follow_standby_mode
-
-                result = cancel_follow(
-                    active_task_id,
-                    active_session_id,
+                return _cancel_follow_and_restore(
+                    cancel_follow,
+                    follow_task_id=active_task_id,
+                    product_session_id=active_session_id,
                     reason=reason,
-                    request_id=request_id or "",
+                    request_id=request_id,
                     client_id=client_id,
+                    include_ref=True,
                 )
-                payload = dict(result) if isinstance(result, dict) else {"accepted": False}
-                payload.setdefault("status", str(payload.get("state") or "rejected"))
-                payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
-                payload.setdefault("mode", "follow")
-                payload.setdefault("task_id", active_task_id)
-                payload.setdefault("follow_task_id", active_task_id)
-                if active_session_id:
-                    payload.setdefault("product_session_id", active_session_id)
-                if payload.get("accepted") is True:
-                    restore_follow_standby_mode(
-                        gw,
-                        follow_task_id=active_task_id,
-                        reason=reason or "visual_follow_stopped",
-                    )
-                return payload
 
             journal_body = CancelRequest(
                 reason=reason,
@@ -663,10 +675,18 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
             return {"accepted": False, "reason": "visual_servo_unavailable"}
 
         def _confirm() -> dict[str, Any]:
-            from gateway.routes.mode import ensure_follow_autonomy_mode, restore_follow_standby_mode
+            from gateway.routes.mode import acquire_follow_autonomy_mode, restore_follow_standby_mode
 
-            was_auto = bool(getattr(gw, "_follow_auto_standby_mode", None))
-            ok, err_code = ensure_follow_autonomy_mode(gw, follow_task_id=follow_task_id)
+            precheck = getattr(servo, "precheck_confirm_follow", None)
+            if callable(precheck):
+                early = precheck(
+                    follow_task_id, body.product_session_id, body.target_id,
+                    body.observation_sequence, body.request_id or "",
+                )
+                if isinstance(early, dict):
+                    return early
+
+            ok, err_code, lease_token = acquire_follow_autonomy_mode(gw, follow_task_id=follow_task_id)
             if not ok:
                 return {
                     "accepted": False,
@@ -674,14 +694,14 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
                     "follow_task_id": follow_task_id,
                     "product_session_id": body.product_session_id,
                 }
-            switched_here = not was_auto and bool(getattr(gw, "_follow_auto_standby_mode", None))
             result = servo.confirm_follow_target(
                 follow_task_id, body.product_session_id, body.target_id,
                 body.observation_sequence, body.request_id or "",
             )
-            if switched_here and (not isinstance(result, dict) or result.get("accepted") is not True):
+            if lease_token is not None and (not isinstance(result, dict) or result.get("accepted") is not True):
                 restore_follow_standby_mode(
                     gw,
+                    lease_token=lease_token,
                     follow_task_id=follow_task_id,
                     reason="follow_confirm_rejected",
                 )
@@ -702,41 +722,17 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         visual_servo = modules.get("VisualServoModule")
         cancel_follow = getattr(visual_servo, "cancel_follow_task", None)
         if not callable(cancel_follow):
-            return command_service.rejected_response(
-                "follow_cancel",
-                body,
-                error="follow_lifecycle_unavailable",
-                message="VisualServoModule does not expose the Follow lifecycle API.",
-                detail=command_service.command_error_detail(
-                    reason_code="follow_lifecycle_unavailable",
-                    reason="VisualServoModule does not expose the Follow lifecycle API.",
-                    source="visual_servo",
-                    blockers=["follow_lifecycle_unavailable"],
-                ),
-            )
+            return _follow_lifecycle_unavailable("follow_cancel", body)
 
         def _cancel() -> dict[str, Any]:
-            from gateway.routes.mode import restore_follow_standby_mode
-
-            result = cancel_follow(
-                follow_task_id,
-                body.product_session_id,
+            return _cancel_follow_and_restore(
+                cancel_follow,
+                follow_task_id=follow_task_id,
+                product_session_id=body.product_session_id,
                 reason=body.reason,
-                request_id=body.request_id or "",
+                request_id=body.request_id,
                 client_id=body.client_id,
             )
-            payload = dict(result) if isinstance(result, dict) else {"accepted": False}
-            payload.setdefault("status", str(payload.get("state") or "rejected"))
-            payload.setdefault("stage", "submitted" if payload.get("accepted") is True else "rejected")
-            payload.setdefault("mode", "follow")
-            payload.setdefault("task_id", follow_task_id)
-            if payload.get("accepted") is True:
-                restore_follow_standby_mode(
-                    gw,
-                    follow_task_id=follow_task_id,
-                    reason=body.reason or "visual_follow_stopped",
-                )
-            return payload
 
         journal_body = CancelRequest(
             reason=body.reason,

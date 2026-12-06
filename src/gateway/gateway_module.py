@@ -43,21 +43,21 @@ logger = logging.getLogger(__name__)
 
 def stop_background_threads(gw: Any) -> None:
     """Stop Gateway background threads without eagerly importing lifecycle on module load."""
-    from gateway.services.lifecycle import stop_background_threads as _stop_background_threads
+    from gateway.services.host.lifecycle import stop_background_threads as _stop_background_threads
 
     _stop_background_threads(gw)
 
 
 def shutdown_teleop(gw: Any) -> None:
     """Release teleop state without eagerly importing teleop services on module load."""
-    from gateway.services.teleop import shutdown_teleop as _shutdown_teleop
+    from gateway.services.control.teleop import shutdown_teleop as _shutdown_teleop
 
     _shutdown_teleop(gw)
 
 
 def refresh_session_projection(gw: Any) -> Any:
     """Refresh session projection without eagerly importing session_view on module load."""
-    from gateway.services.session_view import (
+    from gateway.services.runtime.session_view import (
         refresh_session_projection as _refresh_session_projection,
     )
 
@@ -66,7 +66,7 @@ def refresh_session_projection(gw: Any) -> Any:
 
 def reconcile_native_explore(gw: Any) -> Any:
     """Reconcile native explore state without eagerly importing session_view on module load."""
-    from gateway.services.session_view import (
+    from gateway.services.runtime.session_view import (
         reconcile_native_explore as _reconcile_native_explore,
     )
 
@@ -216,8 +216,8 @@ class GatewayModule(Module, layer=6):
             )
         super().__init__()
         from gateway.maps.status import EnvironmentMapFeedback
-        from gateway.services.blackbox_recorder import BlackBoxRecorder
-        from gateway.services.init_state import (
+        from gateway.services.recording.blackbox_recorder import BlackBoxRecorder
+        from gateway.services.host.init_state import (
             init_cloud_and_frame_state,
             init_core_state,
             init_drift_watchdog_state,
@@ -227,9 +227,9 @@ class GatewayModule(Module, layer=6):
             init_runtime_status_state,
             init_server_state,
         )
-        from gateway.services.measurements import LatestMeasurements
-        from gateway.services.teleop import init_teleop_state
-        from gateway.services.traffic import DEFAULT_SSE_RASTER_MIN_INTERVAL_S
+        from gateway.services.telemetry.measurements import LatestMeasurements
+        from gateway.services.control.teleop import init_teleop_state
+        from gateway.services.viewer.traffic import DEFAULT_SSE_RASTER_MIN_INTERVAL_S
         from runtime.config import get_config
 
         self._measurements = LatestMeasurements(measurement_sensor_ids, measurement_stale_timeout_s)
@@ -386,7 +386,7 @@ class GatewayModule(Module, layer=6):
         return None
 
     def setup(self) -> None:
-        from gateway.services.subscriptions import setup_subscriptions
+        from gateway.services.host.subscriptions import setup_subscriptions
 
         refresh_session_projection(self)
         reconcile_native_explore(self)
@@ -400,7 +400,7 @@ class GatewayModule(Module, layer=6):
 
     def start(self) -> None:
         from gateway.routes.mode import ensure_mode_controller
-        from gateway.services.lifecycle import start_background_threads
+        from gateway.services.host.lifecycle import start_background_threads
 
         super().start()
         ensure_mode_controller(self)
@@ -414,7 +414,7 @@ class GatewayModule(Module, layer=6):
         logger.info("GatewayModule started on %s:%d", self._host, self._port)
 
     def _start_blackbox(self) -> None:
-        from gateway.services.recording import NativeRecordingError
+        from gateway.services.recording.recording import NativeRecordingError
 
         try:
             status = self._recording.ensure_blackbox()
@@ -426,19 +426,19 @@ class GatewayModule(Module, layer=6):
         self,
         odom: dict[str, Any],
     ) -> tuple[bool, float, float, float, float, bool]:
-        from gateway.services.drift import odom_diverged
+        from gateway.services.telemetry.drift import odom_diverged
 
         return odom_diverged(self, odom)
 
     def _drift_current_odom_divergence(
         self,
     ) -> tuple[bool, float, float, float, float, bool]:
-        from gateway.services.drift import current_odom_divergence
+        from gateway.services.telemetry.drift import current_odom_divergence
 
         return current_odom_divergence(self)
 
     def _drift_watchdog_loop(self, stop_event: threading.Event | None = None) -> None:
-        from gateway.services.drift import watchdog_loop
+        from gateway.services.telemetry.drift import watchdog_loop
 
         watchdog_loop(self, stop_event=stop_event)
 
@@ -451,7 +451,7 @@ class GatewayModule(Module, layer=6):
         stop_event: threading.Event | None = None,
     ) -> bool:
         """Report SLAM divergence without taking ProductControl ownership."""
-        from gateway.services.drift import report_drift
+        from gateway.services.telemetry.drift import report_drift
 
         return report_drift(self, xy=xy, y_abs=y_abs, v=v, stop_event=stop_event)
 
@@ -465,52 +465,52 @@ class GatewayModule(Module, layer=6):
         super().stop()
 
     def on_system_modules(self, modules: dict[str, Any]) -> None:
-        from gateway.services.module_refs import attach_module_refs
+        from gateway.services.host.module_refs import attach_module_refs
 
         attach_module_refs(self, modules)
 
     def _explorer_backend(self) -> str:
-        from gateway.services.exploration import explorer_backend
+        from gateway.services.exploration.exploration import explorer_backend
 
         return explorer_backend(self)
 
     def _explorer_available(self) -> bool:
-        from gateway.services.exploration import explorer_available
+        from gateway.services.exploration.exploration import explorer_available
 
         return explorer_available(self)
 
     def _explorer_stop_available(self) -> bool:
-        from gateway.services.exploration import explorer_stop_available
+        from gateway.services.exploration.exploration import explorer_stop_available
 
         return explorer_stop_available(self)
 
     def _explorer_unavailable_detail(self) -> dict[str, Any]:
-        from gateway.services.exploration import explorer_unavailable_detail
+        from gateway.services.exploration.exploration import explorer_unavailable_detail
 
         return explorer_unavailable_detail()
 
     def _begin_exploration(self) -> Any:
-        from gateway.services.exploration import begin_exploration
+        from gateway.services.exploration.exploration import begin_exploration
 
         return begin_exploration(self)
 
     def _end_exploration(self) -> Any:
-        from gateway.services.exploration import end_exploration
+        from gateway.services.exploration.exploration import end_exploration
 
         return end_exploration(self)
 
     def _tare_status_payload(self) -> dict[str, Any]:
-        from gateway.services.exploration import tare_status_payload
+        from gateway.services.exploration.exploration import tare_status_payload
 
         return tare_status_payload(self)
 
     def _exploration_status_payload(self) -> dict[str, Any]:
-        from gateway.services.exploration import exploration_status_payload
+        from gateway.services.exploration.exploration import exploration_status_payload
 
         return exploration_status_payload(self)
 
     def _exploration_start_readiness(self) -> dict[str, Any]:
-        from gateway.services.exploration import exploration_start_readiness
+        from gateway.services.exploration.exploration import exploration_start_readiness
 
         return exploration_start_readiness(self)
 
@@ -518,7 +518,7 @@ class GatewayModule(Module, layer=6):
 
     @property
     def _teleop_active(self) -> bool:
-        from gateway.services.native_control import teleop_active as native_teleop_active
+        from gateway.services.control.native_control import teleop_active as native_teleop_active
 
         return native_teleop_active()
 
@@ -531,7 +531,7 @@ class GatewayModule(Module, layer=6):
         source_epoch: int | None = None,
         sequence: int | None = None,
     ) -> bool:
-        from gateway.services.teleop import (
+        from gateway.services.control.teleop import (
             publish_remote_velocity_request as teleop_publish_remote_velocity_request,
         )
 
@@ -553,7 +553,7 @@ class GatewayModule(Module, layer=6):
     # -- Module subscription callbacks -------------------------------------
 
     def _on_odometry(self, odom: Odometry) -> None:
-        from gateway.services.odometry import handle_odometry
+        from gateway.services.telemetry.odometry import handle_odometry
 
         handle_odometry(self, odom)
 
@@ -564,14 +564,14 @@ class GatewayModule(Module, layer=6):
             logger.debug("_on_icp_quality: failed to convert %r: %s", q, e)
 
     def _on_map_odom_tf(self, tf: dict) -> None:
-        from gateway.services.pose_recovery import handle_map_odom_tf
+        from gateway.services.telemetry.pose_recovery import handle_map_odom_tf
 
         handle_map_odom_tf(self, tf)
 
     # Session state helpers
 
     def _session_detect_current_mode(self) -> tuple[str, str | None]:
-        from gateway.services.session_view import detect_current_mode
+        from gateway.services.runtime.session_view import detect_current_mode
 
         return detect_current_mode(self)
 
@@ -585,7 +585,7 @@ class GatewayModule(Module, layer=6):
         )
 
     def _session_snapshot(self) -> dict:
-        from gateway.services.session_view import session_snapshot
+        from gateway.services.runtime.session_view import session_snapshot
 
         snapshot = session_snapshot(self)
         if not snapshot.get("product") and self._compiled_product:
@@ -604,22 +604,22 @@ class GatewayModule(Module, layer=6):
 
     @staticmethod
     def _slam_profile_from_status(status: dict | None) -> str:
-        from gateway.services.slam_profile import slam_profile_from_status
+        from gateway.services.telemetry.slam_profile import slam_profile_from_status
 
         return slam_profile_from_status(status)
 
     def _get_slam_profile(self) -> str:
-        from gateway.services.slam_profile import current_slam_profile
+        from gateway.services.telemetry.slam_profile import current_slam_profile
 
         return current_slam_profile(self)
 
     def _on_scene_graph(self, sg: SceneGraph) -> None:
-        from gateway.services.event_handlers import handle_scene_graph
+        from gateway.services.host.event_handlers import handle_scene_graph
 
         handle_scene_graph(self, sg)
 
     def _on_visual_servo_status(self, status: dict) -> None:
-        from gateway.services.event_handlers import handle_visual_servo_status
+        from gateway.services.host.event_handlers import handle_visual_servo_status
 
         handle_visual_servo_status(self, status)
 
@@ -634,43 +634,43 @@ class GatewayModule(Module, layer=6):
         handle_navigation_goal_status(self, status)
 
     def _on_exploration_run_event(self, event: ExplorationRunEvent) -> None:
-        from gateway.services.event_handlers import handle_exploration_run_event
+        from gateway.services.host.event_handlers import handle_exploration_run_event
 
         handle_exploration_run_event(self, event)
 
     def _on_inspection_task_event(self, event: InspectionTaskEvent) -> None:
-        from gateway.services.event_handlers import handle_inspection_task_event
+        from gateway.services.host.event_handlers import handle_inspection_task_event
 
         handle_inspection_task_event(self, event)
 
     def _on_gnss_fusion_health(self, state: dict) -> None:
-        from gateway.services.event_handlers import handle_gnss_fusion_health
+        from gateway.services.host.event_handlers import handle_gnss_fusion_health
 
         handle_gnss_fusion_health(self, state)
 
     def _on_localization_status(self, state: dict) -> None:
-        from gateway.services.localization_status import handle_localization_status
+        from gateway.services.telemetry.localization_status import handle_localization_status
 
         handle_localization_status(self, state)
 
     def _on_global_path(self, path: Path | list) -> None:
-        from gateway.services.viewer_events import handle_global_path
+        from gateway.services.viewer.viewer_events import handle_global_path
 
         handle_global_path(self, path)
 
     @staticmethod
     def _xyz_point(point: Any) -> tuple[float, float, float] | None:
-        from gateway.services.viewer_events import xyz_point
+        from gateway.services.viewer.viewer_events import xyz_point
 
         return xyz_point(point)
 
     def _on_local_path(self, path: Path) -> None:
-        from gateway.services.viewer_events import handle_local_path
+        from gateway.services.viewer.viewer_events import handle_local_path
 
         handle_local_path(self, path)
 
     def _on_native_traversability(self, data: dict[str, Any]) -> None:
-        from gateway.services.viewer_events import handle_native_traversability
+        from gateway.services.viewer.viewer_events import handle_native_traversability
 
         handle_native_traversability(self, data)
 
@@ -686,17 +686,17 @@ class GatewayModule(Module, layer=6):
         self.push_event(payload)
 
     def _on_agent_message(self, msg: dict) -> None:
-        from gateway.services.event_handlers import handle_agent_message
+        from gateway.services.host.event_handlers import handle_agent_message
 
         handle_agent_message(self, msg)
 
     def push_event(self, event: dict) -> None:
-        from gateway.services.sse import push_event as sse_push_event
+        from gateway.services.viewer.sse import push_event as sse_push_event
 
         sse_push_event(self, event)
 
     def _traffic_stats_snapshot(self) -> dict[str, Any]:
-        from gateway.services.traffic import snapshot as traffic_snapshot
+        from gateway.services.viewer.traffic import snapshot as traffic_snapshot
 
         return traffic_snapshot(self)
 
@@ -709,7 +709,7 @@ class GatewayModule(Module, layer=6):
         *,
         status_code: int | None = None,
     ) -> None:
-        from gateway.services.commands import publish_command_ack
+        from gateway.services.control.commands import publish_command_ack
 
         publish_command_ack(self, payload, status_code=status_code)
 
@@ -721,7 +721,7 @@ class GatewayModule(Module, layer=6):
         *,
         success_status_code: int = 200,
     ) -> dict[str, Any] | JSONResponse:
-        from gateway.services.commands import run_control_command
+        from gateway.services.control.commands import run_control_command
 
         return run_control_command(
             self, command, body, action, success_status_code=success_status_code
@@ -756,10 +756,10 @@ class GatewayModule(Module, layer=6):
         manual_mode: bool = False,
         deadline_monotonic_s: float | None = None,
     ) -> bool:
-        from gateway.services.teleop import (
+        from gateway.services.control.teleop import (
             on_velocity as teleop_on_velocity,
         )
-        from gateway.services.teleop import (
+        from gateway.services.control.teleop import (
             on_velocity_with_request_id as teleop_on_velocity_with_request_id,
         )
 
@@ -794,7 +794,7 @@ class GatewayModule(Module, layer=6):
         lease_ttl_ms: int,
         request_id: str | None = None,
     ) -> OperatorMotionReceipt | bool | None:
-        from gateway.services.teleop import claim as teleop_claim
+        from gateway.services.control.teleop import claim as teleop_claim
 
         return teleop_claim(
             self,
@@ -815,7 +815,7 @@ class GatewayModule(Module, layer=6):
         request_id: str | None = None,
         reason: str = "operator_hold",
     ) -> OperatorMotionReceipt | bool | None:
-        from gateway.services.teleop import release as teleop_release
+        from gateway.services.control.teleop import release as teleop_release
 
         return teleop_release(
             self,
@@ -835,14 +835,14 @@ class GatewayModule(Module, layer=6):
         return build_gateway_app(self)
 
     def _run_server(self, stop_event: threading.Event | None = None) -> bool:
-        from gateway.services.server import run_server
+        from gateway.services.host.server import run_server
 
         return run_server(self, stop_event=stop_event)
 
     # -- health -------------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
-        from gateway.services.inspection_task_lifecycle import ensure_inspection_task_timeline
+        from gateway.services.inspection.inspection_task_lifecycle import ensure_inspection_task_timeline
 
         info = super().port_summary()
         traffic = self._traffic_stats_snapshot()
@@ -868,7 +868,7 @@ class GatewayModule(Module, layer=6):
         self._cloud_viewer.clear(reason=reason)
 
     def clear_localization_runtime_cache(self, reason: str = "localization_restart") -> None:
-        from gateway.services.pose_recovery import (
+        from gateway.services.telemetry.pose_recovery import (
             clear_localization_runtime_cache as reset_localization_runtime_cache,
         )
 
@@ -877,6 +877,6 @@ class GatewayModule(Module, layer=6):
     # -- SLAM Hz measurement --------------------------------------------------
 
     def _get_slam_hz_cached(self) -> float:
-        from gateway.services.slam_profile import cached_slam_hz
+        from gateway.services.telemetry.slam_profile import cached_slam_hz
 
         return cached_slam_hz(self)

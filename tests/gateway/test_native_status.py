@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from gateway.services import native_status
-from gateway.services.native_status import read_navigation_status, read_traversability_status
+from gateway.services.runtime import native_status
+from gateway.services.runtime.native_status import read_navigation_status, read_traversability_status
 
 
 @pytest.mark.parametrize(

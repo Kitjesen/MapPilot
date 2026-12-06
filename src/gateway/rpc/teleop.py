@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import grpc
 
-from gateway.services.safety_status import safety_stop_active
-from gateway.services.teleop import NativeTeleopSession
+from gateway.services.runtime.safety_status import safety_stop_active
+from gateway.services.control.teleop import NativeTeleopSession
 
 from . import control
 from .codec import _abort, command

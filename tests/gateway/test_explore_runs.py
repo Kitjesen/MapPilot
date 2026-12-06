@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.services.explore_runs import (
+from gateway.services.exploration.explore_runs import (
     ExploreRunConflict,
     ExploreRunJournalUnavailable,
     ExploreRuns,

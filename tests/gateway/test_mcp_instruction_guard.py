@@ -4,7 +4,7 @@ import json
 import threading
 from typing import Any
 
-from gateway.services.commands import CommandJournal, run_control_command
+from gateway.services.control.commands import CommandJournal, run_control_command
 
 
 class _Port:
@@ -86,7 +86,7 @@ def test_mcp_send_instruction_uses_gateway_motion_guard_and_returns_submitted_on
 
 def test_mcp_send_instruction_rejects_malformed_gateway_ack(monkeypatch) -> None:
     from gateway.mcp_server import MCPServerModule
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     gateway = _Gateway()
     monkeypatch.setattr(

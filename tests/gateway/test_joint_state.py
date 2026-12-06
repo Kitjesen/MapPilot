@@ -11,10 +11,10 @@ import pytest
 import gateway.gateway_module as gateway_module
 import lingtu.assembly.host.native_state_bridge as bus_module
 from gateway.gateway_module import GatewayModule
-from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
-from gateway.services.sse import subscribe, unsubscribe
-from gateway.services.subscriptions import setup_subscriptions
-from gateway.services.traffic import format_sse_message, prepare_sse_delivery, put_latest
+from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_topic_detail
+from gateway.services.viewer.sse import subscribe, unsubscribe
+from gateway.services.host.subscriptions import setup_subscriptions
+from gateway.services.viewer.traffic import format_sse_message, prepare_sse_delivery, put_latest
 from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
 from lingtu.assembly.graph import ProcessArtifact
 from lingtu.assembly.host.native_state_bridge import HostBus

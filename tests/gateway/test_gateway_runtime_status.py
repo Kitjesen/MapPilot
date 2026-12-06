@@ -10,7 +10,7 @@ pytestmark = [pytest.mark.sim]
 
 
 pytest.importorskip("fastapi")
-from gateway.services.sse import subscribe, unsubscribe
+from gateway.services.viewer.sse import subscribe, unsubscribe
 from tests.runtime.numpy_guard import NUMPY_UNSAFE_REASON, numpy_import_is_safe
 
 _NUMPY_IMPORT_SAFE = numpy_import_is_safe()
@@ -165,7 +165,7 @@ class _FilesystemMapdClient:
 
 def test_localization_status_covers_product_states():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
 
@@ -348,7 +348,7 @@ def test_localization_status_covers_product_states():
 
 def test_localization_status_rejects_incomplete_map_odom_tf() -> None:
     from gateway.gateway_module import GatewayModule
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
     with gateway._state_lock:
@@ -396,7 +396,7 @@ def test_localization_status_route_returns_stable_schema():
 
 def test_localization_status_exposes_backend_reason():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
     with gateway._state_lock:
@@ -424,7 +424,7 @@ def test_runtime_boundary_uses_only_its_static_contract_parts(monkeypatch, sourc
     from types import SimpleNamespace
 
     import diagnostics.runtime_contract as contracts
-    from gateway.services.runtime_status import _runtime_boundary_status
+    from gateway.services.runtime.runtime_status import _runtime_boundary_status
     from runtime.tf.frames import FRAMES
 
     manifest = contracts.runtime_contract_manifest()
@@ -469,7 +469,7 @@ def test_runtime_boundary_uses_only_its_static_contract_parts(monkeypatch, sourc
 def test_localization_status_reports_runtime_boundary_and_topic_frames(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import LocalizationStatusResponse
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     monkeypatch.setenv("LINGTU_PRODUCT", "nav")
     monkeypatch.setenv("LINGTU_DATA_SOURCE", "field")
@@ -594,7 +594,7 @@ def test_localization_status_reports_runtime_boundary_and_topic_frames(monkeypat
 def test_localization_status_exposes_gateway_diagnostic_age():
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import LocalizationStatusResponse
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
     with gateway._state_lock:
@@ -702,7 +702,7 @@ def test_localization_observation_sequence_rollback_resets_legacy_runtime_viewer
 def test_localization_status_exposes_slam_quality_diagnostics():
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import LocalizationStatusResponse
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
     with gateway._state_lock:
@@ -1321,7 +1321,7 @@ def test_native_endpoint_readiness_is_required_by_product_contract_without_endpo
 
 def test_localizer_health_topic_recovered_marks_gateway_ready_when_icp_quality_is_zero():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     gateway = GatewayModule()
     _set_session_mode(gateway, "navigating")
@@ -1630,7 +1630,7 @@ def test_runtime_dataflow_covers_each_product_run_plan(
     variant: str | None,
 ) -> None:
     from diagnostics.runtime_contract import runtime_data_flow_topics
-    from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
+    from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_snapshot
     from message.topics import TOPICS
 
     monkeypatch.setenv("LINGTU_DATA_SOURCE", "field")
@@ -1741,7 +1741,7 @@ def test_runtime_dataflow_route_is_read_only_for_module_ports(monkeypatch):
 def test_runtime_dataflow_route_does_not_mark_stale_port_as_live(
     monkeypatch,
 ):
-    import gateway.services.runtime_dataflow as dataflow_mod
+    import gateway.services.runtime.runtime_dataflow as dataflow_mod
     from message.topics import TOPICS
     from runtime.msgs.nav import Odometry
 
@@ -2032,7 +2032,7 @@ def test_runtime_dataflow_subscribe_route_covers_every_gateway_realtime_stream(
 
 
 def test_localization_status_preserves_relocalization_overlap_evidence():
-    from gateway.services.runtime_status import build_localization_status_from_parts
+    from gateway.services.runtime.runtime_status import build_localization_status_from_parts
 
     diagnostics = {
         "state": "TRACKING",

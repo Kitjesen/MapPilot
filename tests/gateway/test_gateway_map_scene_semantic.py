@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from gateway.services.cloud_viewer import CloudViewerService
+from gateway.services.viewer.cloud_viewer import CloudViewerService
 from runtime.msgs.map import MapSceneFrame
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.sensor import PointCloud2

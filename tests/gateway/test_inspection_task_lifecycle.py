@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from gateway.services.event_handlers import handle_inspection_task_event
-from gateway.services.inspection_task_lifecycle import (
+from gateway.services.host.event_handlers import handle_inspection_task_event
+from gateway.services.inspection.inspection_task_lifecycle import (
     InspectionTaskJournalUnavailable,
     InspectionTaskTimeline,
 )
@@ -1151,7 +1151,7 @@ def test_field_timeline_factory_uses_the_declared_durable_journal(
     monkeypatch,
     tmp_path,
 ) -> None:
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         create_inspection_task_timeline,
     )
 
@@ -1274,7 +1274,7 @@ def test_restored_terminal_fact_finishes_recording_after_gateway_restart(
 
 
 def test_transient_recording_stop_failure_is_reclaimable_after_restart(tmp_path) -> None:
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.recording.recording import NativeRecordingError
 
     journal = tmp_path / "inspection_tasks.json"
     terminal = _event(event_sequence=1, state=7)
@@ -1316,7 +1316,7 @@ def test_transient_recording_stop_failure_is_reclaimable_after_restart(tmp_path)
 
 
 def test_recording_session_mismatch_is_a_terminal_cleanup_failure() -> None:
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.recording.recording import NativeRecordingError
 
     stopped = threading.Event()
     timeline = InspectionTaskTimeline()
@@ -1357,7 +1357,7 @@ def test_journal_write_failure_is_visible_without_publishing_an_unstored_fact(
     monkeypatch,
     tmp_path,
 ) -> None:
-    import gateway.services.inspection_task_lifecycle as lifecycle
+    import gateway.services.inspection.inspection_task_lifecycle as lifecycle
 
     def fail_write(_path, _payload) -> None:
         raise OSError("disk full")

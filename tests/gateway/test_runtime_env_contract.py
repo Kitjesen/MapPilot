@@ -11,12 +11,12 @@ from gateway.schemas import (
     ReadinessRuntimeBoundary,
     SessionResponse,
 )
-from gateway.services.runtime_dataflow import (
+from gateway.services.runtime.runtime_dataflow import (
     _motion_path,
     _transport_layers,
     build_runtime_dataflow_snapshot,
 )
-from gateway.services.runtime_status import _runtime_boundary_status
+from gateway.services.runtime.runtime_status import _runtime_boundary_status
 
 
 def test_gateway_schema_rejects_unknown_runtime_graph_product() -> None:

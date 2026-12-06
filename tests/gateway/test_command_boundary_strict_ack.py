@@ -115,7 +115,7 @@ def test_speed_limit_rejects_negative_native_ack():
 def test_unconfirmed_command_keeps_sdk_query_identity():
     import json
 
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
     from lingtu.sdk.models import _parse_command_result
 
     error = CommandBoundaryError("ACK timeout", receipt={"admission_unconfirmed": True,

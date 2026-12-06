@@ -15,11 +15,11 @@ from starlette.websockets import WebSocket as StarletteWebSocket
 from starlette.websockets import WebSocketDisconnect as StarletteWebSocketDisconnect
 
 from gateway.schemas import SSEEventEnvelope
-from gateway.services.safety_status import safety_stop_active
-from gateway.services.sse import subscribe_with_event_id, unsubscribe, update_subscription_event_types
-from gateway.services.state_snapshot import build_state_snapshot
-from gateway.services.teleop import NativeTeleopSession, TeleopSessionResult
-from gateway.services.traffic import SSE_RETRY_MS, format_sse_message, normalize_sse_event, prepare_sse_delivery
+from gateway.services.runtime.safety_status import safety_stop_active
+from gateway.services.viewer.sse import subscribe_with_event_id, unsubscribe, update_subscription_event_types
+from gateway.services.runtime.state_snapshot import build_state_snapshot
+from gateway.services.control.teleop import NativeTeleopSession, TeleopSessionResult
+from gateway.services.viewer.traffic import SSE_RETRY_MS, format_sse_message, normalize_sse_event, prepare_sse_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -803,7 +803,7 @@ def register_realtime_routes(app, gw) -> None:
         selected_event_types: set[str] | None = None
         subscription_payload: dict[str, Any] | None = None
         if topic_filter:
-            from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
+            from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_topic_detail
 
             detail = build_runtime_dataflow_topic_detail(gw, topic_filter)
             inspection = detail.get("inspection") if isinstance(detail.get("inspection"), Mapping) else {}

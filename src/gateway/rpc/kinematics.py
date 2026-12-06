@@ -5,7 +5,7 @@ import time
 
 import grpc
 
-from gateway.services.runtime_status import POSE_FRESH_MAX_ODOM_AGE_MS, classify_pose_freshness
+from gateway.services.runtime.runtime_status import POSE_FRESH_MAX_ODOM_AGE_MS, classify_pose_freshness
 
 from .generated import motion_pb2 as pb
 from .generated import observations_pb2 as observations_pb

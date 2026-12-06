@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.navigation.commands import CommandBoundaryError
-from gateway.services import teleop
+from gateway.services.control import teleop
 from runtime.msgs.geometry import Twist, Vector3
 from runtime.msgs.nav import OperatorMotionAction, OperatorMotionReceipt
 

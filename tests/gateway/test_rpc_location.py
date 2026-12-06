@@ -14,7 +14,7 @@ from gateway.rpc import server as rpc_server
 from gateway.rpc.generated import common_pb2 as common_pb
 from gateway.rpc.generated import localization_pb2 as pb
 from gateway.rpc.generated import localization_pb2_grpc as rpc
-from gateway.services import geography
+from gateway.services.telemetry import geography
 
 KEY = (("x-api-key", "location-test-key"),)
 NOW = 1_793_700_100.0

@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from gateway.navigation.commands import CommandBoundaryError
-from gateway.services import native_control
+from gateway.services.control import native_control
 from runtime.msgs import NavigationCommandKind
 
 

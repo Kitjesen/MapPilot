@@ -315,7 +315,7 @@ def test_task_report_accepts_native_success_only_with_verified_required_evidence
     monkeypatch,
     tmp_path,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -433,7 +433,7 @@ def test_task_report_accepts_native_success_only_with_verified_required_evidence
 def test_task_report_keeps_the_route_requirements_that_were_started(
     monkeypatch,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -484,7 +484,7 @@ def test_task_report_keeps_unfinished_required_evidence_pending(
     monkeypatch,
     tmp_path,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -546,7 +546,7 @@ def test_task_report_exposes_missing_required_evidence_after_native_success(
     monkeypatch,
     tmp_path,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -618,7 +618,7 @@ def test_task_report_keeps_failed_and_cancelled_execution_not_acceptable(
     native_state,
     expected_report_status,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -664,7 +664,7 @@ def test_task_report_refuses_acceptance_when_native_event_history_is_incomplete(
     monkeypatch,
     tmp_path,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -737,7 +737,7 @@ def test_task_report_refuses_acceptance_when_native_event_history_is_incomplete(
 def test_task_report_refuses_a_terminal_event_with_conflicting_route_identity(
     monkeypatch,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -775,7 +775,7 @@ def test_task_report_refuses_a_terminal_event_with_conflicting_route_identity(
 def test_task_report_never_reads_a_mutable_route_for_a_task_without_a_snapshot(
     monkeypatch,
 ):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -957,7 +957,7 @@ def test_inspection_start_retries_do_not_create_a_second_recording(monkeypatch):
 
 
 def test_inspection_recording_failure_prevents_native_task_start(monkeypatch):
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.recording.recording import NativeRecordingError
 
     client, native_client = _client(monkeypatch)
     client.app.state.gateway._recording.error = NativeRecordingError(
@@ -1036,7 +1036,7 @@ def test_rejected_start_retry_never_reuses_a_completed_recording(monkeypatch):
 
 
 def test_rejected_start_retry_reclaims_a_transient_recording_stop_failure(monkeypatch):
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.recording.recording import NativeRecordingError
 
     client, native_client = _client(monkeypatch)
     native_client.accepted = False
@@ -1101,8 +1101,8 @@ def test_inspection_unknown_native_start_result_keeps_recording_for_reconcile(mo
 
 
 def test_inspection_bind_failure_reports_orphan_cleanup_failure(monkeypatch):
-    from gateway.services.inspection_task_lifecycle import InspectionTaskTimeline
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.inspection.inspection_task_lifecycle import InspectionTaskTimeline
+    from gateway.services.recording.recording import NativeRecordingError
 
     client, native_client = _client(monkeypatch)
     recording = client.app.state.gateway._recording
@@ -1319,7 +1319,7 @@ def test_inspection_controls_accept_matching_task_and_runtime_session(monkeypatc
 
 
 def test_inspection_control_rechecks_session_after_reservation(monkeypatch):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 
@@ -1362,7 +1362,7 @@ def test_inspection_control_rechecks_session_after_reservation(monkeypatch):
 
 
 def test_legacy_unbound_task_is_readable_but_all_controls_are_unavailable(monkeypatch):
-    from gateway.services.inspection_task_lifecycle import (
+    from gateway.services.inspection.inspection_task_lifecycle import (
         ensure_inspection_task_timeline,
     )
 

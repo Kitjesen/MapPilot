@@ -15,7 +15,7 @@ from gateway.rpc.generated import common_pb2 as common_pb
 from gateway.rpc.generated import error_pb2 as error_pb
 from gateway.rpc.generated import motion_pb2_grpc as rpc
 from gateway.rpc.server import start
-from gateway.services import resume as resume_service
+from gateway.services.control import resume as resume_service
 from runtime.msgs import NavigationCommandKind
 
 

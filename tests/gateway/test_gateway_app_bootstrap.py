@@ -11,7 +11,7 @@ pytest.importorskip("fastapi")
 
 def test_client_links_schema_covers_declared_links():
     from gateway.schemas import ClientLinks
-    from gateway.services.app_bootstrap import CLIENT_LINKS
+    from gateway.services.host.app_bootstrap import CLIENT_LINKS
 
     fields = getattr(ClientLinks, "model_fields", None) or ClientLinks.__fields__
     missing = sorted(set(CLIENT_LINKS) - set(fields))
@@ -19,7 +19,7 @@ def test_client_links_schema_covers_declared_links():
 
 
 def test_client_links_advertise_public_map_operation_flow():
-    from gateway.services.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
+    from gateway.services.host.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
 
     expected = {
         "map_operations": ("GET", "/api/v1/maps/operations"),
@@ -39,7 +39,7 @@ def test_client_links_advertise_public_map_operation_flow():
 
 def test_app_bootstrap_exposes_read_only_product_session_identity():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     gateway = GatewayModule(product_session_id="product-session-1234")
 
@@ -53,7 +53,7 @@ def test_app_bootstrap_exposes_read_only_product_session_identity():
 
 def test_app_bootstrap_uses_run_plan_teleop_limits(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
     from lingtu.assembly.compile_plan import compile_run_plan
 
     monkeypatch.setenv("LINGTU_TELEOP_MAX_SPEED_MPS", "0.2")
@@ -79,7 +79,7 @@ def test_app_bootstrap_uses_run_plan_teleop_limits(monkeypatch):
 @pytest.mark.parametrize("configured, expected", [(None, None), ("unitree/go2", "unitree/go2")])
 def test_app_bootstrap_robot_model_uses_environment_without_inventing_a_default(monkeypatch, configured, expected):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     if configured is None:
         monkeypatch.delenv("LINGTU_ROBOT", raising=False)
@@ -89,7 +89,7 @@ def test_app_bootstrap_robot_model_uses_environment_without_inventing_a_default(
 
 
 def test_client_links_advertise_task_status_and_estop_reset_controls():
-    from gateway.services.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
+    from gateway.services.host.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
 
     assert CLIENT_LINKS["navigation_task_status"] == ("/api/v1/navigation/tasks/{task_id}")
     assert CLIENT_LINKS["navigation_task_cancel"] == ("/api/v1/navigation/tasks/{task_id}/cancel")
@@ -111,7 +111,7 @@ def test_client_links_advertise_task_status_and_estop_reset_controls():
 def test_client_links_advertise_task_addressed_inspection_controls_only():
     """The product console must not discover a taskless inspection control path."""
 
-    from gateway.services.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
+    from gateway.services.host.app_bootstrap import CLIENT_ENDPOINTS, CLIENT_LINKS
 
     assert CLIENT_LINKS["inspection_tasks"] == "/api/v1/inspection/tasks"
     assert CLIENT_LINKS["inspection_task_status"] == ("/api/v1/inspection/tasks/{task_id}")
@@ -144,7 +144,7 @@ def test_client_links_advertise_task_addressed_inspection_controls_only():
 
 def test_app_bootstrap_service_returns_client_contract():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import (
+    from gateway.services.host.app_bootstrap import (
         build_app_bootstrap,
         build_app_capabilities,
         build_app_traffic,
@@ -389,7 +389,7 @@ def test_app_bootstrap_service_returns_client_contract():
 
 def test_app_capabilities_expose_env_scoped_product_availability():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class FakePlan:
         env = "sim"
@@ -416,7 +416,7 @@ def test_app_capabilities_expose_env_scoped_product_availability():
 
 def test_app_capabilities_do_not_advertise_disabled_mapd_management():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class Command:
         argv = ("build/maps-windows/Release/mapd.exe", "--disable-query")
@@ -444,7 +444,7 @@ def test_app_capabilities_do_not_advertise_disabled_mapd_management():
 
 def test_app_capabilities_keep_all_real_operator_products_available():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class FakePlan:
         env = "real"
@@ -466,7 +466,7 @@ def test_app_capabilities_keep_all_real_operator_products_available():
 
 def test_app_capabilities_fail_closed_when_sim_backend_is_unresolved(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class FakePlan:
         env = "sim"
@@ -485,7 +485,7 @@ def test_app_capabilities_fail_closed_when_sim_backend_is_unresolved(monkeypatch
 
 def test_app_capabilities_do_not_infer_backend_from_process_environment(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class FakePlan:
         env = "sim"
@@ -504,7 +504,7 @@ def test_app_capabilities_do_not_infer_backend_from_process_environment(monkeypa
 
 def test_app_capabilities_fail_closed_for_unknown_run_plan_backend():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     class FakePlan:
         env = "sim"
@@ -525,7 +525,7 @@ def test_app_capabilities_fail_closed_for_unknown_run_plan_backend():
 
 def test_app_capabilities_fail_closed_without_an_active_run_plan(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     monkeypatch.delenv("LINGTU_ENV", raising=False)
     monkeypatch.delenv("LINGTU_PRODUCT", raising=False)
@@ -542,7 +542,7 @@ def test_app_capabilities_fail_closed_without_an_active_run_plan(monkeypatch):
 
 def test_app_bootstrap_disables_motion_controls_when_safety_stop_active():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     gateway = GatewayModule()
     gateway._session_mode = "navigating"
@@ -575,7 +575,7 @@ def test_app_bootstrap_disables_motion_controls_when_safety_stop_active():
 
 def test_app_bootstrap_blocks_goal_when_navigation_session_inactive():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     gateway = GatewayModule()
     gateway._session_mode = "idle"
@@ -607,7 +607,7 @@ def test_app_bootstrap_blocks_goal_when_navigation_session_inactive():
 
 def test_app_bootstrap_includes_camera_media_runtime_status():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     class Camera:
         def health(self):
@@ -667,8 +667,8 @@ def test_app_bootstrap_includes_camera_media_runtime_status():
 
 def test_app_capabilities_report_native_exploration_backend(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import exploration
-    from gateway.services.app_bootstrap import build_app_capabilities
+    from gateway.services.exploration import exploration
+    from gateway.services.host.app_bootstrap import build_app_capabilities
 
     gateway = GatewayModule()
     monkeypatch.setattr(exploration, "_native_status", lambda: {"active": False})
@@ -681,7 +681,7 @@ def test_app_capabilities_report_native_exploration_backend(monkeypatch):
 
 def test_app_bootstrap_falls_back_when_session_snapshot_fails():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     gateway = GatewayModule()
 
@@ -873,7 +873,7 @@ def test_runtime_products_reuse_host_declarations_without_freezing_identity(monk
     from copy import deepcopy
     from types import SimpleNamespace
 
-    from gateway.services.app_bootstrap import _runtime_product_capabilities
+    from gateway.services.host.app_bootstrap import _runtime_product_capabilities
     from lingtu.assembly.graph import loader
 
     declarations = SimpleNamespace(
@@ -917,7 +917,7 @@ def test_runtime_products_reuse_host_declarations_without_freezing_identity(monk
 def test_app_capabilities_reuses_openapi_contract_cache_without_freezing_runtime(
     monkeypatch,
 ):
-    import gateway.services.app_bootstrap as app_bootstrap
+    import gateway.services.host.app_bootstrap as app_bootstrap
     from gateway.gateway_module import GatewayModule
 
     gateway = GatewayModule()
@@ -969,7 +969,7 @@ def test_app_web_cold_start_routes_return_stable_client_shapes(monkeypatch):
 
     from gateway.gateway_module import GatewayModule
     from gateway.navigation import status as navigation_status
-    from gateway.services.native_control import status_is_fresh
+    from gateway.services.control.native_control import status_is_fresh
 
     snapshot_time = time.time()
     monkeypatch.setattr(
@@ -1378,7 +1378,7 @@ def test_app_web_events_reconnect_snapshot_uses_latest_state_and_monotonic_id():
 # robot.online reflects fresh brainstem, driver, or gateway telemetry instead of hardcoding True.
 def test_bootstrap_robot_online_truth(tmp_path, monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import build_app_bootstrap
+    from gateway.services.host.app_bootstrap import build_app_bootstrap
 
     missing_driver = tmp_path / "missing_driver_status.json"
     missing_nav = tmp_path / "missing_nav_status.json"

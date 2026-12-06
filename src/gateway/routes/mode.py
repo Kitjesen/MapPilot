@@ -9,6 +9,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,7 +20,7 @@ from fastapi.responses import JSONResponse
 
 from gateway.maps.transport import map_management_available, mapd_request
 from gateway.navigation.commands import navigation_commands
-from gateway.services.stop import is_estop_active
+from gateway.services.control.stop import is_estop_active
 
 if TYPE_CHECKING:
     from lingtu.mode_controller import ModeState, RuntimeModeController
@@ -77,7 +78,7 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
 
 
 def _stop_gateway_exploration(gw: Any, reason: str) -> None:
-    from gateway.services.exploration import stop_active_exploration
+    from gateway.services.exploration.exploration import stop_active_exploration
 
     stop_active_exploration(gw, reason=reason)
 
@@ -95,8 +96,11 @@ def _mode_payload(controller: Any, state: ModeState, gw: Any | None = None) -> d
     available = bool(commands_available()) if callable(commands_available) else True
     payload = {"available": available, **state.to_dict()}
     if gw is not None:
+        restore_error = getattr(gw, "_follow_auto_restore_error", None)
+        if restore_error:
+            payload["follow_standby_restore_error"] = str(restore_error)
         try:
-            from gateway.services.control_state import build_control_state
+            from gateway.services.control.control_state import build_control_state
 
             payload["control_state"] = build_control_state(gw)
         except Exception:
@@ -148,7 +152,7 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
                 state.mode,
                 teleop_avoid=getattr(state, "teleop_avoid", None),
             )
-        from gateway.services.session_view import refresh_session_projection, session_snapshot
+        from gateway.services.runtime.session_view import refresh_session_projection, session_snapshot
 
         refresh_session_projection(gw)
         gw.push_event({"type": "session", "data": session_snapshot(gw)})
@@ -266,8 +270,8 @@ def _recover_live_mode(
                     return "explore", None, True
                 return "map", None, (nav_ctrl != "teleop")
 
-    if nav_ctrl == "teleop":
-        return "teleop", None, False
+    if nav_ctrl in {"teleop", "teleop_avoid"}:
+        return nav_ctrl, None, nav_ctrl == "teleop_avoid"
     return default_mode, None, None
 
 
@@ -301,7 +305,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
         initial_mode = compiled_product if compiled_product in MODES else DEFAULT_MODE
         initial_map_name: str | None = None
         initial_teleop_avoid: bool | None = None
-        if compiled_product in {"", DEFAULT_MODE} and navigation_commands(gw) is not None:
+        if compiled_product in {"", "teleop", "teleop_avoid"} and navigation_commands(gw) is not None:
             initial_mode, initial_map_name, initial_teleop_avoid = _recover_live_mode(
                 gw, initial_mode, env=env
             )
@@ -325,14 +329,73 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
         return controller
 
 
+def _follow_auto_lock(gw: Any) -> threading.RLock:
+    lock = getattr(gw, "_follow_auto_lock", None)
+    if lock is not None:
+        return lock
+    with _MODE_CONTROLLER_INIT_LOCK:
+        lock = getattr(gw, "_follow_auto_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            gw._follow_auto_lock = lock
+        return lock
+
+
+def _clear_follow_auto_fields(gw: Any) -> None:
+    gw._follow_auto_standby_mode = None
+    gw._follow_auto_task_id = None
+    gw._follow_auto_token = None
+    gw._follow_auto_restore_error = None
+    gw._follow_auto_restoring_token = None
+
+
 def follow_mode_blocker(gw: Any) -> str | None:
     """Return a blocker code when person following is disallowed in the current mode."""
 
     controller = ensure_mode_controller(gw)
     mode = controller.current_mode().mode
-    if mode in {"nav", "teleop_avoid"}:
+    if mode in {"nav", "teleop", "teleop_avoid"}:
         return None
     return f"follow_blocked_in_{mode}_mode"
+
+
+def acquire_follow_autonomy_mode(
+    gw: Any,
+    *,
+    follow_task_id: str = "",
+) -> tuple[bool, str | None, str | None]:
+    """Switch from either teleop mode to mapless nav and return a token for restoration."""
+
+    with _follow_auto_lock(gw):
+        controller = ensure_mode_controller(gw)
+        state = controller.current_mode()
+        if state.mode == "nav":
+            return True, None, None
+        blocker = follow_mode_blocker(gw)
+        if blocker is not None:
+            return False, blocker, None
+        if not controller.commands_available():
+            return True, None, None
+
+        from lingtu.mode_controller import ModeSwitchError
+
+        try:
+            controller.switch_mode(
+                "nav",
+                allow_mapless=True,
+                preserve_visual_servo=True,
+                preserve_odometry=True,
+                reason="visual_follow_auto_start",
+            )
+        except ModeSwitchError as exc:
+            return False, exc.code, None
+        token = uuid.uuid4().hex
+        gw._follow_auto_standby_mode = state.mode
+        gw._follow_auto_task_id = str(follow_task_id or "").strip() or None
+        gw._follow_auto_token = token
+        gw._follow_auto_restore_error = None
+        gw._follow_auto_restoring_token = None
+        return True, None, token
 
 
 def ensure_follow_autonomy_mode(
@@ -340,79 +403,116 @@ def ensure_follow_autonomy_mode(
     *,
     follow_task_id: str = "",
 ) -> tuple[bool, str | None]:
-    """Enter mapless autonomy from teleop_avoid standby for person following while preserving loaded maps."""
+    """Enter mapless autonomy from either teleop mode for person following while preserving loaded maps."""
 
-    controller = ensure_mode_controller(gw)
-    state = controller.current_mode()
-    if state.mode == "nav":
-        return True, None
-    blocker = follow_mode_blocker(gw)
-    if blocker is not None:
-        return False, blocker
-    if not controller.commands_available():
-        return True, None
+    ok, err_code, _ = acquire_follow_autonomy_mode(gw, follow_task_id=follow_task_id)
+    return ok, err_code
 
-    from lingtu.mode_controller import ModeSwitchError
 
-    try:
-        controller.switch_mode(
-            "nav",
-            allow_mapless=True,
-            preserve_visual_servo=True,
-            preserve_odometry=True,
-            reason="visual_follow_auto_start",
-        )
-    except ModeSwitchError as exc:
-        return False, exc.code
-    gw._follow_auto_standby_mode = state.mode
-    gw._follow_auto_task_id = str(follow_task_id or "").strip() or None
-    return True, None
+def bind_follow_autonomy_task(gw: Any, lease_token: str, follow_task_id: str) -> bool:
+    """Attach the admitted Follow task ID to the standby lease acquired for this request."""
+
+    clean_task = str(follow_task_id or "").strip()
+    if not lease_token or not clean_task:
+        return False
+    with _follow_auto_lock(gw):
+        if getattr(gw, "_follow_auto_token", None) != lease_token:
+            return False
+        gw._follow_auto_task_id = clean_task
+        return True
+
+
+def _restore_owner_matches(
+    gw: Any,
+    *,
+    follow_task_id: str | None = None,
+    lease_token: str | None = None,
+) -> bool:
+    prev_mode = getattr(gw, "_follow_auto_standby_mode", None)
+    if not prev_mode:
+        return False
+    owner_task = getattr(gw, "_follow_auto_task_id", None)
+    owner_token = getattr(gw, "_follow_auto_token", None)
+    if lease_token:
+        return owner_token == lease_token
+    clean_task = str(follow_task_id or "").strip()
+    if owner_task:
+        return clean_task == owner_task
+    return True
 
 
 def restore_follow_standby_mode(
     gw: Any,
     *,
     follow_task_id: str | None = None,
+    lease_token: str | None = None,
     reason: str = "visual_follow_stopped",
 ) -> bool:
-    """Return to standby only if follow auto-switched into mapless nav and no map was loaded."""
+    """Return to standby only for the owning Follow lease/task when no map is loaded."""
 
-    prev_mode = getattr(gw, "_follow_auto_standby_mode", None)
-    owner_task = getattr(gw, "_follow_auto_task_id", None)
-    if not prev_mode:
-        return False
-    clean_task = str(follow_task_id or "").strip()
-    if clean_task and owner_task and clean_task != owner_task:
-        return False
+    with _follow_auto_lock(gw):
+        if not _restore_owner_matches(gw, follow_task_id=follow_task_id, lease_token=lease_token):
+            return False
+        prev_mode = getattr(gw, "_follow_auto_standby_mode", None)
+        controller = ensure_mode_controller(gw)
+        state = controller.current_mode()
+        if state.mode != "nav" or state.map_name is not None or not controller.commands_available():
+            _clear_follow_auto_fields(gw)
+            return False
 
-    gw._follow_auto_standby_mode = None
-    gw._follow_auto_task_id = None
+        from lingtu.mode_controller import ModeSwitchError
 
-    controller = ensure_mode_controller(gw)
-    state = controller.current_mode()
-    if state.mode != "nav" or state.map_name is not None:
-        return False
-    if not controller.commands_available():
-        return False
+        try:
+            controller.switch_mode(
+                str(prev_mode),
+                preserve_visual_servo=True,
+                preserve_odometry=True,
+                reason=reason,
+            )
+        except ModeSwitchError as exc:
+            gw._follow_auto_restore_error = exc.code
+            logger.warning("Restoring %s after follow ended failed (%s)", prev_mode, exc.code, exc_info=True)
+            return False
+        _clear_follow_auto_fields(gw)
+        return True
 
-    from lingtu.mode_controller import ModeSwitchError
 
-    try:
-        controller.switch_mode(
-            str(prev_mode),
-            preserve_visual_servo=True,
-            preserve_odometry=True,
-            reason=reason,
-        )
-    except ModeSwitchError:
-        logger.warning("Restoring %s after follow ended failed", prev_mode, exc_info=True)
-        return False
+def schedule_follow_standby_restore(
+    gw: Any,
+    *,
+    follow_task_id: str | None,
+    reason: str = "visual_follow_terminal",
+) -> bool:
+    """Run at most one background standby restore for a terminal owned Follow task."""
+
+    with _follow_auto_lock(gw):
+        if not _restore_owner_matches(gw, follow_task_id=follow_task_id):
+            return False
+        owner_token = getattr(gw, "_follow_auto_token", None)
+        if owner_token and getattr(gw, "_follow_auto_restoring_token", None) == owner_token:
+            return False
+        gw._follow_auto_restoring_token = owner_token
+
+    def _restore() -> None:
+        try:
+            restore_follow_standby_mode(
+                gw,
+                follow_task_id=follow_task_id,
+                lease_token=owner_token,
+                reason=reason,
+            )
+        finally:
+            with _follow_auto_lock(gw):
+                if getattr(gw, "_follow_auto_restoring_token", None) == owner_token:
+                    gw._follow_auto_restoring_token = None
+
+    threading.Thread(target=_restore, name="follow-restore-standby", daemon=True).start()
     return True
 
 
 def _clear_follow_auto_standby(gw: Any) -> None:
-    gw._follow_auto_standby_mode = None
-    gw._follow_auto_task_id = None
+    with _follow_auto_lock(gw):
+        _clear_follow_auto_fields(gw)
 
 
 def execute_mode_switch(
@@ -477,7 +577,7 @@ def execute_mode_stop(
     *,
     reason: str = "operator_stop",
 ) -> tuple[int, dict[str, Any]]:
-    """Validate E-STOP and return to safe teleop_avoid standby."""
+    """Validate E-STOP and return to teleop standby."""
 
     if is_estop_active(gw):
         return 409, {
@@ -532,7 +632,7 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
         )
         return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
 
-    @app.post("/api/v1/mode/stop", summary="Stop active task and return to safe teleop_avoid standby")
+    @app.post("/api/v1/mode/stop", summary="Stop active task and return to teleop standby")
     async def mode_stop(request: HttpRequest):
         reason = "operator_stop"
         try:
@@ -551,6 +651,8 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
 
 
 __all__ = [
+    "acquire_follow_autonomy_mode",
+    "bind_follow_autonomy_task",
     "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
     "execute_mode_stop",
@@ -559,4 +661,5 @@ __all__ = [
     "mode_status_payload",
     "register_mode_routes",
     "restore_follow_standby_mode",
+    "schedule_follow_standby_restore",
 ]

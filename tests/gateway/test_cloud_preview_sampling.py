@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from gateway.services.cloud_viewer import CloudViewerService
+from gateway.services.viewer.cloud_viewer import CloudViewerService
 from runtime.msgs.sensor import PointCloud2
 from runtime.utils.binary_codec import decode_pointcloud_frame
 

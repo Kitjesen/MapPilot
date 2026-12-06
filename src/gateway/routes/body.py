@@ -6,13 +6,13 @@ from gateway.schemas import BodyCommandResponse, ControlCommandResponse, StopReq
 
 
 def change(gw, body, action):
-    from gateway.services.body import change as _change
+    from gateway.services.telemetry.body import change as _change
 
     return _change(gw, body, action)
 
 
 def stop_motion(gw, body):
-    from gateway.services.stop import stop_motion as _stop_motion
+    from gateway.services.control.stop import stop_motion as _stop_motion
 
     return _stop_motion(gw, body)
 

@@ -6,7 +6,7 @@ import json
 import numpy as np
 import pytest
 
-from gateway.services.cloud_viewer import CloudViewerService
+from gateway.services.viewer.cloud_viewer import CloudViewerService
 from runtime.msgs.map import MapSceneFrame
 
 
@@ -85,7 +85,7 @@ def test_browser_scene_preserves_field_uint64_epochs_without_changing_native_ide
     field_epoch = 117269136217079808
     assert float(field_epoch) == float(field_epoch + 1)
     now = [100.0]
-    monkeypatch.setattr("gateway.services.cloud_viewer.time.time", lambda: now[0])
+    monkeypatch.setattr("gateway.services.viewer.cloud_viewer.time.time", lambda: now[0])
     events: list[dict] = []
     service = _service(events)
 

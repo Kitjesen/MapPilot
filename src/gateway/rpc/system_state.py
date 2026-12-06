@@ -1,8 +1,8 @@
 """Project known robot facts without inferring health or hardware-stop state."""
 
-from gateway.services.native_control import status_is_fresh
-from gateway.services.native_status import read_navigation_status
-from gateway.services.readiness import build_readiness_snapshot
+from gateway.services.control.native_control import status_is_fresh
+from gateway.services.runtime.native_status import read_navigation_status
+from gateway.services.runtime.readiness import build_readiness_snapshot
 
 from .generated import system_pb2 as pb
 

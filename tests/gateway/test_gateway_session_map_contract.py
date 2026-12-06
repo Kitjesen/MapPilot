@@ -715,7 +715,7 @@ def test_session_snapshot_uses_mapd_bundles_for_navigation_readiness():
 def test_session_snapshot_does_not_guess_navigation_readiness_without_mapd_artifacts(
     monkeypatch,
 ):
-    import gateway.services.session_view as session_view
+    import gateway.services.runtime.session_view as session_view
     from gateway.gateway_module import GatewayModule
 
     gateway = GatewayModule()
@@ -1268,7 +1268,7 @@ def test_operational_routes_validate_idle_json_contracts(monkeypatch):
 @pytest.mark.parametrize("path", ["/api/v1/recordings/status", "/api/v1/recordings/stop"])
 def test_recording_route_preserves_unavailable_error(monkeypatch, path):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.recording import NativeRecordingError
+    from gateway.services.recording.recording import NativeRecordingError
 
     gateway = GatewayModule()
     gateway.setup()

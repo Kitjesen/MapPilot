@@ -17,7 +17,7 @@ from gateway.schemas import (
     DirectedExplorationResponse,
     DirectedExplorationTargetRequest,
 )
-from gateway.services import exploration
+from gateway.services.exploration import exploration
 
 
 def _route_endpoint(app: FastAPI, path: str):

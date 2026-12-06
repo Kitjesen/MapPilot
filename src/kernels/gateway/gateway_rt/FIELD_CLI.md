@@ -2,6 +2,12 @@
 
 Build from the workspace with `cargo build --release --offline -p lingtu_gateway --bin lingtu`. The resulting executable is separate from both the Gateway server and the existing Python launcher. No Python interpreter is invoked by the CLI.
 
+The native Linux release includes both `bin/lingtu` and `bin/lingtu_gateway`. Run this command from the extracted package root to preview startup without starting any services.
+
+```sh
+LINGTU_REPO="$PWD" ./bin/lingtu up --profile standard --gateway-impl rust --dry-run --json
+```
+
 ```sh
 lingtu up --profile camera --gateway-impl rust
 lingtu mode map

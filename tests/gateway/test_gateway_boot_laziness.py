@@ -37,9 +37,9 @@ def test_import_gateway_module_keeps_fastapi_schemas_and_services_lazy() -> None
             "pydantic",
             "gateway.schemas",
             "lingtu.products",
-            "gateway.services.exploration",
-            "gateway.services.init_state",
-            "gateway.services.lifecycle",
+            "gateway.services.exploration.exploration",
+            "gateway.services.host.init_state",
+            "gateway.services.host.lifecycle",
             "gateway.navigation.status",
             "grpc",
             "httpx",
@@ -87,11 +87,11 @@ def test_gateway_init_and_setup_keep_optional_heavy_stacks_lazy() -> None:
             "PIL",
             "diagnostics.field.gates",
             "diagnostics.runtime_contract",
-            "gateway.services.conversation_tools",
-            "gateway.services.agent_workspace",
-            "gateway.services.explore_runs",
-            "gateway.services.recording_media",
-            "gateway.services.recording_files",
+            "gateway.services.agent.conversation_tools",
+            "gateway.services.agent.agent_workspace",
+            "gateway.services.exploration.explore_runs",
+            "gateway.services.recording.recording_media",
+            "gateway.services.recording.recording_files",
             "lingtu.real.service_catalog",
             "lingtu.mode_controller",
             "lingtu.assembly.graph.loader",
@@ -186,7 +186,7 @@ def test_static_product_name_matches_product_yaml_contracts() -> None:
 def test_start_background_threads_starts_http_before_grpc(monkeypatch) -> None:
     from gateway.gateway_module import GatewayModule
     from gateway.rpc import server as rpc_server
-    from gateway.services.lifecycle import start_background_threads, stop_background_threads
+    from gateway.services.host.lifecycle import start_background_threads, stop_background_threads
 
     class _FakeStopEvent:
         def wait(self, timeout: float | None = None) -> None:

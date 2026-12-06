@@ -19,9 +19,9 @@ from decision.modules.agent_planner import AgentPlannerModule
 from decision.modules.visual_servo import MODE_FOLLOW, MODE_IDLE, VisualServoModule
 from decision.tasks.conversation import ConversationStore
 from decision.tasks.sdk_agent import TurnResult
-from gateway.services.conversation_tools import workbench_tools
-from gateway.services.event_handlers import handle_agent_message
-from gateway.services.traffic import SSE_EVENT_TYPES
+from gateway.services.agent.conversation_tools import workbench_tools
+from gateway.services.host.event_handlers import handle_agent_message
+from gateway.services.viewer.traffic import SSE_EVENT_TYPES
 from runtime.msgs.nav import (
     NavigationGoalState,
     NavigationGoalStatus,

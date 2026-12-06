@@ -25,8 +25,8 @@ from gateway.schemas import (
     SelectPlannerRequest,
     StopRequest,
 )
-from gateway.services.control_commands import ControlCommandService
-from gateway.services.resume import resume
+from gateway.services.control.control_commands import ControlCommandService
+from gateway.services.control.resume import resume
 
 CONTROL_COMMAND_ERROR_RESPONSES = {
     409: {"model": GatewayErrorResponse},

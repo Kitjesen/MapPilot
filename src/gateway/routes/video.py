@@ -13,7 +13,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from gateway.schemas import WebRTCStatusResponse
-from gateway.services.media_status import build_camera_video_diagnostics
+from gateway.services.telemetry.media_status import build_camera_video_diagnostics
 
 
 def _native_source_status(path: str) -> dict[str, Any]:

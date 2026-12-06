@@ -41,7 +41,7 @@ from gateway.schemas import (
     TemporalMemoryResponse,
     TemporalSemanticRequest,
 )
-from gateway.services.exploration import (
+from gateway.services.exploration.exploration import (
     DirectedExplorationError,
     ExplorationRunError,
     clear_directed_exploration_target,
@@ -50,8 +50,8 @@ from gateway.services.exploration import (
     product_control_owns_explore,
     start_exploration_run,
 )
-from gateway.services.recording import NativeRecordingError
-from gateway.services.runtime_status import runtime_identity
+from gateway.services.recording.recording import NativeRecordingError
+from gateway.services.runtime.runtime_status import runtime_identity
 
 logger = logging.getLogger(__name__)
 
@@ -794,7 +794,7 @@ def register_operation_routes(app, gw, *, profile: str = "full") -> None:
         responses={404: {"model": GatewayErrorResponse}},
     )
     async def explore_run_get(exploration_run_id: str):
-        from gateway.services.explore_runs import ensure_explore_runs
+        from gateway.services.exploration.explore_runs import ensure_explore_runs
 
         try:
             result = ensure_explore_runs(gw).query(exploration_run_id)
@@ -828,7 +828,7 @@ def register_operation_routes(app, gw, *, profile: str = "full") -> None:
         response_model=ExplorationRunListResponse,
     )
     async def explore_runs_list(limit: int = 20):
-        from gateway.services.explore_runs import ensure_explore_runs
+        from gateway.services.exploration.explore_runs import ensure_explore_runs
 
         runs = ensure_explore_runs(gw)
         return {

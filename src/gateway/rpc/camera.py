@@ -8,7 +8,7 @@ import grpc
 
 from gateway.media_access import media_access_error
 from gateway.routes.camera import snapshot_jpeg
-from gateway.services.media_status import CAMERA_STREAM_STALE_MS, build_camera_status
+from gateway.services.telemetry.media_status import CAMERA_STREAM_STALE_MS, build_camera_status
 
 from .codec import _abort, invoke
 from .generated import observations_pb2 as pb

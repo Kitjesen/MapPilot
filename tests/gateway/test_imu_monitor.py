@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.observations import register_observation_routes
-from gateway.services.imu_monitor import ImuMonitor
+from gateway.services.telemetry.imu_monitor import ImuMonitor
 
 
 class Source:

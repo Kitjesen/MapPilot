@@ -48,7 +48,7 @@ def test_state_reads_do_not_block_the_teleop_event_loop(monkeypatch, endpoint):
 
 def test_state_snapshot_exposes_native_navigation_state_and_client_contract():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.state_snapshot import build_state_snapshot
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
 
     gateway = GatewayModule()
     with gateway._state_lock:
@@ -79,10 +79,10 @@ def test_state_snapshot_exposes_native_navigation_state_and_client_contract():
         }
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(
-        "gateway.services.runtime_facts.read_navigation_status",
+        "gateway.services.runtime.runtime_facts.read_navigation_status",
         lambda: {"control_mode": "teleop", "stamp_s": time.time()},
     )
-    monkeypatch.setattr("gateway.services.runtime_facts.native_teleop_active", lambda _payload: True)
+    monkeypatch.setattr("gateway.services.runtime.runtime_facts.native_teleop_active", lambda _payload: True)
 
     payload = build_state_snapshot(gateway)
     monkeypatch.undo()
@@ -116,7 +116,7 @@ def test_state_snapshot_exposes_native_navigation_state_and_client_contract():
 
 def test_runtime_facts_reads_native_status_once(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import runtime_facts
+    from gateway.services.runtime import runtime_facts
 
     gateway = GatewayModule()
     native_status = {"stamp_s": time.time(), "control_mode": "teleop"}
@@ -161,8 +161,8 @@ def test_state_route_returns_stable_snapshot():
 
 def test_state_localization_preserves_bound_runtime_identity():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.runtime_status import build_localization_status
-    from gateway.services.state_snapshot import build_state_snapshot
+    from gateway.services.runtime.runtime_status import build_localization_status
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
 
     gateway = GatewayModule()
     gateway._compiled_env = "sim"
@@ -181,7 +181,7 @@ def test_state_localization_preserves_bound_runtime_identity():
 
 def test_state_keeps_one_navigation_sample_when_callback_arrives(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.state_snapshot import build_state_snapshot
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
 
     gateway = GatewayModule()
     gateway._navigation_state = {
@@ -215,7 +215,7 @@ def test_state_keeps_one_navigation_sample_when_callback_arrives(monkeypatch):
 
 def test_state_snapshot_includes_camera_media_status():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.state_snapshot import build_state_snapshot
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
 
     class Camera:
         def health(self):
@@ -254,7 +254,7 @@ def test_state_snapshot_includes_camera_media_status():
 
 
 def test_camera_media_status_reports_not_loaded_without_camera():
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     payload = build_camera_status(SimpleNamespace(_all_modules={}))
 
@@ -266,7 +266,7 @@ def test_camera_media_status_reports_not_loaded_without_camera():
 
 
 def test_camera_media_status_reports_cached_jpeg_without_camera():
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     payload = build_camera_status(
         SimpleNamespace(
@@ -286,7 +286,7 @@ def test_camera_media_status_reports_cached_jpeg_without_camera():
 
 
 def test_camera_media_status_accepts_canonical_camera_role():
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     class Camera:
         def health(self):
@@ -317,7 +317,7 @@ def test_camera_media_status_accepts_canonical_camera_role():
 
 @pytest.mark.parametrize("removed_role", ["CameraBridgeModule", "CameraModule"])
 def test_camera_media_status_rejects_removed_graph_aliases(removed_role):
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     class Camera:
         def health(self):
@@ -333,7 +333,7 @@ def test_camera_media_status_rejects_removed_graph_aliases(removed_role):
 
 
 def test_camera_media_status_marks_old_or_legacy_frames_stale():
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     class Camera:
         def health(self):
@@ -361,7 +361,7 @@ def test_camera_media_status_marks_old_or_legacy_frames_stale():
 
 
 def test_camera_media_status_reports_health_errors_without_crashing():
-    from gateway.services.media_status import build_camera_status
+    from gateway.services.telemetry.media_status import build_camera_status
 
     class Camera:
         def health(self):

@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.recordings import register_recording_routes
-from gateway.services.recording import NativeRecordingError
+from gateway.services.recording.recording import NativeRecordingError
 
 
 class _RecordingStub:

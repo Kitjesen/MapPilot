@@ -1726,7 +1726,7 @@ def test_openapi_exposes_client_response_models():
 
 def test_capabilities_manifest_http_paths_exist_in_openapi():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.app_bootstrap import CLIENT_LINKS
+    from gateway.services.host.app_bootstrap import CLIENT_LINKS
 
     gateway = GatewayModule()
     gateway.setup()

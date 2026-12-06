@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gateway.services.inspection_guidance import build_inspection_guidance
+from gateway.services.inspection.inspection_guidance import build_inspection_guidance
 
 
 def _task(**overrides):
@@ -173,7 +173,7 @@ def test_guidance_accepts_runtime_ready_as_confirmed_tracking() -> None:
 
 
 def test_actual_runtime_localization_ready_state_can_produce_guidance() -> None:
-    from gateway.services.runtime_status import build_localization_status_from_parts
+    from gateway.services.runtime.runtime_status import build_localization_status_from_parts
 
     localization = build_localization_status_from_parts(
         odometry={
@@ -306,7 +306,7 @@ def test_inspection_guidance_route_projects_read_only_runtime_facts(monkeypatch)
     from fastapi.testclient import TestClient
 
     import gateway.routes.inspection as inspection
-    from gateway.services.inspection_task_lifecycle import InspectionTaskTimeline
+    from gateway.services.inspection.inspection_task_lifecycle import InspectionTaskTimeline
 
     timeline = InspectionTaskTimeline()
     task = _task()

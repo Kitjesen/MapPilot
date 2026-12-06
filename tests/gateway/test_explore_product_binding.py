@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 
 from gateway.routes.operations import register_operation_routes
-from gateway.services import exploration
+from gateway.services.exploration import exploration
 from lingtu.mode_controller import ModeState
 from lingtu.switch_contracts import MapArtifactIdentity, MapIdentity
 

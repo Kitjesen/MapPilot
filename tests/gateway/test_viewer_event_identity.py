@@ -3,8 +3,8 @@ from __future__ import annotations
 from threading import RLock
 from types import SimpleNamespace
 
-from gateway.services.event_handlers import handle_scene_graph
-from gateway.services.viewer_events import handle_global_path, handle_local_path
+from gateway.services.host.event_handlers import handle_scene_graph
+from gateway.services.viewer.viewer_events import handle_global_path, handle_local_path
 from runtime.msgs.geometry import Pose, PoseStamped, Vector3
 from runtime.msgs.nav import Path
 

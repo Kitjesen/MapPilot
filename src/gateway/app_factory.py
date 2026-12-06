@@ -101,7 +101,7 @@ def build_gateway_app(gw: Any, *, profile: str | None = None):
     from gateway.routes.sensor_control import register_sensor_control_routes
     from gateway.routes.session import register_session_routes
     from gateway.routes.status import register_status_routes
-    from gateway.services.rate_limit import RateLimitMiddleware
+    from gateway.services.control.rate_limit import RateLimitMiddleware
 
     app.add_middleware(RateLimitMiddleware)
 

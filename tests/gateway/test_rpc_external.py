@@ -14,7 +14,7 @@ from gateway.rpc.generated import error_pb2 as error_pb
 from gateway.rpc.generated import motion_pb2 as pb
 from gateway.rpc.generated import motion_pb2_grpc as rpc
 from gateway.rpc.security import APIKeyInterceptor
-from gateway.services.commands import ControlLease
+from gateway.services.control.commands import ControlLease
 
 
 class Commands:

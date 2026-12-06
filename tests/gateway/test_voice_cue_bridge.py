@@ -6,7 +6,7 @@ import time
 import urllib.error
 from types import SimpleNamespace
 
-from gateway.services.voice_cue_bridge import (
+from gateway.services.agent.voice_cue_bridge import (
     VoiceCueBridge,
     start_voice_cue_bridge,
     stop_voice_cue_bridge,

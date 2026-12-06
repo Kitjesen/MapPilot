@@ -1210,6 +1210,12 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             topics::NAV_STATE.qos,
         )
         .ok();
+    let nav_goal_sub = session
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
+        )
+        .ok();
     let driver_sub = session
         .declare_typed_subscriber::<msg::DriverControlState>(
             topics::DRIVER_CONTROL_STATE.wire_key,
@@ -1306,8 +1312,16 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &nav_sub {
             if let Ok(Some((nav, _, _))) = sub.take_latest() {
+                state.follow.on_navigation_state_sync(&nav);
                 let mut tel = state.telemetry.write();
                 apply_nav_state_to_telemetry(&mut tel, nav);
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &nav_goal_sub {
+            if let Ok(Some((gst, _, _))) = sub.take_latest() {
+                state.follow.on_navigation_goal_status_sync(&gst);
                 dirty = true;
             }
         }

@@ -23,11 +23,12 @@ from gateway.routes.mode import ensure_mode_controller, mode_status_payload, reg
 from gateway.routes.operations import register_operation_routes
 from gateway.routes.safety import register_safety_routes
 from gateway.schemas import MapSaveRequest, ModeRequest
-from gateway.services import exploration, robot_tools
-from gateway.services import stop as stop_service
-from gateway.services.explore_runs import ExploreRuns
-from gateway.services.readiness import build_readiness_snapshot
-from gateway.services.state_snapshot import build_state_snapshot
+from gateway.services.exploration import exploration
+from gateway.services.agent import robot_tools
+from gateway.services.control import stop as stop_service
+from gateway.services.exploration.explore_runs import ExploreRuns
+from gateway.services.runtime.readiness import build_readiness_snapshot
+from gateway.services.runtime.state_snapshot import build_state_snapshot
 from lingtu import control as control_mod
 from lingtu.mode_controller import (
     ModeState,
@@ -367,7 +368,7 @@ def test_estop_routes_cancel_agent_servo(monkeypatch: pytest.MonkeyPatch) -> Non
         def cancel_for_estop(self, *, reason: str = "estop") -> None:
             servo_reasons.append(reason)
 
-    monkeypatch.setattr("gateway.services.stop.estop", lambda *_a, **_kw: True)
+    monkeypatch.setattr("gateway.services.control.stop.estop", lambda *_a, **_kw: True)
     monkeypatch.setattr("gateway.routes.safety.native_control.estop", lambda *_a, **_kw: True)
     monkeypatch.setattr("gateway.routes.commands.native_estop", lambda *_a, **_kw: True)
 
@@ -425,7 +426,7 @@ def test_mode_switch_blocked_during_estop(tmp_path: Path, monkeypatch: pytest.Mo
     assert exc2.value.code == "estop_latched"
 
     # HTTP /api/v1/mode/switch and /api/v1/mode/stop reject during E-stop.
-    monkeypatch.setattr("gateway.services.stop.read_navigation_status", lambda: None)
+    monkeypatch.setattr("gateway.services.control.stop.read_navigation_status", lambda: None)
     gw = GatewayModule()
     gw._nav_commands = cmds
     gw._mode = "estop"
@@ -439,7 +440,7 @@ def test_mode_switch_blocked_during_estop(tmp_path: Path, monkeypatch: pytest.Mo
 
 # P0 #11: POST /api/v1/mode/switch enforces control lease ownership.
 def test_mode_switch_respects_lease(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("gateway.services.stop.read_navigation_status", lambda: None)
+    monkeypatch.setattr("gateway.services.control.stop.read_navigation_status", lambda: None)
     cmds = _StrictExploreCommands()
     gw = GatewayModule()
     gw._nav_commands = cmds
@@ -492,7 +493,7 @@ def test_readiness_ready_teleop_avoid_map(
     session_mode: str,
 ) -> None:
     from gateway.navigation import status as nav_status
-    from gateway.services import runtime_status
+    from gateway.services.runtime import runtime_status
 
     gw = GatewayModule()
     gw._all_modules = {"GatewayModule": SimpleNamespace(health=lambda: {"state": "ok"})}
@@ -534,7 +535,7 @@ def test_readiness_ready_teleop_avoid_map(
 # save_map enforces map_save_allowed before any /api/v1/mode request.
 def test_gateway_start_inits_mode_ctrl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from gateway.maps import transport as map_transport
-    from gateway.services import lifecycle
+    from gateway.services.host import lifecycle
 
     slam_file = tmp_path / "slam.status.json"
     slam_file.write_text(json.dumps({"alive": True, "mode": "localization"}), encoding="utf-8")
@@ -636,7 +637,7 @@ def test_state_snapshot_includes_mode() -> None:
     snapshot = build_state_snapshot(gw)
     expected = mode_status_payload(gw)
     assert "mode" in snapshot
-    assert snapshot["mode"]["mode"] == expected["mode"] == "teleop_avoid"
+    assert snapshot["mode"]["mode"] == expected["mode"] == "teleop"
     assert snapshot["mode"]["available"] is True
     assert snapshot["mode"]["available_modes"] == expected["available_modes"]
 
@@ -745,7 +746,7 @@ def test_estop_reconciles_external_clear(monkeypatch: pytest.MonkeyPatch) -> Non
         "navigation_ready": True,
     }
     monkeypatch.setattr(
-        "gateway.services.stop.read_navigation_status",
+        "gateway.services.control.stop.read_navigation_status",
         lambda: {**fresh_clear, "stamp_s": time.time()},
     )
 
@@ -784,7 +785,7 @@ def test_estop_reconciles_external_clear(monkeypatch: pytest.MonkeyPatch) -> Non
         "control_authority": {"owner": "native_endpoint", "estop_latched": True},
     }
     monkeypatch.setattr(
-        "gateway.services.stop.read_navigation_status",
+        "gateway.services.control.stop.read_navigation_status",
         lambda: {**fresh_estop, "stamp_s": time.time()},
     )
     with TestClient(gw._app) as client:

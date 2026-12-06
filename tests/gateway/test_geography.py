@@ -5,14 +5,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.app import register_app_routes
-from gateway.services.geography import geographic_location
+from gateway.services.telemetry.geography import geographic_location
 
 
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
     path = tmp_path / "gnss.json"
     monkeypatch.setenv("LINGTU_GNSS_STATUS_FILE", str(path))
-    monkeypatch.setattr("gateway.services.geography.time.time", lambda: 100)
+    monkeypatch.setattr("gateway.services.telemetry.geography.time.time", lambda: 100)
     return path
 
 

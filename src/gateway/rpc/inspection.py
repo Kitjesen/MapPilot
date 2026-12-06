@@ -7,7 +7,7 @@ from google.protobuf.json_format import MessageToDict
 
 from gateway.routes import inspection as operations
 from gateway.schemas import InspectionRouteRequest, InspectionTaskControlRequest, InspectionTaskStartRequest
-from gateway.services.control_commands import ControlCommandService
+from gateway.services.control.control_commands import ControlCommandService
 
 from .codec import command, fields, invoke, model, receipt
 from .generated import common_pb2 as common_pb

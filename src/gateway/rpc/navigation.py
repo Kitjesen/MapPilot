@@ -3,7 +3,7 @@
 import grpc
 
 from gateway.schemas import PlanPreviewRequest
-from gateway.services.control_commands import ControlCommandService
+from gateway.services.control.control_commands import ControlCommandService
 
 from .codec import invoke, model, pose
 from .generated import navigation_pb2 as navigation_pb

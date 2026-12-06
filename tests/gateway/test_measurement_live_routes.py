@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.measurements import register_measurement_routes
-from gateway.services.measurements import LatestMeasurements
+from gateway.services.telemetry.measurements import LatestMeasurements
 from runtime.contracts.sensor_control import SensorControlResult
 from runtime.msgs.measurement import (
     AcousticMeasurement,
@@ -53,8 +53,8 @@ def test_disabled_ack_hides_previous_sample_from_live_download(live):
 @pytest.fixture
 def live(monkeypatch):
     clock = SimpleNamespace(epoch=100.0, monotonic=10.0)
-    monkeypatch.setattr("gateway.services.measurements.time.time", lambda: clock.epoch)
-    monkeypatch.setattr("gateway.services.measurements.time.monotonic", lambda: clock.monotonic)
+    monkeypatch.setattr("gateway.services.telemetry.measurements.time.time", lambda: clock.epoch)
+    monkeypatch.setattr("gateway.services.telemetry.measurements.time.monotonic", lambda: clock.monotonic)
     cache = LatestMeasurements(("front", "rear", "mic", "labels"), stale_timeout_s=2.0)
     app = FastAPI()
     register_measurement_routes(app, SimpleNamespace(_measurements=cache))

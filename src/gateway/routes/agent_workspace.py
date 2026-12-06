@@ -15,11 +15,11 @@ from gateway.schemas import (
 )
 
 if TYPE_CHECKING:
-    from gateway.services.agent_workspace import AgentWorkspaceStore
+    from gateway.services.agent.agent_workspace import AgentWorkspaceStore
 
 
 def _store(gw) -> AgentWorkspaceStore:
-    from gateway.services.agent_workspace import AgentWorkspaceStore, WorkspaceError
+    from gateway.services.agent.agent_workspace import AgentWorkspaceStore, WorkspaceError
 
     current = getattr(gw, "_agent_workspace_store", None)
     if current is not None:
@@ -35,7 +35,7 @@ def _store(gw) -> AgentWorkspaceStore:
 
 
 def _run(operation):
-    from gateway.services.agent_workspace import WorkspaceError
+    from gateway.services.agent.agent_workspace import WorkspaceError
 
     try:
         return operation()

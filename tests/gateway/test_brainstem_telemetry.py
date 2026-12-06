@@ -5,7 +5,7 @@ import time
 from contextlib import contextmanager
 
 from gateway.gateway_module import GatewayModule
-from gateway.services.brainstem_telemetry import (
+from gateway.services.telemetry.brainstem_telemetry import (
     THUNDER_V4_JOINT_NAMES,
     BrainstemTelemetryBridge,
     battery_from_voltages,
@@ -14,7 +14,7 @@ from gateway.services.brainstem_telemetry import (
     start_brainstem_telemetry,
     stop_brainstem_telemetry,
 )
-from gateway.services.state_snapshot import build_state_snapshot
+from gateway.services.runtime.state_snapshot import build_state_snapshot
 
 
 class _FakeBrainstemSource:
@@ -154,7 +154,7 @@ def test_bridge_publishes_status_health_cache_and_joint_stream(monkeypatch):
     pushed: list[dict] = []
     monkeypatch.setattr(gw, "push_event", pushed.append)
     monkeypatch.setattr(
-        "gateway.services.brainstem_telemetry._probe_brainstem_safely",
+        "gateway.services.telemetry.brainstem_telemetry._probe_brainstem_safely",
         lambda: {
             "status": "connected",
             "connected": True,
@@ -204,9 +204,9 @@ def test_start_skips_when_observations_missing():
 def test_start_normalizes_vendor_prefixed_robot_model(monkeypatch):
     gw = GatewayModule(observations=_FakeBrainstemSource())
     gw.setup()
-    monkeypatch.setattr("gateway.services.brainstem_telemetry.gateway_robot_model", lambda _gw: "doso/thunder_v4")
+    monkeypatch.setattr("gateway.services.telemetry.brainstem_telemetry.gateway_robot_model", lambda _gw: "doso/thunder_v4")
     monkeypatch.setattr(
-        "gateway.services.brainstem_telemetry._probe_brainstem_safely",
+        "gateway.services.telemetry.brainstem_telemetry._probe_brainstem_safely",
         lambda: {"status": "connected", "connected": True, "stale": False, "fsm": "grounded"},
     )
     bridge = start_brainstem_telemetry(gw)

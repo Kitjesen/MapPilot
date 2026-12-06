@@ -14,8 +14,8 @@ from pydantic import BaseModel, ValidationError
 
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.schemas import SafetyEstopRequest, SafetyEstopResponse
-from gateway.services import native_control
-from gateway.services.stop import cancel_active_tasks_for_estop, reconcile_estop_state
+from gateway.services.control import native_control
+from gateway.services.control.stop import cancel_active_tasks_for_estop, reconcile_estop_state
 
 
 def _clean_header(value: Any) -> str | None:

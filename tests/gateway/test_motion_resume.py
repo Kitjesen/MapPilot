@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from gateway.gateway_module import GatewayModule
 from gateway.schemas import StopRequest
-from gateway.services.resume import resume
+from gateway.services.control.resume import resume
 from runtime.msgs import NavigationCommandKind
 
 
@@ -82,7 +82,7 @@ def test_resume_preserves_native_rejection_reason(reason):
 
 
 def test_resume_native_ack_overrides_stale_mode_inference(monkeypatch):
-    from gateway.services import native_control
+    from gateway.services.control import native_control
 
     monkeypatch.setattr(native_control, "read_navigation_status", lambda: {
         "stamp_s": time.time(),

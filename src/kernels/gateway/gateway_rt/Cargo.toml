@@ -44,6 +44,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 
 lingtu_camera_rt = { path = "../../media/camera_rt" }
+lingtu_follow_core = { path = "../../perception/follow_core" }
+lingtu_follow_rt = { path = "../../perception/follow_rt" }
 lingtu_inspection_core_rs = { path = "../../nav/inspection_core" }
 lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_nav_client = { path = "../../nav/nav_client" }

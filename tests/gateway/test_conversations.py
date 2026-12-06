@@ -14,7 +14,7 @@ from decision.llm.client import LLMConfig
 from decision.modules.agent_planner import AgentPlannerModule
 from decision.tasks.sdk_agent import TurnResult
 from gateway.routes.commands import register_command_routes
-from gateway.services.commands import CommandJournal, run_control_command
+from gateway.services.control.commands import CommandJournal, run_control_command
 
 
 @pytest.fixture
@@ -391,7 +391,7 @@ def test_workspace_id_resolves_to_cwd_and_invalid_workspace_fails_closed(gateway
     import subprocess
     from pathlib import Path
 
-    from gateway.services.agent_workspace import AgentWorkspaceStore
+    from gateway.services.agent.agent_workspace import AgentWorkspaceStore
 
     repo = tmp_path / "repo"
     repo.mkdir()

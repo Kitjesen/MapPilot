@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from gateway.services.zenoh_bridge import (
+from gateway.services.host.zenoh_bridge import (
     KEY_NAV_RPC,
     KEY_NAV_SNAPSHOT,
     KEY_NAV_STATE,
@@ -161,7 +161,7 @@ def test_gateway_zenoh_bridge() -> None:
 # Zenoh mode_switch enforces control lease and E-STOP identically to HTTP /api/v1/mode/switch.
 @pytest.mark.usefixtures("mock_nav_stop_confirmation")
 def test_zenoh_mode_switch_guards() -> None:
-    from gateway.services.commands import ControlLease
+    from gateway.services.control.commands import ControlLease
     from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
 
     gw = _FakeGateway(b"\xff\xd8\xff\xd9")

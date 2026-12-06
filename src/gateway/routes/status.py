@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 
 from gateway.schemas import LocalizationStatusResponse, SceneGraphResponse, StateResponse
-from gateway.services.runtime_status import build_localization_status
-from gateway.services.state_snapshot import build_state_snapshot
-from gateway.services.telemetry_normalizers import build_scene_graph_response
+from gateway.services.runtime.runtime_status import build_localization_status
+from gateway.services.runtime.state_snapshot import build_state_snapshot
+from gateway.services.telemetry.telemetry_normalizers import build_scene_graph_response
 
 
 def register_status_routes(app, gw) -> None:

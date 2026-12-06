@@ -37,6 +37,14 @@ Usage: lingtu_gateway [OPTIONS]
   --whep-url URL              Local WHEP server URL (default: http://127.0.0.1:8889)
   --agent-upstream URL        Optional Python semantic AI sidecar base URL
   --brainstem-admin-url URL   Brainstem admin HTTP base URL (default: http://127.0.0.1:5054)
+  --depth-shm NAME            Aligned depth POSIX SHM ring name (default: /lingtu_camera_depth)
+  --vision-service-url URL    Shared HTTP vision service base URL
+  --yolo-trt-engine FILE      Jetson TensorRT YOLO person engine path
+  --dino-trt-engine FILE      Jetson TensorRT DINOv2 engine path
+  --vlm-url URL               VLM OpenAI/chat completions URL
+  --vlm-model MODEL           VLM model name for OpenAI chat completions
+  --follow-distance M         Default person-following standoff distance in meters (default: 1.5)
+  --follow-lost-timeout S     Lost target timeout in seconds (default: 5.0)
   --robot-model MODEL         Robot hardware model (overrides LINGTU_ROBOT_MODEL)
   --no-zenoh                  Run with deterministic offline mock backend (no Zenoh bus)
   --domain-id ID              Zenoh/DDS domain ID (default: 0)
@@ -125,6 +133,48 @@ pub fn parse_cli_args(args: &[String]) -> Result<GatewayConfig, CliParseError> {
                 cfg.robot_model = next(i)?.trim().to_owned();
                 i += 2;
             }
+            "--depth-shm" => {
+                cfg.depth_shm_name = next(i)?.trim().to_owned();
+                i += 2;
+            }
+            "--vision-service-url" => {
+                let raw = next(i)?.trim();
+                cfg.vision_service_url = (!raw.is_empty() && raw != "-").then(|| raw.to_owned());
+                i += 2;
+            }
+            "--yolo-trt-engine" => {
+                let raw = next(i)?.trim();
+                cfg.yolo_trt_engine = (!raw.is_empty() && raw != "-").then(|| PathBuf::from(raw));
+                i += 2;
+            }
+            "--dino-trt-engine" => {
+                let raw = next(i)?.trim();
+                cfg.dino_trt_engine = (!raw.is_empty() && raw != "-").then(|| PathBuf::from(raw));
+                i += 2;
+            }
+            "--vlm-url" => {
+                let raw = next(i)?.trim();
+                cfg.vlm_url = (!raw.is_empty() && raw != "-").then(|| raw.to_owned());
+                i += 2;
+            }
+            "--vlm-model" => {
+                cfg.vlm_model = next(i)?.trim().to_owned();
+                i += 2;
+            }
+            "--follow-distance" => {
+                let raw = next(i)?;
+                cfg.follow_distance = raw
+                    .parse::<f64>()
+                    .map_err(|_| CliParseError::Invalid(format!("invalid --follow-distance: {raw}")))?;
+                i += 2;
+            }
+            "--follow-lost-timeout" => {
+                let raw = next(i)?;
+                cfg.follow_lost_timeout_s = raw.parse::<f64>().map_err(|_| {
+                    CliParseError::Invalid(format!("invalid --follow-lost-timeout: {raw}"))
+                })?;
+                i += 2;
+            }
             "--no-zenoh" => {
                 cfg.no_zenoh = true;
                 i += 1;
@@ -192,6 +242,21 @@ pub async fn serve_listener<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let rt_handle = tokio::runtime::Handle::current();
+    state.follow.start_watchdog(&rt_handle);
+    if state.backend.is_live_zenoh() && state.follow.detector().is_some() {
+        let intake = lingtu_follow_rt::start_live_intake(
+            lingtu_follow_rt::LiveIntakeConfig {
+                domain_id: state.config.domain_id,
+                color_shm_name: state.config.camera_shm_name.clone(),
+                depth_shm_name: state.config.depth_shm_name.clone(),
+                ..Default::default()
+            },
+            Arc::clone(&state.follow),
+            &rt_handle,
+        );
+        *state.follow_intake.lock() = Some(intake);
+    }
     yunzhuo_bridge::start_yunzhuo_bridge(Arc::clone(&state)).await;
     let app = build_router(Arc::clone(&state));
     let state_shutdown = Arc::clone(&state);

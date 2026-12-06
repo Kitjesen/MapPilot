@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from gateway.gateway_module import GatewayModule
 from gateway.routes import realtime
-from gateway.services import teleop
+from gateway.services.control import teleop
 from runtime.msgs.nav import OperatorMotionAction, OperatorMotionReceipt
 
 

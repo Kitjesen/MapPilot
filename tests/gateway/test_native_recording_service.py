@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from gateway.routes.operations import register_operation_routes
 from gateway.schemas import RecordingStartRequest
-from gateway.services.recording import (
+from gateway.services.recording.recording import (
     NativeRecordingError,
     NativeRecordingService,
     RecordingSnapshot,
@@ -420,7 +420,7 @@ def test_exact_inspection_start_adopts_the_active_native_session(tmp_path: Path)
 def test_duplicate_environment_does_not_override_run_plan_context(
     tmp_path: Path,
 ) -> None:
-    import gateway.services.recording as recording
+    import gateway.services.recording.recording as recording
 
     assert not hasattr(recording, "ProductControl")
     harness = _NativeHarness(tmp_path / "recordings")
@@ -439,7 +439,7 @@ def test_duplicate_environment_does_not_override_run_plan_context(
 
 
 def test_missing_native_binary_fails_closed(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("gateway.services.recording.shutil.which", lambda _name: None)
+    monkeypatch.setattr("gateway.services.recording.recording.shutil.which", lambda _name: None)
     service = NativeRecordingService(
         repository_root=tmp_path,
         environ={"LINGTU_RECORDING_ROOT": str(tmp_path / "recordings")},
@@ -469,7 +469,7 @@ def test_exact_native_binary_override_has_highest_precedence(tmp_path: Path) -> 
 def test_windows_recorder_build_and_configured_directory_are_discoverable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("gateway.services.recording.shutil.which", lambda _name: None)
+    monkeypatch.setattr("gateway.services.recording.recording.shutil.which", lambda _name: None)
     binary = tmp_path / "build/native-recording/windows-x64/Release/lingtu_recorder.exe"
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"fixture")
@@ -1013,7 +1013,7 @@ def test_gateway_recording_error_does_not_expose_native_details() -> None:
 
 def test_gateway_adapter_contains_no_manifest_or_catalog_implementation() -> None:
     source = (
-        Path(__file__).resolve().parents[2] / "src/gateway/services/recording.py"
+        Path(__file__).resolve().parents[2] / "src/gateway/services/recording/recording.py"
     ).read_text(encoding="utf-8")
     for forbidden in (
         "os.scandir",

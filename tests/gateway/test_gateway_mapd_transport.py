@@ -232,7 +232,7 @@ def test_gateway_transport_rejects_active_map_mutation(action: str) -> None:
 def test_goal_map_gate_reads_injected_mapd_without_gateway_forwarders(native_active, monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.schemas import GoalRequest
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     gateway = GatewayModule()
     calls = []
@@ -268,7 +268,7 @@ def test_goal_map_gate_reads_injected_mapd_without_gateway_forwarders(native_act
 
 
 def test_module_discovery_does_not_attach_maps_service_manager(monkeypatch) -> None:
-    from gateway.services import module_refs
+    from gateway.services.host import module_refs
 
     monkeypatch.setattr(module_refs, "bind_navigation_commands", lambda *_args: None)
     monkeypatch.setattr(module_refs, "_native_relocalization_service", lambda: None)

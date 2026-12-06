@@ -77,7 +77,7 @@ def _set_session_mode(gateway, mode: str) -> None:
 
 def test_readiness_snapshot_reports_not_started_without_modules():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
 
@@ -101,7 +101,7 @@ def test_readiness_snapshot_reports_not_started_without_modules():
 
 def test_readiness_snapshot_reports_ready_when_all_modules_are_healthy():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"A": _HealthyModule(), "B": SimpleNamespace()}
@@ -125,7 +125,7 @@ def test_readiness_snapshot_requires_native_endpoint_for_teleop_product(
     tmp_path,
 ):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     monkeypatch.setenv("LINGTU_ENV", "real")
     monkeypatch.setenv("LINGTU_PRODUCT", "teleop")
@@ -177,8 +177,8 @@ def test_readiness_snapshot_requires_native_endpoint_for_teleop_product(
 def _readiness_with_endpoint_blocker(monkeypatch, product: str, session_mode: str, endpoint_blocker: str):
     from gateway.gateway_module import GatewayModule
     from gateway.navigation import status as navigation_status
-    from gateway.services import runtime_status
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime import runtime_status
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     plan = _real_run_plan(product)
     gateway = GatewayModule(run_plan=plan)
@@ -234,7 +234,7 @@ def test_nav_product_session_comes_from_compiled_run_plan(monkeypatch, endpoint_
 
 def test_managed_gateway_without_run_plan_fails_readiness_closed():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule(
         command_output_mode="endpoint_only",
@@ -253,7 +253,7 @@ def test_managed_gateway_without_run_plan_fails_readiness_closed():
 @pytest.mark.parametrize("local_profile", ["stub", "dev"])
 def test_readiness_snapshot_keeps_local_profiles_module_only(monkeypatch, local_profile):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     monkeypatch.setenv("LINGTU_PROFILE", local_profile)
     monkeypatch.setenv("LINGTU_ENV", "sim")
@@ -272,8 +272,8 @@ def test_readiness_snapshot_keeps_local_profiles_module_only(monkeypatch, local_
 
 def test_maps_blocker_fails_data_readiness_for_mapd_product(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services import readiness as readiness_service
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime import readiness as readiness_service
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     class HostBus:
         def map_readiness(self):
@@ -309,7 +309,7 @@ def test_maps_blocker_fails_data_readiness_for_mapd_product(monkeypatch):
 
 def test_readiness_snapshot_can_omit_module_details_for_probe_payload():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"A": _SlowHealthModule()}
@@ -344,7 +344,7 @@ def test_ready_route_defaults_to_summary_and_supports_details_query():
 
 def test_readiness_snapshot_reports_failed_modules_and_keeps_legacy_fields():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"A": _HealthyModule(), "Bad": _BrokenModule()}
@@ -365,7 +365,7 @@ def test_readiness_snapshot_reports_failed_modules_and_keeps_legacy_fields():
 
 def test_readiness_snapshot_sanitizes_non_finite_health_values():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"A": _NonFiniteModule()}
@@ -383,7 +383,7 @@ def test_readiness_snapshot_sanitizes_non_finite_health_values():
 
 def test_readiness_snapshot_blocks_lost_robot_localization():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"SlamAdapterModule": _HealthyModule()}
@@ -409,7 +409,7 @@ def test_readiness_snapshot_blocks_lost_robot_localization():
 
 def test_readiness_snapshot_reports_localization_and_goal_gate_staleness():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"host.bus": _HealthyModule()}
@@ -443,7 +443,7 @@ def test_readiness_snapshot_reports_localization_and_goal_gate_staleness():
 
 def test_readiness_snapshot_includes_runtime_boundary_blockers(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     monkeypatch.setenv("LINGTU_ENV", "sim")
     monkeypatch.setenv("LINGTU_PRODUCT", "explore")
@@ -540,7 +540,7 @@ def test_readiness_snapshot_includes_runtime_boundary_blockers(monkeypatch):
 
 def test_readiness_snapshot_includes_localization_frame_contract(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     monkeypatch.setenv("LINGTU_ENV", "real")
     monkeypatch.setenv("LINGTU_PRODUCT", "nav")
@@ -632,7 +632,7 @@ def test_non_motion_safe_requires_exact_operator_evidence(
     stop_confirmation: str,
     expected: bool,
 ):
-    from gateway.services.readiness import _runtime_readiness_modes
+    from gateway.services.runtime.readiness import _runtime_readiness_modes
 
     modes = _runtime_readiness_modes(
         failed_modules=[],
@@ -655,8 +655,8 @@ def test_non_motion_safe_requires_exact_operator_evidence(
 def test_readiness_non_motion_safe_uses_navigation_projection(monkeypatch):
     from gateway.gateway_module import GatewayModule
     from gateway.navigation import status as navigation_status
-    from gateway.services import runtime_status
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime import runtime_status
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     monkeypatch.setattr(
         runtime_status,
@@ -708,7 +708,7 @@ def test_readiness_non_motion_safe_uses_navigation_projection(monkeypatch):
 
 def test_readiness_snapshot_blocks_motion_but_not_data_when_safety_stop_active():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway._all_modules = {"host.bus": _HealthyModule()}
@@ -743,7 +743,7 @@ def test_readiness_snapshot_blocks_motion_but_not_data_when_safety_stop_active()
 
 def test_readiness_does_not_repeat_static_calibration(monkeypatch):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     def unexpected_check(**_kwargs):
         raise AssertionError("readiness must not repeat startup calibration")
@@ -779,7 +779,7 @@ def test_readiness_does_not_repeat_static_calibration(monkeypatch):
 )
 def test_readiness_snapshot_fails_data_closed_until_system_is_ready(startup_state):
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway.set_system_handle(
@@ -804,7 +804,7 @@ def test_readiness_snapshot_fails_data_closed_until_system_is_ready(startup_stat
 
 def test_readiness_snapshot_reports_optional_startup_failure_as_advisory_only():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway.set_system_handle(
@@ -832,7 +832,7 @@ def test_readiness_snapshot_reports_optional_startup_failure_as_advisory_only():
 
 def test_readiness_snapshot_reports_critical_startup_failure():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway.set_system_handle(
@@ -856,7 +856,7 @@ def test_readiness_snapshot_reports_critical_startup_failure():
 
 def test_readiness_snapshot_prefers_runtime_status_provider():
     from gateway.gateway_module import GatewayModule
-    from gateway.services.readiness import build_readiness_snapshot
+    from gateway.services.runtime.readiness import build_readiness_snapshot
 
     gateway = GatewayModule()
     gateway.set_system_handle(

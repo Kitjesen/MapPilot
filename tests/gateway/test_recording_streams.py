@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.routes.recordings import register_recording_routes
-from gateway.services.recording_streams import NativeStreamMonitor
+from gateway.services.recording.recording_streams import NativeStreamMonitor
 
 
 class _Pipe:
@@ -177,7 +177,7 @@ def test_live_route_returns_native_stats_without_owning_module_shutdown() -> Non
 
 def test_gateway_stop_closes_recording_observer(tmp_path: Path, monkeypatch) -> None:
     from gateway import gateway_module
-    from gateway.services.recording import NativeRecordingService
+    from gateway.services.recording.recording import NativeRecordingService
 
     monitor, process, _starts, _clock = _fixture(tmp_path)
     monitor.snapshot()

@@ -424,7 +424,7 @@ def _first_path_frame(path: Any) -> str | None:
 
 def _frame_contract_snapshot(gw: Any) -> dict[str, Any]:
     from diagnostics.runtime_contract import runtime_contract_manifest
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     manifest = runtime_contract_manifest()
     runtime_frames = manifest.get("frames", {})
@@ -489,16 +489,16 @@ def _frame_contract_snapshot(gw: Any) -> dict[str, Any]:
 def _build_app_web_snapshots(gw: Any) -> dict[str, dict[str, Any]]:
     from gateway.maps.locations import location_entries
     from gateway.navigation.status import build_navigation_status
-    from gateway.services.app_bootstrap import (
+    from gateway.services.host.app_bootstrap import (
         build_app_bootstrap,
         build_app_capabilities,
         build_app_traffic,
     )
-    from gateway.services.media_status import build_media_status
-    from gateway.services.readiness import build_readiness_snapshot
-    from gateway.services.runtime_status import build_localization_status
-    from gateway.services.state_snapshot import build_state_snapshot
-    from gateway.services.telemetry_normalizers import (
+    from gateway.services.telemetry.media_status import build_media_status
+    from gateway.services.runtime.readiness import build_readiness_snapshot
+    from gateway.services.runtime.runtime_status import build_localization_status
+    from gateway.services.runtime.state_snapshot import build_state_snapshot
+    from gateway.services.telemetry.telemetry_normalizers import (
         build_locations_response,
         build_path_response,
         build_scene_graph_response,
@@ -579,10 +579,10 @@ def _build_app_web_snapshots(gw: Any) -> dict[str, dict[str, Any]]:
 
 def _gateway_acceptance_snapshots(gw: Any) -> dict[str, dict[str, Any]]:
     from gateway.navigation.status import build_navigation_status
-    from gateway.services.app_bootstrap import build_app_capabilities
-    from gateway.services.readiness import build_readiness_snapshot
-    from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
-    from gateway.services.runtime_status import build_localization_status
+    from gateway.services.host.app_bootstrap import build_app_capabilities
+    from gateway.services.runtime.readiness import build_readiness_snapshot
+    from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_snapshot
+    from gateway.services.runtime.runtime_status import build_localization_status
 
     return {
         "capabilities": build_app_capabilities(gw),
@@ -623,7 +623,7 @@ def _inspection_candidate(gw: Any, target: dict[str, Any]) -> dict[str, Any]:
     from diagnostics.field.inspection import goal_candidate_body_for_target
     from gateway.navigation.goals import construct_goal_from_request
     from gateway.schemas import GoalCandidateRequest
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     if target.get("_invalid_payload"):
         return {
@@ -714,7 +714,7 @@ def inspection_check(gw: Any, body: Any) -> dict[str, Any]:
         inspection_targets_from_payload,
     )
     from gateway.maps.locations import location_entries
-    from gateway.services.telemetry_normalizers import build_locations_response
+    from gateway.services.telemetry.telemetry_normalizers import build_locations_response
 
     product_check = field_check(gw, body)
     locations = build_locations_response(location_entries(gw))
@@ -931,7 +931,7 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
             response_model=RuntimeDataflowResponse,
         )
         async def get_runtime_dataflow():
-            from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
+            from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_snapshot
 
             return build_runtime_dataflow_snapshot(gw)
 
@@ -943,7 +943,7 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
         async def get_runtime_dataflow_topic(
             topic: Annotated[str, Query(description="Canonical topic or short alias")],
         ):
-            from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
+            from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_topic_detail
 
             return build_runtime_dataflow_topic_detail(gw, topic)
 
@@ -955,7 +955,7 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
         async def post_runtime_dataflow_subscribe(
             request: RuntimeDataflowSubscribeRequest,
         ):
-            from gateway.services.runtime_dataflow import build_runtime_dataflow_subscription
+            from gateway.services.runtime.runtime_dataflow import build_runtime_dataflow_subscription
 
             return build_runtime_dataflow_subscription(gw, request)
 
@@ -965,14 +965,14 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
         category: Annotated[str | None, Query(description="Filter by nav|mode|task|safety|asset|system")] = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 120,
     ):
-        from gateway.services.runtime_log import get_runtime_log_store
+        from gateway.services.runtime.runtime_log import get_runtime_log_store
 
         entries = get_runtime_log_store().query(level=level, category=category, limit=limit)
         return {"ok": True, "count": len(entries), "entries": entries, "ts": time.time()}
 
     @app.post("/api/v1/logs", summary="Append one structured runtime log entry")
     async def post_runtime_log(payload: dict[str, Any]):
-        from gateway.services.runtime_log import record_runtime_log
+        from gateway.services.runtime.runtime_log import record_runtime_log
 
         entry = record_runtime_log(
             str(payload.get("message") or ""),
@@ -987,7 +987,7 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
     async def export_runtime_logs():
         from fastapi.responses import Response
 
-        from gateway.services.runtime_log import get_runtime_log_store
+        from gateway.services.runtime.runtime_log import get_runtime_log_store
 
         data = get_runtime_log_store().export_jsonl()
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -999,7 +999,7 @@ def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
 
     @app.delete("/api/v1/logs", summary="Clear runtime logs")
     async def clear_runtime_logs():
-        from gateway.services.runtime_log import get_runtime_log_store
+        from gateway.services.runtime.runtime_log import get_runtime_log_store
 
         get_runtime_log_store().clear()
         return {"ok": True, "ts": time.time()}

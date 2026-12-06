@@ -193,7 +193,7 @@ def test_current_task_controls_reach_owner_while_motion_is_blocked(gateway, monk
     from fastapi.responses import JSONResponse
 
     from decision.modules.agent_planner import AgentPlannerModule
-    from gateway.services.control_commands import ControlCommandService
+    from gateway.services.control.control_commands import ControlCommandService
 
     agent = gateway._all_modules['AgentPlannerModule']
     agent.run_agent_task('find water')

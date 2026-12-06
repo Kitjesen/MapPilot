@@ -12,7 +12,7 @@ from uuid import uuid4
 import grpc
 
 from gateway.navigation.commands import navigation_commands
-from gateway.services.safety_status import safety_stop_active
+from gateway.services.runtime.safety_status import safety_stop_active
 
 from .codec import _abort, command
 from .generated import motion_pb2 as pb

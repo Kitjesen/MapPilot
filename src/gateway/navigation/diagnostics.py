@@ -7,8 +7,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from gateway.schemas import NavigationDdsSnapshotResponse, PathResponse
-from gateway.services.native_status import read_navigation_status, read_traversability_status
-from gateway.services.telemetry_normalizers import build_path_response
+from gateway.services.runtime.native_status import read_navigation_status, read_traversability_status
+from gateway.services.telemetry.telemetry_normalizers import build_path_response
 
 
 def _native_path_points(payload: Mapping[str, Any] | None, key: str) -> list[dict[str, Any]]:

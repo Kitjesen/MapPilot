@@ -1,5 +1,6 @@
 use super::{args::Args, gateway::Gateway};
 use anyhow::{bail, ensure, Context, Result};
+use lingtu_gateway::mode_controller::DEFAULT_MODE;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, time::Duration};
@@ -101,7 +102,7 @@ impl<R: Runner> Field<'_, R> {
             );
             let p: Profile = serde_json::from_value(self.args.config("profiles", &name)?)?;
             ensure!(
-                p.default_mode == "teleop_avoid",
+                p.default_mode == DEFAULT_MODE,
                 "unsupported boot mode {}",
                 p.default_mode
             );
@@ -147,7 +148,7 @@ impl<R: Runner> Field<'_, R> {
         let mut values = BTreeMap::<String, String>::new();
         let mut vars = vec![
             ("LINGTU_PROFILE", a.profile.as_str()),
-            ("LINGTU_MODE", "teleop_avoid"),
+            ("LINGTU_MODE", DEFAULT_MODE),
             ("LINGTU_ENV", "real"),
         ];
         if let Some(robot) = &a.robot {
@@ -186,7 +187,7 @@ impl<R: Runner> Field<'_, R> {
                 ensure!(
                     identity["schema"] == "lingtu.run_plan.v11"
                         && identity["env"] == "real"
-                        && identity["product"] == "teleop_avoid"
+                        && identity["product"] == DEFAULT_MODE
                         && identity["robot"] == robot.as_str()
                         && identity["product_variant"] == a.profile
                         && plan["launch"]["controller"] == "systemd",
@@ -203,7 +204,7 @@ impl<R: Runner> Field<'_, R> {
                 );
                 values.insert("LINGTU_RUN_PLAN".into(), path.display().to_string());
                 record = Some(
-                    json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
+                    json!({"schema_version":"lingtu.current.v1","env":"real","product":DEFAULT_MODE,"product_variant":a.profile,"run_plan_path":path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
                 );
                 vars.push(("LINGTU_ROBOT", robot));
             }
@@ -282,10 +283,10 @@ impl<R: Runner> Field<'_, R> {
         let mut report = json!({"ok":true,"action":a.action,"env":"real","status":"planned"});
         if up {
             report["profile"] = json!(a.profile);
-            report["mode"] = json!("teleop_avoid");
+            report["mode"] = json!(DEFAULT_MODE);
             report["planned"] = json!(required);
             report["optional"] = json!(optional);
-            report["product"] = json!("teleop_avoid");
+            report["product"] = json!(DEFAULT_MODE);
             report["product_variant"] = json!(a.profile);
             report["robot"] = json!(a.robot);
             if let Some(imp) = &a.implementation {
@@ -382,10 +383,7 @@ impl<R: Runner> Field<'_, R> {
                     ensure!(profile == a.profile, "Gateway profile mismatch");
                 }
                 let mode = self.gw.call("mode", None, 3).await?;
-                ensure!(
-                    mode["mode"] == "teleop_avoid",
-                    "Gateway is not in boot mode"
-                );
+                ensure!(mode["mode"] == DEFAULT_MODE, "Gateway is not in boot mode");
                 for unit in &required {
                     ensure!(
                         self.runner.active(unit)?,
@@ -512,7 +510,7 @@ mod tests {
         args.plans = tmp.join("plans");
         let dir = args.plans.join("unitree/go2/camera");
         fs::create_dir_all(&dir).unwrap();
-        let plan = json!({"identity":{"schema":"lingtu.run_plan.v11","env":"real","product":"teleop_avoid","product_variant":"camera","robot":"unitree/go2"},"launch":{"controller":"systemd"}});
+        let plan = json!({"identity":{"schema":"lingtu.run_plan.v11","env":"real","product":"teleop","product_variant":"camera","robot":"unitree/go2"},"launch":{"controller":"systemd"}});
         fs::write(
             dir.join("profile.json"),
             json!({"plan":plan,"environment":{"LINGTU_NAV_VEHICLE_WIDTH_M":"0.31"}}).to_string(),
@@ -524,7 +522,7 @@ mod tests {
             for (route, reply) in [
                 ("health", json!({"ok":true})),
                 ("status", json!({"profile":"camera"})),
-                ("mode", json!({"mode":"teleop_avoid"})),
+                ("mode", json!({"mode":"teleop"})),
             ] {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut line = String::new();
@@ -555,6 +553,9 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         let record: Value = serde_json::from_slice(&fs::read(&args.current).unwrap()).unwrap();
+        assert_eq!(record["product"], "teleop");
+        assert_eq!(result["mode"], "teleop");
+        assert_eq!(result["product"], "teleop");
         assert_eq!(record["product_session_id"], result["product_session_id"]);
         let snapshot: Value =
             serde_json::from_slice(&fs::read(record["run_plan_path"].as_str().unwrap()).unwrap())
@@ -562,7 +563,8 @@ mod tests {
         assert_eq!(snapshot, plan);
         let env = fs::read_to_string(tmp.join("session.env")).unwrap();
         assert!(
-            env.contains("LINGTU_NAV_VEHICLE_WIDTH_M=\"0.31\"")
+            env.contains("LINGTU_MODE=\"teleop\"")
+                && env.contains("LINGTU_NAV_VEHICLE_WIDTH_M=\"0.31\"")
                 && env.contains("LINGTU_GATEWAY_IMPL=\"rust\"")
         );
         fs::remove_dir_all(tmp).unwrap();
