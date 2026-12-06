@@ -461,3 +461,21 @@ fn reconcile_terminal_and_cancelling() {
     assert!(term.ok && term.replayed_terminal && !term.synthesized_transition);
     assert_eq!(term.event, ev);
 }
+
+// Synchronous leg failure during Planning transitions cleanly to Failed with the failure timestamp.
+#[test]
+fn planning_leg_failure_records_timestamp() {
+    let mut route = make_route();
+    route.failure_policy = FailurePolicy::Stop as i32;
+    let mut exec = Executor::new();
+    exec.start(route, b"t-leg".to_vec(), b"r-leg".to_vec(), b"factory", 7, 100.0)
+        .unwrap();
+    assert!(exec.on_planning_started(101.0));
+    exec.on_leg_failed(b"goal_in_geofence", 123.5);
+    assert_eq!(exec.status().state, RunState::Failed as i32);
+    assert_eq!(exec.status().reason, b"goal_in_geofence");
+    let events = exec.take_task_events();
+    let fail_ev = events.last().expect("failure event");
+    assert_eq!(fail_ev.status.state, RunState::Failed as i32);
+    assert_eq!(fail_ev.timestamp_s, 123.5);
+}

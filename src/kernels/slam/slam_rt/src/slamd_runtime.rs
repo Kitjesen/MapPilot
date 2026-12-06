@@ -1516,6 +1516,9 @@ pub fn load_track_seed(path: &str, map_path: &str) -> Option<Pose3d> {
     })
 }
 
+const GLOBAL_RELOC_COOLDOWN_BASE_S: f64 = 30.0;
+const GLOBAL_RELOC_COOLDOWN_MAX_S: f64 = 120.0;
+
 #[derive(Clone, Debug)]
 struct MapTrackingState {
     enabled: bool,
@@ -1530,6 +1533,9 @@ struct MapTrackingState {
     last_success_s: f64,
     last_attempt_s: f64,
     last_scan_s: f64,
+    in_flight_global: bool,
+    global_failures: u32,
+    global_cooldown_until_s: f64,
 }
 
 impl MapTrackingState {
@@ -1553,6 +1559,9 @@ impl MapTrackingState {
             last_success_s: -1.0,
             last_attempt_s: -1.0,
             last_scan_s: -1.0,
+            in_flight_global: false,
+            global_failures: 0,
+            global_cooldown_until_s: -1.0,
         }
     }
 
@@ -1562,6 +1571,25 @@ impl MapTrackingState {
         self.last_success_s = -1.0;
         self.last_attempt_s = -1.0;
         self.last_scan_s = -1.0;
+        self.reset_global_cooldown();
+    }
+
+    fn reset_global_cooldown(&mut self) {
+        self.in_flight_global = false;
+        self.global_failures = 0;
+        self.global_cooldown_until_s = -1.0;
+    }
+
+    fn global_reloc_allowed(&self, now_s: f64) -> bool {
+        self.global_cooldown_until_s < 0.0 || now_s >= self.global_cooldown_until_s
+    }
+
+    fn note_global_failure(&mut self, now_s: f64) {
+        self.global_failures = self.global_failures.saturating_add(1);
+        let shift = (self.global_failures - 1).min(4);
+        let cooldown = (GLOBAL_RELOC_COOLDOWN_BASE_S * (1u32 << shift) as f64)
+            .min(GLOBAL_RELOC_COOLDOWN_MAX_S);
+        self.global_cooldown_until_s = now_s + cooldown;
     }
 
     fn attempt_due(&self, now_s: f64, period_s: f64) -> bool {
@@ -3160,10 +3188,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         if tracking.enabled && !manual_relocalization.pending() && pending_map_load.is_none() {
             let t = mono_s();
             if let Some(completed) = backend.poll_relocalize_async() {
+                let was_global = std::mem::take(&mut tracking.in_flight_global);
                 if completed.ok {
                     tracking.seed = None;
                     tracking.seed_explicit = false;
                     tracking.failures = 0;
+                    tracking.reset_global_cooldown();
                     tracking.successes += 1;
                     tracking.last_success_s = t;
                     if !repeat_track_against_map {
@@ -3175,6 +3205,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 } else {
                     tracking.failures += 1;
                     tracking.rejections += 1;
+                    if was_global {
+                        tracking.note_global_failure(t);
+                    }
                     eprintln!("track_against_map: {}", completed.message);
                     if should_discard_track_seed(
                         tracking.seed_explicit,
@@ -3221,42 +3254,53 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     tracking.seed_explicit,
                     tracking.failures,
                 ) {
-                    tracking.last_scan_s = out.stamp_s;
-                    tracking.attempts += 1;
-                    let recovery_seed = if tracking.seed.is_none()
-                        && search == RelocalizationSearch::Automatic
-                    {
-                        stationary_recovery_seed(&out, tracking.failures)
-                    } else {
-                        None
-                    };
-                    let effective_seed = tracking.seed.or(recovery_seed);
-                    let start_st =
-                        backend.start_relocalize_async(effective_seed.as_ref(), search);
-                    if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
+                    if search == RelocalizationSearch::Global && !tracking.global_reloc_allowed(t) {
                         tracking.waits += 1;
-                        eprintln!("track_against_map waiting: {}", start_st.message);
-                    } else if !start_st.ok {
-                        tracking.failures += 1;
-                        tracking.rejections += 1;
-                        eprintln!("track_against_map: {}", start_st.message);
-                        if should_discard_track_seed(
-                            tracking.seed_explicit,
-                            tracking.successes,
-                            tracking.failures,
-                        ) {
-                            tracking.seed = None;
-                        }
-                    } else if recovery_seed.is_some() {
-                        eprintln!(
-                            "track_against_map stationary recovery start failures={} scan_sequence={} stamp={:.6}",
-                            tracking.failures, out.observation_sequence, out.stamp_s
-                        );
+                        eprintln!("track_against_map waiting: global_relocalization_cooldown");
                     } else {
-                        eprintln!(
-                            "track_against_map async start scan_sequence={} stamp={:.6}",
-                            out.observation_sequence, out.stamp_s
-                        );
+                        tracking.last_scan_s = out.stamp_s;
+                        tracking.attempts += 1;
+                        let recovery_seed = if tracking.seed.is_none()
+                            && search == RelocalizationSearch::Automatic
+                        {
+                            stationary_recovery_seed(&out, tracking.failures)
+                        } else {
+                            None
+                        };
+                        let effective_seed = tracking.seed.or(recovery_seed);
+                        let start_st =
+                            backend.start_relocalize_async(effective_seed.as_ref(), search);
+                        if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
+                            tracking.waits += 1;
+                            eprintln!("track_against_map waiting: {}", start_st.message);
+                        } else if !start_st.ok {
+                            tracking.failures += 1;
+                            tracking.rejections += 1;
+                            if search == RelocalizationSearch::Global {
+                                tracking.note_global_failure(t);
+                            }
+                            eprintln!("track_against_map: {}", start_st.message);
+                            if should_discard_track_seed(
+                                tracking.seed_explicit,
+                                tracking.successes,
+                                tracking.failures,
+                            ) {
+                                tracking.seed = None;
+                            }
+                        } else {
+                            tracking.in_flight_global = search == RelocalizationSearch::Global;
+                            if recovery_seed.is_some() {
+                                eprintln!(
+                                    "track_against_map stationary recovery start failures={} scan_sequence={} stamp={:.6}",
+                                    tracking.failures, out.observation_sequence, out.stamp_s
+                                );
+                            } else {
+                                eprintln!(
+                                    "track_against_map async start scan_sequence={} stamp={:.6}",
+                                    out.observation_sequence, out.stamp_s
+                                );
+                            }
+                        }
                     }
                 } else {
                     tracking.last_scan_s = out.stamp_s;
@@ -3969,5 +4013,31 @@ mod tests {
         assert!(tracking.attempt_due(6.0, 5.0));
         tracking.reset_counters();
         assert!(tracking.attempt_due(6.1, 5.0));
+    }
+
+    // Repeated global BBS3D failures back off exponentially (30s -> 60s -> 120s cap) and reset on success.
+    #[test]
+    fn global_reloc_exponential_cooldown() {
+        let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
+        assert!(tracking.global_reloc_allowed(10.0));
+
+        tracking.note_global_failure(10.0);
+        assert!(!tracking.global_reloc_allowed(39.9));
+        assert!(tracking.global_reloc_allowed(40.0));
+
+        tracking.note_global_failure(40.0);
+        assert!(!tracking.global_reloc_allowed(99.9));
+        assert!(tracking.global_reloc_allowed(100.0));
+
+        tracking.note_global_failure(100.0);
+        assert!(!tracking.global_reloc_allowed(219.9));
+        assert!(tracking.global_reloc_allowed(220.0));
+
+        tracking.note_global_failure(220.0);
+        assert!(!tracking.global_reloc_allowed(339.9));
+        assert!(tracking.global_reloc_allowed(340.0));
+
+        tracking.reset_global_cooldown();
+        assert!(tracking.global_reloc_allowed(221.0));
     }
 }

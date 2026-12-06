@@ -30,6 +30,8 @@ class SystemErrorCode(IntEnum):
     BATTERY_CRITICAL = 22002
     MOTOR_TEMP_HIGH = 22101
     MOTOR_TEMP_CRITICAL = 22102
+    DISK_SPACE_LOW = 23001
+    DISK_SPACE_CRITICAL = 23002
     DRIVER_HW_ESTOP = 24001
     DRIVER_TILT_FAULT = 24002
     DRIVER_CRITICAL_FAULT = 24003
@@ -41,6 +43,10 @@ BATTERY_LOW_SOC_PCT = 25.0
 BATTERY_CRITICAL_SOC_PCT = 12.0
 MOTOR_TEMP_HIGH_C = 70.0
 MOTOR_TEMP_CRITICAL_C = 85.0
+DISK_LOW_FREE_BYTES = 10 * 1024 * 1024 * 1024
+DISK_CRITICAL_FREE_BYTES = 6 * 1024 * 1024 * 1024
+DISK_LOW_FREE_RATIO = 0.20
+DISK_CRITICAL_FREE_RATIO = 0.15
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,24 @@ ERROR_DEFINITIONS = {
             "error",
             "Maximum motor temperature exceeded the critical thermal limit.",
             "Stop and ground the robot for thermal cooldown.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DISK_SPACE_LOW,
+            "disk_space_low",
+            "storage.disk",
+            "diagnostic_only",
+            "warning",
+            "Available storage on the recording/data volume dropped below the warning floor.",
+            "Archive or prune old recordings before long unattended operation.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DISK_SPACE_CRITICAL,
+            "disk_space_critical",
+            "storage.disk",
+            "motion_degrading",
+            "error",
+            "Available storage on the recording/data volume dropped below the critical floor.",
+            "Free disk space immediately so recording, blackbox, and task journals do not fail.",
         ),
         ErrorDefinition(
             SystemErrorCode.DRIVER_HW_ESTOP,
@@ -483,4 +507,55 @@ def reconcile_health_issues(reconcile_snapshot: Mapping[str, Any] | None) -> lis
             detail=err,
         ))
     return issues
+
+
+def storage_health_issues(
+    free_bytes: int | float | None,
+    total_bytes: int | float | None,
+    *,
+    path: str = "",
+) -> list[dict[str, Any]]:
+    """Classify storage pressure using bounded absolute+ratio thresholds."""
+
+    free = _number(free_bytes)
+    total = _number(total_bytes)
+    if free is None or total is None or total <= 0.0 or free < 0.0:
+        return []
+    # Cap fixed byte floors by disk ratio so small eMMC and large NVMe both get sensible alerts.
+    crit_floor = min(float(DISK_CRITICAL_FREE_BYTES), total * DISK_CRITICAL_FREE_RATIO)
+    low_floor = min(float(DISK_LOW_FREE_BYTES), total * DISK_LOW_FREE_RATIO)
+    free_gib = round(free / (1024.0 ** 3), 2)
+    total_gib = round(total / (1024.0 ** 3), 2)
+    free_pct = round((free / total) * 100.0, 1)
+    if free < crit_floor:
+        return [
+            _issue(
+                ERROR_DEFINITIONS[SystemErrorCode.DISK_SPACE_CRITICAL],
+                "",
+                "disk_space_critical",
+                "",
+                "",
+                "存储空间严重不足。",
+                free_gib=free_gib,
+                total_gib=total_gib,
+                free_pct=free_pct,
+                path=path,
+            )
+        ]
+    if free < low_floor:
+        return [
+            _issue(
+                ERROR_DEFINITIONS[SystemErrorCode.DISK_SPACE_LOW],
+                "",
+                "disk_space_low",
+                "",
+                "",
+                "存储空间偏低。",
+                free_gib=free_gib,
+                total_gib=total_gib,
+                free_pct=free_pct,
+                path=path,
+            )
+        ]
+    return []
 

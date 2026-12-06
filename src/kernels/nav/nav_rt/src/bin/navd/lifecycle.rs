@@ -87,9 +87,9 @@ impl NavdRuntime {
         if (mono_s - self.last_tf_jump_mono_s) < 2.0 {
             return;
         }
-        // Never mutate static map obstacles when localization is unready (e.g. restarted slamd in odometry).
+        // Never mutate static map obstacles unless localization is confirmed TRACKING.
         let (gate_ready, _, _) = self.evaluate_gate(mono_s);
-        if !gate_ready {
+        if !gate_ready || !self.loc_gate.allow_static_map_mutation() {
             let _ = self.scene.take_observed_clear_columns();
             return;
         }

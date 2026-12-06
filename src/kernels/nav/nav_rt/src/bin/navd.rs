@@ -1429,9 +1429,13 @@ impl NavdRuntime {
                 self.inspection_exec.on_arrival_sample(sample, now_s);
             }
 
+            let mono_s = self.start_instant.elapsed().as_secs_f64();
+            let (gate_ready, _, _) = self.evaluate_gate(mono_s);
             if !self.inspection_goal_dispatched
                 && !self.estop
                 && self.control_mode == enums::NavigationControlMode::AUTONOMY
+                && gate_ready
+                && self.pose.is_some()
             {
                 if let Some(pt) = self.inspection_exec.pending_goal().cloned() {
                     let st = self.inspection_exec.status().clone();
@@ -1457,7 +1461,7 @@ impl NavdRuntime {
                         }
                         Err(reason) => {
                             self.inspection_exec
-                                .on_navigation_failed(reason.as_bytes(), now_s);
+                                .on_leg_failed(reason.as_bytes(), now_s);
                         }
                     }
                 }

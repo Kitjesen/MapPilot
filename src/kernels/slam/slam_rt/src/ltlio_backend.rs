@@ -1996,6 +1996,11 @@ impl SlamBackend for LtlioBackend {
         if let Some(handle) = job.handle.take() {
             let _ = handle.join();
         }
+        if self.outputs.elevator.active {
+            self.outputs.last_relocalization_message =
+                "async_relocalization_transport_changed".to_owned();
+            return Some(Status::error("async_relocalization_transport_changed"));
+        }
         let outcome = job
             .outcome
             .lock()
@@ -2558,6 +2563,90 @@ mod tests {
         assert_eq!(snap.attempt, 1);
         release.wait();
         backend.cancel_relocalize_async();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Async relocalization completing after elevator entry must be discarded without updating map->odom.
+    #[test]
+    fn async_reloc_discards_result_on_elevator_entry() {
+        use crate::native_relocalizer::GlobalLocalizationResult;
+
+        struct SucceedingBarrierLocalizer {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl GlobalLocalizer for SucceedingBarrierLocalizer {
+            fn available(&self) -> bool {
+                true
+            }
+            fn set_map(&mut self, _: &[ChunkPoint]) -> Result<(), String> {
+                Ok(())
+            }
+            fn has_map(&self) -> bool {
+                true
+            }
+            fn localize(&self, _: &[ChunkPoint], _: &[f64; 9]) -> GlobalLocalizationResult {
+                self.entered.wait();
+                self.release.wait();
+                GlobalLocalizationResult {
+                    success: true,
+                    pose_col_major: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 0.0,
+                        1.0,
+                    ],
+                    score_percentage: 0.95,
+                    message: "mock_ok".to_owned(),
+                    ..GlobalLocalizationResult::default()
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-elev-discard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut backend = LtlioBackend::with_global_localizer(Box::new(SucceedingBarrierLocalizer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.load_map(map_pcd.to_str().unwrap()).ok);
+        backend.outputs.odometry_odom_body = Some(Pose3d::default());
+        backend.latest_registered_body = vec![ChunkPoint {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+        }];
+
+        assert!(backend.start_relocalize_async(None, RelocalizationSearch::Global).ok);
+        entered.wait();
+        backend.outputs.elevator.active = true;
+        release.wait();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let completed = loop {
+            if let Some(st) = backend.poll_relocalize_async() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "async relocalize timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!completed.ok);
+        assert_eq!(completed.message, "async_relocalization_transport_changed");
+        assert!(backend.outputs().map_odom_tf.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

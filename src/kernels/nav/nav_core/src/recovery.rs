@@ -1585,6 +1585,7 @@ pub struct BlockageGate {
     last_tick_s: f64,
     was_blocked: bool,
     clear_since_s: f64,
+    dynamic_pause_since_s: f64,
 }
 
 impl Default for BlockageGate {
@@ -1595,6 +1596,7 @@ impl Default for BlockageGate {
             last_tick_s: -1.0,
             was_blocked: false,
             clear_since_s: -1.0,
+            dynamic_pause_since_s: -1.0,
         }
     }
 }
@@ -1606,12 +1608,14 @@ impl BlockageGate {
         self.last_tick_s = -1.0;
         self.was_blocked = false;
         self.clear_since_s = -1.0;
+        self.dynamic_pause_since_s = -1.0;
     }
 
     pub fn clear_blocked_timer(&mut self) {
         self.blocked_accum_s = 0.0;
         self.was_blocked = false;
         self.clear_since_s = -1.0;
+        self.dynamic_pause_since_s = -1.0;
     }
 
     pub fn step(
@@ -1758,14 +1762,28 @@ impl BlockageGate {
 
         const CLEAR_HOLD_DURING_ALIGN_S: f64 = 0.60;
         const CLEAR_HOLD_LINEAR_S: f64 = 0.25;
+        const DYNAMIC_PAUSE_MAX_S: f64 = 4.0;
         let dynamic_blocking = input.prediction_count > 0
             && match plan_grid.or(turn_grid) {
                 Some(g) => dynamic_blocks_corridor(g, input.robot_pos, input.robot_yaw, route_xyz),
                 None => true,
             };
-        if dynamic_blocking {
-            // Pause accumulated blockage while dynamic predictions are active so intermittent
-            // passing actors never starve static barricade replanning indefinitely.
+        let dynamic_pause_active = if dynamic_blocking {
+            if ts.is_finite() {
+                if self.dynamic_pause_since_s < 0.0 || ts < self.dynamic_pause_since_s {
+                    self.dynamic_pause_since_s = ts;
+                }
+                (ts - self.dynamic_pause_since_s) < DYNAMIC_PAUSE_MAX_S
+            } else {
+                true
+            }
+        } else {
+            self.dynamic_pause_since_s = -1.0;
+            false
+        };
+        if dynamic_pause_active {
+            // Pause accumulated blockage while dynamic predictions are active up to DYNAMIC_PAUSE_MAX_S,
+            // so passing actors yield smoothly while stalled dynamic actors cannot livelock replanning.
             self.was_blocked = false;
             self.clear_since_s = -1.0;
         } else if effective_near_field_stop && decelerating {
@@ -3199,6 +3217,18 @@ mod tests {
             gate2.step(&inp2, None, Some(&g_ahead.view(bits)), &route_two_pt).action,
             LT_BLOCKAGE_ACTION_CONTINUE,
             "pedestrian on remaining 2 m of 2-point route must pause static escalation"
+        );
+        // After exceeding the 4.0 s dynamic wait cap, blockage must accumulate and escalate instead of livelocking.
+        inp2.timestamp_s = 5.1;
+        assert_eq!(
+            gate2.step(&inp2, None, Some(&g_ahead.view(bits)), &route_two_pt).action,
+            LT_BLOCKAGE_ACTION_CONTINUE
+        );
+        inp2.timestamp_s = 5.6;
+        assert_eq!(
+            gate2.step(&inp2, None, Some(&g_ahead.view(bits)), &route_two_pt).action,
+            LT_BLOCKAGE_ACTION_REPLAN_STUCK,
+            "stalled dynamic actor past wait cap must escalate to replan"
         );
     }
 }

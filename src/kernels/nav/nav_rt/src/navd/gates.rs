@@ -346,6 +346,12 @@ impl LocalizationGate {
         self.seen && self.received_at_s > 0.0 && (mono_s - self.received_at_s) <= max_age_s.max(0.1)
     }
 
+    /// Static-map live clearing requires confirmed TRACKING when SLAM health is present;
+    /// DEGRADED drift windows must never erase real map obstacles.
+    pub fn allow_static_map_mutation(&self) -> bool {
+        !self.seen || self.state == "TRACKING"
+    }
+
     /// Evaluate the input gate. Returns `(ready, reason, require_localization_health)`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(

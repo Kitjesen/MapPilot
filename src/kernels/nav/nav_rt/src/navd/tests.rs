@@ -887,6 +887,13 @@ fn loc_gate_rejects_odometry_static_map() {
 #[test]
 fn loc_gate_tiers_degraded_reasons() {
     let mut gate = LocalizationGate::default();
+    assert!(gate.allow_static_map_mutation());
+    gate.on_health_json(
+        r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+        9.5,
+    );
+    assert!(gate.allow_static_map_mutation());
+
     gate.on_health_json(
         r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
         10.0,
@@ -907,11 +914,13 @@ fn loc_gate_tiers_degraded_reasons() {
         ),
         (true, "ready", true)
     );
+    assert!(!gate.allow_static_map_mutation());
 
     gate.on_health_json(
         r#"{"state":"DEGRADED","reason":"map_tracking_repeated_failures","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
         10.5,
     );
+    assert!(!gate.allow_static_map_mutation());
     assert_eq!(
         gate.evaluate(
             enums::NavigationControlMode::AUTONOMY,

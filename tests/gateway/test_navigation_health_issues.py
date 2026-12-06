@@ -6,6 +6,7 @@ from gateway.services.health_issues import (
     navigation_health_advisories,
     navigation_health_issues,
     reconcile_health_issues,
+    storage_health_issues,
 )
 
 
@@ -100,3 +101,25 @@ def test_reconcile_health_classification():
     by_code = {item["code"]: item for item in issues}
     assert by_code[25001]["impact"] == "motion_hold"
     assert by_code[25002]["impact"] == "motion_degrading"
+
+
+# Storage pressure maps low/critical free space on both small eMMC and large NVMe into 23001/23002.
+def test_storage_health_classification():
+    gib = 1024 ** 3
+    assert storage_health_issues(20 * gib, 64 * gib) == []
+
+    warn = storage_health_issues(8 * gib, 64 * gib, path="/data")
+    assert len(warn) == 1
+    assert warn[0]["code"] == 23001
+    assert warn[0]["severity"] == "warning"
+
+    crit = storage_health_issues(4 * gib, 64 * gib, path="/data")
+    assert len(crit) == 1
+    assert crit[0]["code"] == 23002
+    assert crit[0]["severity"] == "error"
+
+    # Huge NVMe with 150 GiB free (15% of 1 TiB) must not trigger false alarm.
+    assert storage_health_issues(150 * gib, 1000 * gib) == []
+    # Small 32 GiB disk triggers warning below 20% (6.4 GiB) and critical below 15% (4.8 GiB).
+    assert storage_health_issues(6 * gib, 32 * gib)[0]["code"] == 23001
+    assert storage_health_issues(4 * gib, 32 * gib)[0]["code"] == 23002

@@ -92,6 +92,8 @@ gates.
 | `22002` | `battery_critical`：电量极低（≤ 12%） | `motion_blocking` | 阻止继续自主任务，立即安全停稳充电 |
 | `22101` | `motor_temp_high`：最高电机温度偏高（≥ 70 °C） | `motion_degrading` | 降载或暂停等待散热 |
 | `22102` | `motor_temp_critical`：最高电机温度超限（≥ 85 °C） | `motion_blocking` | 立即停稳趴下冷却 |
+| `23001` | `disk_space_low`：数据/录包分区剩余空间偏低（< min(10 GiB, 20%)） | `diagnostic_only` | 清理或归档旧录包，防止长时巡检写满磁盘 |
+| `23002` | `disk_space_critical`：数据/录包分区剩余空间严重不足（< min(6 GiB, 15%)） | `motion_degrading` | 立即释放磁盘空间，避免录包与巡检日志写入失败 |
 | `24001` | `driver_hw_estop`：底盘物理急停激活 | `motion_blocking` | 复位物理急停并复核姿态前禁止运动 |
 | `24002` | `driver_tilt_fault`：机身滚转/俯仰角超限 | `motion_blocking` | 核查净空后再执行姿态恢复 |
 | `24003` | `driver_critical_fault`：底盘上报严重硬件故障 | `motion_blocking` | 排查并清除底盘硬件故障前禁止运动 |

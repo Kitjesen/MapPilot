@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import shutil
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Query
@@ -19,12 +21,30 @@ from gateway.services.health_issues import (
     navigation_health_advisories,
     navigation_health_issues,
     reconcile_health_issues,
+    storage_health_issues,
 )
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
 from gateway.services.readiness import build_readiness_snapshot
 from gateway.services.traffic import snapshot as traffic_snapshot
 from runtime.contracts import CAMERA_ROLE, LIDAR_ROLE
+
+
+def _probe_storage_issues() -> list[dict[str, Any]]:
+    """Inspect available disk space on the recording/data partition."""
+
+    raw = os.environ.get("LINGTU_RECORDING_ROOT", "").strip() or "~/data/lingtu/recordings"
+    try:
+        candidate = Path(raw).expanduser()
+        while not candidate.exists():
+            parent = candidate.parent
+            if parent == candidate:
+                return []
+            candidate = parent
+        usage = shutil.disk_usage(candidate)
+    except OSError:
+        return []
+    return storage_health_issues(usage.free, usage.total, path=str(candidate))
 
 
 def _probe_brainstem() -> dict[str, Any]:
@@ -396,6 +416,7 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
     mode_ctrl = getattr(gw, "_mode_controller", None)
     if mode_ctrl is not None and callable(getattr(mode_ctrl, "reconcile_status", None)):
         issues.extend(reconcile_health_issues(mode_ctrl.reconcile_status()))
+    issues.extend(_probe_storage_issues())
     advisories = navigation_health_advisories(navigation_status)
 
     return {

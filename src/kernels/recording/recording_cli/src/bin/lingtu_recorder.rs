@@ -336,11 +336,11 @@ impl RecordingProcessFactory for StdProcessFactory {
 }
 
 // ---------------------------------------------------------------------------
-// Root control lock (directory-based atomic lock)
+// Root control lock (OS advisory lock; auto-released on crash/SIGKILL)
 // ---------------------------------------------------------------------------
 
 struct RootControlLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl RootControlLock {
@@ -364,24 +364,34 @@ impl RootControlLock {
             ));
         }
         let lock_path = root.join(".control.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| {
-                (
-                    "recording_control_busy".into(),
-                    "recording control lock cannot be acquired".into(),
-                )
-            })?;
-        drop(file);
-        Ok(Self { path: lock_path })
-    }
-}
-
-impl Drop for RootControlLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(lock_meta) = fs::symlink_metadata(&lock_path) {
+            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                return Err((
+                    "recording_catalog_unsafe".into(),
+                    "recording control lock is not a regular file".into(),
+                ));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
+            (
+                "recording_catalog_unreadable".into(),
+                format!("recording control lock cannot be opened: {e}"),
+            )
+        })?;
+        file.try_lock().map_err(|_| {
+            (
+                "recording_control_busy".into(),
+                "recording control lock cannot be acquired".into(),
+            )
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -888,7 +898,20 @@ impl IncidentWatch {
         )
     }
 
+    fn reap_finished_workers(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.workers.len() {
+            if self.workers[idx].is_finished() {
+                let handle = self.workers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     fn poll(&mut self) {
+        self.reap_finished_workers();
         for event in self.read_new_events() {
             if event.level != EventLevel::Incident || event.t_ns <= self.covered_until {
                 continue;
@@ -1705,5 +1728,56 @@ fn main() -> ExitCode {
             eprintln!("lingtu_recorder: unknown command: {other}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Stale .control.lock left by crash/power loss must not deadlock; active lock still blocks peers.
+    #[test]
+    fn root_lock_recovers_stale_file_and_blocks_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "lt-rec-lock-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".control.lock"), b"stale").unwrap();
+
+        let lock1 = RootControlLock::acquire(&dir).expect("stale lock file must be acquirable");
+        let err = RootControlLock::acquire(&dir)
+            .err()
+            .expect("concurrent lock must fail");
+        assert_eq!(err.0, "recording_control_busy");
+        drop(lock1);
+
+        let lock2 = RootControlLock::acquire(&dir).expect("lock must be acquirable after release");
+        drop(lock2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Completed incident export worker handles are reaped during polling to prevent handle leaks.
+    #[test]
+    fn incident_watch_reaps_finished_workers() {
+        let mut watch = IncidentWatch {
+            root: PathBuf::new(),
+            session_dir: PathBuf::new(),
+            session_id: String::new(),
+            context: RecordingContext::default(),
+            before_ns: 0,
+            after_ns: 0,
+            offset: 0,
+            covered_until: 0,
+            pending: Vec::new(),
+            workers: vec![thread::spawn(|| {}), thread::spawn(|| {})],
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !watch.workers.is_empty() && Instant::now() < deadline {
+            watch.reap_finished_workers();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(watch.workers.is_empty());
     }
 }
