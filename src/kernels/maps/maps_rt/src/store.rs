@@ -277,14 +277,28 @@ fn new_nonce() -> String {
 }
 
 fn is_stale_lock(lock_dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(lock_dir.join("owner.state")) else {
-        return false;
+    let state_path = lock_dir.join("owner.state");
+    let Ok(text) = fs::read_to_string(&state_path) else {
+        // Recover locks poisoned by crash/ENOSPC between create_dir and writing owner.state.
+        let age_s = fs::metadata(lock_dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return age_s >= 10;
     };
     let Some(pid_line) = text.lines().find(|l| l.starts_with("pid=")) else {
-        return false;
+        let age_s = fs::metadata(&state_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return age_s >= 10;
     };
     let Ok(pid) = pid_line[4..].trim().parse::<u32>() else {
-        return false;
+        return true;
     };
     if pid == 0 {
         return true;

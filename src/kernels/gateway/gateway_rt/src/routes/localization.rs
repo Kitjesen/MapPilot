@@ -109,8 +109,13 @@ pub async fn post_relocalize(
         String::new()
     };
 
-    let timeout_s = req.timeout_s.unwrap_or(5.0).clamp(0.5, 30.0);
-    dispatch_slam_rpc(&state, "relocalize", &map_path, initial_pose, timeout_s).await
+    let timeout_s = req.timeout_s.unwrap_or(35.0).clamp(0.5, 120.0);
+    let action = if initial_pose.is_some() {
+        "seeded_relocalize"
+    } else {
+        "global_relocalize"
+    };
+    dispatch_slam_rpc(&state, action, &map_path, initial_pose, timeout_s).await
 }
 
 pub async fn post_initial_pose(
@@ -141,16 +146,30 @@ pub async fn post_initial_pose(
         .unwrap_or_default();
     dispatch_slam_rpc(
         &state,
-        "initial-pose",
+        "seeded_relocalize",
         &map_path,
         Some([req.x, req.y, req.z, req.yaw]),
-        5.0,
+        15.0,
     )
     .await
 }
 
 pub async fn post_localization_reset(State(state): State<Arc<GatewayState>>) -> Response {
-    dispatch_slam_rpc(&state, "reset", "", None, 5.0).await
+    let mode = state.mode_controller.current_status();
+    let (action, map_path) = match mode.map_name.as_deref() {
+        Some(name) if !name.is_empty() && mode.mode == "nav" => (
+            "start_localization",
+            state
+                .config
+                .maps_dir
+                .join(name)
+                .join("map.pcd")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        _ => ("start_odometry", String::new()),
+    };
+    dispatch_slam_rpc(&state, action, &map_path, None, 15.0).await
 }
 
 pub async fn post_map_tracking(
@@ -158,11 +177,11 @@ pub async fn post_map_tracking(
     JsonBody(req): JsonBody<MapTrackingRequest>,
 ) -> Response {
     let action = if req.enabled {
-        "enable-map-tracking"
+        "track_against_map"
     } else {
-        "disable-map-tracking"
+        "disable_map_tracking"
     };
-    dispatch_slam_rpc(&state, action, "", None, 5.0).await
+    dispatch_slam_rpc(&state, action, "", None, 10.0).await
 }
 
 async fn dispatch_slam_rpc(

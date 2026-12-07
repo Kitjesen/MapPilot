@@ -549,18 +549,41 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
                 status_code=504,
             )
         ok = result.success
+        release_error = ""
         if ok:
             controller = getattr(gw, "_mode_controller", None)
             notify_ok = getattr(controller, "notify_relocalization_succeeded", None)
             if callable(notify_ok):
-                await asyncio.to_thread(
-                    notify_ok, reason=f"manual_relocalize:{request.mode}"
-                )
+                try:
+                    released = await asyncio.to_thread(
+                        notify_ok, reason=f"manual_relocalize:{request.mode}"
+                    )
+                    if released is False or (
+                        isinstance(released, Mapping) and released.get("accepted") is False
+                    ):
+                        ok = False
+                        release_error = str(
+                            released.get("reason")
+                            if isinstance(released, Mapping)
+                            else "navd_hold_release_failed"
+                        )
+                except Exception as exc:
+                    ok = False
+                    release_error = str(exc) or "navd_hold_release_failed"
         if callable(notify_reloc):
             notify_reloc(ok)
         quality = result.quality
         if quality is None and ok:
             quality = float(getattr(gw, "_icp_quality", 0.0))
+        if release_error:
+            return _localization_operation_response(
+                False,
+                map_name=map_id,
+                mode=request.mode,
+                request_id=request.request_id,
+                message=f"Relocalized but failed to release navigation hold: {release_error}",
+                status_code=503,
+            )
         return _operation_payload(
             ok,
             map_name=map_id,

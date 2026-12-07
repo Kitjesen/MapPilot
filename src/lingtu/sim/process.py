@@ -1022,7 +1022,7 @@ class SimProcessManager:
         if snapshot is None:
             return {}
         if snapshot.product_session_id != product_session_id:
-            if snapshot.children:
+            if any(record.process_identity.matches() for record in snapshot.children):
                 raise ProcessError(
                     "simulation child ledger belongs to a different unreleased Product session"
                 )

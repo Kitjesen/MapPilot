@@ -604,7 +604,7 @@ function SystemSettings({ locale, sseState, localNowS, showToast, debug, onOpenD
               {debug && <code>{issue.code}</code>}
               <span>{issue.message || text(locale, 'System issue', '运行异常')}</span>
             </span>
-            <span className={issue.impact === 'motion_blocking' || issue.impact === 'motion_hold' ? styles.moduleIssue : styles.moduleOk}>
+            <span className={issue.impact === 'motion_blocking' || issue.impact === 'motion_hold' || issue.impact === 'motion_degrading' ? styles.moduleIssue : styles.moduleOk}>
               {issue.impact === 'motion_blocking' ? text(locale, 'Motion blocked', '运动受限')
                 : issue.impact === 'motion_hold' ? text(locale, 'Motion held', '保持停止')
                   : issue.impact === 'motion_degrading' ? text(locale, 'Degraded', '性能下降')

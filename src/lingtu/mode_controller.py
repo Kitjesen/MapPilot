@@ -922,10 +922,10 @@ class RuntimeModeController:
             self._set_state(updated, notify=True)
             return updated
 
-    def _set_state(self, new_state: ModeState, *, notify: bool) -> None:
+    def _set_state(self, new_state: ModeState, *, notify: bool, persist: bool = True) -> None:
         with self._state_lock:
             self._state = new_state
-        if not new_state.switching:
+        if persist and not new_state.switching:
             self._persist_desired_state(new_state)
         if notify and self._on_mode_changed is not None:
             try:
@@ -1167,7 +1167,9 @@ class RuntimeModeController:
                         self._mapctl("clear")
                         slam_action = "start-mapping" if current.slam_mode == "mapping" else "start-odometry"
                         self._slamctl(slam_action, nav=nav)
-                elif map_identity is not None and current.mode in {"nav", "explore"}:
+                elif current.mode in {"nav", "explore"} and current.map_name is not None:
+                    if map_identity is None:
+                        map_identity = self._stage_map(current.map_name)
                     pcd_path = self._artifact_path(
                         pointcloud_artifact(map_identity), map_identity.map_id
                     )
@@ -1194,6 +1196,14 @@ class RuntimeModeController:
                         fail_code="reconcile_nav_failed",
                         reject_code="reconcile_nav_rejected",
                         label="reconcile navd mode",
+                    )
+
+                if current.mode == "explore" and "explore_heartbeat_stale" not in drifts:
+                    self._configure_explore_route(
+                        nav,
+                        route=current.explore_route or ("map" if current.map_name else "live"),
+                        map_identity=map_identity if current.map_name else None,
+                        reason=reason,
                     )
 
                 # Fail-safe reboot invariant: after navd restarts in autonomy, keep motion HELD
@@ -1922,16 +1932,35 @@ class RuntimeModeController:
         if failed_steps:
             self._state_dirty = True
             combined_error = f"{error_message}; standby fallback incomplete ({'; '.join(failed_steps)})"
+            now_s = self._wall_clock()
             self._set_state(
                 replace(
                     current,
                     switching=False,
                     target_mode=None,
-                    relocalization_pending=False,
                     last_error=combined_error,
-                    updated_at=self._wall_clock(),
+                    updated_at=now_s,
                 ),
                 notify=True,
+                persist=False,
+            )
+            # Persist safe standby on disk so a host restart never resurrects a failed mode.
+            self._persist_desired_state(
+                ModeState(
+                    mode=DEFAULT_MODE,
+                    profile=current.profile,
+                    env=current.env,
+                    map_name=None,
+                    map_identity=None,
+                    teleop_avoid=True,
+                    explore_route=None,
+                    session_id=current.session_id,
+                    switching=False,
+                    target_mode=None,
+                    relocalization_pending=False,
+                    last_error=combined_error,
+                    updated_at=now_s,
+                )
             )
             return
 

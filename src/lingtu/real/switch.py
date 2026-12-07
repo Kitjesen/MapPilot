@@ -231,6 +231,19 @@ def start_real_stack(
         if gateway_impl is not None
         else str(env.get("LINGTU_GATEWAY_IMPL") or "").strip() or None
     )
+    if raw_gateway_impl is None:
+        stack_env = Path(str(env.get("LINGTU_STACK_ENV") or "/etc/lingtu/stack.env"))
+        if stack_env.is_file():
+            try:
+                for line in stack_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("LINGTU_GATEWAY_IMPL="):
+                        val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            raw_gateway_impl = val
+                            break
+            except OSError:
+                pass
     effective_gateway_impl: str | None = None
     if raw_gateway_impl is not None:
         effective_gateway_impl = str(raw_gateway_impl).strip().lower()

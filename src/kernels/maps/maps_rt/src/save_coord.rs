@@ -778,7 +778,7 @@ impl SaveCoordinator {
             job.completed_at_ms = now;
             return Err(("cancelled".into(), "cancelled".into()));
         }
-        match commit_res {
+        let result = match commit_res {
             Ok(summary) => {
                 job.state = "SUCCEEDED".into();
                 job.phase = "DONE".into();
@@ -799,6 +799,30 @@ impl SaveCoordinator {
                 job.updated_at_ms = now;
                 job.completed_at_ms = now;
                 Err(("save_commit_failed".into(), err))
+            }
+        };
+        self.prune_old_save_job_captures(2);
+        result
+    }
+
+    fn prune_old_save_job_captures(&self, keep_terminal: usize) {
+        let mut terminal: Vec<(u64, PathBuf)> = self
+            .jobs
+            .values()
+            .filter(|j| matches!(j.state.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED"))
+            .map(|j| (j.completed_at_ms.max(j.updated_at_ms), j.capture_dir.clone()))
+            .collect();
+        terminal.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, capture_dir) in terminal.into_iter().skip(keep_terminal) {
+            if let Some(job_dir) = capture_dir.parent() {
+                if job_dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(".save_jobs")
+                {
+                    let _ = fs::remove_dir_all(job_dir);
+                }
             }
         }
     }

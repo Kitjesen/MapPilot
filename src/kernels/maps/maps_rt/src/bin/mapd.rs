@@ -477,6 +477,25 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         },
     )));
     let service = Arc::new(MapsService::new(store));
+    // Recover/clean leftover `.save_backup_*` directories after power loss during atomic overwrite.
+    if let Ok(entries) = std::fs::read_dir(&opts.map_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_s) = name.to_str() else { continue };
+            let Some(rest) = name_s.strip_prefix(".save_backup_") else { continue };
+            // Backup name format: `.save_backup_<map_id>_<ts_ms>`
+            let map_id = rest.rsplit_once('_').map(|(id, _)| id).unwrap_or("");
+            let backup_path = entry.path();
+            if !map_id.is_empty() && !opts.map_root.join(map_id).exists() {
+                let target = opts.map_root.join(map_id);
+                if std::fs::rename(&backup_path, &target).is_ok() {
+                    eprintln!("mapd: recovered map '{map_id}' from leftover backup {name_s}");
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&backup_path);
+            }
+        }
+    }
     let query_seq = Arc::new(AtomicU64::new(1));
 
     // Subscriptions
@@ -667,10 +686,15 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
                 let job_id = work.job_id.clone();
-                let res = run_commit_work_with_progress(&work, |phase, progress, msg| {
-                    let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    sc.update_job_phase(&job_id, phase, progress, msg);
-                });
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_commit_work_with_progress(&work, |phase, progress, msg| {
+                        let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        sc.update_job_phase(&job_id, phase, progress, msg);
+                    })
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err("save_commit_worker_panicked".to_owned()),
+                };
                 let mut sc = sc_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = sc.finish_commit_job(&work.job_id, res);
             }));

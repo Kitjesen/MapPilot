@@ -310,8 +310,14 @@ impl RuntimeBackend for OfflineMockBackend {
             });
         }
         let state_label = match action {
-            "start-mapping" | "restore-mapping" => "MAPPING",
-            "start-localization" | "relocalize" | "initial-pose" => "LOCALIZED",
+            "start-mapping" | "restore-mapping" | "start_mapping" | "restore_mapping" => "MAPPING",
+            "start-localization"
+            | "start_localization"
+            | "relocalize"
+            | "seeded_relocalize"
+            | "global_relocalize"
+            | "track_against_map"
+            | "initial-pose" => "LOCALIZED",
             "reset" => "RESET",
             _ => "ODOMETRY",
         };
@@ -532,12 +538,32 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         map_path: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
+        self.configure_nav_mode_with_epoch(
+            control_mode,
+            teleop_local_planner,
+            map_id,
+            map_path,
+            0,
+            reason,
+        )
+    }
+
+    fn configure_nav_mode_with_epoch(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        map_content_epoch: i64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
         let mut req = msg::NavigationCommandRequest::default();
         req.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
         req.control_mode = control_mode;
         req.teleop_local_planner = teleop_local_planner;
         req.map_id = map_id.to_owned();
         req.map_path = map_path.to_owned();
+        req.map_content_epoch = map_content_epoch;
         req.reason = reason.to_owned();
         let ack = self.nav.send_nav_command(req, Duration::from_secs(5))?;
         Ok(CommandOutcome {
@@ -635,10 +661,25 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         map_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
+        self.send_explore_route(kind, route, map_id, 0, "", reason)
+    }
+
+    fn send_explore_route(
+        &self,
+        kind: i32,
+        route: &str,
+        map_id: &str,
+        map_content_epoch: i64,
+        occupancy_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
         let mut req = msg::ExplorationCommandRequest::default();
         req.kind = kind;
         req.route = route.to_owned();
         req.map_id = map_id.to_owned();
+        req.map_content_epoch = map_content_epoch;
+        req.map_frame = "map".to_owned();
+        req.occupancy_path = occupancy_path.to_owned();
         req.reason = reason.to_owned();
         let ack = self.nav.send_explore_command(req, Duration::from_secs(4))?;
         Ok(CommandOutcome {
@@ -691,7 +732,7 @@ impl RuntimeBackend for ZenohRuntimeBackend {
                 topics::SLAM_RELOCALIZATION_RESPONSE.qos,
             )?;
 
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.5, 30.0));
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.5, 120.0));
         let mut next_pub = Instant::now();
         while Instant::now() < deadline {
             if Instant::now() >= next_pub {
@@ -732,61 +773,67 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         map_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let request_id = make_request_id("gw-map");
-        let operation = match op {
-            MapActivationOp::Stage => msg::MapActivationOperation::MapActivationStage,
-            MapActivationOp::Restore => msg::MapActivationOperation::MapActivationRestore,
-            MapActivationOp::Verify => msg::MapActivationOperation::MapActivationVerify,
-            MapActivationOp::Clear => msg::MapActivationOperation::MapActivationClear,
-        };
-        let target = msg::MapIdentity {
-            present: !map_id.is_empty(),
-            map_id: map_id.to_owned(),
-            content_epoch: 0,
-            frame_id: "map".to_owned(),
-            artifacts: Vec::new(),
-        };
-        let req = msg::MapActivationRequest {
-            request_id: request_id.clone(),
-            operation,
-            target,
-            previous: msg::MapIdentity::default(),
-            caller: "lingtu_gateway".to_owned(),
-            reason: reason.to_owned(),
-        };
+        self.map_activation_with_epoch(op, map_id, reason)
+            .map(|(out, _)| out)
+    }
 
-        let pub_ = self
-            .session
-            .declare_typed_publisher::<msg::MapActivationRequest>(
-                topics::MAPS_ACTIVATION_REQUEST.wire_key,
-                topics::MAPS_ACTIVATION_REQUEST.qos,
-            )?;
-        let sub = self
-            .session
-            .declare_typed_subscriber::<msg::MapActivationAck>(
-                topics::MAPS_ACTIVATION_ACK.wire_key,
-                topics::MAPS_ACTIVATION_ACK.qos,
-            )?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                pub_.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(150);
-            }
-            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(30))? {
-                if ack.request_id == request_id {
-                    return Ok(CommandOutcome {
-                        accepted: ack.accepted,
-                        request_id: ack.request_id,
-                        task_id: ack.active.map_id,
-                        reason: ack.message,
-                    });
-                }
-            }
-        }
-        Err("mapd activation timed out".to_owned())
+    fn map_activation_with_epoch(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<(CommandOutcome, i64), String> {
+        let op_str = match op {
+            MapActivationOp::Stage => "stage",
+            MapActivationOp::Clear => "clear",
+            MapActivationOp::Restore => "stage",
+            MapActivationOp::Verify => "stage",
+        };
+        let req = json!({
+            "action": "activate_map",
+            "operation": op_str,
+            "map_id": map_id,
+            "caller": "lingtu_gateway",
+            "reason": reason,
+        });
+        let reply = self
+            .mapd_query(req)?
+            .ok_or_else(|| "mapd activation query timed out".to_owned())?;
+        let accepted = reply
+            .get("accepted")
+            .or_else(|| reply.get("success"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let request_id = reply
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let active = reply.get("active");
+        let active_map_id = active
+            .and_then(|a| a.get("map_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let content_epoch = active
+            .and_then(|a| a.get("content_epoch"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let message = reply
+            .get("message")
+            .or_else(|| reply.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or(if accepted { "ok" } else { "map_activation_rejected" })
+            .to_owned();
+        Ok((
+            CommandOutcome {
+                accepted,
+                request_id,
+                task_id: active_map_id,
+                reason: message,
+            },
+            content_epoch,
+        ))
     }
 
     fn clear_cloud(&self) -> Result<(), String> {
@@ -1096,20 +1143,18 @@ pub fn resolve_recording_root() -> PathBuf {
 /// Inspects the `lingtu_recorder` catalog via `lingtu_recording_core_rs`.
 /// Fails closed if any active session exists or if multiple active sessions are reported.
 pub fn check_recording_catalog_active(root: &Path) -> Option<String> {
-    match inspect_recording_catalog(root, 256, 2048) {
+    match inspect_recording_catalog(root, 4096, 8192) {
         Ok(snap) => snap.selected.and_then(|sel| {
             recording_state_is_active(&sel.state).then_some(sel.state)
         }),
-        Err(err) if err.catalog_code() == Some("multiple_recordings_active") => {
-            Some("multiple_recordings_active".to_owned())
-        }
         Err(err) => {
+            let code = err.catalog_code().unwrap_or("recording_catalog_unreadable");
             tracing::warn!(
-                code = ?err.catalog_code(),
+                code = code,
                 message = %err.message(),
-                "recording catalog check failed"
+                "recording catalog check failed closed"
             );
-            None
+            Some(code.to_owned())
         }
     }
 }

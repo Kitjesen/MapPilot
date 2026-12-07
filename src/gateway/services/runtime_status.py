@@ -479,7 +479,7 @@ def build_localization_status_from_parts(
         "registered_cloud_frame_id": frames.get("registered_cloud_frame_id"),
         "map_cloud_frame_id": frames.get("map_cloud_frame_id"),
         "can_relocalize": (
-            saved_map_relocalization_supported and state in {"degraded", "lost"} and odometry is not None
+            saved_map_relocalization_supported and odometry is not None
         ),
         "reasons": reasons,
         "raw": diagnostics,

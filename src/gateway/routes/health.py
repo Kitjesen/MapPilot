@@ -214,6 +214,14 @@ async def _brainstem_health(gw, *, force_live: bool = False) -> dict[str, Any]:
             info = dict(cached)
             info["cached"] = True
             info["cache_age_s"] = round(max(0.0, age), 3)
+            max_age = float(info.get("max_age_s") or 5.0)
+            status_age = info.get("status_age_s")
+            if isinstance(status_age, (int, float)) and (float(status_age) + age) > max_age:
+                scheduled = _start_brainstem_refresh(gw)
+                info["stale"] = True
+                info["status"] = "stale"
+                info["reason"] = "driver_status_stale"
+                info["refreshing"] = bool(scheduled or refreshing)
             return info
         if not force_live:
             scheduled = _start_brainstem_refresh(gw)
@@ -228,12 +236,7 @@ async def _brainstem_health(gw, *, force_live: bool = False) -> dict[str, Any]:
                 "status": "unknown",
                 "source": "lingtu-driver-status",
                 "reason": "driver_status_probe_pending",
-                "driver_status_file": (
-                    os.environ.get("LINGTU_DRIVER_STATUS_FILE", "").strip()
-                    or "/dev/shm/lingtu/driver_status.json"
-                ),
                 "cached": False,
-                "stale": True,
                 "refreshing": bool(scheduled or refreshing),
             }
 
@@ -411,7 +414,7 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
     brainstem_info = await _brainstem_health(gw, force_live=details)
     navigation_status = read_navigation_status() or {}
     issues = navigation_health_issues(navigation_status)
-    if isinstance(brainstem_info, Mapping) and brainstem_info.get("stale") is not True:
+    if isinstance(brainstem_info, Mapping):
         issues.extend(driver_health_issues(brainstem_info))
     mode_ctrl = getattr(gw, "_mode_controller", None)
     if mode_ctrl is not None and callable(getattr(mode_ctrl, "reconcile_status", None)):

@@ -876,7 +876,7 @@ async fn maps_and_pois_crud_and_localization_rpc() {
     let (st, reset) =
         http_json(srv.addr, Method::POST, "/api/v1/localization/reset", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(reset["state"], "RESET");
+    assert_eq!(reset["state"], "ODOMETRY");
 
     // Delete map.
     let (st, del) = http_json(

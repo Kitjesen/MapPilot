@@ -1717,7 +1717,11 @@ pub fn normalized_relocalization_action(action: &str) -> String {
         }
         "global-relocalize" => "global_relocalize".to_owned(),
         "status" | "query-status" => "query_status".to_owned(),
-        "track-against-map" => "track_against_map".to_owned(),
+        "track-against-map" | "enable-map-tracking" | "enable_map_tracking" => {
+            "track_against_map".to_owned()
+        }
+        "disable-map-tracking" | "disable_map_tracking" => "disable_map_tracking".to_owned(),
+        "reset" => "start_odometry".to_owned(),
         "pause-mapping"
         | "resume-mapping"
         | "restore-mapping"
@@ -2824,6 +2828,23 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     &out,
                     runtime_mode == SlamMode::Localization,
                     tracking.enabled,
+                    tracking.failures,
+                );
+                recent_reloc_responses.record(&resp);
+                bus.write_relocalization_response(&resp);
+                return;
+            }
+            if action == "disable_map_tracking" {
+                tracking.enabled = false;
+                tracking.in_flight_global = false;
+                let out = backend.outputs();
+                let resp = relocalization_response(
+                    &request,
+                    true,
+                    "map_tracking_disabled",
+                    &out,
+                    runtime_mode == SlamMode::Localization,
+                    false,
                     tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);

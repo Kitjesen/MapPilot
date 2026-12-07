@@ -610,12 +610,12 @@ pub async fn post_recordings_start(
                     robot_id,
                 ];
                 if !task_id_c.is_empty() {
-                    args.push("--task-id".to_owned());
+                    args.push("--inspection-task-id".to_owned());
                     args.push(task_id_c);
                 }
                 if let Some(ref topic_list) = topics_c {
                     for topic in topic_list {
-                        args.push("--topic".to_owned());
+                        args.push("--dds-topic".to_owned());
                         args.push(topic.clone());
                     }
                 }
@@ -633,6 +633,11 @@ pub async fn post_recordings_start(
                     .to_owned();
                 return Ok::<(String, String), (StatusCode, &'static str, String)>((session_id, st));
             }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "recorder_unavailable",
+                "lingtu_recorder binary is not installed".to_owned(),
+            ));
         }
 
         // Offline/mock or local catalog fallback: create a canonical validated session manifest
@@ -670,6 +675,7 @@ pub async fn post_recordings_start(
                 task_id: task_id_c,
             },
             manager_process_id: (std::process::id() as i64).max(2),
+            manager_boot_id: String::new(),
             state: RecordingState::Recording,
             created_at_unix_ns: now_ns,
             started_at_unix_ns: now_ns,
@@ -839,6 +845,7 @@ pub async fn post_recordings_stop(
                     .to_owned(),
             },
             manager_process_id: active.manager_process_id.max(2),
+            manager_boot_id: active.manager_boot_id.clone(),
             state: RecordingState::Completed,
             created_at_unix_ns: parsed
                 .get("created_at_unix_ns")
@@ -1151,7 +1158,11 @@ pub async fn post_blackbox_start(State(state): State<Arc<GatewayState>>) -> Resp
         let inc_s = rec_root.to_string_lossy().into_owned();
         let res = tokio::task::spawn_blocking(move || {
             let Some(bin) = find_recorder_binary() else {
-                return Ok::<Option<Value>, (StatusCode, &'static str, String)>(None);
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "recorder_unavailable",
+                    "lingtu_recorder binary is not installed".to_owned(),
+                ));
             };
             let args = vec![
                 "start".to_owned(),
@@ -1171,6 +1182,8 @@ pub async fn post_blackbox_start(State(state): State<Arc<GatewayState>>) -> Resp
                 domain_id.to_string(),
                 "--dds-segment-seconds".to_owned(),
                 "60".to_owned(),
+                "--dds-retain-gib".to_owned(),
+                "8".to_owned(),
                 "--min-free-gib".to_owned(),
                 "2".to_owned(),
                 "--incident-root".to_owned(),
@@ -1314,6 +1327,7 @@ pub async fn post_blackbox_save(
                 session_directory: dir,
                 context: RecordingContext::default(),
                 manager_process_id: (std::process::id() as i64).max(2),
+                manager_boot_id: String::new(),
                 state: RecordingState::Completed,
                 created_at_unix_ns: t_ns,
                 started_at_unix_ns: t_ns.saturating_sub(before_ns),

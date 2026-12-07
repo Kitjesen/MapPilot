@@ -11,7 +11,7 @@ set -euo pipefail
 : "${LINGTU_WEB_DIST:=${LINGTU_REPO}/web/dist}"
 : "${LINGTU_MAPS_DIR:=${NAV_MAP_DIR:-/var/lib/lingtu/maps}}"
 : "${LINGTU_MODES_DIR:=${LINGTU_REPO}/config/system/modes}"
-: "${LINGTU_WHEP_URL:=http://127.0.0.1:8889}"
+: "${LINGTU_WHEP_URL:=${LINGTU_WEBRTC_URL:-http://127.0.0.1:9090}}"
 : "${LINGTU_RECORDING_ROOT:=${HOME:-/var/lib/lingtu}/data/lingtu/recordings}"
 : "${LINGTU_INSPECTION_DIR:=/var/lib/lingtu/inspection}"
 : "${LINGTU_BRAINSTEM_ADMIN_URL:=http://127.0.0.1:5054}"

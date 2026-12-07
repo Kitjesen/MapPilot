@@ -229,7 +229,7 @@ async function modeFetch<T>(path: string, body?: object): Promise<T> {
     method: body ? 'POST' : 'GET',
     headers: body ? { 'Content-Type': 'application/json', 'X-Operator-Id': WEB_OPERATOR_ID } : undefined,
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(body ? 65_000 : 15_000),
+    signal: AbortSignal.timeout(body ? 95_000 : 15_000),
   })
   let result: Record<string, unknown> = {}
   try {

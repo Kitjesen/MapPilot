@@ -127,7 +127,7 @@ class _LtZbusSubStats(ctypes.Structure):
 
 _QUERY_HANDLER_CB = ctypes.CFUNCTYPE(
     ctypes.c_int32,
-    ctypes.c_char_p,
+    ctypes.c_void_p,
     ctypes.c_size_t,
     ctypes.POINTER(ctypes.c_uint8),
     ctypes.c_size_t,

@@ -143,6 +143,9 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
     let (mut reader, mut writer) = ws.split();
     let mut input_window: u64 = 1;
     let mut motion_active = false;
+    let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
+    let claim_renew_interval = Duration::from_millis((claim_ttl_ms / 3).max(150) as u64);
+    let mut last_claim_at = Instant::now();
     let mut watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
 
     let _ = writer
@@ -311,6 +314,21 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                                     (0.0, 0.0, 0.0)
                                 };
 
+                                // Renew navd operator lease before its TTL expires so sustained
+                                // teleop is never silently dropped by OperatorAuthority.
+                                if last_claim_at.elapsed() >= claim_renew_interval {
+                                    cleanup.seq = cleanup.seq.saturating_add(1);
+                                    let _ = state.backend.send_operator_control(
+                                        &source_id,
+                                        epoch,
+                                        cleanup.seq,
+                                        enums::OperatorMotionAction::CLAIM,
+                                        claim_ttl_ms,
+                                        "teleop websocket lease renew",
+                                    );
+                                    last_claim_at = Instant::now();
+                                }
+
                                 cleanup.seq = cleanup.seq.saturating_add(1);
                                 let freshness_ms = state.config.teleop_deadman_ms.clamp(50, 5000) as u32;
                                 let _ = state.backend.send_operator_sample(
@@ -398,11 +416,24 @@ pub async fn post_command_motion(
     let deadman = req.deadman.unwrap_or(is_nonzero);
     let manual = req.manual_mode.unwrap_or(false);
     let backend = Arc::clone(&state.backend);
+    let epoch = state.http_motion_epoch;
+    let claim_seq = state
+        .http_motion_seq
+        .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    let sample_seq = claim_seq.saturating_add(1);
     let res = tokio::task::spawn_blocking(move || {
+        backend.send_operator_control(
+            "gateway-http-motion",
+            epoch,
+            claim_seq,
+            enums::OperatorMotionAction::CLAIM,
+            1500,
+            "http motion command",
+        )?;
         backend.send_operator_sample(
             "gateway-http-motion",
-            1,
-            1,
+            epoch,
+            sample_seq,
             clamped_vx,
             clamped_vy,
             clamped_wz,

@@ -36,8 +36,16 @@ export function routeTaskStateLabel(status: InspectionTaskStatusResponse | null)
   if (!status) return '等待任务状态'
   const labels: Record<string, string> = {
     ACCEPTED: '等待执行确认',
+    PLANNING: '路线规划中',
+    EXECUTING: '路线执行中',
     RUNNING: '路线执行中',
+    SETTLING: '到位稳定中',
+    DWELLING: '点位停留中',
+    ACTION_PENDING: '点位动作中',
+    WAITING_NEXT_LOOP: '等待下一轮',
+    RECOVERING: '路线恢复中',
     PAUSED: '路线已暂停',
+    SUCCESS: '路线已完成',
     SUCCEEDED: '路线已完成',
     COMPLETED: '路线已完成',
     FAILED: '路线执行失败',

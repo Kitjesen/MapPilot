@@ -1699,8 +1699,8 @@ export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 
-const RELOCALIZE_TIMEOUT_MS = 30_000
-const GLOBAL_RELOCALIZE_TIMEOUT_MS = 50_000
+const RELOCALIZE_TIMEOUT_MS = 45_000
+const GLOBAL_RELOCALIZE_TIMEOUT_MS = 95_000
 
 export async function relocalize(
   mapName: string,

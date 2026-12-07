@@ -136,9 +136,18 @@ function isNewerOdometry(prev: OdometryEvent | null, next: OdometryEvent | null)
   if (!next) return true
   if (!prev) return true
   if (typeof prev.ts === 'number' && typeof next.ts === 'number' && prev.frame_id === next.frame_id) {
+    // Tolerate backward clock jumps (> 2s from NTP step or sim/SLAM restart) so poses never freeze.
+    if (prev.ts - next.ts > 2.0) return true
     return next.ts >= prev.ts
   }
   return true
+}
+
+function isStaleSnapshotTs(prevTs: number | null, nextTs: number): boolean {
+  if (prevTs === null) return false
+  // Backward jump > 2s indicates NTP correction or server restart, not an out-of-order stale frame.
+  if (prevTs - nextTs > 2.0) return false
+  return nextTs < prevTs
 }
 
 function navStatusMateriallyChanged(
@@ -554,7 +563,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
 
         const refreshedAt = Date.now()
         const isStaleSnapshot = Boolean(
-          statePayload && lastSnapshotTsRef.current !== null && statePayload.ts < lastSnapshotTsRef.current,
+          statePayload && isStaleSnapshotTs(lastSnapshotTsRef.current, statePayload.ts),
         )
         const nextSnapMode = snapshotModeFrom(statePayload)
         const nextSnapSession = statePayload?.session as SSEState['session'] | undefined
@@ -606,7 +615,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               events: appendBoundedEvents(prev.events, folded.events),
             }
             : prev
-          if (statePayload && base.stateSnapshot && statePayload.ts < base.stateSnapshot.ts) return base
+          if (statePayload && base.stateSnapshot && isStaleSnapshotTs(base.stateSnapshot.ts, statePayload.ts)) return base
           if (statePayload) lastSnapshotTsRef.current = statePayload.ts
           const truth = !includeState
             ? {
@@ -831,7 +840,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           const missedByEvent = reliableSeq !== null && prevReliableSeq !== null && reliableSeq > prevReliableSeq + 1
             ? reliableSeq - prevReliableSeq - 1
             : 0
-          if (reliableSeq !== null) lastReliableSeqRef.current = reliableSeq
+          if (reliableSeq !== null) {
+            lastReliableSeqRef.current = prevReliableSeq === null ? reliableSeq : Math.max(prevReliableSeq, reliableSeq)
+          }
           if (eventId !== null) lastEventIdRef.current = eventId
           if (missedByEvent > 0) queueRefresh('event_id_gap')
           if (event.type === 'joint_state') {
@@ -1058,7 +1069,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               }
               const d = evt.data || {}
               const snapshot = d as unknown as StateResponse
-              if (!isInitialSnapshot && curState.stateSnapshot && snapshot.ts < curState.stateSnapshot.ts) break
+              if (!isInitialSnapshot && curState.stateSnapshot && isStaleSnapshotTs(curState.stateSnapshot.ts, snapshot.ts)) break
               lastSnapshotTsRef.current = snapshot.ts
               patch.stateSnapshot = snapshot
               patch.stateSnapshotReceivedAt = Date.now()
@@ -1200,8 +1211,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               patch.session = (evt.data ?? evt) as never
               break
             case 'mode': {
-              const nextMode = (evt.data ?? evt) as unknown as SSEState['mode']
+              const rawMode = (evt.data ?? evt) as unknown as SSEState['mode']
               const prevMode = curState.mode
+              const nextMode = latestModeSnapshot(prevMode, rawMode) ?? rawMode
               if (
                 prevMode
                 && nextMode

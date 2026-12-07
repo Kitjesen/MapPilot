@@ -73,7 +73,12 @@ impl Default for GatewayConfig {
         let whep_url = std::env::var("LINGTU_WHEP_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:8889".to_owned());
+            .or_else(|| {
+                std::env::var("LINGTU_WEBRTC_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:9090".to_owned());
         let agent_upstream = std::env::var("LINGTU_AGENT_UPSTREAM_URL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -225,6 +230,20 @@ pub trait RuntimeBackend: Send + Sync {
         reason: &str,
     ) -> Result<CommandOutcome, String>;
 
+    #[allow(clippy::too_many_arguments)]
+    fn configure_nav_mode_with_epoch(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        map_content_epoch: i64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let _ = map_content_epoch;
+        self.configure_nav_mode(control_mode, teleop_local_planner, map_id, map_path, reason)
+    }
+
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String>;
 
     fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String>;
@@ -261,6 +280,20 @@ pub trait RuntimeBackend: Send + Sync {
         reason: &str,
     ) -> Result<CommandOutcome, String>;
 
+    #[allow(clippy::too_many_arguments)]
+    fn send_explore_route(
+        &self,
+        kind: i32,
+        route: &str,
+        map_id: &str,
+        map_content_epoch: i64,
+        occupancy_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let _ = (map_content_epoch, occupancy_path);
+        self.send_explore_command(kind, route, map_id, reason)
+    }
+
     fn send_slam_relocalization(
         &self,
         action: &str,
@@ -277,6 +310,16 @@ pub trait RuntimeBackend: Send + Sync {
         map_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String>;
+
+    fn map_activation_with_epoch(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<(CommandOutcome, i64), String> {
+        let out = self.map_activation(op, map_id, reason)?;
+        Ok((out, if map_id.is_empty() { 0 } else { 1 }))
+    }
 
     fn clear_cloud(&self) -> Result<(), String>;
 
@@ -778,6 +821,14 @@ pub struct NavTaskRecord {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ControlLease {
+    pub lease_id: String,
+    pub holder: String,
+    pub expires_at: Instant,
+    pub ttl_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlackboxLocalState {
     pub active: bool,
@@ -801,6 +852,9 @@ pub struct GatewayState {
     pub nav_tasks: RwLock<Vec<NavTaskRecord>>,
     pub map_operations: RwLock<Vec<Value>>,
     pub blackbox_local: Mutex<BlackboxLocalState>,
+    pub control_lease: RwLock<Option<ControlLease>>,
+    pub http_motion_epoch: u64,
+    pub http_motion_seq: AtomicU64,
     pub telemetry: RwLock<LiveTelemetry>,
     pub cloud: Mutex<CloudStreamState>,
     pub event_tx: broadcast::Sender<SseEvent>,
@@ -850,6 +904,13 @@ impl GatewayState {
             nav_tasks: RwLock::new(Vec::new()),
             map_operations: RwLock::new(Vec::new()),
             blackbox_local: Mutex::new(BlackboxLocalState::default()),
+            control_lease: RwLock::new(None),
+            http_motion_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                .unwrap_or(1)
+                .max(1),
+            http_motion_seq: AtomicU64::new(1),
             telemetry: RwLock::new(LiveTelemetry::default()),
             cloud: Mutex::new(CloudStreamState::default()),
             event_tx,

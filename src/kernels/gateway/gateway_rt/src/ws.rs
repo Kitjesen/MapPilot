@@ -428,8 +428,12 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
     async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
         let mask = self.client_mask.then_some([0x37, 0xFA, 0x21, 0x3D]);
         let bytes = encode_frame(opcode, payload, true, mask);
-        self.inner.write_all(&bytes).await?;
-        self.inner.flush().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            self.inner.write_all(&bytes).await?;
+            self.inner.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket write timed out"))??;
         Ok(())
     }
 

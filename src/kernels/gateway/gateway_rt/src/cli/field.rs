@@ -135,7 +135,24 @@ impl<R: Runner> Field<'_, R> {
                 required.push(unit)
             }
         }
-        if self.args.profile == "semantic" && self.args.implementation.as_deref() == Some("rust") {
+        let effective_impl = self
+            .args
+            .implementation
+            .clone()
+            .or_else(|| std::env::var("LINGTU_GATEWAY_IMPL").ok())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/lingtu/stack.env")
+                    .ok()
+                    .and_then(|txt| {
+                        txt.lines().find_map(|line| {
+                            let trimmed = line.trim();
+                            trimmed
+                                .strip_prefix("LINGTU_GATEWAY_IMPL=")
+                                .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_owned())
+                        })
+                    })
+            });
+        if self.args.profile == "semantic" && effective_impl.as_deref() == Some("rust") {
             required.push("lt-agent.service".into());
         }
         Ok((required, extras))

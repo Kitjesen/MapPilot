@@ -519,23 +519,29 @@ impl RuntimeModeController {
         state: &Arc<GatewayState>,
         reason: &str,
     ) -> Result<Value, ModeSwitchError> {
-        // Immediate motion stop prior to mode transition; propagate failure rather than
-        // returning 200 OK when navd rejects or fails to confirm STOP.
-        if let Err(err) = self.confirm_stationary_stop(state, reason).await {
-            self.status.write().last_error = Some(err.clone());
-            return Err(ModeSwitchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "stop_confirmation_failed",
-                err,
-            ));
-        }
-
-        let current = self.current_status().mode;
-        if current == DEFAULT_MODE {
-            let payload = state.mode_status_json();
-            state.yunzhuo.notify_wake();
-            state.emit_event("mode_stopped", payload.clone());
-            return Ok(payload);
+        {
+            let _guard = self.transition_lock.try_lock().map_err(|_| {
+                ModeSwitchError::new(
+                    StatusCode::CONFLICT,
+                    "mode_switch_in_progress",
+                    "Another mode transition is already in progress",
+                )
+            })?;
+            let current = self.current_status().mode;
+            if current == DEFAULT_MODE {
+                if let Err(err) = self.confirm_stationary_stop(state, reason).await {
+                    self.status.write().last_error = Some(err.clone());
+                    return Err(ModeSwitchError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "stop_confirmation_failed",
+                        err,
+                    ));
+                }
+                let payload = state.mode_status_json();
+                state.yunzhuo.notify_wake();
+                state.emit_event("mode_stopped", payload.clone());
+                return Ok(payload);
+            }
         }
 
         self.switch(
@@ -643,36 +649,44 @@ impl RuntimeModeController {
         let mode_name = spec.name.clone();
         let map_id = map_name.unwrap_or("").to_owned();
         let map_path_owned = map_path.to_owned();
+        let maps_dir = state.config.maps_dir.clone();
         let reason_owned = reason.to_owned();
         let backend = Arc::clone(&state.backend);
 
         tokio::task::spawn_blocking(move || {
+            let mut active_epoch: i64 = 0;
             if !avoid_toggle_in_place {
-                // 1) mapd activation/clear
+                // 1) mapd activation/clear via canonical rt/maps/query
                 let map_op = if !map_id.is_empty() {
                     MapActivationOp::Stage
                 } else {
                     MapActivationOp::Clear
                 };
-                let map_ack = backend.map_activation(map_op, &map_id, &reason_owned)?;
+                let (map_ack, epoch) =
+                    backend.map_activation_with_epoch(map_op, &map_id, &reason_owned)?;
                 if !map_ack.accepted {
                     return Err(format!("mapd rejected activation: {}", map_ack.reason));
                 }
+                active_epoch = epoch;
 
-                // 2) slamd mode switch (direct Zenoh RPC, no slamctl subprocess)
+                // 2) slamd mode switch (allow up to 30 s for map load / localization)
+                let slam_timeout_s = if slam_action == "start-localization" {
+                    30.0
+                } else {
+                    10.0
+                };
                 let slam_res = backend.send_slam_relocalization(
                     slam_action,
                     &map_path_owned,
                     initial_pose,
-                    5.0,
+                    slam_timeout_s,
                 )?;
                 if !slam_res.success {
                     return Err(format!("slamd {slam_action} failed: {}", slam_res.message));
                 }
             }
 
-            // 3) navd CONFIGURE_MODE (only nav/explore consume a static global map;
-            // map/restore-mapping runs slamd in mapping mode so navd must not bind static map_path).
+            // 3) navd CONFIGURE_MODE with canonical map_content_epoch
             let use_nav_map =
                 matches!(mode_name.as_str(), "nav" | "explore") && !map_path_owned.is_empty();
             let nav_map_id = if use_nav_map { map_id.as_str() } else { "" };
@@ -681,11 +695,13 @@ impl RuntimeModeController {
             } else {
                 ""
             };
-            let nav_ack = backend.configure_nav_mode(
+            let nav_epoch = if use_nav_map { active_epoch } else { 0 };
+            let nav_ack = backend.configure_nav_mode_with_epoch(
                 control_mode,
                 teleop_avoid,
                 nav_map_id,
                 nav_map_path,
+                nav_epoch,
                 &reason_owned,
             )?;
             if !nav_ack.accepted {
@@ -694,11 +710,27 @@ impl RuntimeModeController {
 
             // 4) lingtu_explore_dds route config
             if mode_name == "explore" {
-                let route = if map_id.is_empty() { "live" } else { "coverage" };
-                let exp_ack = backend.send_explore_command(
+                let route = if map_id.is_empty() { "live" } else { "map" };
+                let occupancy_path = if map_id.is_empty() {
+                    String::new()
+                } else {
+                    let cand = maps_dir.join(&map_id).join("occupancy_grid.npz");
+                    if cand.is_file() {
+                        cand.to_string_lossy().into_owned()
+                    } else {
+                        maps_dir
+                            .join(&map_id)
+                            .join("occupancy.npz")
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                };
+                let exp_ack = backend.send_explore_route(
                     enums::ExplorationCommandKind::CONFIGURE_ROUTE,
                     route,
                     &map_id,
+                    active_epoch,
+                    &occupancy_path,
                     &reason_owned,
                 )?;
                 if !exp_ack.accepted {
@@ -724,18 +756,43 @@ impl RuntimeModeController {
         let reason = format!("mode_switch_fallback: {cause}");
         self.confirm_stationary_stop(state, &reason).await?;
         let spec = &self.specs[DEFAULT_MODE];
-        self.apply_runtime_target(
-            state,
-            spec,
-            spec.control_mode.as_str(),
-            spec.teleop_local_planner,
-            false,
-            None,
-            "",
-            None,
-            &reason,
-        )
-            .await?;
+        let control_mode = control_mode_enum(spec.control_mode.as_str());
+        let teleop_avoid = spec.teleop_local_planner;
+        let backend = Arc::clone(&state.backend);
+        let reason_owned = reason.clone();
+        // Run each daemon fallback independently so a mapd/slamd failure never leaves
+        // navd split-brained in the previous autonomy mode.
+        let errs = tokio::task::spawn_blocking(move || {
+            let mut errs = Vec::new();
+            match backend.map_activation_with_epoch(MapActivationOp::Clear, "", &reason_owned) {
+                Ok((ack, _)) if !ack.accepted => errs.push(format!("mapd: {}", ack.reason)),
+                Err(e) => errs.push(format!("mapd: {e}")),
+                Ok(_) => {}
+            }
+            match backend.send_slam_relocalization("start-odometry", "", None, 10.0) {
+                Ok(res) if !res.success => errs.push(format!("slamd: {}", res.message)),
+                Err(e) => errs.push(format!("slamd: {e}")),
+                Ok(_) => {}
+            }
+            match backend.configure_nav_mode_with_epoch(
+                control_mode,
+                teleop_avoid,
+                "",
+                "",
+                0,
+                &reason_owned,
+            ) {
+                Ok(ack) if !ack.accepted => errs.push(format!("navd: {}", ack.reason)),
+                Err(e) => errs.push(format!("navd: {e}")),
+                Ok(_) => {}
+            }
+            errs
+        })
+        .await
+        .map_err(|e| format!("fallback task panicked: {e}"))?;
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
         {
             let mut st = self.status.write();
             *st = ModeStatus::standby();

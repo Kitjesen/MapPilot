@@ -82,7 +82,9 @@ export function SlamStatusPanel({ sseState, showToast, locale, debug }: SlamStat
   const activeMap = session?.active_map ?? null
   const relocalizationSupported = Boolean(
     activeMap
-      && (session?.saved_map_relocalization_supported ?? session?.relocalization_supported),
+      && (session?.global_relocalization_supported
+        ?? session?.saved_map_relocalization_supported
+        ?? session?.relocalization_supported),
   )
 
   const relocalize = useCallback(async () => {

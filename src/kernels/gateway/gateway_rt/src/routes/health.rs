@@ -53,6 +53,7 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
         json!({
             "ready": ready,
             "motion_ready": motion_ready,
+            "startup_state": if !state.is_shutting_down() { "ready" } else { "stopping" },
             "status": if ready { "ready" } else { "not_ready" },
             "mode": mode.mode,
             "switching": mode.switching,

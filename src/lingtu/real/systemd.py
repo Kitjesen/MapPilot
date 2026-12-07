@@ -429,7 +429,9 @@ class _ServiceInspector:
                 payload = json.loads(response_body)
             except (json.JSONDecodeError, UnicodeDecodeError):
                 blockers.append("http_invalid_json")
-        host_ready = isinstance(payload, dict) and payload.get("startup_state") == "ready"
+        host_ready = isinstance(payload, dict) and (
+            payload.get("startup_state") == "ready" or payload.get("ready") is True
+        )
         if not isinstance(payload, dict):
             blockers.append("http_payload_invalid")
         elif not host_ready:
