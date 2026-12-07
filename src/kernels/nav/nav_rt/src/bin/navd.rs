@@ -51,7 +51,8 @@ use lingtu_nav_rt::depth_shm::DepthShmReader;
 use lingtu_nav_rt::depth_supplement::{DepthFrame, DepthIntrinsics};
 use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::navd::{
-    build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls, is_tf_jump,
+    build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
+    is_tf_jump_at_body,
     load_estop_latch, mls_pose, normalize_angle, now_boottime_ns, plan_execution_segment,
     read_host_boot_id, save_estop_latch, twist_to_msg, yaw_from_quat, AsyncObstacleScene,
     GlobalPlanWorker, LocalizationGate, NavdConfig, OperatorAuthority, PathTracker, PlanWorkerJob,
@@ -439,6 +440,7 @@ struct NavdRuntime {
     map_frame: String,
     pose: Option<([f64; 3], f64)>,
     pose_tf: Option<RigidTransform>,
+    last_odom_body: Option<RigidTransform>,
     pose_buf: TransformBuffer,
     map_odom_tf: Option<RigidTransform>,
     map_odom_buf: TransformBuffer,
@@ -574,6 +576,7 @@ impl NavdRuntime {
             map_frame,
             pose: None,
             pose_tf: None,
+            last_odom_body: None,
             pose_buf: TransformBuffer::new(2.0),
             map_odom_tf: None,
             map_odom_buf: TransformBuffer::new(2.0),
@@ -2867,7 +2870,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         while let Ok(Some((tf, _))) = tf_sub.take() {
             if let Some(next_tf) = RigidTransform::from_tf_frames(&tf, &rt.map_frame, "odom") {
                 if let Some(prev_tf) = rt.map_odom_tf {
-                    if is_tf_jump(&prev_tf, &next_tf) {
+                    if is_tf_jump_at_body(&prev_tf, &next_tf, rt.last_odom_body.as_ref()) {
                         rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
                         rt.cancel_active_segment(
                             "map_frame_jump",
@@ -2950,6 +2953,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     stamp_s: odom_stamp,
                 });
                 let map_body = if odom.header.frame_id == "odom" && rt.map_frame != "odom" {
+                    rt.last_odom_body = Some(ob);
                     let mo = if rt.map_tf_fresh(mono_s) {
                         if odom_stamp.is_finite() && odom_stamp > 0.0 {
                             rt.map_odom_buf
@@ -3098,6 +3102,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     body_for_ingest,
                     map_odom,
                     now_s,
+                    rt.pose_buf.latest_stamp(),
                     cloud_mono_s,
                     rt.is_grounded_posture(),
                 );
@@ -3137,6 +3142,24 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         rt.pose_buf
                             .sample(frame.stamp_s, 0.35)
                             .map(|(t, _)| t)
+                            .or_else(|| {
+                                // Depth SHM uses OS wall clock while pose_buf uses SLAM sensor clock;
+                                // map wall-clock frame age onto the SLAM timeline before sampling.
+                                if (now_s - frame.stamp_s).abs() <= 0.50 {
+                                    let depth_age_s = (now_s - frame.stamp_s).clamp(0.0, 0.35);
+                                    let odom_age_s = if rt.last_odom_mono_s >= 0.0 {
+                                        (mono_s - rt.last_odom_mono_s).clamp(0.0, 0.35)
+                                    } else {
+                                        0.0
+                                    };
+                                    rt.pose_buf.latest_stamp().and_then(|latest_s| {
+                                        let target_s = latest_s + odom_age_s - depth_age_s;
+                                        rt.pose_buf.sample(target_s, 0.35).map(|(t, _)| t)
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| {
                                 rt.pose_tf.filter(|tf| {
                                     tf.stamp_s <= 0.0 || (frame.stamp_s - tf.stamp_s).abs() <= 0.35

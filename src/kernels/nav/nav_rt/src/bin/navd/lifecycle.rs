@@ -203,6 +203,7 @@ impl NavdRuntime {
         self.scene.clear();
         self.pose = None;
         self.pose_tf = None;
+        self.last_odom_body = None;
         self.pose_buf.clear();
         self.pending_cloud = None;
         self.last_odom_mono_s = -1.0;

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_nav_core::dynamic_clear::{DynamicClearCore, DynamicClearParams};
 use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
+use lingtu_nav_rt::navd::is_tf_jump_at_body;
 use lingtu_nav_rt::traversability::{
     build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_grid, cloud_to_map_xyz,
     encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta, to_occupancy_msg,
@@ -580,12 +581,23 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         while let Ok(Some((tf, _))) = tf_sub.take() {
             tf_count += 1;
             if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
+                if let Some(prev_tf) = map_odom {
+                    if is_tf_jump_at_body(&prev_tf, &next_tf, odom_body.as_ref()) {
+                        clear_maps(
+                            &worker_slot,
+                            &mut observed_free,
+                            &mut rolling_exp,
+                            &mut terrain_risk,
+                            slow_gen,
+                            &mut slow_reset_gen,
+                            &mut exp_reset_epoch,
+                        );
+                        map_body_buf.clear();
+                        map_odom_buf.clear();
+                    }
+                }
                 map_odom = Some(next_tf);
                 map_odom_buf.push(next_tf.stamp_s, next_tf);
-                if let Some(ob) = odom_body {
-                    let mb = if odom_frame == "map" { ob } else { next_tf.compose(&ob) };
-                    map_body_buf.push(ob.stamp_s, mb);
-                }
             }
         }
         while let Ok(Some((odom, _))) = odom_sub.take() {
@@ -596,7 +608,11 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 let mb = if odom_frame == "map" {
                     Some(ob)
                 } else if odom_frame == "odom" {
-                    map_odom.map(|mo| mo.compose(&ob))
+                    let mo = map_odom_buf
+                        .sample(ob.stamp_s, 0.50)
+                        .map(|(t, _)| t)
+                        .or(map_odom);
+                    mo.map(|m| m.compose(&ob))
                 } else {
                     None
                 };

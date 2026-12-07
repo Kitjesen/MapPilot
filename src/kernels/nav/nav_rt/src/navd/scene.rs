@@ -358,6 +358,28 @@ impl ObstacleScene3D {
         now_s: f64,
         mono_s: f64,
     ) {
+        self.ingest_cloud_transformed_with_sensor_clock(
+            sensor_origin,
+            cloud,
+            map_body,
+            map_odom,
+            now_s,
+            None,
+            mono_s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_cloud_transformed_with_sensor_clock(
+        &mut self,
+        sensor_origin: [f64; 3],
+        cloud: &msg::PointCloud2,
+        map_body: Option<&RigidTransform>,
+        map_odom: Option<&RigidTransform>,
+        now_s: f64,
+        sensor_now_s: Option<f64>,
+        mono_s: f64,
+    ) {
         let Some((ox, oy, oz)) = cloud_xyz_offsets(cloud) else {
             return;
         };
@@ -480,13 +502,16 @@ impl ObstacleScene3D {
                 });
             }
         }
-        // Account for LIO/Zenoh pipeline latency between scan acquisition stamp and navd receipt.
-        let pipeline_age = if hdr_stamp.is_finite()
-            && hdr_stamp > 0.0
-            && now_s.is_finite()
-            && now_s > hdr_stamp
-        {
-            (now_s - hdr_stamp).clamp(0.0, 0.35)
+        // Measure pipeline latency within the sensor clock domain (avoid subtracting sensor
+        // stamps from OS wall clock, which pins to 0.35 s in sim or after NTP steps).
+        let pipeline_age = if hdr_stamp.is_finite() && hdr_stamp > 0.0 {
+            if let Some(s_now) = sensor_now_s.filter(|v| v.is_finite() && *v > 0.0) {
+                (s_now - hdr_stamp).clamp(0.0, 0.35)
+            } else if now_s.is_finite() && now_s > hdr_stamp && (now_s - hdr_stamp) <= 1.0 {
+                (now_s - hdr_stamp).clamp(0.0, 0.35)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -2111,6 +2136,7 @@ struct CloudIngestJob {
     map_body: Option<RigidTransform>,
     map_odom: Option<RigidTransform>,
     now_s: f64,
+    sensor_now_s: Option<f64>,
     mono_s: f64,
     skip_negative_obstacles: bool,
 }
@@ -2280,12 +2306,13 @@ impl AsyncObstacleScene {
                 let mut skip_neg = false;
                 if let Some(job) = cloud_job {
                     skip_neg = job.skip_negative_obstacles;
-                    worker_scene.ingest_cloud_transformed(
+                    worker_scene.ingest_cloud_transformed_with_sensor_clock(
                         job.sensor_origin,
                         &job.cloud,
                         job.map_body.as_ref(),
                         job.map_odom.as_ref(),
                         job.now_s,
+                        job.sensor_now_s,
                         job.mono_s,
                     );
                 }
@@ -2521,6 +2548,7 @@ impl AsyncObstacleScene {
             map_body,
             map_odom,
             now_s,
+            None,
             mono_s,
             false,
         );
@@ -2534,6 +2562,7 @@ impl AsyncObstacleScene {
         map_body: Option<RigidTransform>,
         map_odom: Option<RigidTransform>,
         now_s: f64,
+        sensor_now_s: Option<f64>,
         mono_s: f64,
         skip_negative_obstacles: bool,
     ) {
@@ -2545,6 +2574,7 @@ impl AsyncObstacleScene {
             map_body,
             map_odom,
             now_s,
+            sensor_now_s,
             mono_s,
             skip_negative_obstacles,
         });

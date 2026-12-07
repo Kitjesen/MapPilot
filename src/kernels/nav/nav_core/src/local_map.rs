@@ -4188,9 +4188,9 @@ impl LocalObstacleMap {
             }
             let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
             let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
-            // Protect real thin vertical poles / table legs / doorway jambs with strong
-            // occupancy evidence and vertical support; isolated speckles and 1-hit wakes prune.
-            if self.log_odds[p] >= L_OCC_EXIT + 12
+            // Protect real thin vertical poles / table legs / doorway jambs with >=2-hit
+            // occupancy evidence (> L_HIT) and vertical support; 1-hit turn/drift smears prune.
+            if self.log_odds[p] > L_HIT
                 && ((lz > 0 && test_bit(&self.occupied_bits, p_z_dn))
                     || (lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up)))
             {
@@ -6416,6 +6416,21 @@ mod tests {
             !map.is_measured_at(1.525, -0.525, 0.525),
             "1-hit free-air dynamic wake must still prune"
         );
+
+        // A 1-hit vertical smear into unvisited space (log_odds == L_HIT) must also prune.
+        let mut smear_map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let mut smear_scan = Vec::new();
+        for iz in 0..4 {
+            push_pt(&mut smear_scan, 1.525, 0.025, 0.425 + iz as f64 * 0.05);
+        }
+        smear_map.update(origin, &smear_scan);
+        assert!(smear_map.is_measured_at(1.525, 0.025, 0.475));
+        for _ in 0..10 {
+            smear_map.update(origin, &sweep);
+        }
+        let smear_pruned = smear_map.prune_ray_adjacent_ghosts(10, 0.14, 4.5, origin);
+        assert!(smear_pruned >= 2, "1-hit unvisited vertical smear should prune, got {smear_pruned}");
+        assert!(!smear_map.is_measured_at(1.525, 0.025, 0.475));
     }
 
     // Ascending stairs ahead are suppressed from live obstacle columns while a >=0.25 m box stays.

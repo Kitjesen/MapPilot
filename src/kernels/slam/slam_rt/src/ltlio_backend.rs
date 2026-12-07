@@ -46,6 +46,9 @@ use crate::types::{
 
 const DEFAULT_MAP_BOUNDS_MARGIN_M: f64 = 2.0;
 const DEFAULT_MAX_LIDAR_BUFFER: usize = 64;
+const DEFAULT_MAX_SENSOR_TIME_JUMP_S: f64 = 5.0;
+const SUSTAINED_IMU_ROLLBACK_RESET: u32 = 10;
+const SUSTAINED_LIDAR_ROLLBACK_RESET: u32 = 3;
 
 #[derive(Clone, Debug)]
 struct BackendRuntimeParams {
@@ -53,6 +56,7 @@ struct BackendRuntimeParams {
     t_bi: [f64; 3],
     map_bounds_margin_m: f64,
     max_lidar_buffer: usize,
+    max_sensor_time_jump_s: f64,
 }
 
 impl Default for BackendRuntimeParams {
@@ -62,6 +66,7 @@ impl Default for BackendRuntimeParams {
             t_bi: [0.0; 3],
             map_bounds_margin_m: DEFAULT_MAP_BOUNDS_MARGIN_M,
             max_lidar_buffer: DEFAULT_MAX_LIDAR_BUFFER,
+            max_sensor_time_jump_s: DEFAULT_MAX_SENSOR_TIME_JUMP_S,
         }
     }
 }
@@ -131,6 +136,8 @@ pub struct LtlioBackend {
     pending_relocalized_link: bool,
     last_imu_stamp_s: f64,
     last_lidar_stamp_s: f64,
+    consecutive_imu_rollbacks: u32,
+    consecutive_lidar_rollbacks: u32,
     imu_samples_since_lidar: i32,
     latest_registered_body: Vec<ChunkPoint>,
     last_map_geometry_revision: u64,
@@ -143,6 +150,7 @@ pub struct LtlioBackend {
     frontend_anchored: bool,
     map_bounds_margin_m: f64,
     max_lidar_buffer: usize,
+    max_sensor_time_jump_s: f64,
     pending_lidar: VecDeque<LidarFrame>,
     outputs: SlamOutputs,
     async_relocalize: Option<AsyncRelocalizeJob>,
@@ -277,6 +285,16 @@ fn parse_profile_configs(
     if let Some(v) = yaml_i64(doc, "max_lidar_buffer") {
         rt.max_lidar_buffer = v.max(1) as usize;
     }
+    if let Some(v) = yaml_f64(doc, "max_imu_gap_s") {
+        if v > 0.0 && v.is_finite() {
+            fe.imu.max_imu_gap_s = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "max_sensor_time_jump_s") {
+        if v > 0.0 && v.is_finite() {
+            rt.max_sensor_time_jump_s = v;
+        }
+    }
     if let Some(v) = yaml_f64(doc, "acc_scale") {
         if v > 0.0 && v.is_finite() {
             fe.imu.acc_scale = v;
@@ -350,6 +368,21 @@ fn parse_profile_configs(
         if v > 0.0 {
             fe.det_range_m = v;
             fe.ikd_map.local_map_detect_range = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "cube_len") {
+        if v > 0.0 && v.is_finite() {
+            fe.ikd_map.local_map_cube_len = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "move_thresh") {
+        if v > 0.0 && v.is_finite() {
+            fe.ikd_map.local_map_move_threshold = v;
+        }
+    }
+    if let Some(v) = yaml_i64(doc, "max_map_points") {
+        if v > 0 {
+            fe.ikd_map.max_map_points = v as usize;
         }
     }
     if let Some(v) = yaml_i64(doc, "max_iteration").or_else(|| yaml_i64(doc, "ieskf_max_iter")) {
@@ -769,6 +802,8 @@ impl LtlioBackend {
             pending_relocalized_link: false,
             last_imu_stamp_s: f64::NEG_INFINITY,
             last_lidar_stamp_s: f64::NEG_INFINITY,
+            consecutive_imu_rollbacks: 0,
+            consecutive_lidar_rollbacks: 0,
             imu_samples_since_lidar: 0,
             latest_registered_body: Vec::new(),
             last_map_geometry_revision: 0,
@@ -781,6 +816,7 @@ impl LtlioBackend {
             frontend_anchored: false,
             map_bounds_margin_m: DEFAULT_MAP_BOUNDS_MARGIN_M,
             max_lidar_buffer: DEFAULT_MAX_LIDAR_BUFFER,
+            max_sensor_time_jump_s: DEFAULT_MAX_SENSOR_TIME_JUMP_S,
             pending_lidar: VecDeque::new(),
             outputs,
             async_relocalize: None,
@@ -1387,6 +1423,8 @@ impl LtlioBackend {
         self.frontend.reset();
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
+        self.consecutive_imu_rollbacks = 0;
+        self.consecutive_lidar_rollbacks = 0;
         self.imu_samples_since_lidar = 0;
         self.latest_registered_body.clear();
         self.pending_relocalized_link = false;
@@ -1420,6 +1458,17 @@ impl LtlioBackend {
         self.outputs.state = SlamState::Initializing;
         self.outputs.confidence = 0.0;
         self.outputs.reason = "frontend_runaway_reset".to_owned();
+    }
+
+    fn handle_sensor_time_jump(&mut self, detail: &str) {
+        eprintln!("ltlio_backend: sensor time discontinuity ({detail}); resetting frontend");
+        if self.mode == SlamMode::Localization || self.odometry_only {
+            self.reset_frontend_keeping_map();
+            self.outputs.reason = "sensor_time_jump_relocalization_required".to_owned();
+        } else {
+            let _ = self.reset();
+            self.outputs.reason = "sensor_time_jump_reset_mapping".to_owned();
+        }
     }
 
     fn process_ready_lidar(&mut self, frame: &LidarFrame) -> Status {
@@ -1652,6 +1701,7 @@ impl SlamBackend for LtlioBackend {
             self.t_bi = rt_params.t_bi;
             self.map_bounds_margin_m = rt_params.map_bounds_margin_m;
             self.max_lidar_buffer = rt_params.max_lidar_buffer;
+            self.max_sensor_time_jump_s = rt_params.max_sensor_time_jump_s;
         }
         self.recompute_extrinsics();
         self.frontend_anchor = Pose3d::default();
@@ -1806,15 +1856,41 @@ impl SlamBackend for LtlioBackend {
             self.outputs.dropped_imu_frames += 1;
             return Status::error("nonfinite_imu_timestamp");
         }
-        if self.last_imu_stamp_s.is_finite() && sample.stamp_s < self.last_imu_stamp_s {
-            self.outputs.imu_rollback_count += 1;
-            return Status::error("imu_timestamp_rollback");
+        if self.last_imu_stamp_s.is_finite() {
+            let dt = sample.stamp_s - self.last_imu_stamp_s;
+            if dt < 0.0 {
+                self.outputs.imu_rollback_count += 1;
+                self.consecutive_imu_rollbacks = self.consecutive_imu_rollbacks.saturating_add(1);
+                if -dt > self.max_sensor_time_jump_s
+                    || self.consecutive_imu_rollbacks >= SUSTAINED_IMU_ROLLBACK_RESET
+                {
+                    self.handle_sensor_time_jump("imu_backward_jump");
+                } else {
+                    return Status::error("imu_timestamp_rollback");
+                }
+            } else if dt > self.max_sensor_time_jump_s {
+                self.handle_sensor_time_jump("imu_forward_jump");
+            } else if self.frontend.is_imu_initialized()
+                && self.frontend.config().imu.max_imu_gap_s > 0.0
+                && dt > self.frontend.config().imu.max_imu_gap_s
+            {
+                self.handle_sensor_time_jump("imu_gap_exceeded");
+            }
+        }
+        self.consecutive_imu_rollbacks = 0;
+
+        let was_initialized = self.frontend.is_imu_initialized();
+        let fed_state = self.frontend.feed_imu(sample);
+        if was_initialized && fed_state.is_none() {
+            // Do not advance last_imu_stamp_s when the frontend rejected this IMU sample.
+            self.outputs.dropped_imu_frames += 1;
+            return Status::error("imu_sample_rejected");
         }
         self.last_imu_stamp_s = sample.stamp_s;
         self.outputs.last_imu_s = sample.stamp_s;
         self.imu_samples_since_lidar += 1;
 
-        if let Some(state) = self.frontend.feed_imu(sample) {
+        if let Some(state) = fed_state {
             self.anchor_frontend_output();
             let pose = self.body_pose_from_imu_state(&state);
             let twist = state_to_body_twist(
@@ -1860,21 +1936,33 @@ impl SlamBackend for LtlioBackend {
             self.outputs.dropped_lidar_frames += 1;
             return Status::error("nonfinite_lidar_timestamp");
         }
-        if self.last_lidar_stamp_s.is_finite() && frame.stamp_s < self.last_lidar_stamp_s {
-            self.outputs.lidar_rollback_count += 1;
-            return Status::error("lidar_timestamp_rollback");
+        if self.last_lidar_stamp_s.is_finite() {
+            let dt = frame.stamp_s - self.last_lidar_stamp_s;
+            if dt < 0.0 {
+                self.outputs.lidar_rollback_count += 1;
+                self.consecutive_lidar_rollbacks =
+                    self.consecutive_lidar_rollbacks.saturating_add(1);
+                if -dt > self.max_sensor_time_jump_s
+                    || self.consecutive_lidar_rollbacks >= SUSTAINED_LIDAR_ROLLBACK_RESET
+                {
+                    self.handle_sensor_time_jump("lidar_backward_jump");
+                } else {
+                    return Status::error("lidar_timestamp_rollback");
+                }
+            } else if dt > self.max_sensor_time_jump_s {
+                self.handle_sensor_time_jump("lidar_forward_jump");
+            } else if dt > 3.0
+                && self.frontend.is_imu_initialized()
+                && (self.mode == SlamMode::Localization || self.odometry_only)
+            {
+                eprintln!(
+                    "ltlio_backend: LiDAR gap {:.2}s exceeded 3.0s; resetting frontend",
+                    dt
+                );
+                self.reset_frontend_keeping_map();
+            }
         }
-        if self.last_lidar_stamp_s.is_finite()
-            && frame.stamp_s - self.last_lidar_stamp_s > 3.0
-            && self.frontend.is_imu_initialized()
-            && (self.mode == SlamMode::Localization || self.odometry_only)
-        {
-            eprintln!(
-                "ltlio_backend: LiDAR gap {:.2}s exceeded 3.0s; resetting frontend",
-                frame.stamp_s - self.last_lidar_stamp_s
-            );
-            self.reset_frontend_keeping_map();
-        }
+        self.consecutive_lidar_rollbacks = 0;
         self.last_lidar_stamp_s = frame.stamp_s;
 
         if !self.frontend.is_imu_initialized() {
@@ -2428,6 +2516,8 @@ impl SlamBackend for LtlioBackend {
         self.online_loop.reset();
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
+        self.consecutive_imu_rollbacks = 0;
+        self.consecutive_lidar_rollbacks = 0;
         self.imu_samples_since_lidar = 0;
         self.latest_registered_body.clear();
         self.pending_relocalized_link = false;
@@ -2794,5 +2884,60 @@ mod tests {
         assert_eq!(bbs.timeout_ms, 15_000);
         assert_eq!(bbs.num_threads, 4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // IMU gap / backward clock jump triggers recovery reset; mid-turn init is rejected.
+    #[test]
+    fn imu_gap_jump_recovery_and_turn_init_guard() {
+        let mut backend = LtlioBackend::new();
+        let mut fe = LtlioFrontendConfig::default();
+        fe.imu.imu_init_samples = 5;
+        fe.imu.static_acc_thresh = 0.3;
+        fe.imu.static_gyro_thresh = 0.02;
+        fe.imu.max_imu_gap_s = 0.25;
+        backend.configure_frontend(fe);
+        assert!(backend.configure(&SlamConfig::default()).ok);
+
+        let mk_imu = |stamp_s: f64, gz: f64| ImuSample {
+            stamp_s,
+            ax: 0.0,
+            ay: 0.0,
+            az: 9.81,
+            gx: 0.0,
+            gy: 0.0,
+            gz,
+            ..ImuSample::default()
+        };
+
+        // Constant turning (0.5 rad/s) must NOT pass static IMU initialization.
+        for i in 0..8 {
+            let _ = backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01, 0.5));
+        }
+        assert!(!backend.frontend().is_imu_initialized());
+
+        // Stationary samples flush any leftover turning samples and initialize cleanly.
+        for i in 0..10 {
+            assert!(backend.feed_imu(&mk_imu(2.0 + i as f64 * 0.01, 0.005)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+
+        // Forward IMU gap > 0.25 s triggers clean reset instead of ESKF blowup.
+        let _ = backend.feed_imu(&mk_imu(2.60, 0.0));
+        assert!(!backend.frontend().is_imu_initialized());
+        assert_eq!(backend.outputs().reason, "sensor_time_jump_reset_mapping");
+
+        // Re-initialize at t = 2.6..2.65, then backward jump > 5 s recovers instead of wedging.
+        for i in 1..=6 {
+            assert!(backend.feed_imu(&mk_imu(2.60 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+        for i in 0..6 {
+            assert!(backend.feed_imu(&mk_imu(100.0 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+        for i in 0..6 {
+            assert!(backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
     }
 }

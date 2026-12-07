@@ -1939,9 +1939,23 @@ pub fn mls_pose(pos: [f64; 3], yaw: f64) -> LtMlsPose {
 /// Return true when a `map -> odom` transform update represents a relocalization
 /// or rebase jump discontinuity large enough to invalidate cached local voxels/buffers.
 pub fn is_tf_jump(prev: &RigidTransform, next: &RigidTransform) -> bool {
-    let dx = next.tx - prev.tx;
-    let dy = next.ty - prev.ty;
-    let dz = next.tz - prev.tz;
+    is_tf_jump_at_body(prev, next, None)
+}
+
+/// Same jump check evaluated at the robot body pose (`odom -> body`) when known,
+/// eliminating false lever-arm triggers (`R * d_yaw`) far from the `odom` origin.
+pub fn is_tf_jump_at_body(
+    prev: &RigidTransform,
+    next: &RigidTransform,
+    odom_body: Option<&RigidTransform>,
+) -> bool {
+    let (dx, dy, dz) = if let Some(ob) = odom_body {
+        let p0 = prev.compose(ob);
+        let p1 = next.compose(ob);
+        (p1.tx - p0.tx, p1.ty - p0.ty, p1.tz - p0.tz)
+    } else {
+        (next.tx - prev.tx, next.ty - prev.ty, next.tz - prev.tz)
+    };
     let trans = (dx * dx + dy * dy + dz * dz).sqrt();
     let dot = (prev.qx * next.qx + prev.qy * next.qy + prev.qz * next.qz + prev.qw * next.qw)
         .abs()

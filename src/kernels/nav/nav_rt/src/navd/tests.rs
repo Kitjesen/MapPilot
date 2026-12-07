@@ -407,6 +407,26 @@ fn tf_jump_threshold_sub10m() {
     assert!(!is_tf_jump(&a, &small));
     assert!(is_tf_jump(&a, &jump_t));
     assert!(is_tf_jump(&a, &jump_r));
+
+    // At x = 30 m in odom, a 1 deg yaw update shifts map->odom origin by ~0.52 m,
+    // yet physical body displacement is ~0 m -> must not false-trigger a TF jump.
+    let dyaw = 1.0_f64.to_radians();
+    let half_d = 0.5 * dyaw;
+    let body_far = RigidTransform { tx: 30.0, ..a };
+    let corr = RigidTransform {
+        tx: 30.0 * (1.0 - dyaw.cos()),
+        ty: -30.0 * dyaw.sin(),
+        qz: half_d.sin(),
+        qw: half_d.cos(),
+        ..a
+    };
+    assert!(is_tf_jump(&a, &corr));
+    assert!(!is_tf_jump_at_body(&a, &corr, Some(&body_far)));
+    let real_body_jump = RigidTransform {
+        tx: corr.tx + 0.4,
+        ..corr
+    };
+    assert!(is_tf_jump_at_body(&a, &real_body_jump, Some(&body_far)));
 }
 
 #[test]

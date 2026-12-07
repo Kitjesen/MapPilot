@@ -422,25 +422,52 @@ pub fn undistort_scan_points(
         return Ok(());
     }
 
-    let mut pt_idx = 0usize;
     let n_pts = points.len();
-    for pair in imu_poses.windows(2) {
-        let kin = IntervalKinematics::from_pair(&r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1])?;
-        while pt_idx < n_pts {
-            let pt = &mut points[pt_idx];
-            let point_time = (pt.curvature as f64) * 1.0e-3;
-            if point_time > kin.tail_offset_limit {
+    let monotonic = points
+        .windows(2)
+        .all(|w| w[1].curvature >= w[0].curvature);
+    if monotonic {
+        let mut pt_idx = 0usize;
+        let last_pair_idx = imu_poses.len() - 2;
+        for (pair_idx, pair) in imu_poses.windows(2).enumerate() {
+            let kin =
+                IntervalKinematics::from_pair(&r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1])?;
+            while pt_idx < n_pts {
+                let pt = &mut points[pt_idx];
+                let point_time = (pt.curvature as f64) * 1.0e-3;
+                if pair_idx < last_pair_idx && point_time > kin.tail_offset_limit {
+                    break;
+                }
+                let p_le = kin.deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
+                pt.x = p_le[0];
+                pt.y = p_le[1];
+                pt.z = p_le[2];
+                pt_idx += 1;
+            }
+            if pt_idx == n_pts {
                 break;
             }
-            let p_le = kin.deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
-            pt.x = p_le[0];
-            pt.y = p_le[1];
-            pt.z = p_le[2];
-            pt_idx += 1;
         }
-        if pt_idx == n_pts {
-            break;
-        }
+        return Ok(());
+    }
+
+    // Out-of-order point offsets (e.g. reordered UDP packets): binary-search matching IMU interval.
+    let mut intervals = Vec::with_capacity(imu_poses.len() - 1);
+    for pair in imu_poses.windows(2) {
+        intervals.push(IntervalKinematics::from_pair(
+            &r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1],
+        )?);
+    }
+    let last_idx = intervals.len() - 1;
+    for pt in points.iter_mut() {
+        let point_time = (pt.curvature as f64) * 1.0e-3;
+        let idx = intervals
+            .partition_point(|kin| point_time > kin.tail_offset_limit)
+            .min(last_idx);
+        let p_le = intervals[idx].deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
+        pt.x = p_le[0];
+        pt.y = p_le[1];
+        pt.z = p_le[2];
     }
     Ok(())
 }

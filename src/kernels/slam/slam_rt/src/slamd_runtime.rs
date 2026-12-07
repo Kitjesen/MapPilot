@@ -2398,6 +2398,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut last_map_cloud_stamp_s = -1.0_f64;
     let mut last_odometry_stamp_s = -1.0_f64;
     let mut last_state_estimation_stamp_s = -1.0_f64;
+    let mut last_tf_stamp_s = -1.0_f64;
+    let mut last_tf_epoch = 0_u64;
+    let mut last_tf_jump_seq = 0_u64;
+    let mut last_tf_pose: Option<Pose3d> = None;
     let mut last_map_observation_epoch = 0_u64;
     let mut last_map_observation_sequence = 0_u64;
     let mut observation_reference_path = String::new();
@@ -3365,7 +3369,20 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         let health = projected_health(&out, &tracking_status);
 
         if let Some(tf) = out.map_odom_tf.as_ref() {
-            bus.write_tf(&to_dds_tf_message(tf, out.stamp_s));
+            // Avoid spamming frozen /tf timestamps when both IMU and LiDAR stop streaming.
+            let tf_changed = (out.stamp_s - last_tf_stamp_s).abs() > 1.0e-6
+                || out.source_epoch != last_tf_epoch
+                || out.map_frame_jump_sequence != last_tf_jump_seq
+                || last_tf_pose != Some(tf.pose);
+            if tf_changed {
+                last_tf_stamp_s = out.stamp_s;
+                last_tf_epoch = out.source_epoch;
+                last_tf_jump_seq = out.map_frame_jump_sequence;
+                last_tf_pose = Some(tf.pose);
+                bus.write_tf(&to_dds_tf_message(tf, out.stamp_s));
+            }
+        } else {
+            last_tf_pose = None;
         }
         if let Some(odom_pose) = out.odometry_odom_body.as_ref() {
             if (out.stamp_s - last_odometry_stamp_s).abs() > 1.0e-6 {
