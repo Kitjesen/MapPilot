@@ -27,6 +27,21 @@ use crate::zenoh_bridge::{check_recording_catalog_active, resolve_recording_root
 pub const DEFAULT_PORT: u16 = 5050;
 pub const DEFAULT_TELEOP_DEADMAN_MS: u64 = 500;
 pub const DEFAULT_FRESHNESS_SECS: u64 = 3;
+pub const DEFAULT_TELEOP_MAX_LINEAR_MPS: f64 = 0.5;
+pub const DEFAULT_TELEOP_MAX_YAW_RPS: f64 = 1.0;
+
+fn env_positive_f64(keys: &[&str], default: f64, min: f64, max: f64) -> f64 {
+    for key in keys {
+        if let Ok(raw) = std::env::var(key) {
+            if let Ok(val) = raw.trim().parse::<f64>() {
+                if val.is_finite() && val > 0.0 {
+                    return val.clamp(min, max);
+                }
+            }
+        }
+    }
+    default
+}
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -46,6 +61,9 @@ pub struct GatewayConfig {
     pub api_key: Option<String>,
     pub camera_shm_name: String,
     pub teleop_deadman_ms: u64,
+    pub teleop_max_linear_mps: f64,
+    pub teleop_max_lateral_mps: f64,
+    pub teleop_max_yaw_rps: f64,
     pub profile: String,
     pub robot_name: String,
 }
@@ -123,6 +141,24 @@ impl Default for GatewayConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/lingtu_camera_color".to_owned());
+        let teleop_max_linear_mps = env_positive_f64(
+            &["LINGTU_TELEOP_MAX_SPEED_MPS", "LINGTU_TELEOP_MAX_LINEAR_MPS"],
+            DEFAULT_TELEOP_MAX_LINEAR_MPS,
+            0.05,
+            5.0,
+        );
+        let teleop_max_lateral_mps = env_positive_f64(
+            &["LINGTU_TELEOP_MAX_LATERAL_MPS"],
+            teleop_max_linear_mps,
+            0.05,
+            5.0,
+        );
+        let teleop_max_yaw_rps = env_positive_f64(
+            &["LINGTU_TELEOP_MAX_YAW_RATE", "LINGTU_TELEOP_MAX_YAW_RPS"],
+            DEFAULT_TELEOP_MAX_YAW_RPS,
+            0.05,
+            5.0,
+        );
 
         Self {
             host: "0.0.0.0".to_owned(),
@@ -141,6 +177,9 @@ impl Default for GatewayConfig {
             api_key: AuthConfig::from_env().api_key,
             camera_shm_name,
             teleop_deadman_ms: DEFAULT_TELEOP_DEADMAN_MS,
+            teleop_max_linear_mps,
+            teleop_max_lateral_mps,
+            teleop_max_yaw_rps,
             profile,
             robot_name,
         }
@@ -245,6 +284,16 @@ pub trait RuntimeBackend: Send + Sync {
     }
 
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String>;
+
+    fn set_task_speed_limit(
+        &self,
+        task_id: &str,
+        max_speed_mps: f64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let _ = task_id;
+        self.set_speed_limit(max_speed_mps, reason)
+    }
 
     fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String>;
 
@@ -1043,17 +1092,73 @@ impl GatewayState {
             return;
         }
         let state_name = Self::nav_lifecycle_name(lifecycle_state);
+        self.update_nav_task_record(task_id, request_id, state_name, reason);
+    }
+
+    pub fn nav_goal_state_name(code: i32) -> &'static str {
+        match code {
+            enums::NavigationGoalState::PLANNING => "PLANNING",
+            enums::NavigationGoalState::PATH_ACTIVE => "EXECUTING",
+            enums::NavigationGoalState::PAUSED => "PAUSED",
+            enums::NavigationGoalState::REACHED => "SUCCESS",
+            enums::NavigationGoalState::FAILED => "FAILED",
+            enums::NavigationGoalState::CANCELLED => "CANCELLED",
+            _ => "UNKNOWN",
+        }
+    }
+
+    pub fn sync_nav_task_from_goal_status(
+        &self,
+        task_id: &str,
+        request_id: &str,
+        goal_state: i32,
+        reason: &str,
+    ) {
+        if task_id.is_empty() && request_id.is_empty() {
+            return;
+        }
+        let state_name = Self::nav_goal_state_name(goal_state);
+        if state_name == "UNKNOWN" {
+            return;
+        }
+        self.update_nav_task_record(task_id, request_id, state_name, reason);
+    }
+
+    fn update_nav_task_record(
+        &self,
+        task_id: &str,
+        request_id: &str,
+        state_name: &str,
+        reason: &str,
+    ) {
         let now = unix_now_s();
         let mut tasks = self.nav_tasks.write();
         if let Some(rec) = tasks.iter_mut().rev().find(|t| {
-            (!task_id.is_empty() && t.task_id == task_id)
-                || (!request_id.is_empty() && t.request_id == request_id)
+            (!request_id.is_empty() && t.request_id == request_id)
+                || (!task_id.is_empty() && t.task_id == task_id)
         }) {
             rec.state = state_name.to_owned();
             rec.updated_at = now;
             if !reason.is_empty() {
                 rec.reason = reason.to_owned();
             }
+            return;
+        }
+        if !request_id.is_empty() || !task_id.is_empty() {
+            if tasks.len() >= 100 {
+                tasks.remove(0);
+            }
+            tasks.push(NavTaskRecord {
+                task_id: task_id.to_owned(),
+                request_id: request_id.to_owned(),
+                state: state_name.to_owned(),
+                goal: [0.0; 4],
+                acceptance_radius_m: 0.0,
+                max_speed_mps: 0.0,
+                created_at: now,
+                updated_at: now,
+                reason: reason.to_owned(),
+            });
         }
     }
 
@@ -1291,31 +1396,90 @@ impl GatewayState {
 
     pub fn navigation_status_json_locked(&self, tel: &LiveTelemetry, now_s: f64) -> Value {
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let nav_fresh = tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness);
+        let safety_fresh = tel.safety.updated_at.is_some_and(|t| t.elapsed() <= freshness);
         let nav_state_str = Self::nav_lifecycle_name(tel.nav.lifecycle_state);
         let control_mode = Self::control_mode_name(tel.nav.control_mode);
-        let raw_auth = tel.nav.authority.trim();
-        let authority_upper = if !raw_auth.is_empty() {
-            raw_auth.to_ascii_uppercase()
-        } else if tel.teleop.deadman_active || tel.teleop.active_sessions > 0 {
-            "OPERATOR".to_owned()
-        } else if tel.nav.control_mode == enums::NavigationControlMode::AUTONOMY {
-            "AUTONOMY".to_owned()
+
+        // Project native authority labels into the canonical public enum
+        // (matching `src/gateway/navigation/projection.py`).
+        let raw_auth_lower = if nav_fresh {
+            tel.nav.authority.trim().to_ascii_lowercase()
         } else {
-            "OPERATOR".to_owned()
+            String::new()
         };
-        let resume_required = !tel.nav.hold_reason.is_empty();
-        let motion_permission = if tel.safety.estop_latched {
-            "ESTOPPED"
-        } else if resume_required {
-            "HOLD"
+        let authority_upper = match raw_auth_lower.as_str() {
+            "autonomy" | "recovery" | "path_follower" => "AUTONOMY",
+            "teleop" | "teleop_avoid" | "manual_hold" | "operator" | "operator_takeover" => {
+                "OPERATOR"
+            }
+            "none" | "estop" => "NONE",
+            "" if tel.safety.estop_latched => "NONE",
+            "" if tel.teleop.deadman_active => "OPERATOR",
+            "" if nav_fresh && tel.nav.control_mode == enums::NavigationControlMode::AUTONOMY => {
+                "AUTONOMY"
+            }
+            "" if nav_fresh => "OPERATOR",
+            _ => "UNKNOWN",
+        };
+
+        let operator_takeover_latched = raw_auth_lower == "operator_takeover"
+            || tel.nav.hold_reason == "operator_takeover";
+        let resume_required = !tel.nav.hold_reason.is_empty() || operator_takeover_latched;
+        let control_reason = if tel.safety.estop_latched || raw_auth_lower == "estop" {
+            "estop_latched".to_owned()
+        } else if operator_takeover_latched {
+            "operator_takeover".to_owned()
+        } else if !tel.nav.hold_reason.is_empty() {
+            tel.nav.hold_reason.clone()
         } else {
-            "ALLOWED"
+            match authority_upper {
+                "AUTONOMY" => "autonomy_active".to_owned(),
+                "OPERATOR" => "operator_control_active".to_owned(),
+                "NONE" => "no_control_authority".to_owned(),
+                _ => "control_state_unknown".to_owned(),
+            }
         };
-        let goal_admission_state = if tel.safety.estop_latched || resume_required {
-            "BLOCKED"
-        } else {
-            "ACCEPTING"
-        };
+
+        // Public motion permission enum: ESTOPPED | HELD | CLEAR | UNKNOWN.
+        let (motion_permission, motion_reason): (&'static str, String) =
+            if tel.safety.estop_latched || raw_auth_lower == "estop" {
+                ("ESTOPPED", "estop_latched".to_owned())
+            } else if !tel.nav.hold_reason.is_empty() {
+                ("HELD", tel.nav.hold_reason.clone())
+            } else if operator_takeover_latched {
+                ("HELD", "operator_takeover".to_owned())
+            } else if safety_fresh && tel.safety.critical_fault {
+                ("HELD", "driver_critical_fault".to_owned())
+            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+                ("HELD", "driver_not_ready".to_owned())
+            } else if !nav_fresh {
+                ("UNKNOWN", "navigation_state_unavailable".to_owned())
+            } else {
+                ("CLEAR", "motion_clear".to_owned())
+            };
+
+        // Public goal admission requires fresh native readiness in AUTONOMY mode.
+        let (goal_admission_state, goal_admission_reason): (&'static str, String) =
+            if tel.safety.estop_latched || raw_auth_lower == "estop" {
+                ("BLOCKED", "estop_latched".to_owned())
+            } else if !nav_fresh {
+                ("UNKNOWN", "navigation_state_unavailable".to_owned())
+            } else if !tel.nav.hold_reason.is_empty() {
+                ("BLOCKED", tel.nav.hold_reason.clone())
+            } else if operator_takeover_latched {
+                ("BLOCKED", "operator_takeover".to_owned())
+            } else if tel.nav.control_mode != enums::NavigationControlMode::AUTONOMY {
+                ("BLOCKED", format!("control_mode_{control_mode}"))
+            } else if safety_fresh && tel.safety.critical_fault {
+                ("BLOCKED", "driver_critical_fault".to_owned())
+            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+                ("BLOCKED", "driver_not_ready".to_owned())
+            } else {
+                ("ACCEPTING", String::new())
+            };
+
+        let task_state_str = if nav_fresh { nav_state_str } else { "UNKNOWN" };
         let goal_val = tel
             .nav
             .goal
@@ -1341,9 +1505,9 @@ impl GatewayState {
             "global_path_len": tel.nav.global_path.len(),
             "local_path_len": tel.nav.local_path.len(),
             "estop": tel.safety.estop_latched,
-            "fresh": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness),
+            "fresh": nav_fresh,
             "task": {
-                "state": nav_state_str,
+                "state": task_state_str,
                 "task_id": tel.nav.active_task_id,
                 "request_id": tel.nav.active_request_id,
                 "progress": tel.nav.progress,
@@ -1352,18 +1516,19 @@ impl GatewayState {
             "control": {
                 "authority": authority_upper,
                 "resume_required": resume_required,
-                "reason": tel.nav.hold_reason,
+                "reason": control_reason,
                 "mode": control_mode,
                 "teleop_local_planner": tel.nav.teleop_local_planner,
             },
             "motion": {
                 "permission": motion_permission,
+                "reason": motion_reason,
                 "zero_output": tel.safety.zero_output,
                 "motors_enabled": tel.safety.motors_enabled,
             },
             "goal_admission": {
                 "state": goal_admission_state,
-                "reason": tel.nav.hold_reason,
+                "reason": goal_admission_reason,
             },
         })
     }

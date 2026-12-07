@@ -110,6 +110,9 @@ async fn spawn_server(
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
         teleop_deadman_ms: 150,
+        teleop_max_linear_mps: 0.5,
+        teleop_max_lateral_mps: 0.5,
+        teleop_max_yaw_rps: 1.0,
         profile: "standard".to_owned(),
         robot_name: "testbot".to_owned(),
     };
@@ -728,6 +731,26 @@ async fn sse_delivers_initial_snapshot_and_live_events() {
     assert!(read_live.is_ok(), "timed out waiting for live SSE event: {live_block}");
     assert!(!live_block.contains("event:"));
     assert!(live_block.contains("\"type\":\"custom_ping\""));
+
+    // Ongoing telemetry broadcast ("state") must be delivered as "type":"snapshot".
+    srv.state.telemetry.write().odom.x = 7.25;
+    srv.state.emit_event("state", srv.state.snapshot_json());
+    let mut second_snap = String::new();
+    let read_second = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            second_snap.push_str(&line);
+            if second_snap.contains("7.25") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(read_second.is_ok(), "timed out waiting for second SSE snapshot: {second_snap}");
+    assert!(second_snap.contains("\"type\":\"snapshot\""));
+    assert!(!second_snap.contains("\"type\":\"state\""));
 }
 
 #[tokio::test]
@@ -2755,6 +2778,14 @@ impl RuntimeBackend for ConfigurableTestBackend {
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
         self.inner.set_speed_limit(max_speed_mps, reason)
     }
+    fn set_task_speed_limit(
+        &self,
+        task_id: &str,
+        max_speed_mps: f64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.set_task_speed_limit(task_id, max_speed_mps, reason)
+    }
     fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
         self.inner.switch_profile(profile, reason)
     }
@@ -2855,6 +2886,9 @@ async fn spawn_custom_server(
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
         teleop_deadman_ms: 150,
+        teleop_max_linear_mps: 0.5,
+        teleop_max_lateral_mps: 0.5,
+        teleop_max_yaw_rps: 1.0,
         profile: "standard".to_owned(),
         robot_name: "testbot".to_owned(),
     };
@@ -3141,13 +3175,42 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
         let rec_dir = ws.root.join("recordings").join("rec_01");
         fs::create_dir_all(rec_dir.join("camera")).unwrap();
         fs::write(rec_dir.join("camera/clip.mkv"), b"MKV").unwrap();
+        {
+            use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
+            use lingtu_recording_core_rs::recording_core::RecordedMessage;
+            let mut writer = McapSessionWriter::open(
+                rec_dir.join("dds/sensors.mcap"),
+                "module lingtu {};".to_owned(),
+                vec![ChannelDefinition {
+                    canonical_topic: "/slam/odometry".to_owned(),
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    idl_type: "lingtu::Odometry".to_owned(),
+                    qos_profile: "Reliable".to_owned(),
+                }],
+                64 * 1024,
+            )
+            .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 1_000_000_000,
+                    publish_time_ns: 1_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 1, 2, 3, 4],
+                })
+                .unwrap();
+            writer.commit().unwrap();
+        }
         fs::write(
             rec_dir.join("session.json"),
             serde_json::to_vec(&json!({
                 "version": 1,
                 "session_id": "rec_01",
                 "state": "completed",
-                "children": [{"name": "cam", "artifacts": ["camera/clip.mkv"]}]
+                "children": [
+                    {"name": "cam", "artifacts": ["camera/clip.mkv"]},
+                    {"name": "dds", "artifacts": ["dds/sensors.mcap"], "selected_topics": ["/slam/odometry"]}
+                ]
             }))
             .unwrap(),
         )
@@ -3155,7 +3218,26 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
         let ev_dir = ws.root.join("inspection").join("evidence").join("requests").join("ev_9");
         fs::create_dir_all(&ev_dir).unwrap();
         fs::write(ev_dir.join("frame.jpg"), b"\xff\xd8\xff\xd9").unwrap();
-        fs::write(ev_dir.join("manifest.json"), b"{}").unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "lingtu.inspection.evidence.v1",
+                "evidence_id": "ev_9",
+                "request": {"request_id": "ev_9", "action": "capture:overview"},
+                "analysis": {"support": "none", "verdict": "inconclusive"},
+                "persistence": {
+                    "persisted": true,
+                    "artifacts": [{
+                        "kind": "rgb",
+                        "path": "frame.jpg",
+                        "media_type": "image/jpeg",
+                        "bytes": 4
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     })
     .await;
 
@@ -3454,4 +3536,1039 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
     let next_layout = parse_and_validate_frame(&next_scan).unwrap();
     assert_eq!(next_layout.header.epoch, reset_layout.header.epoch);
     assert!(next_layout.header.sequence > reset_layout.header.sequence);
+}
+
+// Verify Step 2 Codex findings: teleop input window expiry, configured limits clamp,
+// task-bound speed limits, terminal NavigationGoalStatus updates, navigation status
+// projection (authority/motion/goal_admission), activation timeout fallback, and
+// load_map rollback preserving prior active maps.
+#[tokio::test]
+async fn step2_control_safety_nav_contracts() {
+    use lingtu_gateway::zenoh_bridge::{apply_nav_goal_status, apply_nav_state_to_telemetry};
+    use lingtu_zenoh_bus::generated::{enums, messages as msg};
+
+    let srv = spawn_server("step2_contracts", |cfg, ws| {
+        cfg.teleop_deadman_ms = 80;
+        cfg.teleop_max_linear_mps = 0.6;
+        cfg.teleop_max_lateral_mps = 0.4;
+        cfg.teleop_max_yaw_rps = 0.9;
+        for name in ["map_a", "map_b"] {
+            let dir = ws.maps_dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("map.pcd"), b"PCD").unwrap();
+        }
+    })
+    .await;
+
+    // 1. Bootstrap publishes configured limits with yaw_rad_s (not hardcoded 1.2 / angular_rps).
+    let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let limits = &boot["control"]["teleop"]["limits"];
+    assert_eq!(limits["linear_mps"], 0.6);
+    assert_eq!(limits["lateral_mps"], 0.4);
+    assert_eq!(limits["yaw_rad_s"], 0.9);
+    assert!(limits.get("angular_rps").is_none());
+
+    // 2. Navigation status projection before fresh navd sample reports UNKNOWN.
+    let (st, st_init) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_init["navigation"]["goal_admission"]["state"], "UNKNOWN");
+    assert_eq!(st_init["navigation"]["motion"]["permission"], "UNKNOWN");
+    assert_eq!(st_init["navigation"]["control"]["authority"], "UNKNOWN");
+
+    // 3. Fresh teleop navd state blocks goals; autonomy clears motion and accepts goals;
+    // operator_takeover maps to OPERATOR authority and HELD motion permission.
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::TELEOP;
+        nav.authority = "teleop".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_teleop) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_teleop["navigation"]["goal_admission"]["state"], "BLOCKED");
+    assert_eq!(st_teleop["navigation"]["motion"]["permission"], "CLEAR");
+    assert_eq!(st_teleop["navigation"]["control"]["authority"], "OPERATOR");
+
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+        nav.authority = "autonomy".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_auto) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_auto["navigation"]["goal_admission"]["state"], "ACCEPTING");
+    assert_eq!(st_auto["navigation"]["motion"]["permission"], "CLEAR");
+    assert_eq!(st_auto["navigation"]["control"]["authority"], "AUTONOMY");
+
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+        nav.authority = "operator_takeover".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_takeover) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_takeover["navigation"]["control"]["authority"], "OPERATOR");
+    assert_eq!(st_takeover["navigation"]["control"]["resume_required"], true);
+    assert_eq!(st_takeover["navigation"]["motion"]["permission"], "HELD");
+    assert_eq!(st_takeover["navigation"]["goal_admission"]["state"], "BLOCKED");
+
+    // 4. Teleop ingress clamps to configured platform limits and expires delayed input_window tokens.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/ws/teleop?client_id=t1", "").await;
+    let _ = ws_r.read_message().await.unwrap();
+    ws_w.write_all(&encode_frame(
+        OP_TEXT,
+        br#"{"type":"input_request","request_id":"req-clamp"}"#,
+        true,
+        Some([1, 2, 3, 4]),
+    ))
+    .await
+    .unwrap();
+    let WsMessage::Text(ack1) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let tok1 = serde_json::from_str::<Value>(&ack1).unwrap()["input_window"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let vel_hi = json!({
+        "type": "velocity", "request_id": "req-hi", "input_window": tok1,
+        "deadman": true, "vx_mps": 2.5, "vy_mps": -2.0, "yaw_rps": 3.0
+    })
+    .to_string();
+    ws_w.write_all(&encode_frame(OP_TEXT, vel_hi.as_bytes(), true, Some([2, 3, 4, 5])))
+        .await
+        .unwrap();
+    let WsMessage::Text(v_ack) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ingress_ack");
+    };
+    let v_val: Value = serde_json::from_str(&v_ack).unwrap();
+    assert_eq!(v_val["vx"], 0.6);
+    assert_eq!(v_val["vy"], -0.4);
+    assert_eq!(v_val["wz"], 0.9);
+
+    ws_w.write_all(&encode_frame(
+        OP_TEXT,
+        br#"{"type":"input_request","request_id":"req-exp"}"#,
+        true,
+        Some([3, 4, 5, 6]),
+    ))
+    .await
+    .unwrap();
+    let WsMessage::Text(ack2) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let tok2 = serde_json::from_str::<Value>(&ack2).unwrap()["input_window"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let vel_late = json!({
+        "type": "velocity", "request_id": "req-late", "input_window": tok2,
+        "deadman": true, "vx_mps": 0.2, "vy_mps": 0.0, "yaw_rps": 0.0
+    })
+    .to_string();
+    ws_w.write_all(&encode_frame(OP_TEXT, vel_late.as_bytes(), true, Some([4, 5, 6, 7])))
+        .await
+        .unwrap();
+    let rej_v: Value = loop {
+        let WsMessage::Text(msg_s) = ws_r.read_message().await.unwrap().unwrap() else {
+            panic!("expected control_rejected");
+        };
+        let v: Value = serde_json::from_str(&msg_s).unwrap();
+        if v["type"] == "deadman_timeout" {
+            continue;
+        }
+        break v;
+    };
+    assert_eq!(rej_v["type"], "control_rejected");
+    assert_eq!(rej_v["error"], "input_expired");
+
+    // 5. Task speed limit rejects mismatched/nonexistent task IDs; NavigationGoalStatus REACHED transitions goal history.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/ghost-task/speed-limit",
+        &[],
+        Some(json!({"max_speed_mps": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, goal_v) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0, "task_id": "task-fin-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let req_id = goal_v["request_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/wrong-task/speed-limit",
+        &[],
+        Some(json!({"max_speed_mps": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    apply_nav_goal_status(
+        &srv.state,
+        &msg::NavigationGoalStatus {
+            task_id: "task-fin-1".to_owned(),
+            request_id: req_id.clone(),
+            state: enums::NavigationGoalState::REACHED,
+            reason: "goal_reached".to_owned(),
+            ..Default::default()
+        },
+    );
+    let (st, g_after) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/navigation/goals/{req_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_after["state"], "SUCCESS");
+
+    // 6. load_map relocalization failure restores previous active map (not Clear),
+    // and reloading the already-active map never clears it on SLAM failure.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_a", "relocalize": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    srv.mock.set_fail_slam_action(Some("start-localization".to_owned()));
+    let before_ops = srv.mock.recorded_map_activations().len();
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_b", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let ops = srv.mock.recorded_map_activations();
+    assert_eq!(ops.last(), Some(&(lingtu_gateway::state::MapActivationOp::Restore, "map_a".to_owned())));
+    assert!(ops.len() >= before_ops + 2);
+
+    let before_reload = srv.mock.recorded_map_activations().len();
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_a", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let ops_reload = srv.mock.recorded_map_activations();
+    assert_eq!(ops_reload.len(), before_reload + 1, "reloading already-active map must not rollback/clear it");
+}
+
+// Verify Step 3 Codex findings: live mapd wire actions for no_go, stairs, surface,
+// build_occupancy, voxel edits; PCD identity headers + preview LOD; spatial chunks
+// binary + 404 fallback; minimap PNG/JSON/PGM/epoch; saved-points XYZ rows + active check;
+// location pose gating and LocationOperationResponse collection shape.
+#[tokio::test]
+async fn step3_maps_annotations_and_locations_parity() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+    use lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan;
+
+    // A. Live Zenoh native mapd dispatcher contract checks.
+    let live_backend = ConfigurableTestBackend::new(true);
+    let (live_addr, _live_state, _live_ws, _live_tx) =
+        spawn_custom_server("step3_live_mapd", live_backend.clone()).await;
+
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "map_id": "hall",
+        "content_epoch": 3,
+        "regions": [],
+        "stairs": [],
+        "edits": [{"op": "clear"}],
+    })));
+
+    // 1. no_go GET / PUT / DELETE -> get_no_go_regions / set_no_go_region / delete_no_go_region.
+    let (st, _) = http_json(live_addr, Method::GET, "/api/v1/maps/hall/no_go", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::PUT,
+        "/api/v1/maps/hall/no_go",
+        &[],
+        Some(json!({
+            "expected_content_epoch": 3,
+            "region": {
+                "id": "ng-drop",
+                "label": "Drop",
+                "kind": "no_go",
+                "min": [0.0, 1.0, -0.5],
+                "max": [2.0, 3.0, 1.5]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::DELETE,
+        "/api/v1/maps/hall/no_go/ng-drop?expected_content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. stairs GET / PUT {stair_id} / DELETE {stair_id} -> list_stairs / set_stair / delete_stair.
+    let (st, _) = http_json(live_addr, Method::GET, "/api/v1/maps/hall/stairs", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::PUT,
+        "/api/v1/maps/hall/stairs/north_1",
+        &[],
+        Some(json!({"name": "North", "content_epoch": 3, "frame_id": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::DELETE,
+        "/api/v1/maps/hall/stairs/north_1?content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. surface GET forwards options; build_occupancy empty POST sends build_occupancy_snapshot.
+    let (st, _) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/surface?headroom_m=0.8&radius_m=0.25&max_hole_area_m2=0.3&max_slope=0.5",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::POST,
+        "/api/v1/maps/hall/build_occupancy",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. voxel edits uses get_voxel_edits and maps map_not_found to HTTP 404 (not 200).
+    let (st, vox_ok) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/voxels/edits", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vox_ok["count"], 1);
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": false,
+        "reason_code": "map_not_found",
+        "message": "missing map"
+    })));
+    let (st, _) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/voxels/edits", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let queries = live_backend.mapd_queries.lock().unwrap().clone();
+    assert_eq!(queries[0]["action"], "get_no_go_regions");
+    assert_eq!(queries[1]["action"], "set_no_go_region");
+    assert_eq!(queries[1]["region_id"], "ng-drop");
+    assert_eq!(queries[1]["min_x"], 0.0);
+    assert_eq!(queries[1]["max_z"], 1.5);
+    assert_eq!(queries[1]["region_label"], "Drop");
+    assert_eq!(queries[1]["expected_content_epoch"], 3);
+    assert_eq!(queries[2]["action"], "delete_no_go_region");
+    assert_eq!(queries[2]["region_id"], "ng-drop");
+    assert_eq!(queries[3]["action"], "list_stairs");
+    assert_eq!(queries[4]["action"], "set_stair");
+    assert_eq!(queries[4]["stair_id"], "north_1");
+    assert!(queries[4]["annotation_json"].as_str().unwrap().contains("North"));
+    assert_eq!(queries[5]["action"], "delete_stair");
+    assert_eq!(queries[5]["stair_id"], "north_1");
+    assert_eq!(queries[5]["content_epoch"], 3);
+    assert_eq!(queries[6]["action"], "get_surface_map");
+    assert_eq!(queries[6]["headroom_m"], 0.8);
+    assert_eq!(queries[6]["radius_m"], 0.25);
+    assert_eq!(queries[6]["max_hole_area_m2"], 0.3);
+    assert_eq!(queries[6]["max_slope"], 0.5);
+    assert_eq!(queries[7]["action"], "build_occupancy_snapshot");
+    assert_eq!(queries[7]["map_id"], "hall");
+    assert_eq!(queries[8]["action"], "get_voxel_edits");
+
+    // B. Artifact headers, spatial chunks, minimap, saved points, offline occupancy, and locations.
+    let srv = spawn_server("step3_artifacts", |_, ws| {
+        let hall = ws.maps_dir.join("hall");
+        fs::create_dir_all(&hall).unwrap();
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 2.0, y: 1.0, z: 0.8 },
+            LtMapPointXyz { x: 2.0, y: 1.5, z: 0.9 },
+        ];
+        write_binary_xyz_pcd_file(&hall.join("map.pcd"), &pts).unwrap();
+        fs::write(hall.join("preview.pcd"), b"PREVIEW-PCD").unwrap();
+        fs::write(
+            hall.join("metadata.json"),
+            serde_json::to_vec(&json!({"content_epoch": 4, "frame_id": "map"})).unwrap(),
+        )
+        .unwrap();
+
+        let pgm_map = ws.maps_dir.join("pgm_only");
+        fs::create_dir_all(&pgm_map).unwrap();
+        fs::write(pgm_map.join("map.pgm"), b"P5\n2 2\n255\n\x00\xfe\xcd\xfe").unwrap();
+        fs::write(
+            pgm_map.join("map.yaml"),
+            "resolution: 0.05\norigin: [-1.0, -2.0, 0.0]\n",
+        )
+        .unwrap();
+        fs::write(
+            pgm_map.join("metadata.json"),
+            serde_json::to_vec(&json!({"content_epoch": 2, "frame_id": "map"})).unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 5. PCD headers + lod=preview serves preview.pcd with immutable cache when epoch matches.
+    let (st, hdrs, body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/pcd?lod=preview&epoch=4",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"PREVIEW-PCD");
+    assert_eq!(hdrs.get("x-lingtu-map-id").unwrap(), "hall");
+    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
+    assert_eq!(hdrs.get("x-lingtu-frame-id").unwrap(), "map");
+    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("immutable"));
+
+    // 6. Chunks returns 404 chunks_not_available when unbuilt, and binary + X-Lingtu-Map-Chunks when built.
+    let (st, ch_404) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/chunks?format=binary&x=0&y=0&radius=10",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(ch_404["detail"]["reason_code"], "chunks_not_available");
+
+    let chunk_pts = vec![
+        LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 2.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
+    ];
+    let plan = build_spatial_chunk_plan(&chunk_pts, 20.0, 1, 100, 1);
+    assert!(plan.should_write);
+    let chunks_dir = srv._workspace.maps_dir.join("hall").join(".chunks");
+    fs::create_dir_all(&chunks_dir).unwrap();
+    fs::write(chunks_dir.join("manifest.bin"), &plan.manifest_bytes).unwrap();
+    for tile in &plan.tiles {
+        fs::write(
+            chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy)),
+            &tile.payload_bytes,
+        )
+        .unwrap();
+    }
+    let (st, hdrs, ch_bin) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/chunks?format=binary&x=1&y=1&radius=5",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_meta: Value =
+        serde_json::from_str(hdrs.get("x-lingtu-map-chunks").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(ch_meta["count"], 2);
+    assert_eq!(ch_bin.len(), 2 * 16);
+
+    // 7. Minimap supports PNG + meta header, format=json with image_png_b64, epoch 409, and map.pgm fallback.
+    let (st, hdrs, png_bytes) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?format=png&content_epoch=4",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
+    assert!(hdrs.get("x-lingtu-minimap-meta").is_some());
+
+    let (st, mm_json) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?format=json&content_epoch=4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mm_json["content_epoch"], 4);
+    assert!(mm_json["image_png_b64"].as_str().unwrap().len() > 16);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?format=json&content_epoch=99",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, pgm_mm) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/pgm_only/minimap?format=json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pgm_mm["width"], 2);
+    assert_eq!(pgm_mm["origin_x"], -1.0);
+
+    // 8. Saved map points enforces active map (409 when inactive) and returns XYZ rows.
+    let (st, _) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "hall", "relocalize": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, pts_v) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pts_v["layout"], "xyz_rows");
+    assert_eq!(pts_v["content_epoch"], 4);
+    assert_eq!(pts_v["count"], 4);
+    assert!(pts_v["points"][0].is_array());
+    assert_eq!(pts_v["points"][0].as_array().unwrap().len(), 3);
+
+    // 9. Offline build_occupancy fails closed (503) instead of fabricating occupancy_ok: true.
+    let (st, _) =
+        http_json(srv.addr, Method::POST, "/api/v1/maps/hall/build_occupancy", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 10. PUT /locations/{name} requires coords unless use_current_pose=true with fresh map-frame odom,
+    // and returns LocationOperationResponse including locations.locations.
+    let (st, _) =
+        http_json(srv.addr, Method::PUT, "/api/v1/locations/dock", &[], Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.x = 3.5;
+        tel.odom.y = -1.25;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.updated_at = Some(std::time::Instant::now());
+    }
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    srv.state.telemetry.write().odom.frame_id = "map".to_owned();
+    let (st, loc_v) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(loc_v["location"]["x"], 3.5);
+    assert_eq!(loc_v["locations"]["count"], 1);
+    assert_eq!(loc_v["locations"]["locations"][0]["name"], "dock");
+}
+
+// Verify Step 4 Codex findings: streaming recording downloads/archives with
+// terminal+declared manifest boundary, real MCAP summary/validation, and
+// manifest-resolved inspection artifacts/measurements + append-only reviews.json.
+#[tokio::test]
+async fn step4_recordings_streaming_mcap_and_inspection_parity() {
+    use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
+    use lingtu_recording_core_rs::recording_core::RecordedMessage;
+
+    let large_payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_payload_setup = large_payload.clone();
+    let measurement_bytes = b"PK\x03\x04thermal-npz-frame".to_vec();
+    let measurement_bytes_setup = measurement_bytes.clone();
+
+    let srv = spawn_server("step4", move |_, ws| {
+        // 1. Completed recording with real MCAP, large declared clip, undeclared file, and raw host fields.
+        let rec_ok = ws.root.join("recordings").join("rec_done");
+        fs::create_dir_all(rec_ok.join("camera")).unwrap();
+        fs::write(rec_ok.join("camera/clip.mkv"), &large_payload_setup).unwrap();
+        fs::write(rec_ok.join("undeclared.secret"), b"DO-NOT-EXPORT").unwrap();
+        {
+            let mut writer = McapSessionWriter::open(
+                rec_ok.join("dds/sensors.mcap"),
+                "module lingtu {};".to_owned(),
+                vec![
+                    ChannelDefinition {
+                        canonical_topic: "/slam/odometry".to_owned(),
+                        wire_topic: "rt/slam/odometry".to_owned(),
+                        idl_type: "lingtu::Odometry".to_owned(),
+                        qos_profile: "Reliable".to_owned(),
+                    },
+                    ChannelDefinition {
+                        canonical_topic: "/nav/state".to_owned(),
+                        wire_topic: "rt/nav/state".to_owned(),
+                        idl_type: "lingtu::NavigationState".to_owned(),
+                        qos_profile: "Reliable".to_owned(),
+                    },
+                ],
+                64 * 1024,
+            )
+            .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 1_000_000_000,
+                    publish_time_ns: 1_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 10, 20],
+                })
+                .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 2_000_000_000,
+                    publish_time_ns: 2_000_000_000,
+                    sequence: 2,
+                    payload: vec![0, 1, 0, 0, 30, 40],
+                })
+                .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/nav/state".to_owned(),
+                    log_time_ns: 3_000_000_000,
+                    publish_time_ns: 3_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 50, 60],
+                })
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        fs::write(
+            rec_ok.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_done",
+                "state": "completed",
+                "session_directory": "/secret/host/path/rec_done",
+                "children": [
+                    {
+                        "name": "dds",
+                        "argv": ["/opt/lingtu/bin/lingtu_dds_recorder", "--secret"],
+                        "artifacts": ["dds/sensors.mcap"],
+                        "selected_topics": ["/slam/odometry", "/nav/state", "/imu/raw"]
+                    },
+                    {
+                        "name": "camera",
+                        "argv": ["/opt/lingtu/bin/lingtu_camera_recorder"],
+                        "artifacts": ["camera/clip.mkv"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Active (non-terminal) recording must reject downloads/archives/validation with 409.
+        let rec_active = ws.root.join("recordings").join("rec_live");
+        fs::create_dir_all(rec_active.join("camera")).unwrap();
+        fs::write(rec_active.join("camera/clip.mkv"), b"PARTIAL").unwrap();
+        fs::write(
+            rec_active.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_live",
+                "state": "recording",
+                "children": [{"name": "camera", "artifacts": ["camera/clip.mkv"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Completed recording with NO declared DDS MCAP artifact.
+        let rec_no_dds = ws.root.join("recordings").join("rec_nodds");
+        fs::create_dir_all(&rec_no_dds).unwrap();
+        fs::write(
+            rec_no_dds.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_nodds",
+                "state": "completed",
+                "children": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Completed recording with truncated/corrupt MCAP.
+        let rec_bad = ws.root.join("recordings").join("rec_corrupt");
+        fs::create_dir_all(rec_bad.join("dds")).unwrap();
+        fs::write(rec_bad.join("dds/sensors.mcap"), b"\x89MCAP0\r\ntruncated").unwrap();
+        fs::write(
+            rec_bad.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_corrupt",
+                "state": "completed",
+                "children": [{"name": "dds", "artifacts": ["dds/sensors.mcap"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 5. Inspection evidence with committed manifest, rgb artifact, and measurement-<sensor>.npz.
+        let ev_dir = ws
+            .root
+            .join("inspection")
+            .join("evidence")
+            .join("requests")
+            .join("ev_step4");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(ev_dir.join("capture.jpg"), b"\xff\xd8\xff\xe0jpg").unwrap();
+        fs::write(ev_dir.join("measurement-thermal-0.npz"), &measurement_bytes_setup).unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "lingtu.inspection.evidence.v1",
+                "evidence_id": "ev_step4",
+                "request": {"request_id": "ev_step4", "action": "capture:thermal"},
+                "analysis": {"support": "supported", "verdict": "normal"},
+                "persistence": {
+                    "persisted": true,
+                    "artifacts": [
+                        {
+                            "kind": "rgb",
+                            "path": "capture.jpg",
+                            "media_type": "image/jpeg",
+                            "bytes": 7
+                        },
+                        {
+                            "kind": "measurement",
+                            "sensor_id": "thermal-0",
+                            "modality": "thermal",
+                            "path": "measurement-thermal-0.npz",
+                            "media_type": "application/x-npz",
+                            "bytes": measurement_bytes_setup.len(),
+                            "metadata": {"unit": "celsius"}
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // Non-terminal session is blocked from file download and archive export.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_live/files/camera/clip.mkv",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_not_terminal");
+
+    let (st, err) =
+        http_json(srv.addr, Method::GET, "/api/v1/recordings/rec_live/archive", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_not_terminal");
+
+    // Undeclared files (including raw session.json) are rejected with 404.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/undeclared.secret",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "recording_artifact_not_found");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/session.json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Declared large file streams intact with exact Content-Length.
+    let (st, hdrs, body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/camera/clip.mkv",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-length").and_then(|v| v.to_str().ok()),
+        Some(large_payload.len().to_string().as_str())
+    );
+    assert_eq!(body.as_ref(), large_payload.as_slice());
+
+    // Archive tar stream contains sanitized public manifest + declared files, never undeclared files or host paths.
+    let (st, hdrs, tar_bytes) =
+        http_req(srv.addr, Method::GET, "/api/v1/recordings/rec_done/archive", &[], Bytes::new())
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/x-tar")
+    );
+    let mut tar_entries: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut off = 0usize;
+    while off + 512 <= tar_bytes.len() {
+        let block = &tar_bytes[off..off + 512];
+        if block.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = block[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&block[..name_end]).into_owned();
+        let size_s = String::from_utf8_lossy(&block[124..136])
+            .trim_matches(|c| c == '\0' || c == ' ')
+            .to_owned();
+        let size = usize::from_str_radix(&size_s, 8).unwrap();
+        off += 512;
+        tar_entries.insert(name, tar_bytes[off..off + size].to_vec());
+        off += ((size + 511) / 512) * 512;
+    }
+    assert!(tar_entries.contains_key("rec_done/session.json"));
+    assert!(tar_entries.contains_key("rec_done/dds/sensors.mcap"));
+    assert_eq!(
+        tar_entries.get("rec_done/camera/clip.mkv").unwrap().as_slice(),
+        large_payload.as_slice()
+    );
+    assert!(!tar_entries.contains_key("rec_done/undeclared.secret"));
+    let exported_manifest: Value =
+        serde_json::from_slice(&tar_entries["rec_done/session.json"]).unwrap();
+    assert!(exported_manifest.get("session_directory").is_none());
+    assert!(exported_manifest["children"][0].get("argv").is_none());
+
+    // Real MCAP summary matches RecordingSummaryResponse contract.
+    let (st, sum) =
+        http_json(srv.addr, Method::GET, "/api/v1/recordings/rec_done/summary", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sum["ok"], true);
+    assert_eq!(sum["summary"]["message_count"], 3);
+    assert_eq!(sum["summary"]["start_time_ns"], 1_000_000_000u64);
+    assert_eq!(sum["summary"]["end_time_ns"], 3_000_000_000u64);
+    assert_eq!(sum["summary"]["duration_ns"], 2_000_000_000u64);
+    assert_eq!(sum["summary"]["missing_topics"], json!(["/imu/raw"]));
+    let topics = sum["summary"]["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 2);
+    assert_eq!(topics[0]["topic"], "/nav/state");
+    assert_eq!(topics[0]["replayable"], false);
+    assert_eq!(topics[1]["topic"], "/slam/odometry");
+    assert_eq!(topics[1]["message_count"], 2);
+    assert_eq!(topics[1]["replayable"], true);
+
+    // Real MCAP validation matches RecordingValidationResponse contract.
+    let (st, val) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_done/validate", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["validation"]["ok"], true);
+    assert_eq!(val["validation"]["mode"], "validate");
+    assert_eq!(val["validation"]["validated_messages"], 3);
+    assert_eq!(val["validation"]["skipped_record_only"], 1);
+
+    // Missing DDS artifact returns 404 (never valid: true); corrupt MCAP returns 422.
+    let (st, err) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_nodds/validate", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "recording_dds_artifact_missing");
+
+    let (st, err) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_corrupt/validate", &[], None)
+            .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["code"], "recording_validation_failed");
+
+    // Inspection manifest-based artifact & measurement downloads + integrity check.
+    let (st, hdrs, rgb) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/artifacts/rgb",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
+    assert_eq!(rgb.as_ref(), b"\xff\xd8\xff\xe0jpg");
+
+    let (st, hdrs, npz) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/measurements/thermal-0",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/x-npz")
+    );
+    assert_eq!(npz.as_ref(), measurement_bytes.as_slice());
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/artifacts/invalid_kind",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Append-only reviews.json history with verdict validation and dedup, visible on reload.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "not_valid", "note": "bad"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, r1) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "normal", "note": "baseline"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r1["evidence"]["review"]["verdict"], "normal");
+    assert!(r1["evidence"]["review"]["reviewed_at"].is_string());
+
+    // Duplicate consecutive review does not add a duplicate entry.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "normal", "note": "baseline"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Second distinct review appends without losing the first.
+    let (st, r2) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "anomaly", "note": "hot cable"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r2["evidence"]["review"]["verdict"], "anomaly");
+    assert_eq!(r2["evidence"]["review"]["note"], "hot cable");
+
+    let ev_dir = srv
+        ._workspace
+        .root
+        .join("inspection")
+        .join("evidence")
+        .join("requests")
+        .join("ev_step4");
+    assert!(!ev_dir.join("review.json").exists());
+    let history: Vec<Value> =
+        serde_json::from_slice(&fs::read(ev_dir.join("reviews.json")).unwrap()).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["verdict"], "normal");
+    assert_eq!(history[1]["verdict"], "anomaly");
+
+    // Reloading evidence detail reflects the latest persisted review.
+    let (st, detail) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["evidence"]["review"]["verdict"], "anomaly");
+
+    // Byte-size tampering on a manifest-declared measurement triggers 409 integrity failure.
+    fs::write(ev_dir.join("measurement-thermal-0.npz"), b"SHORT").unwrap();
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/measurements/thermal-0",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "inspection_evidence_integrity_failed");
 }

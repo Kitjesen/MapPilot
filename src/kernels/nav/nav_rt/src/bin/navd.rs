@@ -813,6 +813,25 @@ impl NavdRuntime {
         ref_route_on_stair(pos, &goal.reference_path_flat)
     }
 
+    fn apply_task_speed_limit(&mut self, task_id: &str, max_speed_mps: f64) -> (bool, String) {
+        if !task_id.is_empty() {
+            match self.active_goal.as_ref() {
+                Some(g) if g.task_id == task_id => {}
+                Some(_) => return (false, "task_id_mismatch".to_owned()),
+                None => return (false, "no_active_goal".to_owned()),
+            }
+        }
+        if max_speed_mps.is_finite() && max_speed_mps > 0.0 {
+            self.task_speed_limit = Some(max_speed_mps);
+            (true, "speed_limit_updated".to_owned())
+        } else if max_speed_mps == 0.0 {
+            self.task_speed_limit = None;
+            (true, "speed_limit_cleared".to_owned())
+        } else {
+            (false, "invalid_speed_limit".to_owned())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_nav_command(
         &mut self,
@@ -1080,15 +1099,7 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::TASK_SPEED_LIMIT => {
-                if req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0 {
-                    self.task_speed_limit = Some(req.max_speed_mps);
-                    (true, "speed_limit_updated".to_owned())
-                } else if req.max_speed_mps == 0.0 {
-                    self.task_speed_limit = None;
-                    (true, "speed_limit_cleared".to_owned())
-                } else {
-                    (false, "invalid_speed_limit".to_owned())
-                }
+                self.apply_task_speed_limit(&req.task_id, req.max_speed_mps)
             }
             enums::NavigationCommandKind::CONFIGURE_MODE => {
                 if self.estop {
@@ -4106,5 +4117,41 @@ mod tests {
         rt.update_odom_clock(100.08, 1.10);
         let t3 = rt.scan_clock_s(1.10);
         assert!(t3 >= t2, "scan_clock_s regressed across jittered odom: {t2} -> {t3}");
+    }
+
+    // TASK_SPEED_LIMIT with a task_id must bind to active_goal and reject mismatches.
+    #[test]
+    fn task_speed_limit_binds_active_goal() {
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let (ok, reason) = rt.apply_task_speed_limit("task-a", 0.6);
+        assert!(!ok && reason == "no_active_goal");
+        assert_eq!(rt.task_speed_limit, None);
+
+        rt.active_goal = Some(ActiveGoal {
+            task_id: "task-a".to_owned(),
+            request_id: "req-a".to_owned(),
+            goal_epoch: 1,
+            plan_job_id: 1,
+            goal_xyz: [2.0, 0.0, 0.0],
+            goal_yaw: 0.0,
+            align_terminal_yaw: false,
+            acceptance_radius_m: 0.3,
+            paused: false,
+            planning: false,
+            replan_in_flight: false,
+            spline_dirty: false,
+            from_inspection: false,
+            reference_path: Vec::new(),
+            reference_path_flat: Vec::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        });
+
+        let (ok, reason) = rt.apply_task_speed_limit("task-a", 0.6);
+        assert!(ok && reason == "speed_limit_updated");
+        assert_eq!(rt.task_speed_limit, Some(0.6));
+
+        let (ok, reason) = rt.apply_task_speed_limit("task-stale", 1.5);
+        assert!(!ok && reason == "task_id_mismatch");
+        assert_eq!(rt.task_speed_limit, Some(0.6));
     }
 }

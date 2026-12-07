@@ -965,7 +965,11 @@ pub async fn post_nav_task_speed_limit(
         .unwrap_or_else(|| format!("task {task_id} speed limit {:.2}", req.max_speed_mps));
     let backend = Arc::clone(&state.backend);
     let speed = req.max_speed_mps;
-    let res = tokio::task::spawn_blocking(move || backend.set_speed_limit(speed, &reason)).await;
+    let task_id_owned = task_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        backend.set_task_speed_limit(&task_id_owned, speed, &reason)
+    })
+    .await;
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {
             {

@@ -17,8 +17,7 @@ use crate::http_util::{error_response, json_response, parse_query_map, JsonBody,
 use crate::state::{ActiveTeleopSession, GatewayState};
 use crate::ws::{upgrade_websocket, WsMessage, WsStream};
 
-const MAX_LINEAR_MPS: f64 = 3.0;
-const MAX_ANGULAR_RPS: f64 = 4.0;
+const TELEOP_INPUT_WINDOW_MS: u64 = 350;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MotionCommandRequest {
@@ -269,8 +268,11 @@ async fn handle_teleop_ws(
     };
 
     let mut input_window_seq: u64 = 0;
-    let mut active_input_window: Option<String> = None;
+    let mut active_input_window: Option<(String, Instant)> = None;
     let mut window_protocol_active = false;
+    let input_window_ttl = Duration::from_millis(
+        state.config.teleop_deadman_ms.clamp(50, TELEOP_INPUT_WINDOW_MS),
+    );
     let mut motion_active = false;
     let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
     let claim_renew_interval = Duration::from_millis((claim_ttl_ms / 3).max(150) as u64);
@@ -394,7 +396,8 @@ async fn handle_teleop_ws(
                                 }
                                 input_window_seq = input_window_seq.saturating_add(1);
                                 let token = format!("iw-{epoch}-{input_window_seq}");
-                                active_input_window = Some(token.clone());
+                                active_input_window =
+                                    Some((token.clone(), Instant::now() + input_window_ttl));
                                 let mut reply = serde_json::Map::new();
                                 reply.insert("type".to_owned(), json!("input_ack"));
                                 reply.insert("accepted".to_owned(), json!(true));
@@ -456,9 +459,12 @@ async fn handle_teleop_ws(
                                 }
 
                                 let speed_scale = state.telemetry.read().safety.speed_scale.clamp(0.1, 2.0);
-                                let clamped_vx = (vx * speed_scale).clamp(-MAX_LINEAR_MPS, MAX_LINEAR_MPS);
-                                let clamped_vy = (vy * speed_scale).clamp(-MAX_LINEAR_MPS, MAX_LINEAR_MPS);
-                                let clamped_wz = (wz * speed_scale).clamp(-MAX_ANGULAR_RPS, MAX_ANGULAR_RPS);
+                                let max_lin = state.config.teleop_max_linear_mps;
+                                let max_lat = state.config.teleop_max_lateral_mps;
+                                let max_yaw = state.config.teleop_max_yaw_rps;
+                                let clamped_vx = (vx * speed_scale).clamp(-max_lin, max_lin);
+                                let clamped_vy = (vy * speed_scale).clamp(-max_lat, max_lat);
+                                let clamped_wz = (wz * speed_scale).clamp(-max_yaw, max_yaw);
                                 let deadman = val.get("deadman").and_then(Value::as_bool).unwrap_or(true);
                                 let manual_mode = val.get("manual_mode").and_then(Value::as_bool).unwrap_or(false);
 
@@ -475,11 +481,49 @@ async fn handle_teleop_ws(
                                 if deadman && (window_protocol_active || val.get("input_window").is_some()) {
                                     let provided = val.get("input_window").and_then(Value::as_str);
                                     let expected = active_input_window.take();
-                                    if provided.is_none() || provided != expected.as_deref() {
+                                    let now = Instant::now();
+                                    let (valid, expired) = match (provided, expected) {
+                                        (Some(tok), Some((exp_tok, deadline))) if tok == exp_tok => {
+                                            (now < deadline, now >= deadline)
+                                        }
+                                        _ => (false, false),
+                                    };
+                                    if !valid {
+                                        motion_active = false;
+                                        watchdog_deadline =
+                                            tokio::time::Instant::now() + Duration::from_secs(86_400);
+                                        cleanup.seq = cleanup.seq.saturating_add(1);
+                                        let _ = state.backend.send_operator_sample(
+                                            &source_id,
+                                            epoch,
+                                            cleanup.seq,
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                            false,
+                                            false,
+                                            150,
+                                        );
+                                        {
+                                            let mut tel = state.telemetry.write();
+                                            tel.teleop.last_vx = 0.0;
+                                            tel.teleop.last_vy = 0.0;
+                                            tel.teleop.last_wz = 0.0;
+                                            tel.teleop.deadman_active = false;
+                                            tel.safety.zero_output = true;
+                                        }
+                                        let (code, msg) = if expired {
+                                            ("input_expired", "Teleop input_window token expired")
+                                        } else {
+                                            (
+                                                "stale_input_window",
+                                                "Fresh single-use input_window token is required",
+                                            )
+                                        };
                                         let _ = writer.send_text(&rejected_json(
                                             request_id,
-                                            "stale_input_window",
-                                            "Fresh single-use input_window token is required",
+                                            code,
+                                            msg,
                                             false,
                                         )).await;
                                         continue;
@@ -628,9 +672,12 @@ pub async fn post_command_motion(
         );
     }
 
-    let clamped_vx = vx.clamp(-MAX_LINEAR_MPS, MAX_LINEAR_MPS);
-    let clamped_vy = vy.clamp(-MAX_LINEAR_MPS, MAX_LINEAR_MPS);
-    let clamped_wz = wz.clamp(-MAX_ANGULAR_RPS, MAX_ANGULAR_RPS);
+    let max_lin = state.config.teleop_max_linear_mps;
+    let max_lat = state.config.teleop_max_lateral_mps;
+    let max_yaw = state.config.teleop_max_yaw_rps;
+    let clamped_vx = vx.clamp(-max_lin, max_lin);
+    let clamped_vy = vy.clamp(-max_lat, max_lat);
+    let clamped_wz = wz.clamp(-max_yaw, max_yaw);
     let deadman = req.deadman.unwrap_or(is_nonzero);
     let manual = req.manual_mode.unwrap_or(false);
     let backend = Arc::clone(&state.backend);

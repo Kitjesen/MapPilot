@@ -1661,6 +1661,361 @@ pub async fn delete_inspection_schedule(
     }
 }
 
+fn is_safe_artifact_filename(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.chars().any(|c| c.is_control())
+}
+
+fn is_valid_review_verdict(verdict: &str) -> bool {
+    matches!(verdict, "normal" | "anomaly" | "inconclusive")
+}
+
+fn read_evidence_reviews(dir: &Path) -> Result<Vec<Value>, (StatusCode, &'static str, String)> {
+    let path = dir.join("reviews.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "inspection_evidence_integrity_failed",
+                format!("cannot inspect reviews.json: {e}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "reviews.json is not a regular file".to_owned(),
+        ));
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("cannot read reviews.json: {e}"),
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("invalid review history JSON: {e}"),
+        )
+    })?;
+    let Some(arr) = parsed.as_array() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "review history must be an array".to_owned(),
+        ));
+    };
+    for item in arr {
+        let valid = item.as_object().is_some_and(|obj| {
+            obj.get("verdict")
+                .and_then(Value::as_str)
+                .is_some_and(is_valid_review_verdict)
+                && obj.get("note").is_some_and(Value::is_string)
+                && obj.get("reviewed_at").is_some_and(Value::is_string)
+        });
+        if !valid {
+            return Err((
+                StatusCode::CONFLICT,
+                "inspection_evidence_integrity_failed",
+                "invalid review record in reviews.json".to_owned(),
+            ));
+        }
+    }
+    Ok(arr.clone())
+}
+
+fn load_evidence_manifest_and_reviews(
+    root: &Path,
+    eid: &str,
+) -> Result<(PathBuf, Value, Vec<Value>), (StatusCode, &'static str, String)> {
+    let dir = root.join("requests").join(eid);
+    let meta = fs::symlink_metadata(&dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found".to_owned(),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found".to_owned(),
+        ));
+    }
+    let manifest_path = dir.join("manifest.json");
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "evidence manifest missing or unreadable".to_owned(),
+        )
+    })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "evidence manifest is not a regular file".to_owned(),
+        ));
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "evidence manifest missing or unreadable".to_owned(),
+        )
+    })?;
+    let manifest: Value = serde_json::from_str(&raw).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "evidence manifest invalid JSON".to_owned(),
+        )
+    })?;
+    if !manifest.is_object() {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "evidence manifest must be a JSON object".to_owned(),
+        ));
+    }
+    let reviews = read_evidence_reviews(&dir)?;
+    Ok((dir, manifest, reviews))
+}
+
+fn manifest_artifact_records(
+    manifest: &Value,
+) -> Result<&Vec<Value>, (StatusCode, &'static str, String)> {
+    let Some(persistence) = manifest.get("persistence").and_then(Value::as_object) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "manifest persistence section is missing or invalid".to_owned(),
+        ));
+    };
+    let Some(artifacts) = persistence.get("artifacts").and_then(Value::as_array) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "manifest artifacts must be an array".to_owned(),
+        ));
+    };
+    for rec in artifacts {
+        if !rec.is_object() || rec.get("kind").and_then(Value::as_str).is_none() {
+            return Err((
+                StatusCode::CONFLICT,
+                "inspection_evidence_integrity_failed",
+                "manifest artifact record is invalid".to_owned(),
+            ));
+        }
+    }
+    Ok(artifacts)
+}
+
+fn public_evidence_artifacts(eid: &str, manifest: &Value) -> Vec<Value> {
+    let Ok(records) = manifest_artifact_records(manifest) else {
+        return Vec::new();
+    };
+    let mut public = Vec::with_capacity(records.len());
+    for rec in records {
+        let mut item = serde_json::Map::new();
+        for key in ["kind", "media_type", "bytes"] {
+            if let Some(v) = rec.get(key) {
+                if !v.is_null() {
+                    item.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        if rec.get("kind").and_then(Value::as_str) == Some("measurement") {
+            for key in ["modality", "sensor_id", "metadata"] {
+                if let Some(v) = rec.get(key) {
+                    if !v.is_null() {
+                        item.insert(key.to_owned(), v.clone());
+                    }
+                }
+            }
+            if let Some(sid) = rec.get("sensor_id").and_then(Value::as_str) {
+                item.insert(
+                    "download_url".to_owned(),
+                    json!(format!(
+                        "/api/v1/inspection/evidence/{eid}/measurements/{sid}"
+                    )),
+                );
+            }
+        }
+        public.push(Value::Object(item));
+    }
+    public
+}
+
+fn build_evidence_summary(eid: &str, manifest: &Value, reviews: &[Value]) -> Value {
+    let mut persistence_pub = serde_json::Map::new();
+    if let Some(obj) = manifest.get("persistence").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if k != "artifacts" {
+                persistence_pub.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut summary = serde_json::Map::new();
+    summary.insert("evidence_id".to_owned(), json!(eid));
+    summary.insert(
+        "request".to_owned(),
+        manifest.get("request").cloned().unwrap_or_else(|| json!({})),
+    );
+    summary.insert(
+        "analysis".to_owned(),
+        manifest.get("analysis").cloned().unwrap_or_else(|| json!({})),
+    );
+    summary.insert("persistence".to_owned(), Value::Object(persistence_pub));
+    summary.insert(
+        "artifacts".to_owned(),
+        Value::Array(public_evidence_artifacts(eid, manifest)),
+    );
+    if let Some(latest) = reviews.last() {
+        summary.insert("review".to_owned(), latest.clone());
+    }
+    Value::Object(summary)
+}
+
+fn read_manifest_evidence_artifact(
+    dir: &Path,
+    manifest: &Value,
+    kind: &str,
+    sensor_id: Option<&str>,
+) -> Result<(Vec<u8>, String), (StatusCode, &'static str, String)> {
+    let is_measurement = kind == "measurement" && sensor_id.is_some();
+    if let Some(sid) = sensor_id {
+        if !is_safe_id(sid) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "inspection_evidence_not_found",
+                "inspection evidence was not found".to_owned(),
+            ));
+        }
+    }
+    if !is_measurement && !matches!(kind, "rgb" | "pose" | "detections") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "inspection_evidence_artifact_kind_invalid",
+            format!("Unsupported inspection evidence artifact kind '{kind}'"),
+        ));
+    }
+
+    let records = manifest_artifact_records(manifest)?;
+    let matching: Vec<&Value> = records
+        .iter()
+        .filter(|rec| {
+            rec.get("kind").and_then(Value::as_str) == Some(kind)
+                && (!is_measurement || rec.get("sensor_id").and_then(Value::as_str) == sensor_id)
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "Requested inspection evidence artifact was not found".to_owned(),
+        ));
+    }
+    if matching.len() != 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("Ambiguous artifact identity: {kind}"),
+        ));
+    }
+    let record = matching[0];
+    let Some(rel_path) = record.get("path").and_then(Value::as_str) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "artifact path is missing or invalid".to_owned(),
+        ));
+    };
+    if !is_safe_artifact_filename(rel_path) {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "artifact path is invalid".to_owned(),
+        ));
+    }
+    let Some(expected_bytes) = record.get("bytes").and_then(Value::as_u64) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("artifact byte count is invalid: {kind}"),
+        ));
+    };
+
+    let canon_dir = fs::canonicalize(dir).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("evidence directory unreadable: {e}"),
+        )
+    })?;
+    let artifact_path = dir.join(rel_path);
+    let meta = fs::symlink_metadata(&artifact_path).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("cannot stat artifact {kind}: {e}"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("artifact is not a regular file: {kind}"),
+        ));
+    }
+    let canon_file = fs::canonicalize(&artifact_path).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("cannot resolve artifact {kind}: {e}"),
+        )
+    })?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            "artifact path escaped the evidence directory".to_owned(),
+        ));
+    }
+    let payload = fs::read(&canon_file).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("Failed to read evidence artifact: {e}"),
+        )
+    })?;
+    if payload.len() as u64 != expected_bytes {
+        return Err((
+            StatusCode::CONFLICT,
+            "inspection_evidence_integrity_failed",
+            format!("artifact byte count mismatch: {kind}"),
+        ));
+    }
+    let media_type = record
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    Ok((payload, media_type))
+}
+
 pub async fn get_inspection_evidence(
     State(state): State<Arc<GatewayState>>,
     req: Request,
@@ -1694,29 +2049,18 @@ pub async fn get_inspection_evidence(
                 })
                 .collect();
             dirs.sort_by(|a, b| b.0.cmp(&a.0));
-            for (_, ev_id, path) in dirs {
+            for (_, ev_id, _) in dirs {
                 if evidence.len() >= limit {
                     break;
                 }
-                let manifest_path = path.join("manifest.json");
-                let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                    integrity_failures += 1;
-                    continue;
-                };
-                let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
-                    integrity_failures += 1;
-                    continue;
-                };
-                evidence.push(json!({
-                    "evidence_id": ev_id,
-                    "request": manifest.get("request").cloned().unwrap_or_else(|| json!({})),
-                    "analysis": manifest.get("analysis").cloned().unwrap_or_else(|| json!({})),
-                    "artifacts": manifest
-                        .get("persistence")
-                        .and_then(|p| p.get("artifacts"))
-                        .cloned()
-                        .unwrap_or_else(|| json!([])),
-                }));
+                match load_evidence_manifest_and_reviews(&root, &ev_id) {
+                    Ok((_, manifest, reviews)) => {
+                        evidence.push(build_evidence_summary(&ev_id, &manifest, &reviews));
+                    }
+                    Err(_) => {
+                        integrity_failures += 1;
+                    }
+                }
             }
         }
         (evidence, integrity_failures)
@@ -1758,46 +2102,10 @@ pub async fn get_inspection_evidence_detail(
     let root = evidence_root(&state.config.inspection_dir);
     let eid = evidence_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let dir = root.join("requests").join(&eid);
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "inspection_evidence_not_found",
-                "inspection evidence was not found".to_owned(),
-            ));
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "inspection_evidence_not_found",
-                "inspection evidence was not found".to_owned(),
-            ));
-        }
-        let manifest_path = dir.join("manifest.json");
-        let raw = fs::read_to_string(&manifest_path).map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                "inspection_evidence_integrity_failed",
-                "evidence manifest missing or unreadable".to_owned(),
-            )
-        })?;
-        let manifest: Value = serde_json::from_str(&raw).map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                "inspection_evidence_integrity_failed",
-                "evidence manifest invalid JSON".to_owned(),
-            )
-        })?;
-        Ok(json!({
-            "evidence_id": eid,
-            "request": manifest.get("request").cloned().unwrap_or_else(|| json!({})),
-            "analysis": manifest.get("analysis").cloned().unwrap_or_else(|| json!({})),
-            "artifacts": manifest
-                .get("persistence")
-                .and_then(|p| p.get("artifacts"))
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        }))
+        let (_dir, manifest, reviews) = load_evidence_manifest_and_reviews(&root, &eid)?;
+        Ok::<Value, (StatusCode, &'static str, String)>(build_evidence_summary(
+            &eid, &manifest, &reviews,
+        ))
     })
     .await;
 
@@ -1820,109 +2128,30 @@ pub async fn get_inspection_evidence_detail(
     }
 }
 
-fn is_safe_evidence_token(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains("..")
-        && !trimmed.chars().any(|c| c.is_control())
-}
-
-fn read_evidence_dir_file(
-    base_dir: &Path,
-    candidates: &[String],
-) -> Result<(Vec<u8>, &'static str), (StatusCode, &'static str, String)> {
-    let canon_base = fs::canonicalize(base_dir).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "inspection_evidence_not_found",
-            "inspection evidence was not found".to_owned(),
-        )
-    })?;
-    for rel in candidates {
-        let p = base_dir.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(canon_file) = fs::canonicalize(&p) else {
-            continue;
-        };
-        if !canon_file.starts_with(&canon_base) {
-            continue;
-        }
-        let bytes = fs::read(&canon_file).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "inspection_artifact_read_failed",
-                format!("Failed to read evidence artifact: {e}"),
-            )
-        })?;
-        let ct = match canon_file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("jpg" | "jpeg") => "image/jpeg",
-            Some("png") => "image/png",
-            Some("json") => "application/json",
-            Some("txt" | "csv") => "text/plain; charset=utf-8",
-            _ => "application/octet-stream",
-        };
-        return Ok((bytes, ct));
-    }
-    Err((
-        StatusCode::NOT_FOUND,
-        "inspection_artifact_not_found",
-        "Requested inspection evidence artifact was not found".to_owned(),
-    ))
-}
-
 pub async fn get_inspection_evidence_artifact(
     State(state): State<Arc<GatewayState>>,
     AxumPath((evidence_id, kind)): AxumPath<(String, String)>,
 ) -> Response {
-    if !is_safe_id(&evidence_id) || !is_safe_evidence_token(&kind) {
+    if !is_safe_id(&evidence_id) {
         return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_evidence_artifact",
-            "Invalid evidence_id or artifact kind",
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found",
         );
     }
     let root = evidence_root(&state.config.inspection_dir);
     let res = tokio::task::spawn_blocking(move || {
-        let dir = root.join("requests").join(&evidence_id);
-        let mut candidates = vec![
-            kind.clone(),
-            format!("{kind}.jpg"),
-            format!("{kind}.jpeg"),
-            format!("{kind}.png"),
-            format!("{kind}.json"),
-            format!("artifacts/{kind}"),
-            format!("artifacts/{kind}.jpg"),
-            format!("artifacts/{kind}.png"),
-        ];
-        if kind == "rgb" {
-            candidates.push("frame.jpg".to_owned());
-            candidates.push("rgb.jpg".to_owned());
-            candidates.push("image.jpg".to_owned());
-        }
-        read_evidence_dir_file(&dir, &candidates)
+        let (dir, manifest, _reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
+        read_manifest_evidence_artifact(&dir, &manifest, &kind, None)
     })
     .await;
     match res {
         Ok(Ok((bytes, ct))) => {
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            let content_type = HeaderValue::from_str(&ct)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp
@@ -1940,32 +2169,26 @@ pub async fn get_inspection_evidence_measurement(
     State(state): State<Arc<GatewayState>>,
     AxumPath((evidence_id, sensor_id)): AxumPath<(String, String)>,
 ) -> Response {
-    if !is_safe_id(&evidence_id) || !is_safe_evidence_token(&sensor_id) {
+    if !is_safe_id(&evidence_id) {
         return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_evidence_measurement",
-            "Invalid evidence_id or sensor_id",
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found",
         );
     }
     let root = evidence_root(&state.config.inspection_dir);
     let res = tokio::task::spawn_blocking(move || {
-        let dir = root.join("requests").join(&evidence_id);
-        let candidates = vec![
-            format!("measurements/{sensor_id}"),
-            format!("measurements/{sensor_id}.json"),
-            format!("measurements/{sensor_id}.bin"),
-            format!("{sensor_id}.json"),
-            sensor_id,
-        ];
-        read_evidence_dir_file(&dir, &candidates)
+        let (dir, manifest, _reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
+        read_manifest_evidence_artifact(&dir, &manifest, "measurement", Some(&sensor_id))
     })
     .await;
     match res {
         Ok(Ok((bytes, ct))) => {
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            let content_type = HeaderValue::from_str(&ct)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp
@@ -1999,64 +2222,68 @@ pub async fn post_inspection_evidence_review(
         );
     }
     let verdict = req.verdict.trim().to_ascii_lowercase();
-    if verdict.is_empty() || verdict.len() > 64 {
+    if !is_valid_review_verdict(&verdict) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_review_verdict",
-            "Review verdict must be non-empty",
+            "Review verdict must be normal, anomaly, or inconclusive",
+        );
+    }
+    if req.note.chars().count() > 2000 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_review_note",
+            "Review note must be at most 2000 characters",
         );
     }
     let root = evidence_root(&state.config.inspection_dir);
     let eid = evidence_id.clone();
-    let note = req.note.trim().to_owned();
+    let note = req.note;
     let res = tokio::task::spawn_blocking(move || {
-        let dir = root.join("requests").join(&eid);
-        let meta = fs::symlink_metadata(&dir).map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                "inspection_evidence_not_found",
-                "inspection evidence was not found".to_owned(),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "inspection_evidence_not_found",
-                "inspection evidence was not found".to_owned(),
-            ));
-        }
-        let review = json!({
-            "evidence_id": eid,
-            "verdict": verdict,
-            "note": note,
-            "reviewed_at": unix_now_s(),
+        let (dir, manifest, mut reviews) = load_evidence_manifest_and_reviews(&root, &eid)?;
+        let duplicate = reviews.last().is_some_and(|last| {
+            last.get("verdict").and_then(Value::as_str) == Some(verdict.as_str())
+                && last.get("note").and_then(Value::as_str) == Some(note.as_str())
         });
-        let raw = serde_json::to_vec_pretty(&review).unwrap_or_default();
-        let tmp = dir.join(format!("review.{}.tmp", uuid::Uuid::new_v4().simple()));
-        fs::write(&tmp, &raw).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "inspection_review_save_failed",
-                format!("Failed to write temp review: {e}"),
-            )
-        })?;
-        atomic_publish_file(&tmp, &dir.join("review.json")).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "inspection_review_save_failed",
-                format!("Failed to persist review: {e}"),
-            )
-        })?;
-        Ok(review)
+        if !duplicate {
+            let reviewed_at = chrono::Utc::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            reviews.push(json!({
+                "verdict": verdict,
+                "note": note,
+                "reviewed_at": reviewed_at,
+            }));
+            let raw = serde_json::to_vec_pretty(&reviews).unwrap_or_default();
+            let tmp = dir.join(format!(".reviews-{}", uuid::Uuid::new_v4().simple()));
+            fs::write(&tmp, &raw).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "inspection_review_save_failed",
+                    format!("Failed to write temp review history: {e}"),
+                )
+            })?;
+            atomic_publish_file(&tmp, &dir.join("reviews.json")).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "inspection_review_save_failed",
+                    format!("Failed to persist review history: {e}"),
+                )
+            })?;
+        }
+        let latest = reviews.last().cloned().unwrap_or(Value::Null);
+        let summary = build_evidence_summary(&eid, &manifest, &reviews);
+        Ok::<(Value, Value), (StatusCode, &'static str, String)>((summary, latest))
     })
     .await;
     match res {
-        Ok(Ok(review)) => json_response(
+        Ok(Ok((evidence, review))) => json_response(
             StatusCode::OK,
             json!({
+                "schema_version": "lingtu.inspection.evidence.detail.v1",
                 "ok": true,
                 "evidence_id": evidence_id,
+                "evidence": evidence,
                 "review": review,
                 "ts": unix_now_s(),
             }),

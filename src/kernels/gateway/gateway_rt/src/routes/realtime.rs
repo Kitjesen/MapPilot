@@ -59,8 +59,13 @@ pub async fn sse_events(
                 ev = sub.recv() => {
                     match ev {
                         Ok(ev) => {
+                            let event_type = if ev.event == "state" {
+                                "snapshot"
+                            } else {
+                                ev.event.as_str()
+                            };
                             let envelope = json!({
-                                "type": ev.event,
+                                "type": event_type,
                                 "schema_version": 1,
                                 "event_id": ev.seq,
                                 "seq": ev.seq,
@@ -111,8 +116,13 @@ async fn handle_events_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
             ev = sub.recv() => {
                 match ev {
                     Ok(item) => {
+                        let event_type = if item.event == "state" {
+                            "snapshot"
+                        } else {
+                            item.event.as_str()
+                        };
                         let msg = json!({
-                            "type": item.event,
+                            "type": event_type,
                             "seq": item.seq,
                             "data": item.data,
                         }).to_string();

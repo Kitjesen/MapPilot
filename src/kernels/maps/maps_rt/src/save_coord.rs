@@ -1904,9 +1904,53 @@ pub fn build_2d_artifacts(
         }
     }
 
-    // For ground-supported tiles, use each cell's 3x3 cell-neighborhood minimum Z
-    // (~0.1 m radius) as local ground so steep stairs and ramps (rising ~0.07-0.18 m
-    // per 10 cm cell) stay <= 0.25 m free while adjacent walls/pillars (> 0.25 m) stay occupied.
+    // Grow connected ground cells via 4-connected BFS (<= 0.25 m step, matching the
+    // 0.25 m occupancy threshold) from floor-level cells in ground-supported tiles.
+    // Continuous stairs and ramps propagate smoothly as ground, while sharp obstacle
+    // tops (including mid-tile tabletops with floor visible at tile edges) cannot be
+    // reached across > 0.25 m vertical drops and fall back to tile_ground_z as occupied.
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let mut cell_is_ground = vec![false; n];
+    let mut bfs = std::collections::VecDeque::new();
+    for r in 0..rows_u {
+        let tr = r / (TILE_CELLS as usize);
+        let rbase = r * cols_u;
+        for c in 0..cols_u {
+            let idx = rbase + c;
+            let cz = cell_min_z[idx];
+            if !cz.is_finite() {
+                continue;
+            }
+            let tidx = tr * tile_cols + (c / (TILE_CELLS as usize));
+            if tile_has_ground[tidx] && cz <= tile_min_z[tidx] + 0.25 {
+                cell_is_ground[idx] = true;
+                bfs.push_back((r, c));
+            }
+        }
+    }
+    while let Some((r, c)) = bfs.pop_front() {
+        let z_cur = cell_min_z[r * cols_u + c];
+        for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nr = r as isize + dr;
+            let nc = c as isize + dc;
+            if nr < 0 || nr >= rows_u as isize || nc < 0 || nc >= cols_u as isize {
+                continue;
+            }
+            let nr_u = nr as usize;
+            let nc_u = nc as usize;
+            let nidx = nr_u * cols_u + nc_u;
+            if cell_is_ground[nidx] {
+                continue;
+            }
+            let nz = cell_min_z[nidx];
+            if nz.is_finite() && (nz - z_cur).abs() <= 0.25 {
+                cell_is_ground[nidx] = true;
+                bfs.push_back((nr_u, nc_u));
+            }
+        }
+    }
+
     let mut grid = vec![-1i8; n];
     for p in pts {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
@@ -1920,27 +1964,9 @@ pub fn build_2d_artifacts(
         let tc = (col / TILE_CELLS) as usize;
         let tr = (row / TILE_CELLS) as usize;
         let tidx = tr * tile_cols + tc;
-        let idx = (row as usize) * (cols as usize) + (col as usize);
-        let ground_z = if tile_has_ground[tidx] {
-            let mut nb_min = cell_min_z[idx];
-            for dr in -1i32..=1 {
-                let nr = row + dr;
-                if nr < 0 || nr >= rows {
-                    continue;
-                }
-                let rbase = (nr as usize) * (cols as usize);
-                for dc in -1i32..=1 {
-                    let nc = col + dc;
-                    if nc < 0 || nc >= cols {
-                        continue;
-                    }
-                    let cz = cell_min_z[rbase + (nc as usize)];
-                    if cz < nb_min {
-                        nb_min = cz;
-                    }
-                }
-            }
-            nb_min
+        let idx = (row as usize) * cols_u + (col as usize);
+        let ground_z = if cell_is_ground[idx] {
+            cell_min_z[idx]
         } else {
             tile_ground_z[tidx]
         };
@@ -1950,7 +1976,7 @@ pub fn build_2d_artifacts(
         let dz = p.z - ground_z;
         if dz > 0.25 && dz < 1.8 {
             grid[idx] = 100;
-        } else if tile_has_ground[tidx] && dz <= 0.25 && grid[idx] < 0 {
+        } else if cell_is_ground[idx] && dz <= 0.25 && grid[idx] < 0 {
             grid[idx] = 0;
         }
     }
@@ -3063,12 +3089,16 @@ mod tests {
     fn build_2d_stairs_free_and_tabletop_occupied() {
         let tmp = temp_root("stairs_and_table");
         let mut pts = Vec::new();
-        // Flat floor across x in [0, 4], y in [0, 2] except tabletop footprint x in [2.0, 3.0], y in [0, 1].
+        // Flat floor across x in [0, 4], y in [0, 2] with both:
+        // - a tile-aligned tabletop at x in [2.0, 3.0), y in [0.0, 1.0)
+        // - a mid-tile tabletop at x in [0.2, 0.8), y in [0.2, 0.8) surrounded by floor in tile (0,0)
         for ix in 0..40 {
             for iy in 0..20 {
                 let x = ix as f32 * 0.1;
                 let y = iy as f32 * 0.1;
-                if (2.0..3.0).contains(&x) && (0.0..1.0).contains(&y) {
+                let on_aligned_table = (2.0..3.0).contains(&x) && (0.0..1.0).contains(&y);
+                let on_mid_tile_table = (0.2..0.8).contains(&x) && (0.2..0.8).contains(&y);
+                if on_aligned_table || on_mid_tile_table {
                     pts.push(LtMapPointXyz { x, y, z: 0.8 });
                 } else {
                     pts.push(LtMapPointXyz { x, y, z: 0.0 });
@@ -3106,7 +3136,9 @@ mod tests {
             pixels[pgm_row * (meta.cols as usize) + col]
         };
         // PGM: 0 = occupied (100), 254 = free (0), 205 = unknown (-1).
-        assert_eq!(pixel_at(2.5, 0.5), 0, "tabletop must be occupied, not free");
+        assert_eq!(pixel_at(2.5, 0.5), 0, "tile-aligned tabletop must be occupied");
+        assert_eq!(pixel_at(0.5, 0.5), 0, "mid-tile tabletop interior must be occupied");
+        assert_eq!(pixel_at(0.05, 0.05), 254, "floor bordering mid-tile tabletop stays free");
         assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
         let _ = fs::remove_dir_all(&tmp);
     }

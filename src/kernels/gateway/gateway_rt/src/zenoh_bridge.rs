@@ -39,6 +39,7 @@ pub struct RecordedVelocity {
 #[derive(Debug, Default)]
 struct MockState {
     goals: Vec<GoalDispatch>,
+    active_goal_task_id: Option<String>,
     nav_commands: Vec<(i32, String)>,
     velocities: Vec<RecordedVelocity>,
     operator_controls: Vec<(String, i32, String)>,
@@ -138,7 +139,9 @@ impl RuntimeBackend for OfflineMockBackend {
     }
 
     fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
-        self.inner.lock().goals.push(req.clone());
+        let mut guard = self.inner.lock();
+        guard.goals.push(req.clone());
+        guard.active_goal_task_id = Some(req.task_id.clone());
         Ok(CommandOutcome {
             accepted: true,
             request_id: make_request_id("mock-goal"),
@@ -162,6 +165,14 @@ impl RuntimeBackend for OfflineMockBackend {
                 task_id: task_id.to_owned(),
                 reason: "injected STOP rejection".to_owned(),
             });
+        }
+        if matches!(
+            kind,
+            enums::NavigationCommandKind::STOP | enums::NavigationCommandKind::ESTOP
+        ) || (kind == enums::NavigationCommandKind::TASK_CANCEL
+            && (task_id.is_empty() || guard.active_goal_task_id.as_deref() == Some(task_id)))
+        {
+            guard.active_goal_task_id = None;
         }
         Ok(CommandOutcome {
             accepted: true,
@@ -203,14 +214,37 @@ impl RuntimeBackend for OfflineMockBackend {
     }
 
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
-        self.inner.lock().nav_commands.push((
+        self.set_task_speed_limit("", max_speed_mps, reason)
+    }
+
+    fn set_task_speed_limit(
+        &self,
+        task_id: &str,
+        max_speed_mps: f64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        if !task_id.is_empty() && guard.active_goal_task_id.as_deref() != Some(task_id) {
+            let rej = if guard.active_goal_task_id.is_some() {
+                "task_id_mismatch"
+            } else {
+                "no_active_goal"
+            };
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: make_request_id("mock-spd"),
+                task_id: task_id.to_owned(),
+                reason: rej.to_owned(),
+            });
+        }
+        guard.nav_commands.push((
             enums::NavigationCommandKind::TASK_SPEED_LIMIT,
-            format!("speed={max_speed_mps}:{reason}"),
+            format!("task={task_id}:speed={max_speed_mps}:{reason}"),
         ));
         Ok(CommandOutcome {
             accepted: true,
             request_id: make_request_id("mock-spd"),
-            task_id: String::new(),
+            task_id: task_id.to_owned(),
             reason: "accepted (offline mock)".to_owned(),
         })
     }
@@ -575,8 +609,18 @@ impl RuntimeBackend for ZenohRuntimeBackend {
     }
 
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
+        self.set_task_speed_limit("", max_speed_mps, reason)
+    }
+
+    fn set_task_speed_limit(
+        &self,
+        task_id: &str,
+        max_speed_mps: f64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
         let mut req = msg::NavigationCommandRequest::default();
         req.kind = enums::NavigationCommandKind::TASK_SPEED_LIMIT;
+        req.task_id = task_id.to_owned();
         req.max_speed_mps = max_speed_mps;
         req.reason = reason.to_owned();
         let ack = self.nav.send_nav_command(req, Duration::from_secs(3))?;
@@ -1196,6 +1240,18 @@ pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::Navigatio
     }
 }
 
+/// Applies an incoming `navd` `NavigationGoalStatus` event to task/goal history.
+/// `finish_goal_reached` clears `active_goal` before publishing the next `NavigationState`,
+/// so keyed `NavigationGoalStatus` events carry the terminal status for completed goals.
+pub fn apply_nav_goal_status(state: &GatewayState, status: &msg::NavigationGoalStatus) {
+    state.sync_nav_task_from_goal_status(
+        &status.task_id,
+        &status.request_id,
+        status.state,
+        &status.reason,
+    );
+}
+
 fn extract_pointcloud2_xyz(cloud: &msg::PointCloud2) -> Vec<[f32; 3]> {
     let step = cloud.point_step as usize;
     if step == 0 || cloud.data.is_empty() {
@@ -1256,6 +1312,12 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
         .declare_typed_subscriber::<msg::NavigationState>(
             topics::NAV_STATE.wire_key,
             topics::NAV_STATE.qos,
+        )
+        .ok();
+    let goal_status_sub = session
+        .declare_typed_subscriber::<msg::NavigationGoalStatus>(
+            topics::NAV_GOAL_STATUS.wire_key,
+            topics::NAV_GOAL_STATUS.qos,
         )
         .ok();
     let driver_sub = session
@@ -1367,6 +1429,13 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
                     apply_nav_state_to_telemetry(&mut tel, nav);
                 }
                 state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
+                dirty = true;
+            }
+        }
+
+        if let Some(sub) = &goal_status_sub {
+            while let Ok(Some((gs, _))) = sub.take() {
+                apply_nav_goal_status(&state, &gs);
                 dirty = true;
             }
         }
@@ -1588,7 +1657,7 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
         }
 
         if dirty && last_sse_emit.elapsed() >= Duration::from_millis(100) {
-            state.emit_event("state", state.snapshot_json());
+            state.emit_event("snapshot", state.snapshot_json());
             last_sse_emit = Instant::now();
         }
 

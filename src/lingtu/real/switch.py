@@ -135,6 +135,26 @@ def _write_atomic_text(path: Path, content: str, *, mode: int = 0o640) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+def _decode_env_value(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        out: list[str] = []
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < len(inner):
+                out.append(inner[idx + 1])
+                idx += 2
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
 def _read_session_env_file(path: Path) -> dict[str, str]:
     loaded: dict[str, str] = {}
     try:
@@ -148,7 +168,7 @@ def _read_session_env_file(path: Path) -> dict[str, str]:
         key, value = stripped.split("=", 1)
         key = key.strip()
         if key:
-            loaded[key] = value.strip()
+            loaded[key] = _decode_env_value(value)
     return loaded
 
 

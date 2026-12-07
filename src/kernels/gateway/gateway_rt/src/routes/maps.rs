@@ -3,15 +3,21 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
-use http::{header, HeaderValue, StatusCode};
+use base64::Engine as _;
+use http::{header, HeaderName, HeaderValue, StatusCode};
 use lingtu_map_core_rs::common::{LtMapBounds, LtMapPointXyz};
 use lingtu_map_core_rs::pcd::{
-    filter_pcd_points, load_pcd_sampled_file, write_binary_xyz_pcd_file, LtMapPcdFilterOptions,
+    filter_pcd_points, load_pcd_file, load_pcd_sampled_file, write_binary_xyz_pcd_file,
+    LtMapPcdFilterOptions,
+};
+use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
+use lingtu_map_core_rs::surface::{
+    LtMapSurfaceBuildOptions, LtMapSurfacePreviewOptions, SurfaceIndex,
 };
 use lingtu_nav_client::client::make_request_id;
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
@@ -23,7 +29,7 @@ use crate::http_util::{
     OptionalJsonBody,
 };
 use crate::mode_controller::is_safe_map_name;
-use crate::state::{GatewayState, MapActivationOp};
+use crate::state::{GatewayState, MapActivationOp, RuntimeBackend, DEFAULT_FRESHNESS_SECS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoiEntry {
@@ -836,45 +842,110 @@ pub async fn post_load_map(
     let backend = Arc::clone(&state.backend);
     let name_owned = name.to_owned();
     let reloc = req.relocalize.unwrap_or(false);
+    let cached_prev_active = state
+        .telemetry
+        .read()
+        .map_runtime
+        .active_map_id
+        .clone()
+        .or_else(|| read_active_map_file(&state.config.maps_dir));
     let res = tokio::task::spawn_blocking(move || {
-        let ack = backend.map_activation(MapActivationOp::Stage, &name_owned, "gateway load map")?;
+        // Query mapd's authoritative active map before staging so a failed
+        // relocalization restores the exact prior map instead of clearing it.
+        let prev_active = if backend.is_live_zenoh() {
+            match backend.mapd_query(json!({"action": "get_active_map"})) {
+                Ok(Some(reply)) => reply
+                    .get("active")
+                    .and_then(|a| {
+                        let present = a.get("present").and_then(Value::as_bool).unwrap_or(true);
+                        if present {
+                            a.get("map_id").and_then(Value::as_str).map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        reply
+                            .get("active_map")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .filter(|s| !s.is_empty()),
+                _ => cached_prev_active,
+            }
+        } else {
+            cached_prev_active
+        };
+
+        let ack = backend
+            .map_activation(MapActivationOp::Stage, &name_owned, "gateway load map")
+            .map_err(|e| (e, prev_active.clone(), false))?;
         if !ack.accepted {
-            return Err(format!("map activation rejected: {}", ack.reason));
+            return Err((
+                format!("map activation rejected: {}", ack.reason),
+                prev_active,
+                false,
+            ));
         }
+        let already_staged = prev_active.as_deref() == Some(name_owned.as_str())
+            || ack.reason.to_ascii_lowercase().contains("already_staged");
+        let staged_changed = !already_staged;
+
         if reloc {
-            let slam = match backend.send_slam_relocalization(
+            let slam_err = match backend.send_slam_relocalization(
                 "start-localization",
                 &map_path,
                 None,
                 30.0,
             ) {
-                Ok(s) if s.success => s,
-                Ok(s) => {
-                    let _ = backend.map_activation(
-                        MapActivationOp::Clear,
-                        "",
-                        "rollback failed load_map localization",
-                    );
-                    return Err(format!("slamd start-localization failed: {}", s.message));
-                }
-                Err(err) => {
-                    let _ = backend.map_activation(
-                        MapActivationOp::Clear,
-                        "",
-                        "rollback failed load_map localization",
-                    );
-                    return Err(err);
-                }
+                Ok(s) if s.success => None,
+                Ok(s) => Some(format!("slamd start-localization failed: {}", s.message)),
+                Err(err) => Some(err),
             };
-            let _ = slam;
+            if let Some(err) = slam_err {
+                if !staged_changed {
+                    return Err((err, prev_active, false));
+                }
+                let rb_res = match prev_active.as_deref().filter(|s| !s.is_empty()) {
+                    Some(prev) => backend.map_activation(
+                        MapActivationOp::Restore,
+                        prev,
+                        "rollback failed load_map localization",
+                    ),
+                    None => backend.map_activation(
+                        MapActivationOp::Clear,
+                        "",
+                        "rollback failed load_map localization",
+                    ),
+                };
+                return match rb_res {
+                    Ok(rb_ack) if rb_ack.accepted => Err((err, prev_active, false)),
+                    Ok(rb_ack) => Err((
+                        format!("{err}; map rollback rejected: {}", rb_ack.reason),
+                        None,
+                        true,
+                    )),
+                    Err(rb_err) => Err((
+                        format!("{err}; map rollback failed: {rb_err}"),
+                        None,
+                        true,
+                    )),
+                };
+            }
         }
-        Ok::<(), String>(())
+        Ok::<(), (String, Option<String>, bool)>(())
     })
     .await;
 
     match res {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => {
+        Ok(Err((err, _prev, rollback_failed))) => {
+            if rollback_failed {
+                let mut tel = state.telemetry.write();
+                tel.map_runtime.active_map_id = None;
+                tel.localization.map_loaded = false;
+                tel.localization.map_name = None;
+            }
             return error_response(StatusCode::SERVICE_UNAVAILABLE, "map_load_failed", err);
         }
         Err(err) => {
@@ -1271,15 +1342,46 @@ pub async fn get_locations(State(state): State<Arc<GatewayState>>) -> Response {
     json_response(StatusCode::OK, json!({"locations": pois, "count": pois.len()}))
 }
 
+fn location_operation_response(
+    action: &str,
+    location: Option<&PoiEntry>,
+    pois: &[PoiEntry],
+    message: String,
+) -> Value {
+    json!({
+        "schema_version": 1,
+        "ok": true,
+        "status": "saved",
+        "action": action,
+        "location": location,
+        "locations": {
+            "locations": pois,
+            "count": pois.len(),
+        },
+        "message": message,
+        "error": Value::Null,
+        "ts": unix_now_s(),
+    })
+}
+
 pub async fn post_location(
     State(state): State<Arc<GatewayState>>,
     JsonBody(req): JsonBody<CreatePoiRequest>,
 ) -> Response {
+    if !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() || !req.yaw.is_finite() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_location",
+            "Location coordinates must be finite",
+        );
+    }
     let dir = active_locations_dir(&state);
     let mut pois = load_pois_for_dir(&dir);
+    let clean_name = req.name.trim().to_owned();
+    let existed = pois.iter().any(|p| p.name == clean_name);
     let entry = PoiEntry {
         id: req.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        name: req.name.trim().to_owned(),
+        name: clean_name.clone(),
         x: req.x,
         y: req.y,
         z: req.z,
@@ -1296,7 +1398,16 @@ pub async fn post_location(
             format!("failed to save location: {err}"),
         );
     }
-    json_response(StatusCode::OK, json!({"ok": true, "location": entry}))
+    let action = if existed { "update" } else { "create" };
+    json_response(
+        StatusCode::OK,
+        location_operation_response(
+            action,
+            Some(&entry),
+            &pois,
+            format!("Saved location '{clean_name}'."),
+        ),
+    )
 }
 
 pub async fn put_location(
@@ -1312,31 +1423,109 @@ pub async fn put_location(
             "Location name must be non-empty",
         );
     }
-    let odom = state.telemetry.read().odom.clone();
-    let x = body.get("x").and_then(Value::as_f64).unwrap_or(odom.x);
-    let y = body.get("y").and_then(Value::as_f64).unwrap_or(odom.y);
-    let z = body.get("z").and_then(Value::as_f64).unwrap_or(odom.z);
-    let yaw = body.get("yaw").and_then(Value::as_f64).unwrap_or(odom.yaw);
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_location",
-            "Location coordinates must be finite",
-        );
+    if let Some(body_name) = body.get("name").and_then(Value::as_str).map(str::trim) {
+        if !body_name.is_empty() && body_name != clean_name {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "location_name_mismatch",
+                "Request body name must match the URL location name",
+            );
+        }
     }
+
+    let use_current_pose = body
+        .get("use_current_pose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (x, y, z, yaw) = if use_current_pose {
+        let odom = state.telemetry.read().odom.clone();
+        let frame_ok = odom.frame_id.trim().trim_start_matches('/') == "map";
+        let fresh_ok = odom.is_fresh(Duration::from_secs(DEFAULT_FRESHNESS_SECS));
+        if !fresh_ok
+            || !frame_ok
+            || !odom.x.is_finite()
+            || !odom.y.is_finite()
+            || !odom.z.is_finite()
+            || !odom.yaw.is_finite()
+        {
+            return error_response(
+                StatusCode::CONFLICT,
+                "current_pose_unavailable",
+                "A fresh, valid map-frame robot pose is required",
+            );
+        }
+        let yaw_val = match body.get("yaw") {
+            Some(v) if !v.is_null() => match v.as_f64() {
+                Some(n) if n.is_finite() => n,
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_location",
+                        "yaw must be finite",
+                    );
+                }
+            },
+            _ => odom.yaw,
+        };
+        (odom.x, odom.y, odom.z, yaw_val)
+    } else {
+        let Some(x) = body.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "coordinates_required",
+                "x and y are required unless use_current_pose is true",
+            );
+        };
+        let Some(y) = body.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "coordinates_required",
+                "x and y are required unless use_current_pose is true",
+            );
+        };
+        let z = match body.get("z") {
+            Some(v) if !v.is_null() => match v.as_f64() {
+                Some(n) if n.is_finite() => n,
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_location",
+                        "z must be finite",
+                    );
+                }
+            },
+            _ => 0.0,
+        };
+        let yaw = match body.get("yaw") {
+            Some(v) if !v.is_null() => match v.as_f64() {
+                Some(n) if n.is_finite() => n,
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_location",
+                        "yaw must be finite",
+                    );
+                }
+            },
+            _ => 0.0,
+        };
+        (x, y, z, yaw)
+    };
+
     let dir = active_locations_dir(&state);
     let mut pois = load_pois_for_dir(&dir);
-    let existing_id = pois
+    let existing = pois
         .iter()
         .find(|p| p.name == clean_name || p.id == clean_name)
-        .map(|p| p.id.clone());
+        .cloned();
     let entry = PoiEntry {
         id: body
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
-            .or(existing_id)
+            .or_else(|| existing.as_ref().map(|p| p.id.clone()))
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         name: clean_name.to_owned(),
         x,
@@ -1346,14 +1535,17 @@ pub async fn put_location(
         label: body
             .get("label")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+            .map(str::to_owned)
+            .or_else(|| existing.as_ref().map(|p| p.label.clone()))
+            .unwrap_or_default(),
         notes: body
             .get("notes")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+            .map(str::to_owned)
+            .or_else(|| existing.as_ref().map(|p| p.notes.clone()))
+            .unwrap_or_default(),
     };
+    let action = if existing.is_some() { "update" } else { "create" };
     pois.retain(|p| p.name != entry.name && p.id != entry.id);
     pois.push(entry.clone());
     if let Err(err) = save_pois_for_dir(&dir, &pois) {
@@ -1363,7 +1555,15 @@ pub async fn put_location(
             format!("failed to save location: {err}"),
         );
     }
-    json_response(StatusCode::OK, json!({"ok": true, "location": entry}))
+    json_response(
+        StatusCode::OK,
+        location_operation_response(
+            action,
+            Some(&entry),
+            &pois,
+            format!("Saved location '{clean_name}'."),
+        ),
+    )
 }
 
 pub async fn delete_location(
@@ -1378,7 +1578,16 @@ pub async fn delete_location(
         return error_response(StatusCode::NOT_FOUND, "location_not_found", "location not found");
     }
     let _ = save_pois_for_dir(&dir, &pois);
-    json_response(StatusCode::OK, json!({"ok": true, "deleted": name}))
+    let mut resp = location_operation_response(
+        "delete",
+        None,
+        &pois,
+        format!("Deleted location '{name}'."),
+    );
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("deleted".to_owned(), Value::String(name));
+    }
+    json_response(StatusCode::OK, resp)
 }
 
 fn active_locations_dir(state: &GatewayState) -> PathBuf {
@@ -2883,6 +3092,167 @@ pub async fn post_build_octomap(
     }
 }
 
+fn normalize_frame_id(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        "map".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn mapd_error_status(reply: &Value) -> StatusCode {
+    let reason = reply
+        .get("reason_code")
+        .or_else(|| reply.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match reason.as_str() {
+        "map_not_found"
+        | "map_pcd_not_found"
+        | "stair_not_found"
+        | "region_not_found"
+        | "no_go_not_found"
+        | "artifact_not_found"
+        | "missing_artifact" => StatusCode::NOT_FOUND,
+        "content_epoch_conflict"
+        | "frame_id_conflict"
+        | "poi_name_conflict"
+        | "map_write_in_progress"
+        | "map_build_in_progress"
+        | "active_map_conflict"
+        | "target_exists" => StatusCode::CONFLICT,
+        "invalid_stair"
+        | "invalid_request"
+        | "invalid_map_name"
+        | "invalid_surface_options"
+        | "invalid_no_go"
+        | "invalid_operations" => StatusCode::UNPROCESSABLE_ENTITY,
+        "mapd_unavailable" | "map_service_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn read_local_map_identity(dir: &Path) -> (i64, String) {
+    let meta: Value = fs::read_to_string(dir.join("metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let epoch = meta
+        .get("content_epoch")
+        .and_then(Value::as_i64)
+        .filter(|&e| e > 0)
+        .unwrap_or(1);
+    let frame = meta
+        .get("frame_id")
+        .and_then(Value::as_str)
+        .map(normalize_frame_id)
+        .unwrap_or_else(|| "map".to_owned());
+    (epoch, frame)
+}
+
+fn query_authoritative_map_identity(
+    backend: &Arc<dyn RuntimeBackend>,
+    dir: &Path,
+    map_name: &str,
+) -> Result<(i64, String), (StatusCode, &'static str, String)> {
+    if backend.is_live_zenoh() {
+        let reply = backend
+            .mapd_query(json!({"action": "get_record", "map_id": map_name}))
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mapd_unavailable",
+                    "Native map service did not respond".to_owned(),
+                )
+            })?;
+        if reply.get("success").and_then(Value::as_bool) != Some(true) {
+            let status = mapd_error_status(&reply);
+            let msg = reply
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Saved map record unavailable")
+                .to_owned();
+            return Err((status, "map_record_unavailable", msg));
+        }
+        let rec = reply.get("record").unwrap_or(&reply);
+        let epoch = rec
+            .get("content_epoch")
+            .and_then(Value::as_i64)
+            .filter(|&e| e > 0)
+            .unwrap_or(1);
+        let frame = rec
+            .get("frame_id")
+            .and_then(Value::as_str)
+            .map(normalize_frame_id)
+            .unwrap_or_else(|| "map".to_owned());
+        return Ok((epoch, frame));
+    }
+    if !dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            format!("Map '{map_name}' not found"),
+        ));
+    }
+    Ok(read_local_map_identity(dir))
+}
+
+fn query_authoritative_active_map(
+    backend: &Arc<dyn RuntimeBackend>,
+    cached: Option<String>,
+    maps_dir: &Path,
+) -> Result<Option<String>, (StatusCode, &'static str, String)> {
+    if backend.is_live_zenoh() {
+        let reply = backend
+            .mapd_query(json!({"action": "get_active_map"}))
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mapd_unavailable",
+                    "Native map service did not respond".to_owned(),
+                )
+            })?;
+        if reply.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "active_map_unavailable",
+                reply
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Active map unavailable")
+                    .to_owned(),
+            ));
+        }
+        let active = reply
+            .get("active")
+            .and_then(|v| {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_owned())
+                } else {
+                    let present = v.get("present").and_then(Value::as_bool).unwrap_or(true);
+                    present
+                        .then(|| v.get("map_id").and_then(Value::as_str).map(str::to_owned))
+                        .flatten()
+                }
+            })
+            .or_else(|| {
+                reply
+                    .get("active_map")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        return Ok(active);
+    }
+    Ok(cached.or_else(|| read_active_map_file(maps_dir)))
+}
+
 fn read_regular_file_bytes(path: &Path) -> Result<Vec<u8>, (StatusCode, &'static str, String)> {
     let meta = fs::symlink_metadata(path).map_err(|_| {
         (
@@ -2907,7 +3277,11 @@ fn read_regular_file_bytes(path: &Path) -> Result<Vec<u8>, (StatusCode, &'static
     })
 }
 
-fn binary_file_response(bytes: Vec<u8>, content_type: &'static str, filename: Option<&str>) -> Response {
+fn binary_file_response(
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    filename: Option<&str>,
+) -> Response {
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
@@ -2922,18 +3296,72 @@ fn binary_file_response(bytes: Vec<u8>, content_type: &'static str, filename: Op
     resp
 }
 
+fn set_header_str(resp: &mut Response, name: &'static str, val: &str) {
+    if let Ok(hv) = HeaderValue::from_str(val) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(name), hv);
+    }
+}
+
 pub async fn get_map_pcd(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let res = tokio::task::spawn_blocking(move || read_regular_file_bytes(&dir.join("map.pcd"))).await;
+    let q = parse_query_map(req.uri());
+    let lod = q
+        .get("lod")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "full".to_owned());
+    if lod != "full" && lod != "preview" {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_lod",
+            "lod must be 'full' or 'preview'",
+        );
+    }
+    let requested_epoch = q.get("epoch").map(|s| s.trim().to_owned());
+    let backend = Arc::clone(&state.backend);
+    let name_c = map_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (content_epoch, frame_id) =
+            query_authoritative_map_identity(&backend, &dir, &name_c)?;
+        let (path, filename) = if lod == "preview" {
+            let preview_path = dir.join("preview.pcd");
+            let use_preview = fs::symlink_metadata(&preview_path)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0);
+            if use_preview {
+                (preview_path, "preview.pcd")
+            } else {
+                (dir.join("map.pcd"), "map.pcd")
+            }
+        } else {
+            (dir.join("map.pcd"), "map.pcd")
+        };
+        let bytes = read_regular_file_bytes(&path)?;
+        Ok::<_, (StatusCode, &'static str, String)>((bytes, filename, content_epoch, frame_id))
+    })
+    .await;
     match res {
-        Ok(Ok(bytes)) => binary_file_response(bytes, "application/octet-stream", Some("map.pcd")),
+        Ok(Ok((bytes, filename, content_epoch, frame_id))) => {
+            let mut resp = binary_file_response(bytes, "application/octet-stream", Some(filename));
+            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
+            set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
+            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+            if requested_epoch.as_deref() == Some(content_epoch.to_string().as_str()) {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                );
+            }
+            resp
+        }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2952,9 +3380,24 @@ pub async fn get_map_octomap(
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let res = tokio::task::spawn_blocking(move || read_regular_file_bytes(&dir.join("octomap.ot"))).await;
+    let backend = Arc::clone(&state.backend);
+    let name_c = map_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (content_epoch, frame_id) =
+            query_authoritative_map_identity(&backend, &dir, &name_c)?;
+        let bytes = read_regular_file_bytes(&dir.join("octomap.ot"))?;
+        Ok::<_, (StatusCode, &'static str, String)>((bytes, content_epoch, frame_id))
+    })
+    .await;
     match res {
-        Ok(Ok(bytes)) => binary_file_response(bytes, "application/octet-stream", Some("octomap.ot")),
+        Ok(Ok((bytes, content_epoch, frame_id))) => {
+            let mut resp =
+                binary_file_response(bytes, "application/octet-stream", Some("octomap.ot"));
+            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
+            set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
+            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+            resp
+        }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2991,7 +3434,12 @@ pub async fn get_map_operation_source_pcd(
     })
     .await;
     match res {
-        Ok(Ok(bytes)) => binary_file_response(bytes, "application/octet-stream", Some("source.pcd")),
+        Ok(Ok(bytes)) => {
+            let mut resp =
+                binary_file_response(bytes, "application/octet-stream", Some("source.pcd"));
+            set_header_str(&mut resp, "x-lingtu-operation-id", &operation_id);
+            resp
+        }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3015,44 +3463,203 @@ pub async fn get_saved_map_points(
     let max_points = q
         .get("max_points")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(80_000)
+        .unwrap_or(30_000)
         .clamp(1, 250_000);
-    let format = q.get("format").map(String::as_str).unwrap_or("json").to_owned();
+    let format = q
+        .get("format")
+        .map(String::as_str)
+        .unwrap_or("json")
+        .to_owned();
+
+    let (scene_epoch_before, scene_seq_before) = {
+        let g = state.cloud.lock();
+        (g.epoch, g.map_sequence)
+    };
+    let cached_active = state.telemetry.read().map_runtime.active_map_id.clone();
+    let maps_dir = state.config.maps_dir.clone();
+    let backend = Arc::clone(&state.backend);
+    let name_c = map_name.clone();
+
     let res = tokio::task::spawn_blocking(move || {
-        let pcd = dir.join("map.pcd");
-        if !pcd.is_file() {
+        let active_before = query_authoritative_active_map(&backend, cached_active.clone(), &maps_dir)?;
+        if active_before.as_deref() != Some(name_c.as_str()) {
             return Err((
-                StatusCode::NOT_FOUND,
-                "map_not_found",
-                "Saved map.pcd not found".to_owned(),
+                StatusCode::CONFLICT,
+                "map_not_active",
+                format!(
+                    "Saved map is not the authoritative active map: requested {name_c}, active {}",
+                    active_before.as_deref().unwrap_or("none")
+                ),
             ));
         }
-        let sampled = load_pcd_sampled_file(&pcd, max_points as u64).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "map_pcd_unreadable",
-                format!("Failed to read map.pcd: {e}"),
-            )
-        })?;
-        let mut flat = Vec::with_capacity(sampled.points.len() * 3);
-        for p in &sampled.points {
-            flat.push(p.x);
-            flat.push(p.y);
-            flat.push(p.z);
+
+        let (points_rows, total_points, content_epoch, frame_id): (Vec<[f32; 3]>, u64, i64, String) =
+            if backend.is_live_zenoh() {
+                let reply = backend
+                    .mapd_query(json!({
+                        "action": "get_map_points",
+                        "map_id": name_c,
+                        "max_points": max_points,
+                    }))
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "mapd_unavailable",
+                            "mapd did not respond to get_map_points".to_owned(),
+                        )
+                    })?;
+                if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                    let st = mapd_error_status(&reply);
+                    let msg = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Saved map points unavailable")
+                        .to_owned();
+                    return Err((st, "map_points_unavailable", msg));
+                }
+                let resp_map_id = reply
+                    .get("map_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if resp_map_id != name_c {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "map_identity_mismatch",
+                        format!("Saved map identity mismatch: expected {name_c}, got {resp_map_id}"),
+                    ));
+                }
+                let raw_frame = reply
+                    .get("frame_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('/');
+                if raw_frame.is_empty() {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "frame_id_unavailable",
+                        format!("Saved map frame_id unavailable: {name_c}"),
+                    ));
+                }
+                let epoch = reply
+                    .get("content_epoch")
+                    .and_then(Value::as_i64)
+                    .filter(|&e| e > 0)
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "content_epoch_unavailable",
+                            format!("Saved map content_epoch unavailable: {name_c}"),
+                        )
+                    })?;
+                let mut rows = Vec::new();
+                if let Some(arr) = reply.get("points").and_then(Value::as_array) {
+                    rows.reserve(arr.len());
+                    for item in arr {
+                        if let Some(triple) = item.as_array() {
+                            if triple.len() >= 3 {
+                                if let (Some(x), Some(y), Some(z)) = (
+                                    triple[0].as_f64(),
+                                    triple[1].as_f64(),
+                                    triple[2].as_f64(),
+                                ) {
+                                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                                        rows.push([x as f32, y as f32, z as f32]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let total = reply
+                    .get("point_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(rows.len() as u64);
+                (rows, total, epoch, raw_frame.to_owned())
+            } else {
+                let pcd = dir.join("map.pcd");
+                if !pcd.is_file() {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        "map_not_found",
+                        "Saved map.pcd not found".to_owned(),
+                    ));
+                }
+                let (epoch, frame) = read_local_map_identity(&dir);
+                let sampled = load_pcd_sampled_file(&pcd, max_points as u64).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "map_pcd_unreadable",
+                        format!("Failed to read map.pcd: {e}"),
+                    )
+                })?;
+                let rows: Vec<[f32; 3]> = sampled
+                    .points
+                    .iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+                    .map(|p| [p.x, p.y, p.z])
+                    .collect();
+                (rows, sampled.total_points, epoch, frame)
+            };
+
+        let active_after = query_authoritative_active_map(&backend, cached_active, &maps_dir)?;
+        if active_after.as_deref() != Some(name_c.as_str()) {
+            return Err((
+                StatusCode::CONFLICT,
+                "active_map_changed",
+                "Active map changed while loading saved map points; retry".to_owned(),
+            ));
         }
-        Ok((sampled.total_points, sampled.points.len(), flat))
+
+        Ok((points_rows, total_points, content_epoch, frame_id))
     })
     .await;
 
     match res {
-        Ok(Ok((total, count, flat))) => {
+        Ok(Ok((rows, total_points, content_epoch, frame_id))) => {
+            let (scene_epoch_after, scene_seq_after) = {
+                let g = state.cloud.lock();
+                (g.epoch, g.map_sequence)
+            };
+            if scene_epoch_after != scene_epoch_before {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "scene_changed",
+                    "Map scene changed while saved map points were loading; retry",
+                );
+            }
+            let count = rows.len();
             if format == "binary" {
-                let fid = b"map";
+                let flat: Vec<f32> = rows.iter().flat_map(|p| p.iter().copied()).collect();
+                let fid = frame_id.as_bytes();
                 let stamp_s = unix_now_s();
-                let bytes = match plan_v2_encode(&flat, count as u32, 0.002, false, fid.len() as u8, stamp_s, 1) {
+                let bytes = match plan_v2_encode(
+                    &flat,
+                    count as u32,
+                    0.002,
+                    false,
+                    fid.len().min(255) as u8,
+                    stamp_s,
+                    1,
+                ) {
                     Ok(plan) => {
                         let mut buf = vec![0u8; plan.total_len];
-                        if encode_v2_into(&mut buf, &flat, count as u32, None, fid, 1, 1, stamp_s, 1, &plan).is_ok() {
+                        if encode_v2_into(
+                            &mut buf,
+                            &flat,
+                            count as u32,
+                            None,
+                            &fid[..fid.len().min(255)],
+                            scene_epoch_after,
+                            scene_seq_after.max(scene_seq_before),
+                            stamp_s,
+                            1,
+                            &plan,
+                        )
+                        .is_ok()
+                        {
                             buf
                         } else {
                             Vec::new()
@@ -3060,18 +3667,33 @@ pub async fn get_saved_map_points(
                     }
                     Err(_) => Vec::new(),
                 };
-                binary_file_response(bytes, "application/octet-stream", None)
+                let mut resp = binary_file_response(bytes, "application/octet-stream", None);
+                set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
+                set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
+                set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+                resp
             } else {
+                let now = unix_now_s();
                 json_response(
                     StatusCode::OK,
                     json!({
+                        "schema_version": 1,
+                        "protocol_version": 2,
                         "ok": true,
+                        "name": map_name,
                         "map_id": map_name,
-                        "frame_id": "map",
+                        "content_epoch": content_epoch,
+                        "layout": "xyz_rows",
+                        "frame_id": frame_id,
+                        "epoch": scene_epoch_after,
+                        "sequence": scene_seq_after.max(scene_seq_before),
+                        "stamp_s": now,
+                        "stream_kind": "map",
+                        "source": "mapd",
                         "count": count,
-                        "total_points": total,
-                        "points": flat,
-                        "ts": unix_now_s(),
+                        "total_points": total_points,
+                        "points": rows,
+                        "ts": now,
                     }),
                 )
             }
@@ -3085,42 +3707,236 @@ pub async fn get_saved_map_points(
     }
 }
 
+fn read_le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn read_le_i32(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn read_le_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn read_le_f32(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
 pub async fn get_map_chunks(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let q = parse_query_map(req.uri());
+    let center_x = q.get("x").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let center_y = q.get("y").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let radius_raw = q
+        .get("radius")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(30.0);
+    if !center_x.is_finite() || !center_y.is_finite() || !radius_raw.is_finite() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_chunk_query",
+            "Chunk query coordinates must be finite",
+        );
+    }
+    let radius_m = radius_raw.clamp(1.0, 200.0);
+    let max_points = q
+        .get("max_points")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60_000)
+        .clamp(1, 200_000);
+    let format = q
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "binary".to_owned());
+    if format != "binary" && format != "json" {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_chunk_format",
+            "format must be 'binary' or 'json'",
+        );
+    }
+    let want_binary = format == "binary";
+    let name_c = map_name.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if !dir.is_dir() {
+        let chunks_dir = dir.join(".chunks");
+        let manifest_path = chunks_dir.join("manifest.bin");
+        if !manifest_path.is_file() {
             return Err((
                 StatusCode::NOT_FOUND,
-                "map_not_found",
-                "Map not found".to_owned(),
+                "chunks_not_available",
+                "Spatial chunks are not built for this map yet.".to_owned(),
             ));
         }
-        let manifest_path = dir.join("chunks").join("manifest.json");
-        if manifest_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    return Ok(val);
+        let raw_manifest = read_regular_file_bytes(&manifest_path)?;
+        if raw_manifest.len() < 72 {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "chunks_unreadable",
+                "invalid_chunk_manifest".to_owned(),
+            ));
+        }
+        if raw_manifest[0..8] != MANIFEST_MAGIC || read_le_u32(&raw_manifest, 8) != MANIFEST_VERSION
+        {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "chunks_unreadable",
+                "invalid_chunk_manifest".to_owned(),
+            ));
+        }
+        let tile_count = read_le_u32(&raw_manifest, 12) as usize;
+        let total_points = read_le_u64(&raw_manifest, 32);
+        let chunk_size_m = read_le_f32(&raw_manifest, 40) as f64;
+        if !chunk_size_m.is_finite() || chunk_size_m <= 0.0 {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "chunks_unreadable",
+                "invalid_chunk_manifest".to_owned(),
+            ));
+        }
+        let min_x = read_le_f32(&raw_manifest, 44) as f64;
+        let min_y = read_le_f32(&raw_manifest, 48) as f64;
+        let min_z = read_le_f32(&raw_manifest, 52) as f64;
+        let max_x = read_le_f32(&raw_manifest, 56) as f64;
+        let max_y = read_le_f32(&raw_manifest, 60) as f64;
+        let max_z = read_le_f32(&raw_manifest, 64) as f64;
+
+        let min_cx = ((center_x - radius_m) / chunk_size_m).floor() as i32;
+        let max_cx = ((center_x + radius_m) / chunk_size_m).floor() as i32;
+        let min_cy = ((center_y - radius_m) / chunk_size_m).floor() as i32;
+        let max_cy = ((center_y + radius_m) / chunk_size_m).floor() as i32;
+
+        let mut matching_tiles: Vec<(i32, i32)> = Vec::new();
+        let mut offset = 72usize;
+        for _ in 0..tile_count {
+            if offset + 16 > raw_manifest.len() {
+                break;
+            }
+            let cx = read_le_i32(&raw_manifest, offset);
+            let cy = read_le_i32(&raw_manifest, offset + 4);
+            let pt_cnt = read_le_u32(&raw_manifest, offset + 8);
+            offset += 16;
+            if pt_cnt > 0 && cx >= min_cx && cx <= max_cx && cy >= min_cy && cy <= max_cy {
+                matching_tiles.push((cx, cy));
+            }
+        }
+
+        let radius_sq = (radius_m * radius_m) as f32;
+        let cx_f = center_x as f32;
+        let cy_f = center_y as f32;
+        let mut inside_pts: Vec<[f32; 4]> = Vec::new();
+        for &(cx, cy) in &matching_tiles {
+            let tile_path = chunks_dir.join(format!("c_{cx}_{cy}.bin"));
+            let Ok(raw_tile) = read_regular_file_bytes(&tile_path) else {
+                continue;
+            };
+            for chunk in raw_tile.chunks_exact(16) {
+                let px = read_le_f32(chunk, 0);
+                let py = read_le_f32(chunk, 4);
+                let pz = read_le_f32(chunk, 8);
+                let pi = read_le_f32(chunk, 12);
+                let dx = px - cx_f;
+                let dy = py - cy_f;
+                if dx * dx + dy * dy <= radius_sq {
+                    inside_pts.push([px, py, pz, pi]);
                 }
             }
         }
-        Ok(json!({
-            "ok": true,
-            "map_id": map_name,
-            "chunked": false,
-            "chunks": [],
-        }))
+
+        let total_in_radius = inside_pts.len();
+        let stride = if total_in_radius > max_points {
+            total_in_radius.div_ceil(max_points)
+        } else {
+            1
+        };
+        let mut emitted_pts: Vec<[f32; 4]> = Vec::with_capacity(total_in_radius.min(max_points));
+        for pt in inside_pts.into_iter().step_by(stride).take(max_points) {
+            emitted_pts.push(pt);
+        }
+        let (_, frame_id) = read_local_map_identity(&dir);
+        let meta = json!({
+            "name": name_c,
+            "chunked": true,
+            "center": {"x": center_x, "y": center_y},
+            "radius_m": radius_m,
+            "chunk_size_m": chunk_size_m,
+            "total_map_points": total_points,
+            "bounds": {
+                "min": [min_x, min_y, min_z],
+                "max": [max_x, max_y, max_z],
+            },
+            "tiles_loaded": matching_tiles.len(),
+            "count": emitted_pts.len(),
+            "stride": stride,
+        });
+        if want_binary {
+            let mut bin = Vec::with_capacity(emitted_pts.len() * 16);
+            for pt in &emitted_pts {
+                for v in pt {
+                    bin.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Ok((Some(bin), None, meta, frame_id))
+        } else {
+            let rows: Vec<[f64; 3]> = emitted_pts
+                .iter()
+                .map(|p| {
+                    [
+                        ((p[0] as f64) * 1000.0).round() / 1000.0,
+                        ((p[1] as f64) * 1000.0).round() / 1000.0,
+                        ((p[2] as f64) * 1000.0).round() / 1000.0,
+                    ]
+                })
+                .collect();
+            Ok((None, Some(rows), meta, frame_id))
+        }
     })
     .await;
+
     match res {
-        Ok(Ok(val)) => json_response(StatusCode::OK, val),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Ok(Ok((Some(bin), _, meta, frame_id))) => {
+            let mut resp = binary_file_response(bin, "application/octet-stream", None);
+            if let Ok(meta_str) = serde_json::to_string(&meta) {
+                set_header_str(&mut resp, "x-lingtu-map-chunks", &meta_str);
+            }
+            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+            resp
+        }
+        Ok(Ok((None, Some(rows), meta, _))) => {
+            let mut obj = meta.as_object().cloned().unwrap_or_default();
+            obj.insert("schema_version".to_owned(), json!(1));
+            obj.insert("ok".to_owned(), json!(true));
+            obj.insert("points".to_owned(), json!(rows));
+            obj.insert("ts".to_owned(), json!(unix_now_s()));
+            json_response(StatusCode::OK, Value::Object(obj))
+        }
+        Ok(Ok(_)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "map_chunks_error",
+            "Empty chunk response",
+        ),
+        Ok(Err((st, code, msg))) => json_response(
+            st,
+            json!({
+                "ok": false,
+                "error": code,
+                "code": code,
+                "reason_code": code,
+                "message": msg,
+                "detail": {
+                    "reason_code": code,
+                    "message": msg,
+                },
+            }),
+        ),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "map_chunks_error",
@@ -3132,13 +3948,157 @@ pub async fn get_map_chunks(
 pub async fn get_map_surface(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let q = parse_query_map(req.uri());
+    let parse_opt_f64 = |keys: &[&str]| -> Result<Option<f64>, Response> {
+        for &k in keys {
+            if let Some(raw) = q.get(k) {
+                let parsed = raw.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                let Some(val) = parsed else {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_surface_options",
+                        format!("Query parameter '{k}' must be a finite number"),
+                    ));
+                };
+                return Ok(Some(val));
+            }
+        }
+        Ok(None)
+    };
+    let headroom_m = match parse_opt_f64(&["headroom_m", "headroom"]) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let radius_m = match parse_opt_f64(&["radius_m", "radius"]) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let max_hole_area_m2 = match parse_opt_f64(&["max_hole_area_m2", "hole_area"]) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let max_slope = match parse_opt_f64(&["max_slope"]) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    if state.backend.is_live_zenoh() {
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("action".to_owned(), json!("get_surface_map"));
+        cmd.insert("map_id".to_owned(), json!(map_name));
+        if let Some(v) = headroom_m {
+            cmd.insert("headroom_m".to_owned(), json!(v));
+        }
+        if let Some(v) = radius_m {
+            cmd.insert("radius_m".to_owned(), json!(v));
+        }
+        if let Some(v) = max_hole_area_m2 {
+            cmd.insert("max_hole_area_m2".to_owned(), json!(v));
+        }
+        if let Some(v) = max_slope {
+            cmd.insert("max_slope".to_owned(), json!(v));
+        }
+        let backend = Arc::clone(&state.backend);
+        let res = tokio::task::spawn_blocking(move || backend.mapd_query(Value::Object(cmd))).await;
+        return match res {
+            Ok(Ok(Some(reply))) => {
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
+            }
+            Ok(Ok(None)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mapd_unavailable",
+                "mapd did not respond to get_surface_map",
+            ),
+            Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "surface_error",
+                format!("surface query failed: {err}"),
+            ),
+        };
+    }
+
+    let name_c = map_name.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let hr = headroom_m.unwrap_or(0.6);
+        let rad = radius_m.unwrap_or(0.2);
+        let hole = max_hole_area_m2.unwrap_or(0.25);
+        let slope = max_slope.unwrap_or(0.6);
+        if hr <= 0.0 || rad < 0.0 || hole < 0.0 || slope < 0.0 {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_surface_options",
+                "surface map options must be non-negative (headroom_m > 0)".to_owned(),
+            ));
+        }
+        if !dir.is_dir() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "map_not_found",
+                format!("Map '{name_c}' not found"),
+            ));
+        }
+        let pcd_path = dir.join("map.pcd");
+        if pcd_path.is_file() {
+            let (epoch, frame) = read_local_map_identity(&dir);
+            let pts = load_pcd_file(&pcd_path).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "map_pcd_unreadable",
+                    format!("Failed to load map.pcd: {}", e.message),
+                )
+            })?;
+            let build_opts = LtMapSurfaceBuildOptions {
+                resolution: 0.1,
+                headroom: hr,
+                radius: rad,
+                max_hole_area_m2: hole,
+                max_slope: slope,
+            };
+            let idx = SurfaceIndex::build_from_points(&pts, &build_opts).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "surface_build_failed",
+                    e.message,
+                )
+            })?;
+            let preview_opts = LtMapSurfacePreviewOptions {
+                headroom_m: hr,
+                radius_m: rad,
+                max_hole_area_m2: hole,
+                max_slope: slope,
+                content_epoch: epoch,
+                max_points: 30_000,
+            };
+            let raw_json = idx
+                .preview_json(&name_c, "pcd", &frame, &preview_opts)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "surface_preview_failed",
+                        e.message,
+                    )
+                })?;
+            let parsed: Value = serde_json::from_str(&raw_json).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "surface_invalid",
+                    format!("Invalid surface preview JSON: {e}"),
+                )
+            })?;
+            return Ok(parsed);
+        }
         for cand in ["surface.json", "traversability.json", "elevation.json"] {
             let p = dir.join(cand);
             if p.is_file() {
@@ -3177,41 +4137,649 @@ pub async fn get_map_surface(
     }
 }
 
+fn minimap_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_minimap_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = minimap_crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = width * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height);
+    for y in 0..height {
+        raw.push(0); // PNG filter None
+        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut adler_a: u32 = 1;
+    let mut adler_b: u32 = 0;
+    for &b in &raw {
+        adler_a = (adler_a + u32::from(b)) % 65521;
+        adler_b = (adler_b + adler_a) % 65521;
+    }
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let is_final = end == raw.len();
+        let len = (end - offset) as u16;
+        zlib.push(u8::from(is_final));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA color type
+    push_minimap_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_minimap_png_chunk(&mut png, b"IDAT", &zlib);
+    push_minimap_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+struct RenderedMinimap {
+    png_bytes: Vec<u8>,
+    width: usize,
+    height: usize,
+    resolution_m: f64,
+    origin_x: f64,
+    origin_y: f64,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    floor_z: f64,
+    obstacle_z_min: f64,
+    obstacle_z_max: f64,
+    rendered_points: usize,
+}
+
+fn round_n(v: f64, scale: f64) -> f64 {
+    (v * scale).round() / scale
+}
+
+fn render_minimap_from_points(
+    points: &[[f64; 3]],
+    resolution_m: f64,
+    max_dim: usize,
+    z_min: Option<f64>,
+    z_max: Option<f64>,
+) -> RenderedMinimap {
+    const COLOR_BG: [u8; 4] = [15, 23, 42, 255];
+    const COLOR_GROUND: [u8; 4] = [35, 49, 71, 255];
+    const COLOR_GROUND_DENSE: [u8; 4] = [47, 65, 92, 255];
+    const COLOR_WALL_HALO: [u8; 4] = [94, 114, 140, 255];
+    const COLOR_OBSTACLE: [u8; 4] = [214, 226, 240, 255];
+    const COLOR_OBSTACLE_DENSE: [u8; 4] = [248, 250, 252, 255];
+
+    let req_res = resolution_m.clamp(0.05, 0.50);
+    let req_max_dim = max_dim.clamp(64, 1024);
+
+    if points.is_empty() {
+        let width = req_max_dim.min(64);
+        let height = req_max_dim.min(64);
+        let eff_res = 10.0 / (width as f64);
+        let origin_x = -5.0;
+        let origin_y = -5.0;
+        let mut buf = Vec::with_capacity(width * height * 4);
+        for _ in 0..(width * height) {
+            buf.extend_from_slice(&COLOR_BG);
+        }
+        return RenderedMinimap {
+            png_bytes: encode_rgba_png(width, height, &buf),
+            width,
+            height,
+            resolution_m: eff_res,
+            origin_x,
+            origin_y,
+            bounds_min: [origin_x, origin_y, 0.0],
+            bounds_max: [
+                origin_x + (width as f64) * eff_res,
+                origin_y + (height as f64) * eff_res,
+                0.0,
+            ],
+            floor_z: 0.0,
+            obstacle_z_min: z_min.unwrap_or(0.22),
+            obstacle_z_max: z_max.unwrap_or(1.80),
+            rendered_points: 0,
+        };
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut zs: Vec<f64> = Vec::with_capacity(points.len());
+    for &[x, y, z] in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+        zs.push(z);
+    }
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let floor_idx = ((zs.len() as f64) * 0.10) as usize;
+    let floor_z = zs[floor_idx.min(zs.len() - 1)];
+
+    let obs_z_min = z_min.unwrap_or(floor_z + 0.22);
+    let obs_z_max = z_max.unwrap_or(floor_z + 1.80);
+    let ground_z_min = floor_z - 0.20;
+    let ground_z_max = obs_z_min.min(floor_z + 0.18);
+
+    let pad_m = (req_res * 4.0).max(0.5);
+    let span_x = ((max_x - min_x) + 2.0 * pad_m).max(req_res * 4.0);
+    let span_y = ((max_y - min_y) + 2.0 * pad_m).max(req_res * 4.0);
+    let eff_res = req_res
+        .max(span_x / (req_max_dim as f64))
+        .max(span_y / (req_max_dim as f64));
+    let width = ((span_x / eff_res).ceil() as usize).clamp(1, req_max_dim);
+    let height = ((span_y / eff_res).ceil() as usize).clamp(1, req_max_dim);
+    let origin_x = min_x - pad_m;
+    let origin_y = min_y - pad_m;
+
+    let cell_count = width * height;
+    let mut ground_hits = vec![0u8; cell_count];
+    let mut obstacle_hits = vec![0u8; cell_count];
+    let inv_res = 1.0 / eff_res;
+    let max_px = (width - 1) as isize;
+    let max_py = (height - 1) as isize;
+    let mut rendered_points = 0usize;
+
+    for &[x, y, z] in points {
+        let px = (((x - origin_x) * inv_res).floor() as isize).clamp(0, max_px) as usize;
+        let py = (max_py - ((y - origin_y) * inv_res).floor() as isize).clamp(0, max_py) as usize;
+        let idx = py * width + px;
+        if z >= obs_z_min && z <= obs_z_max {
+            obstacle_hits[idx] = obstacle_hits[idx].saturating_add(1);
+            rendered_points += 1;
+        } else if z >= ground_z_min && z <= ground_z_max {
+            ground_hits[idx] = ground_hits[idx].saturating_add(1);
+            rendered_points += 1;
+        }
+    }
+
+    if rendered_points == 0 {
+        for &[x, y, _] in points {
+            let px = (((x - origin_x) * inv_res).floor() as isize).clamp(0, max_px) as usize;
+            let py =
+                (max_py - ((y - origin_y) * inv_res).floor() as isize).clamp(0, max_py) as usize;
+            let idx = py * width + px;
+            obstacle_hits[idx] = obstacle_hits[idx].saturating_add(1);
+            rendered_points += 1;
+        }
+    }
+
+    let mut buf = Vec::with_capacity(cell_count * 4);
+    for idx in 0..cell_count {
+        let color = if obstacle_hits[idx] >= 3 {
+            COLOR_OBSTACLE_DENSE
+        } else if obstacle_hits[idx] > 0 {
+            COLOR_OBSTACLE
+        } else if ground_hits[idx] >= 3 {
+            COLOR_GROUND_DENSE
+        } else if ground_hits[idx] > 0 {
+            COLOR_GROUND
+        } else {
+            COLOR_BG
+        };
+        buf.extend_from_slice(&color);
+    }
+
+    for py in 0..height {
+        for px in 0..width {
+            if obstacle_hits[py * width + px] == 0 {
+                continue;
+            }
+            for (dy, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let ny = py as isize + dy;
+                let nx = px as isize + dx;
+                if ny >= 0 && ny < height as isize && nx >= 0 && nx < width as isize {
+                    let nidx = (ny as usize) * width + (nx as usize);
+                    if obstacle_hits[nidx] == 0 && ground_hits[nidx] == 0 {
+                        let off = nidx * 4;
+                        buf[off..off + 4].copy_from_slice(&COLOR_WALL_HALO);
+                    }
+                }
+            }
+        }
+    }
+
+    RenderedMinimap {
+        png_bytes: encode_rgba_png(width, height, &buf),
+        width,
+        height,
+        resolution_m: eff_res,
+        origin_x,
+        origin_y,
+        bounds_min: [round_n(min_x, 10_000.0), round_n(min_y, 10_000.0), round_n(min_z, 10_000.0)],
+        bounds_max: [round_n(max_x, 10_000.0), round_n(max_y, 10_000.0), round_n(max_z, 10_000.0)],
+        floor_z,
+        obstacle_z_min: obs_z_min,
+        obstacle_z_max: obs_z_max,
+        rendered_points,
+    }
+}
+
+fn render_minimap_from_pgm(dir: &Path) -> Option<RenderedMinimap> {
+    let pgm_path = ["map.pgm", "occupancy.pgm"]
+        .into_iter()
+        .map(|f| dir.join(f))
+        .find(|p| p.is_file())?;
+    let raw = read_regular_file_bytes(&pgm_path).ok()?;
+    // Parse binary P5 PGM header (skipping comments).
+    let mut pos = 0usize;
+    let next_token = |data: &[u8], i: &mut usize| -> Option<String> {
+        loop {
+            while *i < data.len() && data[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+            if *i < data.len() && data[*i] == b'#' {
+                while *i < data.len() && data[*i] != b'\n' {
+                    *i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *i;
+        while *i < data.len() && !data[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i == start {
+            return None;
+        }
+        std::str::from_utf8(&data[start..*i]).ok().map(str::to_owned)
+    };
+    if next_token(&raw, &mut pos)?.as_str() != "P5" {
+        return None;
+    }
+    let width = next_token(&raw, &mut pos)?.parse::<usize>().ok()?;
+    let height = next_token(&raw, &mut pos)?.parse::<usize>().ok()?;
+    let _maxval = next_token(&raw, &mut pos)?.parse::<u32>().ok()?;
+    if pos < raw.len() && raw[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let pixels = raw.get(pos..pos + width.checked_mul(height)?)?;
+
+    let (mut resolution_m, mut origin_x, mut origin_y) = (0.05_f64, 0.0_f64, 0.0_f64);
+    for yaml_name in ["map.yaml", "occupancy.yaml"] {
+        if let Ok(yaml_raw) = fs::read_to_string(dir.join(yaml_name)) {
+            if let Ok(val) = serde_yaml::from_str::<Value>(&yaml_raw) {
+                if let Some(r) = val.get("resolution").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0) {
+                    resolution_m = r;
+                }
+                if let Some(arr) = val.get("origin").and_then(Value::as_array) {
+                    if let Some(ox) = arr.first().and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                        origin_x = ox;
+                    }
+                    if let Some(oy) = arr.get(1).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                        origin_y = oy;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    const COLOR_BG: [u8; 4] = [15, 23, 42, 255];
+    const COLOR_GROUND: [u8; 4] = [35, 49, 71, 255];
+    const COLOR_OBSTACLE: [u8; 4] = [214, 226, 240, 255];
+    let mut buf = Vec::with_capacity(width * height * 4);
+    let mut rendered = 0usize;
+    for &p in pixels {
+        let c = if p < 100 {
+            rendered += 1;
+            COLOR_OBSTACLE
+        } else if p > 220 {
+            rendered += 1;
+            COLOR_GROUND
+        } else {
+            COLOR_BG
+        };
+        buf.extend_from_slice(&c);
+    }
+    Some(RenderedMinimap {
+        png_bytes: encode_rgba_png(width, height, &buf),
+        width,
+        height,
+        resolution_m,
+        origin_x,
+        origin_y,
+        bounds_min: [origin_x, origin_y, 0.0],
+        bounds_max: [
+            origin_x + (width as f64) * resolution_m,
+            origin_y + (height as f64) * resolution_m,
+            0.0,
+        ],
+        floor_z: 0.0,
+        obstacle_z_min: 0.22,
+        obstacle_z_max: 1.80,
+        rendered_points: rendered,
+    })
+}
+
 pub async fn get_map_minimap(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let res = tokio::task::spawn_blocking(move || {
-        for (file, ct) in [
-            ("minimap.png", "image/png"),
-            ("occupancy.png", "image/png"),
-            ("occupancy.pgm", "image/x-portable-graymap"),
-        ] {
-            let p = dir.join(file);
-            if p.exists() {
-                let bytes = read_regular_file_bytes(&p)?;
-                return Ok((bytes, ct));
+    let q = parse_query_map(req.uri());
+    let format = q
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_owned());
+    if format != "png" && format != "json" {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_minimap_format",
+            "format must be 'png' or 'json'",
+        );
+    }
+    let resolution_m = match q.get("resolution_m") {
+        Some(raw) => match raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.05 && *v <= 0.50) {
+            Some(v) => v,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_resolution",
+                    "resolution_m must be within [0.05, 0.50]",
+                );
             }
+        },
+        None => 0.10,
+    };
+    let max_dim = match q.get("max_dim") {
+        Some(raw) => match raw.trim().parse::<usize>().ok().filter(|v| (64..=1024).contains(v)) {
+            Some(v) => v,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_max_dim",
+                    "max_dim must be within [64, 1024]",
+                );
+            }
+        },
+        None => 512,
+    };
+    let z_min = match q.get("z_min") {
+        Some(raw) => match raw.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+            Some(v) => Some(v),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_z_bounds",
+                    "z_min must be finite",
+                );
+            }
+        },
+        None => None,
+    };
+    let z_max = match q.get("z_max") {
+        Some(raw) => match raw.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+            Some(v) => Some(v),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_z_bounds",
+                    "z_max must be finite",
+                );
+            }
+        },
+        None => None,
+    };
+    if let (Some(lo), Some(hi)) = (z_min, z_max) {
+        if lo >= hi {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_z_bounds",
+                "z_min must be less than z_max",
+            );
         }
-        Err((
-            StatusCode::NOT_FOUND,
-            "minimap_not_found",
-            "Minimap image not found".to_owned(),
-        ))
+    }
+    let requested_epoch = match q.get("content_epoch") {
+        Some(raw) => match raw.trim().parse::<i64>().ok().filter(|&v| v > 0) {
+            Some(v) => Some(v),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_content_epoch",
+                    "content_epoch must be a positive integer",
+                );
+            }
+        },
+        None => None,
+    };
+    let max_points = q
+        .get("max_points")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60_000)
+        .clamp(100, 200_000);
+
+    let backend = Arc::clone(&state.backend);
+    let name_c = map_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (rendered, actual_epoch, frame_id, point_count) = if backend.is_live_zenoh() {
+            let reply = backend
+                .mapd_query(json!({
+                    "action": "get_map_points",
+                    "map_id": name_c,
+                    "max_points": max_points,
+                }))
+                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "mapd_unavailable",
+                        "mapd did not respond to get_map_points".to_owned(),
+                    )
+                })?;
+            if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                let st = mapd_error_status(&reply);
+                let msg = reply
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Saved map minimap is unavailable.")
+                    .to_owned();
+                return Err((st, "map_minimap_unavailable", msg));
+            }
+            if reply.get("map_id").and_then(Value::as_str).map(str::trim) != Some(name_c.as_str()) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "minimap_identity_changed",
+                    "Saved map minimap identity changed; retry".to_owned(),
+                ));
+            }
+            let epoch = reply
+                .get("content_epoch")
+                .and_then(Value::as_i64)
+                .filter(|&e| e > 0)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "invalid_content_epoch",
+                        "Saved map content_epoch is invalid.".to_owned(),
+                    )
+                })?;
+            if requested_epoch.is_some_and(|req_ep| req_ep != epoch) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "minimap_epoch_mismatch",
+                    "Saved map minimap content changed; refresh the map list".to_owned(),
+                ));
+            }
+            let frame = reply
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(normalize_frame_id)
+                .unwrap_or_else(|| "map".to_owned());
+            let mut pts = Vec::new();
+            if let Some(arr) = reply.get("points").and_then(Value::as_array) {
+                pts.reserve(arr.len());
+                for item in arr {
+                    if let Some(triple) = item.as_array() {
+                        if triple.len() >= 3 {
+                            if let (Some(x), Some(y), Some(z)) = (
+                                triple[0].as_f64(),
+                                triple[1].as_f64(),
+                                triple[2].as_f64(),
+                            ) {
+                                if x.is_finite() && y.is_finite() && z.is_finite() {
+                                    pts.push([x, y, z]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let total = reply
+                .get("point_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(pts.len() as u64);
+            let rendered = render_minimap_from_points(&pts, resolution_m, max_dim, z_min, z_max);
+            (rendered, epoch, frame, total)
+        } else {
+            if !dir.is_dir() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "map_not_found",
+                    format!("Map '{name_c}' not found"),
+                ));
+            }
+            let (epoch, frame) = read_local_map_identity(&dir);
+            if requested_epoch.is_some_and(|req_ep| req_ep != epoch) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "minimap_epoch_mismatch",
+                    "Saved map minimap content changed; refresh the map list".to_owned(),
+                ));
+            }
+            let pcd_path = dir.join("map.pcd");
+            if pcd_path.is_file() {
+                if let Ok(sampled) = load_pcd_sampled_file(&pcd_path, max_points as u64) {
+                    let pts: Vec<[f64; 3]> = sampled
+                        .points
+                        .iter()
+                        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+                        .map(|p| [p.x as f64, p.y as f64, p.z as f64])
+                        .collect();
+                    let rendered =
+                        render_minimap_from_points(&pts, resolution_m, max_dim, z_min, z_max);
+                    (rendered, epoch, frame, sampled.total_points)
+                } else if let Some(rendered) = render_minimap_from_pgm(&dir) {
+                    let cnt = rendered.rendered_points as u64;
+                    (rendered, epoch, frame, cnt)
+                } else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "map_pcd_unreadable",
+                        "Failed to read map.pcd for minimap".to_owned(),
+                    ));
+                }
+            } else if let Some(rendered) = render_minimap_from_pgm(&dir) {
+                let cnt = rendered.rendered_points as u64;
+                (rendered, epoch, frame, cnt)
+            } else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "minimap_not_found",
+                    "Map point cloud or 2D occupancy grid not found".to_owned(),
+                ));
+            }
+        };
+
+        let meta = json!({
+            "schema_version": 1,
+            "map_id": name_c,
+            "content_epoch": actual_epoch,
+            "frame_id": frame_id,
+            "width": rendered.width,
+            "height": rendered.height,
+            "resolution_m": round_n(rendered.resolution_m, 1_000_000.0),
+            "origin_x": round_n(rendered.origin_x, 1_000_000.0),
+            "origin_y": round_n(rendered.origin_y, 1_000_000.0),
+            "bounds": {
+                "min": rendered.bounds_min,
+                "max": rendered.bounds_max,
+            },
+            "floor_z": round_n(rendered.floor_z, 10_000.0),
+            "obstacle_z_min": round_n(rendered.obstacle_z_min, 10_000.0),
+            "obstacle_z_max": round_n(rendered.obstacle_z_max, 10_000.0),
+            "point_count": point_count,
+            "rendered_points": rendered.rendered_points,
+            "coordinate_convention": "x_right_y_up_top_left_pixel",
+            "mime_type": "image/png",
+        });
+        Ok((rendered.png_bytes, meta, actual_epoch, frame_id))
     })
     .await;
+
     match res {
-        Ok(Ok((bytes, ct))) => binary_file_response(bytes, ct, None),
+        Ok(Ok((png_bytes, meta, actual_epoch, frame_id))) => {
+            let cache_ctrl = if requested_epoch == Some(actual_epoch) {
+                "private, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
+            if format == "json" {
+                let mut obj = meta.as_object().cloned().unwrap_or_default();
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert(
+                    "image_png_b64".to_owned(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
+                );
+                obj.insert("ts".to_owned(), json!(unix_now_s()));
+                let mut resp = json_response(StatusCode::OK, Value::Object(obj));
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+                resp
+            } else {
+                let mut resp = binary_file_response(png_bytes, "image/png", None);
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+                set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
+                set_header_str(&mut resp, "x-lingtu-content-epoch", &actual_epoch.to_string());
+                set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+                if let Ok(meta_str) = serde_json::to_string(&meta) {
+                    set_header_str(&mut resp, "x-lingtu-minimap-meta", &meta_str);
+                }
+                resp
+            }
+        }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "minimap_error",
-            format!("minimap lookup failed: {err}"),
+            format!("minimap render failed: {err}"),
         ),
     }
 }
@@ -3221,6 +4789,85 @@ fn load_json_array_file(path: &Path) -> Vec<Value> {
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .unwrap_or_default()
+}
+
+fn translate_no_go_set_command(
+    map_name: &str,
+    body: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let region = body.get("region").unwrap_or(body);
+    let region_id = body
+        .get("region_id")
+        .or_else(|| region.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_no_go",
+                "region.id (or region_id) is required".to_owned(),
+            )
+        })?;
+    let expected_epoch = body
+        .get("expected_content_epoch")
+        .or_else(|| body.get("content_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let extract_axis = |flat_key: &str, arr_key: &str, idx: usize| -> Option<f64> {
+        body.get(flat_key)
+            .or_else(|| region.get(flat_key))
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                region
+                    .get(arr_key)
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.get(idx))
+                    .and_then(Value::as_f64)
+            })
+            .filter(|v| v.is_finite())
+    };
+    let (Some(min_x), Some(min_y), Some(min_z), Some(max_x), Some(max_y), Some(max_z)) = (
+        extract_axis("min_x", "min", 0),
+        extract_axis("min_y", "min", 1),
+        extract_axis("min_z", "min", 2),
+        extract_axis("max_x", "max", 0),
+        extract_axis("max_y", "max", 1),
+        extract_axis("max_z", "max", 2),
+    ) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_no_go",
+            "No-go region requires finite min/max 3D bounds".to_owned(),
+        ));
+    };
+    let mut cmd = serde_json::Map::new();
+    cmd.insert("action".to_owned(), json!("set_no_go_region"));
+    cmd.insert("map_id".to_owned(), json!(map_name));
+    cmd.insert("expected_content_epoch".to_owned(), json!(expected_epoch));
+    cmd.insert("region_id".to_owned(), json!(region_id));
+    cmd.insert("min_x".to_owned(), json!(min_x));
+    cmd.insert("min_y".to_owned(), json!(min_y));
+    cmd.insert("min_z".to_owned(), json!(min_z));
+    cmd.insert("max_x".to_owned(), json!(max_x));
+    cmd.insert("max_y".to_owned(), json!(max_y));
+    cmd.insert("max_z".to_owned(), json!(max_z));
+    if let Some(label) = body
+        .get("region_label")
+        .or_else(|| region.get("label"))
+        .and_then(Value::as_str)
+    {
+        cmd.insert("region_label".to_owned(), json!(label));
+    }
+    if let Some(kind) = body
+        .get("region_kind")
+        .or_else(|| region.get("kind"))
+        .and_then(Value::as_str)
+    {
+        cmd.insert("region_kind".to_owned(), json!(kind));
+    }
+    Ok(Value::Object(cmd))
 }
 
 pub async fn get_map_no_go(
@@ -3236,23 +4883,36 @@ pub async fn get_map_no_go(
         let backend = Arc::clone(&state.backend);
         let name_c = map_name.clone();
         let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "get_no_go_zones", "map_id": name_c}))
+            backend.mapd_query(json!({"action": "get_no_go_regions", "map_id": name_c}))
         })
         .await;
-        if let Ok(Ok(Some(reply))) = res {
-            return json_response(StatusCode::OK, reply);
-        }
+        return match res {
+            Ok(Ok(Some(reply))) => {
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
+            }
+            Ok(Ok(None)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mapd_unavailable",
+                "mapd did not respond to get_no_go_regions",
+            ),
+            Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no_go_error",
+                format!("no_go read failed: {err}"),
+            ),
+        };
     }
     let res = tokio::task::spawn_blocking(move || {
         if !dir.is_dir() {
             return Err((StatusCode::NOT_FOUND, "map_not_found", "Map not found".to_owned()));
         }
         let regions = load_json_array_file(&dir.join("no_go_zones.json"));
-        let epoch = fs::read_to_string(dir.join("metadata.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|m| m.get("content_epoch").and_then(Value::as_i64))
-            .unwrap_or(1);
+        let (epoch, _) = read_local_map_identity(&dir);
         Ok((regions, epoch))
     })
     .await;
@@ -3261,6 +4921,7 @@ pub async fn get_map_no_go(
             StatusCode::OK,
             json!({
                 "ok": true,
+                "success": true,
                 "map_id": map_name,
                 "content_epoch": epoch,
                 "regions": regions,
@@ -3287,26 +4948,24 @@ pub async fn put_map_no_go(
         Err(resp) => return resp,
     };
     if state.backend.is_live_zenoh() {
+        let cmd = match translate_no_go_set_command(&map_name, &body) {
+            Ok(c) => c,
+            Err((st, code, msg)) => return error_response(st, code, msg),
+        };
         let backend = Arc::clone(&state.backend);
-        let mut cmd = body.clone();
-        if let Some(obj) = cmd.as_object_mut() {
-            obj.insert("action".to_owned(), json!("upsert_no_go_zone"));
-            obj.insert("map_id".to_owned(), json!(map_name));
-        }
         let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
         return match res {
             Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                json_response(if ok { StatusCode::OK } else { StatusCode::CONFLICT }, reply)
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
             }
             Ok(Ok(None)) => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mapd_unavailable",
-                "mapd did not respond to no_go update",
+                "mapd did not respond to set_no_go_region",
             ),
             Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
             Err(err) => error_response(
@@ -3323,10 +4982,17 @@ pub async fn put_map_no_go(
         let mut regions = load_json_array_file(&dir.join("no_go_zones.json"));
         let mut region = body.get("region").cloned().unwrap_or(body);
         if let Some(obj) = region.as_object_mut() {
-            if obj.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            if obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
                 obj.insert(
                     "id".to_owned(),
-                    json!(format!("nogo-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])),
+                    json!(format!(
+                        "nogo-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    )),
                 );
             }
         }
@@ -3353,6 +5019,7 @@ pub async fn put_map_no_go(
             StatusCode::OK,
             json!({
                 "ok": true,
+                "success": true,
                 "map_id": map_name,
                 "region": region,
                 "regions": regions,
@@ -3375,7 +5042,14 @@ pub async fn delete_map_no_go(
 ) -> Response {
     let q = parse_query_map(req.uri());
     let region_id = q.get("region_id").or_else(|| q.get("id")).cloned();
-    delete_map_no_go_inner(state, name, region_id, q.get("expected_content_epoch").and_then(|s| s.parse::<i64>().ok())).await
+    delete_map_no_go_inner(
+        state,
+        name,
+        region_id,
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
 }
 
 pub async fn delete_map_no_go_by_id(
@@ -3384,14 +5058,21 @@ pub async fn delete_map_no_go_by_id(
     req: Request,
 ) -> Response {
     let q = parse_query_map(req.uri());
-    delete_map_no_go_inner(state, name, Some(region_id), q.get("expected_content_epoch").and_then(|s| s.parse::<i64>().ok())).await
+    delete_map_no_go_inner(
+        state,
+        name,
+        Some(region_id),
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
 }
 
 async fn delete_map_no_go_inner(
     state: Arc<GatewayState>,
     name: String,
     region_id: Option<String>,
-    expected_epoch: Option<i64>,
+    expected_epoch: Option<u64>,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
@@ -3399,30 +5080,42 @@ async fn delete_map_no_go_inner(
         Err(resp) => return resp,
     };
     if state.backend.is_live_zenoh() {
+        let Some(rid) = region_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_region_id",
+                "region_id is required to delete a no-go region",
+            );
+        };
         let backend = Arc::clone(&state.backend);
         let name_c = map_name.clone();
+        let epoch_val = expected_epoch.unwrap_or(0);
         let res = tokio::task::spawn_blocking(move || {
             backend.mapd_query(json!({
-                "action": "delete_no_go_zone",
+                "action": "delete_no_go_region",
                 "map_id": name_c,
-                "region_id": region_id,
-                "expected_content_epoch": expected_epoch,
+                "region_id": rid,
+                "expected_content_epoch": epoch_val,
             }))
         })
         .await;
         return match res {
             Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                json_response(if ok { StatusCode::OK } else { StatusCode::CONFLICT }, reply)
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
             }
             Ok(Ok(None)) => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mapd_unavailable",
-                "mapd did not respond to delete_no_go_zone",
+                "mapd did not respond to delete_no_go_region",
             ),
             Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
             Err(err) => error_response(
@@ -3449,7 +5142,13 @@ async fn delete_map_no_go_inner(
     match res {
         Ok(Ok(regions)) => json_response(
             StatusCode::OK,
-            json!({"ok": true, "map_id": map_name, "regions": regions, "count": regions.len()}),
+            json!({
+                "ok": true,
+                "success": true,
+                "map_id": map_name,
+                "regions": regions,
+                "count": regions.len(),
+            }),
         ),
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
@@ -3472,25 +5171,50 @@ pub async fn get_map_stairs(
     if state.backend.is_live_zenoh() {
         let backend = Arc::clone(&state.backend);
         let name_c = map_name.clone();
-        if let Ok(Ok(Some(reply))) = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "get_stairs", "map_id": name_c}))
+        let res = tokio::task::spawn_blocking(move || {
+            backend.mapd_query(json!({"action": "list_stairs", "map_id": name_c}))
         })
-        .await
-        {
-            return json_response(StatusCode::OK, reply);
-        }
+        .await;
+        return match res {
+            Ok(Ok(Some(reply))) => {
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
+            }
+            Ok(Ok(None)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mapd_unavailable",
+                "mapd did not respond to list_stairs",
+            ),
+            Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stairs_error",
+                format!("stairs lookup failed: {err}"),
+            ),
+        };
     }
     let res = tokio::task::spawn_blocking(move || {
         if !dir.is_dir() {
             return Err((StatusCode::NOT_FOUND, "map_not_found", "Map not found".to_owned()));
         }
-        Ok(load_json_array_file(&dir.join("stairs.json")))
+        let (epoch, _) = read_local_map_identity(&dir);
+        Ok((load_json_array_file(&dir.join("stairs.json")), epoch))
     })
     .await;
     match res {
-        Ok(Ok(stairs)) => json_response(
+        Ok(Ok((stairs, epoch))) => json_response(
             StatusCode::OK,
-            json!({"ok": true, "map_id": map_name, "stairs": stairs, "count": stairs.len()}),
+            json!({
+                "ok": true,
+                "success": true,
+                "map_id": map_name,
+                "content_epoch": epoch,
+                "stairs": stairs,
+                "count": stairs.len(),
+            }),
         ),
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
@@ -3501,9 +5225,9 @@ pub async fn get_map_stairs(
     }
 }
 
-pub async fn put_map_stairs(
+pub async fn put_map_stair(
     State(state): State<Arc<GatewayState>>,
-    AxumPath(name): AxumPath<String>,
+    AxumPath((name, stair_id)): AxumPath<(String, String)>,
     JsonBody(body): JsonBody<Value>,
 ) -> Response {
     let map_name = name.trim().to_owned();
@@ -3511,45 +5235,68 @@ pub async fn put_map_stairs(
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let clean_stair_id = stair_id.trim().to_owned();
+    if !is_safe_id(&clean_stair_id) {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_stair",
+            "Invalid stair_id",
+        );
+    }
     if state.backend.is_live_zenoh() {
+        let Ok(annotation_json) = serde_json::to_string(&body) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_stair",
+                "Failed to serialize stair annotation",
+            );
+        };
         let backend = Arc::clone(&state.backend);
-        let mut cmd = body.clone();
-        if let Some(obj) = cmd.as_object_mut() {
-            obj.insert("action".to_owned(), json!("set_stairs"));
-            obj.insert("map_id".to_owned(), json!(map_name));
-        }
-        let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
+        let name_c = map_name.clone();
+        let sid_c = clean_stair_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            backend.mapd_query(json!({
+                "action": "set_stair",
+                "map_id": name_c,
+                "stair_id": sid_c,
+                "annotation_json": annotation_json,
+            }))
+        })
+        .await;
         return match res {
             Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                json_response(if ok { StatusCode::OK } else { StatusCode::CONFLICT }, reply)
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
             }
             Ok(Ok(None)) => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mapd_unavailable",
-                "mapd did not respond to set_stairs",
+                "mapd did not respond to set_stair",
             ),
             Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
             Err(err) => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "mapd_query_error",
-                format!("stairs save failed: {err}"),
+                format!("stair save failed: {err}"),
             ),
         };
     }
+    let sid_c = clean_stair_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         if !dir.is_dir() {
             return Err((StatusCode::NOT_FOUND, "map_not_found", "Map not found".to_owned()));
         }
-        let stairs = body
-            .get("stairs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_else(|| vec![body]);
+        let (epoch, _) = read_local_map_identity(&dir);
+        let mut stairs = load_json_array_file(&dir.join("stairs.json"));
+        let mut entry = body;
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("id".to_owned(), Value::String(sid_c.clone()));
+        }
+        stairs.retain(|s| s.get("id").and_then(Value::as_str) != Some(sid_c.as_str()));
+        stairs.push(entry);
         let raw = serde_json::to_vec_pretty(&stairs).unwrap_or_default();
         fs::write(dir.join("stairs.json"), raw).map_err(|e| {
             (
@@ -3558,79 +5305,140 @@ pub async fn put_map_stairs(
                 format!("Failed to write stairs.json: {e}"),
             )
         })?;
-        Ok(stairs)
+        Ok((stairs, epoch))
     })
     .await;
     match res {
-        Ok(Ok(stairs)) => json_response(
+        Ok(Ok((stairs, epoch))) => json_response(
             StatusCode::OK,
-            json!({"ok": true, "map_id": map_name, "stairs": stairs, "count": stairs.len()}),
+            json!({
+                "ok": true,
+                "success": true,
+                "map_id": map_name,
+                "content_epoch": epoch,
+                "stairs": stairs,
+                "count": stairs.len(),
+            }),
         ),
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stairs_error",
-            format!("stairs save failed: {err}"),
+            format!("stair save failed: {err}"),
         ),
     }
 }
 
-pub async fn delete_map_stairs(
+pub async fn delete_map_stair(
     State(state): State<Arc<GatewayState>>,
-    AxumPath(name): AxumPath<String>,
+    AxumPath((name, stair_id)): AxumPath<(String, String)>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     let dir = match map_dir_checked(&state, &map_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let clean_stair_id = stair_id.trim().to_owned();
+    if !is_safe_id(&clean_stair_id) {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_stair",
+            "Invalid stair_id",
+        );
+    }
+    let q = parse_query_map(req.uri());
+    let content_epoch = q
+        .get("content_epoch")
+        .or_else(|| q.get("expected_content_epoch"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
     if state.backend.is_live_zenoh() {
         let backend = Arc::clone(&state.backend);
         let name_c = map_name.clone();
+        let sid_c = clean_stair_id.clone();
         let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "delete_stairs", "map_id": name_c}))
+            backend.mapd_query(json!({
+                "action": "delete_stair",
+                "map_id": name_c,
+                "stair_id": sid_c,
+                "content_epoch": content_epoch,
+            }))
         })
         .await;
         return match res {
             Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                json_response(if ok { StatusCode::OK } else { StatusCode::CONFLICT }, reply)
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
             }
             Ok(Ok(None)) => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mapd_unavailable",
-                "mapd did not respond to delete_stairs",
+                "mapd did not respond to delete_stair",
             ),
             Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
             Err(err) => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "mapd_query_error",
-                format!("stairs delete failed: {err}"),
+                format!("stair delete failed: {err}"),
             ),
         };
     }
+    let sid_c = clean_stair_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         if !dir.is_dir() {
             return Err((StatusCode::NOT_FOUND, "map_not_found", "Map not found".to_owned()));
         }
-        let p = dir.join("stairs.json");
-        if p.exists() {
-            let _ = fs::remove_file(p);
+        let (epoch, _) = read_local_map_identity(&dir);
+        if content_epoch > 0 && content_epoch != epoch as u64 {
+            return Err((
+                StatusCode::CONFLICT,
+                "content_epoch_conflict",
+                "Stair delete content_epoch does not match saved map".to_owned(),
+            ));
         }
-        Ok(())
+        let mut stairs = load_json_array_file(&dir.join("stairs.json"));
+        let before = stairs.len();
+        stairs.retain(|s| s.get("id").and_then(Value::as_str) != Some(sid_c.as_str()));
+        if stairs.len() == before {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "stair_not_found",
+                format!("Stair '{sid_c}' not found"),
+            ));
+        }
+        let raw = serde_json::to_vec_pretty(&stairs).unwrap_or_default();
+        fs::write(dir.join("stairs.json"), raw).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stairs_save_failed",
+                format!("Failed to write stairs.json: {e}"),
+            )
+        })?;
+        Ok((stairs, epoch))
     })
     .await;
     match res {
-        Ok(Ok(())) => json_response(StatusCode::OK, json!({"ok": true, "map_id": map_name, "stairs": []})),
+        Ok(Ok((stairs, epoch))) => json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "success": true,
+                "map_id": map_name,
+                "content_epoch": epoch,
+                "stairs": stairs,
+                "count": stairs.len(),
+            }),
+        ),
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stairs_error",
-            format!("stairs delete failed: {err}"),
+            format!("stair delete failed: {err}"),
         ),
     }
 }
@@ -3646,26 +5454,26 @@ pub async fn post_build_occupancy(
         Err(resp) => return resp,
     };
     if state.backend.is_live_zenoh() {
+        let mut cmd = match body {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        cmd.insert("action".to_owned(), json!("build_occupancy_snapshot"));
+        cmd.insert("map_id".to_owned(), json!(map_name));
         let backend = Arc::clone(&state.backend);
-        let mut cmd = body.clone();
-        if let Some(obj) = cmd.as_object_mut() {
-            obj.insert("action".to_owned(), json!("build_occupancy_artifact"));
-            obj.insert("map_id".to_owned(), json!(map_name));
-        }
-        let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
+        let res = tokio::task::spawn_blocking(move || backend.mapd_query(Value::Object(cmd))).await;
         return match res {
             Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                json_response(if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST }, reply)
+                let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+                json_response(
+                    if ok { StatusCode::OK } else { mapd_error_status(&reply) },
+                    reply,
+                )
             }
             Ok(Ok(None)) => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mapd_unavailable",
-                "mapd did not respond to build_occupancy_artifact",
+                "mapd did not respond to build_occupancy_snapshot",
             ),
             Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
             Err(err) => error_response(
@@ -3675,25 +5483,18 @@ pub async fn post_build_occupancy(
             ),
         };
     }
-    let res = tokio::task::spawn_blocking(move || {
-        if !dir.is_dir() || !dir.join("map.pcd").is_file() {
-            return Err((StatusCode::NOT_FOUND, "map_not_found", "Map or map.pcd not found".to_owned()));
-        }
-        Ok(())
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => json_response(
-            StatusCode::OK,
-            json!({"ok": true, "success": true, "map_id": map_name, "occupancy_ok": true, "ts": unix_now_s()}),
-        ),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "build_occupancy_error",
-            format!("build_occupancy failed: {err}"),
-        ),
+    if !dir.is_dir() || !dir.join("map.pcd").is_file() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            "Map or map.pcd not found",
+        );
     }
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "mapd_unavailable",
+        "Native mapd is required to build occupancy snapshots",
+    )
 }
 
 pub async fn get_map_voxel_edits(
@@ -3708,13 +5509,44 @@ pub async fn get_map_voxel_edits(
     if state.backend.is_live_zenoh() {
         let backend = Arc::clone(&state.backend);
         let name_c = map_name.clone();
-        if let Ok(Ok(Some(reply))) = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "list_voxel_edits", "map_id": name_c}))
+        let res = tokio::task::spawn_blocking(move || {
+            backend.mapd_query(json!({"action": "get_voxel_edits", "map_id": name_c}))
         })
-        .await
-        {
-            return json_response(StatusCode::OK, reply);
-        }
+        .await;
+        return match res {
+            Ok(Ok(Some(reply))) => {
+                if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                    return json_response(mapd_error_status(&reply), reply);
+                }
+                let edits = reply
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                json_response(
+                    StatusCode::OK,
+                    json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "success": true,
+                        "map_id": map_name,
+                        "edits": edits,
+                        "count": edits.len(),
+                    }),
+                )
+            }
+            Ok(Ok(None)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mapd_unavailable",
+                "mapd did not respond to get_voxel_edits",
+            ),
+            Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "voxel_edits_error",
+                format!("voxel edits lookup failed: {err}"),
+            ),
+        };
     }
     let res = tokio::task::spawn_blocking(move || {
         if !dir.is_dir() {
@@ -3726,7 +5558,14 @@ pub async fn get_map_voxel_edits(
     match res {
         Ok(Ok(edits)) => json_response(
             StatusCode::OK,
-            json!({"ok": true, "map_id": map_name, "edits": edits, "count": edits.len()}),
+            json!({
+                "schema_version": 1,
+                "ok": true,
+                "success": true,
+                "map_id": map_name,
+                "edits": edits,
+                "count": edits.len(),
+            }),
         ),
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
         Err(err) => error_response(

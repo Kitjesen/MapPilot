@@ -314,3 +314,47 @@ def test_gateway_stack_sidecar_loopback(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("LINGTU_AGENT_HOST", "0.0.0.0")
     with pytest.raises(ValueError, match="loopback"):
         gateway(port=5050)
+
+
+# Verify _format_env_file -> _read_session_env_file round-trips quoted values for shutdown stop.
+def test_session_env_roundtrip_and_shutdown_stop(tmp_path: Path) -> None:
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from lingtu.real.switch import _format_env_file, _read_session_env_file, stop_native_motion
+
+    status_file = tmp_path / "nav_endpoint_status.json"
+    env_file = tmp_path / "session.env"
+    original = {
+        "LINGTU_DDS_DOMAIN_ID": "17",
+        "LINGTU_NAV_STATUS_FILE": str(status_file),
+        "LINGTU_EXTRA": r'a\b"c$d',
+    }
+    env_file.write_text(_format_env_file(original), encoding="utf-8")
+    decoded = _read_session_env_file(env_file)
+    assert decoded == original
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_runner(cmd, **_kwargs):
+        captured_cmds.append(list(cmd))
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        req_id = cmd[cmd.index("--request-id") + 1]
+        status_file.write_text(
+            json.dumps({
+                "stamp_s": time.time(),
+                "motion_stop_evidence": {
+                    "request_id": req_id,
+                    "state": "CONFIRMED",
+                    "reason": "zero_output_confirmed",
+                },
+            }),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    stop_native_motion(decoded, runner=fake_runner)
+    stop_cmd = captured_cmds[1]
+    assert stop_cmd[stop_cmd.index("--domain-id") + 1] == "17"

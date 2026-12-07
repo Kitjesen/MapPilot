@@ -708,9 +708,12 @@ impl RuntimeModeController {
                 } else {
                     MapActivationOp::Clear
                 };
+                // Only an explicit rejection (!accepted) guarantees mapd left state unchanged.
+                // A timeout or transport error leaves mapd's active map unconfirmed, so treat
+                // runtime as mutated to trigger stationary fallback recovery.
                 let (map_ack, epoch) = backend
                     .map_activation_with_epoch(map_op, &map_id, &reason_owned)
-                    .map_err(|e| (e, false))?;
+                    .map_err(|e| (e, true))?;
                 if !map_ack.accepted {
                     return Err((
                         format!("mapd rejected activation: {}", map_ack.reason),
@@ -964,6 +967,77 @@ mod tests {
             last_nav.1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Map activation timeout leaves mapd state ambiguous and must trigger stationary fallback,
+    // whereas an explicit rejection leaves runtime untouched without destructive fallback.
+    #[tokio::test]
+    async fn activation_timeout_triggers_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::state::{CommandOutcome, GoalDispatch, PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome};
+
+        struct TimeoutOnceBackend {
+            inner: Arc<OfflineMockBackend>,
+            mode: &'static str,
+            calls: AtomicUsize,
+        }
+        impl RuntimeBackend for TimeoutOnceBackend {
+            fn is_live_zenoh(&self) -> bool { false }
+            fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
+            fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
+            fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
+            fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
+            fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
+            fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
+            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<(), String> { self.inner.send_operator_control(s, e, q, a, t, r) }
+            fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
+            fn send_explore_command(&self, k: i32, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, rt, mid, r) }
+            fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
+            fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> { self.inner.mapd_query(req) }
+            fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    if self.mode == "timeout" {
+                        return Err("mapd activation query timed out".to_owned());
+                    }
+                    return Ok(CommandOutcome {
+                        accepted: false,
+                        request_id: "rej-1".to_owned(),
+                        task_id: String::new(),
+                        reason: "map_not_found".to_owned(),
+                    });
+                }
+                self.inner.map_activation(op, map_id, reason)
+            }
+            fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
+            fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { None }
+            fn send_plan_preview(&self, x: f64, y: f64, z: f64, r: f64, t: f64) -> Result<PlanPreviewOutcome, String> { self.inner.send_plan_preview(x, y, z, r, t) }
+        }
+
+        let mock_to = OfflineMockBackend::new();
+        mock_to.set_stop_confirmed(true);
+        let st_to = GatewayState::new(
+            GatewayConfig::default(),
+            Arc::new(TimeoutOnceBackend { inner: mock_to.clone(), mode: "timeout", calls: AtomicUsize::new(0) }),
+        );
+        let err_to = st_to
+            .mode_controller
+            .switch(&st_to, serde_json::from_value(json!({"mode": "map"})).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err_to.fallback_applied, "ambiguous timeout must run stationary fallback");
+
+        let mock_rej = OfflineMockBackend::new();
+        mock_rej.set_stop_confirmed(true);
+        let st_rej = GatewayState::new(
+            GatewayConfig::default(),
+            Arc::new(TimeoutOnceBackend { inner: mock_rej.clone(), mode: "reject", calls: AtomicUsize::new(0) }),
+        );
+        let err_rej = st_rej
+            .mode_controller
+            .switch(&st_rej, serde_json::from_value(json!({"mode": "map"})).unwrap())
+            .await
+            .unwrap_err();
+        assert!(!err_rej.fallback_applied, "explicit rejection must skip destructive fallback");
     }
 }
 
