@@ -466,8 +466,16 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                     "ieskf_converged": ltlio_degeneracy["converged"],
                 }
             )
+        prev_tf = self._last_map_odom_tf
+        tf_invalid_state = faulted or state in {"STALE", "LOST", "FAULT"}
+        map_from_odom_transform = None
+        if not tf_invalid_state and isinstance(payload.get("map_odom_tf"), Mapping):
+            map_from_odom_transform = map_from_odom_transform_from_mapping(payload["map_odom_tf"])
+            if map_from_odom_transform is not None:
+                status["map_odom_tf"] = map_from_odom_transform_to_dict(map_from_odom_transform)
+
         invalidation: dict[str, Any] | None = None
-        if source_boundary_reason is not None:
+        if source_boundary_reason is not None and map_from_odom_transform is None:
             invalidation = self._invalidate_map_odom_tf(
                 reason=source_boundary_reason,
                 stamp_s=stamp_s,
@@ -475,19 +483,16 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                 source_epoch=source_epoch,
                 reset=True,
             )
-
-        map_from_odom_transform = None
-        if isinstance(payload.get("map_odom_tf"), Mapping):
-            map_from_odom_transform = map_from_odom_transform_from_mapping(payload["map_odom_tf"])
-            if map_from_odom_transform is not None:
-                status["map_odom_tf"] = map_from_odom_transform_to_dict(map_from_odom_transform)
-        if map_from_odom_transform is None and self._last_map_odom_tf is not None:
+        elif map_from_odom_transform is None and self._last_map_odom_tf is not None:
+            inv_reason = (
+                f"slam_state_{state.lower()}"
+                if tf_invalid_state
+                else "map_odom_tf_invalid"
+                if "map_odom_tf" in payload
+                else "map_odom_tf_missing"
+            )
             invalidation = self._invalidate_map_odom_tf(
-                reason=(
-                    "map_odom_tf_invalid"
-                    if "map_odom_tf" in payload
-                    else "map_odom_tf_missing"
-                ),
+                reason=inv_reason,
                 stamp_s=stamp_s,
                 runtime_id=runtime_id,
                 source_epoch=source_epoch,
@@ -505,7 +510,10 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             status["gnss_fusion_health"] = dict(payload["gnss_fusion_health"])
         if isinstance(payload.get("elevator"), Mapping):
             status["elevator"] = dict(payload["elevator"])
-        if status["map_frame_jump"]:
+        if status["map_frame_jump"] or (
+            source_boundary_reason is not None and map_from_odom_transform is not None
+        ):
+            self._last_map_odom_tf = prev_tf
             jump_event = self._map_frame_jump_event(status, stamp_s)
             if jump_event:
                 status["map_frame_jump_event"] = jump_event
@@ -879,6 +887,15 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             "odom_age_ms": round(age_s * 1000.0, 1),
             "status_snapshot_age_s": age_s,
         }
+        if self._last_map_odom_tf is not None:
+            invalidation = self._invalidate_map_odom_tf(
+                reason="slam_runtime_status_stale",
+                stamp_s=status["ts"],
+                runtime_id=status["runtime_instance_id"],
+                source_epoch=status["source_epoch"],
+                reset=False,
+            )
+            status["map_odom_tf"] = dict(invalidation)
         self.localization_status.publish(status)
         self.localization_quality.publish(0.0)
         self.alive.publish(False)

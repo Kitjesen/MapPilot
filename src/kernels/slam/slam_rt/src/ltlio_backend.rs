@@ -524,6 +524,9 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "relocalization_max_fitness") {
         gate.max_fitness = v;
         track_gate.max_fitness = v;
+        if v.is_finite() && v > 0.0 {
+            reloc.map_icp.seed_max_mse = v;
+        }
     }
     if let Some(v) = yaml_i64(doc, "relocalization_min_inliers") {
         gate.min_inliers = v.max(0) as i32;
@@ -1276,6 +1279,15 @@ impl LtlioBackend {
         } else {
             "unloaded".to_owned()
         };
+        if self.mode == SlamMode::Localization {
+            // Switching saved maps invalidates any previous map->odom transform.
+            self.outputs.map_odom_tf = None;
+            self.outputs.state = SlamState::Localizing;
+            self.outputs.confidence = 0.0;
+            self.outputs.reason = "awaiting_relocalization".to_owned();
+            self.outputs.source_epoch = new_source_epoch();
+            self.localizing_since = Some(Instant::now());
+        }
         let cloud_pts: Vec<PointXyzit> = reloc
             .saved_map_cloud()
             .iter()
@@ -1762,6 +1774,10 @@ impl SlamBackend for LtlioBackend {
                 self.outputs.state = SlamState::Localizing;
                 self.outputs.confidence = 0.0;
                 self.outputs.reason = "awaiting_relocalization".to_owned();
+                self.outputs.source_epoch = new_source_epoch();
+                if self.outputs.map_loaded {
+                    self.outputs.relocalization_state = "ready".to_owned();
+                }
                 Status::ok("mode_localization")
             }
         }

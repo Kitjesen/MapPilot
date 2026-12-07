@@ -464,6 +464,19 @@ impl<const B: usize> BlockSparseSystem<B> {
         }
     }
 
+    pub fn grad_inf_norm(&self) -> f64 {
+        let mut max_g = 0.0_f64;
+        for g in &self.grad {
+            for &v in g {
+                let a = v.abs();
+                if a > max_g {
+                    max_g = a;
+                }
+            }
+        }
+        max_g
+    }
+
     /// Compute a greedy Minimum-Degree permutation for `n_blocks > 16` to reduce Cholesky fill-in.
     pub(crate) fn compute_min_degree_order(&self) -> Vec<usize> {
         let n = self.n_blocks;
@@ -986,6 +999,8 @@ pub fn solve_gravity_pgo(
     let lambda_factor = config.lambda_factor;
     let max_lambda = 1e12;
     let mut iterations = 0usize;
+    let mut step_converged = false;
+    let mut solver_failed = false;
 
     for _iter in 0..config.max_iterations {
         sys.clear();
@@ -1083,6 +1098,11 @@ pub fn solve_gravity_pgo(
             }
         }
 
+        if sys.grad_inf_norm() <= 1e-10 {
+            step_converged = true;
+            break;
+        }
+
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut candidate = states.clone();
@@ -1114,26 +1134,31 @@ pub fn solve_gravity_pgo(
         }
 
         iterations += 1;
-        let decrease = if accepted {
-            (prev_cost - current_cost).abs()
-        } else {
-            0.0
-        };
+        if !accepted {
+            solver_failed = true;
+            break;
+        }
+        let decrease = (prev_cost - current_cost).abs();
         let abs_ok = decrease <= config.absolute_error_tol;
         let rel_ok = if prev_cost > 0.0 {
             decrease / prev_cost <= config.relative_error_tol
         } else {
             true
         };
-        if !accepted || abs_ok || rel_ok {
+        if abs_ok || rel_ok {
+            step_converged = true;
             break;
         }
     }
 
     report.iterations = iterations;
     report.final_cost = current_cost;
-    let converged = iterations < config.max_iterations;
+    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
     report.converged = u8::from(converged);
+    if solver_failed {
+        report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
+        return (Vec::new(), report);
+    }
     if !converged
         || !initial_cost.is_finite()
         || !current_cost.is_finite()
@@ -1267,6 +1292,8 @@ pub fn solve_se3_pgo(
     let lambda_factor = config.lambda_factor;
     let max_lambda = 1e12;
     let mut iterations = 0usize;
+    let mut step_converged = false;
+    let mut solver_failed = false;
 
     for _iter in 0..config.max_iterations {
         sys.clear();
@@ -1400,6 +1427,11 @@ pub fn solve_se3_pgo(
             sys.add_grad(idx - 1, &g_blk);
         }
 
+        if sys.grad_inf_norm() <= 1e-10 {
+            step_converged = true;
+            break;
+        }
+
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut candidate = states.clone();
@@ -1441,26 +1473,31 @@ pub fn solve_se3_pgo(
         }
 
         iterations += 1;
-        let decrease = if accepted {
-            (prev_cost - current_cost).abs()
-        } else {
-            0.0
-        };
+        if !accepted {
+            solver_failed = true;
+            break;
+        }
+        let decrease = (prev_cost - current_cost).abs();
         let abs_ok = decrease <= config.absolute_error_tol;
         let rel_ok = if prev_cost > 0.0 {
             decrease / prev_cost <= config.relative_error_tol
         } else {
             true
         };
-        if !accepted || abs_ok || rel_ok {
+        if abs_ok || rel_ok {
+            step_converged = true;
             break;
         }
     }
 
     report.iterations = iterations;
     report.final_cost = current_cost;
-    let converged = iterations < config.max_iterations;
+    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
     report.converged = u8::from(converged);
+    if solver_failed {
+        report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
+        return (Vec::new(), report);
+    }
     if !converged
         || !initial_cost.is_finite()
         || !current_cost.is_finite()

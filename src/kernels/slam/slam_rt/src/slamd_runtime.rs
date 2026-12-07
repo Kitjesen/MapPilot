@@ -1238,6 +1238,7 @@ pub fn status_snapshot_json(
 \"source_epoch\":{},\
 \"map_points\":{},\
 \"saved_map_points\":{},\
+\"saved_map_revision\":{},\
 \"global_mapping\":{},\
 \"registered_cloud_frame_id\":\"{}\",\
 \"map_cloud_frame_id\":\"{}\",\
@@ -1318,6 +1319,7 @@ pub fn status_snapshot_json(
         out.source_epoch,
         map_points,
         saved_map_points,
+        out.saved_map_revision,
         global_mapping_json(out),
         json_escape(registered_cloud_frame_id),
         json_escape(map_cloud_frame_id),
@@ -2441,6 +2443,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
 
     let mut manual_relocalization = ManualRelocalization::new();
     let mut travel_distance = TravelDistance::new();
+    let mut last_snapshot_jump_seq: u64 = 0;
     let stop_file_path = (!cli.stop_file.is_empty()).then(|| PathBuf::from(&cli.stop_file));
 
     let write_manual_reply = |bus: &ZenohSlamBus,
@@ -3569,8 +3572,14 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     slam_tick_hz: slam_tick_rate.hz(),
                     processed_scan_hz: processed_scan_rate.hz(),
                 };
+                let mut snap_out = out.clone();
+                if snap_out.map_frame_jump_sequence > last_snapshot_jump_seq {
+                    // Latch discrete relocalization jumps across 50 Hz ticks until 10 Hz snapshot emits them.
+                    snap_out.map_frame_jump = true;
+                    last_snapshot_jump_seq = snap_out.map_frame_jump_sequence;
+                }
                 let snapshot = status_snapshot_json(
-                    &out,
+                    &snap_out,
                     &slam_config.backend,
                     mode_label,
                     &rates,

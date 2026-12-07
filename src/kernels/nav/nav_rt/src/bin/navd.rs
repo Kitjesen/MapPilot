@@ -537,11 +537,9 @@ impl NavdRuntime {
             std::process::id(),
             now_boottime_ns().max(1)
         );
-        let cache_dir = if !cfg.map_path.is_empty() {
-            Path::new(&cfg.map_path).parent().map(|p| p.join(".nav"))
-        } else {
-            None
-        };
+        // Let GlobalPlanWorker resolve <map_dir>/.nav per loaded map so online map
+        // switches never pin later maps onto the startup map's cache directory.
+        let cache_dir: Option<PathBuf> = None;
         let mut smoother = LtNavSmootherState::default();
         let _ = smoother.configure(&cfg.smoother_config());
         let estop = load_estop_latch(cfg.estop_latch_file.as_deref());

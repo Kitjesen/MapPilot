@@ -735,21 +735,39 @@ struct SessionInner {
     map_loaded: bool,
     map_identity: MapIdentity,
     map_path: PathBuf,
+    map_file_stamp: Option<(u64, i64)>,
     prepared: Option<PreparedState>,
     map_load_count: u64,
     prepare_count: u64,
     cache_load_count: u64,
 }
 
+fn read_file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
 impl SessionInner {
     fn load_map(&mut self, map_path: &Path, identity: &MapIdentity) -> Result<(), SessionError> {
-        if self.map_loaded && self.map_identity.same_map(identity) {
+        let file_stamp = read_file_stamp(map_path);
+        if self.map_loaded
+            && self.map_identity.same_map(identity)
+            && self.map_path == map_path
+            && self.map_file_stamp == file_stamp
+        {
             return Ok(());
         }
         require_pcd_map_path(map_path)?;
         self.map_loaded = true;
         self.map_identity = identity.clone();
         self.map_path = map_path.to_path_buf();
+        self.map_file_stamp = file_stamp;
         self.prepared = None;
         Ok(())
     }
@@ -854,6 +872,7 @@ impl PlannerSession {
                 map_loaded: false,
                 map_identity: MapIdentity::default(),
                 map_path: PathBuf::new(),
+                map_file_stamp: None,
                 prepared: None,
                 map_load_count: 0,
                 prepare_count: 0,

@@ -834,11 +834,20 @@ fn chord_metrics(
             }
         }
         if (cx, cy) != last_col {
+            let prev_col = last_col;
             last_col = (cx, cy);
             let (cell, idx) = column_ground_surface_at_col(index, cx, cy, pz, res, dev_tol)?;
             if let Some(prev) = prev_cz {
                 let diff = (cell.z - prev).abs();
-                if diff > step_cells {
+                let max_slope = f64::from(surface.graph_config().max_slope.max(0.0));
+                let allowed_step = if max_slope > 0.0 && prev_col.0 != i32::MIN {
+                    let col_run = ((cx - prev_col.0) as f64).hypot((cy - prev_col.1) as f64);
+                    let slope_step = ((max_slope * col_run + 1e-6).floor() as i32).max(1);
+                    step_cells.min(slope_step)
+                } else {
+                    step_cells
+                };
+                if diff > allowed_step {
                     return None;
                 }
                 total_rise += diff as f64 * res;

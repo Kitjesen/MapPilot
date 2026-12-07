@@ -1734,17 +1734,51 @@ pub fn build_2d_artifacts(
     let cols = (((max_x + pad - origin_x) / resolution).ceil() as i32).clamp(1, 4096);
     let rows = (((max_y + pad - origin_y) / resolution).ceil() as i32).clamp(1, 4096);
     let n = (rows as usize) * (cols as usize);
-    let mut grid = vec![-1i8; n];
+    // Estimate local ground elevation per 1.0 m tile (10x10 cells) so ramps,
+    // slopes, and non-zero/multi-floor ground levels classify obstacles relative
+    // to local floor height instead of a hardcoded z = 0 plane.
+    const TILE_CELLS: i32 = 10;
+    let tile_cols = ((cols + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
+    let tile_rows = ((rows + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
+    let mut tile_min_z = vec![f32::INFINITY; tile_rows * tile_cols];
     for p in pts {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            continue;
+        }
         let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
         let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
         if col < 0 || col >= cols || row < 0 || row >= rows {
             continue;
         }
+        let tc = (col / TILE_CELLS) as usize;
+        let tr = (row / TILE_CELLS) as usize;
+        let tidx = tr * tile_cols + tc;
+        if p.z < tile_min_z[tidx] {
+            tile_min_z[tidx] = p.z;
+        }
+    }
+
+    let mut grid = vec![-1i8; n];
+    for p in pts {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            continue;
+        }
+        let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+        let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+        if col < 0 || col >= cols || row < 0 || row >= rows {
+            continue;
+        }
+        let tc = (col / TILE_CELLS) as usize;
+        let tr = (row / TILE_CELLS) as usize;
+        let mut ground_z = tile_min_z[tr * tile_cols + tc];
+        if !ground_z.is_finite() {
+            ground_z = 0.0;
+        }
+        let dz = p.z - ground_z;
         let idx = (row as usize) * (cols as usize) + (col as usize);
-        if p.z > 0.25 && p.z < 1.8 {
+        if dz > 0.25 && dz < 1.8 {
             grid[idx] = 100;
-        } else if grid[idx] < 0 {
+        } else if dz <= 0.25 && grid[idx] < 0 {
             grid[idx] = 0;
         }
     }

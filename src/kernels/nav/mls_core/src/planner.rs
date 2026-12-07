@@ -421,7 +421,12 @@ pub(crate) fn derive_surface_and_graph_config(
     } else {
         stride
     };
-    let step_cells = ((cfg.max_step_height / resolution - 1e-9).ceil() as i32).max(0);
+    // Match ground_query::step_limits (.floor()) so graph edges never exceed max_step_height.
+    let step_cells = if cfg.max_step_height > 0.0 {
+        ((cfg.max_step_height / resolution + 1e-9).floor() as i32).max(1)
+    } else {
+        0
+    };
     let wall_clearance_cells = if resolution > 0.0 && cfg.robot_radius > 0.0 {
         ((cfg.robot_radius / resolution + 1e-9).floor() as i32).max(0)
     } else {

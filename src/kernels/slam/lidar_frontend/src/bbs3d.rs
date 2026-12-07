@@ -2296,11 +2296,10 @@ impl Bbs3dLocalizer {
         if cancelled.load(AtomicOrdering::Acquire) {
             return Bbs3dResult::cancelled_result(elapsed_ms);
         }
-        if timed_out.load(AtomicOrdering::Acquire) {
-            return Bbs3dResult::timed_out_result(elapsed_ms);
-        }
-
         let Some(leaf) = best_leaf else {
+            if timed_out.load(AtomicOrdering::Acquire) {
+                return Bbs3dResult::timed_out_result(elapsed_ms);
+            }
             return Bbs3dResult::failure("bbs3d_no_match", elapsed_ms);
         };
 
