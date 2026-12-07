@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod http_util;
 pub mod mode_controller;
+pub mod png;
 pub mod proxy;
 pub mod routes;
 pub mod state;

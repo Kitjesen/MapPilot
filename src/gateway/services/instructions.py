@@ -83,7 +83,8 @@ def submit_instruction(
             "execution_confirmed": False, "motor_confirmed": False,
         }
     if agent is not None:
-        receipt = (agent.handle_instruction_control(text, run_id)
+        # An empty run_id means "current task"; only an explicit id must match.
+        receipt = (agent.handle_instruction_control(text, run_id or None)
                    if operation else agent.run_agent_task(text))
         receipt = json.loads(receipt) if isinstance(receipt, str) else receipt
         run_id = str(receipt.get("run_id") or "")

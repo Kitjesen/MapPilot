@@ -8,11 +8,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
+use base64::Engine as _;
 use http::{header, HeaderName, HeaderValue, StatusCode};
 use lingtu_map_core_rs::common::{LtMapBounds, LtMapPointXyz};
 use lingtu_map_core_rs::pcd::{
     filter_pcd_points, load_pcd_sampled_file, write_binary_xyz_pcd_file, LtMapPcdFilterOptions,
 };
+use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
 use lingtu_nav_client::client::make_request_id;
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
 use serde::{Deserialize, Serialize};
@@ -3700,29 +3702,417 @@ pub async fn get_saved_map_points(
     }
 }
 
-/// Signal `chunks_not_available` (404) so the dashboard falls back to full/preview PCD.
+fn chunk_error(st: StatusCode, code: &str, msg: &str) -> Response {
+    json_response(
+        st,
+        json!({
+            "ok": false,
+            "error": code,
+            "code": code,
+            "reason_code": code,
+            "message": msg,
+            "detail": {"reason_code": code, "message": msg},
+        }),
+    )
+}
+
+fn le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn le_f32(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+/// Serve `<map>/.chunks` tiles (written by mapd/slamd for large maps) around a focus.
+/// A 404 `chunks_not_available` tells the dashboard to fall back to `/pcd`.
 pub async fn get_map_chunks(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    let dir = match map_dir_checked(&state, &map_name) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let q = parse_query_map(req.uri());
+    let num = |k: &str, d: f64| q.get(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
+    let (center_x, center_y, radius_raw) = (num("x", 0.0), num("y", 0.0), num("radius", 30.0));
+    if !center_x.is_finite() || !center_y.is_finite() || !radius_raw.is_finite() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_chunk_query",
+            "Chunk query coordinates must be finite",
+        );
+    }
+    let radius_m = radius_raw.clamp(1.0, 200.0);
+    let max_points = q
+        .get("max_points")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60_000)
+        .clamp(1, 200_000);
+    let want_json = q.get("format").map(|s| s.trim()) == Some("json");
+
+    let name_c = map_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let chunks_dir = dir.join(".chunks");
+        let Ok(manifest) = fs::read(chunks_dir.join("manifest.bin")) else {
+            return Err("chunks_not_available");
+        };
+        if manifest.len() < 72
+            || manifest[0..8] != MANIFEST_MAGIC
+            || le_u32(&manifest, 8) != MANIFEST_VERSION
+        {
+            return Err("chunks_unreadable");
+        }
+        let tile_count = le_u32(&manifest, 12) as usize;
+        let total_points = u64::from_le_bytes(manifest[32..40].try_into().unwrap());
+        let chunk_size_m = le_f32(&manifest, 40) as f64;
+        if !chunk_size_m.is_finite() || chunk_size_m <= 0.0 {
+            return Err("chunks_unreadable");
+        }
+        let bounds: Vec<f64> = (0..6).map(|i| le_f32(&manifest, 44 + i * 4) as f64).collect();
+        let cell = |v: f64| (v / chunk_size_m).floor() as i32;
+        let (min_cx, max_cx) = (cell(center_x - radius_m), cell(center_x + radius_m));
+        let (min_cy, max_cy) = (cell(center_y - radius_m), cell(center_y + radius_m));
+
+        let mut tiles = Vec::new();
+        for rec in manifest[72..].chunks_exact(16).take(tile_count) {
+            let cx = le_u32(rec, 0) as i32;
+            let cy = le_u32(rec, 4) as i32;
+            if le_u32(rec, 8) > 0 && (min_cx..=max_cx).contains(&cx) && (min_cy..=max_cy).contains(&cy) {
+                tiles.push((cx, cy));
+            }
+        }
+
+        let radius_sq = (radius_m * radius_m) as f32;
+        let (fx, fy) = (center_x as f32, center_y as f32);
+        let mut inside: Vec<[f32; 4]> = Vec::new();
+        for &(cx, cy) in &tiles {
+            let Ok(tile) = fs::read(chunks_dir.join(format!("c_{cx}_{cy}.bin"))) else {
+                continue;
+            };
+            for p in tile.chunks_exact(16) {
+                let pt = [le_f32(p, 0), le_f32(p, 4), le_f32(p, 8), le_f32(p, 12)];
+                let (dx, dy) = (pt[0] - fx, pt[1] - fy);
+                if dx * dx + dy * dy <= radius_sq {
+                    inside.push(pt);
+                }
+            }
+        }
+        let stride = inside.len().div_ceil(max_points).max(1);
+        let emitted: Vec<[f32; 4]> = inside.into_iter().step_by(stride).take(max_points).collect();
+        let (_, frame_id) = read_local_map_identity(&dir);
+        let meta = json!({
+            "name": name_c,
+            "chunked": true,
+            "center": {"x": center_x, "y": center_y},
+            "radius_m": radius_m,
+            "chunk_size_m": chunk_size_m,
+            "total_map_points": total_points,
+            "bounds": {"min": &bounds[0..3], "max": &bounds[3..6]},
+            "tiles_loaded": tiles.len(),
+            "count": emitted.len(),
+            "stride": stride,
+        });
+        Ok((emitted, meta, frame_id))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((pts, meta, frame_id))) => {
+            if want_json {
+                let rows: Vec<[f64; 3]> = pts
+                    .iter()
+                    .map(|p| [0, 1, 2].map(|i| ((p[i] as f64) * 1000.0).round() / 1000.0))
+                    .collect();
+                let mut obj = meta.as_object().cloned().unwrap_or_default();
+                obj.insert("schema_version".to_owned(), json!(1));
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert("points".to_owned(), json!(rows));
+                obj.insert("ts".to_owned(), json!(unix_now_s()));
+                return json_response(StatusCode::OK, Value::Object(obj));
+            }
+            let bin: Vec<u8> = pts.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let mut resp = binary_file_response(bin, "application/octet-stream", None);
+            set_header_str(&mut resp, "x-lingtu-map-chunks", &meta.to_string());
+            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+            resp
+        }
+        Ok(Err("chunks_not_available")) => chunk_error(
+            StatusCode::NOT_FOUND,
+            "chunks_not_available",
+            "Spatial chunks are not built for this map yet.",
+        ),
+        Ok(Err(code)) => chunk_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            "Spatial chunk manifest is invalid",
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "map_chunks_error",
+            format!("map chunks lookup failed: {err}"),
+        ),
+    }
+}
+
+struct Minimap {
+    png: Vec<u8>,
+    width: usize,
+    height: usize,
+    resolution_m: f64,
+    origin_x: f64,
+    origin_y: f64,
+    floor_z: f64,
+    obstacle_z_min: f64,
+    obstacle_z_max: f64,
+    rendered_points: usize,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+}
+
+/// Top-down raster matching `src/gateway/maps/minimap.py` (x right, y up, top-left pixel).
+fn render_minimap(
+    points: &[[f64; 3]],
+    resolution_m: f64,
+    max_dim: usize,
+    z_min: Option<f64>,
+    z_max: Option<f64>,
+) -> Minimap {
+    const BG: [u8; 4] = [15, 23, 42, 255];
+    const GROUND: [u8; 4] = [35, 49, 71, 255];
+    const GROUND_DENSE: [u8; 4] = [47, 65, 92, 255];
+    const HALO: [u8; 4] = [94, 114, 140, 255];
+    const OBSTACLE: [u8; 4] = [214, 226, 240, 255];
+    const OBSTACLE_DENSE: [u8; 4] = [248, 250, 252, 255];
+
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in points {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    if points.is_empty() {
+        (lo, hi) = ([-5.0, -5.0, 0.0], [5.0, 5.0, 0.0]);
+    }
+    let mut zs: Vec<f64> = points.iter().map(|p| p[2]).collect();
+    zs.sort_by(f64::total_cmp);
+    let floor_z = zs.get(zs.len() / 10).copied().unwrap_or(0.0);
+    let obs_lo = z_min.unwrap_or(floor_z + 0.22);
+    let obs_hi = z_max.unwrap_or(floor_z + 1.80);
+    let (ground_lo, ground_hi) = (floor_z - 0.20, obs_lo.min(floor_z + 0.18));
+
+    let pad = (resolution_m * 4.0).max(0.5);
+    let span_x = (hi[0] - lo[0] + 2.0 * pad).max(resolution_m * 4.0);
+    let span_y = (hi[1] - lo[1] + 2.0 * pad).max(resolution_m * 4.0);
+    let res = resolution_m
+        .max(span_x / max_dim as f64)
+        .max(span_y / max_dim as f64);
+    let width = ((span_x / res).ceil() as usize).clamp(1, max_dim);
+    let height = ((span_y / res).ceil() as usize).clamp(1, max_dim);
+    let (origin_x, origin_y) = (lo[0] - pad, lo[1] - pad);
+
+    let mut ground = vec![0u8; width * height];
+    let mut obstacle = vec![0u8; width * height];
+    let mut rendered = 0usize;
+    for p in points {
+        let px = (((p[0] - origin_x) / res) as isize).clamp(0, width as isize - 1) as usize;
+        let row = (((p[1] - origin_y) / res) as isize).clamp(0, height as isize - 1) as usize;
+        let idx = (height - 1 - row) * width + px;
+        if (obs_lo..=obs_hi).contains(&p[2]) {
+            obstacle[idx] = obstacle[idx].saturating_add(1);
+            rendered += 1;
+        } else if (ground_lo..=ground_hi).contains(&p[2]) {
+            ground[idx] = ground[idx].saturating_add(1);
+            rendered += 1;
+        }
+    }
+
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for i in 0..width * height {
+        let c = match (obstacle[i], ground[i]) {
+            (o, _) if o >= 3 => OBSTACLE_DENSE,
+            (o, _) if o > 0 => OBSTACLE,
+            (_, g) if g >= 3 => GROUND_DENSE,
+            (_, g) if g > 0 => GROUND,
+            _ => BG,
+        };
+        rgba.extend_from_slice(&c);
+    }
+    for y in 0..height {
+        for x in 0..width {
+            if obstacle[y * width + x] == 0 {
+                continue;
+            }
+            for (dy, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let (ny, nx) = (y as isize + dy, x as isize + dx);
+                if ny < 0 || nx < 0 || ny >= height as isize || nx >= width as isize {
+                    continue;
+                }
+                let n = ny as usize * width + nx as usize;
+                if obstacle[n] == 0 && ground[n] == 0 {
+                    rgba[n * 4..n * 4 + 4].copy_from_slice(&HALO);
+                }
+            }
+        }
+    }
+
+    Minimap {
+        png: crate::png::encode_rgba(width, height, &rgba),
+        width,
+        height,
+        resolution_m: res,
+        origin_x,
+        origin_y,
+        floor_z,
+        obstacle_z_min: obs_lo,
+        obstacle_z_max: obs_hi,
+        rendered_points: rendered,
+        bounds_min: lo,
+        bounds_max: hi,
+    }
+}
+
+/// Mobile tap-to-navigate raster rendered from mapd's saved-map points.
+pub async fn get_map_minimap(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+    req: Request,
 ) -> Response {
     let map_name = name.trim().to_owned();
     if let Err(resp) = map_dir_checked(&state, &map_name) {
         return resp;
     }
-    json_response(
-        StatusCode::NOT_FOUND,
-        json!({
-            "ok": false,
-            "error": "chunks_not_available",
-            "code": "chunks_not_available",
-            "reason_code": "chunks_not_available",
-            "message": "Spatial chunks are not served by this gateway; use /pcd",
-            "detail": {
-                "reason_code": "chunks_not_available",
-                "message": "Spatial chunks are not served by this gateway; use /pcd",
-            },
-        }),
-    )
+    if !state.backend.is_live_zenoh() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapd_unavailable",
+            "Native mapd is required for minimap",
+        );
+    }
+    let q = parse_query_map(req.uri());
+    let as_json = q.get("format").map(|s| s.trim()) == Some("json");
+    let f64_q = |k: &str| q.get(k).and_then(|s| s.trim().parse::<f64>().ok());
+    let resolution_m = f64_q("resolution_m").unwrap_or(0.10);
+    let max_dim = q
+        .get("max_dim")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(512);
+    let (z_min, z_max) = (f64_q("z_min"), f64_q("z_max"));
+    let expected_epoch = q.get("content_epoch").and_then(|s| s.trim().parse::<i64>().ok());
+    if !(0.05..=0.50).contains(&resolution_m)
+        || !(64..=1024).contains(&max_dim)
+        || matches!((z_min, z_max), (Some(lo), Some(hi)) if lo >= hi)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_minimap_query",
+            "resolution_m in [0.05, 0.50], max_dim in [64, 1024], z_min < z_max",
+        );
+    }
+
+    let backend = Arc::clone(&state.backend);
+    let name_c = map_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let reply = backend
+            .mapd_query(json!({"action": "get_map_points", "map_id": name_c, "max_points": 60_000}))
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mapd_unavailable",
+                    "mapd did not respond to get_map_points".to_owned(),
+                )
+            })?;
+        if reply.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err((
+                mapd_error_status(&reply),
+                "map_minimap_unavailable",
+                "Saved map minimap is unavailable.".to_owned(),
+            ));
+        }
+        let epoch = reply.get("content_epoch").and_then(Value::as_i64).unwrap_or(0);
+        if expected_epoch.is_some_and(|e| e != epoch) {
+            return Err((
+                StatusCode::CONFLICT,
+                "minimap_epoch_mismatch",
+                "Saved map minimap content changed; refresh the map list".to_owned(),
+            ));
+        }
+        let frame = reply
+            .get("frame_id")
+            .and_then(Value::as_str)
+            .map(normalize_frame_id)
+            .unwrap_or_else(|| "map".to_owned());
+        let pts: Vec<[f64; 3]> = reply
+            .get("points")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let t = p.as_array()?;
+                        Some([t.first()?.as_f64()?, t.get(1)?.as_f64()?, t.get(2)?.as_f64()?])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = reply
+            .get("point_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(pts.len() as u64);
+        let m = render_minimap(&pts, resolution_m, max_dim, z_min, z_max);
+        let meta = json!({
+            "schema_version": 1,
+            "map_id": name_c,
+            "content_epoch": epoch,
+            "frame_id": frame,
+            "width": m.width,
+            "height": m.height,
+            "resolution_m": m.resolution_m,
+            "origin_x": m.origin_x,
+            "origin_y": m.origin_y,
+            "bounds": {"min": m.bounds_min, "max": m.bounds_max},
+            "floor_z": m.floor_z,
+            "obstacle_z_min": m.obstacle_z_min,
+            "obstacle_z_max": m.obstacle_z_max,
+            "point_count": total,
+            "rendered_points": m.rendered_points,
+            "coordinate_convention": "x_right_y_up_top_left_pixel",
+            "mime_type": "image/png",
+        });
+        Ok((m.png, meta, epoch, frame))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((png_bytes, meta, epoch, frame_id))) => {
+            if as_json {
+                let mut obj = meta.as_object().cloned().unwrap_or_default();
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert(
+                    "image_png_b64".to_owned(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
+                );
+                obj.insert("ts".to_owned(), json!(unix_now_s()));
+                return json_response(StatusCode::OK, Value::Object(obj));
+            }
+            let mut resp = binary_file_response(png_bytes, "image/png", None);
+            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
+            set_header_str(&mut resp, "x-lingtu-content-epoch", &epoch.to_string());
+            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
+            set_header_str(&mut resp, "x-lingtu-minimap-meta", &meta.to_string());
+            resp
+        }
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "minimap_error",
+            format!("minimap render failed: {err}"),
+        ),
+    }
 }
 
 pub async fn get_map_surface(

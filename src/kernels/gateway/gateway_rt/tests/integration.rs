@@ -3936,6 +3936,47 @@ async fn step3_maps_annotations_and_locations_parity() {
         http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
     assert_eq!(st, StatusCode::CONFLICT);
 
+    // 4c. Live minimap renders mapd points as PNG/JSON and rejects stale epochs.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "map_id": "hall",
+        "frame_id": "map",
+        "content_epoch": 4,
+        "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.8]],
+    })));
+    let (st, hdrs, png_bytes) = http_req(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?content_epoch=4",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
+    assert!(hdrs.get("x-lingtu-minimap-meta").is_some());
+    let (st, mm) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?format=json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mm["image_png_b64"].as_str().unwrap().len() > 16);
+    assert_eq!(mm["rendered_points"], 3);
+    let (st, _) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
     // B. Artifact headers, chunks 404 fallback, offline fail-closed, and locations.
     let srv = spawn_server("step3_artifacts", |_, ws| {
         let hall = ws.maps_dir.join("hall");
@@ -3981,6 +4022,39 @@ async fn step3_maps_annotations_and_locations_parity() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(ch_404["detail"]["reason_code"], "chunks_not_available");
+
+    let chunk_pts = vec![
+        LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 2.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
+    ];
+    let plan = lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan(
+        &chunk_pts, 20.0, 1, 100, 1,
+    );
+    assert!(plan.should_write);
+    let chunks_dir = srv._workspace.maps_dir.join("hall").join(".chunks");
+    fs::create_dir_all(&chunks_dir).unwrap();
+    fs::write(chunks_dir.join("manifest.bin"), &plan.manifest_bytes).unwrap();
+    for tile in &plan.tiles {
+        fs::write(
+            chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy)),
+            &tile.payload_bytes,
+        )
+        .unwrap();
+    }
+    let (st, hdrs, ch_bin) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/chunks?format=binary&x=1&y=1&radius=5",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_meta: Value =
+        serde_json::from_str(hdrs.get("x-lingtu-map-chunks").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(ch_meta["count"], 2);
+    assert_eq!(ch_bin.len(), 2 * 16);
 
     // 7. Offline mapd-owned routes fail closed (503) instead of competing with mapd.
     let (st, _) =

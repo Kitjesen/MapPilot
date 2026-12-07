@@ -1665,27 +1665,6 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
     }
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let crc_start = out.len();
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_ieee(&out[crc_start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
 fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
     let w = frame.width as usize;
     let h = frame.height as usize;
@@ -1749,39 +1728,10 @@ fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
         _ => return None,
     }
 
-    // Wrap scanlines in a valid uncompressed zlib (RFC 1950) + DEFLATE stored blocks stream.
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut adler_a: u32 = 1;
-    let mut adler_b: u32 = 0;
-    for &byte in &raw {
-        adler_a = (adler_a + u32::from(byte)) % 65521;
-        adler_b = (adler_b + adler_a) % 65521;
-    }
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let end = (offset + 65535).min(raw.len());
-        let is_final = end == raw.len();
-        let len = (end - offset) as u16;
-        zlib.push(u8::from(is_final));
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..end]);
-        offset = end;
-    }
-    let adler = (adler_b << 16) | adler_a;
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&frame.width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&frame.height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // RGB color type
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    Some(png)
+    Some(crate::png::encode_scanlines(
+        frame.width,
+        frame.height,
+        crate::png::COLOR_RGB,
+        &raw,
+    ))
 }
