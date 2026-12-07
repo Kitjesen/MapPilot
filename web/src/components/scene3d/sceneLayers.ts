@@ -27,6 +27,7 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
   const materials = new Set<THREE.Material>()
   const textures = new Set<THREE.Texture>()
   obj.traverse(child => {
+    if (child instanceof THREE.InstancedMesh) child.dispose()
     const mesh = child as THREE.Mesh
     if (mesh.geometry) geometries.add(mesh.geometry)
     if (mesh.material) (Array.isArray(mesh.material) ? mesh.material : [mesh.material])

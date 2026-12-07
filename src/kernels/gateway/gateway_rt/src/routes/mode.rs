@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::Response;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,8 +24,16 @@ pub async fn get_mode(State(state): State<Arc<GatewayState>>) -> Response {
 
 pub async fn post_mode_switch(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<ModeSwitchRequest>,
 ) -> Response {
+    let caller = req
+        .client_id
+        .as_deref()
+        .or_else(|| headers.get("x-client-id").and_then(|v| v.to_str().ok()));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     match state.mode_controller.switch(&state, req).await {
         Ok(payload) => json_response(StatusCode::OK, payload),
         Err(err) => json_response(

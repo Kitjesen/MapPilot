@@ -1080,6 +1080,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     return () => {
       disposed = true
       go2?.cancelLoading()
+      thunder?.cancelLoading()
       if (status) status.textContent = ''
       removeFrom(scene, robot)
       if (robotRef.current === robot) robotRef.current = null

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use lingtu_nav_client::client::now_unix_ns;
@@ -13,8 +13,8 @@ use lingtu_zenoh_bus::generated::enums;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::http_util::{error_response, json_response, JsonBody, OptionalJsonBody};
-use crate::state::GatewayState;
+use crate::http_util::{error_response, json_response, parse_query_map, JsonBody, OptionalJsonBody};
+use crate::state::{ActiveTeleopSession, GatewayState};
 use crate::ws::{upgrade_websocket, WsMessage, WsStream};
 
 const MAX_LINEAR_MPS: f64 = 3.0;
@@ -36,6 +36,8 @@ pub struct MotionCommandRequest {
     pub manual_mode: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,6 +46,8 @@ pub struct PostureRequest {
     pub posture: String,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +56,8 @@ pub struct GaitRequest {
     pub gait: String,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -62,10 +68,32 @@ pub struct SpeedRequest {
     pub scale: Option<f64>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
+}
+
+fn header_client_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-client-id").and_then(|v| v.to_str().ok())
 }
 
 pub async fn ws_teleop(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
-    upgrade_websocket(req, move |ws| handle_teleop_ws(state, ws))
+    let query = parse_query_map(req.uri());
+    let client_id = query
+        .get("client_id")
+        .cloned()
+        .or_else(|| {
+            req.headers()
+                .get("x-client-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let takeover = matches!(
+        query.get("takeover").map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    );
+    upgrade_websocket(req, move |ws| handle_teleop_ws(state, ws, client_id, takeover))
 }
 
 struct TeleopCleanupGuard {
@@ -77,44 +105,144 @@ struct TeleopCleanupGuard {
 
 impl Drop for TeleopCleanupGuard {
     fn drop(&mut self) {
+        let is_active_owner = {
+            let mut slot = self.state.active_teleop.lock();
+            if slot.as_ref().is_some_and(|s| s.source_id == self.source_id) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
         self.seq = self.seq.saturating_add(1);
-        let _ = self.state.backend.send_operator_sample(
-            &self.source_id,
-            self.epoch,
-            self.seq,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            150,
-        );
+        if is_active_owner {
+            let _ = self.state.backend.send_operator_sample(
+                &self.source_id,
+                self.epoch,
+                self.seq,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                false,
+                150,
+            );
+        }
         let _ = self.state.backend.send_operator_control(
             &self.source_id,
             self.epoch,
             self.seq.saturating_add(1),
             enums::OperatorMotionAction::RELEASE,
             500,
-            "teleop websocket disconnected",
+            if is_active_owner {
+                "teleop websocket disconnected"
+            } else {
+                "teleop websocket displaced"
+            },
         );
         {
             let mut tel = self.state.telemetry.write();
             tel.teleop.active_sessions = tel.teleop.active_sessions.saturating_sub(1);
-            if tel.teleop.active_sessions == 0 {
-                tel.teleop.active_source_id = None;
+            if is_active_owner {
+                if tel.teleop.active_source_id.as_deref() == Some(self.source_id.as_str()) {
+                    tel.teleop.active_source_id = None;
+                }
+                tel.teleop.last_vx = 0.0;
+                tel.teleop.last_vy = 0.0;
+                tel.teleop.last_wz = 0.0;
+                tel.teleop.deadman_active = false;
+                tel.safety.zero_output = true;
             }
-            tel.teleop.last_vx = 0.0;
-            tel.teleop.last_vy = 0.0;
-            tel.teleop.last_wz = 0.0;
-            tel.teleop.deadman_active = false;
-            tel.safety.zero_output = true;
         }
         self.state.dec_ws_connections();
     }
 }
 
-async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgraded>>) {
+fn rejected_json(request_id: Option<&str>, code: &str, message: &str, estop: bool) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_owned(), json!("control_rejected"));
+    obj.insert("accepted".to_owned(), json!(false));
+    obj.insert("error".to_owned(), json!(code));
+    obj.insert("reason".to_owned(), json!(code));
+    obj.insert("message".to_owned(), json!(message));
+    if estop {
+        obj.insert("estop".to_owned(), json!(true));
+    }
+    if let Some(rid) = request_id {
+        obj.insert("request_id".to_owned(), json!(rid));
+    }
+    Value::Object(obj).to_string()
+}
+
+async fn handle_teleop_ws(
+    state: Arc<GatewayState>,
+    ws: WsStream<TokioIo<Upgraded>>,
+    caller_client_id: Option<String>,
+    takeover: bool,
+) {
+    let (mut reader, mut writer) = ws.split();
+
+    if state.check_control_lease(caller_client_id.as_deref()).is_err() {
+        let _ = writer
+            .send_text(&rejected_json(
+                None,
+                "control_in_use",
+                "Control lease is held by another client",
+                false,
+            ))
+            .await;
+        let _ = writer.send_close(4409, "control_in_use").await;
+        return;
+    }
+
     let source_id = format!("web-teleop-{}", uuid::Uuid::new_v4());
+    let effective_client = caller_client_id
+        .clone()
+        .unwrap_or_else(|| source_id.clone());
+    let (takeover_tx, mut takeover_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let slot_res = {
+        let mut slot = state.active_teleop.lock();
+        if let Some(existing) = slot.as_mut() {
+            if !takeover {
+                Err(())
+            } else {
+                let old = existing.takeover_tx.take();
+                *slot = Some(ActiveTeleopSession {
+                    source_id: source_id.clone(),
+                    client_id: effective_client.clone(),
+                    takeover_tx: Some(takeover_tx),
+                });
+                Ok(old)
+            }
+        } else {
+            *slot = Some(ActiveTeleopSession {
+                source_id: source_id.clone(),
+                client_id: effective_client.clone(),
+                takeover_tx: Some(takeover_tx),
+            });
+            Ok(None)
+        }
+    };
+    let displaced_tx = match slot_res {
+        Ok(old) => old,
+        Err(()) => {
+            let _ = writer
+                .send_text(&rejected_json(
+                    None,
+                    "control_in_use",
+                    "Teleop control is held by another operator",
+                    false,
+                ))
+                .await;
+            let _ = writer.send_close(4409, "control_in_use").await;
+            return;
+        }
+    };
+    if let Some(tx) = displaced_tx {
+        let _ = tx.send(());
+    }
+
     let epoch = now_unix_ns().max(1);
     let deadman_timeout = Duration::from_millis(state.config.teleop_deadman_ms.max(50));
 
@@ -140,8 +268,9 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
         seq: 1,
     };
 
-    let (mut reader, mut writer) = ws.split();
-    let mut input_window: u64 = 1;
+    let mut input_window_seq: u64 = 0;
+    let mut active_input_window: Option<String> = None;
+    let mut window_protocol_active = false;
     let mut motion_active = false;
     let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
     let claim_renew_interval = Duration::from_millis((claim_ttl_ms / 3).max(150) as u64);
@@ -153,6 +282,7 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
             &json!({
                 "type": "ready",
                 "source_id": source_id,
+                "client_id": effective_client,
                 "deadman_timeout_ms": state.config.teleop_deadman_ms,
                 "estop": state.is_estop_latched(),
             })
@@ -162,6 +292,18 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
 
     loop {
         tokio::select! {
+            _ = &mut takeover_rx => {
+                let _ = writer
+                    .send_text(&rejected_json(
+                        None,
+                        "control_taken_over",
+                        "Teleop control was taken over by another session",
+                        false,
+                    ))
+                    .await;
+                let _ = writer.send_close(4410, "control_taken_over").await;
+                break;
+            }
             _ = tokio::time::sleep_until(watchdog_deadline), if motion_active => {
                 // Deadman timeout elapsed without a fresh velocity frame: force zero speed.
                 motion_active = false;
@@ -212,29 +354,60 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                     WsMessage::Binary(_) => {}
                     WsMessage::Text(text) => {
                         let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                            let _ = writer.send_text(&json!({
-                                "type": "control_rejected",
-                                "accepted": false,
-                                "reason": "invalid_json",
-                            }).to_string()).await;
+                            let _ = writer.send_text(&rejected_json(
+                                None,
+                                "invalid_json",
+                                "Teleop message must be valid JSON",
+                                false,
+                            )).await;
                             continue;
                         };
+                        let request_id = val.get("request_id").and_then(Value::as_str);
                         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("velocity");
                         match msg_type {
                             "ping" => {
-                                let _ = writer.send_text(&json!({"type": "pong"}).to_string()).await;
-                            }
-                            "input_request" => {
-                                input_window = input_window.saturating_add(1);
                                 let _ = writer.send_text(&json!({
-                                    "type": "input_ack",
-                                    "accepted": !state.is_estop_latched(),
-                                    "input_window": input_window,
-                                    "source_id": source_id,
-                                    "reason": if state.is_estop_latched() { "estop_latched" } else { "ok" },
+                                    "type": "pong",
+                                    "request_id": request_id,
                                 }).to_string()).await;
                             }
+                            "input_request" => {
+                                window_protocol_active = true;
+                                if state.check_control_lease(caller_client_id.as_deref()).is_err() {
+                                    let _ = writer.send_text(&rejected_json(
+                                        request_id,
+                                        "control_in_use",
+                                        "Control lease is held by another client",
+                                        false,
+                                    )).await;
+                                    continue;
+                                }
+                                if state.is_estop_latched() {
+                                    active_input_window = None;
+                                    let _ = writer.send_text(&rejected_json(
+                                        request_id,
+                                        "estop_latched",
+                                        "E-stop is latched",
+                                        true,
+                                    )).await;
+                                    continue;
+                                }
+                                input_window_seq = input_window_seq.saturating_add(1);
+                                let token = format!("iw-{epoch}-{input_window_seq}");
+                                active_input_window = Some(token.clone());
+                                let mut reply = serde_json::Map::new();
+                                reply.insert("type".to_owned(), json!("input_ack"));
+                                reply.insert("accepted".to_owned(), json!(true));
+                                reply.insert("input_window".to_owned(), json!(token));
+                                reply.insert("source_id".to_owned(), json!(source_id));
+                                reply.insert("reason".to_owned(), json!("ok"));
+                                if let Some(rid) = request_id {
+                                    reply.insert("request_id".to_owned(), json!(rid));
+                                }
+                                let _ = writer.send_text(&Value::Object(reply).to_string()).await;
+                            }
                             "stop" | "release" => {
+                                active_input_window = None;
                                 motion_active = false;
                                 watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
                                 cleanup.seq = cleanup.seq.saturating_add(1);
@@ -257,24 +430,28 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                                     tel.teleop.deadman_active = false;
                                     tel.safety.zero_output = true;
                                 }
-                                let _ = writer.send_text(&json!({
-                                    "type": "control_ack",
-                                    "accepted": true,
-                                    "vx": 0.0,
-                                    "vy": 0.0,
-                                    "wz": 0.0,
-                                }).to_string()).await;
+                                let mut reply = serde_json::Map::new();
+                                reply.insert("type".to_owned(), json!("control_ack"));
+                                reply.insert("accepted".to_owned(), json!(true));
+                                reply.insert("vx".to_owned(), json!(0.0));
+                                reply.insert("vy".to_owned(), json!(0.0));
+                                reply.insert("wz".to_owned(), json!(0.0));
+                                if let Some(rid) = request_id {
+                                    reply.insert("request_id".to_owned(), json!(rid));
+                                }
+                                let _ = writer.send_text(&Value::Object(reply).to_string()).await;
                             }
                             _ => {
                                 let vx = val.get("vx").or_else(|| val.get("vx_mps")).and_then(Value::as_f64).unwrap_or(0.0);
                                 let vy = val.get("vy").or_else(|| val.get("vy_mps")).and_then(Value::as_f64).unwrap_or(0.0);
                                 let wz = val.get("wz").or_else(|| val.get("yaw_rps")).or_else(|| val.get("wz_rps")).and_then(Value::as_f64).unwrap_or(0.0);
                                 if !vx.is_finite() || !vy.is_finite() || !wz.is_finite() {
-                                    let _ = writer.send_text(&json!({
-                                        "type": "control_rejected",
-                                        "accepted": false,
-                                        "reason": "non_finite_velocity",
-                                    }).to_string()).await;
+                                    let _ = writer.send_text(&rejected_json(
+                                        request_id,
+                                        "non_finite_velocity",
+                                        "Velocity components must be finite",
+                                        false,
+                                    )).await;
                                     continue;
                                 }
 
@@ -284,6 +461,32 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                                 let clamped_wz = (wz * speed_scale).clamp(-MAX_ANGULAR_RPS, MAX_ANGULAR_RPS);
                                 let deadman = val.get("deadman").and_then(Value::as_bool).unwrap_or(true);
                                 let manual_mode = val.get("manual_mode").and_then(Value::as_bool).unwrap_or(false);
+
+                                if deadman && state.check_control_lease(caller_client_id.as_deref()).is_err() {
+                                    let _ = writer.send_text(&rejected_json(
+                                        request_id,
+                                        "control_in_use",
+                                        "Control lease is held by another client",
+                                        false,
+                                    )).await;
+                                    continue;
+                                }
+
+                                if deadman && (window_protocol_active || val.get("input_window").is_some()) {
+                                    let provided = val.get("input_window").and_then(Value::as_str);
+                                    let expected = active_input_window.take();
+                                    if provided.is_none() || provided != expected.as_deref() {
+                                        let _ = writer.send_text(&rejected_json(
+                                            request_id,
+                                            "stale_input_window",
+                                            "Fresh single-use input_window token is required",
+                                            false,
+                                        )).await;
+                                        continue;
+                                    }
+                                } else if !deadman {
+                                    active_input_window = None;
+                                }
 
                                 if state.is_estop_latched() {
                                     motion_active = false;
@@ -299,12 +502,12 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                                         false,
                                         150,
                                     );
-                                    let _ = writer.send_text(&json!({
-                                        "type": "control_rejected",
-                                        "accepted": false,
-                                        "reason": "estop_latched",
-                                        "estop": true,
-                                    }).to_string()).await;
+                                    let _ = writer.send_text(&rejected_json(
+                                        request_id,
+                                        "estop_latched",
+                                        "E-stop is latched",
+                                        true,
+                                    )).await;
                                     continue;
                                 }
 
@@ -363,16 +566,19 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                                     watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
                                 }
 
-                                let _ = writer.send_text(&json!({
-                                    "type": "control_ack",
-                                    "accepted": true,
-                                    "sequence": cleanup.seq,
-                                    "input_window": input_window,
-                                    "vx": out_vx,
-                                    "vy": out_vy,
-                                    "wz": out_wz,
-                                    "deadman": deadman,
-                                }).to_string()).await;
+                                let ack_type = if deadman { "ingress_ack" } else { "control_ack" };
+                                let mut reply = serde_json::Map::new();
+                                reply.insert("type".to_owned(), json!(ack_type));
+                                reply.insert("accepted".to_owned(), json!(true));
+                                reply.insert("sequence".to_owned(), json!(cleanup.seq));
+                                reply.insert("vx".to_owned(), json!(out_vx));
+                                reply.insert("vy".to_owned(), json!(out_vy));
+                                reply.insert("wz".to_owned(), json!(out_wz));
+                                reply.insert("deadman".to_owned(), json!(deadman));
+                                if let Some(rid) = request_id {
+                                    reply.insert("request_id".to_owned(), json!(rid));
+                                }
+                                let _ = writer.send_text(&Value::Object(reply).to_string()).await;
                             }
                         }
                     }
@@ -380,14 +586,21 @@ async fn handle_teleop_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
             }
         }
     }
-    // `cleanup` drop enforces zero-speed sample & RELEASE even on abrupt disconnect.
+    // `cleanup` drop enforces zero-speed sample & RELEASE when still the active owner.
 }
 
 pub async fn post_command_motion(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<MotionCommandRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
     if let Some(action) = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !action.eq_ignore_ascii_case("stop") {
+            if let Err(resp) = state.check_control_lease(caller) {
+                return resp;
+            }
+        }
         return dispatch_posture_action(&state, action, req.reason.as_deref()).await;
     }
 
@@ -402,6 +615,11 @@ pub async fn post_command_motion(
         );
     }
     let is_nonzero = vx.abs() > 1e-6 || vy.abs() > 1e-6 || wz.abs() > 1e-6;
+    if is_nonzero {
+        if let Err(resp) = state.check_control_lease(caller) {
+            return resp;
+        }
+    }
     if is_nonzero && state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -476,24 +694,55 @@ pub async fn post_command_motion(
 
 pub async fn post_command_posture(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<PostureRequest>,
 ) -> Response {
+    if !req.posture.trim().eq_ignore_ascii_case("stop") {
+        let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+        if let Err(resp) = state.check_control_lease(caller) {
+            return resp;
+        }
+    }
     dispatch_posture_action(&state, &req.posture, req.reason.as_deref()).await
 }
 
-pub async fn post_motion_stand(State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn post_motion_stand(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     dispatch_posture_action(&state, "stand", Some("operator stand")).await
 }
 
-pub async fn post_motion_sit(State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn post_motion_sit(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     dispatch_posture_action(&state, "sit", Some("operator sit")).await
 }
 
-pub async fn post_motors_enable(State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn post_motors_enable(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     dispatch_posture_action(&state, "enable_motors", Some("operator enable motors")).await
 }
 
-pub async fn post_motors_disable(State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn post_motors_disable(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     dispatch_posture_action(&state, "disable_motors", Some("operator disable motors")).await
 }
 
@@ -585,8 +834,13 @@ async fn dispatch_posture_action(
 
 pub async fn post_command_gait(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<GaitRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let gait = req.gait.trim().to_ascii_lowercase();
     if gait.is_empty() || gait.len() > 64 {
         return error_response(
@@ -633,8 +887,13 @@ pub async fn post_command_gait(
 
 pub async fn post_command_speed(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<SpeedRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let scale = req.scale.unwrap_or(1.0);
     let max_speed = req.max_speed_mps.unwrap_or(scale);
     if !scale.is_finite() || !max_speed.is_finite() || max_speed <= 0.0 || max_speed > 5.0 {

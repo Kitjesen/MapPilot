@@ -257,6 +257,15 @@ class ActionExecutor:
                     try:
                         response = tmp_loop.run_until_complete(llm_client.chat(messages, temperature=0.3))
                     finally:
+                        # Close any httpx client bound to tmp_loop before closing the loop.
+                        close_fn = getattr(llm_client, "close", None)
+                        if callable(close_fn):
+                            try:
+                                close_res = close_fn()
+                                if asyncio.iscoroutine(close_res):
+                                    tmp_loop.run_until_complete(close_res)
+                            except Exception:
+                                pass
                         tmp_loop.close()
 
                 if not response:

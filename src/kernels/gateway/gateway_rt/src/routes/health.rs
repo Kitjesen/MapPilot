@@ -90,6 +90,11 @@ pub async fn get_metrics(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Response {
+    let robot_model = if state.config.robot_model.is_empty() {
+        serde_json::Value::Null
+    } else {
+        json!(state.config.robot_model)
+    };
     json_response(
         StatusCode::OK,
         json!({
@@ -97,6 +102,33 @@ pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Respon
             "runtime": "rust",
             "profile": state.config.profile,
             "robot_name": state.config.robot_name,
+            "robot": {
+                "name": state.config.robot_name,
+                "model": robot_model,
+            },
+            "media": {
+                "teleop_ws": "/ws/teleop",
+                "cloud_ws": "/ws/cloud",
+                "scan_ws": "/ws/scan",
+                "events_sse": "/api/v1/events",
+                "whep_url": "/api/v1/webrtc/whep",
+                "video_status": "/api/v1/video/status",
+                "camera_snapshot": "/api/v1/camera/snapshot",
+            },
+            "control": {
+                "teleop": {
+                    "ws_path": "/ws/teleop",
+                    "deadman_timeout_ms": state.config.teleop_deadman_ms,
+                    "limits": {
+                        "max_vx_mps": 1.2,
+                        "max_vy_mps": 0.6,
+                        "max_wz_rps": 1.2,
+                        "linear_mps": 1.2,
+                        "lateral_mps": 0.6,
+                        "angular_rps": 1.2,
+                    },
+                },
+            },
             "session": state.session_json(),
             "mode": state.mode_status_json(),
             "state": state.snapshot_json(),
@@ -139,9 +171,16 @@ pub async fn get_app_traffic(State(state): State<Arc<GatewayState>>) -> Response
 
 pub async fn get_path(State(state): State<Arc<GatewayState>>) -> Response {
     let tel = state.telemetry.read();
+    let path_points: Vec<serde_json::Value> = tel
+        .nav
+        .global_path
+        .iter()
+        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+        .collect();
     json_response(
         StatusCode::OK,
         json!({
+            "path": path_points,
             "global_path": tel.nav.global_path,
             "local_path": tel.nav.local_path,
             "goal": tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]})),

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::http_util::{error_response, json_response, JsonBody, OptionalJsonBody};
-use crate::mode_controller::is_safe_map_name;
+use crate::mode_controller::{is_safe_map_name, InitialPoseInput};
 use crate::state::{GatewayState, DEFAULT_FRESHNESS_SECS};
 
 #[derive(Debug, Default, Deserialize)]
@@ -19,6 +19,10 @@ pub struct RelocalizeRequest {
     pub map_name: Option<String>,
     #[serde(default)]
     pub map_path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub initial_pose: Option<InitialPoseInput>,
     #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
@@ -43,9 +47,25 @@ pub struct InitialPoseRequest {
     pub map_name: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MapTrackingRequest {
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, alias = "map_id")]
+    pub map_name: Option<String>,
+}
+
+impl Default for MapTrackingRequest {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            map_name: None,
+        }
+    }
 }
 
 pub async fn get_localization_status(State(state): State<Arc<GatewayState>>) -> Response {
@@ -76,20 +96,61 @@ pub async fn post_relocalize(
     State(state): State<Arc<GatewayState>>,
     OptionalJsonBody(req): OptionalJsonBody<RelocalizeRequest>,
 ) -> Response {
-    let initial_pose = match (req.x, req.y) {
-        (Some(x), Some(y)) => {
-            let z = req.z.unwrap_or(0.0);
-            let yaw = req.yaw.unwrap_or(0.0);
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() {
+    let initial_pose = if let Some(pose_input) = &req.initial_pose {
+        match pose_input.to_xyzyaw() {
+            Ok(arr) => Some(arr),
+            Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_pose", msg),
+        }
+    } else {
+        match (req.x, req.y) {
+            (Some(x), Some(y)) => {
+                let z = req.z.unwrap_or(0.0);
+                let yaw = req.yaw.unwrap_or(0.0);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_pose",
+                        "relocalization pose coordinates must be finite",
+                    );
+                }
+                Some([x, y, z, yaw])
+            }
+            _ => None,
+        }
+    };
+
+    let mode = req
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let action = match mode.as_deref() {
+        Some("seeded") => {
+            if initial_pose.is_none() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
-                    "invalid_pose",
-                    "relocalization pose coordinates must be finite",
+                    "initial_pose_required",
+                    "Seeded relocalization requires a finite initial_pose",
                 );
             }
-            Some([x, y, z, yaw])
+            "seeded_relocalize"
         }
-        _ => None,
+        Some("global") => "global_relocalize",
+        Some(other) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_relocalization_mode",
+                format!("Unsupported relocalization mode '{other}'; expected 'seeded' or 'global'"),
+            );
+        }
+        None => {
+            if initial_pose.is_some() {
+                "seeded_relocalize"
+            } else {
+                "global_relocalize"
+            }
+        }
     };
 
     let map_path = if let Some(p) = req.map_path.filter(|s| !s.trim().is_empty()) {
@@ -110,11 +171,6 @@ pub async fn post_relocalize(
     };
 
     let timeout_s = req.timeout_s.unwrap_or(35.0).clamp(0.5, 120.0);
-    let action = if initial_pose.is_some() {
-        "seeded_relocalize"
-    } else {
-        "global_relocalize"
-    };
     dispatch_slam_rpc(&state, action, &map_path, initial_pose, timeout_s).await
 }
 
@@ -187,14 +243,38 @@ pub async fn post_localization_reset(State(state): State<Arc<GatewayState>>) -> 
 
 pub async fn post_map_tracking(
     State(state): State<Arc<GatewayState>>,
-    JsonBody(req): JsonBody<MapTrackingRequest>,
+    OptionalJsonBody(req): OptionalJsonBody<MapTrackingRequest>,
 ) -> Response {
+    let map_path = match req
+        .map_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            if !is_safe_map_name(name) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_map_name",
+                    "Invalid map_name",
+                );
+            }
+            state
+                .config
+                .maps_dir
+                .join(name)
+                .join("map.pcd")
+                .to_string_lossy()
+                .into_owned()
+        }
+        None => String::new(),
+    };
     let action = if req.enabled {
         "track_against_map"
     } else {
         "disable_map_tracking"
     };
-    dispatch_slam_rpc(&state, action, "", None, 10.0).await
+    dispatch_slam_rpc(&state, action, &map_path, None, 10.0).await
 }
 
 async fn dispatch_slam_rpc(

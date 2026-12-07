@@ -16,41 +16,73 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::http_util::{error_response, json_response, parse_query_map};
+use crate::http_util::{error_response, json_response, parse_query_map, unix_now_s};
 use crate::proxy::{forward_request, forward_request_origin, probe_upstream_get};
 use crate::state::GatewayState;
 use crate::ws::{upgrade_websocket, WsMessage, WsStream};
 
+fn build_sse_snapshot_event(state: &GatewayState, event_id: u64, with_retry: bool) -> Event {
+    let payload = json!({
+        "type": "snapshot",
+        "schema_version": 1,
+        "event_id": event_id,
+        "seq": event_id,
+        "ts": unix_now_s(),
+        "data": state.snapshot_json(),
+    });
+    let mut ev = Event::default()
+        .id(event_id.to_string())
+        .data(payload.to_string());
+    if with_retry {
+        ev = ev.retry(Duration::from_secs(3));
+    }
+    ev
+}
+
 /// SSE stream (`GET /api/v1/realtime/events` and `GET /api/v1/events`) delivering
-/// an immediate `snapshot` event followed by live broadcast updates and keepalive pings.
+/// unnamed JSON envelopes (matching browser `EventSource.onmessage`) with immediate
+/// snapshot, lagged resync, and clean task shutdown on disconnect.
 pub async fn sse_events(
     State(state): State<Arc<GatewayState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let mut sub = state.event_tx.subscribe();
-    let initial = state.snapshot_json();
 
     tokio::spawn(async move {
-        let init_event = Event::default()
-            .event("snapshot")
-            .retry(Duration::from_secs(3))
-            .data(initial.to_string());
+        let init_event = build_sse_snapshot_event(&state, 0, true);
         if tx.send(Ok(init_event)).await.is_err() {
             return;
         }
         loop {
-            match sub.recv().await {
-                Ok(ev) => {
-                    let sse = Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event)
-                        .data(ev.data.to_string());
-                    if tx.send(Ok(sse)).await.is_err() {
-                        break;
+            tokio::select! {
+                _ = tx.closed() => break,
+                ev = sub.recv() => {
+                    match ev {
+                        Ok(ev) => {
+                            let envelope = json!({
+                                "type": ev.event,
+                                "schema_version": 1,
+                                "event_id": ev.seq,
+                                "seq": ev.seq,
+                                "ts": unix_now_s(),
+                                "data": ev.data,
+                            });
+                            let sse = Event::default()
+                                .id(ev.seq.to_string())
+                                .data(envelope.to_string());
+                            if tx.send(Ok(sse)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let resync = build_sse_snapshot_event(&state, 0, false);
+                            if tx.send(Ok(resync)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -88,7 +120,17 @@ async fn handle_events_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = json!({
+                            "type": "snapshot",
+                            "ts": unix_now_s(),
+                            "data": state.snapshot_json(),
+                        })
+                        .to_string();
+                        if writer.send_text(&resync).await.is_err() {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -111,15 +153,68 @@ async fn handle_events_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
 pub async fn ws_cloud(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
     let query = parse_query_map(req.uri());
     let filter = match query.get("stream").map(String::as_str) {
-        Some("map") => Some(1u8),
         Some("scan") => Some(2u8),
-        _ => None,
+        Some("all") => None,
+        _ => Some(1u8),
     };
     upgrade_websocket(req, move |ws| handle_cloud_ws(state, ws, filter))
 }
 
 pub async fn ws_scan(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
     upgrade_websocket(req, move |ws| handle_cloud_ws(state, ws, Some(2)))
+}
+
+pub async fn ws_camera(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
+    upgrade_websocket(req, move |ws| handle_camera_ws(state, ws))
+}
+
+async fn handle_camera_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgraded>>) {
+    state.inc_ws_connections();
+    let (mut reader, mut writer) = ws.split();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut last_sent: Option<bytes::Bytes> = None;
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let backend = Arc::clone(&state.backend);
+                let live = tokio::task::spawn_blocking(move || backend.read_camera_jpeg())
+                    .await
+                    .ok()
+                    .flatten();
+                let next_frame = if let Some((bytes, w, h)) = live {
+                    let b = bytes::Bytes::from(bytes);
+                    let mut tel = state.telemetry.write();
+                    tel.camera.latest_jpeg = Some(b.clone());
+                    tel.camera.width = w;
+                    tel.camera.height = h;
+                    Some(b)
+                } else {
+                    state.telemetry.read().camera.latest_jpeg.clone()
+                };
+                if let Some(frame) = next_frame {
+                    if !frame.is_empty() && last_sent.as_ref() != Some(&frame) {
+                        if writer.send_binary(&frame).await.is_err() {
+                            break;
+                        }
+                        last_sent = Some(frame);
+                    }
+                }
+            }
+            incoming = reader.read_message() => {
+                match incoming {
+                    Ok(Some(WsMessage::Ping(p))) => {
+                        if writer.send_pong(&p).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    state.dec_ws_connections();
 }
 
 async fn handle_cloud_ws(
@@ -167,7 +262,33 @@ async fn handle_cloud_ws(
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let resync_frames: Vec<bytes::Bytes> = {
+                            let guard = state.cloud.lock();
+                            let mut out = Vec::new();
+                            if stream_filter != Some(2) {
+                                if let Some(f) = &guard.latest_map_frame {
+                                    out.push(f.clone());
+                                }
+                            }
+                            if stream_filter != Some(1) {
+                                if let Some(f) = &guard.latest_scan_frame {
+                                    out.push(f.clone());
+                                }
+                            }
+                            out
+                        };
+                        let mut failed = false;
+                        for frame in resync_frames {
+                            if writer.send_binary(&frame).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -189,9 +310,15 @@ async fn handle_cloud_ws(
 
 pub async fn get_video_status(State(state): State<Arc<GatewayState>>) -> Response {
     let whep_reachable = match &state.whep_upstream {
-        Some(target) => probe_upstream_get(target, "/health", Duration::from_millis(500))
-            .await
-            .is_some(),
+        Some(target) => match probe_upstream_get(target, "/healthz", Duration::from_millis(500)).await {
+            Some(code) if code.is_success() => true,
+            Some(StatusCode::NOT_FOUND) => {
+                probe_upstream_get(target, "/health", Duration::from_millis(500))
+                    .await
+                    .is_some_and(|code| code.is_success())
+            }
+            _ => false,
+        },
         None => false,
     };
 
@@ -204,10 +331,19 @@ pub async fn get_video_status(State(state): State<Arc<GatewayState>>) -> Respons
     .ok()
     .flatten();
 
+    let status_file_ok = status_file.as_ref().is_none_or(|v| {
+        v.get("ready")
+            .or_else(|| v.get("ok"))
+            .or_else(|| v.get("running"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    });
+    let available = whep_reachable && status_file_ok;
+
     json_response(
         StatusCode::OK,
         json!({
-            "available": whep_reachable || status_file.is_some(),
+            "available": available,
             "whep_url": "/api/v1/video/whep",
             "webrtc_whep_url": "/api/v1/webrtc/whep",
             "upstream": state.config.whep_url,

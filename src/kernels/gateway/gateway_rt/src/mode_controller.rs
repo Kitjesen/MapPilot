@@ -81,6 +81,8 @@ pub struct ModeSwitchRequest {
     pub reset_map: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -218,6 +220,7 @@ impl RuntimeModeController {
             "teleop_local_planner": st.teleop_local_planner,
             "teleop_avoid": st.teleop_local_planner,
             "map_name": st.map_name,
+            "active_map": st.map_name,
             "map_save_allowed": st.map_save_allowed,
             "switching": st.switching,
             "target_mode": st.target_mode,
@@ -239,7 +242,15 @@ impl RuntimeModeController {
                 "Another mode transition is already in progress",
             )
         })?;
+        self.switch_locked(state, req, false).await
+    }
 
+    async fn switch_locked(
+        &self,
+        state: &Arc<GatewayState>,
+        req: ModeSwitchRequest,
+        already_stopped: bool,
+    ) -> Result<Value, ModeSwitchError> {
         let target_mode = req.mode.trim().to_ascii_lowercase();
         let spec = self.specs.get(&target_mode).cloned().ok_or_else(|| {
             ModeSwitchError::new(
@@ -397,7 +408,7 @@ impl RuntimeModeController {
 
         // Step 1: Confirm zero-speed stop before reconfiguring daemons (in-place map
         // avoidance toggle lets navd CONFIGURE_MODE switch atomically without wiping SLAM).
-        if !map_avoid_toggle {
+        if !map_avoid_toggle && !already_stopped {
             let stop_res = self.confirm_stationary_stop(state, &reason).await;
             if let Err(err) = stop_res {
                 {
@@ -471,10 +482,11 @@ impl RuntimeModeController {
                 state.emit_event("mode_changed", payload.clone());
                 Ok(payload)
             }
-            Err(err_msg) => {
-                // Never run destructive standby fallback when an in-place avoidance toggle
-                // failed before touching mapd/slamd, or an unsaved live map would be wiped.
-                let (fallback_applied, message) = if avoid_toggle_in_place {
+            Err((err_msg, mutated_runtime)) => {
+                // Never run destructive standby fallback when nothing was mutated yet
+                // (e.g. mapd rejected step 1 or an in-place avoidance toggle failed), or an
+                // unsaved live map would be wiped unnecessarily.
+                let (fallback_applied, message) = if avoid_toggle_in_place || !mutated_runtime {
                     let mut st = self.status.write();
                     st.switching = false;
                     st.target_mode = None;
@@ -519,47 +531,77 @@ impl RuntimeModeController {
         state: &Arc<GatewayState>,
         reason: &str,
     ) -> Result<Value, ModeSwitchError> {
-        let current = {
-            let _guard = self.transition_lock.try_lock().map_err(|_| {
-                ModeSwitchError::new(
-                    StatusCode::CONFLICT,
-                    "mode_switch_in_progress",
-                    "Another mode transition is already in progress",
-                )
-            })?;
-            // Always issue and confirm stationary stop BEFORE checking mode-transition gates
-            // (SaveMap / active recording), so operator Stop never leaves navigation moving.
-            if let Err(err) = self.confirm_stationary_stop(state, reason).await {
-                self.status.write().last_error = Some(err.clone());
-                return Err(ModeSwitchError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "stop_confirmation_failed",
-                    err,
-                ));
-            }
-            self.current_status().mode
-        };
+        let _guard = self.transition_lock.try_lock().map_err(|_| {
+            ModeSwitchError::new(
+                StatusCode::CONFLICT,
+                "mode_switch_in_progress",
+                "Another mode transition is already in progress",
+            )
+        })?;
+        // Hold switching=true and wake Yunzhuo before stopping so RC cannot inject motion
+        // during stop confirmation or between stop and standby transition.
+        {
+            let mut st = self.status.write();
+            st.switching = true;
+            st.target_mode = Some(DEFAULT_MODE.to_owned());
+            st.last_error = None;
+        }
+        state.yunzhuo.notify_wake();
 
+        // Always issue and confirm stationary stop BEFORE checking mode-transition gates
+        // (SaveMap / active recording), so operator Stop never leaves navigation moving.
+        if let Err(err) = self.confirm_stationary_stop(state, reason).await {
+            {
+                let mut st = self.status.write();
+                st.switching = false;
+                st.target_mode = None;
+                st.last_error = Some(err.clone());
+            }
+            state.yunzhuo.notify_wake();
+            return Err(ModeSwitchError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stop_confirmation_failed",
+                err,
+            ));
+        }
+
+        let current = self.current_status().mode;
         if current == DEFAULT_MODE {
+            {
+                let mut st = self.status.write();
+                st.switching = false;
+                st.target_mode = None;
+            }
             let payload = state.mode_status_json();
             state.yunzhuo.notify_wake();
             state.emit_event("mode_stopped", payload.clone());
             return Ok(payload);
         }
 
-        self.switch(
-            state,
-            ModeSwitchRequest {
-                mode: DEFAULT_MODE.to_owned(),
-                map_name: None,
-                initial_pose: None,
-                allow_mapless: false,
-                teleop_local_planner: Some(true),
-                reset_map: false,
-                reason: Some(reason.to_owned()),
-            },
-        )
-        .await
+        let res = self
+            .switch_locked(
+                state,
+                ModeSwitchRequest {
+                    mode: DEFAULT_MODE.to_owned(),
+                    map_name: None,
+                    initial_pose: None,
+                    allow_mapless: false,
+                    teleop_local_planner: Some(true),
+                    reset_map: false,
+                    reason: Some(reason.to_owned()),
+                    client_id: None,
+                },
+                true,
+            )
+            .await;
+        if res.is_err() {
+            let mut st = self.status.write();
+            st.switching = false;
+            st.target_mode = None;
+            drop(st);
+            state.yunzhuo.notify_wake();
+        }
+        res
     }
 
     async fn confirm_stationary_stop(
@@ -623,7 +665,7 @@ impl RuntimeModeController {
         map_path: &str,
         initial_pose: Option<[f64; 4]>,
         reason: &str,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<(String, bool), (String, bool)> {
         let has_map = map_name.is_some();
         let slam_mode = if has_map {
             spec.slam_mode_with_map
@@ -658,6 +700,7 @@ impl RuntimeModeController {
 
         tokio::task::spawn_blocking(move || {
             let mut active_epoch: i64 = 0;
+            let mut mutated_runtime = false;
             if !avoid_toggle_in_place {
                 // 1) mapd activation/clear via canonical rt/maps/query
                 let map_op = if !map_id.is_empty() {
@@ -665,11 +708,16 @@ impl RuntimeModeController {
                 } else {
                     MapActivationOp::Clear
                 };
-                let (map_ack, epoch) =
-                    backend.map_activation_with_epoch(map_op, &map_id, &reason_owned)?;
+                let (map_ack, epoch) = backend
+                    .map_activation_with_epoch(map_op, &map_id, &reason_owned)
+                    .map_err(|e| (e, false))?;
                 if !map_ack.accepted {
-                    return Err(format!("mapd rejected activation: {}", map_ack.reason));
+                    return Err((
+                        format!("mapd rejected activation: {}", map_ack.reason),
+                        false,
+                    ));
                 }
+                mutated_runtime = true;
                 active_epoch = epoch;
 
                 // 2) slamd mode switch (allow up to 30 s for map load / localization)
@@ -678,14 +726,19 @@ impl RuntimeModeController {
                 } else {
                     10.0
                 };
-                let slam_res = backend.send_slam_relocalization(
-                    slam_action,
-                    &map_path_owned,
-                    initial_pose,
-                    slam_timeout_s,
-                )?;
+                let slam_res = backend
+                    .send_slam_relocalization(
+                        slam_action,
+                        &map_path_owned,
+                        initial_pose,
+                        slam_timeout_s,
+                    )
+                    .map_err(|e| (e, mutated_runtime))?;
                 if !slam_res.success {
-                    return Err(format!("slamd {slam_action} failed: {}", slam_res.message));
+                    return Err((
+                        format!("slamd {slam_action} failed: {}", slam_res.message),
+                        mutated_runtime,
+                    ));
                 }
             }
 
@@ -699,17 +752,23 @@ impl RuntimeModeController {
                 ""
             };
             let nav_epoch = if use_nav_map { active_epoch } else { 0 };
-            let nav_ack = backend.configure_nav_mode_with_epoch(
-                control_mode,
-                teleop_avoid,
-                nav_map_id,
-                nav_map_path,
-                nav_epoch,
-                &reason_owned,
-            )?;
+            let nav_ack = backend
+                .configure_nav_mode_with_epoch(
+                    control_mode,
+                    teleop_avoid,
+                    nav_map_id,
+                    nav_map_path,
+                    nav_epoch,
+                    &reason_owned,
+                )
+                .map_err(|e| (e, mutated_runtime))?;
             if !nav_ack.accepted {
-                return Err(format!("navd CONFIGURE_MODE rejected: {}", nav_ack.reason));
+                return Err((
+                    format!("navd CONFIGURE_MODE rejected: {}", nav_ack.reason),
+                    mutated_runtime,
+                ));
             }
+            mutated_runtime = true;
 
             // 4) lingtu_explore_dds route config
             if mode_name == "explore" {
@@ -728,25 +787,27 @@ impl RuntimeModeController {
                             .into_owned()
                     }
                 };
-                let exp_ack = backend.send_explore_route(
-                    enums::ExplorationCommandKind::CONFIGURE_ROUTE,
-                    route,
-                    &map_id,
-                    active_epoch,
-                    &occupancy_path,
-                    &reason_owned,
-                )?;
+                let exp_ack = backend
+                    .send_explore_route(
+                        enums::ExplorationCommandKind::CONFIGURE_ROUTE,
+                        route,
+                        &map_id,
+                        active_epoch,
+                        &occupancy_path,
+                        &reason_owned,
+                    )
+                    .map_err(|e| (e, mutated_runtime))?;
                 if !exp_ack.accepted {
-                    return Err(format!(
-                        "explore CONFIGURE_ROUTE rejected: {}",
-                        exp_ack.reason
+                    return Err((
+                        format!("explore CONFIGURE_ROUTE rejected: {}", exp_ack.reason),
+                        mutated_runtime,
                     ));
                 }
             }
-            Ok::<(), String>(())
+            Ok::<(), (String, bool)>(())
         })
         .await
-        .map_err(|e| format!("mode apply task panicked: {e}"))??;
+        .map_err(|e| (format!("mode apply task panicked: {e}"), true))??;
 
         Ok((slam_mode, map_save_allowed))
     }

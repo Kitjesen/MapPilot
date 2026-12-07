@@ -27,7 +27,7 @@ import threading
 import uuid
 from typing import Any
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from gateway.maps.locations import upsert_location
 from gateway.navigation.commands import CommandBoundaryError
@@ -670,7 +670,7 @@ class MCPServerModule(Module, layer=6):
             import uvicorn
             from fastapi import FastAPI
             from fastapi.middleware.cors import CORSMiddleware
-            from fastapi.responses import JSONResponse
+            from fastapi.responses import JSONResponse, Response
         except ImportError:
             self._server_error = "FastAPI or uvicorn is not installed"
             with self._lifecycle_lock:
@@ -702,7 +702,7 @@ class MCPServerModule(Module, layer=6):
             req_id = request.get("id")
 
             if req_id is None:
-                return JSONResponse(status_code=204, content=None)
+                return Response(status_code=204)
 
             if method == "initialize":
                 return JSONResponse(
@@ -717,7 +717,7 @@ class MCPServerModule(Module, layer=6):
                 )
 
             if method == "notifications/initialized":
-                return JSONResponse(status_code=204, content=None)
+                return Response(status_code=204)
 
             if method == "tools/list":
                 return JSONResponse(_ok(req_id, {"tools": mcp._tool_list}))

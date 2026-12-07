@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{header, HeaderMap, HeaderValue, StatusCode};
 use lingtu_inspection_core_rs::{
     atomic_publish_file, route_to_json, FailurePolicy, Point, Route, RunState, Store,
 };
@@ -914,8 +915,13 @@ pub async fn get_inspection_tasks(State(state): State<Arc<GatewayState>>, req: R
 
 pub async fn post_inspection_task(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<InspectionTaskStartInput>,
 ) -> Response {
+    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     if state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1282,9 +1288,14 @@ pub async fn post_inspection_task_pause(
 
 pub async fn post_inspection_task_resume(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<InspectionTaskControlInput>,
 ) -> Response {
+    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     control_inspection_task_inner(
         state,
         task_id,
@@ -1805,6 +1816,256 @@ pub async fn get_inspection_evidence_detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "inspection_evidence_error",
             format!("inspection evidence lookup failed: {err}"),
+        ),
+    }
+}
+
+fn is_safe_evidence_token(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(|c| c.is_control())
+}
+
+fn read_evidence_dir_file(
+    base_dir: &Path,
+    candidates: &[String],
+) -> Result<(Vec<u8>, &'static str), (StatusCode, &'static str, String)> {
+    let canon_base = fs::canonicalize(base_dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found".to_owned(),
+        )
+    })?;
+    for rel in candidates {
+        let p = base_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(canon_file) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_base) {
+            continue;
+        }
+        let bytes = fs::read(&canon_file).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inspection_artifact_read_failed",
+                format!("Failed to read evidence artifact: {e}"),
+            )
+        })?;
+        let ct = match canon_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("json") => "application/json",
+            Some("txt" | "csv") => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        };
+        return Ok((bytes, ct));
+    }
+    Err((
+        StatusCode::NOT_FOUND,
+        "inspection_artifact_not_found",
+        "Requested inspection evidence artifact was not found".to_owned(),
+    ))
+}
+
+pub async fn get_inspection_evidence_artifact(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((evidence_id, kind)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_safe_id(&evidence_id) || !is_safe_evidence_token(&kind) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_evidence_artifact",
+            "Invalid evidence_id or artifact kind",
+        );
+    }
+    let root = evidence_root(&state.config.inspection_dir);
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = root.join("requests").join(&evidence_id);
+        let mut candidates = vec![
+            kind.clone(),
+            format!("{kind}.jpg"),
+            format!("{kind}.jpeg"),
+            format!("{kind}.png"),
+            format!("{kind}.json"),
+            format!("artifacts/{kind}"),
+            format!("artifacts/{kind}.jpg"),
+            format!("artifacts/{kind}.png"),
+        ];
+        if kind == "rgb" {
+            candidates.push("frame.jpg".to_owned());
+            candidates.push("rgb.jpg".to_owned());
+            candidates.push("image.jpg".to_owned());
+        }
+        read_evidence_dir_file(&dir, &candidates)
+    })
+    .await;
+    match res {
+        Ok(Ok((bytes, ct))) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inspection_artifact_error",
+            format!("evidence artifact lookup failed: {err}"),
+        ),
+    }
+}
+
+pub async fn get_inspection_evidence_measurement(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((evidence_id, sensor_id)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_safe_id(&evidence_id) || !is_safe_evidence_token(&sensor_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_evidence_measurement",
+            "Invalid evidence_id or sensor_id",
+        );
+    }
+    let root = evidence_root(&state.config.inspection_dir);
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = root.join("requests").join(&evidence_id);
+        let candidates = vec![
+            format!("measurements/{sensor_id}"),
+            format!("measurements/{sensor_id}.json"),
+            format!("measurements/{sensor_id}.bin"),
+            format!("{sensor_id}.json"),
+            sensor_id,
+        ];
+        read_evidence_dir_file(&dir, &candidates)
+    })
+    .await;
+    match res {
+        Ok(Ok((bytes, ct))) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inspection_measurement_error",
+            format!("evidence measurement lookup failed: {err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EvidenceReviewRequest {
+    pub verdict: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub async fn post_inspection_evidence_review(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(evidence_id): AxumPath<String>,
+    JsonBody(req): JsonBody<EvidenceReviewRequest>,
+) -> Response {
+    if !is_safe_id(&evidence_id) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found",
+        );
+    }
+    let verdict = req.verdict.trim().to_ascii_lowercase();
+    if verdict.is_empty() || verdict.len() > 64 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_review_verdict",
+            "Review verdict must be non-empty",
+        );
+    }
+    let root = evidence_root(&state.config.inspection_dir);
+    let eid = evidence_id.clone();
+    let note = req.note.trim().to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = root.join("requests").join(&eid);
+        let meta = fs::symlink_metadata(&dir).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "inspection_evidence_not_found",
+                "inspection evidence was not found".to_owned(),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "inspection_evidence_not_found",
+                "inspection evidence was not found".to_owned(),
+            ));
+        }
+        let review = json!({
+            "evidence_id": eid,
+            "verdict": verdict,
+            "note": note,
+            "reviewed_at": unix_now_s(),
+        });
+        let raw = serde_json::to_vec_pretty(&review).unwrap_or_default();
+        let tmp = dir.join(format!("review.{}.tmp", uuid::Uuid::new_v4().simple()));
+        fs::write(&tmp, &raw).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inspection_review_save_failed",
+                format!("Failed to write temp review: {e}"),
+            )
+        })?;
+        atomic_publish_file(&tmp, &dir.join("review.json")).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inspection_review_save_failed",
+                format!("Failed to persist review: {e}"),
+            )
+        })?;
+        Ok(review)
+    })
+    .await;
+    match res {
+        Ok(Ok(review)) => json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "evidence_id": evidence_id,
+                "review": review,
+                "ts": unix_now_s(),
+            }),
+        ),
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inspection_review_error",
+            format!("evidence review failed: {err}"),
         ),
     }
 }

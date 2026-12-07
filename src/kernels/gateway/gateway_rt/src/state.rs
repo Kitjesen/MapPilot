@@ -829,6 +829,12 @@ pub struct ControlLease {
     pub ttl_ms: u64,
 }
 
+pub struct ActiveTeleopSession {
+    pub source_id: String,
+    pub client_id: String,
+    pub takeover_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlackboxLocalState {
     pub active: bool,
@@ -853,6 +859,7 @@ pub struct GatewayState {
     pub map_operations: RwLock<Vec<Value>>,
     pub blackbox_local: Mutex<BlackboxLocalState>,
     pub control_lease: RwLock<Option<ControlLease>>,
+    pub active_teleop: Mutex<Option<ActiveTeleopSession>>,
     pub http_motion_epoch: u64,
     pub http_motion_seq: AtomicU64,
     pub telemetry: RwLock<LiveTelemetry>,
@@ -905,6 +912,7 @@ impl GatewayState {
             map_operations: RwLock::new(Vec::new()),
             blackbox_local: Mutex::new(BlackboxLocalState::default()),
             control_lease: RwLock::new(None),
+            active_teleop: Mutex::new(None),
             http_motion_epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
@@ -965,6 +973,88 @@ impl GatewayState {
 
     pub fn is_estop_latched(&self) -> bool {
         self.telemetry.read().safety.estop_latched
+    }
+
+    pub fn lease_json(&self) -> Value {
+        let now = Instant::now();
+        let mut guard = self.control_lease.write();
+        if let Some(existing) = guard.as_ref() {
+            if existing.expires_at <= now {
+                *guard = None;
+            }
+        }
+        match guard.as_ref() {
+            Some(lease) => {
+                let remaining_s = lease
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_secs_f64();
+                json!({
+                    "active": true,
+                    "lease_id": lease.lease_id,
+                    "holder": lease.holder,
+                    "remaining_s": remaining_s,
+                    "ttl_ms": lease.ttl_ms,
+                })
+            }
+            None => json!({
+                "active": false,
+                "lease_id": Value::Null,
+                "holder": Value::Null,
+                "remaining_s": 0.0,
+                "ttl_ms": 0,
+            }),
+        }
+    }
+
+    /// Rejects non-emergency control commands when an active lease is held by another client.
+    pub fn check_control_lease(
+        &self,
+        client_id: Option<&str>,
+    ) -> Result<(), axum::response::Response> {
+        let now = Instant::now();
+        let mut guard = self.control_lease.write();
+        if let Some(existing) = guard.as_ref() {
+            if existing.expires_at <= now {
+                *guard = None;
+            }
+        }
+        if let Some(lease) = guard.as_ref() {
+            let caller = client_id.map(str::trim).filter(|s| !s.is_empty());
+            if caller != Some(lease.holder.as_str()) {
+                return Err(crate::http_util::error_response(
+                    http::StatusCode::FORBIDDEN,
+                    "control_lease",
+                    format!("Control lease is held by {}", lease.holder),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_nav_task_from_nav_state(
+        &self,
+        task_id: &str,
+        request_id: &str,
+        lifecycle_state: i32,
+        reason: &str,
+    ) {
+        if task_id.is_empty() && request_id.is_empty() {
+            return;
+        }
+        let state_name = Self::nav_lifecycle_name(lifecycle_state);
+        let now = unix_now_s();
+        let mut tasks = self.nav_tasks.write();
+        if let Some(rec) = tasks.iter_mut().rev().find(|t| {
+            (!task_id.is_empty() && t.task_id == task_id)
+                || (!request_id.is_empty() && t.request_id == request_id)
+        }) {
+            rec.state = state_name.to_owned();
+            rec.updated_at = now;
+            if !reason.is_empty() {
+                rec.reason = reason.to_owned();
+            }
+        }
     }
 
     pub fn active_save_map_job(&self) -> Option<String> {
@@ -1124,9 +1214,12 @@ impl GatewayState {
         let mut guard = self.cloud.lock();
         guard.scene_cache.clear();
         guard.epoch = guard.epoch.wrapping_add(1).max(1);
-        guard.map_sequence = guard.map_sequence.wrapping_add(1);
+        guard.map_sequence = 1;
+        guard.scan_sequence = 1;
         guard.map_point_count = 0;
+        guard.scan_point_count = 0;
         guard.latest_map_frame = None;
+        guard.latest_scan_frame = None;
         guard.updated_at = Some(Instant::now());
 
         let fid = b"map";
@@ -1141,7 +1234,7 @@ impl GatewayState {
             None,
             fid,
             guard.epoch,
-            guard.map_sequence,
+            1,
             stamp_s,
             3,
             &plan,
@@ -1196,18 +1289,118 @@ impl GatewayState {
         payload
     }
 
+    pub fn navigation_status_json_locked(&self, tel: &LiveTelemetry, now_s: f64) -> Value {
+        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let nav_state_str = Self::nav_lifecycle_name(tel.nav.lifecycle_state);
+        let control_mode = Self::control_mode_name(tel.nav.control_mode);
+        let raw_auth = tel.nav.authority.trim();
+        let authority_upper = if !raw_auth.is_empty() {
+            raw_auth.to_ascii_uppercase()
+        } else if tel.teleop.deadman_active || tel.teleop.active_sessions > 0 {
+            "OPERATOR".to_owned()
+        } else if tel.nav.control_mode == enums::NavigationControlMode::AUTONOMY {
+            "AUTONOMY".to_owned()
+        } else {
+            "OPERATOR".to_owned()
+        };
+        let resume_required = !tel.nav.hold_reason.is_empty();
+        let motion_permission = if tel.safety.estop_latched {
+            "ESTOPPED"
+        } else if resume_required {
+            "HOLD"
+        } else {
+            "ALLOWED"
+        };
+        let goal_admission_state = if tel.safety.estop_latched || resume_required {
+            "BLOCKED"
+        } else {
+            "ACCEPTING"
+        };
+        let goal_val = tel
+            .nav
+            .goal
+            .map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]}));
+        json!({
+            "ts": now_s,
+            "state": nav_state_str,
+            "lifecycle_state": tel.nav.lifecycle_state,
+            "lifecycle_state_name": nav_state_str,
+            "control_mode": control_mode,
+            "teleop_local_planner": tel.nav.teleop_local_planner,
+            "active_task_id": tel.nav.active_task_id,
+            "active_request_id": tel.nav.active_request_id,
+            "map_id": tel.nav.map_id,
+            "planning_state": tel.nav.planning_state,
+            "execution_state": tel.nav.execution_state,
+            "recovery_state": tel.nav.recovery_state,
+            "progress": tel.nav.progress,
+            "authority": tel.nav.authority,
+            "hold_reason": tel.nav.hold_reason,
+            "failure_code": tel.nav.failure_code,
+            "goal": goal_val,
+            "global_path_len": tel.nav.global_path.len(),
+            "local_path_len": tel.nav.local_path.len(),
+            "estop": tel.safety.estop_latched,
+            "fresh": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness),
+            "task": {
+                "state": nav_state_str,
+                "task_id": tel.nav.active_task_id,
+                "request_id": tel.nav.active_request_id,
+                "progress": tel.nav.progress,
+                "failure_code": tel.nav.failure_code,
+            },
+            "control": {
+                "authority": authority_upper,
+                "resume_required": resume_required,
+                "reason": tel.nav.hold_reason,
+                "mode": control_mode,
+                "teleop_local_planner": tel.nav.teleop_local_planner,
+            },
+            "motion": {
+                "permission": motion_permission,
+                "zero_output": tel.safety.zero_output,
+                "motors_enabled": tel.safety.motors_enabled,
+            },
+            "goal_admission": {
+                "state": goal_admission_state,
+                "reason": tel.nav.hold_reason,
+            },
+        })
+    }
+
     pub fn snapshot_json(&self) -> Value {
         let mode = self.mode_status_json();
         let control_state = self.control_state_json();
         let yunzhuo = self.yunzhuo_snapshot_json();
+        let lease = self.lease_json();
         let tel = self.telemetry.read();
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
         let cloud_points = self.cloud.lock().map_point_count;
+        let now_s = unix_now_s();
 
-        let nav_state_str = Self::nav_lifecycle_name(tel.nav.lifecycle_state);
         let safety = self.safety_json_locked(&tel, &control_state, &yunzhuo);
+        let navigation = self.navigation_status_json_locked(&tel, now_s);
+        let frame_id = if tel.odom.frame_id.is_empty() {
+            "map"
+        } else {
+            &tel.odom.frame_id
+        };
+        let odom_json = json!({
+            "x": tel.odom.x,
+            "y": tel.odom.y,
+            "z": tel.odom.z,
+            "yaw": tel.odom.yaw,
+            "vx": tel.odom.vx,
+            "vy": tel.odom.vy,
+            "wz": tel.odom.wz,
+            "frame_id": frame_id,
+            "stamp_s": tel.odom.stamp_s,
+            "fresh": tel.odom.is_fresh(freshness),
+            "age_ms": tel.odom.age_ms(),
+        });
         json!({
-            "timestamp": unix_now_s(),
+            "ts": now_s,
+            "timestamp": now_s,
             "iso_time": iso_now_utc(),
             "uptime_s": self.uptime_s(),
             "runtime": "lingtu_gateway_rs",
@@ -1218,20 +1411,10 @@ impl GatewayState {
             "session_id": self.session_id,
             "zenoh_live": self.backend.is_live_zenoh(),
             "mode": mode,
+            "lease": lease,
             "control_state": control_state,
             "yunzhuo": yunzhuo,
-            "robot": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
-                "vx": tel.odom.vx,
-                "vy": tel.odom.vy,
-                "wz": tel.odom.wz,
-                "frame_id": if tel.odom.frame_id.is_empty() { "map" } else { &tel.odom.frame_id },
-                "fresh": tel.odom.is_fresh(freshness),
-                "age_ms": tel.odom.age_ms(),
-            },
+            "robot": odom_json,
             "pose": {
                 "x": tel.odom.x,
                 "y": tel.odom.y,
@@ -1247,24 +1430,9 @@ impl GatewayState {
                 "track_against_map_supported": tel.localization.track_against_map_supported,
                 "track_against_map_enabled": tel.localization.track_against_map_enabled,
                 "fresh": tel.localization.updated_at.is_some_and(|t| t.elapsed() <= freshness),
+                "odometry": odom_json,
             },
-            "navigation": {
-                "state": nav_state_str,
-                "lifecycle_state": tel.nav.lifecycle_state,
-                "control_mode": Self::control_mode_name(tel.nav.control_mode),
-                "teleop_local_planner": tel.nav.teleop_local_planner,
-                "active_task_id": tel.nav.active_task_id,
-                "active_request_id": tel.nav.active_request_id,
-                "map_id": tel.nav.map_id,
-                "progress": tel.nav.progress,
-                "authority": tel.nav.authority,
-                "hold_reason": tel.nav.hold_reason,
-                "failure_code": tel.nav.failure_code,
-                "goal": tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]})),
-                "global_path_len": tel.nav.global_path.len(),
-                "local_path_len": tel.nav.local_path.len(),
-                "fresh": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-            },
+            "navigation": navigation,
             "safety": safety,
             "exploration": {
                 "active": tel.exploration.active,

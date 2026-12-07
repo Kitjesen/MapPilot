@@ -132,6 +132,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(navigation::post_nav_task_resume),
         )
         .route(
+            "/api/v1/navigation/tasks/{task_id}/speed-limit",
+            post(navigation::post_nav_task_speed_limit),
+        )
+        .route(
+            "/api/v1/navigation/goals/{request_id}",
+            get(navigation::get_nav_goal_status),
+        )
+        .route(
             "/api/v1/exploration/start",
             post(navigation::post_exploration_start),
         )
@@ -173,6 +181,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(maps::get_map_operation),
         )
         .route(
+            "/api/v1/maps/operations/{operation_id}/source/pcd",
+            get(maps::get_map_operation_source_pcd),
+        )
+        .route(
             "/api/v1/maps/operations/{operation_id}/{action}",
             post(maps::post_map_operation_action),
         )
@@ -182,9 +194,36 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/maps/import_pcd", post(maps::post_import_pcd))
         .route("/api/v1/map/rename", post(maps::post_rename_map_legacy))
         .route("/api/v1/maps/{name}", delete(maps::delete_map))
+        .route("/api/v1/maps/{name}/pcd", get(maps::get_map_pcd))
+        .route("/api/v1/maps/{name}/octomap", get(maps::get_map_octomap))
+        .route("/api/v1/maps/{name}/points", get(maps::get_saved_map_points))
+        .route("/api/v1/maps/{name}/chunks", get(maps::get_map_chunks))
+        .route("/api/v1/maps/{name}/surface", get(maps::get_map_surface))
+        .route("/api/v1/maps/{name}/minimap", get(maps::get_map_minimap))
+        .route(
+            "/api/v1/maps/{name}/no_go",
+            get(maps::get_map_no_go)
+                .put(maps::put_map_no_go)
+                .delete(maps::delete_map_no_go),
+        )
+        .route(
+            "/api/v1/maps/{name}/no_go/{region_id}",
+            delete(maps::delete_map_no_go_by_id),
+        )
+        .route(
+            "/api/v1/maps/{name}/stairs",
+            get(maps::get_map_stairs)
+                .put(maps::put_map_stairs)
+                .delete(maps::delete_map_stairs),
+        )
         .route("/api/v1/maps/{name}/rename", post(maps::post_rename_map))
         .route("/api/v1/maps/{name}/crop", post(maps::post_crop_map))
         .route("/api/v1/maps/{name}/mark_zone", post(maps::post_mark_zone))
+        .route("/api/v1/maps/{name}/voxels/edit", post(maps::post_mark_zone))
+        .route(
+            "/api/v1/maps/{name}/voxels/edits",
+            get(maps::get_map_voxel_edits),
+        )
         .route(
             "/api/v1/maps/{name}/edit_preview",
             post(maps::post_edit_preview),
@@ -193,6 +232,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/v1/maps/{name}/validate_plan",
             post(maps::post_validate_plan),
+        )
+        .route(
+            "/api/v1/maps/{name}/build_occupancy",
+            post(maps::post_build_occupancy),
         )
         .route(
             "/api/v1/maps/{name}/build_octomap",
@@ -212,7 +255,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/locations",
             get(maps::get_locations).post(maps::post_location),
         )
-        .route("/api/v1/locations/{name}", delete(maps::delete_location))
+        .route(
+            "/api/v1/locations/{name}",
+            put(maps::put_location).delete(maps::delete_location),
+        )
         .route("/api/v1/map/points", get(maps::get_map_points))
         .route(
             "/api/v1/map/global/points",
@@ -256,6 +302,26 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/v1/recordings/{id}",
             get(recordings::get_recording_detail).delete(recordings::delete_recording),
+        )
+        .route(
+            "/api/v1/recordings/{id}/files/{*artifact_path}",
+            get(recordings::get_recording_file),
+        )
+        .route(
+            "/api/v1/recordings/{id}/summary",
+            get(recordings::get_recording_summary),
+        )
+        .route(
+            "/api/v1/recordings/{id}/events",
+            get(recordings::get_recording_events),
+        )
+        .route(
+            "/api/v1/recordings/{id}/archive",
+            get(recordings::get_recording_archive),
+        )
+        .route(
+            "/api/v1/recordings/{id}/validate",
+            post(recordings::post_recording_validate),
         )
         // Inspection routes, tasks, schedules & evidence
         .route(
@@ -313,6 +379,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/v1/inspection/evidence/{evidence_id}",
             get(inspection::get_inspection_evidence_detail),
+        )
+        .route(
+            "/api/v1/inspection/evidence/{evidence_id}/artifacts/{kind}",
+            get(inspection::get_inspection_evidence_artifact),
+        )
+        .route(
+            "/api/v1/inspection/evidence/{evidence_id}/measurements/{sensor_id}",
+            get(inspection::get_inspection_evidence_measurement),
+        )
+        .route(
+            "/api/v1/inspection/evidence/{evidence_id}/review",
+            post(inspection::post_inspection_evidence_review),
         )
         // Robot observations, diagnostics, logs, dataflow, geography & measurements
         .route(
@@ -417,6 +495,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/cloud/ws", get(realtime::ws_cloud))
         .route("/ws/cloud", get(realtime::ws_cloud))
         .route("/ws/scan", get(realtime::ws_scan))
+        .route("/ws/camera", get(realtime::ws_camera))
         .route("/api/v1/video/status", get(realtime::get_video_status))
         .route("/api/v1/webrtc/status", get(realtime::get_video_status))
         .route("/api/v1/video/whep", post(realtime::proxy_whep_offer))

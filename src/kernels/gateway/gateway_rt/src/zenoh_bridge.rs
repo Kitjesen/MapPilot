@@ -1354,8 +1354,19 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &nav_sub {
             if let Ok(Some((nav, _, _))) = sub.take_latest() {
-                let mut tel = state.telemetry.write();
-                apply_nav_state_to_telemetry(&mut tel, nav);
+                let task_id = nav.active_task_id.clone();
+                let request_id = nav.active_request_id.clone();
+                let lifecycle = nav.lifecycle_state;
+                let reason = if !nav.failure_code.is_empty() {
+                    nav.failure_code.clone()
+                } else {
+                    nav.hold_reason.clone()
+                };
+                {
+                    let mut tel = state.telemetry.write();
+                    apply_nav_state_to_telemetry(&mut tel, nav);
+                }
+                state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
                 dirty = true;
             }
         }

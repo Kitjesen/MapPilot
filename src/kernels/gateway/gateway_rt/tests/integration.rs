@@ -692,7 +692,7 @@ async fn sse_delivers_initial_snapshot_and_live_events() {
     assert!(headers_text.contains("200 OK"));
     assert!(headers_text.to_ascii_lowercase().contains("text/event-stream"));
 
-    // Read until we observe the initial snapshot event block.
+    // Read until we observe the initial unnamed SSE snapshot envelope (matches EventSource.onmessage).
     let mut snapshot_block = String::new();
     let read_init = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -700,16 +700,17 @@ async fn sse_delivers_initial_snapshot_and_live_events() {
             let n = reader.read_line(&mut line).await.unwrap();
             assert!(n > 0);
             snapshot_block.push_str(&line);
-            if snapshot_block.contains("event: snapshot") && line == "\n" {
+            if snapshot_block.contains("\"type\":\"snapshot\"") && line == "\n" {
                 break;
             }
         }
     })
     .await;
     assert!(read_init.is_ok(), "timed out waiting for SSE snapshot: {snapshot_block}");
+    assert!(!snapshot_block.contains("event:"), "SSE must be unnamed for browser EventSource.onmessage");
     assert!(snapshot_block.contains("lingtu_gateway_rs"));
 
-    // Emit a live event and verify SSE client receives it.
+    // Emit a live event and verify SSE client receives it as an unnamed envelope.
     srv.state.emit_event("custom_ping", json!({"marker": 12345}));
     let mut live_block = String::new();
     let read_live = tokio::time::timeout(Duration::from_secs(2), async {
@@ -725,7 +726,8 @@ async fn sse_delivers_initial_snapshot_and_live_events() {
     })
     .await;
     assert!(read_live.is_ok(), "timed out waiting for live SSE event: {live_block}");
-    assert!(live_block.contains("event: custom_ping"));
+    assert!(!live_block.contains("event:"));
+    assert!(live_block.contains("\"type\":\"custom_ping\""));
 }
 
 #[tokio::test]
@@ -3110,5 +3112,346 @@ async fn live_zenoh_maps_fail_closed_and_forward_auto_process() {
     assert_eq!(cancelled["success"], true);
     assert_eq!(cancelled["operation"]["state"], "CANCELLED");
 
+    // Live Zenoh rename/delete/crop/save_as/edit_preview must fail closed on mapd timeout/error.
+    *backend.mapd_result.lock().unwrap() = Err("mapd offline".to_owned());
+    let (st, _) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/site/rename",
+        &[],
+        Some(json!({"new_name": "site_renamed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ws.maps_dir.join("site").is_dir());
+
+    let (st, _) = http_json(addr, Method::DELETE, "/api/v1/maps/site", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ws.maps_dir.join("site").is_dir());
+
     let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
+    let srv = spawn_server("batch6c", |_, ws| {
+        let map_dir = ws.maps_dir.join("hall");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD-BYTES").unwrap();
+        let rec_dir = ws.root.join("recordings").join("rec_01");
+        fs::create_dir_all(rec_dir.join("camera")).unwrap();
+        fs::write(rec_dir.join("camera/clip.mkv"), b"MKV").unwrap();
+        fs::write(
+            rec_dir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_01",
+                "state": "completed",
+                "children": [{"name": "cam", "artifacts": ["camera/clip.mkv"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ev_dir = ws.root.join("inspection").join("evidence").join("requests").join("ev_9");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(ev_dir.join("frame.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+        fs::write(ev_dir.join("manifest.json"), b"{}").unwrap();
+    })
+    .await;
+
+    // 1. Canonical bootstrap, state, path, mode, and nameless save + request_id echo.
+    let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot["media"]["teleop_ws"], "/ws/teleop");
+    assert!(boot["control"]["teleop"]["limits"]["max_vx_mps"].is_number());
+    assert!(boot["robot"].is_object());
+
+    let (st, state_v) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(state_v["ts"].is_number());
+    assert!(state_v["localization"]["odometry"]["frame_id"].is_string());
+    assert!(state_v["navigation"]["control"]["authority"].is_string());
+    assert!(state_v["navigation"]["motion"]["permission"].is_string());
+    assert!(state_v["navigation"]["goal_admission"]["state"].is_string());
+    assert_eq!(state_v["lease"]["active"], false);
+
+    let (st, mode_v) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mode_v.get("active_map").is_some());
+
+    let (st, path_v) = http_json(srv.addr, Method::GET, "/api/v1/path", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(path_v["path"].is_array());
+
+    let (st, save_v) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/map/save",
+        &[],
+        Some(json!({"request_id": "req-auto-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(save_v["request_id"], "req-auto-1");
+    assert!(save_v["name"].as_str().unwrap().starts_with("map_"));
+
+    // 2. Localization seeded mode validation + map-tracking default enabled=true.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/relocalizations",
+        &[],
+        Some(json!({"map_name": "hall", "mode": "seeded"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "initial_pose_required");
+
+    let (st, reloc) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/relocalizations",
+        &[],
+        Some(json!({"map_name": "hall", "mode": "seeded", "initial_pose": {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.3}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reloc["action"], "seeded_relocalize");
+
+    let (st, track) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/map-tracking",
+        &[],
+        Some(json!({"map_name": "hall"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(track["action"], "track_against_map");
+
+    // 3. Control lease enforcement (403 on non-holder, E-stop/Stop unblocked).
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "op-a", "ttl": 30})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[("x-client-id", "op-b")],
+        Some(json!({"x": 1.0, "y": 2.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], "control_lease");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/stop",
+        &[("x-client-id", "op-b")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, goal_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[("x-client-id", "op-a")],
+        Some(json!({"x": 1.0, "y": 2.0, "task_id": "t-lease-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let req_id = goal_ok["request_id"].as_str().unwrap();
+
+    let (st, t_det) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/t-lease-1", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(t_det["status"]["lifecycle_state_name"], "EXECUTING");
+
+    let (st, g_det) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/navigation/goals/{req_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_det["found"], true);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/t-lease-1/speed-limit",
+        &[("x-client-id", "op-a")],
+        Some(json!({"max_speed_mps": 0.7})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Release lease before teleop WS check.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "release", "client_id": "op-a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Teleop WS: string input_window, request_id echo, ingress_ack/control_ack, single-operator + takeover.
+    let (mut ws1_r, mut ws1_w) = ws_connect(srv.addr, "/ws/teleop?client_id=c1", "").await;
+    let _ = ws1_r.read_message().await.unwrap(); // ready
+    ws1_w
+        .write_all(&encode_frame(
+            OP_TEXT,
+            br#"{"type":"input_request","request_id":"r-in-1"}"#,
+            true,
+            Some([1, 2, 3, 4]),
+        ))
+        .await
+        .unwrap();
+    let WsMessage::Text(in_ack_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let in_ack: Value = serde_json::from_str(&in_ack_s).unwrap();
+    assert_eq!(in_ack["type"], "input_ack");
+    assert_eq!(in_ack["request_id"], "r-in-1");
+    let win = in_ack["input_window"].as_str().expect("string input_window");
+
+    let vel_msg = json!({
+        "type": "velocity", "request_id": "r-vel-1", "input_window": win,
+        "deadman": true, "vx_mps": 0.3, "vy_mps": 0.0, "yaw_rps": 0.0
+    })
+    .to_string();
+    ws1_w
+        .write_all(&encode_frame(OP_TEXT, vel_msg.as_bytes(), true, Some([5, 6, 7, 8])))
+        .await
+        .unwrap();
+    let WsMessage::Text(v_ack_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ingress_ack");
+    };
+    let v_ack: Value = serde_json::from_str(&v_ack_s).unwrap();
+    assert_eq!(v_ack["type"], "ingress_ack");
+    assert_eq!(v_ack["request_id"], "r-vel-1");
+
+    // Second client without takeover is rejected with control_in_use.
+    let (mut ws2_r, _ws2_w) = ws_connect(srv.addr, "/ws/teleop?client_id=c2", "").await;
+    let WsMessage::Text(rej_s) = ws2_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected control_rejected");
+    };
+    let rej: Value = serde_json::from_str(&rej_s).unwrap();
+    assert_eq!(rej["type"], "control_rejected");
+    assert_eq!(rej["error"], "control_in_use");
+
+    // Takeover succeeds and displaces ws1.
+    let (mut ws3_r, _ws3_w) =
+        ws_connect(srv.addr, "/ws/teleop?client_id=c3&takeover=true", "").await;
+    let WsMessage::Text(r3_s) = ws3_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ready for takeover");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&r3_s).unwrap()["type"], "ready");
+    let WsMessage::Text(disp_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected displacement notice");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&disp_s).unwrap()["error"],
+        "control_taken_over"
+    );
+
+    // 5. Missing routes: maps PCD, no_go, locations PUT, recording files/validate, evidence artifact/review.
+    let (st, _, pcd) = http_req(srv.addr, Method::GET, "/api/v1/maps/hall/pcd", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pcd.as_ref(), b"PCD-BYTES");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/maps/hall/no_go",
+        &[],
+        Some(json!({"region": {"id": "ng1", "polygon": [[0,0],[1,0],[1,1]]}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ng) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/no_go", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ng["count"], 1);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/charger",
+        &[],
+        Some(json!({"x": 0.5, "y": -0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, mkv) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_01/files/camera/clip.mkv",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mkv.as_ref(), b"MKV");
+
+    let (st, val_r) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/rec_01/validate",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val_r["valid"], true);
+
+    let (st, _, jpg) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_9/artifacts/rgb",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(jpg.as_ref(), b"\xff\xd8\xff\xd9");
+
+    let (st, rev) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_9/review",
+        &[],
+        Some(json!({"verdict": "anomaly", "note": "cable loose"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev["review"]["verdict"], "anomaly");
+
+    // 6. Cloud cache reset clears latest_scan_frame and resets scan_sequence cleanly.
+    let _ = srv.state.ingest_points_pcld_v2(2, "body", &[[1.0, 2.0, 0.5]], true);
+    let reset_frame = srv.state.reset_cloud_cache();
+    let reset_layout = parse_and_validate_frame(&reset_frame).unwrap();
+    assert_eq!(reset_layout.header.stream_code, 3);
+    assert_eq!(reset_layout.header.sequence, 1);
+    let next_scan = srv
+        .state
+        .ingest_points_pcld_v2(2, "body", &[[2.0, 3.0, 0.5]], true)
+        .unwrap();
+    let next_layout = parse_and_validate_frame(&next_scan).unwrap();
+    assert_eq!(next_layout.header.epoch, reset_layout.header.epoch);
+    assert!(next_layout.header.sequence > reset_layout.header.sequence);
 }

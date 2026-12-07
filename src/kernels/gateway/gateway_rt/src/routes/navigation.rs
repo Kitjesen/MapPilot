@@ -3,11 +3,11 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use lingtu_zenoh_bus::generated::enums;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::http_util::{
     error_response, is_safe_id, json_response, unix_now_s, JsonBody, OptionalJsonBody,
 };
-use crate::state::{GatewayState, GoalDispatch, NavTaskRecord, DEFAULT_FRESHNESS_SECS};
+use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
 use crate::zenoh_bridge::{nav_status_file, traversability_status_file};
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +34,8 @@ pub struct GoalRequest {
     pub max_speed_mps: Option<f64>,
     #[serde(default)]
     pub continue_motion: bool,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -42,6 +44,8 @@ pub struct CancelRequest {
     pub task_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,12 +56,23 @@ pub struct ExplorationRequest {
     pub map_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
+}
+
+fn header_client_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-client-id").and_then(|v| v.to_str().ok())
 }
 
 pub async fn post_nav_goal(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<GoalRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     if !req.x.is_finite()
         || !req.y.is_finite()
         || !req.z.is_finite()
@@ -206,8 +221,13 @@ pub async fn post_nav_cancel(
 
 pub async fn post_nav_resume(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<CancelRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     if state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -249,37 +269,21 @@ pub async fn post_nav_resume(
 
 pub async fn get_nav_status(State(state): State<Arc<GatewayState>>) -> Response {
     let tel = state.telemetry.read();
-    let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     json_response(
         StatusCode::OK,
-        json!({
-            "state": GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state),
-            "lifecycle_state": tel.nav.lifecycle_state,
-            "control_mode": GatewayState::control_mode_name(tel.nav.control_mode),
-            "teleop_local_planner": tel.nav.teleop_local_planner,
-            "active_task_id": tel.nav.active_task_id,
-            "active_request_id": tel.nav.active_request_id,
-            "map_id": tel.nav.map_id,
-            "planning_state": tel.nav.planning_state,
-            "execution_state": tel.nav.execution_state,
-            "recovery_state": tel.nav.recovery_state,
-            "progress": tel.nav.progress,
-            "authority": tel.nav.authority,
-            "hold_reason": tel.nav.hold_reason,
-            "failure_code": tel.nav.failure_code,
-            "goal": tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]})),
-            "global_path_len": tel.nav.global_path.len(),
-            "local_path_len": tel.nav.local_path.len(),
-            "estop": tel.safety.estop_latched,
-            "fresh": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-        }),
+        state.navigation_status_json_locked(&tel, unix_now_s()),
     )
 }
 
 pub async fn post_exploration_start(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<ExplorationRequest>,
 ) -> Response {
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     if state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -745,9 +749,36 @@ pub async fn get_nav_tasks(State(state): State<Arc<GatewayState>>) -> Response {
 
 pub async fn post_nav_tasks(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<GoalRequest>,
 ) -> Response {
-    post_nav_goal(State(state), JsonBody(req)).await
+    post_nav_goal(State(state), headers, JsonBody(req)).await
+}
+
+fn task_status_object(
+    task_id: &str,
+    request_id: &str,
+    state_name: &str,
+    reason: &str,
+) -> Value {
+    let code = match state_name {
+        "PLANNING" => enums::NavigationLifecycle::PLANNING,
+        "EXECUTING" => enums::NavigationLifecycle::EXECUTING,
+        "PAUSED" => enums::NavigationLifecycle::PAUSED,
+        "RECOVERING" => enums::NavigationLifecycle::RECOVERING,
+        "SUCCESS" => enums::NavigationLifecycle::SUCCESS,
+        "FAILED" => enums::NavigationLifecycle::FAILED,
+        "CANCELLED" => enums::NavigationLifecycle::CANCELLED,
+        _ => enums::NavigationLifecycle::IDLE,
+    };
+    json!({
+        "task_id": task_id,
+        "request_id": request_id,
+        "lifecycle_state": code,
+        "lifecycle_state_name": state_name,
+        "state_name": state_name,
+        "reason": reason,
+    })
 }
 
 pub async fn get_nav_task(
@@ -768,6 +799,12 @@ pub async fn get_nav_task(
         .find(|t| t.task_id == task_id)
         .cloned()
     {
+        let status = task_status_object(
+            &record.task_id,
+            &record.request_id,
+            &record.state,
+            &record.reason,
+        );
         return json_response(
             StatusCode::OK,
             json!({
@@ -776,6 +813,7 @@ pub async fn get_nav_task(
                 "task_id": record.task_id,
                 "request_id": record.request_id,
                 "state": record.state,
+                "status": status,
                 "goal": {"x": record.goal[0], "y": record.goal[1], "z": record.goal[2], "yaw": record.goal[3]},
                 "acceptance_radius_m": record.acceptance_radius_m,
                 "max_speed_mps": record.max_speed_mps,
@@ -788,6 +826,13 @@ pub async fn get_nav_task(
     }
     let tel = state.telemetry.read();
     if !tel.nav.active_task_id.is_empty() && tel.nav.active_task_id == task_id {
+        let state_name = GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state);
+        let status = task_status_object(
+            &tel.nav.active_task_id,
+            &tel.nav.active_request_id,
+            state_name,
+            &tel.nav.hold_reason,
+        );
         return json_response(
             StatusCode::OK,
             json!({
@@ -795,7 +840,8 @@ pub async fn get_nav_task(
                 "found": true,
                 "task_id": tel.nav.active_task_id,
                 "request_id": tel.nav.active_request_id,
-                "state": GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state),
+                "state": state_name,
+                "status": status,
                 "progress": tel.nav.progress,
                 "goal": tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]})),
                 "reason": tel.nav.hold_reason,
@@ -807,6 +853,149 @@ pub async fn get_nav_task(
         "nav_task_not_found",
         format!("Navigation task '{task_id}' not found"),
     )
+}
+
+pub async fn get_nav_goal_status(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    let clean = request_id.trim();
+    if clean.is_empty() || clean.len() > 128 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_id",
+            "Invalid navigation request_id",
+        );
+    }
+    if let Some(record) = state
+        .nav_tasks
+        .read()
+        .iter()
+        .rev()
+        .find(|t| t.request_id == clean)
+        .cloned()
+    {
+        let status = task_status_object(
+            &record.task_id,
+            &record.request_id,
+            &record.state,
+            &record.reason,
+        );
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "found": true,
+                "request_id": record.request_id,
+                "task_id": record.task_id,
+                "state": record.state,
+                "status": status,
+                "task": record,
+            }),
+        );
+    }
+    let tel = state.telemetry.read();
+    if !tel.nav.active_request_id.is_empty() && tel.nav.active_request_id == clean {
+        let state_name = GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state);
+        let status = task_status_object(
+            &tel.nav.active_task_id,
+            &tel.nav.active_request_id,
+            state_name,
+            &tel.nav.hold_reason,
+        );
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "found": true,
+                "request_id": tel.nav.active_request_id,
+                "task_id": tel.nav.active_task_id,
+                "state": state_name,
+                "status": status,
+            }),
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "found": false,
+            "request_id": clean,
+            "status": Value::Null,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskSpeedLimitRequest {
+    #[serde(alias = "speed", alias = "max_speed")]
+    pub max_speed_mps: f64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
+}
+
+pub async fn post_nav_task_speed_limit(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(task_id): AxumPath<String>,
+    JsonBody(req): JsonBody<TaskSpeedLimitRequest>,
+) -> Response {
+    if !is_safe_id(&task_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_task_id",
+            "Invalid navigation task_id",
+        );
+    }
+    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
+    if !req.max_speed_mps.is_finite() || req.max_speed_mps <= 0.0 || req.max_speed_mps > 5.0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_speed",
+            "max_speed_mps must be finite and within (0.0, 5.0]",
+        );
+    }
+    let reason = req
+        .reason
+        .unwrap_or_else(|| format!("task {task_id} speed limit {:.2}", req.max_speed_mps));
+    let backend = Arc::clone(&state.backend);
+    let speed = req.max_speed_mps;
+    let res = tokio::task::spawn_blocking(move || backend.set_speed_limit(speed, &reason)).await;
+    match res {
+        Ok(Ok(outcome)) if outcome.accepted => {
+            {
+                let mut tasks = state.nav_tasks.write();
+                if let Some(t) = tasks.iter_mut().find(|t| t.task_id == task_id) {
+                    t.max_speed_mps = speed;
+                    t.updated_at = unix_now_s();
+                }
+            }
+            state.telemetry.write().safety.speed_limit_mps = speed;
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "accepted": true,
+                    "task_id": task_id,
+                    "max_speed_mps": speed,
+                    "request_id": outcome.request_id,
+                    "reason": outcome.reason,
+                }),
+            )
+        }
+        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "speed_limit_rejected", outcome.reason),
+        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "speed_limit_failed", err),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "speed_limit_error",
+            format!("task speed limit failed: {err}"),
+        ),
+    }
 }
 
 pub async fn post_nav_task_cancel(
@@ -915,6 +1104,7 @@ pub async fn post_nav_task_pause(
 
 pub async fn post_nav_task_resume(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<TaskControlRequest>,
 ) -> Response {
@@ -924,6 +1114,9 @@ pub async fn post_nav_task_resume(
             "invalid_task_id",
             "Invalid navigation task_id",
         );
+    }
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
     }
     if state.is_estop_latched() {
         return error_response(
@@ -974,8 +1167,12 @@ pub async fn post_nav_task_resume(
 
 pub async fn post_explore_directed(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<DirectedExploreRequest>,
 ) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     if !req.x.is_finite()
         || !req.y.is_finite()
         || !req.z.is_finite()

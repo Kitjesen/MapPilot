@@ -7,9 +7,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{header, HeaderValue, StatusCode};
 use lingtu_nav_client::client::now_unix_ns;
 use lingtu_recording_core_rs::path_util::{lexically_normal, make_absolute, weakly_canonical};
 use lingtu_recording_core_rs::platform::disk_space;
@@ -1382,4 +1383,421 @@ pub async fn post_blackbox_save(
             "session_id": incident_id,
         }),
     )
+}
+
+fn validate_session_dir(root: &Path, id: &str) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+    if !is_safe_id(id) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_recording_id",
+            "Invalid recording session id".to_owned(),
+        ));
+    }
+    let dir = root.join(id);
+    let meta = fs::symlink_metadata(&dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "recording_not_found",
+            format!("Recording '{id}' not found"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "recording_not_found",
+            format!("Recording '{id}' not found"),
+        ));
+    }
+    Ok(dir)
+}
+
+fn resolve_safe_session_file(
+    session_dir: &Path,
+    rel: &str,
+) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_artifact_path",
+            "Invalid artifact path".to_owned(),
+        ));
+    }
+    let mut target = session_dir.to_path_buf();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                "Artifact path escapes session directory".to_owned(),
+            ));
+        }
+        target.push(seg);
+    }
+    let meta = fs::symlink_metadata(&target).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            "Recording artifact not found".to_owned(),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "path_forbidden",
+            "Recording artifact must be a regular file".to_owned(),
+        ));
+    }
+    let canon_dir = fs::canonicalize(session_dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "recording_not_found",
+            "Recording session directory unreadable".to_owned(),
+        )
+    })?;
+    let canon_file = fs::canonicalize(&target).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            "Recording artifact unreadable".to_owned(),
+        )
+    })?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "path_forbidden",
+            "Artifact path escapes session directory".to_owned(),
+        ));
+    }
+    Ok(canon_file)
+}
+
+fn guess_artifact_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("json") => "application/json",
+        Some("jsonl" | "ndjson") => "application/x-ndjson",
+        Some("txt" | "log" | "csv") => "text/plain; charset=utf-8",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("mkv") => "video/x-matroska",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn get_recording_file(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((id, artifact_path)): AxumPath<(String, String)>,
+) -> Response {
+    let root = state.config.recording_root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = validate_session_dir(&root, &id)?;
+        let file = resolve_safe_session_file(&dir, &artifact_path)?;
+        let bytes = fs::read(&file).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "artifact_read_failed",
+                format!("Failed to read recording artifact: {e}"),
+            )
+        })?;
+        Ok((bytes, guess_artifact_content_type(&file)))
+    })
+    .await;
+    match res {
+        Ok(Ok((bytes, ct))) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "artifact_error",
+            format!("recording file lookup failed: {err}"),
+        ),
+    }
+}
+
+pub async fn get_recording_summary(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let root = state.config.recording_root.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = validate_session_dir(&root, &id_c)?;
+        let raw_str = fs::read_to_string(dir.join("session.json")).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "recording_not_found",
+                format!("Recording manifest missing for '{id_c}'"),
+            )
+        })?;
+        let manifest: Value = serde_json::from_str(&raw_str).map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                "recording_manifest_invalid",
+                format!("Invalid recording manifest: {e}"),
+            )
+        })?;
+        let mut total_bytes = 0u64;
+        let mut file_count = 0usize;
+        fn walk_size(p: &Path, total: &mut u64, count: &mut usize, depth: usize) {
+            if depth > 4 {
+                return;
+            }
+            if let Ok(entries) = fs::read_dir(p) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.file_type().is_dir() {
+                            walk_size(&entry.path(), total, count, depth + 1);
+                        } else if meta.file_type().is_file() {
+                            *total = total.saturating_add(meta.len());
+                            *count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        walk_size(&dir, &mut total_bytes, &mut file_count, 0);
+        let pub_manifest = public_manifest(&manifest);
+        let started = manifest.get("started_at_unix_ns").and_then(Value::as_u64).unwrap_or(0);
+        let ended = manifest.get("ended_at_unix_ns").and_then(Value::as_u64).unwrap_or(0);
+        let duration_s = if ended > started {
+            (ended - started) as f64 * 1e-9
+        } else {
+            0.0
+        };
+        Ok(json!({
+            "ok": true,
+            "session_id": id_c,
+            "state": manifest.get("state").cloned().unwrap_or_else(|| json!("unknown")),
+            "duration_s": duration_s,
+            "file_count": file_count,
+            "total_bytes": total_bytes,
+            "session": pub_manifest,
+            "ts": unix_now_s(),
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_response(StatusCode::OK, val),
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "recording_summary_error",
+            format!("recording summary failed: {err}"),
+        ),
+    }
+}
+
+pub async fn get_recording_events(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let root = state.config.recording_root.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = validate_session_dir(&root, &id_c)?;
+        let mut events = Vec::new();
+        for name in ["events.jsonl", "incidents.jsonl"] {
+            let p = dir.join(name);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(t) {
+                        events.push(val);
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "session_id": id_c,
+            "count": events.len(),
+            "events": events,
+            "ts": unix_now_s(),
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_response(StatusCode::OK, val),
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "recording_events_error",
+            format!("recording events failed: {err}"),
+        ),
+    }
+}
+
+fn append_ustar_entry(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    let copy_len = name_bytes.len().min(100);
+    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o}\0", data.len());
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    let mtime_oct = format!("{:011o}\0", unix_now_s() as u64);
+    header[136..148].copy_from_slice(mtime_oct.as_bytes());
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let cksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let cksum_oct = format!("{cksum:06o}\0 ");
+    header[148..156].copy_from_slice(cksum_oct.as_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    let rem = data.len() % 512;
+    if rem != 0 {
+        out.resize(out.len() + (512 - rem), 0);
+    }
+}
+
+pub async fn get_recording_archive(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let root = state.config.recording_root.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = validate_session_dir(&root, &id_c)?;
+        let mut tar_bytes = Vec::new();
+        fn collect(
+            base: &Path,
+            cur: &Path,
+            prefix: &str,
+            out: &mut Vec<u8>,
+            depth: usize,
+        ) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.file_type().is_dir() {
+                    collect(base, &p, prefix, out, depth + 1);
+                } else if meta.file_type().is_file() {
+                    let Ok(rel) = p.strip_prefix(base) else {
+                        continue;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Ok(data) = fs::read(&p) {
+                        append_ustar_entry(out, &format!("{prefix}/{rel_str}"), &data);
+                    }
+                }
+            }
+        }
+        collect(&dir, &dir, &id_c, &mut tar_bytes, 0);
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        Ok(tar_bytes)
+    })
+    .await;
+    match res {
+        Ok(Ok(bytes)) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-tar"),
+            );
+            if let Ok(hdr) = HeaderValue::from_str(&format!("attachment; filename=\"{id}.tar\"")) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, hdr);
+            }
+            resp
+        }
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "recording_archive_error",
+            format!("recording archive failed: {err}"),
+        ),
+    }
+}
+
+pub async fn post_recording_validate(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let root = state.config.recording_root.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = validate_session_dir(&root, &id_c)?;
+        let raw_str = fs::read_to_string(dir.join("session.json")).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "recording_not_found",
+                format!("Recording manifest missing for '{id_c}'"),
+            )
+        })?;
+        let manifest: Value = serde_json::from_str(&raw_str).map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                "recording_manifest_invalid",
+                format!("Invalid recording manifest: {e}"),
+            )
+        })?;
+        let mut missing = Vec::new();
+        let mut checked = 0usize;
+        if let Some(children) = manifest.get("children").and_then(Value::as_array) {
+            for child in children {
+                if let Some(arts) = child.get("artifacts").and_then(Value::as_array) {
+                    for art in arts.iter().filter_map(Value::as_str) {
+                        checked += 1;
+                        if resolve_safe_session_file(&dir, art).is_err() {
+                            missing.push(art.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let valid = missing.is_empty();
+        Ok(json!({
+            "ok": true,
+            "valid": valid,
+            "session_id": id_c,
+            "checked_artifacts": checked,
+            "missing_artifacts": missing,
+            "ts": unix_now_s(),
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_response(StatusCode::OK, val),
+        Ok(Err((st, code, msg))) => error_response(st, code, msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "recording_validate_error",
+            format!("recording validation failed: {err}"),
+        ),
+    }
 }

@@ -459,7 +459,10 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
         event.preventDefault()
         return
       }
-      const softHoldAllowed = product === 'teleop' || product === 'teleop_avoid' || product === 'map' || inputActiveRef.current
+      const softHoldAllowed = enabled && !inputBlocked && (
+        product === 'teleop' || product === 'teleop_avoid' || product === 'map'
+        || navigation?.control.authority === 'OPERATOR' || inputActiveRef.current
+      )
       if (event.code === 'Space' && connectionReady && softHoldAllowed) {
         event.preventDefault()
         quiesceInput()
@@ -513,7 +516,7 @@ export function TeleopPanel({ sseState, showToast, onExit }: TeleopPanelProps) {
       document.removeEventListener('focusin', quiesceForInteraction)
       document.removeEventListener('pointerdown', quiesceForInteraction, true)
     }
-  }, [avoidActive, connectClient, connectionReady, enabled, onExit, product, quiesceInput, inputBlocked, inputMode, sendCurrentInput, sendHold, setManualEscape])
+  }, [avoidActive, connectClient, connectionReady, enabled, navigation?.control.authority, onExit, product, quiesceInput, inputBlocked, inputMode, sendCurrentInput, sendHold, setManualEscape])
 
   useEffect(() => {
     if (inputMode === 'gamepad') {
