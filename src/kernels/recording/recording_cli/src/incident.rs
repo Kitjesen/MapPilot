@@ -146,13 +146,21 @@ pub fn export_incident(root: &Path, window: &IncidentWindow<'_>, chunk_bytes: u6
 }
 
 fn copy_events(source: &Path, target: &Path, window: &IncidentWindow<'_>) -> Result<usize, String> {
-    let Ok(text) = fs::read_to_string(source) else { return Ok(0) };
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            RecordingEvent::parse_line(line).is_some_and(|e| (window.from_ns..=window.to_ns).contains(&e.t_ns))
-        })
-        .collect();
+    // Include rotated `events.jsonl.prev` so windows crossing the 16 MiB boundary keep full events.
+    let prev_path = PathBuf::from(format!("{}.prev", source.display()));
+    let mut lines: Vec<String> = Vec::new();
+    for path in [&prev_path, source] {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if RecordingEvent::parse_line(line)
+                .is_some_and(|e| (window.from_ns..=window.to_ns).contains(&e.t_ns))
+            {
+                lines.push(line.to_owned());
+            }
+        }
+    }
     if lines.is_empty() {
         return Ok(0);
     }

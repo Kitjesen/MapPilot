@@ -1143,7 +1143,6 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
 
         // 5. Segment retries & timeouts.
-        let mut clear_deadlocked_seg = false;
         if let Some(ref mut seg) = pending_seg {
             let phase_limit = if seg.phase == SegmentPhase::Executing {
                 cfg.goal_timeout_s
@@ -1175,7 +1174,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         last_reason = "exploration_segment_cancel_motion_stop_unconfirmed".into();
                         let _ = lifecycle.record_stop_failure(&mut outbox, now_s, &last_reason);
                     }
-                    clear_deadlocked_seg = true;
+                    // Retain pending_seg until navd confirms terminal status; retry cancel slowly if unacked.
+                    if !seg.cancel_acked
+                        && (last_seg_attempt_s < 0.0 || cmd_s - last_seg_attempt_s >= cmd_timeout_s)
+                    {
+                        send_seg_req(seg, SEGMENT_CMD_CANCEL, "exploration_segment_cancel_retry");
+                        counters.segment_requests += 1;
+                        last_seg_attempt_s = cmd_s;
+                    }
                 }
             } else if (seg.phase == SegmentPhase::AwaitingExecuteAck || seg.phase == SegmentPhase::CancelRequested)
                 && !seg.deadline_reported
@@ -1191,9 +1197,6 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 counters.segment_requests += 1;
                 last_seg_attempt_s = cmd_s;
             }
-        }
-        if clear_deadlocked_seg {
-            pending_seg = None;
         }
 
         // 6. Goal lane dispatch, cancel, and ACK handling (Route::Map).

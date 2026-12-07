@@ -581,10 +581,27 @@ pub async fn post_recordings_start(
     let start_res = tokio::task::spawn_blocking(move || {
         if !no_zenoh {
             if let Some(bin) = find_recorder_binary() {
-                let preset = match profile_c.as_str() {
-                    "evidence" => "inspection-evidence-v1",
-                    "debug" => "nav-debug-v1",
-                    _ => "generic-sensors-v1",
+                let is_inspection_evidence = !task_id_c.is_empty();
+                let preset = if is_inspection_evidence {
+                    "inspection-evidence-v1"
+                } else {
+                    match profile_c.as_str() {
+                        "evidence" => "inspection-evidence-v1",
+                        "debug" => "nav-debug-v1",
+                        _ => "generic-sensors-v1",
+                    }
+                };
+                // Recorder CLI requires --product inspection and non-empty --product-session-id
+                // whenever --inspection-task-id is supplied.
+                let recorder_product = if is_inspection_evidence {
+                    "inspection".to_owned()
+                } else {
+                    mode_name
+                };
+                let session_arg = if product_session_id.trim().is_empty() {
+                    "persistent".to_owned()
+                } else {
+                    product_session_id.clone()
                 };
                 let mut args = vec![
                     "start".to_owned(),
@@ -605,11 +622,13 @@ pub async fn post_recordings_start(
                     "--min-free-gib".to_owned(),
                     minimum_free_gib.to_string(),
                     "--product".to_owned(),
-                    mode_name,
+                    recorder_product,
+                    "--product-session-id".to_owned(),
+                    session_arg,
                     "--robot-id".to_owned(),
                     robot_id,
                 ];
-                if !task_id_c.is_empty() {
+                if is_inspection_evidence {
                     args.push("--inspection-task-id".to_owned());
                     args.push(task_id_c);
                 }

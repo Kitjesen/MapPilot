@@ -9,13 +9,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_inspection_core_rs::{
     ArrivalSample, CheckpointLoadState, Executor as InspectionExecutor,
-    RunState as InspectionRunState, Store as InspectionStore,
+    RunState as InspectionRunState, RunStatus as InspectionRunStatus, Store as InspectionStore,
+    TaskEvent as InspectionTaskEvent,
 };
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
@@ -427,6 +428,55 @@ struct Counters {
 }
 
 
+enum InspectionPersistJob {
+    Checkpoint(InspectionTaskEvent),
+    RunStatus(InspectionRunStatus),
+}
+
+struct InspectionPersistWorker {
+    tx: mpsc::SyncSender<InspectionPersistJob>,
+}
+
+impl InspectionPersistWorker {
+    fn spawn(dir: PathBuf) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<InspectionPersistJob>(64);
+        let _ = thread::Builder::new()
+            .name("navd-insp-persist".to_owned())
+            .spawn(move || {
+                let store = InspectionStore::new(dir);
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        InspectionPersistJob::Checkpoint(ev) => {
+                            let res = store.put_task_event_checkpoint(&ev);
+                            if !res.ok {
+                                eprintln!(
+                                    "lingtu_navd: failed to persist inspection checkpoint seq={}: {}",
+                                    ev.sequence, res.reason
+                                );
+                            }
+                        }
+                        InspectionPersistJob::RunStatus(status) => {
+                            let _ = store.write_run_status(&status);
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    fn enqueue_checkpoint(&self, ev: InspectionTaskEvent) {
+        if let Err(err) = self.tx.try_send(InspectionPersistJob::Checkpoint(ev)) {
+            eprintln!("lingtu_navd: inspection checkpoint writer queue full/closed: {err}");
+        }
+    }
+
+    fn enqueue_run_status(&self, status: InspectionRunStatus) {
+        if let Err(err) = self.tx.try_send(InspectionPersistJob::RunStatus(status)) {
+            eprintln!("lingtu_navd: inspection run_status writer queue full/closed: {err}");
+        }
+    }
+}
+
 struct NavdRuntime {
     cfg: NavdConfig,
     boot_id: String,
@@ -489,6 +539,8 @@ struct NavdRuntime {
     active_segment: Option<ActiveSegment>,
     exec_grid: Option<(msg::ExplorationExecutionGrid, f64)>,
     inspection_store: Option<InspectionStore>,
+    inspection_persist: Option<InspectionPersistWorker>,
+    pending_startup_inspection_event: Option<InspectionTaskEvent>,
     inspection_exec: InspectionExecutor,
     inspection_goal_dispatched: bool,
     goal_epoch_seq: u64,
@@ -544,9 +596,9 @@ impl NavdRuntime {
         let mut smoother = LtNavSmootherState::default();
         let _ = smoother.configure(&cfg.smoother_config());
         let geofence = GeofenceStore::new(cfg.geofence_file.clone());
-        let estop = load_estop_latch(cfg.estop_latch_file.as_deref()) || geofence.corrupt_on_load();
+        let estop = load_estop_latch(cfg.estop_latch_file.as_deref());
         if geofence.corrupt_on_load() {
-            eprintln!("lingtu_navd: latching E-STOP because persisted geofence file is corrupt");
+            eprintln!("lingtu_navd: blocking motion because persisted geofence file is corrupt");
         }
         let scene = AsyncObstacleScene::new(&cfg);
         let nav_fsm = NavFsm::new(cfg.fsm_config())
@@ -554,6 +606,7 @@ impl NavdRuntime {
         let recovery = RotateRecovery::new(cfg.recovery_config());
         let inspection_store = cfg.inspection_dir.clone().map(InspectionStore::new);
         let mut inspection_exec = InspectionExecutor::new();
+        let mut pending_startup_inspection_event: Option<InspectionTaskEvent> = None;
         if let Some(ref store) = inspection_store {
             let loaded = store.load_task_event_checkpoint();
             match loaded.state {
@@ -562,14 +615,30 @@ impl NavdRuntime {
                         let restored = store
                             .get(&cp.status.map_id, &cp.status.route_id)
                             .map(|route| inspection_exec.restore(route, &cp, now_seconds()));
-                        if !restored.as_ref().is_some_and(|r| r.ok) {
-                            let _ = inspection_exec
-                                .set_next_task_event_sequence(cp.sequence.saturating_add(1));
-                            eprintln!(
-                                "lingtu_navd: inspection checkpoint seq={} not restored ({}); advancing sequence",
-                                cp.sequence,
-                                restored.map(|r| r.reason).unwrap_or_else(|| "route_missing".to_owned())
-                            );
+                        match restored {
+                            Some(res) if res.ok => {
+                                if !res.replayed_terminal {
+                                    // Persist synthesized restart recovery event (N+1) before further transitions
+                                    // so subsequent events (N+2..) advance cleanly and survive another restart.
+                                    let cp_res = store.put_task_event_checkpoint(&res.event);
+                                    if !cp_res.ok {
+                                        eprintln!(
+                                            "lingtu_navd: failed to persist restored inspection recovery event seq={}: {}",
+                                            res.event.sequence, cp_res.reason
+                                        );
+                                    }
+                                    pending_startup_inspection_event = Some(res.event);
+                                }
+                            }
+                            other => {
+                                let _ = inspection_exec
+                                    .set_next_task_event_sequence(cp.sequence.saturating_add(1));
+                                eprintln!(
+                                    "lingtu_navd: inspection checkpoint seq={} not restored ({}); advancing sequence",
+                                    cp.sequence,
+                                    other.map(|r| r.reason).unwrap_or_else(|| "route_missing".to_owned())
+                                );
+                            }
                         }
                         let _ = store.write_run_status(inspection_exec.status());
                     }
@@ -584,6 +653,7 @@ impl NavdRuntime {
                 CheckpointLoadState::NotFound | CheckpointLoadState::IoError => {}
             }
         }
+        let inspection_persist = cfg.inspection_dir.clone().map(InspectionPersistWorker::spawn);
         let control_mode = cfg.control_mode;
         let map_path = cfg.map_path.clone();
         let map_id = cfg.map_id.clone();
@@ -657,6 +727,8 @@ impl NavdRuntime {
             active_segment: None,
             exec_grid: None,
             inspection_store,
+            inspection_persist,
+            pending_startup_inspection_event,
             inspection_exec,
             inspection_goal_dispatched: false,
             goal_epoch_seq: 0,
@@ -908,16 +980,20 @@ impl NavdRuntime {
                 (true, "estop_latched".to_owned())
             }
             enums::NavigationCommandKind::CLEAR_ESTOP => {
-                self.estop = false;
-                save_estop_latch(self.cfg.estop_latch_file.as_deref(), false);
-                self.operator.clear("estop_cleared");
-                self.last_teleop_cmd = LtNavTwist::default();
-                self.last_final_cmd = LtNavTwist::default();
-                self.smoother.reset();
-                if self.hold_reason == "estop_latched" {
-                    self.hold_reason.clear();
+                if self.geofence.corrupt_on_load() {
+                    (false, "geofence_corrupt_repair_required".to_owned())
+                } else {
+                    self.estop = false;
+                    save_estop_latch(self.cfg.estop_latch_file.as_deref(), false);
+                    self.operator.clear("estop_cleared");
+                    self.last_teleop_cmd = LtNavTwist::default();
+                    self.last_final_cmd = LtNavTwist::default();
+                    self.smoother.reset();
+                    if self.hold_reason == "estop_latched" {
+                        self.hold_reason.clear();
+                    }
+                    (true, "estop_cleared".to_owned())
                 }
-                (true, "estop_cleared".to_owned())
             }
             enums::NavigationCommandKind::PAUSE_TASK => {
                 // Cancel any queued continue_motion replacement so it cannot supersede the pause.
@@ -1541,16 +1617,23 @@ impl NavdRuntime {
             }
         }
 
-        let events = self.inspection_exec.take_task_events();
+        let mut events = Vec::new();
+        let startup_replayed = if let Some(ev) = self.pending_startup_inspection_event.take() {
+            events.push((ev, false));
+            true
+        } else {
+            false
+        };
+        for ev in self.inspection_exec.take_task_events() {
+            events.push((ev, true));
+        }
         let had_events = !events.is_empty();
-        for ev in events {
-            if let Some(ref store) = self.inspection_store {
-                let res = store.put_task_event_checkpoint(&ev);
-                if !res.ok {
-                    eprintln!(
-                        "lingtu_navd: failed to persist inspection checkpoint seq={}: {}",
-                        ev.sequence, res.reason
-                    );
+        let mut had_new_events = false;
+        for (ev, needs_persist) in events {
+            if needs_persist {
+                had_new_events = true;
+                if let Some(ref persist) = self.inspection_persist {
+                    persist.enqueue_checkpoint(ev.clone());
                 }
             }
             let _ = insp_event_pub.publish(&msg::InspectionTaskEvent {
@@ -1577,12 +1660,12 @@ impl NavdRuntime {
             });
         }
 
-        if had_events {
-            if let Some(ref store) = self.inspection_store {
-                let _ = store.write_run_status(self.inspection_exec.status());
+        if had_new_events {
+            if let Some(ref persist) = self.inspection_persist {
+                persist.enqueue_run_status(self.inspection_exec.status().clone());
             }
         }
-        if active || had_events {
+        if active || had_events || startup_replayed {
             let st = self.inspection_exec.status();
             let _ = insp_status_pub.publish(&msg::InspectionStatus {
                 header: now_header("map"),
@@ -1921,6 +2004,13 @@ impl NavdRuntime {
 
         if self.estop {
             self.hold_reason = "estop_latched".to_owned();
+            self.last_teleop_cmd = LtNavTwist::default();
+            self.teleop_avoid.reset();
+            self.smoother.reset();
+            return LtNavTwist::default();
+        }
+        if self.geofence.corrupt_on_load() {
+            self.hold_reason = "geofence_corrupt".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
             self.teleop_avoid.reset();
             self.smoother.reset();

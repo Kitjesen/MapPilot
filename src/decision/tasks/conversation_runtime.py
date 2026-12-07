@@ -513,11 +513,16 @@ async def execute_conversation_turn(
                         cancelled_pending = True
             if operation == "resume":
                 resume_blocked = ""
+                target_run_id = str(_json.loads(owner.get_agent_status()).get("run_id") or "")
                 if permission_mode == "read_only":
                     resume_blocked = "permission_read_only"
                 elif permission_mode == "default":
                     approval = store.request_approval(
-                        conversation_id, turn_id, f"control-resume-{turn_id}", "resume_task", {"text": text}
+                        conversation_id,
+                        turn_id,
+                        f"control-resume-{turn_id}",
+                        "resume_task",
+                        {"text": text, "run_id": target_run_id},
                     )
                     owner._publish_conversation_event(
                         "agent_approval", conversation_id, approval=approval
@@ -547,7 +552,7 @@ async def execute_conversation_turn(
                     }
                 else:
                     receipt = motion_guard(
-                        lambda: owner.handle_instruction_control(text),
+                        lambda: owner.handle_instruction_control(text, expected_run_id=target_run_id),
                         f"control-resume-{turn_id}",
                     )
                     if isinstance(receipt, dict) and "task_status" in receipt:
@@ -855,7 +860,7 @@ async def execute_conversation_turn(
                 refusal = owner._completion_refusal(run) if kind == "task_complete" else None
                 if kind == "task_complete" and refusal:
                     kind, failure, result_text = "failed", refusal, f"任务未完成：{refusal}"
-                if run.persistent_task and ((not failure and kind != "failed") or blocked is not None):
+                if run.persistent_task and ((not failure and kind != "failed") or bool(blocked)):
                     run.state = "running"
                     run.summary = result_text
                     run.failure_reason = ""

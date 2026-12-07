@@ -377,6 +377,27 @@ pub fn read_recording_manifest(session_directory: &Path) -> RecResult<RecordingM
     Ok(snap)
 }
 
+fn session_manager_lock_held(session_dir: &Path) -> bool {
+    let lock_path = session_dir.join(MANAGER_LOCK_FILE);
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return true;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return true;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(_) => true,
+    }
+}
+
 pub fn session_manager_orphaned(session_dir: &Path, manager_boot_id: &str) -> bool {
     if !manager_boot_id.is_empty() {
         let cur_boot = host_boot_id();
@@ -520,6 +541,9 @@ where
                 Ok(_) => match read_recording_manifest(&entry_path) {
                     Ok(snap) => sessions.push(snap),
                     Err(e) if e.catalog_code() == Some("recording_manifest_invalid") => {
+                        if session_manager_lock_held(&entry_path) {
+                            return Err(e);
+                        }
                         eprintln!(
                             "recording_catalog: skipping corrupt manifest {}: {}",
                             manifest_path.display(),

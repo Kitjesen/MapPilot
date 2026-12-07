@@ -1115,13 +1115,13 @@ def shared_session(domain_id: int = 0) -> ZenohSession:
 
 
 def _bucket_querier_timeout(timeout_ms: int) -> int:
-    """Quantize long dynamic deadlines (e.g. gRPC remaining ms) to prevent LRU churn."""
+    """Quantize long dynamic deadlines downward so cached queries never exceed caller budgets."""
     ttl = max(1, int(timeout_ms))
     if ttl < 500:
         return ttl
     if ttl <= 10_000:
-        return ((ttl + 499) // 500) * 500
-    return ((ttl + 4999) // 5000) * 5000
+        return (ttl // 500) * 500
+    return (ttl // 5000) * 5000
 
 
 def shared_querier(domain_id: int, key_expr: str, *, timeout_ms: int = 5000) -> ZenohQuerier:

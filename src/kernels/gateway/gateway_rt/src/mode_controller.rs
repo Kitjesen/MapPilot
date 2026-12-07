@@ -519,7 +519,7 @@ impl RuntimeModeController {
         state: &Arc<GatewayState>,
         reason: &str,
     ) -> Result<Value, ModeSwitchError> {
-        {
+        let current = {
             let _guard = self.transition_lock.try_lock().map_err(|_| {
                 ModeSwitchError::new(
                     StatusCode::CONFLICT,
@@ -527,21 +527,24 @@ impl RuntimeModeController {
                     "Another mode transition is already in progress",
                 )
             })?;
-            let current = self.current_status().mode;
-            if current == DEFAULT_MODE {
-                if let Err(err) = self.confirm_stationary_stop(state, reason).await {
-                    self.status.write().last_error = Some(err.clone());
-                    return Err(ModeSwitchError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "stop_confirmation_failed",
-                        err,
-                    ));
-                }
-                let payload = state.mode_status_json();
-                state.yunzhuo.notify_wake();
-                state.emit_event("mode_stopped", payload.clone());
-                return Ok(payload);
+            // Always issue and confirm stationary stop BEFORE checking mode-transition gates
+            // (SaveMap / active recording), so operator Stop never leaves navigation moving.
+            if let Err(err) = self.confirm_stationary_stop(state, reason).await {
+                self.status.write().last_error = Some(err.clone());
+                return Err(ModeSwitchError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "stop_confirmation_failed",
+                    err,
+                ));
             }
+            self.current_status().mode
+        };
+
+        if current == DEFAULT_MODE {
+            let payload = state.mode_status_json();
+            state.yunzhuo.notify_wake();
+            state.emit_event("mode_stopped", payload.clone());
+            return Ok(payload);
         }
 
         self.switch(

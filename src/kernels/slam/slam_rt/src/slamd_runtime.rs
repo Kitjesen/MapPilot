@@ -3594,6 +3594,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     processed_scan_hz: processed_scan_rate.hz(),
                 };
                 let mut snap_out = out.clone();
+                if snap_out.map_frame_jump_sequence < last_snapshot_jump_seq {
+                    // Backend reset cleared SlamOutputs counters; rebase cursor before latching.
+                    last_snapshot_jump_seq = 0;
+                }
                 if snap_out.map_frame_jump_sequence > last_snapshot_jump_seq {
                     // Latch discrete relocalization jumps across 50 Hz ticks until 10 Hz snapshot emits them.
                     snap_out.map_frame_jump = true;

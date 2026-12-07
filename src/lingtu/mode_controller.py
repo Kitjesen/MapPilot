@@ -1199,11 +1199,27 @@ class RuntimeModeController:
                     )
 
                 if current.mode == "explore" and "explore_heartbeat_stale" not in drifts:
-                    self._configure_explore_route(
-                        nav,
-                        route=current.explore_route or ("map" if current.map_name else "live"),
-                        map_identity=map_identity if current.map_name else None,
-                        reason=reason,
+                    explore_route = current.explore_route or ("map" if current.map_name else "live")
+                    occupancy_path = (
+                        self._artifact_path(occupancy_artifact(map_identity), map_identity.map_id)
+                        if explore_route == "map" and map_identity is not None
+                        else ""
+                    )
+                    self._call_native_receipt(
+                        lambda: nav.configure_exploration_route(
+                            route=explore_route,
+                            product_session_id=current.session_id,
+                            map_id=map_identity.map_id if map_identity is not None else "",
+                            map_content_epoch=(
+                                map_identity.content_epoch if map_identity is not None else 0
+                            ),
+                            map_frame=map_identity.frame_id if map_identity is not None else "map",
+                            occupancy_path=occupancy_path,
+                            reason=reason,
+                        ),
+                        fail_code="reconcile_explore_failed",
+                        reject_code="reconcile_explore_rejected",
+                        label="reconcile lingtu_explore_dds route",
                     )
 
                 # Fail-safe reboot invariant: after navd restarts in autonomy, keep motion HELD

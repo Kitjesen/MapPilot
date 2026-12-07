@@ -156,17 +156,30 @@ pub async fn post_initial_pose(
 
 pub async fn post_localization_reset(State(state): State<Arc<GatewayState>>) -> Response {
     let mode = state.mode_controller.current_status();
+    if mode.mode == "map" {
+        return error_response(
+            StatusCode::CONFLICT,
+            "localization_reset_not_applicable",
+            "Localization reset is not applicable while mapping is active",
+        );
+    }
     let (action, map_path) = match mode.map_name.as_deref() {
-        Some(name) if !name.is_empty() && mode.mode == "nav" => (
-            "start_localization",
-            state
-                .config
-                .maps_dir
-                .join(name)
-                .join("map.pcd")
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        Some(name)
+            if !name.is_empty()
+                && matches!(mode.mode.as_str(), "nav" | "explore")
+                && is_safe_map_name(name) =>
+        {
+            (
+                "start_localization",
+                state
+                    .config
+                    .maps_dir
+                    .join(name)
+                    .join("map.pcd")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
         _ => ("start_odometry", String::new()),
     };
     dispatch_slam_rpc(&state, action, &map_path, None, 15.0).await

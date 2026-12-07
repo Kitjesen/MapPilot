@@ -597,14 +597,23 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         },
     )));
     let service = Arc::new(MapsService::new(store));
-    // Recover/clean leftover `.save_backup_*` directories after power loss during atomic overwrite.
+    // Recover/clean leftover `.save_backup_<map_id>_<ms>_<pid>_<seq>` directories after power loss.
     if let Ok(entries) = std::fs::read_dir(&opts.map_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_s) = name.to_str() else { continue };
             let Some(rest) = name_s.strip_prefix(".save_backup_") else { continue };
-            // Backup name format: `.save_backup_<map_id>_<ts_ms>`
-            let map_id = rest.rsplit_once('_').map(|(id, _)| id).unwrap_or("");
+            // Decode unique_dot_dir's three trailing numeric suffixes: <map_id>_<ms>_<pid>_<seq>.
+            let map_id = rest
+                .rsplit_once('_')
+                .filter(|(_, seq)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(head, _)| head.rsplit_once('_'))
+                .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(head, _)| head.rsplit_once('_'))
+                .filter(|(_, ms)| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(id, _)| id)
+                .filter(|id| MapStore::normalize_map_id(id).is_ok())
+                .unwrap_or("");
             let backup_path = entry.path();
             if !map_id.is_empty() && !opts.map_root.join(map_id).exists() {
                 let target = opts.map_root.join(map_id);

@@ -805,15 +805,45 @@ impl SaveCoordinator {
         result
     }
 
-    fn prune_old_save_job_captures(&self, keep_terminal: usize) {
-        let mut terminal: Vec<(u64, PathBuf)> = self
+    fn prune_old_save_job_captures(&mut self, keep_terminal: usize) {
+        // Keep retryable FAILED captures (source_saved == true) intact until they exceed
+        // a dedicated retry cap, and clear `source_saved` whenever a capture directory is pruned.
+        let mut non_retryable: Vec<(u64, String, PathBuf)> = self
             .jobs
             .values()
-            .filter(|j| matches!(j.state.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED"))
-            .map(|j| (j.completed_at_ms.max(j.updated_at_ms), j.capture_dir.clone()))
+            .filter(|j| {
+                matches!(j.state.as_str(), "SUCCEEDED" | "CANCELLED")
+                    || (j.state == "FAILED" && !j.source_saved)
+            })
+            .map(|j| {
+                (
+                    j.completed_at_ms.max(j.updated_at_ms),
+                    j.job_id.clone(),
+                    j.capture_dir.clone(),
+                )
+            })
             .collect();
-        terminal.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, capture_dir) in terminal.into_iter().skip(keep_terminal) {
+        non_retryable.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut retryable_failed: Vec<(u64, String, PathBuf)> = self
+            .jobs
+            .values()
+            .filter(|j| j.state == "FAILED" && j.source_saved)
+            .map(|j| {
+                (
+                    j.completed_at_ms.max(j.updated_at_ms),
+                    j.job_id.clone(),
+                    j.capture_dir.clone(),
+                )
+            })
+            .collect();
+        retryable_failed.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let to_prune = non_retryable
+            .into_iter()
+            .skip(keep_terminal)
+            .chain(retryable_failed.into_iter().skip(keep_terminal.max(2)));
+        for (_, job_id, capture_dir) in to_prune {
             if let Some(job_dir) = capture_dir.parent() {
                 if job_dir
                     .parent()
@@ -823,6 +853,9 @@ impl SaveCoordinator {
                 {
                     let _ = fs::remove_dir_all(job_dir);
                 }
+            }
+            if let Some(job) = self.jobs.get_mut(&job_id) {
+                job.source_saved = false;
             }
         }
     }
@@ -1782,6 +1815,52 @@ pub fn build_2d_artifacts(
         }
     }
 
+    // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): if a 3x3
+    // neighbor tile has a floor 0.55..1.80 m lower than this tile's lowest return, this
+    // tile lacks observed ground support and must classify points relative to that floor
+    // instead of marking the elevated surface as free ground.
+    let mut tile_ground_z = tile_min_z.clone();
+    let mut tile_has_ground = vec![false; tile_rows * tile_cols];
+    for tr in 0..tile_rows {
+        for tc in 0..tile_cols {
+            let tidx = tr * tile_cols + tc;
+            let local_min = tile_min_z[tidx];
+            if !local_min.is_finite() {
+                continue;
+            }
+            let mut lower_floor = f32::INFINITY;
+            for dr in -1i32..=1 {
+                for dc in -1i32..=1 {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    let nr = tr as i32 + dr;
+                    let nc = tc as i32 + dc;
+                    if nr < 0 || nr >= tile_rows as i32 || nc < 0 || nc >= tile_cols as i32 {
+                        continue;
+                    }
+                    let nz = tile_min_z[(nr as usize) * tile_cols + (nc as usize)];
+                    if nz.is_finite() && nz < lower_floor {
+                        lower_floor = nz;
+                    }
+                }
+            }
+            if lower_floor.is_finite() {
+                let step = local_min - lower_floor;
+                if step > 0.55 && step < 1.8 {
+                    // Elevated obstacle surface above adjacent floor: keep unknown unless occupied.
+                    tile_ground_z[tidx] = lower_floor;
+                    tile_has_ground[tidx] = false;
+                } else {
+                    tile_has_ground[tidx] = true;
+                }
+            } else {
+                // Isolated tile with no neighbors: only treat as observed ground near map floor.
+                tile_has_ground[tidx] = local_min <= 0.45;
+            }
+        }
+    }
+
     let mut grid = vec![-1i8; n];
     for p in pts {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
@@ -1794,15 +1873,16 @@ pub fn build_2d_artifacts(
         }
         let tc = (col / TILE_CELLS) as usize;
         let tr = (row / TILE_CELLS) as usize;
-        let mut ground_z = tile_min_z[tr * tile_cols + tc];
+        let tidx = tr * tile_cols + tc;
+        let ground_z = tile_ground_z[tidx];
         if !ground_z.is_finite() {
-            ground_z = 0.0;
+            continue;
         }
         let dz = p.z - ground_z;
         let idx = (row as usize) * (cols as usize) + (col as usize);
         if dz > 0.25 && dz < 1.8 {
             grid[idx] = 100;
-        } else if dz <= 0.25 && grid[idx] < 0 {
+        } else if tile_has_ground[tidx] && dz <= 0.25 && grid[idx] < 0 {
             grid[idx] = 0;
         }
     }

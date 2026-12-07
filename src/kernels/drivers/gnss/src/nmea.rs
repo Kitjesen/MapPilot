@@ -145,11 +145,17 @@ impl NmeaParser {
         }
         let sentence = match raw.find('*') {
             Some(idx) => {
-                let cksum_str = raw[idx + 1..].trim();
-                if cksum_str.len() < 2 {
+                let cksum_bytes = raw[idx + 1..].trim().as_bytes();
+                if cksum_bytes.len() < 2
+                    || !cksum_bytes[0].is_ascii_hexdigit()
+                    || !cksum_bytes[1].is_ascii_hexdigit()
+                {
                     return false;
                 }
-                let Ok(expected) = u8::from_str_radix(&cksum_str[..2], 16) else {
+                let Ok(cksum_hex) = std::str::from_utf8(&cksum_bytes[..2]) else {
+                    return false;
+                };
+                let Ok(expected) = u8::from_str_radix(cksum_hex, 16) else {
                     return false;
                 };
                 let computed = raw.as_bytes()[1..idx]

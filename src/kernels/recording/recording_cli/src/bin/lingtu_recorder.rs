@@ -828,6 +828,7 @@ fn cmd_record(args: &[String], self_exe: &Path) -> Result<ExitCode, String> {
         before_ns: opts.incident_before_s * 1_000_000_000,
         after_ns: opts.incident_after_s * 1_000_000_000,
         offset: 0,
+        events_inode: None,
         covered_until: 0,
         pending: Vec::new(),
         workers: Vec::new(),
@@ -884,6 +885,7 @@ struct IncidentWatch {
     before_ns: u64,
     after_ns: u64,
     offset: u64,
+    events_inode: Option<u64>,
     covered_until: u64,
     pending: Vec<RecordingEvent>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -954,15 +956,56 @@ impl IncidentWatch {
 
     fn read_new_events(&mut self) -> Vec<RecordingEvent> {
         use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut file) = File::open(self.session_dir.join("events.jsonl")) else { return Vec::new() };
+        let events_path = self.session_dir.join("events.jsonl");
+        let Ok(mut file) = File::open(&events_path) else {
+            return Vec::new();
+        };
+        let meta = file.metadata().ok();
+        let file_len = meta.as_ref().map_or(0, |m| m.len());
+        #[cfg(unix)]
+        let cur_inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.as_ref().map(|m| m.ino())
+        };
+        #[cfg(not(unix))]
+        let cur_inode: Option<u64> = None;
+
+        let rotated = file_len < self.offset
+            || (cur_inode.is_some()
+                && self.events_inode.is_some()
+                && cur_inode != self.events_inode);
+        let mut out = Vec::new();
+        if rotated {
+            // Drain any unread tail from `events.jsonl.prev` before resetting offset to the new file.
+            let prev_path = self.session_dir.join("events.jsonl.prev");
+            if let Ok(mut prev) = File::open(&prev_path) {
+                let prev_len = prev.metadata().ok().map_or(0, |m| m.len());
+                if prev_len > self.offset && prev.seek(SeekFrom::Start(self.offset)).is_ok() {
+                    let mut prev_text = String::new();
+                    if prev.read_to_string(&mut prev_text).is_ok() {
+                        if let Some(end) = prev_text.rfind('\n') {
+                            out.extend(
+                                prev_text[..end]
+                                    .lines()
+                                    .filter_map(RecordingEvent::parse_line),
+                            );
+                        }
+                    }
+                }
+            }
+            self.offset = 0;
+        }
+        self.events_inode = cur_inode;
+
         let mut text = String::new();
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_string(&mut text).is_err() {
-            return Vec::new();
+            return out;
         }
         // Consume complete lines only; a partially appended line is read next poll.
-        let Some(end) = text.rfind('\n') else { return Vec::new() };
+        let Some(end) = text.rfind('\n') else { return out };
         self.offset += end as u64 + 1;
-        text[..end].lines().filter_map(RecordingEvent::parse_line).collect()
+        out.extend(text[..end].lines().filter_map(RecordingEvent::parse_line));
+        out
     }
 }
 
@@ -1794,6 +1837,7 @@ mod tests {
             before_ns: 0,
             after_ns: 0,
             offset: 0,
+            events_inode: None,
             covered_until: 0,
             pending: Vec::new(),
             workers: vec![thread::spawn(|| {}), thread::spawn(|| {})],

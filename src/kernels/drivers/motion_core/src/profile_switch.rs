@@ -234,6 +234,13 @@ impl ProfileSwitch {
         self.next_step_ns = now_ns.saturating_add(ONE_SECOND_NS);
     }
 
+    fn enter_stage(&mut self, next: ProfileStage, now_ns: i64) {
+        if self.stage != next {
+            self.stage = next;
+            self.stage_started_ns = now_ns;
+        }
+    }
+
     fn fail(&mut self, reason: String) {
         self.stage = ProfileStage::Failed;
         self.status.phase = "failed".to_string();
@@ -255,7 +262,6 @@ impl ProfileSwitch {
             return;
         }
         self.next_step_ns = now_ns.saturating_add(POLL_STEP_NS);
-        let stage_before = self.stage;
         if self.stage_started_ns == 0 {
             self.stage_started_ns = now_ns;
         }
@@ -327,7 +333,7 @@ impl ProfileSwitch {
             if self.previous_profile.is_empty() && self.status.requirement != "restore" {
                 self.previous_profile = observed.current.clone();
             }
-            self.stage = if observed.current == self.status.requested_profile {
+        let next_inspect = if observed.current == self.status.requested_profile {
                 if observed.requires_disabled && !self.initial_motors_enabled.unwrap_or(false) {
                     ProfileStage::Enable
                 } else {
@@ -336,6 +342,7 @@ impl ProfileSwitch {
             } else {
                 ProfileStage::Stop
             };
+            self.enter_stage(next_inspect, now_ns);
         }
 
         if self.holds_motion() && !zero_command {
@@ -379,23 +386,25 @@ impl ProfileSwitch {
                 }
                 self.stopped = true;
             }
-            self.stage = if observed.requires_grounded {
+            let next_stop = if observed.requires_grounded {
                 ProfileStage::Ground
             } else if observed.requires_disabled {
                 ProfileStage::Disable
             } else {
                 ProfileStage::Switch
             };
+            self.enter_stage(next_stop, now_ns);
         }
 
         if self.stage == ProfileStage::Ground {
             self.status.phase = "grounding".to_string();
             if observed.grounded {
-                self.stage = if observed.requires_disabled {
+                let next_ground = if observed.requires_disabled {
                     ProfileStage::Disable
                 } else {
                     ProfileStage::Switch
                 };
+                self.enter_stage(next_ground, now_ns);
                 self.posture_requested = false;
             } else {
                 if !self.posture_requested && body.body_posture() != Posture::Transitioning {
@@ -443,10 +452,10 @@ impl ProfileSwitch {
                     self.fail(reason);
                     return;
                 }
-                self.stage = ProfileStage::ConfirmDisabled;
+                self.enter_stage(ProfileStage::ConfirmDisabled, now_ns);
                 return;
             }
-            self.stage = ProfileStage::ConfirmDisabled;
+            self.enter_stage(ProfileStage::ConfirmDisabled, now_ns);
         }
 
         if self.stage == ProfileStage::ConfirmDisabled {
@@ -454,17 +463,18 @@ impl ProfileSwitch {
                 self.fail("profile_disable_readback_unconfirmed".to_string());
                 return;
             }
-            self.stage = ProfileStage::Switch;
+            self.enter_stage(ProfileStage::Switch, now_ns);
         }
 
         if self.stage == ProfileStage::Switch {
             self.status.phase = "switching".to_string();
             if observed.current == self.status.requested_profile {
-                self.stage = if observed.requires_disabled {
+                let next_sw = if observed.requires_disabled {
                     ProfileStage::Enable
                 } else {
                     ProfileStage::Stand
                 };
+                self.enter_stage(next_sw, now_ns);
                 self.posture_requested = false;
             } else {
                 if observed.requires_grounded && !observed.grounded {
@@ -492,7 +502,7 @@ impl ProfileSwitch {
                     return;
                 }
                 // Confirmation always comes from a subsequent independent read.
-                self.stage = ProfileStage::Confirm;
+                self.enter_stage(ProfileStage::Confirm, now_ns);
                 return;
             }
         }
@@ -503,18 +513,19 @@ impl ProfileSwitch {
                 self.fail("profile_readback_mismatch".to_string());
                 return;
             }
-            self.stage = if observed.requires_disabled {
+            let next_conf = if observed.requires_disabled {
                 ProfileStage::Enable
             } else {
                 ProfileStage::Stand
             };
+            self.enter_stage(next_conf, now_ns);
             self.posture_requested = false;
         }
 
         if self.stage == ProfileStage::Enable {
             if self.initial_motors_enabled != Some(true) {
                 self.wait("motors_initially_disabled", now_ns);
-                self.stage = ProfileStage::AwaitEnable;
+                self.enter_stage(ProfileStage::AwaitEnable, now_ns);
                 return;
             }
             if observed.current != self.status.requested_profile
@@ -540,7 +551,7 @@ impl ProfileSwitch {
                 return;
             }
             self.status.phase = "enabling".to_string();
-            self.stage = ProfileStage::ConfirmEnabled;
+            self.enter_stage(ProfileStage::ConfirmEnabled, now_ns);
             return;
         }
 
@@ -552,7 +563,7 @@ impl ProfileSwitch {
                 self.fail("profile_enable_readback_unconfirmed".to_string());
                 return;
             }
-            self.stage = ProfileStage::Stand;
+            self.enter_stage(ProfileStage::Stand, now_ns);
         }
 
         if self.stage == ProfileStage::Stand {
@@ -598,7 +609,7 @@ impl ProfileSwitch {
                 self.fail(reason);
                 return;
             }
-            self.stage = ProfileStage::Ready;
+            self.enter_stage(ProfileStage::Ready, now_ns);
             if self.status.requirement == "restore" {
                 self.previous_profile.clear();
             }
@@ -611,9 +622,6 @@ impl ProfileSwitch {
             }
             self.status.phase = "ready".to_string();
             self.next_step_ns = now_ns.saturating_add(READY_STEP_NS);
-        }
-        if self.stage != stage_before {
-            self.stage_started_ns = now_ns;
         }
     }
 }
