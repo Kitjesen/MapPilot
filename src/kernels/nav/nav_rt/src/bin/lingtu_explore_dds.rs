@@ -154,6 +154,91 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             .ok_or_else(|| "LINGTU_EXPLORE_ROUTE must be map or live".to_owned())?;
     }
 
+    let env_f64 = |name: &str| -> Result<Option<f64>, String> {
+        let s = env_str(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("invalid {name}"))
+    };
+    let env_usize = |name: &str| -> Result<Option<usize>, String> {
+        let s = env_str(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+    let env_i32 = |name: &str| -> Result<Option<i32>, String> {
+        let s = env_str(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<i32>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+    let env_u64 = |name: &str| -> Result<Option<u64>, String> {
+        let s = env_str(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+
+    if let Some(v) = env_f64("LINGTU_EXPLORE_TICK_HZ")? { cfg.tick_hz = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_COMMAND_RETRY_S")? { cfg.command_retry_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_ARRIVAL_TOLERANCE_M")? { cfg.arrival_tolerance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_GOAL_TIMEOUT_S")? { cfg.goal_timeout_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_STATUS_PERIOD_S")? { cfg.status_period_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_CONTROL_MAX_AGE_S")? { cfg.control_max_age_s = v; }
+    if let Some(v) = env_u64("LINGTU_EXPLORE_COMMAND_TIMEOUT_MS")? { cfg.command_timeout_ms = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_TARGET_MAX_TTL_S")? { cfg.directed_target_max_ttl_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_PROGRESS_WEIGHT")? { cfg.policy.directed_progress_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_ODOM_MAX_AGE_S")? { cfg.input_gate.odometry_max_age_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SNAPSHOT_MAX_AGE_S")? { cfg.input_gate.snapshot_max_age_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_TF_MAX_AGE_S")? { cfg.input_gate.transform_max_age_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_FUTURE_TOLERANCE_S")? { cfg.input_gate.future_tolerance_s = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_MIN_FRONTIER_SIZE")? { cfg.policy.min_frontier_size = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SENSOR_RANGE_M")? { cfg.policy.sensor_range_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_CANDIDATE_RADIUS_M")? { cfg.policy.candidate_radius_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MIN_GOAL_DISTANCE_M")? { cfg.policy.min_goal_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_NOVELTY_RADIUS_M")? { cfg.policy.novelty_radius_m = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_MAX_CANDIDATES")? { cfg.policy.max_candidates = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_COVERAGE_RESOLUTION_M")? { cfg.policy.coverage_resolution_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_LOCAL_ROUTE_RADIUS_M")? { cfg.policy.local_route_radius_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_RETURN_HOME_DISTANCE_M")? { cfg.policy.return_home_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_MIN_DISTANCE_M")? { cfg.policy.keypose_min_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_CONNECT_DISTANCE_M")? { cfg.policy.keypose_connect_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_GAIN_WEIGHT")? { cfg.policy.gain_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_TRAVEL_WEIGHT")? { cfg.policy.travel_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MOMENTUM_WEIGHT")? { cfg.policy.momentum_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_REVISIT_WEIGHT")? { cfg.policy.revisit_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MAX_PLAN_TIME_MS")? { cfg.policy.max_plan_time_ms = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_ROUTE_2OPT_ITERATIONS")? { cfg.policy.route_2opt_iterations = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_GRID_CELLS")? {
+        cfg.policy.max_grid_cells = v;
+        cfg.input_gate.max_grid_cells = v;
+    }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CELLS")? { cfg.policy.max_frontier_cells = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CLUSTERS")? { cfg.policy.max_frontier_clusters = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_COVERAGE_CELLS")? { cfg.policy.max_coverage_cells = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSES")? { cfg.policy.max_keyposes = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_EDGES")? { cfg.policy.max_keypose_edges = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_NEIGHBOR_LINKS")? { cfg.policy.max_keypose_neighbor_links = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_ROUTE_TARGETS")? { cfg.policy.max_route_targets = v; }
+    let rh_env = env_str("LINGTU_EXPLORE_RETURN_HOME");
+    if !rh_env.is_empty() {
+        cfg.policy.return_home_when_done = u8::from(parse_bool(&rh_env)?);
+    }
+
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();

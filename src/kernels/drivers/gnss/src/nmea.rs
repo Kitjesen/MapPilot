@@ -144,7 +144,22 @@ impl NmeaParser {
             return false;
         }
         let sentence = match raw.find('*') {
-            Some(idx) => &raw[..idx],
+            Some(idx) => {
+                let cksum_str = raw[idx + 1..].trim();
+                if cksum_str.len() < 2 {
+                    return false;
+                }
+                let Ok(expected) = u8::from_str_radix(&cksum_str[..2], 16) else {
+                    return false;
+                };
+                let computed = raw.as_bytes()[1..idx]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc ^ b);
+                if computed != expected {
+                    return false;
+                }
+                &raw[..idx]
+            }
             None => raw,
         };
         let parts = split_nmea_fields(sentence);
@@ -198,7 +213,12 @@ mod tests {
         assert!(!parser.parse_line("$GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1*39"));
         assert!(!parser.parse_line("$GPGST,172814.0,0.006,0.023,0.020,273.6,0.023,0.020,0.031*6A"));
 
-        let gga = "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,1.2,0000*47";
+        // Corrupt checksum must be rejected.
+        assert!(!parser.parse_line(
+            "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,1.2,0000*47"
+        ));
+
+        let gga = "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,1.2,0000*74";
         assert!(parser.parse_line(gga));
         let s = parser.state();
         assert!(s.has_fix);
@@ -215,7 +235,7 @@ mod tests {
         assert_eq!(s.last_sentence, gga);
 
         // Active RMC keeps existing RTK fix_type (> 0).
-        let rmc_active = "$GNRMC,123520,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A";
+        let rmc_active = "$GNRMC,123520,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*7E";
         assert!(parser.parse_line(rmc_active));
         assert!(parser.state().has_fix);
         assert_eq!(parser.state().fix_type, 4);

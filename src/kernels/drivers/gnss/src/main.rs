@@ -78,10 +78,18 @@ fn run() -> Result<(), String> {
             let status_due = next_status_at.is_none_or(|t| mono_now >= t);
             let Some(raw_line) = line else {
                 let had_location = status.location.is_some();
-                status.update(&FixSample::default(), "nmea_timeout", stamp_s);
                 if had_location || status_due {
+                    bus.publish_status(
+                        &FixSample::default(),
+                        reader.device(),
+                        "nmea_timeout",
+                        stamp_s,
+                        &mut status,
+                    );
                     write_status_file(&cfg.status_file, &status);
                     next_status_at = Some(mono_now + Duration::from_secs(1));
+                } else {
+                    status.update(&FixSample::default(), "nmea_timeout", stamp_s);
                 }
                 continue;
             };

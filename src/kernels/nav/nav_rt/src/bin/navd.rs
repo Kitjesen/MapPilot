@@ -543,8 +543,11 @@ impl NavdRuntime {
         let cache_dir: Option<PathBuf> = None;
         let mut smoother = LtNavSmootherState::default();
         let _ = smoother.configure(&cfg.smoother_config());
-        let estop = load_estop_latch(cfg.estop_latch_file.as_deref());
         let geofence = GeofenceStore::new(cfg.geofence_file.clone());
+        let estop = load_estop_latch(cfg.estop_latch_file.as_deref()) || geofence.corrupt_on_load();
+        if geofence.corrupt_on_load() {
+            eprintln!("lingtu_navd: latching E-STOP because persisted geofence file is corrupt");
+        }
         let scene = AsyncObstacleScene::new(&cfg);
         let nav_fsm = NavFsm::new(cfg.fsm_config())
             .unwrap_or_else(|_| NavFsm::new(Default::default()).unwrap());

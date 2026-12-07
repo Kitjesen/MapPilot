@@ -123,6 +123,126 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
     } else {
         snapshot_timeout_raw.max(5)
     };
+    let env_f64 = |name: &str| -> Result<Option<f64>, String> {
+        match env::var(name).ok().filter(|s| !s.trim().is_empty()) {
+            Some(v) => v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("{name} is invalid")),
+            None => Ok(None),
+        }
+    };
+    let env_u64 = |name: &str| -> Result<Option<u64>, String> {
+        match env::var(name).ok().filter(|s| !s.trim().is_empty()) {
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{name} is invalid")),
+            None => Ok(None),
+        }
+    };
+    let env_i32 = |name: &str| -> Result<Option<i32>, String> {
+        match env::var(name).ok().filter(|s| !s.trim().is_empty()) {
+            Some(v) => v
+                .trim()
+                .parse::<i32>()
+                .map(Some)
+                .map_err(|_| format!("{name} is invalid")),
+            None => Ok(None),
+        }
+    };
+
+    let mut engine_cfg = LiveEngineConfig::default();
+    if let Some(v) = env_u64("LINGTU_MAPD_MAX_VOXELS")? {
+        if v > 0 {
+            engine_cfg.max_voxels = v as usize;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_VOXEL_SNAPSHOT_RADIUS_M")? {
+        if v > 0.0 {
+            engine_cfg.voxel_snapshot_radius_m = v as f32;
+        }
+    }
+    if let Some(v) = env_u64("LINGTU_MAPD_MAX_VOXEL_SNAPSHOT_POINTS")? {
+        if v > 0 {
+            engine_cfg.max_voxel_snapshot_points = v as usize;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_RESOLUTION_M")? {
+        if v > 0.0 {
+            engine_cfg.occ_resolution_m = v;
+        }
+    }
+    if let Some(v) = env_i32("LINGTU_MAPD_OCCUPANCY_SIZE_X")? {
+        if v >= 4 {
+            engine_cfg.occ_size_x = v;
+        }
+    }
+    if let Some(v) = env_i32("LINGTU_MAPD_OCCUPANCY_SIZE_Y")? {
+        if v >= 4 {
+            engine_cfg.occ_size_y = v;
+        }
+    }
+    if let Some(v) = env_i32("LINGTU_MAPD_OCCUPANCY_SIZE_Z")? {
+        if v >= 4 {
+            engine_cfg.occ_size_z = v;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_RAY_M")?.or(env_f64("LINGTU_MAPD_MAX_RANGE_M")?) {
+        if v > 0.0 {
+            engine_cfg.occ_max_ray_range_m = v;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_INFLATION_RADIUS_M")? {
+        if v >= 0.0 {
+            engine_cfg.occ_inflation_radius_m = v;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_INFLATION_Z_UP_M")? {
+        if v >= 0.0 {
+            engine_cfg.occ_inflation_z_up_m = v;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_INFLATION_Z_DOWN_M")? {
+        if v >= 0.0 {
+            engine_cfg.occ_inflation_z_down_m = v;
+        }
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_P_HIT")? {
+        engine_cfg.occ_p_hit = v;
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_P_MISS")? {
+        engine_cfg.occ_p_miss = v;
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_P_MIN")? {
+        engine_cfg.occ_p_min = v;
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_P_MAX")? {
+        engine_cfg.occ_p_max = v;
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_P_OCC")? {
+        engine_cfg.occ_p_occ = v;
+    }
+    if let Some(v) = env_f64("LINGTU_MAPD_OCCUPANCY_DECAY_AFTER_S")? {
+        if v >= 0.0 {
+            engine_cfg.occ_decay_after_s = v;
+        }
+    }
+    if let Some(v) = env_u64("LINGTU_MAPD_MAX_ACCUMULATED_CELLS")? {
+        if v > 0 {
+            engine_cfg.max_accumulated_cells = v;
+        }
+    }
+    if let Some(v) = env_u64("LINGTU_MAPD_MAX_ACCUMULATED_BLOCKS")? {
+        if v > 0 {
+            engine_cfg.max_accumulated_blocks = v;
+        }
+    }
+
     let mut opts = Options {
         domain_id,
         map_root: resolve_map_root(),
@@ -130,13 +250,13 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
         stop_file,
         product: env_or("LINGTU_PRODUCT", "persistent"),
         product_session_id: env_or("LINGTU_PRODUCT_SESSION_ID", "persistent"),
-        state_hz: 2.0,
-        cloud_hz: 10.0,
-        map_hz: 2.0,
-        scene_hz: 1.0,
+        state_hz: env_f64("LINGTU_MAPD_STATE_HZ")?.filter(|&v| v > 0.0).unwrap_or(2.0),
+        cloud_hz: env_f64("LINGTU_MAPD_CLOUD_HZ")?.filter(|&v| v > 0.0).unwrap_or(10.0),
+        map_hz: env_f64("LINGTU_MAPD_MAP_HZ")?.filter(|&v| v > 0.0).unwrap_or(2.0),
+        scene_hz: env_f64("LINGTU_MAPD_SCENE_HZ")?.filter(|&v| v > 0.0).unwrap_or(1.0),
         snapshot_timeout_s,
         query_enabled: true,
-        engine_cfg: LiveEngineConfig::default(),
+        engine_cfg,
     };
 
     let mut i = 0usize;

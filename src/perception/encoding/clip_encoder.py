@@ -257,7 +257,7 @@ class CLIPEncoder:
 
         # 准备裁剪和缓存检查
         crops = []
-        cache_keys = []
+        cache_keys: list[str | None] = [None] * len(bboxes)
         need_encode_indices = []
         results = [None] * len(bboxes)
 
@@ -274,14 +274,12 @@ class CLIPEncoder:
             # 检查缓存
             if use_cache and self._enable_cache:
                 cache_key = self._compute_image_hash(rgb, bbox)
-                cache_keys.append(cache_key)
+                cache_keys[i] = cache_key
 
                 if cache_key in self._image_cache:
                     results[i] = self._image_cache[cache_key]
                     self._cache_hits += 1
                     continue
-            else:
-                cache_keys.append(None)
 
             self._cache_misses += 1
 

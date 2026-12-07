@@ -315,10 +315,15 @@ pub async fn get_camera_snapshot(State(state): State<Arc<GatewayState>>) -> Resp
 
     match jpeg {
         Some(bytes) if !bytes.is_empty() => {
+            let content_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                HeaderValue::from_static("image/png")
+            } else {
+                HeaderValue::from_static("image/jpeg")
+            };
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+                .insert(header::CONTENT_TYPE, content_type);
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp

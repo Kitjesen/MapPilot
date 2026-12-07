@@ -1,7 +1,8 @@
 //! Polygon geofence (no-go zone) management, persistence, and geometric queries.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint};
@@ -60,6 +61,7 @@ pub struct GeofenceStore {
     zones: BTreeMap<String, GeofenceZone>,
     revision: u64,
     persist_path: Option<PathBuf>,
+    corrupt_on_load: bool,
     recent_acks: VecDeque<(String, msg::GeofenceCommandAck)>,
 }
 
@@ -69,10 +71,15 @@ impl GeofenceStore {
             zones: BTreeMap::new(),
             revision: 0,
             persist_path,
+            corrupt_on_load: false,
             recent_acks: VecDeque::new(),
         };
         store.load_if_exists();
         store
+    }
+
+    pub fn corrupt_on_load(&self) -> bool {
+        self.corrupt_on_load
     }
 
     pub fn revision(&self) -> u64 {
@@ -181,7 +188,7 @@ impl GeofenceStore {
                 } else {
                     let polygon: Vec<[f64; 2]> =
                         req.polygon.iter().map(|p| [p.x, p.y]).collect();
-                    self.zones.insert(
+                    let prev_zone = self.zones.insert(
                         name.to_owned(),
                         GeofenceZone {
                             name: name.to_owned(),
@@ -190,45 +197,87 @@ impl GeofenceStore {
                         },
                     );
                     self.revision += 1;
-                    self.save();
-                    (true, "added".to_owned())
+                    if let Err(err) = self.save() {
+                        self.revision -= 1;
+                        if let Some(old) = prev_zone {
+                            self.zones.insert(name.to_owned(), old);
+                        } else {
+                            self.zones.remove(name);
+                        }
+                        (false, format!("geofence_persist_failed:{err}"))
+                    } else {
+                        self.corrupt_on_load = false;
+                        (true, "added".to_owned())
+                    }
                 }
             }
             enums::GeofenceAction::REMOVE => {
                 if name.is_empty() {
                     (false, "empty_zone_name".to_owned())
-                } else if self.zones.remove(name).is_some() {
+                } else if let Some(removed) = self.zones.remove(name) {
                     self.revision += 1;
-                    self.save();
-                    (true, "removed".to_owned())
+                    if let Err(err) = self.save() {
+                        self.revision -= 1;
+                        self.zones.insert(name.to_owned(), removed);
+                        (false, format!("geofence_persist_failed:{err}"))
+                    } else {
+                        self.corrupt_on_load = false;
+                        (true, "removed".to_owned())
+                    }
                 } else {
                     (false, "zone_not_found".to_owned())
                 }
             }
             enums::GeofenceAction::CLEAR => {
-                if !self.zones.is_empty() {
-                    self.zones.clear();
+                if !self.zones.is_empty() || self.corrupt_on_load {
+                    let prev = std::mem::take(&mut self.zones);
                     self.revision += 1;
-                    self.save();
+                    if let Err(err) = self.save() {
+                        self.revision -= 1;
+                        self.zones = prev;
+                        (false, format!("geofence_persist_failed:{err}"))
+                    } else {
+                        self.corrupt_on_load = false;
+                        (true, "cleared".to_owned())
+                    }
+                } else {
+                    (true, "cleared".to_owned())
                 }
-                (true, "cleared".to_owned())
             }
             enums::GeofenceAction::ENABLE => {
                 if let Some(z) = self.zones.get_mut(name) {
+                    let prev = z.enabled;
                     z.enabled = true;
                     self.revision += 1;
-                    self.save();
-                    (true, "enabled".to_owned())
+                    if let Err(err) = self.save() {
+                        self.revision -= 1;
+                        if let Some(z2) = self.zones.get_mut(name) {
+                            z2.enabled = prev;
+                        }
+                        (false, format!("geofence_persist_failed:{err}"))
+                    } else {
+                        self.corrupt_on_load = false;
+                        (true, "enabled".to_owned())
+                    }
                 } else {
                     (false, "zone_not_found".to_owned())
                 }
             }
             enums::GeofenceAction::DISABLE => {
                 if let Some(z) = self.zones.get_mut(name) {
+                    let prev = z.enabled;
                     z.enabled = false;
                     self.revision += 1;
-                    self.save();
-                    (true, "disabled".to_owned())
+                    if let Err(err) = self.save() {
+                        self.revision -= 1;
+                        if let Some(z2) = self.zones.get_mut(name) {
+                            z2.enabled = prev;
+                        }
+                        (false, format!("geofence_persist_failed:{err}"))
+                    } else {
+                        self.corrupt_on_load = false;
+                        (true, "disabled".to_owned())
+                    }
                 } else {
                     (false, "zone_not_found".to_owned())
                 }
@@ -260,41 +309,82 @@ impl GeofenceStore {
         let Some(path) = self.persist_path.as_ref() else {
             return;
         };
-        let Ok(raw) = fs::read_to_string(path) else {
+        if !path.exists() {
             return;
+        }
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                self.corrupt_on_load = true;
+                eprintln!(
+                    "geofence: failed to read persisted file {}: {err}",
+                    path.display()
+                );
+                return;
+            }
         };
-        if let Ok(doc) = serde_json::from_str::<GeofenceFileDoc>(&raw) {
-            self.revision = doc.revision;
-            for z in doc.zones {
-                if !z.name.is_empty() && z.polygon.len() >= 3 {
-                    self.zones.insert(z.name.clone(), z);
+        match serde_json::from_str::<GeofenceFileDoc>(&raw) {
+            Ok(doc) => {
+                self.revision = doc.revision;
+                for z in doc.zones {
+                    if !z.name.is_empty() && z.polygon.len() >= 3 {
+                        self.zones.insert(z.name.clone(), z);
+                    }
                 }
+            }
+            Err(err) => {
+                // Corrupt or power-loss truncated geofence file must fail closed, not fail open.
+                self.corrupt_on_load = true;
+                eprintln!(
+                    "geofence: corrupt persisted file {} ({err}); failing closed until cleared/rewritten",
+                    path.display()
+                );
             }
         }
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let Some(path) = self.persist_path.as_ref() else {
-            return;
+            return Ok(());
         };
-        write_geofence_file(path, self.revision, &self.zones);
+        write_geofence_file(path, self.revision, &self.zones)
     }
 }
 
-fn write_geofence_file(path: &Path, revision: u64, zones: &BTreeMap<String, GeofenceZone>) {
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_geofence_file(
+    path: &Path,
+    revision: u64,
+    zones: &BTreeMap<String, GeofenceZone>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
     }
     let doc = GeofenceFileDoc {
         revision,
         zones: zones.values().cloned().collect(),
     };
-    if let Ok(text) = serde_json::to_string_pretty(&doc) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("serialize: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("write tmp: {e}"))?;
+        f.sync_data().map_err(|e| format!("sync tmp: {e}"))?;
     }
+    fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 pub fn point_in_polygon(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {

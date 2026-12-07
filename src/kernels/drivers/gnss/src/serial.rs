@@ -38,6 +38,9 @@ mod linux {
     const TCIOFLUSH: c_int = 2;
 
     const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -262,13 +265,30 @@ mod linux {
                 };
                 // SAFETY: `pfd` points to one valid PollFd entry.
                 let ret = unsafe { poll(&mut pfd, 1, poll_timeout) };
-                if ret <= 0 {
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.file = None;
+                    return Err(format!("serial poll failed on {}: {err}", self.device));
+                }
+                if ret == 0 {
                     return Ok(None);
+                }
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+                    && (pfd.revents & POLLIN) == 0
+                {
+                    self.file = None;
+                    return Err(format!("serial device disconnected: {}", self.device));
                 }
 
                 let mut byte = [0u8; 1];
                 match file.read(&mut byte) {
-                    Ok(0) => return Ok(None),
+                    Ok(0) => {
+                        self.file = None;
+                        return Err(format!("serial device EOF: {}", self.device));
+                    }
                     Ok(_) => {
                         let c = byte[0];
                         if c == b'\n' {

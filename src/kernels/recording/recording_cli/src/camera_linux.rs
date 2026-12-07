@@ -244,6 +244,7 @@ pub struct PosixShmCameraFrameSource {
     expected_size: usize,
     slot_count: u16,
     slot_capacity: u32,
+    last_generation: u64,
     last_sequence: u64,
     delivered_frames: u64,
 }
@@ -347,6 +348,7 @@ impl PosixShmCameraFrameSource {
             expected_size,
             slot_count: header.slot_count,
             slot_capacity: header.slot_capacity,
+            last_generation: header.source_generation,
             last_sequence: 0,
             delivered_frames: 0,
         })
@@ -390,12 +392,18 @@ impl PosixShmCameraFrameSource {
             ));
         }
 
+        let generation = unsafe { atomic_load_u64(addr_of!((*header_ptr).source_generation)) };
         let published = unsafe { atomic_load_u64(addr_of!((*header_ptr).published_sequence)) };
+        if generation != self.last_generation {
+            self.last_generation = generation;
+            self.last_sequence = 0;
+        }
         if published == 0 || published == self.last_sequence {
             return Ok(None);
         }
         if published < self.last_sequence {
-            return Err(RecError::runtime("camera SHM published sequence regressed"));
+            // Producer restarted in-place and reset its ring sequence.
+            self.last_sequence = 0;
         }
         let active_slot = unsafe { atomic_load_u32(addr_of!((*header_ptr).active_slot)) };
         if active_slot >= u32::from(self.slot_count) {
@@ -754,6 +762,7 @@ impl PosixShmFrameWriter {
         unsafe {
             atomic_store_u64(addr_of_mut!((*slot).guard_begin), dirty_token);
             atomic_store_u64(addr_of_mut!((*slot).guard_end), 0);
+            fence(Ordering::SeqCst);
             (*slot).sequence = sequence;
             (*slot).timestamp_ns = if metadata.timestamp_ns == 0 {
                 unix_time_ns()

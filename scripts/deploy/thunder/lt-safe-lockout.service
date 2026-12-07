@@ -6,8 +6,12 @@ After=network-online.target
 Type=oneshot
 User=lingtu
 Group=lingtu
+UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
+Environment=LINGTU_NAV_ESTOP_LATCH_FILE=/var/lib/lingtu/nav_estop_latched
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
-ExecStart=-/opt/lingtu/current/bin/lingtu_nav_control stop crash_storm_lockout --timeout-ms 5000
+# Atomically latch E-STOP on disk before signaling navd so lockout persists even if lt-nav is down.
+ExecStartPre=/bin/bash -lc 'latch="$${LINGTU_NAV_ESTOP_LATCH_FILE:-/var/lib/lingtu/nav_estop_latched}"; dir="$(dirname "$$latch")"; mkdir -p "$$dir"; tmp="$${latch}.tmp.$$$$"; printf "estop=1\n" > "$$tmp"; sync -f "$$tmp" 2>/dev/null || sync; mv -f "$$tmp" "$$latch"; sync -f "$$dir" 2>/dev/null || sync'
+ExecStart=-/opt/lingtu/current/bin/lingtu_nav_control estop crash_storm_lockout --timeout-ms 5000

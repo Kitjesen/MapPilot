@@ -379,6 +379,18 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M")? {
             cfg.lookahead_m = v;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD")? {
+            cfg.heading_align_enter_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD")? {
+            cfg.heading_align_exit_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_WAYPOINT_REACHED_M")? {
+            cfg.waypoint_reached_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M")? {
+            cfg.goal_height_tolerance_m = v;
+        }
         if let Some(v) = env_f64("LINGTU_TELEOP_CMD_MAX_AGE_S")? {
             if v.is_finite() && v > 0.0 {
                 cfg.teleop_cmd_max_age_s = v.clamp(0.05, 2.0);
@@ -389,6 +401,9 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_TELEOP_MAX_YAW_RATE")? {
             cfg.teleop_max_yaw_rate = v;
+        }
+        if let Some(v) = env_f64("LINGTU_TELEOP_MIN_MOTION_SPEED_MPS")? {
+            cfg.teleop_min_motion_speed_mps = v;
         }
         if let Some(v) = env_opt("LINGTU_NAV_SMOOTHER_ENABLED") {
             cfg.velocity_smoother_enabled = parse_bool(&v, "LINGTU_NAV_SMOOTHER_ENABLED")?;
@@ -462,8 +477,24 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M")? {
             cfg.collision_clearance_above_m = v;
         }
-        if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")? {
+        if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")?
+            .or(env_f64("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M")?)
+        {
             cfg.obstacle_voxel_size_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? {
+            cfg.segment_max_distance_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_RISK_STOP")? {
+            cfg.segment_risk_stop = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S")? {
+            cfg.segment_map_max_age_s = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS") {
+            cfg.local_map_debug_points = v
+                .parse::<usize>()
+                .map_err(|_| "invalid LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS")?;
         }
         if let Some(v) = env_f64("LINGTU_NAV_LIVE_OBSTACLE_INFLATION_RADIUS_M")? {
             cfg.live_obstacle_inflation_radius_m = v;
@@ -598,6 +629,60 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M")? {
             cfg.octo_options.terminal_goal_z_tolerance_m = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_BODY_COLLISION") {
+            cfg.octo_options.body_collision =
+                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_BODY_COLLISION")?);
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY") {
+            cfg.octo_options.direct_support_only =
+                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY")?);
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP") {
+            cfg.octo_options.enable_preblocked_costmap =
+                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP")?);
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY") {
+            cfg.octo_options.lowest_traversable_only =
+                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY")?);
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE") {
+            cfg.octo_options.same_floor_preference =
+                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE")?);
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_SAME_FLOOR_Z_TOLERANCE_M")? {
+            cfg.octo_options.same_floor_z_tolerance = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS") {
+            cfg.octo_options.support_depth_cells = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS") {
+            cfg.octo_options.support_patch_radius_cells = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES") {
+            cfg.octo_options.support_patch_min_samples = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS") {
+            cfg.octo_options.preblocked_costmap_radius_cells = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS")?;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_PREBLOCKED_WEIGHT")? {
+            cfg.octo_options.preblocked_costmap_weight = v;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS") {
+            cfg.octo_options.obstacle_clearance_radius_cells = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS")?;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT")? {
+            cfg.octo_options.obstacle_clearance_weight = v;
         }
 
         let mut i = 0usize;
@@ -1832,17 +1917,49 @@ pub fn load_estop_latch(path: Option<&Path>) -> bool {
     p.exists()
 }
 
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 pub fn save_estop_latch(path: Option<&Path>, active: bool) {
     let Some(p) = path else {
         return;
     };
     if active {
         if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("navd: failed to create estop latch dir {}: {err}", parent.display());
+                return;
+            }
         }
-        let _ = fs::write(p, "estop=1\n");
+        let tmp = p.with_extension("tmp");
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(b"estop=1\n")?;
+            f.sync_data()?;
+            fs::rename(&tmp, p)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            eprintln!("navd: failed to persist estop latch {}: {err}", p.display());
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        sync_parent_dir(p);
     } else if p.exists() {
-        let _ = fs::remove_file(p);
+        if let Err(err) = fs::remove_file(p) {
+            eprintln!("navd: failed to clear estop latch {}: {err}", p.display());
+            return;
+        }
+        sync_parent_dir(p);
     }
 }
 

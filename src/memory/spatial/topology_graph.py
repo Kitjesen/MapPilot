@@ -476,6 +476,8 @@ class TopologySemGraph:
     def _remove_node(self, node_id: int) -> None:
         """移除节点及其关联边。"""
         self._nodes.pop(node_id, None)
+        if getattr(self, "_current_room_id", -1) == node_id:
+            self._current_room_id = -1
         self._edges = [e for e in self._edges if e.from_id != node_id and e.to_id != node_id]
         self._adjacency.pop(node_id, None)
         for nid in list(self._adjacency.keys()):

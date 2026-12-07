@@ -7,6 +7,8 @@ use crate::common::{BodyAction, BodyResult, Posture, ProfileState};
 const ONE_SECOND_NS: i64 = 1_000_000_000;
 const POLL_STEP_NS: i64 = 100_000_000;
 const READY_STEP_NS: i64 = 500_000_000;
+const WAIT_TIMEOUT_NS: i64 = 15 * ONE_SECOND_NS;
+const STAGE_TIMEOUT_NS: i64 = 20 * ONE_SECOND_NS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileRequest {
@@ -104,6 +106,8 @@ pub struct ProfileSwitch {
     pub stage: ProfileStage,
     pub last_request_ns: i64,
     pub next_step_ns: i64,
+    pub wait_started_ns: i64,
+    pub stage_started_ns: i64,
     pub posture_requested: bool,
     pub stopped: bool,
     pub motion_changed: bool,
@@ -121,6 +125,8 @@ impl ProfileSwitch {
             stage: ProfileStage::Idle,
             last_request_ns: 0,
             next_step_ns: 0,
+            wait_started_ns: 0,
+            stage_started_ns: 0,
             posture_requested: false,
             stopped: false,
             motion_changed: false,
@@ -191,6 +197,8 @@ impl ProfileSwitch {
         };
         self.stage = ProfileStage::Inspect;
         self.next_step_ns = now_ns;
+        self.wait_started_ns = 0;
+        self.stage_started_ns = now_ns;
         self.posture_requested = false;
         self.stopped = false;
         self.motion_changed = false;
@@ -214,6 +222,13 @@ impl ProfileSwitch {
     }
 
     fn wait(&mut self, reason: &str, now_ns: i64) {
+        if self.wait_started_ns == 0 {
+            self.wait_started_ns = now_ns;
+        } else if (now_ns as i128) - (self.wait_started_ns as i128) >= (WAIT_TIMEOUT_NS as i128) {
+            self.wait_started_ns = 0;
+            self.fail(format!("{reason}_timeout"));
+            return;
+        }
         self.status.phase = "waiting".to_string();
         self.status.reason = reason.to_string();
         self.next_step_ns = now_ns.saturating_add(ONE_SECOND_NS);
@@ -240,6 +255,16 @@ impl ProfileSwitch {
             return;
         }
         self.next_step_ns = now_ns.saturating_add(POLL_STEP_NS);
+        let stage_before = self.stage;
+        if self.stage_started_ns == 0 {
+            self.stage_started_ns = now_ns;
+        }
+        if matches!(self.stage, ProfileStage::Ground | ProfileStage::Stand)
+            && (now_ns as i128) - (self.stage_started_ns as i128) >= (STAGE_TIMEOUT_NS as i128)
+        {
+            self.fail("profile_stage_timeout".to_string());
+            return;
+        }
 
         let observed = body.read_profile();
         if body.aborted() {
@@ -334,6 +359,7 @@ impl ProfileSwitch {
             self.wait("waiting_for_zero_command", now_ns);
             return;
         }
+        self.wait_started_ns = 0;
 
         if self.stage == ProfileStage::Stop {
             if !self.stopped && !(observed.grounded && observed.control_free) {
@@ -585,6 +611,9 @@ impl ProfileSwitch {
             }
             self.status.phase = "ready".to_string();
             self.next_step_ns = now_ns.saturating_add(READY_STEP_NS);
+        }
+        if self.stage != stage_before {
+            self.stage_started_ns = now_ns;
         }
     }
 }

@@ -273,7 +273,14 @@ pub fn record_session(
     let writer_queue = Arc::clone(&queue);
     let writer_stop = Arc::clone(&stop_flag);
     let rotate_file = options.rotate_file.clone();
-    let mut events_out = match &options.events_path {
+    const MAX_EVENTS_BYTES: u64 = 16 * 1024 * 1024;
+    let events_path = options.events_path.clone();
+    let mut events_bytes: u64 = events_path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut events_out = match &events_path {
         Some(path) => Some(
             fs::OpenOptions::new()
                 .create(true)
@@ -301,12 +308,30 @@ pub fn record_session(
                     let _ = fs::remove_file(path);
                 }
             }
-            if let Some(out) = events_out.as_mut() {
-                if is_event_topic(&msg.wire_topic) {
-                    for event in detector.observe(&msg.wire_topic, msg.log_time_ns, &msg.payload) {
-                        use std::io::Write as _;
-                        out.write_all(event.to_json_line().as_bytes())
+            if events_out.is_some() && is_event_topic(&msg.wire_topic) {
+                for event in detector.observe(&msg.wire_topic, msg.log_time_ns, &msg.payload) {
+                    use std::io::Write as _;
+                    let line = event.to_json_line();
+                    if events_bytes.saturating_add(line.len() as u64) > MAX_EVENTS_BYTES {
+                        if let Some(path) = &events_path {
+                            events_out = None;
+                            let prev = PathBuf::from(format!("{}.prev", path.display()));
+                            let _ = fs::rename(path, &prev);
+                            if let Ok(reopened) = fs::OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(path)
+                            {
+                                events_out = Some(reopened);
+                                events_bytes = 0;
+                            }
+                        }
+                    }
+                    if let Some(out) = events_out.as_mut() {
+                        out.write_all(line.as_bytes())
                             .map_err(|e| format!("failed to append event: {e}"))?;
+                        events_bytes = events_bytes.saturating_add(line.len() as u64);
                     }
                 }
             }

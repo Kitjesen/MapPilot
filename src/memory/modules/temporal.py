@@ -142,6 +142,8 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
                 logger.warning("TemporalMemory: could not open SQLite store: %s", exc)
 
     def start(self) -> None:
+        super().start()
+        self._stopped = False
         self._schedule_summary()
         if self._store is not None:
             self._write_thread = threading.Thread(
@@ -150,6 +152,7 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
             self._write_thread.start()
 
     def stop(self) -> None:
+        self._stopped = True
         if self._summary_timer is not None:
             self._summary_timer.cancel()
             self._summary_timer = None
@@ -158,6 +161,9 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         if self._write_thread is not None:
             self._write_thread.join(timeout=3.0)
             self._write_thread = None
+        if self._store is not None:
+            self._store.close()
+        super().stop()
 
     def _write_worker(self) -> None:
         """Background thread: drain the write queue into SQLite."""
@@ -247,8 +253,11 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         self._summary_timer.start()
 
     def _run_summary_tick(self) -> None:
+        if getattr(self, "_stopped", False):
+            return
         self._update_summary()
-        self._schedule_summary()
+        if not getattr(self, "_stopped", False):
+            self._schedule_summary()
 
     def _update_summary(self) -> None:
         """Regenerate and publish the rolling summary of recent observations."""

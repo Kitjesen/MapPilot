@@ -230,58 +230,10 @@ pub fn spawn_whep_hub(
     let (udp_tx, udp_rx) = mpsc::channel::<UdpDatagram>(1024);
 
     for ip in bind_ips {
-        let try_port = if !ip.is_loopback() {
-            config.preferred_udp_port.unwrap_or(0)
-        } else {
-            0
-        };
-        let std_sock = match StdUdpSocket::bind(SocketAddr::new(ip, try_port)) {
-            Ok(s) => s,
-            Err(_) if try_port != 0 => match StdUdpSocket::bind(SocketAddr::new(ip, 0)) {
-                Ok(s) => s,
-                Err(_) => continue,
-            },
-            Err(_) => continue,
-        };
-        if std_sock.set_nonblocking(true).is_err() {
-            continue;
+        if let Some(slot) = bind_udp_slot(ip, config.preferred_udp_port, udp_tx.clone()) {
+            sockets.push(slot);
         }
-        let Ok(tokio_sock) = UdpSocket::from_std(std_sock) else {
-            continue;
-        };
-        let Ok(local_addr) = tokio_sock.local_addr() else {
-            continue;
-        };
-        let sock_arc = Arc::new(tokio_sock);
-        let reader_sock = Arc::clone(&sock_arc);
-        let reader_tx = udp_tx.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 2048];
-            loop {
-                match reader_sock.recv_from(&mut buf).await {
-                    Ok((n, remote)) => {
-                        if reader_tx
-                            .send(UdpDatagram {
-                                local: local_addr,
-                                remote,
-                                bytes: buf[..n].to_vec(),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        sockets.push(SocketSlot {
-            local_addr,
-            socket: sock_arc,
-        });
     }
-    drop(udp_tx);
 
     if sockets.is_empty() {
         return Err("failed to bind any WebRTC UDP socket".to_owned());
@@ -303,6 +255,7 @@ pub fn spawn_whep_hub(
         config,
         base_config,
         sockets,
+        udp_tx,
         peers: HashMap::new(),
         cache: AccessUnitCache::default(),
         next_session_seq: 1,
@@ -327,10 +280,67 @@ pub fn spawn_whep_hub(
     Ok((WhepHubHandle { cmd_tx, status_rx }, join))
 }
 
+fn bind_udp_slot(
+    ip: IpAddr,
+    preferred_udp_port: Option<u16>,
+    reader_tx: mpsc::Sender<UdpDatagram>,
+) -> Option<SocketSlot> {
+    let try_port = if !ip.is_loopback() {
+        preferred_udp_port.unwrap_or(0)
+    } else {
+        0
+    };
+    let std_sock = match StdUdpSocket::bind(SocketAddr::new(ip, try_port)) {
+        Ok(s) => s,
+        Err(_) if try_port != 0 => StdUdpSocket::bind(SocketAddr::new(ip, 0)).ok()?,
+        Err(_) => return None,
+    };
+    std_sock.set_nonblocking(true).ok()?;
+    let tokio_sock = UdpSocket::from_std(std_sock).ok()?;
+    let local_addr = tokio_sock.local_addr().ok()?;
+    let sock_arc = Arc::new(tokio_sock);
+    let reader_sock = Arc::clone(&sock_arc);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            match reader_sock.recv_from(&mut buf).await {
+                Ok((n, remote)) => {
+                    if reader_tx
+                        .send(UdpDatagram {
+                            local: local_addr,
+                            remote,
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if reader_tx.is_closed() {
+                        break;
+                    }
+                    // Transient ICMP/link errors (e.g. WiFi/VPN handoff) must not kill the reader.
+                    if err.kind() == std::io::ErrorKind::InvalidInput {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    });
+    Some(SocketSlot {
+        local_addr,
+        socket: sock_arc,
+    })
+}
+
 struct WhepHub {
     config: HubConfig,
     base_config: RtcConfig,
     sockets: Vec<SocketSlot>,
+    udp_tx: mpsc::Sender<UdpDatagram>,
     peers: HashMap<String, PeerEntry>,
     cache: AccessUnitCache,
     next_session_seq: u64,
@@ -433,7 +443,23 @@ impl WhepHub {
         }
     }
 
+    fn refresh_sockets(&mut self) {
+        if !self.config.bind_ips.is_empty() {
+            return;
+        }
+        for ip in discover_bind_ips(&self.config.bind_ips) {
+            if self.sockets.iter().any(|s| s.local_addr.ip() == ip) {
+                continue;
+            }
+            if let Some(slot) = bind_udp_slot(ip, self.config.preferred_udp_port, self.udp_tx.clone())
+            {
+                self.sockets.push(slot);
+            }
+        }
+    }
+
     fn handle_create_session(&mut self, offer_sdp: &str) -> Result<CreatedSession, HubError> {
+        self.refresh_sockets();
         let offer = SdpOffer::from_sdp_string(offer_sdp)
             .map_err(|e| HubError::BadRequest(format!("invalid SDP offer: {e}")))?;
 

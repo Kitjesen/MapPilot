@@ -82,12 +82,22 @@ go2)
     echo "ERROR: Go2 requires LINGTU_DRIVER_NETWORK_ADDRESS as IPv4 CIDR." >&2
     exit 64
   fi
-  if [[ ! -d "/sys/class/net/${GO2_INTERFACE}" ]]; then
-    echo "ERROR: Go2 network interface does not exist: ${GO2_INTERFACE}" >&2
-    exit 69
-  fi
   if ! command -v ip >/dev/null 2>&1; then
     echo "ERROR: Go2 network configuration requires iproute2." >&2
+    exit 69
+  fi
+  # Wait briefly for cold-boot Ethernet PHY/static IP bring-up before failing.
+  net_wait_s="${LINGTU_NET_WAIT_TIMEOUT_S:-15}"
+  net_deadline=$(( SECONDS + net_wait_s ))
+  while (( SECONDS < net_deadline )); do
+    if [[ -d "/sys/class/net/${GO2_INTERFACE}" ]] && \
+       ip -o -4 addr show dev "${GO2_INTERFACE}" 2>/dev/null | awk '{print $4}' | grep -Fxq "${GO2_ADDRESS}"; then
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ ! -d "/sys/class/net/${GO2_INTERFACE}" ]]; then
+    echo "ERROR: Go2 network interface does not exist: ${GO2_INTERFACE}" >&2
     exit 69
   fi
   if ! ip -o -4 addr show dev "${GO2_INTERFACE}" | awk '{print $4}' | grep -Fxq "${GO2_ADDRESS}"; then

@@ -451,6 +451,8 @@ impl RingWriterCore {
 
         atomic_store_u64(addr_of_mut!((*slot_ptr).guard_begin), dirty_token);
         atomic_store_u64(addr_of_mut!((*slot_ptr).guard_end), 0);
+        // Prevent ARM64/weakly-ordered CPUs from reordering body/payload writes before dirty_token.
+        fence(Ordering::SeqCst);
 
         let slot = SlotHeader {
             guard_begin: dirty_token,

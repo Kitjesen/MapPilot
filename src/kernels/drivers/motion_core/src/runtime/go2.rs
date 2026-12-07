@@ -459,6 +459,9 @@ impl<T: Go2Transport> Body for Go2Body<T> {
     }
 
     fn act(&mut self, action: BodyAction) -> BodyResult {
+        // Re-verify zero-stop and factory obstacle avoidance after every posture action.
+        self.initial_zero_acknowledged = false;
+        self.factory_avoidance_disabled = false;
         let rc = match action {
             BodyAction::Stand => self.transport.stand_up(),
             BodyAction::Sit => self.transport.sit(),
