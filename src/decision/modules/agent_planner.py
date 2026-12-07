@@ -1264,7 +1264,7 @@ class AgentPlannerModule(Module, layer=4):
         }
         return next((operation for operation, phrases in controls.items() if normalized in phrases), None)
 
-    def handle_instruction_control(self, text: str, expected_run_id: str = "") -> dict:
+    def handle_instruction_control(self, text: str, expected_run_id: str | None = None) -> dict:
         """Handle current-task controls without waiting for a model response."""
         operation = self.classify_instruction_control(text)
         with self._run_lock:
@@ -1274,7 +1274,7 @@ class AgentPlannerModule(Module, layer=4):
                       "run_id": status.get("run_id", ""), "state": status["state"],
                       "instruction": status.get("instruction", ""), "task_status": status,
                       "execution_confirmed": False, "motor_confirmed": False}
-            if expected_run_id and expected_run_id != status.get("run_id"):
+            if expected_run_id is not None and expected_run_id != status.get("run_id"):
                 return {**result, "reason": "not_current"}
             if operation is None:
                 return {**result, "reason": "unsupported_control"}

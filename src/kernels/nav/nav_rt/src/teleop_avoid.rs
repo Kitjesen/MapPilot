@@ -185,6 +185,38 @@ impl TeleopAvoidPlanner {
         geofence: &GeofenceStore,
         task_speed_limit: Option<f64>,
     ) -> TeleopAvoidOutcome {
+        self.assist_pitched(
+            op_cmd,
+            pos,
+            yaw,
+            0.0,
+            measured,
+            measured_valid,
+            mono_s,
+            cfg,
+            scene,
+            geofence,
+            task_speed_limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assist_pitched<S: NavScene>(
+        &mut self,
+        op_cmd: LtNavTwist,
+        pos: [f64; 3],
+        yaw: f64,
+        pose_pitch: f64,
+        measured: LtNavTwist,
+        measured_valid: bool,
+        mono_s: f64,
+        cfg: &NavdConfig,
+        scene: &mut S,
+        geofence: &GeofenceStore,
+        task_speed_limit: Option<f64>,
+    ) -> TeleopAvoidOutcome {
+        let eff_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
+        let pitched = eff_pitch.abs() > 0.08;
         let speed = linear_speed(op_cmd);
         if !cfg.teleop_local_planner
             || !cfg.check_obstacle
@@ -243,29 +275,67 @@ impl TeleopAvoidPlanner {
                 let Some(g) = view else {
                     return (false, false, true, false, false);
                 };
-                let m_occ = g.cylinder_occupancy(pos, yaw) != 0;
-                let m_blk = measured_valid
-                    && (linear_speed(measured) > 0.06 || measured.wz.abs() > 0.12)
-                    && g.braking_occupancy(
+                let m_occ = if pitched {
+                    let (sy, cy) = yaw.sin_cos();
+                    g.cylinder_occupancy_pitched(pos, yaw, cy, sy, g.cylinder_offset() * eff_pitch.sin()) != 0
+                } else {
+                    g.cylinder_occupancy(pos, yaw) != 0
+                };
+                let measured_non_finite = measured_valid
+                    && (!measured.vx.is_finite() || !measured.vy.is_finite() || !measured.wz.is_finite());
+                let m_blk = measured_non_finite
+                    || (measured_valid
+                        && (linear_speed(measured) > 0.06 || measured.wz.abs() > 0.12)
+                        && (if pitched {
+                            g.braking_occupancy_pitched(
+                                pos,
+                                yaw,
+                                eff_pitch,
+                                support_h,
+                                measured.vx,
+                                measured.vy,
+                                measured.wz,
+                                reaction_s,
+                                linear_decel,
+                                yaw_decel,
+                            )
+                        } else {
+                            g.braking_occupancy(
+                                pos,
+                                yaw,
+                                measured.vx,
+                                measured.vy,
+                                measured.wz,
+                                reaction_s,
+                                linear_decel,
+                                yaw_decel,
+                            )
+                        }) != 0);
+                let cmd_braking_blk = (if pitched {
+                    g.braking_occupancy_pitched(
                         pos,
                         yaw,
-                        measured.vx,
-                        measured.vy,
-                        measured.wz,
+                        eff_pitch,
+                        support_h,
+                        op_cmd.vx,
+                        op_cmd.vy,
+                        op_cmd.wz,
                         reaction_s,
                         linear_decel,
                         yaw_decel,
-                    ) != 0;
-                let cmd_braking_blk = g.braking_occupancy(
-                    pos,
-                    yaw,
-                    op_cmd.vx,
-                    op_cmd.vy,
-                    op_cmd.wz,
-                    reaction_s,
-                    linear_decel,
-                    yaw_decel,
-                ) != 0;
+                    )
+                } else {
+                    g.braking_occupancy(
+                        pos,
+                        yaw,
+                        op_cmd.vx,
+                        op_cmd.vy,
+                        op_cmd.wz,
+                        reaction_s,
+                        linear_decel,
+                        yaw_decel,
+                    )
+                }) != 0;
                 let fwd_blk = cmd_braking_blk
                     || !arc_is_clear(&g, pos, yaw, op_cmd, lookahead_m, support_h);
                 let anc_clr = match self.anchor_yaw {
@@ -386,10 +456,12 @@ impl TeleopAvoidPlanner {
                 };
                 let rejoin_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                     let g = view?;
-                    let (cmd, _) = fit_braking_linear_speed(
+                    let (cmd, _) = fit_braking_linear_speed_pitched(
                         &g,
                         pos,
                         yaw,
+                        eff_pitch,
+                        support_h,
                         raw_rejoin,
                         reaction_s,
                         step_dt,
@@ -435,10 +507,12 @@ impl TeleopAvoidPlanner {
                 };
                 let realign_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                     let g = view?;
-                    let (cmd, _) = fit_braking_linear_speed(
+                    let (cmd, _) = fit_braking_linear_speed_pitched(
                         &g,
                         pos,
                         yaw,
+                        eff_pitch,
+                        support_h,
                         raw_realign,
                         reaction_s,
                         step_dt,
@@ -630,10 +704,12 @@ impl TeleopAvoidPlanner {
                     Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => {
                         if *margin_escaping {
                             Some(*twist)
-                        } else if let Some((fitted, scaled)) = fit_braking_linear_speed(
+                        } else if let Some((fitted, scaled)) = fit_braking_linear_speed_pitched(
                             &g,
                             pos,
                             yaw,
+                            eff_pitch,
+                            support_h,
                             *twist,
                             reaction_s,
                             step_dt,

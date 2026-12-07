@@ -189,25 +189,6 @@ fn voxel_index(coord: f64, origin: f64, size: f64, half_width: i32) -> i32 {
     (((coord - origin + 0.5 * size) / size).floor() as i32) + half_width
 }
 
-fn median_f32(values: &mut [f32]) -> f32 {
-    if values.is_empty() {
-        return f32::NAN;
-    }
-    let mid = values.len() / 2;
-    let (_, mid_val, _) = values.select_nth_unstable_by(mid, |a, b| {
-        a.partial_cmp(b).unwrap_or(Ordering::Equal)
-    });
-    let upper = *mid_val;
-    if !values.len().is_multiple_of(2) {
-        return upper;
-    }
-    let lower = values[..mid]
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    0.5 * (lower + upper)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fit_cell_ground_plane(
     pts: &[[f32; 3]],
@@ -735,8 +716,12 @@ impl TerrainAnalysisCore {
         self.cell_entries.clear();
 
         let hw = self.p.terrain_voxel_half_width;
-        let ix_min = (hw - 5).max(0) as usize;
-        let ix_max = (hw + 5).min(self.terrain_voxel_width as i32 - 1) as usize;
+        let planar_span = ((self.p.planar_voxel_size * self.p.planar_voxel_half_width as f64)
+            / self.p.terrain_voxel_size.max(0.1))
+        .ceil() as i32
+            + 1;
+        let ix_min = (hw - planar_span).max(0) as usize;
+        let ix_max = (hw + planar_span).min(self.terrain_voxel_width as i32 - 1) as usize;
         let fvz = self.vz as f32;
         let pwi = pw as i32;
 
@@ -815,6 +800,9 @@ impl TerrainAnalysisCore {
             }
         }
 
+        // Estimate ground from the lowest coherent surface band so overhead lintels,
+        // overhangs, or upper-floor returns within max_rel_z never pull ground up.
+        let band = (self.p.obstacle_height_thre as f32).max(0.15);
         for i in 0..self.planar_voxel_num {
             if self.planar_observed[i] != 0 {
                 let (b, e) = (self.cell_offsets[i], self.cell_offsets[i + 1]);
@@ -822,10 +810,31 @@ impl TerrainAnalysisCore {
                 for k in b..e {
                     self.median_scratch.push(self.flat_cell_points[k][2]);
                 }
-                self.planar_elev[i] = median_f32(&mut self.median_scratch);
+                self.median_scratch
+                    .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                let anchor_idx = if self.median_scratch.len() >= 5 {
+                    self.median_scratch.len() / 10
+                } else {
+                    0
+                };
+                let z_anchor = self.median_scratch[anchor_idx];
+                let z_hi = z_anchor + band;
+                let end = self
+                    .median_scratch
+                    .partition_point(|&z| z <= z_hi)
+                    .max(anchor_idx + 1);
+                let slice = &self.median_scratch[anchor_idx..end];
+                let mid = slice.len() / 2;
+                self.planar_elev[i] = if slice.len() % 2 == 1 {
+                    slice[mid]
+                } else {
+                    0.5 * (slice[mid - 1] + slice[mid])
+                };
             }
         }
 
+        // Collect plane-fit failures separately so neighbor lookups read an immutable snapshot.
+        self.bfs_queue.clear();
         let mut neighbors = [NeighborSample { x: 0.0, y: 0.0, z: 0.0 }; 8];
         for index in 0..self.planar_voxel_num {
             if self.planar_observed[index] == 0 || !self.planar_elev[index].is_finite() {
@@ -869,8 +878,11 @@ impl TerrainAnalysisCore {
                 self.planar_grad_x[index] = gx;
                 self.planar_grad_y[index] = gy;
             } else {
-                self.planar_elev[index] = f32::NAN;
+                self.bfs_queue.push(index);
             }
+        }
+        for &failed in &self.bfs_queue {
+            self.planar_elev[failed] = f32::NAN;
         }
         self.compute_connectivity();
     }
@@ -1141,5 +1153,50 @@ mod tests {
             .map(|c| c[3])
             .fold(0.0_f32, f32::max);
         assert!(max_h > 0.5, "expected obstacle height > 0.5m, got {max_h}");
+    }
+
+    // Overhang returns dominating a column must not pull ground up, and radius > 5m must not truncate.
+    #[test]
+    fn overhang_and_large_radius_coverage() {
+        let mut core = TerrainAnalysisCore::new(TerrainParams {
+            terrain_voxel_half_width: 7,
+            planar_voxel_half_width: 35,
+            planar_voxel_size: 0.2,
+            min_block_point_num: 3,
+            min_rel_z: -1.5,
+            max_rel_z: 1.8,
+            ..Default::default()
+        });
+        core.update_vehicle(0.0, 0.0, 0.45, 0.0, 0.0, 0.0);
+        let mut pts = Vec::new();
+        // Flat floor from x=-1..7, y=-1..1 at z=0.0
+        for ix in -5..=46 {
+            for iy in -5..=5 {
+                pts.extend_from_slice(&[ix as f32 * 0.15, iy as f32 * 0.15, 0.0, 0.0]);
+            }
+        }
+        // Dense doorway lintel at x=1.0, z=1.45 (outnumbering floor hits in the cell).
+        for k in 0..12 {
+            pts.extend_from_slice(&[1.0 + (k % 3) as f32 * 0.02, (k / 3) as f32 * 0.02, 1.45, 0.0]);
+        }
+        // Curb obstacle at x=6.2 m (beyond old +-5 m hardcoded window).
+        for k in 0..6 {
+            pts.extend_from_slice(&[6.2 + (k % 2) as f32 * 0.02, (k / 2) as f32 * 0.02, 0.45, 0.0]);
+        }
+        let res = core.process(&pts, 1.0);
+        let lintel_h = res
+            .terrain_points
+            .chunks_exact(4)
+            .filter(|c| (c[0] - 1.0).abs() < 0.15 && c[1].abs() < 0.15 && c[2] > 1.2)
+            .map(|c| c[3])
+            .fold(0.0_f32, f32::max);
+        assert!(lintel_h > 1.0, "overhang collapsed ground: lintel_h={lintel_h}");
+        let far_h = res
+            .terrain_points
+            .chunks_exact(4)
+            .filter(|c| (c[0] - 6.2).abs() < 0.15 && c[1].abs() < 0.15 && c[2] > 0.3)
+            .map(|c| c[3])
+            .fold(0.0_f32, f32::max);
+        assert!(far_h > 0.35, "outer radius > 5.5m was truncated: far_h={far_h}");
     }
 }

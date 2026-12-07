@@ -1230,6 +1230,9 @@ impl LtlioBackend {
     }
 
     fn sync_online_loop_outputs(&mut self, stamp_s: f64) {
+        let prev_loops = self.outputs.global_map_loops;
+        let prev_optimizations = self.outputs.global_map_optimizations;
+        let prev_map_odom = self.outputs.map_odom_tf.as_ref().map(|t| t.pose);
         let sum = self.online_loop.summary();
         self.outputs.global_map_revision = sum.revision;
         self.outputs.global_map_keyframes = sum.keyframes;
@@ -1254,11 +1257,47 @@ impl LtlioBackend {
             self.outputs.global_map_cloud = Some(Arc::new(preview));
             if let Some(map_odom) = sum.latest_map_odom {
                 if self.mode == SlamMode::Mapping && !self.pending_relocalized_link {
+                    let tf_shifted = prev_map_odom.is_some_and(|prev| {
+                        let d_trans = ((map_odom.x - prev.x).powi(2)
+                            + (map_odom.y - prev.y).powi(2)
+                            + (map_odom.z - prev.z).powi(2))
+                        .sqrt();
+                        let q_dot = (map_odom.qx * prev.qx
+                            + map_odom.qy * prev.qy
+                            + map_odom.qz * prev.qz
+                            + map_odom.qw * prev.qw)
+                            .abs();
+                        d_trans > 1e-3 || q_dot < 0.999_999
+                    });
                     self.outputs.map_odom_tf = Some(Transform3d {
                         frame_id: self.slam_config.map_frame.clone(),
                         child_frame_id: self.slam_config.odom_frame.clone(),
                         pose: map_odom,
                     });
+                    // Online loop closure shifted map->odom: bump source_epoch & map_frame_jump
+                    // so mapd resets live grids and navd observes the frame jump cleanly, and
+                    // recompute map_cloud_map in the post-loop frame for this tick.
+                    if tf_shifted
+                        && (sum.loops > prev_loops
+                            || sum.optimizations > prev_optimizations
+                            || prev_map_odom.is_some())
+                    {
+                        self.outputs.source_epoch = new_source_epoch();
+                        self.outputs.map_frame_jump = true;
+                        self.outputs.map_frame_jump_sequence += 1;
+                        if !self.latest_registered_body.is_empty() {
+                            if let Some(odom_pose) = self.outputs.odometry_odom_body.as_ref() {
+                                let map_body = compose_poses(&map_odom, odom_pose);
+                                self.outputs.map_cloud_map =
+                                    Some(Arc::new(Self::transform_body_to_map(
+                                        &self.latest_registered_body,
+                                        &map_body,
+                                        stamp_s,
+                                        &self.slam_config.map_frame,
+                                    )));
+                            }
+                        }
+                    }
                 }
             }
         }

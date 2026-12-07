@@ -398,39 +398,39 @@ fn session_manager_lock_held(session_dir: &Path) -> bool {
     }
 }
 
-pub fn session_manager_orphaned(session_dir: &Path, manager_boot_id: &str) -> bool {
+fn try_acquire_orphan_lock(session_dir: &Path, manager_boot_id: &str) -> Option<Option<File>> {
+    let lock_path = session_dir.join(MANAGER_LOCK_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_file() {
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) {
+                return match file.try_lock() {
+                    Ok(()) => Some(Some(file)),
+                    Err(TryLockError::WouldBlock) | Err(_) => None,
+                };
+            }
+        }
+    }
     if !manager_boot_id.is_empty() {
         let cur_boot = host_boot_id();
         if !cur_boot.is_empty() && cur_boot != manager_boot_id {
-            return true;
+            return Some(None);
         }
     }
-    let lock_path = session_dir.join(MANAGER_LOCK_FILE);
-    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-        return false;
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            drop(file);
-            true
-        }
-        Err(TryLockError::WouldBlock) => false,
-        Err(_) => false,
-    }
+    None
+}
+
+pub fn session_manager_orphaned(session_dir: &Path, manager_boot_id: &str) -> bool {
+    try_acquire_orphan_lock(session_dir, manager_boot_id).is_some()
 }
 
 fn converge_orphaned_manifest(snap: &mut RecordingManifestSnapshot) -> bool {
-    if !recording_state_is_active(&snap.state)
-        || !session_manager_orphaned(&snap.session_directory, &snap.manager_boot_id)
-    {
+    if !recording_state_is_active(&snap.state) {
         return false;
     }
+    let Some(lock_guard) = try_acquire_orphan_lock(&snap.session_directory, &snap.manager_boot_id)
+    else {
+        return false;
+    };
     let old_state_kv = format!("\"state\":\"{}\"", snap.state);
     if !snap.manifest_json.contains(&old_state_kv) {
         return false;
@@ -444,17 +444,30 @@ fn converge_orphaned_manifest(snap: &mut RecordingManifestSnapshot) -> bool {
         );
     }
     let final_path = snap.session_directory.join("session.json");
-    let tmp_path = snap.session_directory.join("session.json.recover.tmp");
+    let unique_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = snap.session_directory.join(format!(
+        "session.json.recover.{}.{}.tmp",
+        std::process::id(),
+        unique_ns
+    ));
+    let mut converged_on_disk = false;
     if let Ok(mut f) = File::create(&tmp_path) {
         let wrote = f.write_all(updated.as_bytes()).is_ok()
             && f.flush().is_ok()
             && f.sync_data().is_ok();
         drop(f);
         if wrote && replace_file_durable(&tmp_path, &final_path).is_ok() {
-            let _ = fs::remove_file(snap.session_directory.join(MANAGER_LOCK_FILE));
+            converged_on_disk = true;
         } else {
             let _ = fs::remove_file(&tmp_path);
         }
+    }
+    drop(lock_guard);
+    if converged_on_disk {
+        let _ = fs::remove_file(snap.session_directory.join(MANAGER_LOCK_FILE));
     }
     snap.state = "failed".to_owned();
     snap.manifest_json = updated;

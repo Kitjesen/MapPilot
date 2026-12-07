@@ -806,14 +806,26 @@ impl SaveCoordinator {
     }
 
     fn prune_old_save_job_captures(&mut self, keep_terminal: usize) {
+        // Never delete a source job's capture directory while an active reoptimize job clones it.
+        let pinned_sources: std::collections::HashSet<String> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                matches!(j.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING")
+                    && !j.source_job_id.is_empty()
+            })
+            .map(|j| j.source_job_id.clone())
+            .collect();
+
         // Keep retryable FAILED captures (source_saved == true) intact until they exceed
         // a dedicated retry cap, and clear `source_saved` whenever a capture directory is pruned.
         let mut non_retryable: Vec<(u64, String, PathBuf)> = self
             .jobs
             .values()
             .filter(|j| {
-                matches!(j.state.as_str(), "SUCCEEDED" | "CANCELLED")
-                    || (j.state == "FAILED" && !j.source_saved)
+                !pinned_sources.contains(&j.job_id)
+                    && (matches!(j.state.as_str(), "SUCCEEDED" | "CANCELLED")
+                        || (j.state == "FAILED" && !j.source_saved))
             })
             .map(|j| {
                 (
@@ -828,7 +840,9 @@ impl SaveCoordinator {
         let mut retryable_failed: Vec<(u64, String, PathBuf)> = self
             .jobs
             .values()
-            .filter(|j| j.state == "FAILED" && j.source_saved)
+            .filter(|j| {
+                !pinned_sources.contains(&j.job_id) && j.state == "FAILED" && j.source_saved
+            })
             .map(|j| {
                 (
                     j.completed_at_ms.max(j.updated_at_ms),
@@ -1798,6 +1812,8 @@ pub fn build_2d_artifacts(
     let tile_cols = ((cols + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
     let tile_rows = ((rows + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
     let mut tile_min_z = vec![f32::INFINITY; tile_rows * tile_cols];
+    let mut cell_min_z = vec![f32::INFINITY; n];
+    let mut global_min_z = f32::INFINITY;
     for p in pts {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             continue;
@@ -1807,18 +1823,42 @@ pub fn build_2d_artifacts(
         if col < 0 || col >= cols || row < 0 || row >= rows {
             continue;
         }
+        let idx = (row as usize) * (cols as usize) + (col as usize);
+        if p.z < cell_min_z[idx] {
+            cell_min_z[idx] = p.z;
+        }
         let tc = (col / TILE_CELLS) as usize;
         let tr = (row / TILE_CELLS) as usize;
         let tidx = tr * tile_cols + tc;
         if p.z < tile_min_z[tidx] {
             tile_min_z[tidx] = p.z;
         }
+        if p.z < global_min_z {
+            global_min_z = p.z;
+        }
     }
 
-    // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): if a 3x3
-    // neighbor tile has a floor 0.55..1.80 m lower than this tile's lowest return, this
-    // tile lacks observed ground support and must classify points relative to that floor
-    // instead of marking the elevated surface as free ground.
+    // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): check
+    // 4-connected neighbors for a sharp vertical step (0.55..1.80 m) WITHOUT
+    // intermediate surface cells bridging the height gap, so continuous stairs and
+    // diagonal ramps stay traversable ground while suspended tabletops stay occupied.
+    let tile_has_bridge = |nr: usize, nc: usize, z_lo: f32, z_hi: f32| -> bool {
+        let r0 = nr * (TILE_CELLS as usize);
+        let r1 = (r0 + (TILE_CELLS as usize)).min(rows as usize);
+        let c0 = nc * (TILE_CELLS as usize);
+        let c1 = (c0 + (TILE_CELLS as usize)).min(cols as usize);
+        for r in r0..r1 {
+            let base = r * (cols as usize);
+            for c in c0..c1 {
+                let cz = cell_min_z[base + c];
+                if cz.is_finite() && cz > z_lo && cz < z_hi {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     let mut tile_ground_z = tile_min_z.clone();
     let mut tile_has_ground = vec![false; tile_rows * tile_cols];
     for tr in 0..tile_rows {
@@ -1828,39 +1868,45 @@ pub fn build_2d_artifacts(
             if !local_min.is_finite() {
                 continue;
             }
-            let mut lower_floor = f32::INFINITY;
-            for dr in -1i32..=1 {
-                for dc in -1i32..=1 {
-                    if dr == 0 && dc == 0 {
-                        continue;
-                    }
-                    let nr = tr as i32 + dr;
-                    let nc = tc as i32 + dc;
-                    if nr < 0 || nr >= tile_rows as i32 || nc < 0 || nc >= tile_cols as i32 {
-                        continue;
-                    }
-                    let nz = tile_min_z[(nr as usize) * tile_cols + (nc as usize)];
-                    if nz.is_finite() && nz < lower_floor {
-                        lower_floor = nz;
-                    }
+            let mut has_neighbor = false;
+            let mut sharp_lower_floor = f32::INFINITY;
+            for (dr, dc) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                let nr = tr as i32 + dr;
+                let nc = tc as i32 + dc;
+                if nr < 0 || nr >= tile_rows as i32 || nc < 0 || nc >= tile_cols as i32 {
+                    continue;
+                }
+                let nz = tile_min_z[(nr as usize) * tile_cols + (nc as usize)];
+                if !nz.is_finite() {
+                    continue;
+                }
+                has_neighbor = true;
+                let step = local_min - nz;
+                if step > 0.55
+                    && step < 1.8
+                    && !tile_has_bridge(nr as usize, nc as usize, nz + 0.15, local_min - 0.15)
+                    && nz < sharp_lower_floor
+                {
+                    sharp_lower_floor = nz;
                 }
             }
-            if lower_floor.is_finite() {
-                let step = local_min - lower_floor;
-                if step > 0.55 && step < 1.8 {
-                    // Elevated obstacle surface above adjacent floor: keep unknown unless occupied.
-                    tile_ground_z[tidx] = lower_floor;
-                    tile_has_ground[tidx] = false;
-                } else {
-                    tile_has_ground[tidx] = true;
-                }
+            if sharp_lower_floor.is_finite() {
+                tile_ground_z[tidx] = sharp_lower_floor;
+                tile_has_ground[tidx] = false;
+            } else if has_neighbor {
+                tile_has_ground[tidx] = true;
             } else {
-                // Isolated tile with no neighbors: only treat as observed ground near map floor.
-                tile_has_ground[tidx] = local_min <= 0.45;
+                // Isolated tile: preserve upper floors (>= 1.8 m) and map-level terrain,
+                // only suppressing floating obstacle returns 0.55..1.8 m above the map floor.
+                let above_map_floor = local_min - global_min_z;
+                tile_has_ground[tidx] = !(above_map_floor > 0.55 && above_map_floor < 1.8);
             }
         }
     }
 
+    // For ground-supported tiles, use each cell's 3x3 cell-neighborhood minimum Z
+    // (~0.1 m radius) as local ground so steep stairs and ramps (rising ~0.07-0.18 m
+    // per 10 cm cell) stay <= 0.25 m free while adjacent walls/pillars (> 0.25 m) stay occupied.
     let mut grid = vec![-1i8; n];
     for p in pts {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
@@ -1874,12 +1920,34 @@ pub fn build_2d_artifacts(
         let tc = (col / TILE_CELLS) as usize;
         let tr = (row / TILE_CELLS) as usize;
         let tidx = tr * tile_cols + tc;
-        let ground_z = tile_ground_z[tidx];
+        let idx = (row as usize) * (cols as usize) + (col as usize);
+        let ground_z = if tile_has_ground[tidx] {
+            let mut nb_min = cell_min_z[idx];
+            for dr in -1i32..=1 {
+                let nr = row + dr;
+                if nr < 0 || nr >= rows {
+                    continue;
+                }
+                let rbase = (nr as usize) * (cols as usize);
+                for dc in -1i32..=1 {
+                    let nc = col + dc;
+                    if nc < 0 || nc >= cols {
+                        continue;
+                    }
+                    let cz = cell_min_z[rbase + (nc as usize)];
+                    if cz < nb_min {
+                        nb_min = cz;
+                    }
+                }
+            }
+            nb_min
+        } else {
+            tile_ground_z[tidx]
+        };
         if !ground_z.is_finite() {
             continue;
         }
         let dz = p.z - ground_z;
-        let idx = (row as usize) * (cols as usize) + (col as usize);
         if dz > 0.25 && dz < 1.8 {
             grid[idx] = 100;
         } else if tile_has_ground[tidx] && dz <= 0.25 && grid[idx] < 0 {
@@ -2987,6 +3055,59 @@ mod tests {
         let after: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
         assert_eq!(after["status"]["state"], "FAILED");
         assert_eq!(after["status"]["reason_code"], "snapshot_timeout");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies 2D grid builder keeps stairs/ramps free while marking sharp tabletops occupied.
+    #[test]
+    fn build_2d_stairs_free_and_tabletop_occupied() {
+        let tmp = temp_root("stairs_and_table");
+        let mut pts = Vec::new();
+        // Flat floor across x in [0, 4], y in [0, 2] except tabletop footprint x in [2.0, 3.0], y in [0, 1].
+        for ix in 0..40 {
+            for iy in 0..20 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                if (2.0..3.0).contains(&x) && (0.0..1.0).contains(&y) {
+                    pts.push(LtMapPointXyz { x, y, z: 0.8 });
+                } else {
+                    pts.push(LtMapPointXyz { x, y, z: 0.0 });
+                }
+            }
+        }
+        // Continuous 35-deg staircase along x in [4.0, 7.0], y in [0.0, 1.0].
+        for ix in 40..70 {
+            for iy in 0..10 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                let z = (x - 4.0) * 0.70;
+                pts.push(LtMapPointXyz { x, y, z });
+            }
+        }
+        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d artifacts");
+        let pgm = fs::read(tmp.join("map.pgm")).unwrap();
+        // Skip P5 header ("P5\n<cols> <rows>\n255\n").
+        let mut nl = 0;
+        let mut hdr_end = 0;
+        for (i, &b) in pgm.iter().enumerate() {
+            if b == b'\n' {
+                nl += 1;
+                if nl == 3 {
+                    hdr_end = i + 1;
+                    break;
+                }
+            }
+        }
+        let pixels = &pgm[hdr_end..];
+        let pixel_at = |x: f64, y: f64| -> u8 {
+            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
+            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
+            let pgm_row = (meta.rows as usize - 1) - row;
+            pixels[pgm_row * (meta.cols as usize) + col]
+        };
+        // PGM: 0 = occupied (100), 254 = free (0), 205 = unknown (-1).
+        assert_eq!(pixel_at(2.5, 0.5), 0, "tabletop must be occupied, not free");
+        assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

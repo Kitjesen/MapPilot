@@ -517,23 +517,26 @@ async def execute_conversation_turn(
                 if permission_mode == "read_only":
                     resume_blocked = "permission_read_only"
                 elif permission_mode == "default":
-                    approval = store.request_approval(
-                        conversation_id,
-                        turn_id,
-                        f"control-resume-{turn_id}",
-                        "resume_task",
-                        {"text": text, "run_id": target_run_id},
-                    )
-                    owner._publish_conversation_event(
-                        "agent_approval", conversation_id, approval=approval
-                    )
-                    approval = await wait_for_approval(store, conversation_id, turn_id, approval)
-                    if store.turn(conversation_id, turn_id)["state"] != "running":
-                        raise asyncio.CancelledError
-                    if approval["state"] != "approved":
-                        resume_blocked = (
-                            "approval_denied" if approval["state"] == "denied" else "approval_closed"
+                    if not target_run_id:
+                        resume_blocked = "no_current_task"
+                    else:
+                        approval = store.request_approval(
+                            conversation_id,
+                            turn_id,
+                            f"control-resume-{turn_id}",
+                            "resume_task",
+                            {"text": text, "run_id": target_run_id},
                         )
+                        owner._publish_conversation_event(
+                            "agent_approval", conversation_id, approval=approval
+                        )
+                        approval = await wait_for_approval(store, conversation_id, turn_id, approval)
+                        if store.turn(conversation_id, turn_id)["state"] != "running":
+                            raise asyncio.CancelledError
+                        if approval["state"] != "approved":
+                            resume_blocked = (
+                                "approval_denied" if approval["state"] == "denied" else "approval_closed"
+                            )
                 if resume_blocked:
                     control = {
                         "operation": "resume",

@@ -2054,20 +2054,24 @@ impl SceneGridCache {
                     .min(input.params.smoother_y_decel)
                     .max(0.5);
                 let yaw_decel = input.yaw_decel.max(1.0);
+                let measured_non_finite = !input.measured.vx.is_finite()
+                    || !input.measured.vy.is_finite()
+                    || !input.measured.wz.is_finite();
                 let measured_blocked = input.measured_velocity_valid != 0
-                    && (linear_speed(input.measured) > 1e-3 || input.measured.wz.abs() > 1e-3)
-                    && g.braking_occupancy_pitched(
-                        input.pose_pos,
-                        input.pose_yaw,
-                        pose_pitch,
-                        support_height_m,
-                        input.measured.vx,
-                        input.measured.vy,
-                        input.measured.wz,
-                        reaction,
-                        decel,
-                        yaw_decel,
-                    ) != 0;
+                    && (measured_non_finite
+                        || ((linear_speed(input.measured) > 1e-3 || input.measured.wz.abs() > 1e-3)
+                            && g.braking_occupancy_pitched(
+                                input.pose_pos,
+                                input.pose_yaw,
+                                pose_pitch,
+                                support_height_m,
+                                input.measured.vx,
+                                input.measured.vy,
+                                input.measured.wz,
+                                reaction,
+                                decel,
+                                yaw_decel,
+                            ) != 0));
                 if measured_blocked {
                     apply_braking_scale(&mut decision, true, 0.0);
                 } else if linear_speed(decision.cmd) > 1e-6 || decision.cmd.wz.abs() > 1e-6 {

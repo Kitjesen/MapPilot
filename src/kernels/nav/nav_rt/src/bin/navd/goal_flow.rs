@@ -236,6 +236,9 @@ impl NavdRuntime {
         if self.estop {
             return Err("estop_active".to_owned());
         }
+        if self.geofence.corrupt_on_load() {
+            return Err("geofence_corrupt".to_owned());
+        }
         if self.control_mode != enums::NavigationControlMode::AUTONOMY {
             return Err(format!(
                 "control_mode_not_autonomy:{}",
@@ -269,43 +272,43 @@ impl NavdRuntime {
             && !self.nav_fsm.recovering()
             && self.tracker.has_path();
 
-        self.cancel_active_segment("preempted_by_goal", SEGMENT_STATE_CANCELLED, seg_status_pub);
-        if keep_running {
-            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
-        } else {
-            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
-            if let Some(prev) = self.active_goal.take() {
-                prev.cancel_flag.store(true, Ordering::SeqCst);
-                self.emit_goal_status(
-                    goal_pub,
-                    &prev.task_id,
-                    &prev.request_id,
-                    prev.goal_epoch,
-                    enums::NavigationGoalState::CANCELLED,
-                    "superseded_by_new_goal",
-                );
-            }
-            self.reset_goal_executors();
-            self.clear_global_path(Some(path_pub));
-            self.recovery_state = enums::NavigationRecoveryState::IDLE;
-        }
-
-        self.goal_epoch_seq += 1;
-        let goal_epoch = self.goal_epoch_seq;
-        self.plan_job_seq += 1;
-        let plan_job_id = self.plan_job_seq;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-
-        self.emit_goal_status(
-            goal_pub,
-            &task_id,
-            &request_id,
-            goal_epoch,
-            enums::NavigationGoalState::PLANNING,
-            "planning",
-        );
-
         if self.has_valid_static_map() {
+            self.cancel_active_segment("preempted_by_goal", SEGMENT_STATE_CANCELLED, seg_status_pub);
+            if keep_running {
+                self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+            } else {
+                self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+                if let Some(prev) = self.active_goal.take() {
+                    prev.cancel_flag.store(true, Ordering::SeqCst);
+                    self.emit_goal_status(
+                        goal_pub,
+                        &prev.task_id,
+                        &prev.request_id,
+                        prev.goal_epoch,
+                        enums::NavigationGoalState::CANCELLED,
+                        "superseded_by_new_goal",
+                    );
+                }
+                self.reset_goal_executors();
+                self.clear_global_path(Some(path_pub));
+                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+            }
+
+            self.goal_epoch_seq += 1;
+            let goal_epoch = self.goal_epoch_seq;
+            self.plan_job_seq += 1;
+            let plan_job_id = self.plan_job_seq;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+
+            self.emit_goal_status(
+                goal_pub,
+                &task_id,
+                &request_id,
+                goal_epoch,
+                enums::NavigationGoalState::PLANNING,
+                "planning",
+            );
+
             let clear_mono_s = self.start_instant.elapsed().as_secs_f64();
             self.submit_live_map_clear(clear_mono_s, true);
             self.counters.plans_started += 1;
@@ -323,7 +326,23 @@ impl NavdRuntime {
                 live_obstacles: self.live_obstacle_columns_for_plan(),
                 cancel: Arc::clone(&cancel_flag),
             };
-            self.planner.submit(job)?;
+            if let Err(err) = self.planner.submit(job) {
+                if !keep_running {
+                    self.lifecycle_state = enums::NavigationLifecycle::FAILED;
+                    self.planning_state = enums::NavigationPlanningState::FAILED;
+                    self.execution_state = enums::NavigationExecutionState::IDLE;
+                    self.failure_code = err.clone();
+                }
+                self.emit_goal_status(
+                    goal_pub,
+                    &task_id,
+                    &request_id,
+                    goal_epoch,
+                    enums::NavigationGoalState::FAILED,
+                    &err,
+                );
+                return Err(err);
+            }
             let new_goal = ActiveGoal {
                 task_id,
                 request_id,
@@ -352,8 +371,11 @@ impl NavdRuntime {
                 self.failure_code.clear();
             }
         } else if self.has_configured_static_map() {
+            // Validate static map presence before cancelling any active goal.
             let reason = "static_map_missing".to_owned();
             self.counters.plans_failed += 1;
+            self.goal_epoch_seq += 1;
+            let goal_epoch = self.goal_epoch_seq;
             self.emit_goal_status(
                 goal_pub,
                 &task_id,
@@ -364,13 +386,16 @@ impl NavdRuntime {
             );
             return Err(reason);
         } else {
-            // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap.
+            // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap
+            // before cancelling any currently executing goal.
             if let Some(zone) = self
                 .geofence
                 .segment_violates([start_pos[0], start_pos[1]], [goal_xyz[0], goal_xyz[1]])
                 .map(str::to_owned)
             {
                 let reason = format!("path_in_geofence:{zone}");
+                self.goal_epoch_seq += 1;
+                let goal_epoch = self.goal_epoch_seq;
                 self.emit_goal_status(
                     goal_pub,
                     &task_id,
@@ -411,6 +436,8 @@ impl NavdRuntime {
                         .plan_local_detour(start_pos, start_yaw, detour_target, &self.geofence)
                 else {
                     let reason = "path_blocked_by_obstacle".to_owned();
+                    self.goal_epoch_seq += 1;
+                    let goal_epoch = self.goal_epoch_seq;
                     self.emit_goal_status(
                         goal_pub,
                         &task_id,
@@ -430,19 +457,37 @@ impl NavdRuntime {
             } else {
                 straight
             };
-            if keep_running {
-                if let Some(prev) = self.active_goal.take() {
-                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                    self.emit_goal_status(
-                        goal_pub,
-                        &prev.task_id,
-                        &prev.request_id,
-                        prev.goal_epoch,
-                        enums::NavigationGoalState::CANCELLED,
-                        "superseded_by_new_goal",
-                    );
-                }
+            self.cancel_active_segment("preempted_by_goal", SEGMENT_STATE_CANCELLED, seg_status_pub);
+            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+            if let Some(prev) = self.active_goal.take() {
+                prev.cancel_flag.store(true, Ordering::SeqCst);
+                self.emit_goal_status(
+                    goal_pub,
+                    &prev.task_id,
+                    &prev.request_id,
+                    prev.goal_epoch,
+                    enums::NavigationGoalState::CANCELLED,
+                    "superseded_by_new_goal",
+                );
             }
+            if !keep_running {
+                self.reset_goal_executors();
+                self.clear_global_path(Some(path_pub));
+                self.recovery_state = enums::NavigationRecoveryState::IDLE;
+            }
+            self.goal_epoch_seq += 1;
+            let goal_epoch = self.goal_epoch_seq;
+            self.plan_job_seq += 1;
+            let plan_job_id = self.plan_job_seq;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            self.emit_goal_status(
+                goal_pub,
+                &task_id,
+                &request_id,
+                goal_epoch,
+                enums::NavigationGoalState::PLANNING,
+                "planning",
+            );
             self.last_plan_accepted = true;
             self.mppi_local.on_new_path();
             self.proactive_replan.clear_pending();
@@ -481,6 +526,11 @@ impl NavdRuntime {
                 reference_path: waypoints,
                 cancel_flag,
             };
+            // Reset FSM before installing a replacement goal so keep_running same-task_id
+            // preemption during replan/backoff cannot latch LT_NAV_STATE_CANCELLED on the new epoch.
+            if keep_running {
+                self.nav_fsm.reset();
+            }
             let fsm_goal = self.fsm_goal_for(&goal);
             let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
             self.active_goal = Some(goal);
@@ -575,6 +625,10 @@ impl NavdRuntime {
 
         if self.estop {
             reject("estop_active", 0, false, false);
+            return;
+        }
+        if self.geofence.corrupt_on_load() {
+            reject("geofence_corrupt", 0, false, false);
             return;
         }
         if self.control_mode != enums::NavigationControlMode::AUTONOMY {
@@ -847,6 +901,9 @@ impl NavdRuntime {
                                 pending.planning = false;
                                 pending.spline_dirty = true;
                                 pending.set_reference_path(pts);
+                                // Reset FSM before installing the replacement goal so same-task_id
+                                // preemption during replan/backoff cannot latch CANCELLED on the new epoch.
+                                self.nav_fsm.reset();
                                 let fsm_goal = self.fsm_goal_for(&pending);
                                 let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                                 self.active_goal = Some(pending);

@@ -115,10 +115,36 @@ pub(super) fn cmd_braking_safe(
     linear_decel: f64,
     yaw_decel: f64,
 ) -> bool {
-    if g.braking_occupancy(
-        pos, yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
-    ) != 0
-    {
+    cmd_braking_safe_pitched(
+        g, pos, yaw, 0.0, 0.50, cmd, reaction_s, step_dt, linear_decel, yaw_decel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cmd_braking_safe_pitched(
+    g: &ScanGridView<'_>,
+    pos: [f64; 3],
+    yaw: f64,
+    pose_pitch: f64,
+    support_height_m: f64,
+    cmd: LtNavTwist,
+    reaction_s: f64,
+    step_dt: f64,
+    linear_decel: f64,
+    yaw_decel: f64,
+) -> bool {
+    let pitched = pose_pitch.is_finite() && pose_pitch.abs() > 0.08;
+    let blocked_now = if pitched {
+        g.braking_occupancy_pitched(
+            pos, yaw, pose_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s,
+            linear_decel, yaw_decel,
+        ) != 0
+    } else {
+        g.braking_occupancy(
+            pos, yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
+        ) != 0
+    };
+    if blocked_now {
         return false;
     }
     if linear_speed(cmd) <= 0.08 {
@@ -126,31 +152,48 @@ pub(super) fn cmd_braking_safe(
     }
     let c = yaw.cos();
     let s = yaw.sin();
-    let next_pos = [
-        pos[0] + (c * cmd.vx - s * cmd.vy) * step_dt,
-        pos[1] + (s * cmd.vx + c * cmd.vy) * step_dt,
-        pos[2],
-    ];
+    let nx = pos[0] + (c * cmd.vx - s * cmd.vy) * step_dt;
+    let ny = pos[1] + (s * cmd.vx + c * cmd.vy) * step_dt;
+    let nz = if pitched {
+        let step_xy = (nx - pos[0]).hypot(ny - pos[1]);
+        let max_dz = (step_xy * 0.65 + 0.06).min(0.24);
+        g.follow_surface_z(nx, ny, pos[2], support_height_m, max_dz)
+    } else {
+        pos[2]
+    };
+    let next_pos = [nx, ny, nz];
     let next_yaw = normalize_angle(yaw + cmd.wz * step_dt);
-    g.braking_occupancy(
-        next_pos, next_yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
-    ) == 0
+    if pitched {
+        g.braking_occupancy_pitched(
+            next_pos, next_yaw, pose_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s,
+            linear_decel, yaw_decel,
+        ) == 0
+    } else {
+        g.braking_occupancy(
+            next_pos, next_yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
+        ) == 0
+    }
 }
 
 /// Keeps full steering `cmd.wz` while binary-searching the largest safe linear
 /// speed scale so close-range turns tighten instead of creeping wide into obstacles.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fit_braking_linear_speed(
+pub(super) fn fit_braking_linear_speed_pitched(
     g: &ScanGridView<'_>,
     pos: [f64; 3],
     yaw: f64,
+    pose_pitch: f64,
+    support_height_m: f64,
     cmd: LtNavTwist,
     reaction_s: f64,
     step_dt: f64,
     linear_decel: f64,
     yaw_decel: f64,
 ) -> Option<(LtNavTwist, bool)> {
-    if cmd_braking_safe(g, pos, yaw, cmd, reaction_s, step_dt, linear_decel, yaw_decel) {
+    if cmd_braking_safe_pitched(
+        g, pos, yaw, pose_pitch, support_height_m, cmd, reaction_s, step_dt, linear_decel,
+        yaw_decel,
+    ) {
         return Some((cmd, false));
     }
     let turn_only = LtNavTwist {
@@ -158,10 +201,12 @@ pub(super) fn fit_braking_linear_speed(
         vy: 0.0,
         wz: cmd.wz,
     };
-    if !cmd_braking_safe(
+    if !cmd_braking_safe_pitched(
         g,
         pos,
         yaw,
+        pose_pitch,
+        support_height_m,
         turn_only,
         reaction_s,
         step_dt,
@@ -179,10 +224,12 @@ pub(super) fn fit_braking_linear_speed(
             vy: cmd.vy * mid,
             wz: cmd.wz,
         };
-        if cmd_braking_safe(
+        if cmd_braking_safe_pitched(
             g,
             pos,
             yaw,
+            pose_pitch,
+            support_height_m,
             scaled,
             reaction_s,
             step_dt,

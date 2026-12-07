@@ -252,7 +252,7 @@ impl<'a> ScanGridView<'a> {
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_pitched(
+    pub fn cylinder_occupancy_pitched(
         &self,
         center: [f64; 3],
         yaw: f64,
@@ -2101,7 +2101,7 @@ impl ScanGrid {
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_pitched(
+    pub fn cylinder_occupancy_pitched(
         &self,
         bits: ScanBitmaps<'_>,
         center: [f64; 3],

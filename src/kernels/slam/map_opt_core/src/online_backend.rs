@@ -1428,7 +1428,6 @@ fn run_point_to_point_svd_icp(
         if matched_xs.len() < 3 {
             return (false, cur_r, cur_t);
         }
-        any_valid_step = true;
 
         let inv_n = 1.0 / (matched_xs.len() as f64);
         mx = [mx[0] * inv_n, mx[1] * inv_n, mx[2] * inv_n];
@@ -1447,6 +1446,7 @@ fn run_point_to_point_svd_icp(
         let Some((dr, dt)) = kabsch_step(&cross, mx, my, 1e-10) else {
             return (any_valid_step, cur_r, cur_t);
         };
+        any_valid_step = true;
         cur_r = mat3_mul(&dr, &cur_r);
         cur_t = add3(mat3_vec(&dr, cur_t), dt);
 

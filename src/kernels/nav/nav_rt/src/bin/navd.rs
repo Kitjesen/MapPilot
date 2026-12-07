@@ -434,13 +434,14 @@ enum InspectionPersistJob {
 }
 
 struct InspectionPersistWorker {
-    tx: mpsc::SyncSender<InspectionPersistJob>,
+    tx: Option<mpsc::SyncSender<InspectionPersistJob>>,
+    join: Option<thread::JoinHandle<()>>,
 }
 
 impl InspectionPersistWorker {
     fn spawn(dir: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel::<InspectionPersistJob>(64);
-        let _ = thread::Builder::new()
+        let join = thread::Builder::new()
             .name("navd-insp-persist".to_owned())
             .spawn(move || {
                 let store = InspectionStore::new(dir);
@@ -460,19 +461,33 @@ impl InspectionPersistWorker {
                         }
                     }
                 }
-            });
-        Self { tx }
+            })
+            .ok();
+        Self { tx: Some(tx), join }
     }
 
     fn enqueue_checkpoint(&self, ev: InspectionTaskEvent) {
-        if let Err(err) = self.tx.try_send(InspectionPersistJob::Checkpoint(ev)) {
-            eprintln!("lingtu_navd: inspection checkpoint writer queue full/closed: {err}");
+        if let Some(ref tx) = self.tx {
+            if let Err(err) = tx.try_send(InspectionPersistJob::Checkpoint(ev)) {
+                eprintln!("lingtu_navd: inspection checkpoint writer queue full/closed: {err}");
+            }
         }
     }
 
     fn enqueue_run_status(&self, status: InspectionRunStatus) {
-        if let Err(err) = self.tx.try_send(InspectionPersistJob::RunStatus(status)) {
-            eprintln!("lingtu_navd: inspection run_status writer queue full/closed: {err}");
+        if let Some(ref tx) = self.tx {
+            if let Err(err) = tx.try_send(InspectionPersistJob::RunStatus(status)) {
+                eprintln!("lingtu_navd: inspection run_status writer queue full/closed: {err}");
+            }
+        }
+    }
+}
+
+impl Drop for InspectionPersistWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -596,8 +611,9 @@ impl NavdRuntime {
         let mut smoother = LtNavSmootherState::default();
         let _ = smoother.configure(&cfg.smoother_config());
         let geofence = GeofenceStore::new(cfg.geofence_file.clone());
+        let geofence_corrupt = geofence.corrupt_on_load();
         let estop = load_estop_latch(cfg.estop_latch_file.as_deref());
-        if geofence.corrupt_on_load() {
+        if geofence_corrupt {
             eprintln!("lingtu_navd: blocking motion because persisted geofence file is corrupt");
         }
         let scene = AsyncObstacleScene::new(&cfg);
@@ -742,7 +758,13 @@ impl NavdRuntime {
             recovery_state: enums::NavigationRecoveryState::IDLE,
             progress: 0.0,
             authority_label: control_mode_name(control_mode).to_owned(),
-            hold_reason: if estop { "estop_latched".to_owned() } else { String::new() },
+            hold_reason: if estop {
+                "estop_latched".to_owned()
+            } else if geofence_corrupt {
+                "geofence_corrupt".to_owned()
+            } else {
+                String::new()
+            },
             failure_code: String::new(),
             last_final_cmd: LtNavTwist::default(),
             last_raw_cmd: LtNavTwist::default(),
@@ -788,19 +810,7 @@ impl NavdRuntime {
         let Some(goal) = self.active_goal.as_ref() else {
             return false;
         };
-        let path = &goal.reference_path;
-        if path.len() < 2 {
-            return false;
-        }
-        path.windows(2).any(|w| {
-            let mid_x = 0.5 * (w[0][0] + w[1][0]);
-            let mid_y = 0.5 * (w[0][1] + w[1][1]);
-            if (mid_x - pos[0]).hypot(mid_y - pos[1]) > 1.5 {
-                return false;
-            }
-            let dxy = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-            dxy > 0.10 && (w[1][2] - w[0][2]).abs() / dxy >= 0.22
-        })
+        ref_route_on_stair(pos, &goal.reference_path_flat)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -859,6 +869,13 @@ impl NavdRuntime {
                 if !goal_xyz.iter().all(|v| v.is_finite()) {
                     (false, "non_finite_goal".to_owned())
                 } else {
+                    let effective_task_id = if !req.task_id.trim().is_empty() {
+                        req.task_id.clone()
+                    } else if !req.request_id.trim().is_empty() {
+                        req.request_id.clone()
+                    } else {
+                        format!("goal-{}", self.goal_epoch_seq + 1)
+                    };
                     let prev_speed = self.task_speed_limit;
                     let prev_map_path = self.map_path.clone();
                     let prev_map_id = self.map_id.clone();
@@ -890,7 +907,7 @@ impl NavdRuntime {
                             (goal_xyz[0] - p[0]).hypot(goal_xyz[1] - p[1]) <= radius
                         });
                     match self.start_goal(
-                        req.task_id.clone(),
+                        effective_task_id,
                         req.request_id.clone(),
                         goal_xyz,
                         yaw,
@@ -1029,6 +1046,8 @@ impl NavdRuntime {
             enums::NavigationCommandKind::RESUME_TASK => {
                 if self.estop {
                     (false, "estop_active".to_owned())
+                } else if self.geofence.corrupt_on_load() {
+                    (false, "geofence_corrupt".to_owned())
                 } else if self.active_goal.is_some() {
                     let (tid, rid, ep, fsm_goal) = {
                         let g = self.active_goal.as_mut().unwrap();
@@ -1418,6 +1437,8 @@ impl NavdRuntime {
             enums::InspectionCommandKind::START => {
                 if self.estop {
                     (false, "estop_active".to_owned())
+                } else if self.geofence.corrupt_on_load() {
+                    (false, "geofence_corrupt".to_owned())
                 } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
                     (
                         false,
@@ -1472,6 +1493,8 @@ impl NavdRuntime {
             enums::InspectionCommandKind::RESUME => {
                 if self.estop {
                     (false, "estop_active".to_owned())
+                } else if self.geofence.corrupt_on_load() {
+                    (false, "geofence_corrupt".to_owned())
                 } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
                     (
                         false,
@@ -1578,6 +1601,7 @@ impl NavdRuntime {
             let (gate_ready, _, _) = self.evaluate_gate(mono_s);
             if !self.inspection_goal_dispatched
                 && !self.estop
+                && !self.geofence.corrupt_on_load()
                 && self.control_mode == enums::NavigationControlMode::AUTONOMY
                 && gate_ready
                 && self.pose.is_some()
@@ -2082,10 +2106,12 @@ impl NavdRuntime {
                             (LtNavTwist::default(), false, false)
                         } else if let Some((pos, yaw)) = self.pose {
                             let measured_valid = self.odom_fresh(mono_s);
-                            let assist = self.teleop_avoid.assist(
+                            let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
+                            let assist = self.teleop_avoid.assist_pitched(
                                 twist,
                                 pos,
                                 yaw,
+                                pose_pitch,
                                 self.measured_twist,
                                 measured_valid,
                                 mono_s,
@@ -2585,6 +2611,8 @@ impl NavdRuntime {
         let resume_required = operator_takeover_latched;
         let active_cmd_source = if self.estop {
             "estop"
+        } else if self.geofence.corrupt_on_load() {
+            "geofence_corrupt"
         } else if self.operator.has_authority {
             if self.operator.holding {
                 "manual_hold"
@@ -2645,7 +2673,8 @@ impl NavdRuntime {
                 "quality": self.loc_gate.quality,
             },
             "ready": gate_ready,
-            "navigation_ready": gate_ready && !self.estop && !resume_required,
+            "navigation_ready": gate_ready && !self.estop && !self.geofence.corrupt_on_load() && !resume_required,
+            "geofence_corrupt": self.geofence.corrupt_on_load(),
             "stamp_s": now_s,
             "boottime_ns": now_boottime_ns(),
             "domain_id": self.cfg.domain_id,
@@ -3469,7 +3498,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 mono_s,
                 rt.control_mode,
                 rt.cfg.allow_teleop_takeover,
-                rt.estop,
+                rt.estop || rt.geofence.corrupt_on_load(),
                 rt.output_seq,
             );
             let _ = op_ack_pub.publish(&ack);
@@ -3482,7 +3511,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 &sample,
                 mono_s,
                 rt.cfg.teleop_cmd_max_age_s,
-                rt.estop,
+                rt.estop || rt.geofence.corrupt_on_load(),
             );
         }
 

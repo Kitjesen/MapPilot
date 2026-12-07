@@ -842,6 +842,9 @@ fn cmd_record(args: &[String], self_exe: &Path) -> Result<ExitCode, String> {
         }
         let cur = manager.status().map_err(|e| e.message().to_owned())?;
         if cur.state == RecordingState::Failed {
+            if let Some(watch) = incidents {
+                watch.finish();
+            }
             eprintln!("lingtu_recorder: {}", cur.error);
             return Ok(ExitCode::from(4));
         }
@@ -933,6 +936,13 @@ impl IncidentWatch {
 
     /// The worker has stopped and committed its last segment; save what is left.
     fn finish(mut self) {
+        for event in self.read_new_events() {
+            if event.level != EventLevel::Incident || event.t_ns <= self.covered_until {
+                continue;
+            }
+            self.covered_until = self.window(&event).1;
+            self.pending.push(event);
+        }
         for event in std::mem::take(&mut self.pending) {
             self.job(event).run(false);
         }
