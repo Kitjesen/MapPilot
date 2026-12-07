@@ -515,6 +515,9 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     }
 
     set_ctrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+    set_ctrl(
+        V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+        V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
     set_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, static_cast<std::int32_t>(std::max(1u, fps)));
     set_bitrate_kbps(bitrate_kbps);
 
@@ -547,10 +550,12 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     streaming_ = true;
     width_ = width;
     height_ = height;
+    out_aligned_height_ = std::max(height_, out_fmt.fmt.pix_mp.height);
     out_stride_ = out_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     if (out_stride_ < width_) {
       out_stride_ = width_;
     }
+    out_sizeimage_ = out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
     return true;
   }
 
@@ -581,7 +586,9 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     }
     width_ = 0;
     height_ = 0;
+    out_aligned_height_ = 0;
     out_stride_ = 0;
+    out_sizeimage_ = 0;
   }
 
   bool set_bitrate_kbps(unsigned bitrate_kbps) override {
@@ -625,20 +632,28 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
 
     const std::size_t y_bytes = static_cast<std::size_t>(width) * height;
     const std::size_t uv_h = height / 2u;
+    const std::size_t aligned_h = std::max<std::size_t>(height, out_aligned_height_);
     auto* dst = static_cast<std::uint8_t*>(out_bufs_[out_idx].addr);
-    const std::size_t used_bytes = static_cast<std::size_t>(out_stride_) * (height + uv_h);
+    const std::size_t used_bytes = std::max(
+        static_cast<std::size_t>(out_stride_) * (aligned_h + uv_h),
+        out_sizeimage_);
     if (used_bytes > out_bufs_[out_idx].length) {
       free_out_indices_.push_back(out_idx);
       return false;
     }
-    if (out_stride_ == width) {
+    if (out_stride_ == width && aligned_h == height) {
       std::memcpy(dst, nv12, y_bytes + y_bytes / 2u);
     } else {
-      for (std::uint32_t r = 0; r < height + uv_h; ++r) {
+      for (std::uint32_t r = 0; r < height; ++r) {
         std::memcpy(
             dst + static_cast<std::size_t>(r) * out_stride_,
             nv12 + static_cast<std::size_t>(r) * width,
             width);
+      }
+      const std::uint8_t* uv_src = nv12 + y_bytes;
+      std::uint8_t* uv_dst = dst + aligned_h * out_stride_;
+      for (std::size_t r = 0; r < uv_h; ++r) {
+        std::memcpy(uv_dst + r * out_stride_, uv_src + r * width, width);
       }
     }
     if (!qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, out_idx, used_bytes, pts_us)) {
@@ -793,7 +808,9 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
   bool streaming_{false};
   std::uint32_t width_{0};
   std::uint32_t height_{0};
+  std::uint32_t out_aligned_height_{0};
   std::uint32_t out_stride_{0};
+  std::size_t out_sizeimage_{0};
   std::vector<std::uint32_t> free_out_indices_;
   std::vector<MmapBuf> out_bufs_;
   std::vector<MmapBuf> cap_bufs_;

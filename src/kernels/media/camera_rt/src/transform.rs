@@ -43,15 +43,15 @@ pub fn rotate_intrinsics(header: &mut RecordHeader, rotate_deg: i32) -> Result<(
     if rot == 90 {
         header.cx = if h > 0 { (h - 1) as f64 - cy } else { cy };
         header.cy = cx;
-        header.dist_p1 = -p2;
-        header.dist_p2 = p1;
+        header.dist_p1 = p2;
+        header.dist_p2 = -p1;
         return Ok(());
     }
     // rot == 270
     header.cx = cy;
     header.cy = if w > 0 { (w - 1) as f64 - cx } else { cx };
-    header.dist_p1 = p2;
-    header.dist_p2 = -p1;
+    header.dist_p1 = -p2;
+    header.dist_p2 = p1;
     Ok(())
 }
 

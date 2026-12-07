@@ -119,6 +119,13 @@ struct UdpDatagram {
 struct SocketSlot {
     local_addr: SocketAddr,
     socket: Arc<UdpSocket>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 struct PeerEntry {
@@ -129,10 +136,12 @@ struct PeerEntry {
     created_at: Instant,
     connected: bool,
     sent_keyframe: bool,
+    last_sent_sequence: Option<u64>,
     pts_generation: Option<u64>,
     pts_origin_us: Option<u64>,
     pts_offset_us: u64,
     last_written_us: u64,
+    has_written: bool,
     bwe_kbps: Option<u32>,
 }
 
@@ -300,7 +309,7 @@ fn bind_udp_slot(
     let local_addr = tokio_sock.local_addr().ok()?;
     let sock_arc = Arc::new(tokio_sock);
     let reader_sock = Arc::clone(&sock_arc);
-    tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         loop {
             match reader_sock.recv_from(&mut buf).await {
@@ -333,6 +342,7 @@ fn bind_udp_slot(
     Some(SocketSlot {
         local_addr,
         socket: sock_arc,
+        reader_task,
     })
 }
 
@@ -447,7 +457,17 @@ impl WhepHub {
         if !self.config.bind_ips.is_empty() {
             return;
         }
-        for ip in discover_bind_ips(&self.config.bind_ips) {
+        let current_ips = discover_bind_ips(&self.config.bind_ips);
+        let mut idx = 0;
+        while idx < self.sockets.len() {
+            if !current_ips.contains(&self.sockets[idx].local_addr.ip()) {
+                let removed = self.sockets.swap_remove(idx);
+                removed.reader_task.abort();
+            } else {
+                idx += 1;
+            }
+        }
+        for ip in current_ips {
             if self.sockets.iter().any(|s| s.local_addr.ip() == ip) {
                 continue;
             }
@@ -552,10 +572,12 @@ impl WhepHub {
                 created_at: now,
                 connected: false,
                 sent_keyframe: false,
+                last_sent_sequence: None,
                 pts_generation: None,
                 pts_origin_us: None,
                 pts_offset_us: 0,
                 last_written_us: 0,
+                has_written: false,
                 bwe_kbps: None,
             },
         );
@@ -690,6 +712,19 @@ impl WhepHub {
                 peer.pts_generation = Some(frame.generation);
                 peer.pts_origin_us = None;
                 peer.sent_keyframe = false;
+                peer.last_sent_sequence = None;
+            }
+
+            if peer.sent_keyframe
+                && !is_keyframe
+                && peer
+                    .last_sent_sequence
+                    .is_some_and(|prev| frame.sequence != prev.saturating_add(1))
+            {
+                peer.sent_keyframe = false;
+                peer.last_sent_sequence = None;
+                maybe_request_keyframe(&mut self.last_keyframe_req, &self.control_tx, "au_drop");
+                continue;
             }
 
             if !peer.sent_keyframe {
@@ -699,8 +734,9 @@ impl WhepHub {
                     if cached.generation == frame.generation && cached.sequence + 1 == frame.sequence
                     {
                         let key_payload: Arc<[u8]> = Arc::from(cached.annexb.as_slice());
-                        write_peer_au(peer, frame.pts_us.saturating_sub(1), now, key_payload);
+                        write_peer_au(peer, frame.pts_us.saturating_sub(16_667), now, key_payload);
                         peer.sent_keyframe = true;
+                        peer.last_sent_sequence = Some(cached.sequence);
                     } else {
                         maybe_request_keyframe(
                             &mut self.last_keyframe_req,
@@ -720,6 +756,7 @@ impl WhepHub {
             }
 
             write_peer_au(peer, frame.pts_us, now, Arc::clone(&shared_payload));
+            peer.last_sent_sequence = Some(frame.sequence);
             let _ = drain_peer(
                 peer,
                 &self.sockets,
@@ -843,24 +880,27 @@ impl WhepHub {
     }
 }
 
+const MIN_RTP_STEP_US: u64 = 1_000;
+
 fn next_peer_pts_us(
     pts_origin_us: &mut Option<u64>,
     pts_offset_us: &mut u64,
     last_written_us: &mut u64,
+    has_written: &mut bool,
     pts_us: u64,
 ) -> u64 {
     let rel_us = match *pts_origin_us {
         Some(origin) => {
             let raw = pts_offset_us.saturating_add(pts_us.saturating_sub(origin));
-            if raw <= *last_written_us {
-                last_written_us.saturating_add(1)
+            if *has_written && raw < last_written_us.saturating_add(MIN_RTP_STEP_US) {
+                last_written_us.saturating_add(MIN_RTP_STEP_US)
             } else {
                 raw
             }
         }
         None => {
             *pts_origin_us = Some(pts_us);
-            let base = if *last_written_us > 0 {
+            let base = if *has_written {
                 last_written_us.saturating_add(16_667)
             } else {
                 0
@@ -870,6 +910,7 @@ fn next_peer_pts_us(
         }
     };
     *last_written_us = rel_us;
+    *has_written = true;
     rel_us
 }
 
@@ -878,6 +919,7 @@ fn write_peer_au(peer: &mut PeerEntry, pts_us: u64, now: Instant, data: Arc<[u8]
         &mut peer.pts_origin_us,
         &mut peer.pts_offset_us,
         &mut peer.last_written_us,
+        &mut peer.has_written,
         pts_us,
     );
     if let Some(writer) = peer.rtc.writer(peer.video_mid) {
@@ -1041,17 +1083,20 @@ mod tests {
         let mut origin: Option<u64> = None;
         let mut offset: u64 = 0;
         let mut last_written: u64 = 0;
+        let mut has_written = false;
 
         // Generation 1 streams for 120 seconds (3601 frames at 30 fps).
         let gen1_start = 5_000_000u64;
         let step = 33_333u64;
-        let mut prev = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, gen1_start);
+        let mut prev =
+            next_peer_pts_us(&mut origin, &mut offset, &mut last_written, &mut has_written, gen1_start);
         assert_eq!(prev, 0);
         for i in 1..=3600u64 {
             let rel = next_peer_pts_us(
                 &mut origin,
                 &mut offset,
                 &mut last_written,
+                &mut has_written,
                 gen1_start + i * step,
             );
             assert_eq!(rel - prev, step);
@@ -1059,20 +1104,50 @@ mod tests {
         }
         assert_eq!(last_written, 3600 * step);
 
+        // Duplicate/backward PTS must advance by at least 1 ms (90 ticks at 90 kHz).
+        let dup = next_peer_pts_us(
+            &mut origin,
+            &mut offset,
+            &mut last_written,
+            &mut has_written,
+            gen1_start + 3600 * step,
+        );
+        assert!((dup * 90) / 1_000 > (prev * 90) / 1_000);
+
         // Camera restarts with a new generation and PTS resetting to 0.
         origin = None;
-        let gen2_f1 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 0);
-        assert_eq!(gen2_f1, 3600 * step + 16_667);
-        let gen2_f2 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, step);
+        let gen2_f1 =
+            next_peer_pts_us(&mut origin, &mut offset, &mut last_written, &mut has_written, 0);
+        assert_eq!(gen2_f1, dup + 16_667);
+        let gen2_f2 =
+            next_peer_pts_us(&mut origin, &mut offset, &mut last_written, &mut has_written, step);
         assert_eq!(gen2_f2 - gen2_f1, step);
-        let gen2_f3 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 2 * step);
+        let gen2_f3 = next_peer_pts_us(
+            &mut origin,
+            &mut offset,
+            &mut last_written,
+            &mut has_written,
+            2 * step,
+        );
         assert_eq!(gen2_f3 - gen2_f2, step);
 
         // A second restart continues monotonically from the cumulative offset.
         origin = None;
-        let gen3_f1 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 100_000);
+        let gen3_f1 = next_peer_pts_us(
+            &mut origin,
+            &mut offset,
+            &mut last_written,
+            &mut has_written,
+            100_000,
+        );
         assert_eq!(gen3_f1, gen2_f3 + 16_667);
-        let gen3_f2 = next_peer_pts_us(&mut origin, &mut offset, &mut last_written, 100_000 + step);
+        let gen3_f2 = next_peer_pts_us(
+            &mut origin,
+            &mut offset,
+            &mut last_written,
+            &mut has_written,
+            100_000 + step,
+        );
         assert_eq!(gen3_f2 - gen3_f1, step);
     }
 }

@@ -226,6 +226,9 @@ class SimProcessManager:
             raise ProcessError("cannot replace a RunPlan while process ownership is foreign")
 
         plan_path = Path(run_plan_path)
+        resolved_profile = (
+            str(plan.product_variant or "standard").strip().lower() or "standard"
+        )
         identity = {
             "LINGTU_ENV": plan.env,
             "LINGTU_HOST_BOOT_ID": product_session_id,
@@ -262,6 +265,8 @@ class SimProcessManager:
             environment.update(plan.native_process_environment)
             environment.update(command_environment)
             if process.target == "host_runtime":
+                # Override any maps.yaml LINGTU_PROFILE collision with the selected hardware profile.
+                environment["LINGTU_PROFILE"] = resolved_profile
                 # The Host owns model calls. Keep provider credentials out of
                 # native children while making the configured Agent usable.
                 for key in ("PATH", "CODEX_HOME", "XDG_STATE_HOME"):

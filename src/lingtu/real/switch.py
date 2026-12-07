@@ -135,6 +135,47 @@ def _write_atomic_text(path: Path, content: str, *, mode: int = 0o640) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+def _read_session_env_file(path: Path) -> dict[str, str]:
+    loaded: dict[str, str] = {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return loaded
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        if key:
+            loaded[key] = value.strip()
+    return loaded
+
+
+def _status_snapshot_fresh(snapshot: Mapping[str, Any]) -> bool:
+    boot_ns = snapshot.get("boottime_ns")
+    clock_boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if (
+        clock_boottime is not None
+        and isinstance(boot_ns, (int, float))
+        and not isinstance(boot_ns, bool)
+        and boot_ns > 0
+    ):
+        try:
+            now_boot_ns = time.clock_gettime_ns(clock_boottime)
+            age_s = (now_boot_ns - int(boot_ns)) / 1e9
+            return -0.5 <= age_s <= 1.0
+        except OSError:
+            pass
+    stamp_s = snapshot.get("stamp_s")
+    now = time.time()
+    return (
+        isinstance(stamp_s, (int, float))
+        and not isinstance(stamp_s, bool)
+        and -0.5 <= (now - float(stamp_s)) <= 1.0
+    )
+
+
 def stop_native_motion(
     environment: Mapping[str, str],
     *,
@@ -171,9 +212,7 @@ def stop_native_motion(
             detail = f"nav status unreadable ({exc})"
         else:
             if isinstance(snapshot, Mapping):
-                stamp_s = snapshot.get("stamp_s")
-                now = time.time()
-                fresh = isinstance(stamp_s, (int, float)) and not isinstance(stamp_s, bool) and -0.5 <= (now - float(stamp_s)) <= 1.0
+                fresh = _status_snapshot_fresh(snapshot)
                 ev = snapshot.get("motion_stop_evidence")
                 if not fresh:
                     detail = "nav status stale while waiting for stop confirmation"
@@ -329,7 +368,12 @@ def stop_real_stack(
 
     env = environment if environment is not None else os.environ
     if not dry_run:
-        stop_native_motion(env)
+        stop_env: dict[str, str] = {
+            **{str(k): str(v) for k, v in plan.native_process_environment.items()},
+            **_read_session_env_file(session_env_path(env)),
+            **{str(k): str(v) for k, v in env.items()},
+        }
+        stop_native_motion(stop_env)
     systemd_runner = control._systemd_runner()
     report = systemd_runner.stop(plan, dry_run=dry_run)
     if report.ok and not dry_run:

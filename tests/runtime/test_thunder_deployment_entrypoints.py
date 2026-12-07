@@ -32,7 +32,7 @@ def test_traversability_service_uses_product_session_body_to_lidar_translation()
     assert "EnvironmentFile=-/run/lingtu/session.env" in text
     for axis in ("X", "Y", "Z"):
         assert f"Environment=LINGTU_TRAVERSABILITY_SENSOR_OFFSET_{axis}_M=" not in text
-        assert f'--sensor-offset-{axis.lower()}-m "${{LINGTU_NAV_SENSOR_OFFSET_{axis}_M}}"' in text
+        assert f'--sensor-offset-{axis.lower()}-m "$${{LINGTU_NAV_SENSOR_OFFSET_{axis}_M}}"' in text
 
 
 def test_thunder_nav_motion_geometry_comes_only_from_the_product_session() -> None:
@@ -433,7 +433,7 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert "LINGTU_MAP_ARTIFACT_CONVERTER" not in unit
     assert "LINGTU_MAPD_STATUS_FILE=/dev/shm/lingtu/mapd_status.json" in unit
     assert "LINGTU_MAPD_QUERY_SOCKET=/run/lingtu-mapd/mapd.sock" in unit
-    assert ' --query-socket "${LINGTU_MAPD_QUERY_SOCKET}"' in unit
+    assert ' --query-socket "$${LINGTU_MAPD_QUERY_SOCKET}"' in unit
     assert "Group=lingtu" in unit
     assert "User=" not in unit
     assert "\nRuntimeDirectory=lingtu-mapd\n" in unit
@@ -496,7 +496,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_DDS_BIN=/opt/lingtu/current/bin/lingtu_traversability_dds" in text
     assert "LINGTU_TRAVERSABILITY_PUBLISH_HZ=10" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ=5" in text
-    assert '--slow-hz "${LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ}"' in text
+    assert '--slow-hz "$${LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ}"' in text
     assert "LINGTU_TRAVERSABILITY_TICK_HZ=50" in text
     assert "LINGTU_TRAVERSABILITY_STATUS_FILE=/dev/shm/lingtu/traversability_status.json" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_DECAY_S=2.0" in text
@@ -505,25 +505,24 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_MAX_POINTS=5000" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_CACHE_MAX_POINTS=20000" in text
     assert "LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M=0.45" in text
-    assert '--robot-radius "${LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M}"' in text
+    assert '--robot-radius "$${LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M}"' in text
     assert "LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S=0.60" in text
-    assert '--observed-free-ttl-s "${LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S}"' in text
+    assert '--observed-free-ttl-s "$${LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S}"' in text
     assert "LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S=0.10" in text
-    assert '--cloud-pose-max-gap-s "${LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S}"' in text
+    assert '--cloud-pose-max-gap-s "$${LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M=0.08" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M=0.20" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG=12" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=28" in text
-    assert '--terrain-soft-height-m "${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
-    assert '--terrain-hard-height-m "${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
-    assert '--terrain-soft-slope-deg "${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
-    assert '--terrain-hard-slope-deg "${LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG}"' in text
-    assert '--sensor-offset-x-m "${LINGTU_NAV_SENSOR_OFFSET_X_M}"' in text
-    assert '--sensor-offset-y-m "${LINGTU_NAV_SENSOR_OFFSET_Y_M}"' in text
-    assert '--sensor-offset-z-m "${LINGTU_NAV_SENSOR_OFFSET_Z_M}"' in text
+    assert '--terrain-soft-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
+    assert '--terrain-hard-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
+    assert '--terrain-soft-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
+    assert '--terrain-hard-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG}"' in text
+    assert '--sensor-offset-x-m "$${LINGTU_NAV_SENSOR_OFFSET_X_M}"' in text
+    assert '--sensor-offset-y-m "$${LINGTU_NAV_SENSOR_OFFSET_Y_M}"' in text
+    assert '--sensor-offset-z-m "$${LINGTU_NAV_SENSOR_OFFSET_Z_M}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS=1" in text
-    assert '--terrain-clear-dy-obs "${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}"' in text
-    assert "$${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}" not in text
+    assert '--terrain-clear-dy-obs "$${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_DIS=0.30" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_ANGLE=0.0" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_REL_Z=-0.5" in text

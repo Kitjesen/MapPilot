@@ -67,20 +67,24 @@ impl AccessUnitCache {
             }
         }
 
-        let is_keyframe = hint_keyframe || info.has_idr;
+        // Never treat header-only (SPS/PPS without an IDR slice) buffers as keyframes.
+        let _ = hint_keyframe;
+        let is_keyframe = info.has_idr;
         let normalized = if is_keyframe && (!info.has_sps || !info.has_pps) {
             if let (Some(sps), Some(pps)) = (&self.sps_nalu, &self.pps_nalu) {
                 let mut buf =
                     Vec::with_capacity(8 + sps.len() + pps.len() + payload.len());
-                if !info.has_sps {
+                buf.extend_from_slice(&[0, 0, 0, 1]);
+                buf.extend_from_slice(sps);
+                buf.extend_from_slice(&[0, 0, 0, 1]);
+                buf.extend_from_slice(pps);
+                for nalu in iter_nalus(payload) {
+                    if nalu.is_empty() || matches!(nalu[0] & 0x1f, 7 | 8) {
+                        continue;
+                    }
                     buf.extend_from_slice(&[0, 0, 0, 1]);
-                    buf.extend_from_slice(sps);
+                    buf.extend_from_slice(nalu);
                 }
-                if !info.has_pps {
-                    buf.extend_from_slice(&[0, 0, 0, 1]);
-                    buf.extend_from_slice(pps);
-                }
-                buf.extend_from_slice(payload);
                 buf
             } else {
                 payload.to_vec()
@@ -120,8 +124,9 @@ pub fn iter_nalus(data: &[u8]) -> Vec<&[u8]> {
     while pos < data.len() {
         if let Some(sc_len) = start_code_len(data, pos) {
             if let Some(start) = cur_start {
-                if start < pos {
-                    nalus.push(&data[start..pos]);
+                let trimmed = trim_trailing_zeros(&data[start..pos]);
+                if !trimmed.is_empty() {
+                    nalus.push(trimmed);
                 }
             }
             pos += sc_len;
@@ -131,13 +136,24 @@ pub fn iter_nalus(data: &[u8]) -> Vec<&[u8]> {
         }
     }
     if let Some(start) = cur_start {
-        if start < data.len() {
-            nalus.push(&data[start..]);
+        let trimmed = trim_trailing_zeros(&data[start..]);
+        if !trimmed.is_empty() {
+            nalus.push(trimmed);
         }
-    } else if !data.is_empty() {
-        nalus.push(data);
+    } else {
+        let trimmed = trim_trailing_zeros(data);
+        if !trimmed.is_empty() {
+            nalus.push(trimmed);
+        }
     }
     nalus
+}
+
+fn trim_trailing_zeros(mut slice: &[u8]) -> &[u8] {
+    while let Some(&0) = slice.last() {
+        slice = &slice[..slice.len() - 1];
+    }
+    slice
 }
 
 fn start_code_len(data: &[u8], pos: usize) -> Option<usize> {

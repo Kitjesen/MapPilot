@@ -42,11 +42,11 @@ def _camera(config: dict, *, robot_config=None) -> HostBuilder:
             seed_group="camera",
             fallback="drivers.real.camera.dds_module.DdsCameraModule",
         )
-        cam_rotate = config.get("camera_rotate")
-        if cam_rotate is None:
-            if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {"1", "true", "yes", "on"}:
-                cam_rotate = 0
-            else:
+        if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {"1", "true", "yes", "on"}:
+            cam_rotate = 0
+        else:
+            cam_rotate = config.get("camera_rotate")
+            if cam_rotate is None:
                 if robot_config is None:
                     robot_config = get_config()
                 cam_rotate = robot_config.camera.rotate

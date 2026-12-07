@@ -362,6 +362,13 @@ product_control() {
     PYTHONPATH="${repo}/src${PYTHONPATH:+:${PYTHONPATH}}" \
       "${up_command[@]}"
     if [[ -n "${target_mode}" && ( "${target_mode}" != "teleop_avoid" || -n "${ACTIVE_MAP}" ) ]]; then
+      gateway_env="${LINGTU_GATEWAY_ENV_FILE:-/etc/lingtu/gateway.env}"
+      if [[ -z "${LINGTU_API_KEY:-}" && -r "${gateway_env}" ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "${gateway_env}"
+        set +a
+      fi
       mode_command=(
         "${PYTHON_BIN}" -m lingtu.control
         mode "${target_mode}"

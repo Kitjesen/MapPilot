@@ -484,6 +484,10 @@ impl<T: Go2Transport> Body for Go2Body<T> {
         resp
     }
 
+    fn inspect_control(&mut self) -> BodyResult {
+        self.result_for_code(0, true, "telemetry_snapshot", 0)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             stand: true,

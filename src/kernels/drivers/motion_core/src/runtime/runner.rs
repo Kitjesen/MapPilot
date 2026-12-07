@@ -624,6 +624,7 @@ pub fn run_driver_loop(
         }
 
         let held_before = state.profile_switch.holds_motion();
+        let posture_held_before = state.posture_control.holds_motion();
         if !body.external_selected() {
             let fresh_zero = state.fresh_zero(now_ns);
             let mut bridge = BodyBridge::new(body);
@@ -660,8 +661,11 @@ pub fn run_driver_loop(
             if now_ns >= state.next_probe_ns {
                 let inspection = body.inspect_control();
                 state.stats.backend_calls += u64::from(inspection.calls);
-                if inspection.calls > 0 {
+                if inspection.calls > 0 || inspection.transport_ok {
                     state.apply_result(body, &inspection);
+                } else {
+                    state.stats.body = body.state();
+                    state.stats.health = body.health();
                 }
                 state.posture_control.observe_body(&body.state());
                 state.next_probe_ns = now_ns + POSTURE_INSPECT_PERIOD_NS;
@@ -670,8 +674,8 @@ pub fn run_driver_loop(
             state.stats.control.ready = false;
             if let Some(action) = state.core.take(steady_now_ns()) {
                 if action.velocity.is_zero()
-                    && (!state.stats.capabilities.control_lease
-                        || state.stats.control.lease_valid
+                    && ((state.stats.capabilities.control_lease
+                        && state.stats.control.lease_valid)
                         || !state.stats.zero_output)
                 {
                     let _ = state.stop_and_release(
@@ -803,7 +807,7 @@ pub fn run_driver_loop(
                 state.next_probe_ns = send_time_ns + CONTROL_INSPECT_PERIOD_NS;
             }
         } else {
-            if held_before {
+            if held_before || posture_held_before {
                 state.next_probe_ns = now_ns;
             }
             if now_ns >= state.next_probe_ns {

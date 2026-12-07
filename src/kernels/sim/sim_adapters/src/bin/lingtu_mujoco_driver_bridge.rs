@@ -911,7 +911,7 @@ fn run(config: &Config) -> Result<u8, String> {
                 let changed = profile_request.as_ref().is_none_or(|prev| {
                     prev.task_id != request.task_id || prev.requirement != request.requirement
                 });
-                if changed {
+                if changed && !auto_profile_readback {
                     if request.requirement != "hold" {
                         profile_transition = true;
                     }
@@ -923,6 +923,8 @@ fn run(config: &Config) -> Result<u8, String> {
                         &mut signal_zero_sequence,
                     )?;
                     publish_now = true;
+                } else if auto_profile_readback {
+                    profile_transition = false;
                 }
                 profile_request = Some(request);
             }

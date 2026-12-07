@@ -246,6 +246,8 @@ pub struct PosixShmCameraFrameSource {
     slot_capacity: u32,
     last_generation: u64,
     last_sequence: u64,
+    session_sequence_offset: u64,
+    last_emitted_sequence: u64,
     delivered_frames: u64,
 }
 
@@ -350,6 +352,8 @@ impl PosixShmCameraFrameSource {
             slot_capacity: header.slot_capacity,
             last_generation: header.source_generation,
             last_sequence: 0,
+            session_sequence_offset: 0,
+            last_emitted_sequence: 0,
             delivered_frames: 0,
         })
     }
@@ -397,13 +401,15 @@ impl PosixShmCameraFrameSource {
         if generation != self.last_generation {
             self.last_generation = generation;
             self.last_sequence = 0;
+            self.session_sequence_offset = self.last_emitted_sequence;
         }
         if published == 0 || published == self.last_sequence {
             return Ok(None);
         }
         if published < self.last_sequence {
-            // Producer restarted in-place and reset its ring sequence.
+            // Producer restarted in-place and reset its ring sequence; keep emitted sequence monotonic.
             self.last_sequence = 0;
+            self.session_sequence_offset = self.last_emitted_sequence;
         }
         let active_slot = unsafe { atomic_load_u32(addr_of!((*header_ptr).active_slot)) };
         if active_slot >= u32::from(self.slot_count) {
@@ -435,6 +441,16 @@ impl PosixShmCameraFrameSource {
         if snapshot.payload_capacity != self.slot_capacity
             || snapshot.payload_size > self.slot_capacity
         {
+            fence(Ordering::Acquire);
+            let end_guard = unsafe { atomic_load_u64(addr_of!((*slot).guard_end)) };
+            let final_guard = unsafe { atomic_load_u64(addr_of!((*slot).guard_begin)) };
+            if first_guard != end_guard
+                || end_guard != final_guard
+                || snapshot.guard_begin != first_guard
+                || snapshot.guard_end != first_guard
+            {
+                return Ok(None);
+            }
             return Err(RecError::runtime(
                 "camera SHM slot payload layout is invalid",
             ));
@@ -493,9 +509,11 @@ impl PosixShmCameraFrameSource {
         }
 
         self.last_sequence = snapshot.sequence;
+        let emitted_sequence = self.session_sequence_offset.saturating_add(snapshot.sequence);
+        self.last_emitted_sequence = emitted_sequence;
         self.delivered_frames += 1;
         Ok(Some(CameraFrame {
-            sequence: snapshot.sequence,
+            sequence: emitted_sequence,
             timestamp_ns: snapshot.timestamp_ns,
             width: snapshot.width,
             height: snapshot.height,

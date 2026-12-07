@@ -70,6 +70,7 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
     let mut had_subscriber = false;
 
     let mut encoded_frames: u64 = 0;
+    let mut encoded_sequence: u64 = 0;
     let mut encoded_keyframes: u64 = 0;
     let mut encoded_bytes: u64 = 0;
     let mut dropped_stale: u64 = 0;
@@ -164,6 +165,7 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
             generation = frame.source_generation;
             enc_w = out_w;
             enc_h = out_h;
+            encoded_sequence = 0;
             pending_idr = true;
             metrics.emit(&stream_event_json(
                 generation,
@@ -217,6 +219,7 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
 
         let payload_bytes = au.annexb.len() as u64;
         let encoder_name = enc.name().to_owned();
+        encoded_sequence = encoded_sequence.saturating_add(1);
         let out_msg = msg::EncodedVideoFrame {
             header: msg::Header {
                 stamp: msg::Time {
@@ -232,7 +235,7 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
             codec: "h264".to_owned(),
             width: enc_w,
             height: enc_h,
-            sequence: frame.sequence,
+            sequence: encoded_sequence,
             generation: frame.source_generation,
             pts_us,
             is_keyframe: au.is_keyframe,

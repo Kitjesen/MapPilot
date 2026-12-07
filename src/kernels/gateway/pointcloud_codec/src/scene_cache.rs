@@ -11,6 +11,7 @@ const VOXEL_MAX_F32: f32 = (VOXEL_KEY_BIAS - 1) as f32;
 const VOXEL_MIN_F64: f64 = -(VOXEL_KEY_BIAS as f64);
 const VOXEL_MAX_F64: f64 = (VOXEL_KEY_BIAS - 1) as f64;
 const HIT_MAP_GC_LIMIT: usize = 200_000;
+const HIT_MAP_HARD_LIMIT: usize = 400_000;
 
 pub const LT_SCENE_INGEST_REPLACE: u32 = 0;
 pub const LT_SCENE_INGEST_MERGE: u32 = 1;
@@ -215,6 +216,7 @@ struct FlatHitMap {
     len: usize,
     mask: usize,
     shift: u32,
+    next_gc_len: usize,
 }
 
 impl FlatHitMap {
@@ -224,6 +226,7 @@ impl FlatHitMap {
             len: 0,
             mask: 0,
             shift: 63,
+            next_gc_len: HIT_MAP_GC_LIMIT,
         }
     }
 
@@ -233,6 +236,7 @@ impl FlatHitMap {
             s.count = 0;
         }
         self.len = 0;
+        self.next_gc_len = HIT_MAP_GC_LIMIT;
     }
 
     fn ensure_additional(&mut self, add: usize) {
@@ -292,28 +296,42 @@ impl FlatHitMap {
     }
 
     fn gc_drop_single_hits(&mut self) {
-        if self.len <= HIT_MAP_GC_LIMIT {
+        if self.len <= self.next_gc_len {
             return;
         }
+        // Decay once if persistent voxels exceed the hard cap so long sessions stay bounded
+        // and never thrash on every frame above 200k voxels.
+        let min_keep = if self.len > HIT_MAP_HARD_LIMIT { 3 } else { 2 };
         let cap = self.slots.len().max(128);
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
         let mut new_slots = vec![HitSlot { key: -1, count: 0 }; cap];
         let mut new_len = 0usize;
         for s in &self.slots {
-            if s.key >= 0 && s.count >= 2 {
-                let mut idx = fib_hash_u64(s.key as u64, shift) & mask;
+            if s.key >= 0 && s.count >= min_keep {
+                let mut slot = *s;
+                if min_keep > 2 {
+                    slot.count = (slot.count / 2).max(2);
+                }
+                let mut idx = fib_hash_u64(slot.key as u64, shift) & mask;
                 while new_slots[idx].key >= 0 {
                     idx = (idx + 1) & mask;
                 }
-                new_slots[idx] = *s;
+                new_slots[idx] = slot;
                 new_len += 1;
+                if new_len >= HIT_MAP_HARD_LIMIT {
+                    break;
+                }
             }
         }
         self.slots = new_slots;
         self.len = new_len;
         self.mask = mask;
         self.shift = shift;
+        self.next_gc_len = new_len
+            .saturating_add(HIT_MAP_GC_LIMIT / 2)
+            .min(HIT_MAP_HARD_LIMIT)
+            .max(HIT_MAP_GC_LIMIT);
     }
 
     fn snapshot_sorted(&self) -> (Vec<i64>, Vec<i32>) {
