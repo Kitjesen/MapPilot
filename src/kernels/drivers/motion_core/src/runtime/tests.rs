@@ -623,6 +623,7 @@ struct MockBrainstemState {
     preempt_by_grpc_client: Option<String>,
     mismatch_next_ack: bool,
     fail_next_release: bool,
+    fail_next_enter: bool,
     first_vel: Velocity,
     last_vel: Velocity,
     first_at: Option<Instant>,
@@ -661,6 +662,7 @@ impl Default for MockBrainstemState {
             preempt_by_grpc_client: None,
             mismatch_next_ack: false,
             fail_next_release: false,
+            fail_next_enter: false,
             first_vel: Velocity::default(),
             last_vel: Velocity::default(),
             first_at: None,
@@ -1087,6 +1089,10 @@ impl Service<http::Request<TonicBody>> for MockExternalSvc {
                         UnaryFn(move |r: Request<ExternalEnterRequest>| {
                             let inner = r.into_inner();
                             let mut st = state.lock().unwrap();
+                            if st.fail_next_enter {
+                                st.fail_next_enter = false;
+                                return Err(Status::unavailable("enter timeout"));
+                            }
                             st.ext_selected = true;
                             st.ext_active = false;
                             st.ext_motors = false;
@@ -1506,6 +1512,30 @@ fn doso_external_control_lifecycle_and_stream() {
     assert!(disabled.ok && disabled.stop_confirmed);
     let exited = client.exit_external();
     assert!(exited.ok && exited.accepted);
+    assert!(!client.external_selected());
+}
+
+// Verifies Enter transport error does not block emergency Damp or permanently brick DosoBody.
+#[test]
+fn doso_enter_error_recovers_and_damps() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        fail_next_enter: true,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    let entered = client.enter_external("phantom-session");
+    assert!(!entered.ok && !entered.transport_ok);
+    assert!(client.external_selected());
+
+    // Emergency Damp must penetrate external_selected even before reconciliation.
+    let damped = client.act(BodyAction::Damp);
+    assert!(damped.ok && damped.accepted && damped.stop_confirmed);
+    assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
+
+    // GetStatus reconciliation clears the phantom session when server is not in external mode.
+    let ext = client.external_state();
+    assert!(!ext.selected && ext.motor_disable_confirmed);
     assert!(!client.external_selected());
 }
 

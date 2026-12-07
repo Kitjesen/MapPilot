@@ -1,6 +1,6 @@
 [Unit]
 Description=LingTu native hierarchical exploration endpoint
-After=network-online.target
+After=network-online.target lt-nav.service
 Wants=network-online.target
 PartOf=lt-stack.target
 StartLimitIntervalSec=60

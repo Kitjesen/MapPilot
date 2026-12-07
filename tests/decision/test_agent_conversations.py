@@ -937,3 +937,45 @@ def test_specialist_events_persist_one_receipt_each_without_motion(agent, monkey
     assert len(rows) == 1
     assert rows[0]['metadata']['status'] == 'completed'
     assert json.loads(rows[0]['text'])['summary'] == '检查完成'
+
+
+# Verifies "resume" phrases enforce read_only, approval, and motion_guard gates.
+def test_resume_control_safety_gates(agent, monkeypatch):
+    resumed_calls: list[str] = []
+
+    def fake_control(text, expected_run_id=""):
+        resumed_calls.append(text)
+        return {
+            "operation": "resume",
+            "accepted": True,
+            "ok": True,
+            "task_status": json.loads(agent.get_agent_status()),
+        }
+
+    monkeypatch.setattr(agent, "handle_instruction_control", fake_control)
+    cid = agent.create_conversation()["conversation_id"]
+
+    # 1. read_only blocks resume even with a permissive motion_guard.
+    submit(agent, cid, "res-ro", "继续", permission_mode="read_only",
+           motion_guard=lambda fn, _id: fn())
+    assert resumed_calls == []
+    ro_tool = [m for m in agent.get_conversation(cid)["messages"] if m["role"] == "tool"][-1]
+    assert json.loads(ro_tool["text"])["reason"] == "permission_read_only"
+
+    # 2. full_access without motion_guard blocks resume.
+    submit(agent, cid, "res-noguard", "继续", permission_mode="full_access", motion_guard=None)
+    assert resumed_calls == []
+    ng_tool = [m for m in agent.get_conversation(cid)["messages"] if m["role"] == "tool"][-1]
+    assert json.loads(ng_tool["text"])["reason"] == "motion_guard_unavailable"
+
+    # 3. motion_guard rejection (e.g. safety_stop/lease) blocks resume.
+    submit(agent, cid, "res-reject", "继续", permission_mode="full_access",
+           motion_guard=lambda _fn, _id: {"ok": False, "error": "safety_stop"})
+    assert resumed_calls == []
+    rej_tool = [m for m in agent.get_conversation(cid)["messages"] if m["role"] == "tool"][-1]
+    assert json.loads(rej_tool["text"])["reason"] == "safety_stop"
+
+    # 4. full_access with approving motion_guard allows resume.
+    submit(agent, cid, "res-ok", "继续", permission_mode="full_access",
+           motion_guard=lambda fn, _id: fn())
+    assert resumed_calls == ["继续"]

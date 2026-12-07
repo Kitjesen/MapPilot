@@ -8,12 +8,19 @@ from typing import Any
 from gateway.schemas import AgentTaskCancelRequest, CancelRequest, InstructionRequest
 from gateway.services.control_commands import ControlCommandService
 
+_SAFE_CONTROL_OPERATIONS = frozenset({"query", "cancel", "keep", "pause"})
+
+
+def is_safe_instruction_control(host_adapter: Any, text: str) -> bool:
+    """True only for read-only or stop/pause controls that never resume motion."""
+    return instruction_control(host_adapter, text) in _SAFE_CONTROL_OPERATIONS
+
 
 def send(gw: Any, body: InstructionRequest):
     def publish() -> dict[str, Any]:
         return submit_instruction(gw, body.text, body.run_id or "", body.control_only)
 
-    if body.control_only or instruction_control(gw, body.text):
+    if body.control_only or is_safe_instruction_control(gw, body.text):
         return gw._run_control_command("instruction", body, publish)
     return ControlCommandService(gw).run_motion_guarded_command("instruction", body, publish)
 
@@ -68,7 +75,7 @@ def submit_instruction(
     modules = getattr(host_adapter, "_all_modules", {}) or {}
     agent = modules.get("AgentPlannerModule")
     operation = instruction_control(host_adapter, text)
-    if control_only and operation is None:
+    if control_only and operation not in _SAFE_CONTROL_OPERATIONS:
         return {
             "ok": False, "accepted": False, "operation": "start", "reason": "motion_start_blocked",
             "status": "rejected", "stage": "rejected", "executor": "agent" if agent else "semantic",

@@ -126,6 +126,7 @@ fn external_from_proto(src: &ExternalStatus) -> ExternalState {
 
 struct ExternalBridge {
     client: ExternalControlClient,
+    session_id: String,
     session_token: String,
     status: Arc<Mutex<ExternalState>>,
     next_query: Option<Instant>,
@@ -136,6 +137,7 @@ impl ExternalBridge {
     fn new(channel: Channel, timeout: Duration) -> Self {
         Self {
             client: ExternalControlClient::new(channel, timeout),
+            session_id: String::new(),
             session_token: String::new(),
             status: Arc::new(Mutex::new(ExternalState::default())),
             next_query: None,
@@ -147,9 +149,31 @@ impl ExternalBridge {
         self.stream_tx = None;
     }
 
+    fn mark_stale(&mut self) {
+        self.next_query = None;
+        if let Ok(mut guard) = self.status.lock() {
+            guard.fresh = false;
+        }
+    }
+
     fn update_status(&self, next: ExternalState) {
         if let Ok(mut guard) = self.status.lock() {
             *guard = next;
+        }
+    }
+
+    fn sync_status(&mut self, ext: &ExternalStatus) {
+        self.update_status(external_from_proto(ext));
+        if !ext.selected && ext.motor_disable_confirmed {
+            self.session_id.clear();
+            self.session_token.clear();
+        } else if ext.selected {
+            if !ext.session_id.is_empty() {
+                self.session_id = ext.session_id.clone();
+            }
+            if !ext.session_token.is_empty() {
+                self.session_token = ext.session_token.clone();
+            }
         }
     }
 
@@ -166,7 +190,6 @@ pub struct DosoBody {
     target: String,
     client: RobotControlClient,
     external: Mutex<ExternalBridge>,
-    external_session: String,
     lease_token: String,
     sequence: u64,
     initial_zero_acknowledged: bool,
@@ -259,7 +282,6 @@ impl DosoBody {
             target,
             client: RobotControlClient::new(channel.clone(), timeout),
             external: Mutex::new(ExternalBridge::new(channel, timeout)),
-            external_session: String::new(),
             lease_token: String::new(),
             sequence: 0,
             initial_zero_acknowledged: false,
@@ -464,12 +486,8 @@ impl DosoBody {
     fn remember_external(&mut self, rpc: &str, resp: Result<ExternalStatus, Status>) -> BodyResult {
         match resp {
             Ok(ext) => {
-                let state_ext = external_from_proto(&ext);
                 if let Ok(mut guard) = self.external.lock() {
-                    if !ext.session_token.is_empty() {
-                        guard.session_token = ext.session_token.clone();
-                    }
-                    guard.update_status(state_ext.clone());
+                    guard.sync_status(&ext);
                 }
                 let mut ctrl = self.last_control.clone();
                 ctrl.connected = true;
@@ -798,7 +816,7 @@ impl Body for DosoBody {
     }
 
     fn act(&mut self, action: BodyAction) -> BodyResult {
-        if self.external_selected() {
+        if self.external_selected() && action != BodyAction::Damp {
             let mut state = self.last_control.clone();
             state.reason = "external_control_selected".to_string();
             return BodyResult {
@@ -855,6 +873,13 @@ impl Body for DosoBody {
                 self.last_control.lease_valid = false;
                 self.last_control.initial_zero_acknowledged = false;
                 if action == BodyAction::Damp {
+                    if let Ok(mut guard) = self.external.lock() {
+                        guard.close_stream();
+                        guard.mark_stale();
+                        if let Ok(ext) = self.rt.block_on(guard.client.get_status()) {
+                            guard.sync_status(&ext);
+                        }
+                    }
                     self.last_control.fsm = "damping".to_string();
                     self.last_control.owner = "none".to_string();
                     self.last_control.owner_id.clear();
@@ -1045,16 +1070,21 @@ impl Body for DosoBody {
     }
 
     fn external_selected(&self) -> bool {
-        !self.external_session.is_empty()
+        self.external
+            .lock()
+            .map(|g| !g.session_id.is_empty())
+            .unwrap_or(false)
     }
 
     fn external_state(&self) -> ExternalState {
         let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
         let cached = guard.snapshot();
         let due = guard.next_query.is_none_or(|t| Instant::now() >= t);
-        if (!self.external_selected() || !cached.fresh) && due {
+        let need_reconcile =
+            guard.session_id.is_empty() || guard.session_token.is_empty() || !cached.fresh;
+        if need_reconcile && due {
             if let Ok(ext) = self.rt.block_on(guard.client.get_status()) {
-                guard.update_status(external_from_proto(&ext));
+                guard.sync_status(&ext);
             }
             guard.next_query = Some(Instant::now() + EXTERNAL_STATUS_POLL_PERIOD);
         }
@@ -1073,7 +1103,15 @@ impl Body for DosoBody {
         };
         let mapped = self.remember_external("RobotExternalControl/Enter", resp);
         if mapped.ok || !mapped.transport_ok {
-            self.external_session = session_id.to_string();
+            if let Ok(mut guard) = self.external.lock() {
+                if guard.session_id.is_empty() {
+                    guard.session_id = session_id.to_string();
+                }
+                if !mapped.transport_ok {
+                    // Force immediate GetStatus reconciliation to clear phantom timeout sessions.
+                    guard.mark_stale();
+                }
+            }
         }
         mapped
     }
@@ -1090,26 +1128,23 @@ impl Body for DosoBody {
     }
 
     fn exit_external(&mut self) -> BodyResult {
-        let token = self.external_token();
-        let resp = {
-            let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
-            guard.close_stream();
-            self.rt.block_on(guard.client.exit(ExternalSession {
-                session_token: token,
-            }))
-        };
-        let clear = matches!(
-            &resp,
-            Ok(ext) if !ext.selected && ext.motor_disable_confirmed
-        );
-        let mapped = self.remember_external("RobotExternalControl/Exit", resp);
-        if clear {
-            self.external_session.clear();
-            if let Ok(mut guard) = self.external.lock() {
-                guard.session_token.clear();
+        let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
+        guard.close_stream();
+        if guard.session_token.is_empty() {
+            if let Ok(ext) = self.rt.block_on(guard.client.get_status()) {
+                guard.sync_status(&ext);
+                if !ext.selected && ext.motor_disable_confirmed {
+                    drop(guard);
+                    return self.remember_external("RobotExternalControl/GetStatus", Ok(ext));
+                }
             }
         }
-        mapped
+        let token = guard.session_token.clone();
+        let resp = self.rt.block_on(guard.client.exit(ExternalSession {
+            session_token: token,
+        }));
+        drop(guard);
+        self.remember_external("RobotExternalControl/Exit", resp)
     }
 
     fn external_heartbeat(&mut self) -> BodyResult {
@@ -1169,6 +1204,9 @@ impl Body for DosoBody {
                             if let Ok(mut st) = status_cell.lock() {
                                 *st = external_from_proto(&ext);
                             }
+                        }
+                        if let Ok(mut st) = status_cell.lock() {
+                            st.fresh = false;
                         }
                     });
                     guard.stream_tx = Some(tx);

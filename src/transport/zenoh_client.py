@@ -811,29 +811,58 @@ class ZenohQuerier:
         self._lib = lib
         self._raw = raw
         self._session = session
+        self._lock = threading.Lock()
+        self._inflight = 0
+        self._closing = False
+
+    def _acquire_raw(self) -> int:
+        with self._lock:
+            if not self._raw or self._closing:
+                return 0
+            self._inflight += 1
+            return self._raw
+
+    def _release_raw(self) -> None:
+        raw_to_destroy = 0
+        with self._lock:
+            self._inflight -= 1
+            if self._closing and self._inflight == 0 and self._raw:
+                raw_to_destroy = self._raw
+                self._raw = 0
+                self._session = None  # type: ignore[assignment]
+        if raw_to_destroy:
+            self._lib.lt_zbus_querier_destroy(ctypes.c_void_p(raw_to_destroy))
 
     @property
     def has_matching_queryables(self) -> bool:
-        if not self._raw:
+        raw = self._acquire_raw()
+        if not raw:
             return False
-        return bool(self._lib.lt_zbus_querier_matching(ctypes.c_void_p(self._raw)))
+        try:
+            return bool(self._lib.lt_zbus_querier_matching(ctypes.c_void_p(raw)))
+        finally:
+            self._release_raw()
 
     def get_bytes(self, payload: bytes = b"") -> bytes | None:
-        if not self._raw:
+        raw = self._acquire_raw()
+        if not raw:
             raise ZenohBusError("zenoh querier is closed")
-        _keep, ptr, length = _bytes_buf(payload)
-        reply = _OwnedBytes()
-        rc = self._lib.lt_zbus_querier_get(
-            ctypes.c_void_p(self._raw),
-            ptr,
-            length,
-            ctypes.byref(reply),
-        )
-        if rc in (LT_ZBUS_ERR_TIMEOUT, LT_ZBUS_ERR_NO_DATA):
-            return None
-        if rc != LT_ZBUS_OK:
-            raise ZenohBusError(f"zenoh querier get failed: {_last_error(self._lib)}")
-        return _consume_owned_bytes(self._lib, reply)
+        try:
+            _keep, ptr, length = _bytes_buf(payload)
+            reply = _OwnedBytes()
+            rc = self._lib.lt_zbus_querier_get(
+                ctypes.c_void_p(raw),
+                ptr,
+                length,
+                ctypes.byref(reply),
+            )
+            if rc in (LT_ZBUS_ERR_TIMEOUT, LT_ZBUS_ERR_NO_DATA):
+                return None
+            if rc != LT_ZBUS_OK:
+                raise ZenohBusError(f"zenoh querier get failed: {_last_error(self._lib)}")
+            return _consume_owned_bytes(self._lib, reply)
+        finally:
+            self._release_raw()
 
     def get_json(self, request: dict[str, Any] | None = None) -> dict[str, Any] | None:
         raw_req = (
@@ -850,11 +879,15 @@ class ZenohQuerier:
         return decoded
 
     def close(self) -> None:
-        raw = self._raw
-        self._raw = 0
-        if raw:
-            self._lib.lt_zbus_querier_destroy(ctypes.c_void_p(raw))
-        self._session = None  # type: ignore[assignment]
+        raw_to_destroy = 0
+        with self._lock:
+            self._closing = True
+            if self._inflight == 0 and self._raw:
+                raw_to_destroy = self._raw
+                self._raw = 0
+                self._session = None  # type: ignore[assignment]
+        if raw_to_destroy:
+            self._lib.lt_zbus_querier_destroy(ctypes.c_void_p(raw_to_destroy))
 
     def __enter__(self) -> ZenohQuerier:
         return self
@@ -1081,19 +1114,32 @@ def shared_session(domain_id: int = 0) -> ZenohSession:
         return _get_shared_session_locked(domain_id)
 
 
-def shared_querier(domain_id: int, key_expr: str, *, timeout_ms: int = 5000) -> ZenohQuerier:
-    """Return a cached process-wide ZenohQuerier scoped to ``(domain_id, key_expr, timeout_ms)``."""
+def _bucket_querier_timeout(timeout_ms: int) -> int:
+    """Quantize long dynamic deadlines (e.g. gRPC remaining ms) to prevent LRU churn."""
     ttl = max(1, int(timeout_ms))
+    if ttl < 500:
+        return ttl
+    if ttl <= 10_000:
+        return ((ttl + 499) // 500) * 500
+    return ((ttl + 4999) // 5000) * 5000
+
+
+def shared_querier(domain_id: int, key_expr: str, *, timeout_ms: int = 5000) -> ZenohQuerier:
+    """Return a cached process-wide ZenohQuerier scoped to ``(domain_id, key_expr, bucketed_timeout)``."""
+    ttl = _bucket_querier_timeout(timeout_ms)
     cache_key = (int(domain_id), str(key_expr), ttl)
     with _SESSIONS_LOCK:
         session = _get_shared_session_locked(cache_key[0])
         querier = _SHARED_QUERIERS.get(cache_key)
-        if querier is not None and querier._raw and querier._session is session:
+        if querier is not None and querier._raw and not querier._closing and querier._session is session:
+            # Refresh LRU order so hot queriers stay resident.
+            _SHARED_QUERIERS[cache_key] = _SHARED_QUERIERS.pop(cache_key)
             return querier
         if len(_SHARED_QUERIERS) >= _MAX_SHARED_QUERIERS:
             oldest_key = next(iter(_SHARED_QUERIERS))
-            oldest = _SHARED_QUERIERS.pop(oldest_key)
-            oldest.close()
+            # Drop only the cache entry; active callers keep a Python reference and
+            # __del__ closes the native querier once no blocking FFI call remains.
+            _SHARED_QUERIERS.pop(oldest_key)
         querier = session.declare_querier(cache_key[1], timeout_ms=ttl)
         _SHARED_QUERIERS[cache_key] = querier
         return querier

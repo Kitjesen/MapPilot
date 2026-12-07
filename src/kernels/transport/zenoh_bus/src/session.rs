@@ -1031,10 +1031,22 @@ impl BusSession {
     {
         let key = scoped_key(self.domain_id, wire_key);
         let handler = Arc::new(handler);
+        let drain = Arc::new((
+            Mutex::new(QueryableDrainState {
+                closed: false,
+                inflight: 0,
+            }),
+            Condvar::new(),
+        ));
+        let drain_cb = Arc::clone(&drain);
         let q = self
             .session
             .declare_queryable(key.as_str())
             .callback(move |query| {
+                let Some(_inflight_guard) = QueryableInflightGuard::enter(&drain_cb) else {
+                    let _ = query.reply_err("queryable closed").wait();
+                    return;
+                };
                 let req_key = query.key_expr().as_str().to_owned();
                 let req_payload = query
                     .payload()
@@ -1053,7 +1065,10 @@ impl BusSession {
             })
             .wait()
             .map_err(|e| format!("declare_queryable({key}) failed: {e}"))?;
-        Ok(BusQueryable { _inner: q })
+        Ok(BusQueryable {
+            inner: Some(q),
+            drain,
+        })
     }
 
     pub fn get(
@@ -1475,8 +1490,63 @@ impl BusSubscriber {
     }
 }
 
+struct QueryableDrainState {
+    closed: bool,
+    inflight: usize,
+}
+
+struct QueryableInflightGuard {
+    drain: Arc<(Mutex<QueryableDrainState>, Condvar)>,
+}
+
+impl QueryableInflightGuard {
+    fn enter(drain: &Arc<(Mutex<QueryableDrainState>, Condvar)>) -> Option<Self> {
+        let (lock, _) = &**drain;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return None;
+        }
+        guard.inflight += 1;
+        drop(guard);
+        Some(Self {
+            drain: Arc::clone(drain),
+        })
+    }
+}
+
+impl Drop for QueryableInflightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.drain;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.inflight = guard.inflight.saturating_sub(1);
+        if guard.inflight == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
 pub struct BusQueryable {
-    _inner: Queryable<()>,
+    inner: Option<Queryable<()>>,
+    drain: Arc<(Mutex<QueryableDrainState>, Condvar)>,
+}
+
+impl Drop for BusQueryable {
+    fn drop(&mut self) {
+        {
+            let (lock, _) = &*self.drain;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+        }
+        if let Some(q) = self.inner.take() {
+            let _ = q.undeclare().wait();
+        }
+        // Wait for any already-dispatched FFI callback to return before Python drops its trampoline.
+        let (lock, cvar) = &*self.drain;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.inflight > 0 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 pub struct BusQuerier {
@@ -1762,5 +1832,38 @@ Max locked memory         67108864             67108864             bytes
             drop(client);
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    // Verifies BusQueryable::drop blocks until an in-flight callback exits.
+    #[test]
+    fn queryable_drop_drains_inflight() {
+        let sess = BusSession::open(198, None).expect("open session");
+        let entered = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let e_cb = Arc::clone(&entered);
+        let f_cb = Arc::clone(&finished);
+        let q = sess
+            .declare_queryable("rt/test/drain_q", move |_k, _p| {
+                e_cb.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(120));
+                f_cb.store(true, Ordering::Release);
+                Ok(b"ok".to_vec())
+            })
+            .expect("declare queryable");
+
+        let s_client = BusSession::open(198, None).expect("open client");
+        let caller = std::thread::spawn(move || s_client.get("rt/test/drain_q", b"hi", 2000));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::Acquire), "callback never started");
+        drop(q);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "BusQueryable::drop returned while callback was still running"
+        );
+        let reply = caller.join().expect("join caller").expect("get ok");
+        assert_eq!(reply.as_deref(), Some(b"ok".as_slice()));
     }
 }

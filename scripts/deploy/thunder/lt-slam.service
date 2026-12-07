@@ -10,6 +10,8 @@ OnFailure=lt-safe-lockout.service
 [Service]
 Type=simple
 Group=lingtu
+# Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
+LimitMEMLOCK=256M
 UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current

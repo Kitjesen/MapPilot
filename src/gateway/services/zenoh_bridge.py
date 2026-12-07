@@ -39,7 +39,7 @@ def _env_enabled(name: str, default: bool = True) -> bool:
 
 
 def _default_domain_id() -> int:
-    for key in ("DOSO_ZENOH_DOMAIN", "LINGTU_DDS_DOMAIN"):
+    for key in ("DOSO_ZENOH_DOMAIN", "LINGTU_DDS_DOMAIN_ID", "LINGTU_DDS_DOMAIN"):
         raw = os.environ.get(key)
         if raw is not None and raw.strip():
             try:

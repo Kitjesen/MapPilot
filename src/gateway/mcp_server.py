@@ -34,7 +34,7 @@ from gateway.navigation.commands import CommandBoundaryError
 from gateway.navigation.status import build_navigation_status
 from gateway.schemas import InstructionRequest, LocationUpsertRequest
 from gateway.services.control_commands import ControlCommandService
-from gateway.services.instructions import instruction_control, submit_instruction
+from gateway.services.instructions import is_safe_instruction_control, submit_instruction
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_control import estop as native_estop
 from gateway.services.robot_tools import camera_snapshot
@@ -588,7 +588,7 @@ class MCPServerModule(Module, layer=6):
                 payload["status"] = "submitted"
             return payload
 
-        if control_only or instruction_control(gateway, instruction):
+        if control_only or is_safe_instruction_control(gateway, instruction):
             result = gateway._run_control_command("instruction", body, _submit)
         else:
             result = command_service.run_motion_guarded_command("instruction", body, _submit)

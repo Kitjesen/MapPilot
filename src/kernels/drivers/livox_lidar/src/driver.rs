@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -174,6 +174,8 @@ pub struct DriverNetworkOptions {
     pub max_command_retries: u8,
     pub allow_same_host_ip: bool,
     pub listen_broadcast_socket: bool,
+    /// Re-enter discovery if no valid point or IMU packets arrive for this duration (zero disables).
+    pub rx_watchdog_timeout: Duration,
 }
 
 impl DriverNetworkOptions {
@@ -196,6 +198,7 @@ impl DriverNetworkOptions {
             max_command_retries: 3,
             allow_same_host_ip: false,
             listen_broadcast_socket: true,
+            rx_watchdog_timeout: Duration::from_secs(4),
         }
     }
 }
@@ -209,6 +212,8 @@ pub struct StreamPipeline {
     imu_limiter: ImuRateLimiter,
     exit_state: Arc<StreamExitState>,
     sink: Arc<dyn StreamSink>,
+    rx_origin: Instant,
+    last_rx_ms: AtomicU64,
 }
 
 impl StreamPipeline {
@@ -226,7 +231,27 @@ impl StreamPipeline {
             imu_limiter: ImuRateLimiter::from_hz(imu_publish_hz),
             exit_state,
             sink,
+            rx_origin: Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
         }
+    }
+
+    fn note_rx_packet(&self) {
+        let ms = self.rx_origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_rx_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    fn reset_rx_watchdog(&self) {
+        self.last_rx_ms.store(0, Ordering::Relaxed);
+    }
+
+    fn rx_silence_duration(&self, configured_at: Instant) -> Duration {
+        let last_ms = self.last_rx_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return configured_at.elapsed();
+        }
+        let now_ms = self.rx_origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
     pub fn accept_handle(&self, handle: u32) -> bool {
@@ -250,6 +275,7 @@ impl StreamPipeline {
         let Some(parsed) = parse_ethernet_packet(dev_type, raw) else {
             return;
         };
+        self.note_rx_packet();
         match parsed {
             ParsedDataPacket::Points { header, points } => {
                 let Some(stamp_ns) =
@@ -337,8 +363,36 @@ struct DiscoveredDevice {
     endpoint: LidarEndpointConfig,
     fw_checked: bool,
     loader_mode: bool,
+    last_loader_probe: Option<Instant>,
     cfg_sent: bool,
+    host_cfg_acked: bool,
+    work_mode_acked: bool,
+    enable_imu_acked: bool,
     configured: bool,
+    configured_at: Option<Instant>,
+}
+
+impl DiscoveredDevice {
+    fn reset_config(&mut self) {
+        self.cfg_sent = false;
+        self.host_cfg_acked = false;
+        self.work_mode_acked = false;
+        self.enable_imu_acked = false;
+        self.configured = false;
+        self.configured_at = None;
+    }
+
+    fn maybe_mark_configured(&mut self, pipeline: &StreamPipeline) {
+        if !self.configured && self.host_cfg_acked && self.work_mode_acked && self.enable_imu_acked {
+            self.configured = true;
+            self.configured_at = Some(Instant::now());
+            pipeline.reset_rx_watchdog();
+            eprintln!(
+                "livox_sdk2_stream lidar handle={} sn={} ip={} type={}",
+                self.handle, self.sn, self.lidar_ip, self.dev_type
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -396,9 +450,9 @@ impl LivoxUdpDriver {
             None
         };
 
-        let cmd_sock = if primary.host_net.cmd_data_port == options.detection_port
-            && options.detection_port != 0
-        {
+        let shared_cmd_sock =
+            primary.host_net.cmd_data_port == options.detection_port && options.detection_port != 0;
+        let cmd_sock = if shared_cmd_sock {
             detection_sock
                 .try_clone()
                 .map_err(|e| format!("clone detection socket: {e}"))?
@@ -587,6 +641,7 @@ impl LivoxUdpDriver {
                             detection_sock,
                             detection_bcast_sock,
                             cmd_sock,
+                            shared_cmd_sock,
                             dev_type_ref,
                             pipe,
                             exit,
@@ -665,6 +720,7 @@ fn run_control_loop(
     detection_sock: UdpSocket,
     detection_bcast_sock: Option<UdpSocket>,
     cmd_sock: UdpSocket,
+    shared_cmd_sock: bool,
     active_dev_type: Arc<AtomicU8>,
     pipeline: Arc<StreamPipeline>,
     exit_state: Arc<StreamExitState>,
@@ -673,7 +729,9 @@ fn run_control_loop(
     if let Some(ref bcast) = detection_bcast_sock {
         let _ = bcast.set_nonblocking(true);
     }
-    let _ = cmd_sock.set_read_timeout(Some(Duration::from_millis(20)));
+    if !shared_cmd_sock {
+        let _ = cmd_sock.set_read_timeout(Some(Duration::from_millis(20)));
+    }
 
     let mut seq: u32 = 1;
     let mut next_seq = || {
@@ -692,6 +750,43 @@ fn run_control_loop(
 
     while !exit_state.quit_requested() {
         let now = Instant::now();
+
+        // Watchdog: recover from LiDAR power-cycle, Ethernet replug, or lost stream.
+        if !options.rx_watchdog_timeout.is_zero() {
+            if let Some(ref dev) = device {
+                if dev.configured {
+                    let since = dev.configured_at.unwrap_or(now);
+                    if pipeline.rx_silence_duration(since) >= options.rx_watchdog_timeout {
+                        eprintln!(
+                            "livox_sdk2_stream rx_watchdog timeout handle={} ip={} resetting discovery",
+                            dev.handle, dev.lidar_ip
+                        );
+                        device = None;
+                        pending.clear();
+                        last_discovery = None;
+                        pipeline.reset_rx_watchdog();
+                    }
+                }
+            }
+        }
+
+        // Re-probe LiDAR if initial discovery caught it in bootloader mode (fw_type == 0).
+        if let Some(ref mut dev) = device {
+            if config.master_sdk
+                && dev.fw_checked
+                && dev.loader_mode
+                && !pending
+                    .values()
+                    .any(|p| matches!(p.kind, PendingKind::QueryFwType))
+                && dev
+                    .last_loader_probe
+                    .is_none_or(|t| now.duration_since(t) >= options.discovery_interval)
+            {
+                dev.fw_checked = false;
+                dev.last_loader_probe = Some(now);
+                send_query_fw_type(dev, &cmd_sock, &mut pending, &mut next_seq);
+            }
+        }
 
         // Broadcast / unicast 0x0000 discovery until a device is configured.
         let need_discovery = device.as_ref().is_none_or(|d| !d.configured);
@@ -714,7 +809,9 @@ fn run_control_loop(
         }
 
         // Drain detection sockets (non-blocking).
+        let mut received_any = false;
         while let Ok((n, src)) = detection_sock.recv_from(&mut buf) {
+            received_any = true;
             handle_rx_cmd(
                 &buf[..n],
                 src,
@@ -731,6 +828,7 @@ fn run_control_loop(
         }
         if let Some(ref bcast) = detection_bcast_sock {
             while let Ok((n, src)) = bcast.recv_from(&mut buf) {
+                received_any = true;
                 handle_rx_cmd(
                     &buf[..n],
                     src,
@@ -747,8 +845,13 @@ fn run_control_loop(
             }
         }
 
-        // Wait up to 20ms on command socket for ACKs.
-        if let Ok((n, src)) = cmd_sock.recv_from(&mut buf) {
+        // When cmd_sock is a dup() of detection_sock, set_nonblocking(true) applies to
+        // both fds; sleep briefly instead of spinning a core at 100%.
+        if shared_cmd_sock {
+            if !received_any {
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else if let Ok((n, src)) = cmd_sock.recv_from(&mut buf) {
             handle_rx_cmd(
                 &buf[..n],
                 src,
@@ -813,6 +916,13 @@ fn run_control_loop(
                     );
                 }
                 PendingKind::Control(label) => {
+                    if matches!(label, "work_mode" | "enable_imu") {
+                        if let Some(ref mut dev) = device {
+                            if dev.handle == cmd.handle && !dev.configured {
+                                dev.reset_config();
+                            }
+                        }
+                    }
                     eprintln!(
                         "livox_sdk2_stream {label} status=-4 handle={} ret=255",
                         cmd.handle
@@ -892,18 +1002,22 @@ fn handle_rx_cmd<F: FnMut() -> u32>(
             endpoint,
             fw_checked: false,
             loader_mode: false,
+            last_loader_probe: None,
             cfg_sent: false,
+            host_cfg_acked: false,
+            work_mode_acked: false,
+            enable_imu_acked: false,
             configured: false,
+            configured_at: None,
         };
         if config.master_sdk {
             send_query_fw_type(&dev, cmd_sock, pending, next_seq);
         } else {
             dev.fw_checked = true;
-            dev.configured = true;
-            eprintln!(
-                "livox_sdk2_stream lidar handle={} sn={} ip={} type={}",
-                dev.handle, dev.sn, dev.lidar_ip, dev.dev_type
-            );
+            dev.host_cfg_acked = true;
+            dev.work_mode_acked = true;
+            dev.enable_imu_acked = true;
+            dev.maybe_mark_configured(pipeline);
         }
         *device = Some(dev);
         return;
@@ -939,7 +1053,9 @@ fn handle_rx_cmd<F: FnMut() -> u32>(
                 if dev.handle == handle {
                     dev.fw_checked = true;
                     dev.loader_mode = fw_type == 0;
-                    if !dev.loader_mode && !dev.cfg_sent {
+                    if dev.loader_mode {
+                        dev.last_loader_probe = Some(Instant::now());
+                    } else if !dev.cfg_sent {
                         send_host_cfg_update(dev, bound_ports, cmd_sock, pending, next_seq);
                     }
                 }
@@ -951,19 +1067,15 @@ fn handle_rx_cmd<F: FnMut() -> u32>(
             };
             if ack.ret_code == 0 && ack.error_key == 0 {
                 if let Some(ref mut dev) = device {
-                    if dev.handle == handle && !dev.configured {
-                        dev.configured = true;
-                        eprintln!(
-                            "livox_sdk2_stream lidar handle={} sn={} ip={} type={}",
-                            dev.handle, dev.sn, dev.lidar_ip, dev.dev_type
-                        );
+                    if dev.handle == handle && !dev.host_cfg_acked {
+                        dev.host_cfg_acked = true;
                         send_post_connect_controls(dev, config, cmd_sock, pending, next_seq);
                     }
                 }
             } else {
                 if let Some(ref mut dev) = device {
                     if dev.handle == handle {
-                        dev.cfg_sent = false;
+                        dev.reset_config();
                     }
                 }
                 eprintln!(
@@ -976,6 +1088,20 @@ fn handle_rx_cmd<F: FnMut() -> u32>(
             let ret_code = AsyncControlAck::decode(&frame.data)
                 .map(|a| a.ret_code)
                 .unwrap_or(255);
+            if let Some(ref mut dev) = device {
+                if dev.handle == handle {
+                    if ret_code == 0 {
+                        if label == "work_mode" {
+                            dev.work_mode_acked = true;
+                        } else if label == "enable_imu" {
+                            dev.enable_imu_acked = true;
+                        }
+                        dev.maybe_mark_configured(pipeline);
+                    } else if matches!(label, "work_mode" | "enable_imu") && !dev.configured {
+                        dev.reset_config();
+                    }
+                }
+            }
             eprintln!("livox_sdk2_stream {label} status=0 handle={handle} ret={ret_code}");
         }
     }
@@ -1488,6 +1614,7 @@ mod tests {
             max_command_retries: 2,
             allow_same_host_ip: true,
             listen_broadcast_socket: false,
+            rx_watchdog_timeout: Duration::from_secs(4),
         };
 
         let out_buf = SharedBuf::default();
@@ -1626,5 +1753,149 @@ mod tests {
         assert!(decision.timestamp_fault);
         assert!(!decision.flush_final_batch);
         assert_eq!(decision.return_code, 1);
+    }
+
+    // Verifies RX silence triggers watchdog re-discovery and recovers LiDAR streaming.
+    #[test]
+    fn watchdog_recovers_after_rx_silence() {
+        let sim_detect_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sim_cmd_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sim_detect_sock
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        sim_cmd_sock
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let sim_detect_port = sim_detect_sock.local_addr().unwrap().port();
+        let sim_cmd_port = sim_cmd_sock.local_addr().unwrap().port();
+        let sim_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&sim_stop);
+        let cfg_count = Arc::new(AtomicU32::new(0));
+        let cfg_count_sim = Arc::clone(&cfg_count);
+
+        let sim_thread = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Ok((n, src)) = sim_detect_sock.recv_from(&mut buf) {
+                    if let Some(frame) = decode_cmd_frame(&buf[..n]) {
+                        if frame.cmd_id == CMD_ID_LIDAR_SEARCH && frame.cmd_type == CMD_TYPE_CMD {
+                            let ack = DetectionAck {
+                                ret_code: 0,
+                                dev_type: DEV_TYPE_MID360,
+                                sn: *b"47MDN0011223344\0",
+                                lidar_ip: Ipv4Addr::LOCALHOST,
+                                cmd_port: sim_cmd_port,
+                            };
+                            let resp = encode_cmd_frame(&CmdFrame {
+                                version: SDK_VERSION,
+                                seq_num: frame.seq_num,
+                                cmd_id: CMD_ID_LIDAR_SEARCH,
+                                cmd_type: CMD_TYPE_ACK,
+                                sender_type: SENDER_LIDAR,
+                                data: ack.encode().to_vec(),
+                            });
+                            let _ = sim_detect_sock.send_to(&resp, src);
+                        }
+                    }
+                }
+                if let Ok((n, src)) = sim_cmd_sock.recv_from(&mut buf) {
+                    if let Some(frame) = decode_cmd_frame(&buf[..n]) {
+                        if frame.cmd_id == CMD_ID_GET_INTERNAL_INFO && frame.cmd_type == CMD_TYPE_CMD
+                        {
+                            let diag = DiagInternalInfoAck {
+                                ret_code: 0,
+                                param_num: 1,
+                                params: vec![(KEY_FW_TYPE, vec![1u8])],
+                            };
+                            let resp = encode_cmd_frame(&CmdFrame {
+                                version: SDK_VERSION,
+                                seq_num: frame.seq_num,
+                                cmd_id: CMD_ID_GET_INTERNAL_INFO,
+                                cmd_type: CMD_TYPE_ACK,
+                                sender_type: SENDER_LIDAR,
+                                data: diag.encode(),
+                            });
+                            let _ = sim_cmd_sock.send_to(&resp, src);
+                        } else if frame.cmd_id == CMD_ID_WORK_MODE_CONTROL
+                            && frame.cmd_type == CMD_TYPE_CMD
+                        {
+                            let tlvs = decode_param_set(&frame.data).unwrap_or_default();
+                            if tlvs.iter().any(|(k, _)| *k == KEY_WORK_MODE) {
+                                cfg_count_sim.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let ack = AsyncControlAck {
+                                ret_code: 0,
+                                error_key: 0,
+                            };
+                            let resp = encode_cmd_frame(&CmdFrame {
+                                version: SDK_VERSION,
+                                seq_num: frame.seq_num,
+                                cmd_id: CMD_ID_WORK_MODE_CONTROL,
+                                cmd_type: CMD_TYPE_ACK,
+                                sender_type: SENDER_LIDAR,
+                                data: ack.encode().to_vec(),
+                            });
+                            let _ = sim_cmd_sock.send_to(&resp, src);
+                        }
+                    }
+                }
+            }
+        });
+
+        let cfg = LivoxConfig {
+            master_sdk: true,
+            type_configs: vec![LidarEndpointConfig {
+                device_type: DEV_TYPE_MID360,
+                lidar_net: LidarNetInfo {
+                    lidar_ip: None,
+                    cmd_data_port: sim_cmd_port,
+                    push_msg_port: 56200,
+                    point_data_port: 56300,
+                    imu_data_port: 56400,
+                    log_data_port: 56500,
+                },
+                host_net: HostNetInfo {
+                    host_ip: Some(Ipv4Addr::LOCALHOST),
+                    multicast_ip: None,
+                    cmd_data_port: 0,
+                    push_msg_port: 0,
+                    point_data_port: 0,
+                    imu_data_port: 0,
+                    log_data_port: 0,
+                },
+            }],
+            custom_configs: Vec::new(),
+            param_configs: Vec::new(),
+        };
+        let opts = DriverNetworkOptions {
+            detection_port: 0,
+            discovery_targets: vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                sim_detect_port,
+            ))],
+            discovery_interval: Duration::from_millis(30),
+            command_timeout: Duration::from_millis(100),
+            max_command_retries: 2,
+            allow_same_host_ip: true,
+            listen_broadcast_socket: false,
+            rx_watchdog_timeout: Duration::from_millis(120),
+        };
+        let exit_state = Arc::new(StreamExitState::new());
+        let sink: Arc<dyn StreamSink> = Arc::new(Ltu1WriterSink::new(SharedBuf::default()));
+        let pipeline = Arc::new(StreamPipeline::new(0.0, 0.0, Arc::clone(&exit_state), sink));
+        let driver =
+            LivoxUdpDriver::start(cfg, opts, pipeline, exit_state).expect("start driver");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && cfg_count.load(Ordering::SeqCst) < 2 {
+            thread::sleep(Duration::from_millis(15));
+        }
+        driver.stop();
+        sim_stop.store(true, Ordering::Relaxed);
+        sim_thread.join().unwrap();
+        assert!(
+            cfg_count.load(Ordering::SeqCst) >= 2,
+            "expected watchdog to re-discover and re-configure after RX silence"
+        );
     }
 }

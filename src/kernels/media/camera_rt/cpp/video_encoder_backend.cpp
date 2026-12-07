@@ -524,6 +524,12 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
       return false;
     }
 
+    free_out_indices_.clear();
+    free_out_indices_.reserve(out_bufs_.size());
+    for (std::uint32_t i = 0; i < out_bufs_.size(); ++i) {
+      free_out_indices_.push_back(i);
+    }
+
     for (std::uint32_t i = 0; i < cap_bufs_.size(); ++i) {
       if (!qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, i, 0, 0)) {
         close();
@@ -568,12 +574,14 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     }
     out_bufs_.clear();
     cap_bufs_.clear();
+    free_out_indices_.clear();
     if (fd_ >= 0) {
       ::close(fd_);
       fd_ = -1;
     }
     width_ = 0;
     height_ = 0;
+    out_stride_ = 0;
   }
 
   bool set_bitrate_kbps(unsigned bitrate_kbps) override {
@@ -599,8 +607,9 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     }
 
     std::uint32_t out_idx = 0;
-    if (next_out_idx_ < out_bufs_.size()) {
-      out_idx = next_out_idx_++;
+    if (!free_out_indices_.empty()) {
+      out_idx = free_out_indices_.back();
+      free_out_indices_.pop_back();
     } else {
       v4l2_buffer dq{};
       v4l2_plane planes[1]{};
@@ -619,6 +628,7 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     auto* dst = static_cast<std::uint8_t*>(out_bufs_[out_idx].addr);
     const std::size_t used_bytes = static_cast<std::size_t>(out_stride_) * (height + uv_h);
     if (used_bytes > out_bufs_[out_idx].length) {
+      free_out_indices_.push_back(out_idx);
       return false;
     }
     if (out_stride_ == width) {
@@ -632,6 +642,7 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
       }
     }
     if (!qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, out_idx, used_bytes, pts_us)) {
+      free_out_indices_.push_back(out_idx);
       return false;
     }
 
@@ -644,7 +655,8 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
     if (!dqbuf_with_poll(cap_dq)) {
       return false;
     }
-    const std::size_t bytes_used = cap_planes[0].bytesused;
+    const std::size_t bytes_used =
+        std::min<std::size_t>(cap_planes[0].bytesused, cap_bufs_[cap_dq.index].length);
     const auto* src = static_cast<const std::uint8_t*>(cap_bufs_[cap_dq.index].addr);
     out.annexb.assign(src, src + bytes_used);
     out.is_keyframe = ((cap_dq.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) ||
@@ -747,6 +759,11 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
   }
 
   bool dqbuf_with_poll(v4l2_buffer& buf) const {
+    const short want =
+        (buf.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
+         buf.type == V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            ? POLLIN
+            : POLLOUT;
     for (int attempt = 0; attempt < 20; ++attempt) {
       if (xioctl(VIDIOC_DQBUF, &buf) == 0) {
         return true;
@@ -754,8 +771,18 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
       if (errno != EAGAIN) {
         return false;
       }
-      pollfd pfd{fd_, POLLIN | POLLOUT, 0};
-      if (::poll(&pfd, 1, 50) <= 0) {
+      pollfd pfd{fd_, want, 0};
+      const int prc = ::poll(&pfd, 1, 50);
+      if (prc < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (prc == 0) {
+        return false;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         return false;
       }
     }
@@ -767,7 +794,7 @@ class V4l2M2mH264Backend final : public VideoEncoderBackend {
   std::uint32_t width_{0};
   std::uint32_t height_{0};
   std::uint32_t out_stride_{0};
-  std::uint32_t next_out_idx_{0};
+  std::vector<std::uint32_t> free_out_indices_;
   std::vector<MmapBuf> out_bufs_;
   std::vector<MmapBuf> cap_bufs_;
 };

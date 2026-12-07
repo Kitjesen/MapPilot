@@ -73,6 +73,7 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
     let mut encoded_keyframes: u64 = 0;
     let mut encoded_bytes: u64 = 0;
     let mut dropped_stale: u64 = 0;
+    let mut encode_failures: u32 = 0;
 
     let interval = Duration::from_nanos(1_000_000_000u64 / opt.fps as u64);
     // Poll at 85% of target period so capture-to-encoder jitter does not miss a shutter edge.
@@ -189,9 +190,22 @@ fn run(opt: EncCliConfig) -> Result<(), String> {
         if !enc.encode_nv12(nv12_slice, enc_w, enc_h, pts_us, pending_idr, &mut au)
             || au.annexb.is_empty()
         {
+            encode_failures = encode_failures.saturating_add(1);
+            if encode_failures >= 5 {
+                eprintln!(
+                    "lingtu_video_enc: reopening encoder after {} consecutive failures",
+                    encode_failures
+                );
+                if let Some(mut old) = backend.take() {
+                    old.close();
+                }
+                encode_failures = 0;
+                pending_idr = true;
+            }
             next_tick = read_start + poll_pacing;
             continue;
         }
+        encode_failures = 0;
         if au.is_keyframe {
             pending_idr = false;
             encoded_keyframes += 1;
