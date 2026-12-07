@@ -75,7 +75,15 @@ impl RouteFileLock {
 
 pub fn atomic_publish_file(temporary: &Path, target: &Path) -> Result<(), String> {
     match fs::rename(temporary, target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(dir) = target.parent() {
+                if let Ok(d) = File::open(dir) {
+                    let _ = d.sync_all();
+                }
+            }
+            Ok(())
+        }
         Err(err) => {
             let _ = fs::remove_file(temporary);
             Err(format!("route_publish_failed:{err}"))
@@ -635,7 +643,7 @@ impl Store {
                 };
             }
         };
-        if file.write_all(&bytes).is_err() || file.flush().is_err() {
+        if file.write_all(&bytes).is_err() || file.flush().is_err() || file.sync_data().is_err() {
             drop(file);
             let _ = fs::remove_file(&temporary);
             return StoreResult {
@@ -760,6 +768,60 @@ impl Store {
         }
     }
 
+    pub fn write_run_status(&self, status: &RunStatus) -> StoreResult {
+        let target = self.data_dir.join("run_status.json");
+        if let Some(directory) = target.parent() {
+            if let Err(err) = fs::create_dir_all(directory) {
+                return StoreResult {
+                    ok: false,
+                    reason: format!("status_directory_create_failed:{err}"),
+                };
+            }
+        }
+        let temporary = temporary_path(&target);
+        let payload = run_status_to_json(status);
+        let mut file = match File::create(&temporary) {
+            Ok(f) => f,
+            Err(_) => {
+                return StoreResult {
+                    ok: false,
+                    reason: "status_temporary_open_failed".to_string(),
+                };
+            }
+        };
+        if file.write_all(&payload).is_err() || file.flush().is_err() || file.sync_data().is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return StoreResult {
+                ok: false,
+                reason: "status_temporary_write_failed".to_string(),
+            };
+        }
+        drop(file);
+        if let Err(err) = atomic_publish_file(&temporary, &target) {
+            return StoreResult {
+                ok: false,
+                reason: err,
+            };
+        }
+        StoreResult {
+            ok: true,
+            reason: "status_saved".to_string(),
+        }
+    }
+
+    pub fn quarantine_corrupt_checkpoint(&self) -> bool {
+        let path = self.task_event_checkpoint_path();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut quarantined = path.as_os_str().to_os_string();
+        quarantined.push(format!(".corrupt.{nanos}"));
+        fs::rename(&path, PathBuf::from(quarantined)).is_ok()
+    }
+
     pub fn put_task_event_checkpoint(&self, event: &TaskEvent) -> StoreResult {
         let validation = validate_task_event(event);
         if !validation.ok {
@@ -844,7 +906,7 @@ impl Store {
                 };
             }
         };
-        if file.write_all(&payload).is_err() || file.flush().is_err() {
+        if file.write_all(&payload).is_err() || file.flush().is_err() || file.sync_data().is_err() {
             drop(file);
             let _ = fs::remove_file(&temporary);
             return StoreResult {

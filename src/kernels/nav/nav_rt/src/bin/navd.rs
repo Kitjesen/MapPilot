@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_inspection_core_rs::{
-    ArrivalSample, Executor as InspectionExecutor, RunState as InspectionRunState,
-    Store as InspectionStore,
+    ArrivalSample, CheckpointLoadState, Executor as InspectionExecutor,
+    RunState as InspectionRunState, Store as InspectionStore,
 };
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
@@ -25,7 +25,7 @@ use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
 use lingtu_nav_core::nav_fsm::{
     GoalReplanIdentity, MapIdentity as FsmMapIdentity, NavDecision, NavFsm, NavGoal as FsmGoal,
-    LT_NAV_ACTION_FAIL, LT_NAV_ACTION_IGNORE, LT_NAV_ACTION_START_RECOVERY,
+    LT_NAV_ACTION_CANCEL, LT_NAV_ACTION_FAIL, LT_NAV_ACTION_IGNORE, LT_NAV_ACTION_START_RECOVERY,
     LT_NAV_ACTION_START_REPLAN, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, LT_TRIGGER_RECOVERY_DONE,
     LT_TRIGGER_UNLOCATED_BLOCKED,
 };
@@ -398,6 +398,7 @@ struct PendingPosture {
     started_at: Instant,
     last_pub_at: Instant,
     zero_barrier_until: Option<Instant>,
+    stop_entered_driver_count: u64,
 }
 
 #[derive(Default)]
@@ -549,6 +550,37 @@ impl NavdRuntime {
             .unwrap_or_else(|_| NavFsm::new(Default::default()).unwrap());
         let recovery = RotateRecovery::new(cfg.recovery_config());
         let inspection_store = cfg.inspection_dir.clone().map(InspectionStore::new);
+        let mut inspection_exec = InspectionExecutor::new();
+        if let Some(ref store) = inspection_store {
+            let loaded = store.load_task_event_checkpoint();
+            match loaded.state {
+                CheckpointLoadState::Loaded => {
+                    if let Some(cp) = loaded.event {
+                        let restored = store
+                            .get(&cp.status.map_id, &cp.status.route_id)
+                            .map(|route| inspection_exec.restore(route, &cp, now_seconds()));
+                        if !restored.as_ref().is_some_and(|r| r.ok) {
+                            let _ = inspection_exec
+                                .set_next_task_event_sequence(cp.sequence.saturating_add(1));
+                            eprintln!(
+                                "lingtu_navd: inspection checkpoint seq={} not restored ({}); advancing sequence",
+                                cp.sequence,
+                                restored.map(|r| r.reason).unwrap_or_else(|| "route_missing".to_owned())
+                            );
+                        }
+                        let _ = store.write_run_status(inspection_exec.status());
+                    }
+                }
+                CheckpointLoadState::Corrupt => {
+                    eprintln!(
+                        "lingtu_navd: quarantining corrupt inspection checkpoint ({})",
+                        loaded.reason
+                    );
+                    let _ = store.quarantine_corrupt_checkpoint();
+                }
+                CheckpointLoadState::NotFound | CheckpointLoadState::IoError => {}
+            }
+        }
         let control_mode = cfg.control_mode;
         let map_path = cfg.map_path.clone();
         let map_id = cfg.map_id.clone();
@@ -622,7 +654,7 @@ impl NavdRuntime {
             active_segment: None,
             exec_grid: None,
             inspection_store,
-            inspection_exec: InspectionExecutor::new(),
+            inspection_exec,
             inspection_goal_dispatched: false,
             goal_epoch_seq: 0,
             plan_job_seq: 0,
@@ -752,6 +784,10 @@ impl NavdRuntime {
                 if !goal_xyz.iter().all(|v| v.is_finite()) {
                     (false, "non_finite_goal".to_owned())
                 } else {
+                    let prev_speed = self.task_speed_limit;
+                    let prev_map_path = self.map_path.clone();
+                    let prev_map_id = self.map_id.clone();
+                    let prev_map_epoch = self.map_content_epoch;
                     if req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0 {
                         self.task_speed_limit = Some(req.max_speed_mps);
                     }
@@ -792,7 +828,13 @@ impl NavdRuntime {
                         seg_status_pub,
                     ) {
                         Ok(()) => (true, "accepted".to_owned()),
-                        Err(e) => (false, e),
+                        Err(e) => {
+                            self.task_speed_limit = prev_speed;
+                            self.map_path = prev_map_path;
+                            self.map_id = prev_map_id;
+                            self.map_content_epoch = prev_map_epoch;
+                            (false, e)
+                        }
                     }
                 }
             }
@@ -1116,6 +1158,7 @@ impl NavdRuntime {
                         started_at: now,
                         last_pub_at: now,
                         zero_barrier_until: None,
+                        stop_entered_driver_count: self.stop_evidence.driver_sample_count,
                     };
                     self.publish_posture_req(&pending, 0, posture_req_pub);
                     self.pending_posture = Some(pending);
@@ -1416,6 +1459,7 @@ impl NavdRuntime {
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
         insp_event_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskEvent>,
         insp_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionStatus>,
+        insp_evid_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionEvidenceRequest>,
     ) {
         let active = self.inspection_exec.active();
         if active {
@@ -1430,6 +1474,25 @@ impl NavdRuntime {
                     angular_speed_radps: self.measured_twist.wz.abs(),
                 };
                 self.inspection_exec.on_arrival_sample(sample, now_s);
+            }
+
+            if let Some(act) = self.inspection_exec.pending_action() {
+                let st = self.inspection_exec.status().clone();
+                let req = msg::InspectionEvidenceRequest {
+                    header: now_header("map"),
+                    request_id: String::from_utf8_lossy(&act.request_id).into_owned(),
+                    task_id: String::from_utf8_lossy(&act.task_id).into_owned(),
+                    route_id: String::from_utf8_lossy(&act.route_id).into_owned(),
+                    route_revision: act.route_revision,
+                    map_id: String::from_utf8_lossy(&st.map_id).into_owned(),
+                    map_content_epoch: st.map_content_epoch,
+                    point_index: act.point_index as u32,
+                    action: String::from_utf8_lossy(&act.action).into_owned(),
+                    deadline_s: st.deadline_s,
+                };
+                if insp_evid_req_pub.publish(&req).is_ok() {
+                    self.inspection_exec.on_action_started(&act.request_id, now_s);
+                }
             }
 
             let mono_s = self.start_instant.elapsed().as_secs_f64();
@@ -1478,6 +1541,15 @@ impl NavdRuntime {
         let events = self.inspection_exec.take_task_events();
         let had_events = !events.is_empty();
         for ev in events {
+            if let Some(ref store) = self.inspection_store {
+                let res = store.put_task_event_checkpoint(&ev);
+                if !res.ok {
+                    eprintln!(
+                        "lingtu_navd: failed to persist inspection checkpoint seq={}: {}",
+                        ev.sequence, res.reason
+                    );
+                }
+            }
             let _ = insp_event_pub.publish(&msg::InspectionTaskEvent {
                 header: now_header("map"),
                 boot_id: self.boot_id.clone(),
@@ -1502,6 +1574,11 @@ impl NavdRuntime {
             });
         }
 
+        if had_events {
+            if let Some(ref store) = self.inspection_store {
+                let _ = store.write_run_status(self.inspection_exec.status());
+            }
+        }
         if active || had_events {
             let st = self.inspection_exec.status();
             let _ = insp_status_pub.publish(&msg::InspectionStatus {
@@ -2820,6 +2897,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::INSPECTION_STATUS.wire_key,
         topics::INSPECTION_STATUS.qos,
     )?;
+    let insp_evid_req_pub = session.declare_typed_publisher::<msg::InspectionEvidenceRequest>(
+        topics::INSPECTION_EVIDENCE_REQUEST.wire_key,
+        topics::INSPECTION_EVIDENCE_REQUEST.qos,
+    )?;
 
     let mut rt = NavdRuntime::new(cfg);
 
@@ -3358,6 +3439,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             &seg_status_pub,
             &insp_event_pub,
             &insp_status_pub,
+            &insp_evid_req_pub,
         );
 
         // 4. Compute safe final velocity command & publish `/nav/cmd_vel`.

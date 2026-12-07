@@ -77,8 +77,23 @@ impl NavdRuntime {
                     .map(|g| self.fsm_goal_for(g))
                 {
                     let tick_dec = self.nav_fsm.tick_planning(&fsm_goal, mono_s);
-                    if tick_dec.action == LT_NAV_ACTION_START_REPLAN {
-                        self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                    match tick_dec.action {
+                        LT_NAV_ACTION_START_REPLAN => {
+                            self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                        }
+                        LT_NAV_ACTION_CANCEL => {
+                            let reason = if tick_dec.reason.is_empty() {
+                                "fsm_cancelled"
+                            } else {
+                                &tick_dec.reason
+                            };
+                            self.cancel_active_goal(reason, goal_pub);
+                        }
+                        LT_NAV_ACTION_FAIL => {
+                            self.counters.plans_failed += 1;
+                            self.fail_active_goal(&tick_dec.reason, goal_pub);
+                        }
+                        _ => {}
                     }
                 }
 

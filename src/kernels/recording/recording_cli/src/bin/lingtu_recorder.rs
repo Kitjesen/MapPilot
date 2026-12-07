@@ -1325,6 +1325,31 @@ fn cmd_start(args: &[String], self_exe: &Path) -> Result<ExitCode, (String, Stri
     ))
 }
 
+#[cfg(unix)]
+fn pid_is_lingtu_recorder(pid: i64, manifest_boot_id: &str) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if !manifest_boot_id.is_empty() {
+        let cur = lingtu_recording_core_rs::recording_catalog::host_boot_id();
+        if !cur.is_empty() && cur != manifest_boot_id {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let cmdline = String::from_utf8_lossy(&raw);
+        cmdline.contains("lingtu_recorder")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn cmd_stop_session(session_dir: &Path, timeout_ms: u64, print_manifest: bool) -> Result<ExitCode, String> {
     let mut snap = read_recording_manifest(session_dir).map_err(|e| e.message().to_owned())?;
     if snap.state == "completed" {
@@ -1346,7 +1371,7 @@ fn cmd_stop_session(session_dir: &Path, timeout_ms: u64, print_manifest: bool) -
 
     let _ = fs::write(session_dir.join(MANAGER_STOP_SENTINEL), b"stop\n");
     #[cfg(unix)]
-    if snap.manager_process_id > 0 {
+    if snap.manager_process_id > 0 && pid_is_lingtu_recorder(snap.manager_process_id, &snap.manager_boot_id) {
         unsafe {
             let _ = libc::kill(snap.manager_process_id as libc::pid_t, libc::SIGTERM);
         }

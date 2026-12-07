@@ -855,7 +855,7 @@ async def execute_conversation_turn(
                 refusal = owner._completion_refusal(run) if kind == "task_complete" else None
                 if kind == "task_complete" and refusal:
                     kind, failure, result_text = "failed", refusal, f"任务未完成：{refusal}"
-                if run.persistent_task and not failure and kind != "failed":
+                if run.persistent_task and ((not failure and kind != "failed") or blocked is not None):
                     run.state = "running"
                     run.summary = result_text
                     run.failure_reason = ""

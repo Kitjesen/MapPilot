@@ -277,6 +277,7 @@ struct PendingGoal {
 
 struct PendingSegment {
     target: LtExplorePose2D,
+    target_z: f64,
     map: ExploreMapIdentity,
     binding: SegmentBinding,
     phase: SegmentPhase,
@@ -373,8 +374,11 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut directed = DirectedIntentStore::default();
 
     let mut map_odom: Option<Rigid2D> = None;
+    let mut map_odom_z = 0.0_f64;
     let mut map_odom_recv_s = -1.0_f64;
     let mut robot: Option<(LtExplorePose2D, f64)> = None;
+    let mut robot_z = 0.0_f64;
+    let mut last_rejected_goal: Option<(LtExplorePose2D, u32)> = None;
     let mut snapshot: Option<ExplorationSnapshot> = None;
     let mut snapshot_recv_s = -1.0_f64;
     let mut pending: Option<PendingGoal> = None;
@@ -421,14 +425,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
             reset_epoch: seg.binding.reset_epoch,
             minimum_generation: seg.binding.minimum_generation,
             target: msg::Pose {
-                position: msg::Point { x: seg.target.x, y: seg.target.y, z: 0.0 },
+                position: msg::Point { x: seg.target.x, y: seg.target.y, z: seg.target_z },
                 orientation: msg::Quaternion { x: 0.0, y: 0.0, z: half_yaw.sin(), w: half_yaw.cos() },
             },
             reason: reason.to_owned(),
         });
     };
 
-    let send_nav_cmd = |w: &GoalCommandWrite| -> bool {
+    let send_nav_cmd = |w: &GoalCommandWrite, goal_z: f64| -> bool {
         let mut req = msg::NavigationCommandRequest {
             header: make_header(now_unix_s(), "map"),
             client_id: nav_client_id.clone(),
@@ -441,6 +445,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
         if w.kind == enums::NavigationCommandKind::GOAL {
             req.goal.position.x = w.target.x;
             req.goal.position.y = w.target.y;
+            req.goal.position.z = if goal_z.is_finite() { goal_z } else { 0.0 };
             let half = w.target.yaw * 0.5;
             req.goal.orientation.z = half.sin();
             req.goal.orientation.w = half.cos();
@@ -474,6 +479,15 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 counters.tf_messages += 1;
                 if let Some(t) = extract_map_odom_tf(&tf) {
                     map_odom = Some(t);
+                    if let Some(tr) = tf
+                        .transforms
+                        .iter()
+                        .find(|tr| tr.header.frame_id == "map" && tr.child_frame_id == "odom")
+                    {
+                        if tr.transform.translation.z.is_finite() {
+                            map_odom_z = tr.transform.translation.z;
+                        }
+                    }
                     map_odom_recv_s = mono_s;
                 }
             }
@@ -481,7 +495,13 @@ fn run(mut cfg: Config) -> Result<(), String> {
         while let Ok(Some((odom, _))) = odom_sub.take() {
             counters.odometry_messages += 1;
             match map_pose_from_odometry(&odom, mono_s, map_odom, map_odom_recv_s, mono_s, &cfg.input_gate) {
-                Ok(p) => robot = Some(p),
+                Ok(p) => {
+                    robot = Some(p);
+                    let oz = odom.pose.pose.position.z;
+                    if oz.is_finite() {
+                        robot_z = if odom.header.frame_id == "map" { oz } else { map_odom_z + oz };
+                    }
+                }
                 Err(r) => {
                     counters.odometry_rejected += 1;
                     last_reason = r.into();
@@ -1038,6 +1058,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
 
         // 5. Segment retries & timeouts.
+        let mut clear_deadlocked_seg = false;
         if let Some(ref mut seg) = pending_seg {
             let phase_limit = if seg.phase == SegmentPhase::Executing {
                 cfg.goal_timeout_s
@@ -1063,10 +1084,13 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     counters.segment_requests += 1;
                     last_seg_attempt_s = cmd_s;
                     last_reason = reason.into();
-                } else if !seg.deadline_reported {
-                    seg.deadline_reported = true;
-                    last_reason = "exploration_segment_cancel_motion_stop_unconfirmed".into();
-                    let _ = lifecycle.record_stop_failure(&mut outbox, now_s, &last_reason);
+                } else {
+                    if !seg.deadline_reported {
+                        seg.deadline_reported = true;
+                        last_reason = "exploration_segment_cancel_motion_stop_unconfirmed".into();
+                        let _ = lifecycle.record_stop_failure(&mut outbox, now_s, &last_reason);
+                    }
+                    clear_deadlocked_seg = true;
                 }
             } else if (seg.phase == SegmentPhase::AwaitingExecuteAck || seg.phase == SegmentPhase::CancelRequested)
                 && !seg.deadline_reported
@@ -1082,6 +1106,9 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 counters.segment_requests += 1;
                 last_seg_attempt_s = cmd_s;
             }
+        }
+        if clear_deadlocked_seg {
+            pending_seg = None;
         }
 
         // 6. Goal lane dispatch, cancel, and ACK handling (Route::Map).
@@ -1143,7 +1170,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             }
         }
         for ack in &cmd_acks {
-            let mut rejected_goal: Option<QueuedGoal> = None;
+            let mut rejected_goal: Option<(QueuedGoal, String)> = None;
             if let Some(ref mut p) = pending {
                 if ack.task_id == p.task_id {
                     if ack.kind == enums::NavigationCommandKind::GOAL && ack.request_id == p.request_id {
@@ -1153,13 +1180,17 @@ fn run(mut cfg: Config) -> Result<(), String> {
                                 p.accepted_s = mono_s;
                                 counters.goals_accepted += 1;
                             }
+                            last_rejected_goal = None;
                             if cancel_reason.is_none() {
                                 last_reason = "exploration_goal_accepted".into();
                             }
                         } else {
                             counters.goals_rejected += 1;
                             last_reason = format!("exploration_goal_rejected:{}", ack.reason);
-                            rejected_goal = Some(QueuedGoal { target: p.target, map: p.map.clone() });
+                            rejected_goal = Some((
+                                QueuedGoal { target: p.target, map: p.map.clone() },
+                                ack.reason.clone(),
+                            ));
                         }
                     } else if ack.kind == enums::NavigationCommandKind::TASK_CANCEL
                         && !p.cancel_request_id.is_empty()
@@ -1179,7 +1210,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                 }
             }
-            if let Some(rej) = rejected_goal {
+            if let Some((rej, rej_reason)) = rejected_goal {
                 goal_lane.finish_goal();
                 pending = None;
                 if cancel_reason.is_some() {
@@ -1188,14 +1219,35 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         let _ = lifecycle.confirm_motion_stop(&mut outbox, now_s, "navigation_goal_rejected_before_motion");
                     }
                 } else if control.running() {
-                    queued = Some(rej);
+                    let permanent_reject = rej_reason.contains("unreachable")
+                        || rej_reason.contains("no_go")
+                        || rej_reason.contains("blocked")
+                        || rej_reason.contains("outside")
+                        || rej_reason.contains("invalid")
+                        || rej_reason.contains("failed");
+                    let retries = match last_rejected_goal {
+                        Some((prev, n))
+                            if (prev.x - rej.target.x).hypot(prev.y - rej.target.y) < 0.05 =>
+                        {
+                            n + 1
+                        }
+                        _ => 1,
+                    };
+                    if permanent_reject || retries >= 2 {
+                        visited.push(rej.target);
+                        last_rejected_goal = None;
+                        last_decision = ExploreDecision::default();
+                    } else {
+                        last_rejected_goal = Some((rej.target, retries));
+                        queued = Some(rej);
+                    }
                     next_goal_dispatch_s = mono_s + cfg.command_retry_s;
                 }
             }
         }
         let transport_ready = cmd_req_pub.matched_subscribers() > 0 && cmd_ack_sub.matched_publishers() > 0;
         for w in goal_lane.advance(cmd_s, transport_ready, &cmd_acks) {
-            let ok = send_nav_cmd(&w);
+            let ok = send_nav_cmd(&w, robot_z);
             goal_lane.record_write_result(&w.request_id, ok);
         }
         if let Some(dl) = goal_lane.take_deadline() {
@@ -1212,6 +1264,9 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 GoalCommandDeadline::CancelTerminal => {
                     let reason = "exploration_goal_cancel_motion_stop_unconfirmed";
                     let _ = lifecycle.record_stop_failure(&mut outbox, now_s, reason);
+                    goal_lane.finish_goal();
+                    pending = None;
+                    cancel_reason = None;
                     last_reason = reason.into();
                 }
             }
@@ -1276,6 +1331,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         seg_seq += 1;
                         let seg = PendingSegment {
                             target,
+                            target_z: robot_z,
                             map: snap.identity.clone(),
                             binding: SegmentBinding {
                                 request_id: format!("{req_prefix}-segment-{seg_seq}"),
@@ -1374,6 +1430,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     "schema_version": "lingtu.explore.status.v2",
                     "endpoint": "lingtu_explore_dds",
                     "runtime": "rust",
+                    "boot_id": outbox.boot_id(),
                     "producer_boot_id": outbox.boot_id(),
                     "product": cfg.product,
                     "product_session_id": cfg.product_session_id,
@@ -1395,6 +1452,12 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     "paused": control.paused(),
                     "exploration_run_id": control.run_id(),
                     "ready": robot_fresh && snapshot_route_bound,
+                    "pending_goal": pending.as_ref().map(|p| json!({
+                        "x": p.target.x, "y": p.target.y,
+                        "task_id": p.task_id,
+                        "request_id": p.request_id,
+                        "start_acked": p.start_acked,
+                    })),
                     "pending_segment": pending_seg.as_ref().map(|s| json!({
                         "x": s.target.x, "y": s.target.y,
                         "request_id": s.binding.request_id,
@@ -1480,6 +1543,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             "schema_version": "lingtu.explore.status.v2",
             "endpoint": "lingtu_explore_dds",
             "runtime": "rust",
+            "boot_id": outbox.boot_id(),
             "producer_boot_id": outbox.boot_id(),
             "product": cfg.product,
             "product_session_id": cfg.product_session_id,
@@ -1497,10 +1561,12 @@ fn run(mut cfg: Config) -> Result<(), String> {
             },
             "state": "stopped",
             "reason": last_reason,
-            "active": control.active(),
-            "paused": control.paused(),
+            "active": false,
+            "paused": false,
             "exploration_run_id": control.run_id(),
             "ready": false,
+            "pending_goal": serde_json::Value::Null,
+            "pending_segment": serde_json::Value::Null,
             "planner": {
                 "phase": d.phase,
                 "accepted_generation": d.accepted_generation,

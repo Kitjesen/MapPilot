@@ -438,7 +438,7 @@ def _explore_snapshot_active(snapshot: Mapping[str, Any]) -> bool:
     if snapshot.get("pending_goal") is not None or snapshot.get("pending_segment") is not None:
         return True
     state = str(snapshot.get("state") or "").strip().lower()
-    return state not in {"", "idle", "completed", "cancelled", "failed"}
+    return state not in {"", "idle", "completed", "cancelled", "failed", "stopped"}
 
 
 class RuntimeModeController:

@@ -343,6 +343,7 @@ impl NavdRuntime {
                 if let Some(p) = self.pending_posture.as_mut() {
                     p.phase = PosturePhase::WaitZeroStop;
                     p.zero_barrier_until = Some(Instant::now() + Duration::from_millis(50));
+                    p.stop_entered_driver_count = self.stop_evidence.driver_sample_count;
                 }
             }
             return;
@@ -398,10 +399,11 @@ impl NavdRuntime {
         );
         let posture_stop_ready =
             driver_zero_confirmed && (!self.stop_evidence.odom_seen || physical_settled);
-        let stop_req_matches = self
-            .pending_posture
-            .as_ref()
-            .is_some_and(|p| self.stop_evidence.request_id == p.request_id);
+        let stop_req_matches = self.pending_posture.as_ref().is_some_and(|p| {
+            self.stop_evidence.request_id == p.request_id
+                || (self.stop_evidence.zero_cmd_published
+                    && self.stop_evidence.driver_sample_count > p.stop_entered_driver_count)
+        });
         let mut send_phase: Option<i32> = None;
         if let Some(p) = self.pending_posture.as_mut() {
             match p.phase {
@@ -705,6 +707,14 @@ impl NavdRuntime {
                 self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
                 self.execution_state = enums::NavigationExecutionState::BLOCKED;
                 self.counters.recoveries += 1;
+            }
+            LT_NAV_ACTION_CANCEL => {
+                let reason = if dec.reason.is_empty() {
+                    "fsm_cancelled"
+                } else {
+                    &dec.reason
+                };
+                self.cancel_active_goal(reason, goal_pub);
             }
             LT_NAV_ACTION_FAIL => {
                 self.counters.plans_failed += 1;

@@ -201,7 +201,7 @@ impl KeyposeGraph {
                 continue;
             }
             let distance = pose_distance(self.nodes[index].pose, robot);
-            if distance > self.config.connect_distance_m {
+            if distance <= 1e-6 || distance > self.config.connect_distance_m {
                 continue;
             }
             if has_free_line_of_sight(grid, self.nodes[index].pose, robot) {

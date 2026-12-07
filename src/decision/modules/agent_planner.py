@@ -538,6 +538,47 @@ class AgentPlannerModule(Module, layer=4):
                 return False
         return False
 
+    def _control_domain_task(self, run: AgentRun, operation: str, reason: str) -> dict | None:
+        if self._backends is None or not run.domain_task_id:
+            return None
+        request_id = f"agent-{operation}-{uuid.uuid4().hex}"
+        if run.domain_task_type == "inspection":
+            inspection = self._backends.get("nav.inspection")
+            fn = getattr(inspection, f"{operation}_task", None) if inspection is not None else None
+            if callable(fn):
+                res = fn(task_id=run.domain_task_id, reason=reason, request_id=request_id)
+                if isinstance(res, dict):
+                    return res
+                return {"accepted": res is True, "task_id": run.domain_task_id, "request_id": request_id}
+            commands = self._backends.get("nav.commands")
+            fn = getattr(commands, f"{operation}_inspection_task", None) if commands is not None else None
+            if callable(fn):
+                res = fn(task_id=run.domain_task_id, reason=reason, request_id=request_id)
+                if isinstance(res, dict):
+                    return res
+                return {"accepted": res is True, "task_id": run.domain_task_id, "request_id": request_id}
+            return None
+        goals = self._backends.get("nav.goals")
+        fn = getattr(goals, f"submit_{operation}", None) if goals is not None else None
+        if callable(fn):
+            res = fn(reason, task_id=run.domain_task_id, request_id=request_id)
+            if isinstance(res, dict):
+                return res
+            return {"accepted": bool(res), "task_id": run.domain_task_id, "request_id": request_id}
+        commands = self._backends.get("nav.commands")
+        fn = getattr(commands, f"{operation}_task", None) if commands is not None else None
+        if callable(fn):
+            res = fn(run.domain_task_id, reason, request_id=request_id)
+            if isinstance(res, dict):
+                return res
+            return {
+                "accepted": getattr(res, "accepted", False) is True,
+                "reason": str(getattr(res, "reason", "") or ""),
+                "task_id": run.domain_task_id,
+                "request_id": request_id,
+            }
+        return None
+
     def _cancel_run_motion(self, run: AgentRun, reason: str) -> bool:
         if run.domain_task_id:
             return self._cancel_domain_task(run, reason)
@@ -1136,9 +1177,20 @@ class AgentPlannerModule(Module, layer=4):
         if not isinstance(status, dict) or status.get("terminal") is not True:
             return
         state = str(status.get("state_name") or status.get("current_state") or "").upper()
-        run.motion_success = state in ({"SUCCEEDED", "SUCCESS", "REACHED"})
+        success = state in {"SUCCEEDED", "SUCCESS", "REACHED"}
+        cancelled = state in {"CANCELLED", "CANCELED"}
+        run.motion_success = success
         run.persistent_task = False
         run.domain_completion_reported = True
+        run.state = "done" if success else "cancelled" if cancelled else "failed"
+        run.cancelled = cancelled
+        run.failure_reason = "" if success else str(
+            status.get("reason") or state.lower() or "task_failed"
+        )
+        run.summary = (
+            "任务已按原生反馈完成。" if success
+            else f"原生任务未完成：{run.failure_reason}。"
+        )
 
     def stop(self) -> None:
         self._cancel_active_run("agent_stopped")
@@ -1236,6 +1288,18 @@ class AgentPlannerModule(Module, layer=4):
                 run = self._active_run
                 if run is None or run.state != "running":
                     return {**result, "reason": "task_not_running"}
+                if run.domain_task_id:
+                    receipt = self._control_domain_task(run, operation, f"agent_{operation}")
+                    if not isinstance(receipt, dict):
+                        return {**result, "reason": "navigation_control_unavailable"}
+                    accepted = receipt.get("accepted") is True or receipt.get("ok") is True
+                    return {
+                        **result,
+                        **receipt,
+                        "accepted": accepted,
+                        "ok": accepted,
+                        "task_status": _json.loads(self.get_agent_status()),
+                    }
                 if not run.motion_submitted or run.planner is None:
                     return {**result, "reason": "navigation_not_submitted"}
                 control = getattr(run.planner, f"{operation}_owned_instruction", None)
