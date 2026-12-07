@@ -3458,16 +3458,13 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
 
     let (st, _) = http_json(
         srv.addr,
-        Method::PUT,
+        Method::GET,
         "/api/v1/maps/hall/no_go",
         &[],
-        Some(json!({"region": {"id": "ng1", "polygon": [[0,0],[1,0],[1,1]]}})),
+        None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, ng) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/no_go", &[], None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ng["count"], 1);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
     let (st, _) = http_json(
         srv.addr,
@@ -3778,14 +3775,12 @@ async fn step2_control_safety_nav_contracts() {
 }
 
 // Verify Step 3 Codex findings: live mapd wire actions for no_go, stairs, surface,
-// build_occupancy, voxel edits; PCD identity headers + preview LOD; spatial chunks
-// binary + 404 fallback; minimap PNG/JSON/PGM/epoch; saved-points XYZ rows + active check;
-// location pose gating and LocationOperationResponse collection shape.
+// build_occupancy, voxel edits, saved-points XYZ rows; PCD identity headers + preview LOD;
+// chunks 404 fallback; location pose gating and LocationOperationResponse collection shape.
 #[tokio::test]
 async fn step3_maps_annotations_and_locations_parity() {
     use lingtu_map_core_rs::common::LtMapPointXyz;
     use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
-    use lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan;
 
     // A. Live Zenoh native mapd dispatcher contract checks.
     let live_backend = ConfigurableTestBackend::new(true);
@@ -3914,35 +3909,46 @@ async fn step3_maps_annotations_and_locations_parity() {
     assert_eq!(queries[7]["map_id"], "hall");
     assert_eq!(queries[8]["action"], "get_voxel_edits");
 
-    // B. Artifact headers, spatial chunks, minimap, saved points, offline occupancy, and locations.
+    // 4b. Live saved map points returns XYZ rows with mapd content_epoch/frame_id when active.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "active": {"present": true, "map_id": "hall"},
+        "map_id": "hall",
+        "frame_id": "map",
+        "content_epoch": 4,
+        "point_count": 2,
+        "points": [[0.0, 0.0, 0.0], [1.0, 2.0, 0.5]],
+    })));
+    let (st, pts_v) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pts_v["layout"], "xyz_rows");
+    assert_eq!(pts_v["content_epoch"], 4);
+    assert_eq!(pts_v["count"], 2);
+    assert_eq!(pts_v["points"][1].as_array().unwrap().len(), 3);
+
+    // Inactive map rejects /points with 409.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "active": {"present": true, "map_id": "other_map"},
+    })));
+    let (st, _) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // B. Artifact headers, chunks 404 fallback, offline fail-closed, and locations.
     let srv = spawn_server("step3_artifacts", |_, ws| {
         let hall = ws.maps_dir.join("hall");
         fs::create_dir_all(&hall).unwrap();
         let pts = vec![
             LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
             LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 2.0, y: 1.0, z: 0.8 },
-            LtMapPointXyz { x: 2.0, y: 1.5, z: 0.9 },
         ];
         write_binary_xyz_pcd_file(&hall.join("map.pcd"), &pts).unwrap();
         fs::write(hall.join("preview.pcd"), b"PREVIEW-PCD").unwrap();
         fs::write(
             hall.join("metadata.json"),
             serde_json::to_vec(&json!({"content_epoch": 4, "frame_id": "map"})).unwrap(),
-        )
-        .unwrap();
-
-        let pgm_map = ws.maps_dir.join("pgm_only");
-        fs::create_dir_all(&pgm_map).unwrap();
-        fs::write(pgm_map.join("map.pgm"), b"P5\n2 2\n255\n\x00\xfe\xcd\xfe").unwrap();
-        fs::write(
-            pgm_map.join("map.yaml"),
-            "resolution: 0.05\norigin: [-1.0, -2.0, 0.0]\n",
-        )
-        .unwrap();
-        fs::write(
-            pgm_map.join("metadata.json"),
-            serde_json::to_vec(&json!({"content_epoch": 2, "frame_id": "map"})).unwrap(),
         )
         .unwrap();
     })
@@ -3964,7 +3970,7 @@ async fn step3_maps_annotations_and_locations_parity() {
     assert_eq!(hdrs.get("x-lingtu-frame-id").unwrap(), "map");
     assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("immutable"));
 
-    // 6. Chunks returns 404 chunks_not_available when unbuilt, and binary + X-Lingtu-Map-Chunks when built.
+    // 6. Chunks returns 404 chunks_not_available so Web falls back to /pcd.
     let (st, ch_404) = http_json(
         srv.addr,
         Method::GET,
@@ -3976,109 +3982,15 @@ async fn step3_maps_annotations_and_locations_parity() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(ch_404["detail"]["reason_code"], "chunks_not_available");
 
-    let chunk_pts = vec![
-        LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
-        LtMapPointXyz { x: 2.0, y: 1.0, z: 0.5 },
-        LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
-    ];
-    let plan = build_spatial_chunk_plan(&chunk_pts, 20.0, 1, 100, 1);
-    assert!(plan.should_write);
-    let chunks_dir = srv._workspace.maps_dir.join("hall").join(".chunks");
-    fs::create_dir_all(&chunks_dir).unwrap();
-    fs::write(chunks_dir.join("manifest.bin"), &plan.manifest_bytes).unwrap();
-    for tile in &plan.tiles {
-        fs::write(
-            chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy)),
-            &tile.payload_bytes,
-        )
-        .unwrap();
-    }
-    let (st, hdrs, ch_bin) = http_req(
-        srv.addr,
-        Method::GET,
-        "/api/v1/maps/hall/chunks?format=binary&x=1&y=1&radius=5",
-        &[],
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let ch_meta: Value =
-        serde_json::from_str(hdrs.get("x-lingtu-map-chunks").unwrap().to_str().unwrap()).unwrap();
-    assert_eq!(ch_meta["count"], 2);
-    assert_eq!(ch_bin.len(), 2 * 16);
-
-    // 7. Minimap supports PNG + meta header, format=json with image_png_b64, epoch 409, and map.pgm fallback.
-    let (st, hdrs, png_bytes) = http_req(
-        srv.addr,
-        Method::GET,
-        "/api/v1/maps/hall/minimap?format=png&content_epoch=4",
-        &[],
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
-    assert!(hdrs.get("x-lingtu-minimap-meta").is_some());
-
-    let (st, mm_json) = http_json(
-        srv.addr,
-        Method::GET,
-        "/api/v1/maps/hall/minimap?format=json&content_epoch=4",
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(mm_json["content_epoch"], 4);
-    assert!(mm_json["image_png_b64"].as_str().unwrap().len() > 16);
-
-    let (st, _) = http_json(
-        srv.addr,
-        Method::GET,
-        "/api/v1/maps/hall/minimap?format=json&content_epoch=99",
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
-    let (st, pgm_mm) = http_json(
-        srv.addr,
-        Method::GET,
-        "/api/v1/maps/pgm_only/minimap?format=json",
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pgm_mm["width"], 2);
-    assert_eq!(pgm_mm["origin_x"], -1.0);
-
-    // 8. Saved map points enforces active map (409 when inactive) and returns XYZ rows.
-    let (st, _) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
-    let (st, _) = http_json(
-        srv.addr,
-        Method::POST,
-        "/api/v1/maps/load",
-        &[],
-        Some(json!({"name": "hall", "relocalize": false})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, pts_v) = http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pts_v["layout"], "xyz_rows");
-    assert_eq!(pts_v["content_epoch"], 4);
-    assert_eq!(pts_v["count"], 4);
-    assert!(pts_v["points"][0].is_array());
-    assert_eq!(pts_v["points"][0].as_array().unwrap().len(), 3);
-
-    // 9. Offline build_occupancy fails closed (503) instead of fabricating occupancy_ok: true.
+    // 7. Offline mapd-owned routes fail closed (503) instead of competing with mapd.
     let (st, _) =
         http_json(srv.addr, Method::POST, "/api/v1/maps/hall/build_occupancy", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/maps/hall/surface", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
     // 10. PUT /locations/{name} requires coords unless use_current_pose=true with fresh map-frame odom,

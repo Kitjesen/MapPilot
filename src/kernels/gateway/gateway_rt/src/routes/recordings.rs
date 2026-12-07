@@ -1403,14 +1403,7 @@ fn validate_session_dir(root: &Path, id: &str) -> Result<PathBuf, (StatusCode, &
         ));
     }
     let dir = root.join(id);
-    let meta = fs::symlink_metadata(&dir).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "recording_not_found",
-            format!("Recording '{id}' not found"),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if !dir.is_dir() {
         return Err((
             StatusCode::NOT_FOUND,
             "recording_not_found",
@@ -1428,22 +1421,7 @@ fn load_session_manifest(
     id: &str,
 ) -> Result<(PathBuf, Value), (StatusCode, &'static str, String)> {
     let dir = validate_session_dir(root, id)?;
-    let manifest_path = dir.join("session.json");
-    let meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "recording_not_found",
-            format!("Recording manifest missing for '{id}'"),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err((
-            StatusCode::CONFLICT,
-            "recording_manifest_invalid",
-            format!("Recording manifest for '{id}' is not a regular file"),
-        ));
-    }
-    let raw_str = fs::read_to_string(&manifest_path).map_err(|_| {
+    let raw_str = fs::read_to_string(dir.join("session.json")).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "recording_not_found",
@@ -1525,9 +1503,8 @@ fn manifest_declares_artifact(manifest: &Value, normalized: &str) -> bool {
         })
 }
 
-/// Resolve a regular file declared by one terminal native recording manifest.
+/// Resolve a file declared by one terminal native recording manifest.
 fn resolve_declared_session_file(
-    root: &Path,
     session_dir: &Path,
     manifest: &Value,
     artifact_name: &str,
@@ -1541,86 +1518,22 @@ fn resolve_declared_session_file(
             "Recording artifact is not declared by the session".to_owned(),
         ));
     }
-
-    let canon_root = fs::canonicalize(root).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "recording_not_found",
-            "Recording root unreadable".to_owned(),
-        )
-    })?;
-    let canon_dir = fs::canonicalize(session_dir).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "recording_not_found",
-            "Recording session directory unreadable".to_owned(),
-        )
-    })?;
-    if canon_dir.parent() != Some(canon_root.as_path()) {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "recording_artifact_invalid",
-            "Recording artifact escaped its session directory".to_owned(),
-        ));
-    }
-
-    let mut current = canon_dir.clone();
-    for seg in normalized.split('/') {
-        current.push(seg);
-        let meta = fs::symlink_metadata(&current).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                (
-                    StatusCode::NOT_FOUND,
-                    "recording_artifact_not_found",
-                    "Recording artifact does not exist".to_owned(),
-                )
-            } else {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "recording_artifact_unavailable",
-                    format!("Recording artifact cannot be inspected: {e}"),
-                )
-            }
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "recording_artifact_invalid",
-                "Recording artifact cannot be a symbolic link".to_owned(),
-            ));
-        }
-    }
-
-    let leaf_meta = fs::symlink_metadata(&current).map_err(|_| {
+    let target = session_dir.join(&normalized);
+    let meta = fs::metadata(&target).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "recording_artifact_not_found",
             "Recording artifact does not exist".to_owned(),
         )
     })?;
-    if !leaf_meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "recording_artifact_invalid",
             "Recording artifact is not a regular file".to_owned(),
         ));
     }
-
-    let canon_file = fs::canonicalize(&current).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "recording_artifact_not_found",
-            "Recording artifact unreadable".to_owned(),
-        )
-    })?;
-    if !canon_file.starts_with(&canon_dir) {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "recording_artifact_invalid",
-            "Recording artifact escaped its session directory".to_owned(),
-        ));
-    }
-    Ok((canon_file, normalized, leaf_meta.len()))
+    Ok((target, normalized, meta.len()))
 }
 
 fn resolve_dds_mcap_artifact(
@@ -1636,8 +1549,7 @@ fn resolve_dds_mcap_artifact(
             if let Some(arts) = child.get("artifacts").and_then(Value::as_array) {
                 for name in arts.iter().filter_map(Value::as_str) {
                     if name.ends_with(".mcap") || name.ends_with(".mcap.tmp") {
-                        let (path, _, _) =
-                            resolve_declared_session_file(root, &dir, &manifest, name)?;
+                        let (path, _, _) = resolve_declared_session_file(&dir, &manifest, name)?;
                         return Ok((path, manifest));
                     }
                 }
@@ -1868,7 +1780,7 @@ pub async fn get_recording_file(
     let res = tokio::task::spawn_blocking(move || {
         let (dir, manifest) = load_session_manifest(&root, &id)?;
         let (file, _normalized, size) =
-            resolve_declared_session_file(&root, &dir, &manifest, &artifact_path)?;
+            resolve_declared_session_file(&dir, &manifest, &artifact_path)?;
         Ok::<(PathBuf, &'static str, u64), (StatusCode, &'static str, String)>((
             file.clone(),
             guess_artifact_content_type(&file),
@@ -2019,35 +1931,30 @@ pub async fn get_recording_events(
     }
 }
 
-fn encode_tar_size(field: &mut [u8], size: u64) {
-    if size <= 0o777_7777_7777 {
-        let oct = format!("{size:011o}\0");
-        field.copy_from_slice(oct.as_bytes());
+fn build_ustar_header(full_path: &str, size: u64, mtime: u64) -> [u8; 512] {
+    let (prefix, name) = if full_path.len() <= 100 {
+        ("", full_path)
     } else {
-        field.fill(0);
-        field[0] = 0x80;
-        field[4..12].copy_from_slice(&size.to_be_bytes());
-    }
-}
-
-fn build_ustar_header_block(
-    name: &str,
-    prefix: &str,
-    size: u64,
-    mtime: u64,
-    typeflag: u8,
-) -> [u8; 512] {
+        full_path
+            .char_indices()
+            .find_map(|(idx, ch)| {
+                (ch == '/' && idx <= 155 && full_path.len() - idx - 1 <= 100)
+                    .then(|| (&full_path[..idx], &full_path[idx + 1..]))
+            })
+            .unwrap_or(("", full_path))
+    };
     let mut header = [0u8; 512];
     let nb = name.as_bytes();
     header[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
     header[100..108].copy_from_slice(b"0000644\0");
     header[108..116].copy_from_slice(b"0000000\0");
     header[116..124].copy_from_slice(b"0000000\0");
-    encode_tar_size(&mut header[124..136], size);
+    let size_oct = format!("{:011o}\0", size & 0o777_7777_7777);
+    header[124..136].copy_from_slice(size_oct.as_bytes());
     let mtime_oct = format!("{:011o}\0", mtime & 0o777_7777_7777);
     header[136..148].copy_from_slice(mtime_oct.as_bytes());
     header[148..156].fill(b' ');
-    header[156] = typeflag;
+    header[156] = b'0';
     header[257..263].copy_from_slice(b"ustar\0");
     header[263..265].copy_from_slice(b"00");
     let pb = prefix.as_bytes();
@@ -2056,57 +1963,6 @@ fn build_ustar_header_block(
     let cksum_oct = format!("{cksum:06o}\0 ");
     header[148..156].copy_from_slice(cksum_oct.as_bytes());
     header
-}
-
-/// Build ustar (or PAX-prefixed ustar for paths exceeding ustar limits) header bytes.
-fn encode_tar_entry_headers(full_path: &str, size: u64, mtime: u64) -> Vec<u8> {
-    if full_path.len() <= 100 {
-        return build_ustar_header_block(full_path, "", size, mtime, b'0').to_vec();
-    }
-    // Try POSIX ustar split at a '/' boundary (prefix <= 155, name <= 100).
-    for (idx, ch) in full_path.char_indices() {
-        if ch == '/' && idx <= 155 {
-            let prefix = &full_path[..idx];
-            let name = &full_path[idx + 1..];
-            if !name.is_empty() && name.len() <= 100 {
-                return build_ustar_header_block(name, prefix, size, mtime, b'0').to_vec();
-            }
-        }
-    }
-    // Emit a PAX extended header (`typeflag = 'x'`) carrying the untruncated `path`.
-    let mut pax_body = format!(" path={full_path}\n");
-    let mut rec_len = pax_body.len() + 1;
-    loop {
-        let candidate = format!("{rec_len}{pax_body}");
-        if candidate.len() == rec_len {
-            pax_body = candidate;
-            break;
-        }
-        rec_len = candidate.len();
-    }
-    let pax_bytes = pax_body.as_bytes();
-    let mut out = Vec::with_capacity(1024 + pax_bytes.len() + 512);
-    out.extend_from_slice(&build_ustar_header_block(
-        "PaxHeader",
-        "",
-        pax_bytes.len() as u64,
-        mtime,
-        b'x',
-    ));
-    out.extend_from_slice(pax_bytes);
-    let pax_rem = pax_bytes.len() % 512;
-    if pax_rem != 0 {
-        out.resize(out.len() + (512 - pax_rem), 0);
-    }
-    let fallback_name = full_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("artifact")
-        .chars()
-        .take(100)
-        .collect::<String>();
-    out.extend_from_slice(&build_ustar_header_block(&fallback_name, "", size, mtime, b'0'));
-    out
 }
 
 pub async fn get_recording_archive(
@@ -2130,9 +1986,9 @@ pub async fn get_recording_archive(
                     if !seen.insert(raw_name.to_owned()) {
                         continue;
                     }
-                    let (canon_path, rel_posix, size) =
-                        resolve_declared_session_file(&root, &dir, &manifest, raw_name)?;
-                    entries.push((rel_posix, canon_path, size));
+                    let (file_path, rel_posix, size) =
+                        resolve_declared_session_file(&dir, &manifest, raw_name)?;
+                    entries.push((rel_posix, file_path, size));
                 }
             }
         }
@@ -2168,12 +2024,12 @@ pub async fn get_recording_archive(
     let mtime = unix_now_s() as u64;
     let stream_prefix = prefix.clone();
     tokio::spawn(async move {
-        let manifest_hdr = encode_tar_entry_headers(
+        let manifest_hdr = build_ustar_header(
             &format!("{stream_prefix}/session.json"),
             pub_manifest_bytes.len() as u64,
             mtime,
         );
-        if tx.send(Ok(Bytes::from(manifest_hdr))).await.is_err() {
+        if tx.send(Ok(Bytes::copy_from_slice(&manifest_hdr))).await.is_err() {
             return;
         }
         let manifest_len = pub_manifest_bytes.len();
@@ -2199,12 +2055,12 @@ pub async fn get_recording_archive(
                 .await
                 .map(|m| m.len())
                 .unwrap_or(declared_size);
-            let hdr = encode_tar_entry_headers(
+            let hdr = build_ustar_header(
                 &format!("{stream_prefix}/{rel_posix}"),
                 size,
                 mtime,
             );
-            if tx.send(Ok(Bytes::from(hdr))).await.is_err() {
+            if tx.send(Ok(Bytes::copy_from_slice(&hdr))).await.is_err() {
                 return;
             }
             let mut remaining = size;

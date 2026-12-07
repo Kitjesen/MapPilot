@@ -364,14 +364,6 @@ impl RootControlLock {
             ));
         }
         let lock_path = root.join(".control.lock");
-        if let Ok(lock_meta) = fs::symlink_metadata(&lock_path) {
-            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
-                return Err((
-                    "recording_catalog_unsafe".into(),
-                    "recording control lock is not a regular file".into(),
-                ));
-            }
-        }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         #[cfg(unix)]

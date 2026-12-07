@@ -1675,32 +1675,17 @@ fn is_valid_review_verdict(verdict: &str) -> bool {
 }
 
 fn read_evidence_reviews(dir: &Path) -> Result<Vec<Value>, (StatusCode, &'static str, String)> {
-    let path = dir.join("reviews.json");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let raw = match fs::read_to_string(dir.join("reviews.json")) {
+        Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err((
                 StatusCode::CONFLICT,
                 "inspection_evidence_integrity_failed",
-                format!("cannot inspect reviews.json: {e}"),
+                format!("cannot read reviews.json: {e}"),
             ));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err((
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            "reviews.json is not a regular file".to_owned(),
-        ));
-    }
-    let raw = fs::read_to_string(&path).map_err(|e| {
-        (
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            format!("cannot read reviews.json: {e}"),
-        )
-    })?;
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
         (
             StatusCode::CONFLICT,
@@ -1739,36 +1724,14 @@ fn load_evidence_manifest_and_reviews(
     eid: &str,
 ) -> Result<(PathBuf, Value, Vec<Value>), (StatusCode, &'static str, String)> {
     let dir = root.join("requests").join(eid);
-    let meta = fs::symlink_metadata(&dir).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "inspection_evidence_not_found",
-            "inspection evidence was not found".to_owned(),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if !dir.is_dir() {
         return Err((
             StatusCode::NOT_FOUND,
             "inspection_evidence_not_found",
             "inspection evidence was not found".to_owned(),
         ));
     }
-    let manifest_path = dir.join("manifest.json");
-    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            "evidence manifest missing or unreadable".to_owned(),
-        )
-    })?;
-    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
-        return Err((
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            "evidence manifest is not a regular file".to_owned(),
-        ));
-    }
-    let raw = fs::read_to_string(&manifest_path).map_err(|_| {
+    let raw = fs::read_to_string(dir.join("manifest.json")).map_err(|_| {
         (
             StatusCode::CONFLICT,
             "inspection_evidence_integrity_failed",
@@ -1957,43 +1920,7 @@ fn read_manifest_evidence_artifact(
         ));
     };
 
-    let canon_dir = fs::canonicalize(dir).map_err(|e| {
-        (
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            format!("evidence directory unreadable: {e}"),
-        )
-    })?;
-    let artifact_path = dir.join(rel_path);
-    let meta = fs::symlink_metadata(&artifact_path).map_err(|e| {
-        (
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            format!("cannot stat artifact {kind}: {e}"),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err((
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            format!("artifact is not a regular file: {kind}"),
-        ));
-    }
-    let canon_file = fs::canonicalize(&artifact_path).map_err(|e| {
-        (
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            format!("cannot resolve artifact {kind}: {e}"),
-        )
-    })?;
-    if canon_file.parent() != Some(canon_dir.as_path()) {
-        return Err((
-            StatusCode::CONFLICT,
-            "inspection_evidence_integrity_failed",
-            "artifact path escaped the evidence directory".to_owned(),
-        ));
-    }
-    let payload = fs::read(&canon_file).map_err(|e| {
+    let payload = fs::read(dir.join(rel_path)).map_err(|e| {
         (
             StatusCode::CONFLICT,
             "inspection_evidence_integrity_failed",

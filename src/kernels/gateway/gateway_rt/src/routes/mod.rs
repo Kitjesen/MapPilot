@@ -199,7 +199,6 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/maps/{name}/points", get(maps::get_saved_map_points))
         .route("/api/v1/maps/{name}/chunks", get(maps::get_map_chunks))
         .route("/api/v1/maps/{name}/surface", get(maps::get_map_surface))
-        .route("/api/v1/maps/{name}/minimap", get(maps::get_map_minimap))
         .route(
             "/api/v1/maps/{name}/no_go",
             get(maps::get_map_no_go)
