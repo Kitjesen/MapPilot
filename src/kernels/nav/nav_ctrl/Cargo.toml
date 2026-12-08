@@ -1,0 +1,21 @@
+[package]
+name = "lingtu_nav_ctrl"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu navigation controllers, MPPI 3D, safety gates, FSM, and recovery"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+lingtu_nav_geom = { path = "../nav_geom" }
+lingtu_nav_local = { path = "../nav_local" }
+lingtu_nav_traj = { path = "../nav_traj" }
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
