@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-source "${REPO_ROOT}/scripts/build/cmake_fast.sh"
+source "${REPO_ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 
 DEFAULT_BUILD_DIR="${REPO_ROOT}/build/prune"
 if grep -qiE "(microsoft|wsl)" /proc/version 2>/dev/null; then
@@ -26,10 +27,12 @@ fi
 
 mkdir -p "${BUILD_DIR}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/build/cargo-target}"
-CARGO_TARGET_DIR="${TARGET_DIR}" \
-  cargo build "${PROFILE_ARGS[@]}" \
-    --manifest-path "${REPO_ROOT}/src/kernels/maps/map_core/Cargo.toml" \
-    --bin prune
+if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+  CARGO_TARGET_DIR="${TARGET_DIR}" \
+    cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" \
+      --manifest-path "${REPO_ROOT}/src/kernels/maps/map_core/Cargo.toml" \
+      --bin prune
+fi
 
 EXT=""
 case "$(uname -s)" in

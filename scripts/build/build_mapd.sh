@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_MAPD_BUILD_DIR:-${ROOT}/build/maps}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 JOBS="${LINGTU_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
@@ -45,19 +47,23 @@ esac
 mkdir -p "${BUILD_DIR}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 if [[ -z "${EXT}" ]]; then
-  (
-    cd "${ROOT}"
-    CARGO_TARGET_DIR="${TARGET_DIR}" \
-      cargo build "${PROFILE_ARGS[@]}" -p lingtu_maps_rt --bin mapd
-  )
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+    (
+      cd "${ROOT}"
+      CARGO_TARGET_DIR="${TARGET_DIR}" \
+        cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_maps_rt --bin mapd
+    )
+  fi
   install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/mapd" "${MAPD}"
   ln -f "${MAPD}" "${MAPCTL}"
 else
-  (
-    cd "${ROOT}"
-    CARGO_TARGET_DIR="${TARGET_DIR}" \
-      cargo build "${PROFILE_ARGS[@]}" -p lingtu_maps_rt --bins
-  )
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}" 1; then
+    (
+      cd "${ROOT}"
+      CARGO_TARGET_DIR="${TARGET_DIR}" \
+        cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_maps_rt --bins
+    )
+  fi
   install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/mapd${EXT}" "${MAPD}${EXT}"
   install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/lingtu-mapctl${EXT}" "${MAPCTL}${EXT}"
 fi
@@ -76,7 +82,7 @@ if [[ ! -x "${PRUNE}${EXT}" ]]; then
 fi
 
 if [[ -z "${EXT}" ]] && command -v ldd >/dev/null 2>&1; then
-  for bin in "${MAPD}" "${MAPCTL}" "${PRUNE}"; do
+  for bin in "${MAPD}" "${PRUNE}"; do
     if ldd "${bin}" | grep -Eq 'libddsc|libpcl_|libvtk'; then
       echo "ERROR: pure-Rust maps binary must not link CycloneDDS/PCL/VTK: ${bin}" >&2
       exit 1

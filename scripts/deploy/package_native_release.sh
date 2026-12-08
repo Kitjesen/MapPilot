@@ -1054,10 +1054,18 @@ PACKAGE_NAME="lingtu-${VERSION_CLEAN}-${ARCH}-native-release"
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingtu-native-release.XXXXXX")"
+if [[ -n "${LINGTU_STAGE_DIR:-}" ]]; then
+  mkdir -p "${LINGTU_STAGE_DIR}"
+  LINGTU_STAGE_DIR="$(cd "${LINGTU_STAGE_DIR}" && pwd)"
+  STAGING_DIR="$(mktemp -d "${LINGTU_STAGE_DIR}/.lingtu-native-release.XXXXXX")"
+else
+  STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingtu-native-release.XXXXXX")"
+fi
 cleanup() {
+  local base
+  base="$(basename "${STAGING_DIR}")"
   if [[ -d "${STAGING_DIR}" \
-      && "$(basename "${STAGING_DIR}")" == lingtu-native-release.* ]]; then
+      && ( "${base}" == lingtu-native-release.* || "${base}" == .lingtu-native-release.* ) ]]; then
     rm -rf -- "${STAGING_DIR}"
   fi
 }
@@ -1444,10 +1452,11 @@ stage_legacy_build_layout() {
   fi
   if [[ "${CAMERA_DRIVER}" == orbbec_native ]]; then
     mkdir -p "${PACKAGE_ROOT}/build/orbbec_native/lib"
-    cp -a "${INSTALL_PREFIX}/lib"/libOrbbecSDK.so* \
+    rsync -aH --link-dest="${PACKAGE_ROOT}/lib/" \
+      "${PACKAGE_ROOT}/lib"/libOrbbecSDK.so* \
       "${PACKAGE_ROOT}/build/orbbec_native/lib/"
-    rsync -aH --copy-unsafe-links \
-      "${INSTALL_PREFIX}/lib/extensions/" \
+    rsync -aH --copy-unsafe-links --link-dest="${PACKAGE_ROOT}/lib/extensions/" \
+      "${PACKAGE_ROOT}/lib/extensions/" \
       "${PACKAGE_ROOT}/build/orbbec_native/lib/extensions/"
   fi
 }
@@ -1462,14 +1471,71 @@ if [[ ! -f "${INSTALLER_SOURCE}" ]]; then
 fi
 install -m 0755 "${INSTALLER_SOURCE}" "${PACKAGE_ROOT}/install_nav.sh"
 
+write_dedup_sha256_manifest() {
+  local root_dir="$1"
+  local out_file="$2"
+  shift 2
+  local hash_jobs="${LINGTU_HASH_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+  python3 - "${root_dir}" "${out_file}" "${hash_jobs}" "$@" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+jobs = max(1, int(sys.argv[3]))
+targets = sys.argv[4:]
+
+# Group hardlinked aliases by (st_dev, st_ino) so each unique inode is hashed once
+# instead of 4-14x across bin/ and legacy build/ aliases.
+inode_paths: dict[tuple[int, int], list[str]] = {}
+for target in targets:
+    base = root / target
+    if not base.exists() or base.is_symlink():
+        continue
+    if base.is_file():
+        st = base.lstat()
+        inode_paths.setdefault((st.st_dev, st.st_ino), []).append(target)
+        continue
+    for dp, _, fns in os.walk(base, followlinks=False):
+        dp_path = Path(dp)
+        for fn in fns:
+            p = dp_path / fn
+            if p.is_symlink() or not p.is_file():
+                continue
+            st = p.lstat()
+            rel = p.relative_to(root).as_posix()
+            inode_paths.setdefault((st.st_dev, st.st_ino), []).append(rel)
+
+def hash_group(item):
+    rels = item
+    h = hashlib.sha256()
+    with (root / rels[0]).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(262144), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    return [(rel, digest) for rel in rels]
+
+pairs: list[tuple[str, str]] = []
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    for group_pairs in pool.map(hash_group, inode_paths.values()):
+        pairs.extend(group_pairs)
+
+pairs.sort(key=lambda pair: pair[0].encode("utf-8"))
+out_path.write_text(
+    "".join(f"{digest}  {rel}\n" for rel, digest in pairs),
+    encoding="utf-8",
+)
+PY
+}
+
 mkdir -p "${PACKAGE_ROOT}/config"
-HASH_JOBS="${LINGTU_HASH_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-(
-  cd "${PACKAGE_ROOT}"
-  find bin lib etc share build -type f -print0 \
-    | xargs -0 -n 8 -P "${HASH_JOBS}" sha256sum \
-    | LC_ALL=C sort -k2
-) > "${PACKAGE_ROOT}/config/native-release-sha256.txt"
+write_dedup_sha256_manifest \
+  "${PACKAGE_ROOT}" \
+  "${PACKAGE_ROOT}/config/native-release-sha256.txt" \
+  bin lib etc share build
 
 GIT_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
 BUILD_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT}" show -s --format=%ct HEAD 2>/dev/null || date +%s)}"
@@ -1709,13 +1775,14 @@ if [[ "${LINGTU_PACKAGE_DOSO_OTA:-0}" == "1" ]]; then
   DOSO_OTA_TARBALL="${OUTPUT_DIR}/lingtu-${VERSION_CLEAN}-doso-ota-component.tar.gz"
   DOSO_OTA_SHA="${OUTPUT_DIR}/lingtu-${VERSION_CLEAN}-doso-ota-component.sha256"
   # doso-ota rejects tar hardlinks and verifies root SHA256SUMS; omit legacy build/ copies.
-  (
+  mapfile -d '' -t DOSO_OTA_HASH_ROOTS < <(
     cd "${PACKAGE_ROOT}"
-    find . -mindepth 1 -maxdepth 1 ! -name build ! -name SHA256SUMS -printf '%P\0' \
-      | xargs -0 -I{} find {} -type f -print0 \
-      | xargs -0 -n 8 -P "${HASH_JOBS}" sha256sum \
-      | LC_ALL=C sort -k2
-  ) > "${PACKAGE_ROOT}/SHA256SUMS"
+    find . -mindepth 1 -maxdepth 1 ! -name build ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z
+  )
+  write_dedup_sha256_manifest \
+    "${PACKAGE_ROOT}" \
+    "${PACKAGE_ROOT}/SHA256SUMS" \
+    "${DOSO_OTA_HASH_ROOTS[@]}"
   mapfile -d '' -t DOSO_OTA_ROOTS < <(
     cd "${PACKAGE_ROOT}"
     find . -mindepth 1 -maxdepth 1 ! -name build -printf '%P\0' | LC_ALL=C sort -z

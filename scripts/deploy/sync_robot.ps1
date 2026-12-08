@@ -52,22 +52,29 @@ if ($Mode -eq "Delta") {
     return
 }
 
-$remoteCommand = "export GIT_DISCOVERY_ACROSS_FILESYSTEM=1; cd '$RemotePath' && git pull --ff-only"
+$remotePathExpr = if ($RemotePath -eq "~") {
+    '"$HOME"'
+} elseif ($RemotePath.StartsWith("~/")) {
+    '"$HOME/"' + "'" + ($RemotePath.Substring(2) -replace "'", "'\\''") + "'"
+} else {
+    "'" + ($RemotePath -replace "'", "'\\''") + "'"
+}
+$remoteCommand = "export GIT_DISCOVERY_ACROSS_FILESYSTEM=1; cd $remotePathExpr && git pull --ff-only && echo 'REMOTE_HEAD='`$(git log --oneline -1)"
 
 Write-Host "=== LingTu robot sync ===" -ForegroundColor Cyan
 Write-Host "Target: ${target}:$RemotePath"
 
 if ($ProxyPort -gt 0) {
-    ssh -R "${ProxyPort}:127.0.0.1:${ProxyPort}" $target "https_proxy=http://localhost:$ProxyPort http_proxy=http://localhost:$ProxyPort $remoteCommand"
+    $output = ssh -R "${ProxyPort}:127.0.0.1:${ProxyPort}" $target "https_proxy=http://localhost:$ProxyPort http_proxy=http://localhost:$ProxyPort $remoteCommand"
 } else {
-    ssh $target $remoteCommand
+    $output = ssh $target $remoteCommand
 }
 if ($LASTEXITCODE -ne 0) {
     throw "git pull failed"
 }
-
-$result = ssh $target "cd '$RemotePath' && git log --oneline -1"
-if ($LASTEXITCODE -ne 0) {
-    throw "remote verification failed"
+$headLine = ($output | Where-Object { $_ -like 'REMOTE_HEAD=*' } | Select-Object -Last 1)
+if ($headLine) {
+    Write-Host ("Remote HEAD: " + $headLine.Substring("REMOTE_HEAD=".Length))
+} else {
+    $output | ForEach-Object { Write-Host $_ }
 }
-Write-Host "Remote HEAD: $result"
