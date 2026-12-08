@@ -385,6 +385,8 @@ pub fn byte_tracker_step_core(
             warp_track_camera_motion(tr, xf);
         }
     }
+    let expire_limit = params.max_unobserved_s + 1e-9_f64;
+    tracks.retain(|tr| tr.unobserved_s <= expire_limit);
 
     let mut high_indices: Vec<usize> = Vec::with_capacity(d_cnt);
     let mut low_indices: Vec<usize> = Vec::new();
@@ -459,9 +461,6 @@ pub fn byte_tracker_step_core(
         });
         next_id += 1;
     }
-
-    let expire_limit = params.max_unobserved_s + 1e-9_f64;
-    tracks.retain(|tr| tr.unobserved_s <= expire_limit);
 
     let mut active_refs: Vec<&TrackState> = tracks.iter().filter(|t| t.is_activated).collect();
     active_refs.sort_by_key(|t| t.track_id);
@@ -872,6 +871,19 @@ mod tests {
         .unwrap();
         assert_eq!(jumped.active_count, 1);
         assert_eq!(jumped.active_rows[4], 1.0);
+
+        // Direct > 1.0s jump without an empty frame must expire before re-association too.
+        let direct_jump = byte_tracker_step_core(
+            jumped.tracks.clone(),
+            &[230.0, 10.0, 270.0, 110.0],
+            &[0.9],
+            &[0],
+            &[0],
+            default_params(1.6, jumped.next_track_id),
+        )
+        .unwrap();
+        assert_eq!(direct_jump.active_count, 1);
+        assert_ne!(direct_jump.active_rows[4], 1.0);
 
         // 1.5s unobserved > 1.0s buffer -> expires
         let expired = byte_tracker_step_core(

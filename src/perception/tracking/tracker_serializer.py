@@ -40,11 +40,8 @@ class InstanceTrackerSerializer:
     #  Full scene-graph JSON  (SG-Nav / ConceptGraphs style)
     # ──────────────────────────────────────────────────────────
 
-    def to_json(self, tracker: InstanceTracker) -> str:
-        """Export the complete hierarchical scene graph as a JSON string.
-
-        Equivalent to the original ``InstanceTracker.get_scene_graph_json()``.
-        """
+    def to_dict(self, tracker: InstanceTracker) -> dict:
+        """Export the complete hierarchical scene graph as a plain dict."""
         builder = tracker._scene_graph_builder
         room_inferencer = tracker._room_inferencer
         objects = tracker._objects
@@ -213,9 +210,7 @@ class InstanceTrackerSerializer:
             if dangerous_phantoms:
                 summary_parts.append(f"⚠️ {len(dangerous_phantoms)} dangerous phantom objects predicted")
 
-        from runtime.utils.sanitize import safe_json_dumps
-
-        scene_graph_dict = {
+        return {
             "timestamp": time.time(),
             "frame_id": _INSTANCE_TRACKER_MAP_FRAME_ID,
             "graph_level": "hierarchical",
@@ -238,7 +233,12 @@ class InstanceTrackerSerializer:
             "belief_propagation": bp_diag,
             "summary": " | ".join(summary_parts),
         }
-        return safe_json_dumps(scene_graph_dict)
+
+    def to_json(self, tracker: InstanceTracker) -> str:
+        """Export the complete hierarchical scene graph as a JSON string."""
+        from runtime.utils.sanitize import safe_json_dumps
+
+        return safe_json_dumps(self.to_dict(tracker))
 
     # ──────────────────────────────────────────────────────────
     #  Scene diff (DovSG dynamic update)

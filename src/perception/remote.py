@@ -78,13 +78,25 @@ def _features(response: Any) -> list[np.ndarray]:
 class RemoteDetector(_RemoteClient, DetectorBase):
     """Send RGB only to the server and keep depth projection on the Host."""
 
+    has_internal_tracker = True
+    tracker_backend_name = "remote_native_bytetrack"
+
     def __init__(self, server_url: str, *, confidence: float = 0.3, timeout: float = 5.0) -> None:
         super().__init__(server_url, timeout=timeout)
         self.confidence = float(confidence)
         self._source_ts: float | None = None
+        self._stream_id = "default"
+        self._source_generation = 0
 
     def set_source_ts(self, source_ts: float) -> None:
         self._source_ts = float(source_ts)
+
+    def set_stream_context(self, stream_id: str, source_generation: int) -> None:
+        self._stream_id = str(stream_id or "default")
+        self._source_generation = int(source_generation or 0)
+
+    def reset_tracker(self) -> None:
+        self._source_generation += 1
 
     def detect(self, rgb: np.ndarray, text_prompt: str) -> list[Detection2D]:
         payload: dict[str, Any] = {
@@ -94,6 +106,9 @@ class RemoteDetector(_RemoteClient, DetectorBase):
         }
         if self._source_ts is not None:
             payload["source_ts"] = self._source_ts
+        if self._stream_id != "default" or self._source_generation != 0:
+            payload["stream_id"] = self._stream_id
+            payload["source_generation"] = self._source_generation
         response = self._request_json(
             "/observe",
             payload,
@@ -109,16 +124,17 @@ class RemoteDetector(_RemoteClient, DetectorBase):
             score = float(row.get("score", 0.0))
             if bbox.shape != (4,) or not np.isfinite(bbox).all() or not np.isfinite(score):
                 raise RuntimeError("remote_vision_invalid_detection")
-            detection = Detection2D(
-                bbox=bbox,
-                score=score,
-                label=str(row.get("label") or "person"),
-            )
             track_id = row.get("track_id")
-            detection.track_id = None if track_id is None else int(track_id)
             dino = row.get("dino_feature")
-            detection.dino_feature = None if dino is None else np.asarray(dino, dtype=np.float32)
-            detections.append(detection)
+            detections.append(
+                Detection2D(
+                    bbox=bbox,
+                    score=score,
+                    label=str(row.get("label") or "person"),
+                    track_id=None if track_id is None else int(track_id),
+                    dino_feature=None if dino is None else np.asarray(dino, dtype=np.float32),
+                )
+            )
         return detections
 
 

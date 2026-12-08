@@ -15,4 +15,6 @@ default = ["extension-module"]
 extension-module = ["dep:pyo3", "pyo3/extension-module"]
 
 [dependencies]
+lingtu_follow_core = { path = "../follow_core" }
 pyo3 = { version = "0.30", optional = true }
+serde_json = "1"

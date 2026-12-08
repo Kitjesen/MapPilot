@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..detection.detector_base import Detection2D
+from .native_byte_tracker import TrackerInput
 
 logger = logging.getLogger(__name__)
 
@@ -24,63 +25,7 @@ class TrackedDetection:
     det_idx: int = -1  # 对应原始 Detection2D 的索引 (用于回溯 mask)
 
 
-class _DetectionResults:
-    """将 list[Detection2D] 包装为 BYTETracker.update() 期望的接口。
-
-    BYTETracker/BOTSORT 要求 results 对象支持:
-      - results.conf    → (N,) float32 置信度
-      - results.cls     → (N,) float32 类别 ID
-      - results.xywh    → (N, 4) float32 [cx, cy, w, h]
-      - results.xyxy    → (N, 4) float32 [x1, y1, x2, y2]  (GMC 用)
-      - results[mask]   → 同类型子集 (布尔索引)
-      - len(results)    → int
-    """
-
-    def __init__(self, dets: list[Detection2D]):
-        n = len(dets)
-        if n == 0:
-            self.conf = np.empty((0,), dtype=np.float32)
-            self.cls = np.empty((0,), dtype=np.float32)
-            self._xyxy = np.empty((0, 4), dtype=np.float32)
-            self._orig_indices: list[int] = []
-        else:
-            self.conf = np.array([d.score for d in dets], dtype=np.float32)
-            self.cls = np.array([d.class_id for d in dets], dtype=np.float32)
-            self._xyxy = np.vstack([d.bbox.astype(np.float32) for d in dets])
-            self._orig_indices = list(range(n))
-
-    @property
-    def xywh(self) -> np.ndarray:
-        """xyxy → [cx, cy, w, h]"""
-        if len(self._xyxy) == 0:
-            return np.empty((0, 4), dtype=np.float32)
-        x1, y1, x2, y2 = self._xyxy[:, 0], self._xyxy[:, 1], self._xyxy[:, 2], self._xyxy[:, 3]
-        cx = (x1 + x2) / 2.0
-        cy = (y1 + y2) / 2.0
-        w = x2 - x1
-        h = y2 - y1
-        return np.stack([cx, cy, w, h], axis=-1)
-
-    @property
-    def xyxy(self) -> np.ndarray:
-        return self._xyxy
-
-    def __len__(self) -> int:
-        return len(self.conf)
-
-    def __getitem__(self, mask) -> _DetectionResults:
-        """支持布尔或整数索引，返回子集。"""
-        obj = _DetectionResults.__new__(_DetectionResults)
-        obj.conf = self.conf[mask]
-        obj.cls = self.cls[mask]
-        obj._xyxy = self._xyxy[mask]
-        # 处理布尔 mask 和整数索引两种情况
-        if isinstance(mask, (np.ndarray,)) and mask.dtype == bool:
-            obj._orig_indices = [self._orig_indices[i] for i, m in enumerate(mask) if m]
-        else:
-            idx = np.arange(len(self.conf))[mask]
-            obj._orig_indices = [self._orig_indices[i] for i in idx]
-        return obj
+_DetectionResults = TrackerInput
 
 
 def _build_botsort_args(
@@ -227,8 +172,15 @@ class BPUTracker:
             match_thresh=args.match_thresh,
         )
 
-    def track(self, frame_or_bgr, text_prompt: str) -> list[TrackedDetection]:
+    def track(
+        self,
+        frame_or_bgr,
+        text_prompt: str,
+        *,
+        source_ts: float | None = None,
+    ) -> list[TrackedDetection]:
         """Run BPU detection and 2-D tracking from either BGR arrays or NV12 Images."""
+        self._last_dets = []
         is_nv12 = (
             hasattr(frame_or_bgr, "format")
             and getattr(frame_or_bgr.format, "name", None) == "NV12"
@@ -270,9 +222,12 @@ class BPUTracker:
         self._last_dets = dets
 
         t1 = time.perf_counter()
-        results = _DetectionResults(dets)
+        results = TrackerInput(dets)
 
-        raw_tracks = self._tracker.update(results, tracker_frame)
+        if self._tracker_type == "native_bytetrack" and source_ts is not None:
+            raw_tracks = self._tracker.update(results, tracker_frame, timestamp=source_ts)
+        else:
+            raw_tracks = self._tracker.update(results, tracker_frame)
         self.last_track_ms = (time.perf_counter() - t1) * 1000.0
 
         if len(raw_tracks) == 0:

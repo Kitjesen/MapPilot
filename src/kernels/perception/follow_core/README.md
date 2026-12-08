@@ -1,0 +1,97 @@
+# TriLock — Tri-Tier Gated Cloud-Edge Person-Following Core (`lingtu_follow_core`)
+
+**Status:** Design specification and pure-Rust core implementation  
+**Applies to:** [`lingtu_follow_core`](Cargo.toml), [`lingtu_follow_rt`](../follow_rt/Cargo.toml), [`lingtu_followd`](../follow_rt/src/bin/lingtu_followd.rs), [`lingtu_vision_core`](../vision_core/Cargo.toml)  
+**Contract:** System 2 Cloud VLM (0–1 Hz async, optional) · System 1 Edge Rust (`15–30 Hz` target) · System 0 Native C++ 3D Nav & Safety (`50+ Hz`)
+
+![TriLock Architecture](docs/trilock-architecture.jpg)
+
+## Overview
+
+**TriLock** separates person following into three independent engineering gates and three runtime tiers so cloud latency never stalls safety and appearance uncertainty never hijacks navigation:
+
+> **Identity != Position != Motion**  
+> Cloud Timeout Never Stalls Safety · Native 3D Owns Final Stop
+
+| Tier | Runtime | Cadence | Stages & Responsibilities | Boundaries |
+| :--- | :--- | :--- | :--- | :--- |
+| **System 2** | Remote OpenAI-compatible VLM | 0–1 Hz async | **VLM Adjudicator**: NL selection (`RunVlmSelect`), Yellow-zone Re-ID (`RunVlmVerify`), selection poster review (`RunCandidateReview`) | Optional; `2.0 s` RTT budget, `<= 1` auto request in flight globally, `>= 1.0 s` cooldown |
+| **System 1** | Edge Rust (`lingtu_followd` / `lingtu_follow_core` / `lingtu_vision_core` PyO3 bridge) | 15–30 Hz target *(live SHM/Zenoh intake currently capped at `66 ms` / ~15 Hz; cloud-free edge autonomy requires local TensorRT YOLO & DINO engines)* | **1. Perceive & Track** -> **2. Tri-Zone Gate & Memory** -> **3. Motion & Recovery** | Pure Rust `#![forbid(unsafe_code)]`, zero `pyo3` inside `lingtu_follow_rt` / `lingtu_gateway`, zero new Cargo deps |
+| **System 0** | Native C++ (`navd` + `SCAN` + `lingtu-driver`) | 50+ Hz | **3D OctoPlanner + SCAN** -> **Driver Arbitration & E-STOP** -> **Quadruped Robot** | Owns 3D voxel collision, final stop, and executable velocity; no 2D costmap override |
+
+---
+
+## Stage 1 — Perceive & Track (`intake.rs` · `projection.rs` · `byte_track.rs` · `candidates.rs`)
+
+- **RGB-D + 3D Odom Synchronization & Purity**: Projects bboxes into `map` frame from synchronized RGB, depth, camera intrinsics, and full 3D odometry quaternion attitude (`pose_quat_to_mat4`, `<= 0.10 s` RGB/odom/depth skew, matching camera dimensions). Missing map pose or stale depth clears `Detection3D.position = None` instead of leaking camera-frame XYZ onto navigation targets.
+- **2D MOT + Camera Motion Compensation (`ByteTracker2D`)**:
+  - **Attitude ray-shift prior**: `camera_ray_shift_prior` computes pixel displacement from `R_curr^T * R_prev * [0, 0, 1]` + `CameraShiftEstimator` MAD refinement.
+  - **Minimal OC-SORT** (*upstream ref: `noahcao/OC_SORT@8462e7e`*): Tracks pre-prediction `was_missed` and 3 camera-shift-compensated observations `(ts, center)` per track; applies **OCM** direction consistency bonus `0.2 * det_conf * (0.5 - theta / PI)` on high-score Round 1 (within raw IoU & class gates), **OCR** `obs_bbox` recovery before track spawn, and **ORU** velocity reset after missed frames.
+  - *Diff vs upstream `8462e7e`*: Retains LingTu's lightweight ByteTrack score thresholds, source-time decay, and LSAP solver instead of a 7D Kalman filter (`update()` and `update_with_yaw_delta()` stay intact).
+- **Non-Veto Poster Annotation**: `candidates::candidate_geometry_with_dims()` emits `"planar_hint": bool | null` during interactive target selection (`skew <= 0.10 s`, `valid_samples >= 64`, `valid_fraction >= 0.80`, `plane_rms_m <= 0.015`, `p90 - p10 <= 0.08`, `|foreground_gap_m| <= 0.05`) without auto-rejecting candidates or poisoning runtime tracking.
+
+---
+
+## Stage 2 — Tri-Zone Gate & Dual-Memory Identity (`person_tracker.rs` · `engine.rs` · `runtime.rs`)
+
+For stabilized candidates (`det_*` synthetic IDs excluded; `co_visible_ids` captured on lock frame 0 and refreshed per frame), `PersonTracker` computes three DINOv2 (`384`-D) cosine scores:
+- $A$: cosine to immutable lock vector `dino_reference`
+- $T$: $\max(A, \max_{v \in \text{dino\_verified\_views}} \cos(f, v))$ (pending `MATCH` verdicts excluded until fresh-frame commit)
+- $L$: $\max_{v \in \text{local\_views}} \cos(f, v)$
+
+With $G = \text{dino\_min\_similarity}$ (`0.65`), $M = \max(\text{dino\_margin}, 0.03)$, and $Y = \min(G, 0.45)$:
+
+| Zone | Condition | Behavior |
+| :--- | :--- | :--- |
+| **Pre-exclude** | Reviewed `non_person`, `co_visible_ids`, non-increasing `ts`, synthetic `det_*`, or kinematic jump `> 0.20 m + 3.0 m/s * dt` | Dropped prior to identity scoring |
+| **Green** | Same ID continuity (`gap <= 1.0 s`, `T >= G`), or short-gap predicted continuation (`gap <= 0.5 s`, `T >= G`), or 3-frame local reacquire (`T >= G`, margin `>= M`) | Fast local lock; zero cloud call |
+| **Yellow** | Not Green and (`T >= Y`, or back-view exception `0.35 <= T < Y && L >= 0.85` with continuity and `!crowd_overlap`) after 3 confirming frames | Async `RunVlmVerify` escalation (when VLM enabled) |
+| **Red** | Below Yellow thresholds (including `0.20` single stranger) | **Zero** VLM calls, **zero** crop copies, **zero** search pause |
+
+### Dual-Memory Anchor Isolation
+
+| Slot | Capacity | Writer Gate | Recall Privilege |
+| :--- | :--- | :--- | :--- |
+| `dino_reference` | 1 (`384`-D) | Initial lock only (immutable) | **Green** ($A$) |
+| `dino_verified_views` | `<= 8` (+ `<= 2` crops) | Fresh observation within `0.5 s` of VLM `MATCH`, continuous kinematics, and `cos(f_new, f_sent) >= G` | **Green** & **Yellow** ($T$) |
+| `local_views` | `<= 4` (`384`-D) | Stable ID `>= 3` hits, Green active, `A >= max(G, 0.65)`, `conf >= 0.75`, `!crowd_overlap` (`IoU <= 0.15`), novelty `< 0.95` | **Yellow back-view exception only** ($L$) |
+
+### Stale-Proof Async VLM Flight
+- `VerifyFlight` binds `(request_id, intent_generation, candidate_id, source_ts, evidence_seq, sent_mono, deadline_mono)`, paired with a global `Semaphore(1)` slot, `AbortHandle` preemption, `>= 1.0 s` cooldown, `<= 0.25 s` evidence age, and `2.0 s` `tokio::time::timeout`.
+- `VerifyOutcome::Timeout` / `Unavailable` immediately release the flight without inserting `OTHER` rejection backoff (`FollowEngine::expire_verification()` runs before early returns in both `on_observation` and `tick_watchdog`).
+
+---
+
+## Stage 3 — Motion & Recovery Policy (`motion.rs` · `engine.rs`)
+
+- **BreadcrumbTrail**: Retains up to `32` points / `8.0 s` (`>= 0.20 m` spacing, `> 0.5 s` gap clear, monotonic `0.25 m` reach cursor, cross-floor Z bounds `[-0.8, 2.2] m` & `<= 1.2 m` anchor jump). `next_goal()` uses corner-preserving chord-deviation lookahead (`MAX_CHORD_DEV_M = 0.15 m`) so straight legs do not stall against the `0.25 m` publish deadband while sharp L-corners still pass cleanly through the turn vertex.
+- **StandoffHysteresis** (*upstream ref: `open-navigation/opennav_docking@9d7819a`*): Enters `Hold` at `r <= follow_distance` (`1.5 m`), cancels an active distant sub-goal (`> goal_deadband_m`) with `visual_servo_standoff_hold`, and resumes `Advance` at `r >= follow_distance + 0.25 m`. *Diff vs upstream `9d7819a`*: Emits `2.5 Hz` bounded `map`-frame goals (`0.25 m` / `10 deg` deadbands) to `navd`/`SCAN` rather than direct `50 Hz` Twist commands.
+- **3D Freshness & Bounded Search**: Active goals cancel on `>= 0.5 s` 3D position loss (`visual_servo_position_stale`). When target is missing after `0.5 s`, a single `8.0 s` search episode runs (at most one `<= 2.0 s` VLM pause per episode).
+
+---
+
+## Verification & Claim Boundaries
+
+```powershell
+# Pure-Rust crates & closed-loop 12-scenario evaluation (offline, zero new external crates)
+cargo test -p lingtu_follow_core --release --offline
+cargo run --release --offline -p lingtu_follow_core --example follow_eval
+cargo test -p lingtu_follow_rt --offline
+cargo test -p lingtu_gateway --offline
+cargo test -p lingtu_vision_core --release --no-default-features --offline
+
+# Verify zero PyO3 linkage in runtime & gateway binaries
+cargo tree -p lingtu_gateway -p lingtu_follow_rt --offline
+
+# Build lingtu_vision_core PyO3 extension (exposes OcSortByteTracker & TriLockFollowEngine)
+$env:PYO3_PYTHON = (Resolve-Path ".venv\Scripts\python.exe").Path
+cargo build -p lingtu_vision_core --release --offline
+Copy-Item -Force build\cargo-target\release\lingtu_vision_core.dll build\kernels\lingtu_vision_core.pyd
+
+# Python parity, ONNX pipeline & MuJoCo closed-loop RGB-D follow acceptance
+.venv\Scripts\python.exe -m pytest tests/perception/test_trilock_py_engine.py tests/perception/test_rust_follow_core_parity.py -q
+.venv\Scripts\python.exe -m sim.scripts.mujoco.rgbd_follow_acceptance --smoke --engine trilock --out-dir build/trilock-mujoco-smoke
+.venv\Scripts\python.exe -m sim.scripts.mujoco.rgbd_follow_acceptance --lost-search-probe --engine trilock --out-dir build/trilock-mujoco-lost
+```
+
+**Claim boundary (`docs/testing.md`):** `cargo test`, `follow_eval`, and `pytest` prove local Rust/Python logic contracts and ONNX tensor wiring; `rgbd_follow_acceptance.py` with truth odometry proves MuJoCo RGB-D + native `navd`/`SCAN` + Thunder V4 physical locomotion as a component test, and does **not** constitute LTLIO SLAM or Jetson Orin NX / Unitree Go2 field-motion qualification.

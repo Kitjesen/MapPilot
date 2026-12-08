@@ -6,13 +6,6 @@ import pytest
 from decision.vision.person import PersonTracker
 
 
-@pytest.fixture(autouse=True)
-def _require_remote_identity_gate(monkeypatch):
-    # These tests exercise the remote-verification gate. Strong local DINO
-    # reacquisition is covered in test_person_tracker.py.
-    monkeypatch.setattr(PersonTracker, "LOCAL_REACQUIRE_MIN_SIMILARITY", 1.01)
-
-
 class Dino:
     def encode(self, crop):
         value = int(crop[0, 0, 0])
@@ -60,9 +53,9 @@ def external_dino(x=1.0, y=0.0):
     return feature
 
 
-def configured():
-    tracker = PersonTracker()
-    tracker.set_dino_encoder(Dino())
+def configured(dino_min_similarity: float = 0.90):
+    tracker = PersonTracker(dino_min_similarity=dino_min_similarity)
+    tracker.set_dino_encoder(BatchDino())
     tracker.lock_target(person("old"), np.ones((16, 16, 3), dtype=np.uint8))
     return tracker
 
@@ -86,7 +79,7 @@ def test_dino_cannot_replace_clip_text_selection():
 def test_changed_id_needs_three_consistent_dino_matches():
     tracker = configured()
     identity_id = tracker.status()["identity_id"]
-    frame = np.ones((16, 16, 3), dtype=np.uint8)
+    frame = np.full((16, 16, 3), 2, dtype=np.uint8)
     assert not tracker.update([person("new", ts=2)], frame)
     assert not tracker.update([person("new", ts=3)], frame)
     assert not tracker.update([person("new", ts=4)], frame)
@@ -125,7 +118,7 @@ def test_lock_uses_provided_dino_feature_without_encoding_crop():
 
 def test_provided_candidate_features_skip_single_and_batch_encoding():
     encoder = BatchDino()
-    tracker = PersonTracker()
+    tracker = PersonTracker(dino_min_similarity=0.90)
     tracker.set_dino_encoder(encoder)
     initial = person("old")
     initial["dino_feature"] = external_dino()
@@ -134,7 +127,7 @@ def test_provided_candidate_features_skip_single_and_batch_encoding():
 
     for timestamp in (8.0, 8.03, 8.06):
         candidates = [person("returned", ts=timestamp), person("other", ts=timestamp, bbox=(16, 0, 32, 16))]
-        candidates[0]["dino_feature"] = external_dino()
+        candidates[0]["dino_feature"] = external_dino(0.8, 0.6)
         candidates[1]["dino_feature"] = external_dino(0.0, 1.0)
         assert not tracker.update(candidates, frame)
 
@@ -208,7 +201,7 @@ def test_wrong_person_with_same_tracker_id_cannot_poison_reference_or_position()
 
 
 def test_visible_current_id_is_not_stolen_by_a_higher_scoring_distractor():
-    tracker = configured()
+    tracker = configured(dino_min_similarity=0.65)
 
     class ViewChanged:
         calls = 0
@@ -398,7 +391,7 @@ def test_batch_failure_falls_back_to_per_candidate_errors():
     assert encoder.single_calls == [1, 2]
 
 
-def test_dino_path_does_not_reencode_unused_clip_or_osnet_appearance():
+def test_dino_path_does_not_reencode_unused_clip_appearance():
     class CountingEncoder:
         def __init__(self):
             self.calls = 0
@@ -417,17 +410,14 @@ def test_dino_path_does_not_reencode_unused_clip_or_osnet_appearance():
 
     tracker = PersonTracker()
     dino = CountingEncoder()
-    osnet = CountingEncoder()
     clip = CountingClip()
     tracker.set_dino_encoder(dino)
-    tracker.set_osnet_encoder(osnet)
     tracker.set_clip_encoder(clip)
     frame = np.ones((16, 16, 3), np.uint8)
     tracker.lock_target(person("old"), frame)
 
     assert tracker.update([person("old", ts=1.03)], frame)
     assert dino.calls == 2
-    assert osnet.calls == 1
     assert clip.image_calls == 1
 
 
@@ -449,7 +439,7 @@ def test_single_long_absence_candidate_does_not_run_clip_ranking():
     clip = CountingClip()
     tracker.set_clip_encoder(clip)
     tracker._description = "target"
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
 
     for timestamp in (8.00, 8.03, 8.06):
         assert not tracker.update([person("returned", ts=timestamp)], frame)
@@ -520,7 +510,7 @@ def test_dino_failure_does_not_fall_back_to_an_unverified_new_identity():
 def test_return_after_long_absence_keeps_reference_and_reseeds_position():
     tracker = configured()
     reference = tracker._person.dino_reference.copy()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     assert tracker.has_identity_reference
     assert not tracker.update([], frame)
     assert tracker.status()["dino_event"] == "target_absent"
@@ -584,7 +574,7 @@ def test_context_recovery_waypoint_stays_between_robot_and_confirmed_target():
 
 def test_reused_same_id_after_absence_also_needs_confirmation():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     assert not tracker.update([person("old", ts=8)], frame)
     assert not tracker.update([person("old", ts=8.03)], frame)
     assert not tracker.update([person("old", ts=8.06)], frame)
@@ -594,7 +584,7 @@ def test_reused_same_id_after_absence_also_needs_confirmation():
 
 def test_duplicate_frames_do_not_complete_reacquisition():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for _ in range(5):
         assert not tracker.update([person("returned", ts=8)], frame)
     assert not tracker.update([person("returned", ts=8.03)], frame)
@@ -647,7 +637,7 @@ def test_depth_outlier_cannot_poison_velocity_position_or_identity():
 def test_other_verdict_cannot_change_identity_position_or_reference():
     tracker = configured()
     identity_id = tracker.status()["identity_id"]
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8, 8.03, 8.06):
         assert not tracker.update([person("other", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -663,7 +653,7 @@ def test_other_verdict_cannot_change_identity_position_or_reference():
 
 def test_verified_view_recovers_new_pose_without_replacing_original():
     tracker = configured()
-    frame = np.full((16,16,3),2,np.uint8)
+    frame = np.full((16,16,3),3,np.uint8)
     for timestamp in (8,8.03,8.06):
         assert not tracker.update([person("returned",ts=timestamp)],frame)
     approve(tracker)
@@ -675,7 +665,7 @@ def test_verified_view_recovers_new_pose_without_replacing_original():
 
 def test_late_match_after_stop_and_teleport_after_verification_are_rejected():
     tracker=configured()
-    frame=np.ones((16,16,3),np.uint8)
+    frame=np.full((16,16,3),2,np.uint8)
     for timestamp in (8,8.03,8.06):
         tracker.update([person("returned",ts=timestamp)],frame)
     approve(tracker)
@@ -687,7 +677,7 @@ def test_late_match_after_stop_and_teleport_after_verification_are_rejected():
 
 def test_verification_does_not_survive_an_intervening_absence():
     tracker=configured()
-    frame=np.ones((16,16,3),np.uint8)
+    frame=np.full((16,16,3),2,np.uint8)
     for timestamp in (8,8.03,8.06):
         tracker.update([person("returned",ts=timestamp)],frame)
     approve(tracker)
@@ -729,7 +719,7 @@ def test_same_id_view_change_is_verified_without_waiting_for_a_long_absence():
 
 def test_visible_candidate_can_retry_a_false_other_after_the_cooldown():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -748,7 +738,7 @@ def test_visible_candidate_can_retry_a_false_other_after_the_cooldown():
 def test_unknown_candidate_does_not_delay_verifying_another_person():
     tracker = configured()
     identity_id = tracker.status()["identity_id"]
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8, 8.03, 8.06):
         tracker.update([person("uncertain", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -851,7 +841,7 @@ def test_trusted_rgb_reference_is_added_only_after_fresh_verified_acceptance():
 
 def test_other_uses_bounded_progressive_retry_for_unchanged_evidence():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -869,14 +859,26 @@ def test_other_uses_bounded_progressive_retry_for_unchanged_evidence():
 
 
 def test_unknown_can_retry_early_when_target_evidence_improves():
-    tracker = configured()
-    frame = np.full((16, 16, 3), 2, np.uint8)
+    class StepDino:
+        @staticmethod
+        def encode(crop):
+            value = int(crop[0, 0, 0])
+            if value == 1:
+                return np.array([1.0, 0.0])
+            if value == 2:
+                return np.array([0.8, 0.6])
+            return np.array([0.5, np.sqrt(1 - 0.25)])
+
+    tracker = PersonTracker(dino_min_similarity=0.90)
+    tracker.set_dino_encoder(StepDino())
+    tracker.lock_target(person("old"), np.ones((16, 16, 3), np.uint8))
+    frame = np.full((16, 16, 3), 3, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
     assert not tracker.resolve_identity("returned", pending["object"]["ts"], "UNKNOWN")
 
-    changed = np.ones((16, 16, 3), np.uint8)
+    changed = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.09, 8.12, 8.15):
         assert not tracker.update([person("returned", ts=timestamp)], changed)
     pending = tracker.identity_candidate()
@@ -886,7 +888,7 @@ def test_unknown_can_retry_early_when_target_evidence_improves():
 
 def test_unknown_uses_bounded_progressive_retry_for_unchanged_evidence():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -904,14 +906,26 @@ def test_unknown_uses_bounded_progressive_retry_for_unchanged_evidence():
 
 
 def test_other_can_retry_improved_evidence_without_authorizing_it():
-    tracker = configured()
-    poor = np.full((16, 16, 3), 2, np.uint8)
+    class StepDino:
+        @staticmethod
+        def encode(crop):
+            value = int(crop[0, 0, 0])
+            if value == 1:
+                return np.array([1.0, 0.0])
+            if value == 2:
+                return np.array([0.8, 0.6])
+            return np.array([0.5, np.sqrt(1 - 0.25)])
+
+    tracker = PersonTracker(dino_min_similarity=0.90)
+    tracker.set_dino_encoder(StepDino())
+    tracker.lock_target(person("old"), np.ones((16, 16, 3), np.uint8))
+    poor = np.full((16, 16, 3), 3, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], poor)
     pending = tracker.identity_candidate()
     assert not tracker.resolve_identity("returned", pending["object"]["ts"], "OTHER")
 
-    improved = np.ones((16, 16, 3), np.uint8)
+    improved = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.09, 8.12, 8.15):
         assert not tracker.update([person("returned", ts=timestamp)], improved)
     assert tracker.identity_candidate() is not None
@@ -921,7 +935,7 @@ def test_other_can_retry_improved_evidence_without_authorizing_it():
 
 def test_other_retry_level_is_bounded_before_interval_calculation():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     tracker._identity_retry_state["returned"] = {
@@ -951,7 +965,7 @@ def test_missing_rgb_discards_partial_candidate_evidence():
 
 def test_missing_rgb_rejects_an_inflight_identity_result():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     pending = tracker.identity_candidate()
@@ -962,7 +976,7 @@ def test_missing_rgb_rejects_an_inflight_identity_result():
 
 def test_missing_rgb_discards_a_queued_match_before_commit():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (8.00, 8.03, 8.06):
         tracker.update([person("returned", ts=timestamp)], frame)
     approve(tracker)
@@ -986,7 +1000,7 @@ def test_duplicate_verified_view_does_not_evict_distinct_reference_crops():
                 40: np.array([0.6, 0.0, 0.8]),
             }[value]
 
-    tracker = PersonTracker()
+    tracker = PersonTracker(dino_min_similarity=0.90)
     tracker.set_dino_encoder(Views())
     tracker.lock_target(person("old"), np.full((16, 16, 3), 10, np.uint8))
 
@@ -1000,6 +1014,7 @@ def test_duplicate_verified_view_does_not_evict_distinct_reference_crops():
     verify_view("side", 8.0, 20)
     verify_view("front", 10.0, 30)
     verify_view("back", 12.0, 40)
+    assert tracker.reset_observation_context()
     verify_view("side-again", 14.0, 20)
 
     assert [int(crop[0, 0, 0]) for crop in tracker._verified_reference_crops] == [30, 40]
@@ -1008,13 +1023,15 @@ def test_duplicate_verified_view_does_not_evict_distinct_reference_crops():
 
 def test_original_track_returning_cancels_a_pending_identity_check():
     tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    other_frame = np.full((16, 16, 3), 2, np.uint8)
     for timestamp in (1.6, 1.63, 1.66):
-        assert not tracker.update([person("other", ts=timestamp)], frame)
+        assert not tracker.update([person("other", ts=timestamp)], other_frame)
     assert tracker.identity_candidate()["object"]["id"] == "other"
 
+    frame = np.ones((16, 32, 3), np.uint8)
+    frame[:, 16:] = 2
     # The pending candidate is still visible; only the original track may resume.
-    assert tracker.update([person("old", ts=1.7), person("other", ts=1.7)], frame)
+    assert tracker.update([person("old", ts=1.7), person("other", ts=1.7, bbox=(16, 0, 32, 16))], frame)
     assert tracker.identity_candidate() is None
     assert tracker.status()["id"] == "old"
 
@@ -1047,120 +1064,67 @@ def test_a_short_id_break_with_different_appearance_still_needs_verification():
     assert tracker.status()["id"] == "old"
 
 
-def provisional():
-    tracker = PersonTracker(provisional_min_similarity=0.75)
-    tracker.set_dino_encoder(Dino())
-    frame = np.ones((16, 16, 3), dtype=np.uint8)
-    tracker.lock_target(person("old"), frame)
-    # Provisional returns are compared with how the target scored while tracked.
-    assert tracker.update([person("old", ts=1.03)], frame)
-    return tracker
-
-
-def test_untracked_target_has_no_provisional_return():
-    tracker = PersonTracker(provisional_min_similarity=0.75)
-    tracker.set_dino_encoder(Dino())
-    frame = np.ones((16, 16, 3), dtype=np.uint8)
-    tracker.lock_target(person("old"), frame)
-
-    for timestamp in (3.0, 3.03, 3.06):
-        assert not tracker.update([person("back", ts=timestamp, x=0.5)], frame)
-    assert tracker.status()["identity_provisional"] is False
-
-
-def test_lookalike_scoring_below_the_tracked_similarity_is_not_followed_provisionally():
-    class Lookalike(Dino):
-        def encode(self, crop):
-            return np.array([1.0, 0.0]) if int(crop[0, 0, 0]) == 1 else np.array([0.9, 0.43589])
-
-    tracker = PersonTracker(provisional_min_similarity=0.75)
-    tracker.set_dino_encoder(Lookalike())
-    tracker.lock_target(person("old"), np.ones((16, 16, 3), dtype=np.uint8))
-    assert tracker.update([person("old", ts=1.03)], np.ones((16, 16, 3), dtype=np.uint8))
-    lookalike = np.full((16, 16, 3), 3, np.uint8)
-
-    for timestamp in (3.0, 3.03, 3.06):
-        assert not tracker.update([person("similar", ts=timestamp, x=0.5)], lookalike)
-    assert tracker.status()["identity_provisional"] is False
-    assert tracker.identity_candidate()["object"]["id"] == "similar"
-
-
-def test_long_absence_return_near_the_loss_point_is_followed_provisionally():
-    tracker = provisional()
-    frame = np.ones((16, 16, 3), np.uint8)
-    reference = tracker._person.dino_feat.copy()
-
-    assert not tracker.update([person("back", ts=3.0, x=0.5)], frame)
-    assert not tracker.update([person("back", ts=3.03, x=0.5)], frame)
-    assert tracker.update([person("back", ts=3.06, x=0.5)], frame)
-    assert tracker.status()["identity_provisional"] is True
-    assert tracker.identity_candidate()["object"]["id"] == "back"
-    assert tracker.update([person("back", ts=3.09, x=0.55)], frame)
-    np.testing.assert_array_equal(tracker._person.dino_feat, reference)
-
-
-def test_far_return_still_waits_for_verification():
-    tracker = provisional()
-    frame = np.ones((16, 16, 3), np.uint8)
-
-    for timestamp in (3.0, 3.03, 3.06):
-        assert not tracker.update([person("far", ts=timestamp, x=3.5)], frame)
-    assert tracker.status()["identity_provisional"] is False
-    assert tracker.identity_candidate()["object"]["id"] == "far"
-
-
-def test_refused_provisional_restores_the_target_and_is_not_retried_provisionally():
-    tracker = provisional()
-    frame = np.ones((16, 16, 3), np.uint8)
-    for timestamp in (3.0, 3.03, 3.06):
-        tracker.update([person("back", ts=timestamp, x=0.5)], frame)
-    pending = tracker.identity_candidate()
-
-    assert not tracker.resolve_identity("back", pending["object"]["ts"], "OTHER")
-    assert tracker.consume_provisional_revocation() is True
-    assert tracker.consume_provisional_revocation() is False
-    assert tracker.status()["id"] == "old"
-    assert tracker._person.position[0] == 0.0
-    assert tracker._person.observation_ts == 1.03
-
-    for timestamp in (5.0, 5.03, 5.06, 5.09):
-        assert not tracker.update([person("back", ts=timestamp, x=0.5)], frame)
-    assert tracker.status()["identity_provisional"] is False
-
-
-def test_provisional_dropout_keeps_the_in_flight_check():
-    tracker = provisional()
-    frame = np.ones((16, 16, 3), np.uint8)
-    for timestamp in (3.0, 3.03, 3.06):
-        tracker.update([person("back", ts=timestamp, x=0.5)], frame)
-    pending = tracker.identity_candidate()
-
-    assert not tracker.update([], frame)
-    assert not tracker.update([person("bystander", ts=3.1, x=3.0)], frame)
-    assert tracker.consume_provisional_revocation() is False
-    assert tracker.update([person("back", ts=3.15, x=0.5)], frame)
-    assert tracker.resolve_identity("back", pending["object"]["ts"], "MATCH")
-    assert tracker.status()["identity_provisional"] is False
-
-
-def test_prepared_observations_still_match_the_current_track_while_a_check_is_pending():
-    tracker = provisional()
-    frame = np.ones((16, 16, 3), np.uint8)
-    for timestamp in (3.0, 3.03, 3.06):
-        tracker.update(tracker.prepare_observation([person("back", ts=timestamp, x=0.5)], frame), frame)
-    assert tracker.status()["identity_provisional"] is True
-
-    prepared = tracker.prepare_observation([person("back", ts=3.09, x=0.55)], frame)
-    assert tracker.update(prepared, frame)
-
-
 def test_original_track_returning_with_prepared_features_cancels_a_pending_check():
-    tracker = configured()
-    frame = np.ones((16, 16, 3), np.uint8)
+    tracker = PersonTracker(dino_min_similarity=0.90)
+    tracker.set_dino_encoder(BatchDino())
+    target_frame = np.ones((16, 16, 3), np.uint8)
+    tracker.lock_target(person("old"), target_frame)
+    other_frame = np.full((16, 16, 3), 2, np.uint8)  # sim 0.80 < 0.90 -> triggers VLM
     for timestamp in (1.6, 1.63, 1.66):
-        tracker.update(tracker.prepare_observation([person("other", ts=timestamp)], frame), frame)
+        tracker.update(tracker.prepare_observation([person("other", ts=timestamp)], other_frame), other_frame)
     assert tracker.identity_candidate() is not None
 
     observed = [person("old", ts=1.7), person("other", ts=1.7)]
-    assert tracker.update(tracker.prepare_observation(observed, frame), frame)
+    assert tracker.update(tracker.prepare_observation(observed, target_frame), target_frame)
     assert tracker.identity_candidate() is None
+
+
+def test_dino_min_similarity_controls_local_reacquire():
+    tracker = PersonTracker(dino_min_similarity=0.90)
+    tracker.set_dino_encoder(BatchDino())
+    target_frame = np.ones((16, 16, 3), np.uint8)
+    tracker.lock_target(person("old"), target_frame)
+    other_frame = np.full((16, 16, 3), 2, np.uint8)  # sim 0.80 < 0.90
+    for timestamp in (2.0, 2.03, 2.06):
+        assert not tracker.update([person("other", ts=timestamp)], other_frame)
+    assert tracker.status()["dino_event"] == "awaiting_identity_verification"
+    assert tracker.identity_candidate() is not None
+
+
+def test_stronger_candidate_not_starved_by_weak_pending():
+    tracker = PersonTracker(dino_min_similarity=0.90)
+    tracker.set_dino_encoder(Dino())
+    ref_crop = np.ones((16, 16, 3), np.uint8)
+    tracker.lock_target(
+        {**person("old", ts=1.0), "dino_feature": external_dino(1.0, 0.0)},
+        ref_crop,
+    )
+    weak = {**person("cand-b", ts=2.0), "dino_feature": external_dino(0.75, float(np.sqrt(1 - 0.75**2)))}
+    for timestamp in (2.0, 2.03, 2.06):
+        weak["ts"] = timestamp
+        assert not tracker.update([weak], ref_crop)
+    assert tracker.identity_candidate()["object"]["id"] == "cand-b"
+
+    # Stronger candidate C (sim ~0.98 > 0.75 + margin) supersedes/matches without starvation.
+    strong_feat = external_dino(0.98, float(np.sqrt(1 - 0.98**2)))
+    for timestamp in (2.10, 2.13):
+        c_obj = {**person("cand-c", ts=timestamp), "dino_feature": strong_feat}
+        b_obj = {**weak, "ts": timestamp}
+        assert not tracker.update([b_obj, c_obj], ref_crop)
+    c_obj = {**person("cand-c", ts=2.16), "dino_feature": strong_feat}
+    b_obj = {**weak, "ts": 2.16}
+    assert tracker.update([b_obj, c_obj], ref_crop) is True
+    assert tracker.status()["id"] == "cand-c"
+    assert tracker.identity_candidate() is None
+
+
+def test_precomputed_dino_feature_matches_without_encoder_or_frame():
+    tracker = PersonTracker(dino_min_similarity=0.80)
+    tracker.lock_target({**person("old", ts=1.0), "dino_feature": external_dino(1.0, 0.0)}, None)
+    assert tracker.has_identity_reference is True
+    assert tracker.update([{**person("old", ts=1.2), "dino_feature": external_dino(0.95, 0.31)}], None) is True
+    for timestamp in (2.0, 2.03):
+        assert not tracker.update([{**person("reid", ts=timestamp), "dino_feature": external_dino(0.96, 0.28)}], None)
+    assert tracker.update([{**person("reid", ts=2.06), "dino_feature": external_dino(0.96, 0.28)}], None) is True
+    assert tracker.status()["id"] == "reid"
+    assert tracker.status()["appearance_backend"] == "dino"

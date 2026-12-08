@@ -1819,6 +1819,39 @@ name = "lingtu_explore_core_rs"
 version = "0.1.0"
 
 [[package]]
+name = "lingtu_follow_core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "lingtu_follow_rt"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "lingtu_camera_rt",
+ "lingtu_follow_core",
+ "lingtu_nav_client",
+ "lingtu_zenoh_bus",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lingtu_gateway"
 version = "0.1.0"
 dependencies = [
@@ -1993,7 +2026,9 @@ dependencies = [
 name = "lingtu_vision_core"
 version = "0.1.0"
 dependencies = [
+ "lingtu_follow_core",
  "pyo3",
+ "serde_json",
 ]
 
 [[package]]

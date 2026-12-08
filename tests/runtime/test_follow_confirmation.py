@@ -214,3 +214,54 @@ def test_http_confirmation_preserves_lease_and_exact_observation(selection):
         assert client.post(route + '/confirm', json={**body, "target_id": "poster"}).status_code == 409
         assert client.post('/api/v1/follow/another/confirm', json=body).status_code == 422
     assert "confirm_follow_target" not in {info.func_name for info in servo.get_skill_infos()}
+
+
+def test_offline_operator_can_confirm_unreviewed_person_without_vision_llm():
+    servo = VisualServoModule(product_session_id="session")
+    servo.setup()
+    goals = []
+    servo.goal_pose.subscribe(goals.append)
+    receipt = servo.start_follow(description="person", require_confirmation=True)
+    ref = {key: receipt[key] for key in ("follow_task_id", "product_session_id")}
+    observe(servo, 1, ids=("person", "poster"))
+
+    preview = servo.get_follow_selection(**ref)
+    assert preview["review_state"] == "unavailable"
+    assert all(item["review_source"] == "unreviewed" for item in preview["candidates"])
+
+    # Rejects cached non_person tracks even offline, but accepts operator choice for unreviewed boxes.
+    servo._person_reviews.remember(
+        {"poster": {"kind": "non_person", "reason": "cached poster"}},
+        servo._follow_selection_evidence,
+        now=time.monotonic(),
+    )
+    observe(servo, 2, ids=("person", "poster"))
+    refreshed = servo.get_follow_selection(**ref, refresh=True)
+    assert refreshed["review_state"] == "unavailable"
+    assert servo.confirm_follow_target(**ref, target_id="poster", observation_sequence=refreshed["observation_sequence"])["reason"] == "person_not_verified"
+    assert goals == []
+
+    accepted = servo.confirm_follow_target(**ref, target_id="person", observation_sequence=refreshed["observation_sequence"])
+    assert accepted["accepted"] and accepted["confirmation_required"] is False
+    assert len(goals) == 1
+    servo.stop()
+
+
+def test_review_works_without_llm_module_using_internal_vision_loop():
+    async def chat(_messages, **_kwargs):
+        return json.dumps([
+            {"target_id": "person", "kind": "person", "reason": "real person"},
+            {"target_id": "poster", "kind": "non_person", "reason": "poster"},
+        ])
+
+    servo = VisualServoModule(product_session_id="session")
+    servo.setup()
+    servo._remote_vision_client = SimpleNamespace(chat=chat, supports_vision=True, is_available=lambda: True)
+    servo._refresh_vision_client()
+    receipt = servo.start_follow(description="person", require_confirmation=True)
+    ref = {key: receipt[key] for key in ("follow_task_id", "product_session_id")}
+    observe(servo)
+
+    preview = wait_review(servo, ref)
+    assert [item["kind"] for item in preview["candidates"]] == ["person", "non_person"]
+    servo.stop()

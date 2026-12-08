@@ -356,3 +356,39 @@ def test_sim_run_plan_forces_sim_scene_over_explicit_detector_override(monkeypat
     assert detector.world == (
         "sim/packages/worlds/industrial_park/physics/industrial_park_scene.xml"
     )
+
+
+def test_visual_servo_wires_nav_state() -> None:
+    """VisualServoModule receives NavigationState on host.bus for E-STOP handling."""
+    from lingtu.assembly.host.wiring.semantic import visual_servo_specs
+
+    context = build_wiring_context(
+        {"GatewayModule", "PerceptionModule", "VisualServoModule", "nav.goals", "host.bus"},
+        driver_module="ThunderDriver",
+        slam_profile="native_dds",
+    )
+    wires = {
+        (spec.out_module, spec.out_port, spec.in_module, spec.in_port)
+        for spec in visual_servo_specs(context)
+    }
+    assert ("host.bus", "navigation_state", "VisualServoModule", "navigation_state") in wires
+
+
+def test_real_plan_uses_robot_detector(monkeypatch) -> None:
+    """Real semantic profile plans resolve the robot's detector unless overridden."""
+    monkeypatch.setattr("lingtu.assembly.graph.processes._host_process_platform", lambda: "linux")
+    monkeypatch.setattr(
+        ProcessArtifact,
+        "from_repository_path",
+        classmethod(lambda cls, root, path: cls(str(path))),
+    )
+    default_plan = compile_profile_run_plan("semantic", "real", robot="doso/thunder_v4")
+    assert default_plan.host_config["detector"] == "bpu"
+
+    overridden = compile_profile_run_plan(
+        "semantic",
+        "real",
+        robot="doso/thunder_v4",
+        overrides={"detector": "yoloe"},
+    )
+    assert overridden.host_config["detector"] == "yoloe"

@@ -63,7 +63,7 @@ class Detection3D:
     id: str = ""
     label: str = ""
     confidence: float = 0.0
-    position: Vector3 = field(default_factory=Vector3)
+    position: Vector3 | None = field(default_factory=Vector3)
     bbox_2d: list[float] = field(default_factory=list)  # [x1, y1, x2, y2]
     clip_feature: np.ndarray | None = None  # 512-dim
     dino_feature: np.ndarray | None = None  # DINOv3 appearance feature
@@ -75,6 +75,8 @@ class Detection3D:
 
     def distance_to(self, other: Detection3D) -> float:
         """Euclidean distance to another detection."""
+        if self.position is None or other.position is None:
+            return math.inf
         dx = self.position.x - other.position.x
         dy = self.position.y - other.position.y
         dz = self.position.z - other.position.z
@@ -83,11 +85,16 @@ class Detection3D:
     # -- serialization ---------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
+        pos = (
+            [self.position.x, self.position.y, self.position.z]
+            if self.position is not None
+            else None
+        )
         return {
             "id": self.id,
             "label": self.label,
             "confidence": self.confidence,
-            "position": [self.position.x, self.position.y, self.position.z],
+            "position": pos,
             "bbox_2d": self.bbox_2d,
             "has_clip_feature": self.clip_feature is not None,
             "has_dino_feature": self.dino_feature is not None,
@@ -97,7 +104,9 @@ class Detection3D:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Detection3D:
         pos = d.get("position", [0, 0, 0])
-        if isinstance(pos, dict):
+        if pos is None:
+            position = None
+        elif isinstance(pos, dict):
             position = Vector3(float(pos.get("x", 0)), float(pos.get("y", 0)),
                                float(pos.get("z", 0)))
         else:
@@ -114,10 +123,14 @@ class Detection3D:
     def __repr__(self) -> str:
         clip_str = f", clip={self.clip_feature.shape}" if self.clip_feature is not None else ""
         dino_str = f", dino={self.dino_feature.shape}" if self.dino_feature is not None else ""
+        pos_str = (
+            f"[{self.position.x:.2f}, {self.position.y:.2f}, {self.position.z:.2f}]"
+            if self.position is not None
+            else "None"
+        )
         return (
             f"Detection3D(id='{self.id}', label='{self.label}', "
-            f"conf={self.confidence:.2f}, pos=[{self.position.x:.2f}, "
-            f"{self.position.y:.2f}, {self.position.z:.2f}]{clip_str}{dino_str})"
+            f"conf={self.confidence:.2f}, pos={pos_str}{clip_str}{dino_str})"
         )
 
 

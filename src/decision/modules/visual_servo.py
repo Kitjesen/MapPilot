@@ -13,6 +13,7 @@ import uuid
 from typing import Any
 
 from decision.vision.candidates import PersonReviewCache, candidate_geometry, review_person_candidates
+from decision.vision.follow_motion import FollowGoalPolicy, LostTargetSearch
 from decision.vision.follow_tasks import FollowTaskLedger
 from decision.vision.person import PersonTracker, verify_candidate
 from runtime.module import Module, skill
@@ -130,7 +131,6 @@ class VisualServoModule(Module, layer=4):
         person_appearance_cpu_threads: int = 4,
         person_appearance_min_similarity: float = 0.65,
         person_appearance_margin: float = 0.03,
-        person_provisional_min_similarity: float | None = 0.75,
         vision_service_url: str = "",
         product_session_id: str = "",
         lost_search_enabled: bool = True,
@@ -147,8 +147,6 @@ class VisualServoModule(Module, layer=4):
             dino_min_similarity=person_appearance_min_similarity,
             dino_margin=person_appearance_margin,
         )
-        # Provisional following is enabled per tick, only while a VLM verifier exists.
-        self._provisional_min_similarity = person_provisional_min_similarity
         self._target_distance = float(target_distance)
         self._person_text_model_path = person_text_model_path
         self._person_text_device = person_text_device
@@ -177,26 +175,24 @@ class VisualServoModule(Module, layer=4):
         self._observation_reason = "waiting_perception"
         self._target_last_seen = 0.0
         self._target_visible = False
-        self._lost_search_enabled = bool(lost_search_enabled)
-        self._lost_search_timeout_s = max(0.0, float(lost_search_timeout_s))
-        self._lost_search_step_rad = math.radians(max(10.0, float(lost_search_step_deg)))
-        self._lost_search_max_angle_rad = math.radians(max(0.0, float(lost_search_max_angle_deg)))
-        self._last_target_bearing_rad: float | None = None
-        self._last_target_exit_sign = 1
-        self._lost_search_active = False
-        self._lost_search_completed = False
-        self._lost_search_started_at = 0.0
-        self._lost_search_step_started_at = 0.0
-        self._lost_search_step = 0
-        self._lost_search_anchor_yaw = 0.0
-        self._lost_search_goal_yaw: float | None = None
+        self._lost_search = LostTargetSearch(
+            enabled=lost_search_enabled,
+            timeout_s=lost_search_timeout_s,
+            step_rad=math.radians(max(10.0, float(lost_search_step_deg))),
+            max_angle_rad=math.radians(max(0.0, float(lost_search_max_angle_deg))),
+            step_dwell_s=self._LOST_SEARCH_STEP_DWELL_S,
+            yaw_tolerance_rad=self._LOST_SEARCH_YAW_TOLERANCE_RAD,
+        )
 
         self._last_status_time = 0.0
+        self._last_follow_available: bool | None = None
         self._goal_interval_s = 1.0 / float(goal_rate_hz)
         self._goal_deadband_m = float(goal_deadband_m)
-        self._last_goal_position: tuple[float, float, float] | None = None
-        self._last_goal_yaw: float | None = None
-        self._last_goal_time = 0.0
+        self._goal_policy = FollowGoalPolicy(
+            goal_interval_s=self._goal_interval_s,
+            deadband_m=self._goal_deadband_m,
+            yaw_deadband_rad=self._GOAL_YAW_DEADBAND_RAD,
+        )
         self._goal_published = False
         self._navigation_tasks: set[str] = set()
         self._navigation_task_id: str | None = None
@@ -231,6 +227,9 @@ class VisualServoModule(Module, layer=4):
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._llm_module = None
+        self._vision_loop: asyncio.AbstractEventLoop | None = None
+        self._vision_loop_thread: threading.Thread | None = None
+        self._vision_loop_lock = threading.Lock()
         self._estop_active = False
 
     def on_system_modules(self, modules: dict) -> None:
@@ -256,11 +255,55 @@ class VisualServoModule(Module, layer=4):
     def can_select_follow_target(self) -> bool:
         """Return whether descriptive person selection is available."""
         self._refresh_vision_client()
-        return (
-            self._single_person_id() is not None
-            or self._person_tracker.has_image_selector
-            or self._vision_client is not None
-        )
+        return bool(self._person_tracker.has_image_selector or self._vision_client is not None)
+
+    def _vision_timeout_s(self) -> float:
+        raw = getattr(self._llm_module, "_timeout_sec", None)
+        try:
+            value = float(raw) if raw is not None else 15.0
+        except (TypeError, ValueError):
+            value = 15.0
+        return value if math.isfinite(value) and value > 0.0 else 15.0
+
+    def _ensure_vision_loop(self) -> asyncio.AbstractEventLoop:
+        llm_loop = getattr(self._llm_module, "_loop", None)
+        if llm_loop is not None and llm_loop.is_running():
+            return llm_loop
+        with self._vision_loop_lock:
+            if self._vision_loop is not None and self._vision_loop.is_running():
+                return self._vision_loop
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _run() -> None:
+                asyncio.set_event_loop(loop)
+                loop.call_soon(ready.set)
+                loop.run_forever()
+
+            thread = threading.Thread(target=_run, name="vs_vision_loop", daemon=True)
+            thread.start()
+            ready.wait(timeout=2.0)
+            self._vision_loop = loop
+            self._vision_loop_thread = thread
+            return loop
+
+    def _stop_vision_loop(self) -> None:
+        with self._vision_loop_lock:
+            loop = self._vision_loop
+            thread = self._vision_loop_thread
+            self._vision_loop = None
+            self._vision_loop_thread = None
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        if loop is not None and not loop.is_closed():
+            loop.close()
+
+    def _submit_vision_coro(self, coro, *, timeout: float | None = None):
+        loop = self._ensure_vision_loop()
+        limit = self._vision_timeout_s() if timeout is None else timeout
+        return asyncio.run_coroutine_threadsafe(asyncio.wait_for(coro, timeout=limit), loop)
 
     def _single_person_id(self) -> str | None:
         if (
@@ -361,6 +404,7 @@ class VisualServoModule(Module, layer=4):
                 if callable(shutdown):
                     shutdown()
             self._owned_encoders.clear()
+        self._stop_vision_loop()
         super().stop()
 
     def _watch_perception(self) -> None:
@@ -376,8 +420,7 @@ class VisualServoModule(Module, layer=4):
                 self._intent_generation += 1
                 self._clear_target_selection()
                 self._clear_identity_verification()
-                self._clear_lost_search_state()
-                self._last_target_bearing_rad = None
+                self._lost_search.reset()
                 self._target_visible = False
                 self._cancel_navigation_goal("visual_servo_perception_stale")
                 self._latest_detections = []
@@ -419,14 +462,20 @@ class VisualServoModule(Module, layer=4):
             self._intent_generation += 1
             self._clear_target_selection()
             self._clear_identity_verification()
-            self._clear_lost_search_state()
-            self._last_target_bearing_rad = None
+            self._lost_search.reset()
             self._cancel_navigation_goal(reason or "visual_observation_context_changed")
             self._target_visible = False
             self._target_last_seen = 0.0
             if self._mode == MODE_FOLLOW:
-                if not self._person_tracker.reset_observation_context():
-                    task = self._follow_tasks.get(self._follow_task_id)
+                task = self._follow_tasks.get(self._follow_task_id)
+                awaiting_initial_pick = bool(
+                    (previous[0] == 0 and not self._person_tracker.target_selected)
+                    or (task is not None and task.get("confirmation_required"))
+                )
+                if awaiting_initial_pick:
+                    self._follow_selection = None
+                    self._follow_selection_evidence = {}
+                elif not self._person_tracker.reset_observation_context():
                     if task is not None and not task["terminal"]:
                         task.update(
                             state="cancelling",
@@ -434,6 +483,7 @@ class VisualServoModule(Module, layer=4):
                         )
                     self._reset_tracking_state()
                     self._finish_follow_cancel()
+                    self._publish_status(force=True)
         self._observation_boundary = boundary
         self._latest_observation = None
         self._person_reviews.clear()
@@ -471,8 +521,7 @@ class VisualServoModule(Module, layer=4):
                 self._intent_generation += 1
                 self._clear_target_selection()
                 self._clear_identity_verification()
-                self._clear_lost_search_state()
-                self._last_target_bearing_rad = None
+                self._lost_search.reset()
                 self._target_visible = False
                 self._motion_observation_ready = False
                 self._observation_reason = observation.reason or status
@@ -499,7 +548,6 @@ class VisualServoModule(Module, layer=4):
                 return
             self._latest_observation_source_ts = source_ts
 
-            follow_available_before = self.can_select_follow_target()
             previous_single_id = self._single_person_id()
             self._last_perception_time = time.monotonic()
             self._observation_reason = ""
@@ -518,14 +566,15 @@ class VisualServoModule(Module, layer=4):
                 source_ts if self._latest_detections else 0.0
             )
             self._latest_observation = observation
-            self._person_reviews.update(
-                self._latest_detections, self._latest_bgr, source_ts,
-                map_valid=bool(
-                    observation.robot_pose is not None
-                    and observation.robot_pose.frame_id == VISUAL_SERVO_MAP_FRAME_ID
-                ),
-                now=time.monotonic(),
-            )
+            if self._mode == MODE_FOLLOW or self._follow_task_id or self._person_reviews.has_cached:
+                self._person_reviews.update(
+                    self._latest_detections, self._latest_bgr, source_ts,
+                    map_valid=bool(
+                        observation.robot_pose is not None
+                        and observation.robot_pose.frame_id == VISUAL_SERVO_MAP_FRAME_ID
+                    ),
+                    now=time.monotonic(),
+                )
             current_single_id = self._single_person_id()
             single_person_confirmed = current_single_id is not None and current_single_id == previous_single_id
             pose = observation.robot_pose
@@ -536,13 +585,7 @@ class VisualServoModule(Module, layer=4):
                 self._robot_pose = (pose.x, pose.y, pose.yaw)
                 self._robot_ground_z = pose.z
             # Support both saved-map localization (map_id set) and live mapless odometry (map_id empty).
-            self._motion_observation_ready = bool(
-                pose_valid
-                and all(
-                    detection.position is not None
-                    for detection in self._latest_detections
-                )
-            )
+            self._motion_observation_ready = bool(pose_valid)
             if self._mode == MODE_FIND:
                 self._tick_find()
             elif self._mode == MODE_FOLLOW:
@@ -554,7 +597,7 @@ class VisualServoModule(Module, layer=4):
                     or self._selection_image_matches()
                 ):
                     process_follow = True
-            elif follow_available_before != self.can_select_follow_target():
+            elif self._last_follow_available != self.can_select_follow_target():
                 self._publish_status(force=True)
 
         if process_follow:
@@ -616,6 +659,51 @@ class VisualServoModule(Module, layer=4):
                 logger.info("VisualServo: find mode - target='%s'", label)
             self._publish_status(force=True)
 
+    def _validate_follow_start(
+        self,
+        description: str,
+        target_id: str,
+        request_id: str,
+        client_id: str,
+        require_confirmation: bool,
+    ) -> dict | None:
+        if request_id and client_id:
+            task = self._follow_tasks.find_request(request_id, client_id)
+            if task is not None:
+                if (task["target"], task["target_id"], task.get("require_confirmation", False)) != (
+                    description, target_id, require_confirmation,
+                ):
+                    return self._follow_receipt(False, request_id, "request_id_conflict")
+                return self._follow_receipt(True, request_id, "replayed", task)
+        if not description and not target_id:
+            return self._follow_receipt(False, request_id, "follow_target_required")
+        reference = description.casefold().strip(" \t\r\n.,!?;:，。！？；：")
+        if not require_confirmation and not target_id and reference in self._UNBOUND_PERSON_REFERENCES:
+            return self._follow_receipt(False, request_id, "follow_target_ambiguous")
+        if self._goals is not None and not self._goals.visual_tasks_ready:
+            return self._follow_receipt(False, request_id, "recovering_visual_tasks")
+        current = self._follow_tasks.get(self._follow_task_id)
+        if current is not None and not current["terminal"]:
+            return self._follow_receipt(False, request_id, "follow_busy", current)
+        if self._navigation_tasks or self._mode != MODE_IDLE:
+            return self._follow_receipt(False, request_id, "visual_servo_busy")
+        return None
+
+    def precheck_start_follow(
+        self, description: str = "", target_id: str = "",
+        request_id: str = "", client_id: str = "",
+        require_confirmation: bool = False,
+    ) -> dict | None:
+        """Read-only admission check so mode switches never fire for rejected starts or replays."""
+        with self._state_lock:
+            return self._validate_follow_start(
+                description.strip(),
+                target_id.strip(),
+                str(request_id or ""),
+                str(client_id or ""),
+                require_confirmation,
+            )
+
     @skill(
         description=(
             "Start following one visually described person or an existing tracker identity. "
@@ -644,26 +732,11 @@ class VisualServoModule(Module, layer=4):
             description, target_id = description.strip(), target_id.strip()
             request_id = str(request_id or "")
             client_id = str(client_id or "")
-            if request_id and client_id:
-                task = self._follow_tasks.find_request(request_id, client_id)
-                if task is not None:
-                    if (task["target"], task["target_id"], task.get("require_confirmation", False)) != (
-                        description, target_id, require_confirmation,
-                    ):
-                        return self._follow_receipt(False, request_id, "request_id_conflict")
-                    return self._follow_receipt(True, request_id, "replayed", task)
-            if not description and not target_id:
-                return self._follow_receipt(False, request_id, "follow_target_required")
-            reference = description.casefold().strip(" \t\r\n.,!?;:，。！？；：")
-            if not require_confirmation and not target_id and reference in self._UNBOUND_PERSON_REFERENCES:
-                return self._follow_receipt(False, request_id, "follow_target_ambiguous")
-            if self._goals is not None and not self._goals.visual_tasks_ready:
-                return self._follow_receipt(False, request_id, "recovering_visual_tasks")
-            current = self._follow_tasks.get(self._follow_task_id)
-            if current is not None and not current["terminal"]:
-                return self._follow_receipt(False, request_id, "follow_busy", current)
-            if self._navigation_tasks or self._mode != MODE_IDLE:
-                return self._follow_receipt(False, request_id, "visual_servo_busy")
+            early = self._validate_follow_start(
+                description, target_id, request_id, client_id, require_confirmation,
+            )
+            if early is not None:
+                return early
 
             self._intent_generation += 1
             self._reset_tracking_state()
@@ -752,21 +825,25 @@ class VisualServoModule(Module, layer=4):
                 person = self._person_tracker.status() or {}
                 self._follow_selection_evidence = self._person_reviews.capture()
                 unreviewed = [candidate for candidate in candidates if candidate.get("kind") != "non_person"]
+                review_state = "unavailable" if unreviewed else "ready"
+                if review_state == "unavailable":
+                    for candidate in candidates:
+                        if candidate.get("kind") != "non_person":
+                            candidate.setdefault("review_source", "unreviewed")
                 self._follow_selection = {
                     "generation": self._intent_generation,
                     "observation_sequence": self._latest_observation_sequence,
                     "source_ts": self._latest_bgr_ts, "width": width, "height": height,
                     "image": "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii"),
                     "candidates": candidates, "suggested_target_id": str(person.get("id") or ""),
-                    "review_state": "unavailable" if unreviewed else "ready",
+                    "review_state": review_state,
                 }
-                loop = getattr(self._llm_module, "_loop", None)
-                if unreviewed and self._vision_client is not None and loop is not None and loop.is_running():
+                if unreviewed and self._vision_client is not None:
                     self._follow_selection["review_state"] = "reviewing"
-                    self._follow_selection_future = asyncio.run_coroutine_threadsafe(
-                        asyncio.wait_for(review_person_candidates(
+                    self._follow_selection_future = self._submit_vision_coro(
+                        review_person_candidates(
                             self._follow_selection["image"], unreviewed, self._vlm_chat,
-                        ), timeout=self._llm_module._timeout_sec), loop,
+                        ),
                     )
             future = self._follow_selection_future
             if future is not None and future.done():
@@ -781,7 +858,64 @@ class VisualServoModule(Module, layer=4):
                 except Exception as exc:
                     logger.warning("Follow candidate review failed: %s", exc)
                     self._follow_selection["review_state"] = "unavailable"
+                    for candidate in self._follow_selection["candidates"]:
+                        if candidate.get("kind") != "non_person" and "kind" not in candidate:
+                            candidate.setdefault("review_source", "unreviewed")
             return {"found": True, "confirmation_required": True, **self._follow_selection}
+
+    def _validate_follow_confirm(
+        self, follow_task_id: str, product_session_id: str, target_id: str,
+        observation_sequence: int, request_id: str,
+    ) -> dict | None:
+        task = self.get_follow_task(follow_task_id, product_session_id)
+        reason = ""
+        preview = self._follow_selection
+        if not task.get("found"):
+            reason = task.get("reason", "follow_task_not_found")
+        elif task["state"] != "running" or task["terminal"] or follow_task_id != self._follow_task_id:
+            reason = "follow_task_not_active"
+        elif not task.get("confirmation_required"):
+            same = task.get("confirmed_target_id") == target_id
+            return self._follow_receipt(
+                same, request_id,
+                "already_confirmed" if same else "target_already_confirmed",
+                self._follow_tasks[follow_task_id],
+            )
+        elif (preview is None or preview["observation_sequence"] != observation_sequence
+              or preview["generation"] != self._intent_generation):
+            reason = "selection_stale"
+        elif target_id not in {item["target_id"] for item in preview["candidates"]}:
+            reason = "selection_target_invalid"
+        elif preview["review_state"] not in {"ready", "unavailable"}:
+            reason = "person_not_verified"
+        elif preview["review_state"] == "ready" and not any(
+            item["target_id"] == target_id and item.get("kind") == "person" for item in preview["candidates"]
+        ):
+            reason = "person_not_verified"
+        elif preview["review_state"] == "unavailable" and any(
+            item["target_id"] == target_id and item.get("kind") == "non_person" for item in preview["candidates"]
+        ):
+            reason = "person_not_verified"
+        elif (self._last_perception_time <= 0
+              or time.monotonic() - self._last_perception_time > self._lost_timeout
+              or not self._selection_image_matches()):
+            reason = "waiting_selection_image"
+        elif not any(str(obj.id) == target_id and (obj.label or "").lower() in self._PERSON_LABELS
+                     for obj in self._person_reviews.filter(self._latest_detections)):
+            reason = "target_not_visible"
+        if reason:
+            return self._follow_receipt(False, request_id, reason)
+        return None
+
+    def precheck_confirm_follow(
+        self, follow_task_id: str, product_session_id: str, target_id: str,
+        observation_sequence: int, request_id: str = "",
+    ) -> dict | None:
+        """Read-only selection check so stale cards never trigger mode switches."""
+        with self._state_lock:
+            return self._validate_follow_confirm(
+                follow_task_id, product_session_id, target_id, observation_sequence, request_id,
+            )
 
     def confirm_follow_target(
         self, follow_task_id: str, product_session_id: str, target_id: str,
@@ -789,35 +923,11 @@ class VisualServoModule(Module, layer=4):
     ) -> dict:
         """Accept an operator's selection; this is intentionally not an Agent skill."""
         with self._state_lock:
-            task = self.get_follow_task(follow_task_id, product_session_id)
-            reason = ""
-            preview = self._follow_selection
-            if not task.get("found"):
-                reason = task.get("reason", "follow_task_not_found")
-            elif task["state"] != "running" or task["terminal"] or follow_task_id != self._follow_task_id:
-                reason = "follow_task_not_active"
-            elif not task.get("confirmation_required"):
-                same = task.get("confirmed_target_id") == target_id
-                return self._follow_receipt(same, request_id, "already_confirmed" if same else "target_already_confirmed",
-                                            self._follow_tasks[follow_task_id])
-            elif (preview is None or preview["observation_sequence"] != observation_sequence
-                  or preview["generation"] != self._intent_generation):
-                reason = "selection_stale"
-            elif target_id not in {item["target_id"] for item in preview["candidates"]}:
-                reason = "selection_target_invalid"
-            elif (preview["review_state"] != "ready" or not any(
-                item["target_id"] == target_id and item.get("kind") == "person" for item in preview["candidates"]
-            )):
-                reason = "person_not_verified"
-            elif (self._last_perception_time <= 0
-                  or time.monotonic() - self._last_perception_time > self._lost_timeout
-                  or not self._selection_image_matches()):
-                reason = "waiting_selection_image"
-            elif not any(str(obj.id) == target_id and (obj.label or "").lower() in self._PERSON_LABELS
-                         for obj in self._person_reviews.filter(self._latest_detections)):
-                reason = "target_not_visible"
-            if reason:
-                return self._follow_receipt(False, request_id, reason)
+            early = self._validate_follow_confirm(
+                follow_task_id, product_session_id, target_id, observation_sequence, request_id,
+            )
+            if early is not None:
+                return early
             # Discard any in-flight model choice before binding the operator's person.
             self._intent_generation += 1
             self._clear_target_selection()
@@ -1042,7 +1152,8 @@ class VisualServoModule(Module, layer=4):
                 if status.terminal:
                     self._navigation_task_id = None
                     self._goal_published = False
-                    self._clear_goal_request(keep_rate_limit=state == "failed")
+                    if state != "reached":
+                        self._clear_goal_request(keep_rate_limit=state == "failed")
             if status.terminal:
                 self._navigation_tasks.discard(task_id)
                 self._goal_requests.pop(task_id, None)
@@ -1079,11 +1190,17 @@ class VisualServoModule(Module, layer=4):
         self._target_visible = True
         self._target_last_seen = time.monotonic()
 
+        if target.position is None:
+            self._publish_status()
+            return
         target_position = (
             float(target.position.x),
             float(target.position.y),
             float(target.position.z),
         )
+        if not all(math.isfinite(value) for value in target_position):
+            self._publish_status()
+            return
         distance = math.hypot(
             target_position[0] - self._robot_pose[0],
             target_position[1] - self._robot_pose[1],
@@ -1103,6 +1220,18 @@ class VisualServoModule(Module, layer=4):
 
         self._publish_status()
 
+    def _standoff_position(
+        self,
+        target: tuple[float, float, float],
+        distance: float,
+    ) -> np.ndarray:
+        return FollowGoalPolicy.standoff_position(
+            self._robot_pose,
+            self._robot_ground_z,
+            target,
+            distance,
+        )
+
     def _find_target_detection(self) -> Detection3D | None:
         target_lower = self._target_label.lower()
         matches = [
@@ -1115,26 +1244,6 @@ class VisualServoModule(Module, layer=4):
             )
         ]
         return max(matches, key=lambda detection: detection.confidence, default=None)
-
-    def _standoff_position(
-        self,
-        target: tuple[float, float, float],
-        distance: float,
-    ) -> np.ndarray:
-        robot_x, robot_y, _ = self._robot_pose
-        dx = target[0] - robot_x
-        dy = target[1] - robot_y
-        target_distance = math.hypot(dx, dy)
-        if target_distance <= distance or target_distance < 1e-6:
-            return np.array([robot_x, robot_y, self._robot_ground_z])
-        travel = target_distance - distance
-        return np.array(
-            [
-                robot_x + dx / target_distance * travel,
-                robot_y + dy / target_distance * travel,
-                self._robot_ground_z,
-            ]
-        )
 
     def _process_follow_frame(self, *, single_person_confirmed: bool = False) -> None:
         """Prepare appearance outside state locks, then commit only the current frame."""
@@ -1215,7 +1324,7 @@ class VisualServoModule(Module, layer=4):
             crop = None
             if matched_bgr is not None:
                 crop = PersonTracker._crop_person(matched_bgr, exact_objects[0])
-            if self._person_tracker.has_dino_encoder and crop is None:
+            if self._person_tracker.has_dino_encoder and crop is None and exact_objects[0].get("dino_feature") is None:
                 self._target_visible = False
                 self._publish_status()
                 return
@@ -1224,33 +1333,14 @@ class VisualServoModule(Module, layer=4):
             self._follow_select_method = "id"
             selected_from_current_frame = True
 
-        elif self._follow_select_method and self._person_tracker.is_lost():
-            if not self._lost_search_active:
-                self._cancel_navigation_goal("visual_servo_target_lost")
+        elif self._follow_select_method and self._person_tracker.is_lost() and not self._lost_search.active:
+            self._cancel_navigation_goal("visual_servo_target_lost")
             if not self._person_tracker.has_identity_reference:
-                self._clear_lost_search_state()
-                self._last_target_bearing_rad = None
+                self._lost_search.reset()
                 self._person_tracker.reset()
                 self._person_tracker.set_description(self._target_label)
                 self._follow_select_pending = True
                 self._follow_select_method = ""
-
-        # Legacy selectors must choose again after their Re-ID window. A DINO
-        # identity reference stays locked so later frames can recover the same
-        # person instead of treating a visible bystander as a new selection.
-        if self._target_id is None and (
-            self._follow_select_method
-            and not self._follow_select_pending
-            and not self._follow_select_running
-            and not self._person_tracker.has_identity_reference
-            and self._person_tracker.needs_vlm_reselect()
-        ):
-            logger.info("VisualServo: follow target lost - re-selecting '%s'", self._target_label)
-            self._cancel_navigation_goal("visual_servo_target_lost")
-            self._person_tracker.reset()
-            self._person_tracker.set_description(self._target_label)
-            self._follow_select_pending = True
-            self._follow_select_method = ""
 
         # Lock onto the described person before plain tracking (once per follow).
         if (
@@ -1290,16 +1380,10 @@ class VisualServoModule(Module, layer=4):
             self._publish_status()
             return
 
-        self._person_tracker.set_provisional_min_similarity(
-            self._provisional_min_similarity if self._vision_client is not None else None
-        )
-        # Track (BGR frame for CLIP/OSNet Re-ID) and emit follow waypoint.
         self._target_visible = selected_from_current_frame or self._person_tracker.update(
             scene_objects,
             matched_bgr,
         )
-        if self._person_tracker.consume_provisional_revocation():
-            self._cancel_navigation_goal("visual_servo_identity_revoked")
         if not self._target_visible:
             candidate = self._person_tracker.identity_candidate()
             if (
@@ -1308,21 +1392,36 @@ class VisualServoModule(Module, layer=4):
             ):
                 self._start_identity_verification(candidate)
             person = self._person_tracker.status()
-            last_seen = float((person or {}).get("last_seen") or 0.0)
-            missing_for_s = time.time() - last_seen if last_seen > 0.0 else math.inf
+            last_seen_mono = float((person or {}).get("last_seen_mono") or 0.0)
+            missing_for_s = time.monotonic() - last_seen_mono if last_seen_mono > 0.0 else math.inf
             if missing_for_s >= self._MISSING_DETECTION_GRACE_S:
-                if not self._lost_search_active and (self._goal_published or self._navigation_tasks):
+                if not self._lost_search.active and (self._goal_published or self._navigation_tasks):
                     if self._navigation_state != "cancel_requested":
                         self._cancel_navigation_goal("visual_servo_target_lost")
                 else:
-                    self._maybe_tick_lost_search(
-                        time.monotonic(),
-                        candidate_pending=(candidate is not None),
+                    now_mono = time.monotonic()
+                    action, target_yaw = self._lost_search.tick(
+                        now_mono,
+                        self._robot_pose,
+                        motion_ready=self._motion_observation_ready,
+                        has_active_goal=bool(self._goal_published or self._navigation_tasks),
+                        paused=(candidate is not None or self._follow_verify_running),
                     )
+                    if action == "pause":
+                        self._cancel_navigation_goal("visual_servo_search_paused")
+                    elif action == "exhausted":
+                        self._cancel_navigation_goal("visual_servo_search_exhausted")
+                    elif action == "rotate" and target_yaw is not None:
+                        rx, ry, _ = self._robot_pose
+                        if self._publish_goal_from_3d(
+                            np.array([rx, ry, self._robot_ground_z]),
+                            yaw=target_yaw,
+                        ):
+                            self._lost_search.record_goal_sent(target_yaw, now_mono)
             self._publish_status()
             return
 
-        # A provisionally followed return still owes the VLM its identity check.
+        # An unverified return still needs its VLM identity check.
         candidate = self._person_tracker.identity_candidate()
         if candidate is not None and self._vision_client is not None:
             self._start_identity_verification(candidate)
@@ -1333,12 +1432,26 @@ class VisualServoModule(Module, layer=4):
             self._target_id = current_track_id
 
         person_position = self._person_tracker.get_person_position()
-        self._record_visible_target_motion(person_position, tracked)
+        bbox = getattr(self._person_tracker._person, "bbox", None)
+        img_width = float(self._latest_bgr.shape[1]) if self._latest_bgr is not None else None
+        self._lost_search.record_visible(
+            self._robot_pose,
+            person_position,
+            (tracked or {}).get("velocity"),
+            bbox,
+            img_width,
+        )
 
         waypoint = self._person_tracker.get_follow_waypoint(list(self._robot_pose))
-        if waypoint is not None and self._motion_observation_ready:
+        if (
+            waypoint is not None
+            and self._motion_observation_ready
+            and math.isfinite(float(waypoint["x"]))
+            and math.isfinite(float(waypoint["y"]))
+            and math.isfinite(self._robot_ground_z)
+        ):
             person_yaw = None
-            if person_position is not None:
+            if person_position is not None and all(math.isfinite(float(value)) for value in person_position[:2]):
                 person_yaw = math.atan2(
                     person_position[1] - self._robot_pose[1],
                     person_position[0] - self._robot_pose[0],
@@ -1373,8 +1486,8 @@ class VisualServoModule(Module, layer=4):
                         float(getattr(obj.position, "y", 0)),
                         float(getattr(obj.position, "z", 0)),
                     ]
-                    if obj.position
-                    else [0, 0, 0],
+                    if obj.position is not None
+                    else None,
                     "bbox": list(obj.bbox_2d),
                     "confidence": float(getattr(obj, "confidence", 0.5)),
                     "dino_feature": getattr(obj, "dino_feature", None),
@@ -1482,9 +1595,6 @@ class VisualServoModule(Module, layer=4):
     ) -> None:
         """Background thread: run async VLM person selection (look at crops)."""
         try:
-            loop = getattr(self._llm_module, "_loop", None)
-            if loop is None:
-                raise RuntimeError("LLMModule is not running")
             reference_crop = (
                 self._follow_reference_crop.copy()
                 if self._follow_reference_crop is not None
@@ -1509,14 +1619,7 @@ class VisualServoModule(Module, layer=4):
                 )
                 return idx, verdict
 
-            # The shared API client's connections belong to the LLMModule loop.
-            future = asyncio.run_coroutine_threadsafe(
-                asyncio.wait_for(
-                    select_and_verify(),
-                    timeout=self._llm_module._timeout_sec,
-                ),
-                loop,
-            )
+            future = self._submit_vision_coro(select_and_verify())
             with self._state_lock:
                 if generation != self._intent_generation:
                     future.cancel()
@@ -1539,9 +1642,34 @@ class VisualServoModule(Module, layer=4):
                 ):
                     return
                 if selected is not None:
-                    self._person_tracker.lock_target(selected, crops[idx])
+                    selected_id = str(selected.get("id") or "")
+                    lock_obj = selected
+                    lock_crop = crops[idx]
+                    fresh_det = None
+                    if selected_id and (
+                        self._last_perception_time > 0.0
+                        and time.monotonic() - self._last_perception_time <= self._lost_timeout
+                    ):
+                        fresh_det = next(
+                            (
+                                det for det in self._person_reviews.filter(self._latest_detections)
+                                if str(det.id or "") == selected_id
+                                and (det.label or "").lower() in self._PERSON_LABELS
+                            ),
+                            None,
+                        )
+                    if fresh_det is not None:
+                        fresh_obj = self._scene_objects_from_detections([fresh_det])[0]
+                        if self._selection_image_matches() and self._latest_bgr is not None:
+                            fresh_crop = PersonTracker._crop_person(self._latest_bgr, fresh_obj)
+                            if fresh_crop is not None:
+                                lock_crop = fresh_crop
+                        if lock_crop is crops[idx] and "_appearance" in selected:
+                            fresh_obj["_appearance"] = selected["_appearance"]
+                        lock_obj = fresh_obj
+                    self._person_tracker.lock_target(lock_obj, lock_crop)
                     if self._follow_reference_crop is None:
-                        self._follow_reference_crop = crops[idx].copy()
+                        self._follow_reference_crop = lock_crop.copy()
                     self._follow_select_method = "vlm"
                 else:
                     self._follow_select_method = "unavailable"
@@ -1631,23 +1759,16 @@ class VisualServoModule(Module, layer=4):
         """Verify a DINO reacquisition without committing its pose."""
         generation = request_key[0]
         try:
-            loop = getattr(self._llm_module, "_loop", None)
-            if loop is None:
-                raise RuntimeError("LLMModule is not running")
-            future = asyncio.run_coroutine_threadsafe(
-                asyncio.wait_for(
-                    verify_candidate(
-                        desc,
-                        crop,
-                        candidate_id,
-                        self._vlm_chat,
-                        reference_crop_bgr=reference,
-                        reference_crops_bgr=reference_crops,
-                        candidate_crops_bgr=candidate_crops,
-                    ),
-                    timeout=self._llm_module._timeout_sec,
+            future = self._submit_vision_coro(
+                verify_candidate(
+                    desc,
+                    crop,
+                    candidate_id,
+                    self._vlm_chat,
+                    reference_crop_bgr=reference,
+                    reference_crops_bgr=reference_crops,
+                    candidate_crops_bgr=candidate_crops,
                 ),
-                loop,
             )
             with self._state_lock:
                 if self._follow_verify_key != request_key:
@@ -1664,8 +1785,6 @@ class VisualServoModule(Module, layer=4):
                 ):
                     return
                 self._person_tracker.resolve_identity(candidate_id, source_ts, verdict)
-                if self._person_tracker.consume_provisional_revocation():
-                    self._cancel_navigation_goal("visual_servo_identity_revoked")
         except Exception:
             with self._state_lock:
                 if self._follow_verify_key != request_key:
@@ -1683,8 +1802,6 @@ class VisualServoModule(Module, layer=4):
                         source_ts,
                         "UNKNOWN",
                     )
-                    if self._person_tracker.consume_provisional_revocation():
-                        self._cancel_navigation_goal("visual_servo_identity_revoked")
         finally:
             with self._state_lock:
                 if self._follow_verify_key == request_key:
@@ -1699,127 +1816,37 @@ class VisualServoModule(Module, layer=4):
             return ""
         return await client.chat(messages, temperature=0.3)
 
-    @staticmethod
-    def _wrap_angle(angle: float) -> float:
-        return math.atan2(math.sin(angle), math.cos(angle))
+    @property
+    def _last_goal_position(self) -> tuple[float, float, float] | None:
+        return self._goal_policy.last_position
 
-    def _clear_lost_search_state(self) -> None:
-        self._lost_search_active = False
-        self._lost_search_completed = False
-        self._lost_search_started_at = 0.0
-        self._lost_search_step_started_at = 0.0
-        self._lost_search_step = 0
-        self._lost_search_anchor_yaw = 0.0
-        self._lost_search_goal_yaw = None
+    @_last_goal_position.setter
+    def _last_goal_position(self, value: tuple[float, float, float] | None) -> None:
+        self._goal_policy.last_position = value
 
-    def _record_visible_target_motion(
-        self,
-        person_position: list[float] | None,
-        person_status: dict | None,
-    ) -> None:
-        """Remember the target's last bearing and exit side for bounded lost-target search."""
-        self._clear_lost_search_state()
-        if person_position is None or len(person_position) < 2:
-            return
-        rx, ry, ryaw = self._robot_pose
-        bearing = math.atan2(
-            float(person_position[1]) - ry,
-            float(person_position[0]) - rx,
-        )
-        self._last_target_bearing_rad = bearing
+    @property
+    def _last_goal_yaw(self) -> float | None:
+        return self._goal_policy.last_yaw
 
-        # Priority 1: lateral velocity in robot body frame (+Y is robot left).
-        vel = (person_status or {}).get("velocity")
-        if isinstance(vel, (list, tuple)) and len(vel) >= 2:
-            vx, vy = float(vel[0]), float(vel[1])
-            lateral_v = -math.sin(ryaw) * vx + math.cos(ryaw) * vy
-            if abs(lateral_v) >= 0.15:
-                self._last_target_exit_sign = 1 if lateral_v > 0.0 else -1
-                return
+    @_last_goal_yaw.setter
+    def _last_goal_yaw(self, value: float | None) -> None:
+        self._goal_policy.last_yaw = value
 
-        # Priority 2: last bounding-box horizontal edge in the camera frame.
-        bbox = getattr(self._person_tracker._person, "bbox", None)
-        if bbox is not None and len(bbox) >= 4 and self._latest_bgr is not None:
-            width = float(self._latest_bgr.shape[1])
-            if width > 1.0:
-                center_x = 0.5 * (float(bbox[0]) + float(bbox[2]))
-                if center_x < 0.45 * width:
-                    self._last_target_exit_sign = 1
-                    return
-                if center_x > 0.55 * width:
-                    self._last_target_exit_sign = -1
-                    return
+    @property
+    def _last_goal_time(self) -> float:
+        return self._goal_policy.last_time
 
-        # Fallback: relative bearing offset from robot heading.
-        rel = self._wrap_angle(bearing - ryaw)
-        if abs(rel) > 0.05:
-            self._last_target_exit_sign = 1 if rel > 0.0 else -1
+    @_last_goal_time.setter
+    def _last_goal_time(self, value: float) -> None:
+        self._goal_policy.last_time = float(value)
 
-    def _maybe_tick_lost_search(self, now_mono: float, *, candidate_pending: bool) -> None:
-        """Sweep in place toward the target's exit side through native navd goals."""
-        if (
-            not self._lost_search_enabled
-            or self._lost_search_completed
-            or self._lost_search_timeout_s <= 0.0
-            or self._lost_search_max_angle_rad <= 0.0
-            or not self._motion_observation_ready
-            or self._last_target_bearing_rad is None
-        ):
-            return
+    @property
+    def _lost_search_active(self) -> bool:
+        return self._lost_search.active
 
-        if candidate_pending or self._follow_verify_running:
-            if self._lost_search_active:
-                self._lost_search_active = False
-                self._cancel_navigation_goal("visual_servo_search_paused")
-            return
-
-        if not self._lost_search_active:
-            if self._goal_published or self._navigation_tasks:
-                return
-            self._lost_search_active = True
-            self._lost_search_started_at = now_mono
-            self._lost_search_step_started_at = now_mono
-            self._lost_search_anchor_yaw = self._robot_pose[2]
-            self._lost_search_goal_yaw = None
-            bearing_err = abs(self._wrap_angle(self._last_target_bearing_rad - self._robot_pose[2]))
-            self._lost_search_step = 0 if bearing_err > math.radians(15.0) else 1
-
-        if now_mono - self._lost_search_started_at >= self._lost_search_timeout_s:
-            self._lost_search_active = False
-            self._lost_search_completed = True
-            self._cancel_navigation_goal("visual_servo_search_exhausted")
-            return
-
-        rx, ry, ryaw = self._robot_pose
-        if self._lost_search_goal_yaw is not None:
-            yaw_err = abs(self._wrap_angle(self._lost_search_goal_yaw - ryaw))
-            step_elapsed = now_mono - self._lost_search_step_started_at
-            if yaw_err <= self._LOST_SEARCH_YAW_TOLERANCE_RAD or step_elapsed >= self._LOST_SEARCH_STEP_DWELL_S:
-                self._lost_search_step += 1
-                self._lost_search_step_started_at = now_mono
-                self._lost_search_goal_yaw = None
-
-        if self._lost_search_step == 0:
-            target_yaw = self._last_target_bearing_rad
-        else:
-            offset = self._lost_search_step * self._lost_search_step_rad
-            if offset > self._lost_search_max_angle_rad + 1e-6:
-                self._lost_search_active = False
-                self._lost_search_completed = True
-                self._cancel_navigation_goal("visual_servo_search_exhausted")
-                return
-            target_yaw = self._wrap_angle(
-                self._lost_search_anchor_yaw + self._last_target_exit_sign * offset
-            )
-
-        if self._lost_search_goal_yaw is None:
-            published = self._publish_goal_from_3d(
-                np.array([rx, ry, self._robot_ground_z]),
-                yaw=target_yaw,
-            )
-            if published:
-                self._lost_search_goal_yaw = target_yaw
-                self._lost_search_step_started_at = now_mono
+    @_lost_search_active.setter
+    def _lost_search_active(self, value: bool) -> None:
+        self._lost_search.active = bool(value)
 
     def _reset_tracking_state(self) -> None:
         """Reset local target selection."""
@@ -1835,22 +1862,15 @@ class VisualServoModule(Module, layer=4):
         self._follow_select_pending = False
         self._clear_target_selection()
         self._clear_identity_verification()
-        self._clear_lost_search_state()
-        self._last_target_bearing_rad = None
-        self._last_target_exit_sign = 1
+        self._lost_search.reset()
         self._follow_select_method = ""
         self._follow_reference_crop = None
         self._target_visible = False
         self._target_last_seen = 0.0
-        self._last_goal_position = None
-        self._last_goal_yaw = None
-        self._last_goal_time = 0.0
+        self._goal_policy.clear()
 
     def _clear_goal_request(self, *, keep_rate_limit: bool = False) -> None:
-        self._last_goal_position = None
-        self._last_goal_yaw = None
-        if not keep_rate_limit:
-            self._last_goal_time = 0.0
+        self._goal_policy.clear(keep_rate_limit=keep_rate_limit)
 
     def _cancel_tracking(
         self,
@@ -1902,34 +1922,11 @@ class VisualServoModule(Module, layer=4):
             return False
         position = (float(pos_3d[0]), float(pos_3d[1]), float(pos_3d[2]))
         now = time.monotonic()
-
-        if yaw is None:
-            rx, ry, _ = self._robot_pose
-            yaw = math.atan2(position[1] - ry, position[0] - rx)
-
-        if self._last_goal_time > 0.0 and now - self._last_goal_time < self._goal_interval_s:
+        resolved_yaw = FollowGoalPolicy.resolve_yaw(self._robot_pose, position, yaw)
+        if not self._goal_policy.should_publish(position, resolved_yaw, now):
             return False
-        if self._last_goal_position is not None:
-            moved = math.hypot(
-                position[0] - self._last_goal_position[0],
-                position[1] - self._last_goal_position[1],
-            )
-            yaw_delta = (
-                abs(
-                    math.atan2(
-                        math.sin(yaw - self._last_goal_yaw),
-                        math.cos(yaw - self._last_goal_yaw),
-                    )
-                )
-                if self._last_goal_yaw is not None
-                else math.inf
-            )
-            if moved < self._goal_deadband_m and yaw_delta < self._GOAL_YAW_DEADBAND_RAD:
-                return False
 
-        self._last_goal_position = position
-        self._last_goal_yaw = yaw
-        self._last_goal_time = now
+        self._goal_policy.record_published(position, resolved_yaw, now)
         self._goal_published = True
         task_id, request_id = uuid.uuid4().hex, uuid.uuid4().hex
         self._goal_requests[task_id] = request_id
@@ -1945,7 +1942,7 @@ class VisualServoModule(Module, layer=4):
             VisualGoalRequest(goal=PoseStamped(
                 pose=Pose(
                     position=Vector3(x=position[0], y=position[1], z=position[2]),
-                    orientation=Quaternion.from_euler(0, 0, yaw),
+                    orientation=Quaternion.from_euler(0, 0, resolved_yaw),
                 ),
                 frame_id=VISUAL_SERVO_MAP_FRAME_ID,
             ), task_id=task_id, request_id=request_id, product_session_id=self._product_session_id)
@@ -1959,7 +1956,9 @@ class VisualServoModule(Module, layer=4):
             return
         self._last_status_time = now_mono
 
-        self.servo_status.publish(self._status(time.time()))
+        payload = self._status(time.time())
+        self._last_follow_available = bool(payload["follow_available"])
+        self.servo_status.publish(payload)
 
     def _status(self, now: float | None = None) -> dict:
         task = self._follow_tasks.get(self._follow_task_id)
@@ -1974,8 +1973,8 @@ class VisualServoModule(Module, layer=4):
             float(self._robot_ground_z),
         ]
         goal_position = (
-            list(self._last_goal_position)
-            if self._last_goal_position is not None
+            list(self._goal_policy.last_position)
+            if self._goal_policy.last_position is not None
             else None
         )
         distance_m = None
@@ -2014,7 +2013,7 @@ class VisualServoModule(Module, layer=4):
             "select": select_state,
             "follow_available": self.can_select_follow_target(),
             "target_visible": self._target_visible,
-            "search_active": self._lost_search_active,
+            "search_active": self._lost_search.active,
             "state": self._runtime_state(),
             "reason": self._tracking_reason(person),
             "navigation_state": self._navigation_state,
@@ -2095,7 +2094,7 @@ class VisualServoModule(Module, layer=4):
             or not self._person_tracker.target_selected
         ):
             return "selecting"
-        if self._lost_search_active:
+        if self._lost_search.active:
             return "searching"
         if self._person_tracker.has_identity_reference and not self._target_visible:
             return "reacquiring"

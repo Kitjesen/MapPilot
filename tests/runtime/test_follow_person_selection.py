@@ -88,7 +88,7 @@ class _ImageOnlyClip:
 
 class _FakeDino:
     def encode(self, crop):
-        return np.array([1.0, 0.0])
+        return np.array([0.8, 0.6]) if int(crop[0, 0, 0]) == 2 else np.array([1.0, 0.0])
 
 
 def _vision_follow(
@@ -96,7 +96,6 @@ def _vision_follow(
     release: threading.Event | None = None,
     *,
     timeout_sec: float = 1.0,
-    provisional: float | None = None,
 ):
     started = threading.Event()
 
@@ -126,16 +125,12 @@ def _vision_follow(
         _loop = loop
         _timeout_sec = timeout_sec
 
-    # Default to verification-gated returns; provisional tests opt in.
-    vs = VisualServoModule(person_provisional_min_similarity=provisional)
+    vs = VisualServoModule(person_appearance_min_similarity=0.90)
     vs.on_system_modules({"LLMModule": LLM()})
     vs._mode = "follow"
     vs._target_label = "person in red"
     vs._follow_select_method = "clip"
     vs._person_tracker.set_dino_encoder(_FakeDino())
-    # These tests exercise the remote-verification gate explicitly. The
-    # production default now accepts a strong local DINO match immediately.
-    vs._person_tracker.LOCAL_REACQUIRE_MIN_SIMILARITY = 1.01
     vs._latest_bgr = np.ones((32, 32, 3), dtype=np.uint8)
     vs._person_tracker.lock_target(
         _person("original", "person", 4.0, [0, 0, 16, 16]) | {"ts": 1.0},
@@ -149,6 +144,7 @@ def _offer_returning_identity(
     candidate_id: str = "returned",
     timestamps=(2.0, 3.0, 4.0),
 ) -> None:
+    vs._latest_bgr = np.full((32, 32, 3), 2, dtype=np.uint8)
     for timestamp in timestamps:
         vs._latest_bgr_ts = timestamp
         vs._latest_detection_ts = timestamp
@@ -944,7 +940,6 @@ def test_follow_rejects_empty_and_wrong_product_sessions():
 def test_camera_restart_keeps_identity_but_requires_three_new_observations():
     vs = VisualServoModule()
     vs._person_tracker.set_dino_encoder(_FakeDino())
-    vs._person_tracker.LOCAL_REACQUIRE_MIN_SIMILARITY = 1.01
     ref = vs.start_follow(description="person in red")
     vs._follow_select_pending = False
     vs._follow_select_method = "clip"
@@ -1489,12 +1484,12 @@ def _follow_detections():
 
 
 def test_vs_reselects_after_target_lost():
-    """A previously locked target lost past Re-ID timeout re-arms selection."""
+    """A previously locked target lost past lost_timeout re-arms selection."""
     vs = VisualServoModule()
     vs._target_label = "person in red"
     vs._follow_select_method = "clip"  # already locked once
     vs._follow_select_pending = False
-    vs._person_tracker.needs_vlm_reselect = lambda: True  # simulate lost-too-long
+    vs._person_tracker.is_lost = lambda: True  # simulate lost-too-long
 
     calls = []
     vs._try_select_follow_target = lambda objs: calls.append(objs)
@@ -1518,7 +1513,7 @@ def test_vs_no_reselect_before_first_lock():
     vs._target_label = "person in red"
     vs._follow_select_method = ""
     vs._follow_select_pending = False
-    vs._person_tracker.needs_vlm_reselect = lambda: True
+    vs._person_tracker.is_lost = lambda: True
 
     reset_calls = []
     vs._person_tracker.reset = lambda: reset_calls.append(True)
@@ -1697,115 +1692,44 @@ def test_new_identity_candidate_supersedes_held_verification(monkeypatch):
         _close_vision_loop(loop, loop_thread)
 
 
-def _track_original(vs: VisualServoModule) -> None:
-    """Provisional returns are compared with how the target scored while tracked."""
-    vs._latest_detections = [
-        Detection3D(
-            id="original",
-            label="person",
-            confidence=0.9,
-            position=Vector3(4.0, 0.0, 0.0),
-            bbox_2d=[0, 0, 16, 16],
-            ts=1.1,
-        )
-    ]
-    vs._latest_bgr_ts = 1.1
-    vs._latest_detection_ts = 1.1
-    vs._tick_follow()
-
-
-def test_provisional_return_is_followed_while_the_vlm_verifies_it():
+def test_vlm_select_locks_fresh_post_latency_detection():
     release = threading.Event()
-    vs, client, started, loop, loop_thread = _vision_follow("MATCH", release, provisional=0.75)
-    resolved = threading.Event()
-    original_resolve = vs._person_tracker.resolve_identity
+    started = threading.Event()
+    completed = threading.Event()
 
-    def resolve(candidate_id, source_ts, verdict):
-        result = original_resolve(candidate_id, source_ts, verdict)
-        resolved.set()
-        return result
+    async def chat(_messages, temperature=None):
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.001)
+        return "MATCH" if _messages[0]["content"][0]["text"].startswith("Target") else "1"
 
-    vs._person_tracker.resolve_identity = resolve
-    goals = []
-    vs.goal_pose._add_callback(goals.append)
-    try:
-        _track_original(vs)
-        goals.clear()
-        _offer_returning_identity(vs)
-        assert len(goals) == 1
-        assert vs._target_visible is True
-        assert vs._person_tracker.status()["identity_provisional"] is True
-        assert started.wait(timeout=1.0)
-
-        release.set()
-        assert resolved.wait(timeout=1.0)
-        assert vs._person_tracker.status()["identity_provisional"] is False
-        assert vs._person_tracker.status()["id"] == "returned"
-        assert client.calls == 1
-    finally:
-        release.set()
-        _close_vision_loop(loop, loop_thread)
-
-
-def test_vlm_other_revokes_a_provisional_return_and_cancels_its_goal():
-    vs, _client, _started, loop, loop_thread = _vision_follow("OTHER", provisional=0.75)
-    resolved = threading.Event()
-    original_resolve = vs._person_tracker.resolve_identity
-
-    def resolve(candidate_id, source_ts, verdict):
-        result = original_resolve(candidate_id, source_ts, verdict)
-        resolved.set()
-        return result
-
-    vs._person_tracker.resolve_identity = resolve
-    goals = []
-    cancels = []
-    vs.goal_pose._add_callback(goals.append)
-    vs.goal_cancel._add_callback(cancels.append)
-    vs._navigation_tasks = {"visual-goal"}
-    try:
-        _track_original(vs)
-        goals.clear()
-        _offer_returning_identity(vs, "wrong-person")
-        assert len(goals) == 1
-        assert resolved.wait(timeout=1.0)
-        assert [cancel.reason for cancel in cancels] == ["visual_servo_identity_revoked"]
-
-        vs._latest_detections = [
-            Detection3D(
-                id="wrong-person",
-                label="person",
-                confidence=0.9,
-                position=Vector3(4.2, 0.0, 0.0),
-                bbox_2d=[0, 0, 16, 16],
-                ts=5.0,
-            )
-        ]
-        vs._tick_follow()
-
-        assert len(goals) == 1
-        assert vs._target_visible is False
-        assert vs._person_tracker.status()["id"] == "original"
-        assert vs._person_tracker.status()["identity_provisional"] is False
-    finally:
-        _close_vision_loop(loop, loop_thread)
-
-
-def test_provisional_following_needs_an_available_verifier():
     vs = VisualServoModule()
-    vs._mode = "follow"
-    vs._target_label = "person in red"
-    vs._person_tracker.set_dino_encoder(_FakeDino())
-    vs._person_tracker.LOCAL_REACQUIRE_MIN_SIMILARITY = 1.01
-    vs._latest_bgr = np.ones((32, 32, 3), dtype=np.uint8)
-    vs._person_tracker.lock_target(
-        _person("original", "person", 4.0, [0, 0, 16, 16]) | {"ts": 1.0},
-        vs._latest_bgr[:16, :16],
-    )
-    goals = []
-    vs.goal_pose._add_callback(goals.append)
+    vs._remote_vision_client = type("Client", (), {"supports_vision": True, "is_available": staticmethod(lambda: True), "chat": staticmethod(chat)})()
+    vs._refresh_vision_client()
+    vs.start_follow(description="person in red")
+    original_select = vs._run_vlm_select_sync
 
-    _offer_returning_identity(vs)
+    def wrapped(*args):
+        try:
+            original_select(*args)
+        finally:
+            completed.set()
 
-    assert goals == []
-    assert vs._person_tracker.status()["identity_provisional"] is False
+    vs._run_vlm_select_sync = wrapped
+    now = time.time()
+    vs._on_observation(_semantic_observation(
+        1, now,
+        [Detection3D(id="target", label="person", position=Vector3(3.0, 0.0, 0.0), bbox_2d=[0, 0, 16, 16], ts=now)],
+        image=Image(data=_marker_crop(1, 32), format=ImageFormat.BGR, ts=now),
+    ))
+    assert started.wait(timeout=1.0)
+    # Person moves while VLM is running.
+    vs._on_observation(_semantic_observation(
+        2, now + 0.5,
+        [Detection3D(id="target", label="person", position=Vector3(5.5, 0.0, 0.0), bbox_2d=[4, 4, 24, 24], ts=now + 0.5)],
+        image=Image(data=_marker_crop(2, 32), format=ImageFormat.BGR, ts=now + 0.5),
+    ))
+    release.set()
+    assert completed.wait(timeout=2.0)
+    assert vs._person_tracker.status()["position"] == [5.5, 0.0, 0.0]
+    vs.stop()

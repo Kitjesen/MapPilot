@@ -293,7 +293,6 @@ VARIANTS = {
     "appearance-no-verifier": (True, False, 0.0),
     "appearance-oracle-0s": (True, True, 0.0),
     "appearance-oracle-7.9s": (True, True, 7.88),
-    "appearance-provisional-oracle-7.9s": (True, True, 7.88),
 }
 
 
@@ -310,7 +309,6 @@ def run_suite(dataset_dir: Path, results_dir: Path) -> dict[str, Any]:
                 dataset_dir / "panoramic_images" / scenario.name, truth, detections,
                 encoder=MarkerEncoder() if appearance else None,
                 verifier=oracle_verifier(truth) if oracle else None, verifier_latency_s=latency,
-                provisional_min_similarity=0.75 if method.startswith("appearance-provisional") else None,
             )
             out = results_dir / scenario.name
             out.mkdir(parents=True, exist_ok=True)
@@ -320,7 +318,6 @@ def run_suite(dataset_dir: Path, results_dir: Path) -> dict[str, Any]:
                 **identity_diagnostics(predictions, annotations, truth),
                 "selected_track_changes": diagnostics["selected_track_changes"],
                 "verifier_verdicts": diagnostics["verifier_verdicts"],
-                "provisional_revocations": diagnostics["provisional_revocations"],
             }
     return summary
 
