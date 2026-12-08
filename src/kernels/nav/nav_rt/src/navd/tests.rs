@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::now_header;
 
 #[test]
 fn op_authority_estop_and_epoch() {
