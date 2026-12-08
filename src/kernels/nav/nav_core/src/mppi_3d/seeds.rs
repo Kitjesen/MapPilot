@@ -86,6 +86,7 @@ impl Mppi3dController {
         w_max: f64,
         in_stair_regime: bool,
         bypass_lat: f64,
+        start_esdf: f64,
     ) -> usize {
         let mut idx = start_idx;
         let max_seeds = K_MAX_SEEDS;
@@ -239,6 +240,57 @@ impl Mppi3dController {
                     w_max,
                 );
                 idx += 1;
+            }
+        }
+
+        // In open halls (static wall clearance >= 1.35 m) or dense multi-obstacle swarms (>= 4),
+        // synthesize 360-deg threat-aware turn-and-sprint escape seeds; inside single-actor
+        // corridors, wall-aligned shoulder seeds stay primary so side walls never trap turns.
+        if !in_stair_regime && self.pred_cache_len > 0 && (start_esdf >= 1.35 || self.pred_cache_len >= 4) {
+            if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
+                let dirs: [[f64; 2]; 5] = [
+                    perp,
+                    [-perp[0], -perp[1]],
+                    away,
+                    [away[0] + 0.75 * perp[0], away[1] + 0.75 * perp[1]],
+                    [away[0] - 0.75 * perp[0], away[1] - 0.75 * perp[1]],
+                ];
+                for [dx, dy] in dirs {
+                    if idx >= max_seeds {
+                        break;
+                    }
+                    let n = dx.hypot(dy);
+                    if n > 1e-4 {
+                        self.candidates[idx] = self.build_escape_heading_seed(
+                            start_cy,
+                            start_sy,
+                            dx / n,
+                            dy / n,
+                            v_max,
+                            vy_max,
+                            w_max,
+                        );
+                        idx += 1;
+                    }
+                }
+                // High-speed sharp-cut S-dodges (full lateral assist + brisk yaw).
+                for &sign in &[1.0_f64, -1.0] {
+                    if idx >= max_seeds {
+                        break;
+                    }
+                    let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                    for (t, u) in seq.iter_mut().enumerate() {
+                        if t < 6 {
+                            *u = [0.85 * v_max, sign * vy_max, sign * w_max];
+                        } else if t < 12 {
+                            *u = [0.95 * v_max, 0.5 * sign * vy_max, -0.35 * sign * w_max];
+                        } else {
+                            *u = [0.95 * v_max, 0.0, 0.0];
+                        }
+                    }
+                    self.candidates[idx] = seq;
+                    idx += 1;
+                }
             }
         }
 
@@ -638,7 +690,194 @@ impl Mppi3dController {
                 idx += 1;
             }
         }
+        // Threat-directed open-space reverse & diagonal retreat seeds: back out along the
+        // perpendicular or away-from-threat axis rather than blindly reversing down `-tangent`.
+        if !narrow_bottleneck && self.pred_cache_len > 0 {
+            if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
+                let rev_dirs: [[f64; 2]; 4] = [
+                    away,
+                    perp,
+                    [-perp[0], -perp[1]],
+                    [away[0] + 0.65 * perp[0], away[1] + 0.65 * perp[1]],
+                ];
+                for [dx, dy] in rev_dirs {
+                    if idx >= K_MAX_TOTAL {
+                        break;
+                    }
+                    let n = dx.hypot(dy);
+                    if n <= 1e-4 {
+                        continue;
+                    }
+                    let ux = dx / n;
+                    let uy = dy / n;
+                    let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                    let mut cy = start_cy;
+                    let mut s_y = start_sy;
+                    for step_u in &mut seq {
+                        // Align rear (-body_x) with escape direction `(ux, uy)` while reversing.
+                        let back_fwd = -(cy * ux + s_y * uy);
+                        let back_lat = -(-s_y * ux + cy * uy);
+                        let yaw_err = back_lat.atan2(back_fwd);
+                        let wz = (2.0 * yaw_err).clamp(-w_max, w_max);
+                        let fwd_proj = cy * ux + s_y * uy;
+                        let lat_proj = -s_y * ux + cy * uy;
+                        let vx = if fwd_proj <= 0.25 {
+                            -v_rev_max
+                        } else {
+                            -(0.65 * v_rev_max)
+                        };
+                        let vy = (lat_proj * vy_max * 1.4).clamp(-vy_max, vy_max);
+                        *step_u = [vx, vy, wz];
+                        let half_d = 0.5 * wz * HORIZON_DT_S;
+                        let h2 = half_d * half_d;
+                        let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                        let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                        let mc = cy * ch - s_y * sh;
+                        let ms = s_y * ch + cy * sh;
+                        cy = mc * ch - ms * sh;
+                        s_y = ms * ch + mc * sh;
+                    }
+                    self.candidates[idx] = seq;
+                    idx += 1;
+                }
+            }
+        }
         idx
+    }
+
+    /// True if any tracked dynamic prediction enters `hard_r + 0.16 m` of the robot's current
+    /// stationary twin-cylinder pose within 1.5 s (used to prevent "freezing robot" lockup).
+    pub(super) fn threat_hits_stationary(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        cyl_off: f64,
+    ) -> bool {
+        let fx = pos[0] + cyl_off * start_cy;
+        let fy = pos[1] + cyl_off * start_sy;
+        let rx = pos[0] - cyl_off * start_cy;
+        let ry = pos[1] - cyl_off * start_sy;
+        for p in &self.pred_cache[..self.pred_cache_len] {
+            if pos[2] < p.min_z || pos[2] > p.max_z {
+                continue;
+            }
+            let r_lim = p.hard_r + 0.16;
+            let r_lim_sq = r_lim * r_lim;
+            for t in 0..15.min(HORIZON_STEPS) {
+                let [px, py] = p.end_xy[t];
+                let d_sq = ((fx - px) * (fx - px) + (fy - py) * (fy - py))
+                    .min((rx - px) * (rx - px) + (ry - py) * (ry - py));
+                if d_sq <= r_lim_sq {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Find the most urgent closing dynamic threat and return `(away_unit, perp_unit)` escape axes.
+    pub(super) fn urgent_threat_escape_axes(&self, pos: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
+        let mut best_score = f64::INFINITY;
+        let mut best_away = [0.0; 2];
+        let mut best_perp = [0.0; 2];
+        for p in &self.pred_cache[..self.pred_cache_len] {
+            if pos[2] < p.min_z || pos[2] > p.max_z {
+                continue;
+            }
+            let rx = pos[0] - p.curr_xy[0];
+            let ry = pos[1] - p.curr_xy[1];
+            let dist = rx.hypot(ry);
+            if dist > p.hard_r + 3.2 || dist < 1e-4 {
+                continue;
+            }
+            let vx = (p.end_xy[3][0] - p.end_xy[0][0]) / (3.0 * HORIZON_DT_S);
+            let vy = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
+            let v_sq = vx * vx + vy * vy;
+            let v_mag = v_sq.sqrt();
+            // Closing component of obstacle velocity toward robot.
+            let closing_v = (rx * vx + ry * vy) / dist;
+            if closing_v <= 0.08 && dist > p.hard_r + 0.85 {
+                continue;
+            }
+            let t_ca = if v_sq > 0.02 {
+                ((rx * vx + ry * vy) / v_sq).clamp(0.0, 2.2)
+            } else {
+                0.0
+            };
+            let mx = rx - vx * t_ca;
+            let my = ry - vy * t_ca;
+            let miss = mx.hypot(my) - p.hard_r;
+            if miss > 0.85 && dist > p.hard_r + 1.0 {
+                continue;
+            }
+            let score = t_ca + 0.8 * miss.max(0.0) + 0.15 * dist;
+            if score < best_score {
+                best_score = score;
+                let inv_d = 1.0 / dist;
+                best_away = [rx * inv_d, ry * inv_d];
+                best_perp = if v_mag > 0.12 {
+                    let inv_v = 1.0 / v_mag;
+                    let px = -vy * inv_v;
+                    let py = vx * inv_v;
+                    // Orient primary perpendicular toward the side the robot is already on.
+                    if px * mx + py * my >= 0.0 {
+                        [px, py]
+                    } else {
+                        [-px, -py]
+                    }
+                } else {
+                    [-best_away[1], best_away[0]]
+                };
+            }
+        }
+        if best_score.is_finite() {
+            Some((best_away, best_perp))
+        } else {
+            None
+        }
+    }
+
+    /// Agile closed-loop turn-and-sprint escape seed along unit world heading `(dir_x, dir_y)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_escape_heading_seed(
+        &self,
+        start_cy: f64,
+        start_sy: f64,
+        dir_x: f64,
+        dir_y: f64,
+        v_cap: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        for step_u in &mut seq {
+            let fwd_proj = cy * dir_x + s_y * dir_y;
+            let lat_proj = -s_y * dir_x + cy * dir_y;
+            let yaw_err = lat_proj.atan2(fwd_proj);
+            let wz = (2.8 * yaw_err).clamp(-w_max, w_max);
+            let ay = yaw_err.abs();
+            let vx = if ay >= 1.25 {
+                0.0
+            } else if ay <= 0.45 {
+                v_cap
+            } else {
+                v_cap * (1.0 - (ay - 0.45) * (1.0 / 0.80))
+            };
+            let vy = (lat_proj * vy_max * 1.4).clamp(-vy_max, vy_max);
+            *step_u = [vx.clamp(0.0, v_cap), vy, wz];
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
     }
 
     /// Axial reverse-retreat seeds for blocked steep narrow stairs (keeps body aligned to stair

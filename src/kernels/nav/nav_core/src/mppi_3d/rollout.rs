@@ -288,6 +288,7 @@ impl Mppi3dController {
 
             let prev_x = x;
             let prev_y = y;
+            let prev_z = z;
             let dtheta = exec_u[2] * DT;
             let half_d = 0.5 * dtheta;
             let h2 = half_d * half_d;
@@ -337,7 +338,19 @@ impl Mppi3dController {
                 } else {
                     z_ref
                 };
-                z += (z_target - z).clamp(-0.10, 0.10);
+                // Anchor near-field Z to current pose elevation and decay smoothly over 1.2 m so
+                // static MLS-vs-odom Z offsets neither levitate rollouts over low 3D ledges nor
+                // drag distant landings/cave dips below the true surface.
+                let z_decay = (1.0 - (s_cur - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                let z_off = if ctx.reverse_yield {
+                    ctx.z_ref_offset.max(0.0) * z_decay
+                } else {
+                    ctx.z_ref_offset * z_decay
+                };
+                let z_target = z_target + z_off;
+                let step_xy = (x - prev_x).hypot(y - prev_y);
+                let max_dz = (step_xy * 0.85).clamp(0.015, 0.10);
+                z += (z_target - z).clamp(-max_dz, max_dz);
                 if eff_slope_sin.abs() > 0.02 {
                     let cos_align = cy * raw_tan_cos + sy * raw_tan_sin;
                     (eff_slope_sin * cos_align).clamp(-0.65, 0.65)
@@ -395,13 +408,58 @@ impl Mppi3dController {
             if occ != 0 && departed_to_free {
                 return infeasible(last_s);
             }
+            // High-speed half-step midpoint occupancy guard for elongated footprints (`cyl_off >= 0.12`):
+            // prevents 1.0 m/s turns from grazing thin pillars between 0.10 s rollout samples.
+            if !HAS_PREDS
+                && t < 6
+                && cyl_off >= 0.12
+                && departed_to_free
+                && step_esdf <= esdf_safe_shell
+                && (exec_u[0] * exec_u[0] + exec_u[1] * exec_u[1]) > 0.30
+            {
+                let mrx_loc = (0.5 * (prev_x + x) - ctx.start_pos[0]) as f32;
+                let mry_loc = (0.5 * (prev_y + y) - ctx.start_pos[1]) as f32;
+                let mox = cyl_off * mc;
+                let moy = cyl_off * ms;
+                let mid_occ = if FLAT_FAST {
+                    focc_fast
+                        .unwrap()
+                        .twin_cylinder_local(mrx_loc, mry_loc, mox as f32, moy as f32)
+                } else if let Some(z_plane_off) = ctx.flat_occ_z {
+                    grid.cylinder_occupancy_flat(
+                        0.5 * (prev_x + x),
+                        0.5 * (prev_y + y),
+                        mox,
+                        moy,
+                        z_plane_off,
+                    )
+                } else {
+                    grid.cylinder_occupancy_pitched(
+                        [0.5 * (prev_x + x), 0.5 * (prev_y + y), 0.5 * (prev_z + z)],
+                        yaw - 0.5 * dtheta,
+                        mc,
+                        ms,
+                        cyl_off * body_pitch_sin,
+                    )
+                };
+                if mid_occ != 0 {
+                    return infeasible(last_s);
+                }
+            }
             let clearance = (step_esdf - cyl_rad).max(0.0);
             last_clearance = clearance;
             if clearance < min_clearance {
                 min_clearance = clearance;
             }
             if occ != 0 {
-                if grid.grid.no_go_pose([x, y, z], yaw, 0.0) || step_esdf < departure_floor {
+                // Allow ESDF trilinear slack only at t=0; for t>=1 forbid ratcheting deeper
+                // below `start_esdf` while still inside `occ != 0`.
+                let step_floor = if t == 0 {
+                    departure_floor
+                } else {
+                    ctx.start_esdf
+                };
+                if grid.grid.no_go_pose([x, y, z], yaw, 0.0) || step_esdf < step_floor {
                     return infeasible(last_s);
                 }
                 cost += 12.0 * (cyl_rad + 0.06 - step_esdf).max(0.0);

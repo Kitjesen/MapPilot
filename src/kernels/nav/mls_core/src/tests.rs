@@ -2255,3 +2255,379 @@ fn wall_patch_stairs_clear_parity() {
         }
     }
 }
+
+// Parallel packed-u64 dedup matches naive sort+dedup on 120k high-duplication cells
+// including out-of-21-bit extreme coordinates.
+#[test]
+fn parallel_cell_dedup_matches_sort() {
+    let mut raw = Vec::with_capacity(120_008);
+    for i in 0..120_000_i32 {
+        let base = (i / 10) % 200;
+        let x = (base % 20) - 10;
+        let y = (base / 20) - 5;
+        let z = i % 3;
+        raw.push(SurfaceCell::new(x, y, z));
+    }
+    let extreme = [
+        SurfaceCell::new(2_000_000, -2_000_000, 5),
+        SurfaceCell::new(2_000_000, -2_000_000, 5),
+        SurfaceCell::new(-2_000_000, 2_000_000, -7),
+    ];
+    raw.extend_from_slice(&extreme);
+
+    let mut expected = raw.clone();
+    expected.sort_unstable();
+    expected.dedup();
+
+    let state = PlannerState::new(raw, Vec::new(), SurfaceConfig::default(), GraphConfig::default());
+    assert_eq!(state.occupied(), expected.as_slice());
+}
+
+// Bounded interior `update_region` patches both `query_surface` and `geometry_index`
+// in-place so the immediate post-update query runs with zero cold cache rebuild.
+#[test]
+fn update_region_keeps_caches_hot() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.0,
+        max_step_cells: 2,
+        horizontal_hop_cells: 1,
+    };
+    let mut occ = Vec::new();
+    for x in 0..60 {
+        for y in 0..60 {
+            occ.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+
+    let reg = RegionBounds::new(28, 30, 28, 30, 0, 4);
+    let mut pillar = Vec::new();
+    for x in 28..=30 {
+        for y in 28..=30 {
+            for z in 0..=4 {
+                pillar.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let rep = state.update_region(reg, &pillar, &[]).expect("add pillar");
+    assert!(!rep.graph_rebuilt_globally);
+    assert!(
+        state.query_surface.get().is_some(),
+        "query_surface must remain eagerly populated after bounded interior update_region"
+    );
+    assert!(
+        state.geometry_index.get().is_some(),
+        "geometry_index must remain eagerly populated after bounded interior update_region"
+    );
+    let idx = state.geometry_index.get().unwrap();
+    assert_eq!(idx.occupied_levels(29, 29), Some(&[0, 1, 2, 3, 4][..]));
+
+    // Clear pillar back to floor and confirm occupied & surface caches stay hot and exact.
+    let mut floor = Vec::new();
+    for x in 28..=30 {
+        for y in 28..=30 {
+            floor.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let rep2 = state.update_region(reg, &floor, &[]).expect("clear pillar");
+    assert!(!rep2.graph_rebuilt_globally);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+    assert_eq!(
+        state.geometry_index.get().unwrap().occupied_levels(29, 29),
+        Some(&[0][..])
+    );
+}
+
+// Sealing a narrow corridor splits one connected component into two, and clearing it
+// re-merges both components; incremental `CsrNodeLinks` + perimeter-BFS must match exact reachability.
+#[test]
+fn incremental_patch_handles_split_and_remerge() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 2,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.0,
+        max_step_cells: 2,
+        horizontal_hop_cells: 1,
+    };
+    // Build a 40x8 corridor framed by solid side walls so blocking x=19..21 splits it completely.
+    let mut occ = Vec::new();
+    for x in 0..40 {
+        for y in 0..8 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            if y == 0 || y == 7 {
+                for z in 1..=4 {
+                    occ.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 100_000,
+        smooth: 0,
+    };
+    let mk_pose = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk_pose(0.7, 0.8);
+    let goal = mk_pose(7.3, 0.8);
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+
+    // Seal the corridor across x=19..=21, y=1..=6 -> must split components and fail reachability.
+    let reg = RegionBounds::new(19, 21, 1, 6, 0, 4);
+    let mut seal = Vec::new();
+    for x in 19..=21 {
+        for y in 1..=6 {
+            for z in 0..=4 {
+                seal.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let _ = state.update_region(reg, &seal, &[]).expect("seal corridor");
+    assert!(
+        state.query_ground(start, goal, qcfg, &[], || false).is_err(),
+        "sealed corridor must be unreachable after incremental component split"
+    );
+
+    // Clear the wall back to floor -> must re-merge components and restore reachability.
+    let mut open = Vec::new();
+    for x in 19..=21 {
+        for y in 1..=6 {
+            open.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &open, &[]).expect("reopen corridor");
+    assert!(
+        state.query_ground(start, goal, qcfg, &[], || false).is_ok(),
+        "reopened corridor must restore reachability after incremental component merge"
+    );
+}
+
+// Sparse ColumnGrid (>4M bbox area, e.g. large mines/caves) must keep query_surface
+// and geometry_index hot across local update_region edits without cold rebuilds.
+#[test]
+fn sparse_grid_patch_keeps_cache() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 0.0,
+        max_slope: 0.70,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+    };
+    let mut occ = Vec::new();
+    for x in 0..30 {
+        for y in 0..8 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            if y == 0 || y == 7 {
+                for z in 1..=4 {
+                    occ.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    // Distant anchor forces XY bbox area (3000 x 3000 = 9M) > MAX_DENSE_GRID_AREA (4M).
+    occ.push(SurfaceCell::new(3000, 3000, 0));
+    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    assert!(state.query_surface.get().is_some());
+    assert!(state.geometry_index.get().is_some());
+
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 100_000,
+        smooth: 0,
+    };
+    let mk = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk(0.7, 0.8);
+    let goal = mk(5.3, 0.8);
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+
+    // Seal mid-corridor and verify caches stay warm in-place (no cold rebuild needed).
+    let reg = RegionBounds::new(14, 16, 1, 6, 0, 4);
+    let mut seal = Vec::new();
+    for x in 14..=16 {
+        for y in 1..=6 {
+            for z in 0..=4 {
+                seal.push(SurfaceCell::new(x, y, z));
+            }
+        }
+    }
+    let _ = state.update_region(reg, &seal, &[]).expect("seal sparse");
+    assert!(state.query_surface.get().is_some(), "sparse query_surface must stay patched");
+    assert!(state.geometry_index.get().is_some(), "sparse geometry_index must stay patched");
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_err());
+
+    let mut open = Vec::new();
+    for x in 14..=16 {
+        for y in 1..=6 {
+            open.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &open, &[]).expect("reopen sparse");
+    assert!(state.query_surface.get().is_some());
+    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
+}
+
+// Slack-bounded incremental ALT patching must preserve shortest-path optimality when a
+// blocked doorway forces a detour and then reopens a shorter shortcut.
+#[test]
+fn slack_alt_matches_fresh_build() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 3,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 2,
+        max_link_cells: 3,
+        wall_clearance_cells: 0,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.25,
+        step_penalty_weight: 0.0,
+        max_slope: 0.70,
+        max_step_cells: 2,
+        horizontal_hop_cells: 2,
+    };
+    let build_occ = |door_closed: bool| -> Vec<SurfaceCell> {
+        let mut occ = Vec::new();
+        for x in 0..60 {
+            for y in 0..24 {
+                occ.push(SurfaceCell::new(x, y, 0));
+                let border = x == 0 || x == 59 || y == 0 || y == 23;
+                let divider = x == 30 && y >= 7 && y <= 18;
+                let door = door_closed && x == 30 && y >= 1 && y <= 6;
+                if border || divider || door {
+                    for z in 1..=4 {
+                        occ.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        occ
+    };
+    let route_len = |route: &[LtMlsPose]| -> f64 {
+        route
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0].point, w[1].point);
+                (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z)
+            })
+            .sum()
+    };
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.40,
+        max_slope: 0.70,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 200_000,
+        smooth: 0,
+    };
+    let mk = |x: f64, y: f64| LtMlsPose {
+        point: LtMlsPoint { x, y, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let start = mk(1.0, 0.7);
+    let goal = mk(10.8, 0.7);
+
+    // Warm ALT on the initially open doorway.
+    let mut state = PlannerState::new(build_occ(false), Vec::new(), scfg, gcfg);
+    let init_route = state.query_ground(start, goal, qcfg, &[], || false).expect("open");
+    let init_len = route_len(&init_route);
+
+    // Close the doorway incrementally and compare against a fresh build.
+    let reg = RegionBounds::new(29, 31, 1, 6, 0, 4);
+    let mut wall = Vec::new();
+    for x in 29..=31 {
+        for y in 1..=6 {
+            wall.push(SurfaceCell::new(x, y, 0));
+            if x == 30 {
+                for z in 1..=4 {
+                    wall.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let _ = state.update_region(reg, &wall, &[]).expect("close door");
+    let detour_route = state.query_ground(start, goal, qcfg, &[], || false).expect("detour");
+    let fresh_closed = PlannerState::new(build_occ(true), Vec::new(), scfg, gcfg);
+    let fresh_detour = fresh_closed
+        .query_ground(start, goal, qcfg, &[], || false)
+        .expect("fresh detour");
+    assert!(route_len(&detour_route) > init_len + 1.0, "closed door must force detour");
+    assert!(
+        (route_len(&detour_route) - route_len(&fresh_detour)).abs() <= 0.45,
+        "patched detour len {:.3} diverged from fresh {:.3}",
+        route_len(&detour_route),
+        route_len(&fresh_detour)
+    );
+
+    // Reopen the doorway (creates a shorter shortcut across existing ALT potentials -> slack path).
+    let mut floor = Vec::new();
+    for x in 29..=31 {
+        for y in 1..=6 {
+            floor.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let _ = state.update_region(reg, &floor, &[]).expect("reopen door");
+    let reopened = state.query_ground(start, goal, qcfg, &[], || false).expect("reopen");
+    assert!(
+        (route_len(&reopened) - init_len).abs() <= 0.45,
+        "slack-patched ALT shortcut len {:.3} diverged from fresh open len {:.3}",
+        route_len(&reopened),
+        init_len
+    );
+}

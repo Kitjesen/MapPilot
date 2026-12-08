@@ -24,6 +24,7 @@ impl PartialOrd for OrderedF32 {
 pub(crate) struct RadixMinHeap {
     last: u32,
     len: usize,
+    non_empty: u64,
     buckets: [Vec<(u32, u32)>; 33],
 }
 
@@ -32,6 +33,7 @@ impl RadixMinHeap {
         Self {
             last: 0,
             len: 0,
+            non_empty: 0,
             buckets: std::array::from_fn(|_| Vec::new()),
         }
     }
@@ -58,6 +60,7 @@ impl RadixMinHeap {
         debug_assert!(key >= self.last);
         let b = Self::bucket_of(key, self.last);
         self.buckets[b].push((key, value));
+        self.non_empty |= 1u64 << b;
         self.len += 1;
     }
 
@@ -67,21 +70,23 @@ impl RadixMinHeap {
             return None;
         }
         if self.buckets[0].is_empty() {
-            let mut b = 1;
-            while self.buckets[b].is_empty() {
-                b += 1;
-            }
+            let b = (self.non_empty & !1u64).trailing_zeros() as usize;
+            self.non_empty &= !(1u64 << b);
             let min_key = self.buckets[b].iter().map(|&(k, _)| k).min().unwrap();
             self.last = min_key;
             let mut pulled = std::mem::take(&mut self.buckets[b]);
             for (k, v) in pulled.drain(..) {
                 let nb = Self::bucket_of(k, self.last);
                 self.buckets[nb].push((k, v));
+                self.non_empty |= 1u64 << nb;
             }
             self.buckets[b] = pulled;
         }
         self.len -= 1;
         let (k, v) = self.buckets[0].pop().unwrap();
+        if self.buckets[0].is_empty() {
+            self.non_empty &= !1u64;
+        }
         Some((f32::from_bits(k), v))
     }
 }
@@ -168,17 +173,33 @@ impl RadixAStarHeap {
         self.last = min_key;
         let mut pulled = std::mem::take(&mut self.buckets[b]);
         let mut mask = self.non_empty;
-        for (k, g, n) in pulled.drain(..) {
+        for (k, g, n) in pulled.drain(..).rev() {
             let nb = Self::bucket_of(k, min_key);
             self.buckets[nb].push((k, g, n));
             mask |= 1u64 << nb;
         }
         self.buckets[b] = pulled;
-        let entry = self.buckets[0].pop().unwrap();
-        if self.buckets[0].is_empty() {
-            mask &= !1u64;
-        }
         self.non_empty = mask;
+        self.pop_bucket0()
+    }
+
+    #[inline(always)]
+    fn pop_bucket0(&mut self) -> (u32, f32, u32) {
+        let b0 = &mut self.buckets[0];
+        let entry = if b0.len() == 1 {
+            b0.pop().unwrap()
+        } else {
+            let mut best_i = 0usize;
+            for i in 1..b0.len() {
+                if (b0[i].1, b0[i].2) < (b0[best_i].1, b0[best_i].2) {
+                    best_i = i;
+                }
+            }
+            b0.swap_remove(best_i)
+        };
+        if b0.is_empty() {
+            self.non_empty &= !1u64;
+        }
         entry
     }
 
@@ -188,11 +209,8 @@ impl RadixAStarHeap {
             return None;
         }
         self.len -= 1;
-        let (k, g, n) = if let Some(entry) = self.buckets[0].pop() {
-            if self.buckets[0].is_empty() {
-                self.non_empty &= !1u64;
-            }
-            entry
+        let (k, g, n) = if !self.buckets[0].is_empty() {
+            self.pop_bucket0()
         } else {
             self.pull_next_bucket()
         };
@@ -295,16 +313,14 @@ mod tests {
             }
             let mut prev = 0.0_f32;
             let mut count = 0;
-            while let Some((f, g, id)) = heap.pop() {
+            while let Some((f, g, _)) = heap.pop() {
                 assert!(f >= prev, "non-monotonic pop: {f} < {prev}");
                 prev = f;
                 count += 1;
                 if count == 2 {
-                    // Simulate sub-ULP dip clamped to `last` and normal monotonic push.
                     heap.push(f - 1e-6, g, 900);
                     heap.push(f + 3.0, g + 1.0, 901);
                 }
-                let _ = id;
             }
             assert_eq!(count, 9);
             assert!(heap.is_empty());

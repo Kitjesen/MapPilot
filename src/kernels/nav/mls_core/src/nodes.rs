@@ -1,7 +1,7 @@
 use crate::adjacency::{self, CsrAdjacency};
 use crate::corridor::RadixMinHeap;
 use crate::edges::LocalWallSeed;
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
+use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, DenseCols, DenseZCols, FastHashMap};
 use crate::surfaces::neighbors;
 #[cfg(test)]
 use crate::surfaces::squared_distance;
@@ -10,6 +10,7 @@ use crate::{GraphConfig, RegionBounds, SurfaceCell};
 const PARALLEL_WALL_CELLS: usize = 8192;
 const MAX_WALL_THREADS: usize = 8;
 const MAX_DENSE_COARSE_BUCKETS: i64 = 1_000_000;
+const RADIX_SORT_MIN_CELLS: usize = 4096;
 
 /// Computes surface-graph distance to physical walls and drop-offs.
 ///
@@ -36,15 +37,37 @@ pub(crate) fn wall_distances_grid_with_occupied(
     } else {
         1
     };
+    let dense_cols = columns.as_dense();
+    let dense_occ = occupied_clearance.and_then(|(g, clr)| g.as_dense_z().map(|d| (d, clr)));
     if threads <= 1 {
-        for (index, &cell) in cells.iter().enumerate() {
-            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
-                distance[index] = 0.0;
-                queue.push(0.0, index as u32);
+        if let Some(dc) = dense_cols {
+            let has_occ = occupied_clearance.is_some();
+            if !has_occ || dense_occ.is_some() {
+                for (index, &cell) in cells.iter().enumerate() {
+                    if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                        distance[index] = 0.0;
+                        queue.push(0.0, index as u32);
+                    }
+                }
+            } else {
+                for (index, &cell) in cells.iter().enumerate() {
+                    if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                        distance[index] = 0.0;
+                        queue.push(0.0, index as u32);
+                    }
+                }
+            }
+        } else {
+            for (index, &cell) in cells.iter().enumerate() {
+                if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                    distance[index] = 0.0;
+                    queue.push(0.0, index as u32);
+                }
             }
         }
     } else {
         let chunk_size = cells.len().div_ceil(threads);
+        let use_dense = dense_cols.is_some() && (occupied_clearance.is_none() || dense_occ.is_some());
         let seeds_per_chunk: Vec<Vec<u32>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for t in 0..threads {
@@ -55,9 +78,18 @@ pub(crate) fn wall_distances_grid_with_occupied(
                 let end = (start + chunk_size).min(cells.len());
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    for (offset, &cell) in cells[start..end].iter().enumerate() {
-                        if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
-                            local.push((start + offset) as u32);
+                    if use_dense {
+                        let dc = dense_cols.unwrap();
+                        for (offset, &cell) in cells[start..end].iter().enumerate() {
+                            if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                                local.push((start + offset) as u32);
+                            }
+                        }
+                    } else {
+                        for (offset, &cell) in cells[start..end].iter().enumerate() {
+                            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                                local.push((start + offset) as u32);
+                            }
                         }
                     }
                     local
@@ -325,6 +357,67 @@ pub(crate) fn patch_wall_distances(
     Some(wall)
 }
 
+#[inline]
+fn real_wall_adjacent_dense(
+    cell: SurfaceCell,
+    columns: DenseCols<'_>,
+    step_cells: i32,
+    occupied_clearance: Option<(DenseZCols<'_>, i32)>,
+) -> bool {
+    for (neighbor_x, neighbor_y) in neighbors(cell.x, cell.y) {
+        if columns.has_within(neighbor_x, neighbor_y, cell.z, step_cells) {
+            continue;
+        }
+        if let Some((occupied, clearance_cells)) = occupied_clearance {
+            let band_hi = cell.z + clearance_cells.max(1);
+            if occupied.has_in_band(neighbor_x, neighbor_y, cell.z, band_hi) {
+                return true;
+            }
+        }
+        let direction = (neighbor_x - cell.x, neighbor_y - cell.y);
+        let mut resumes_same_layer = false;
+        for distance in 2..=4 {
+            let Some(levels) = columns.get_levels(
+                cell.x + direction.0 * distance,
+                cell.y + direction.1 * distance,
+            ) else {
+                continue;
+            };
+            if levels.iter().any(|&(z, _)| (z - cell.z).abs() <= step_cells) {
+                resumes_same_layer = true;
+                break;
+            }
+            if occupied_clearance.is_none() {
+                return true;
+            }
+        }
+        if !resumes_same_layer {
+            return true;
+        }
+    }
+    for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+        if columns.has_within(cell.x + dx, cell.y + dy, cell.z, step_cells) {
+            continue;
+        }
+        let mut resumes_same_layer = false;
+        for distance in 2..=4 {
+            if columns.has_within(
+                cell.x + dx * distance,
+                cell.y + dy * distance,
+                cell.z,
+                step_cells,
+            ) {
+                resumes_same_layer = true;
+                break;
+            }
+        }
+        if !resumes_same_layer {
+            return true;
+        }
+    }
+    false
+}
+
 fn real_wall_adjacent_grid(
     cell: SurfaceCell,
     columns: &ColumnGrid<(i32, u32)>,
@@ -576,9 +669,41 @@ impl CoarseBuckets {
     }
 }
 
+// Stable 4-pass 8-bit LSD radix sort on ascending `u32` keys, preserving initial index order
+// on ties. Used for descending non-negative `wall[i]` via `key = u32::MAX - wall[i].to_bits()`.
+fn radix_sort_desc_wall(mut src: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let n = src.len();
+    let mut dst = vec![(0u32, 0u32); n];
+    for shift in [0u32, 8, 16, 24] {
+        let mut counts = [0usize; 256];
+        for &(k, _) in &src {
+            counts[((k >> shift) & 0xFF) as usize] += 1;
+        }
+        // Skip degenerate pass when every key shares the same byte.
+        if counts.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut offsets = [0usize; 256];
+        let mut sum = 0usize;
+        for b in 0..256 {
+            offsets[b] = sum;
+            sum += counts[b];
+        }
+        for &item in &src {
+            let bucket = ((item.0 >> shift) & 0xFF) as usize;
+            let pos = offsets[bucket];
+            dst[pos] = item;
+            offsets[bucket] = pos + 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
+    src
+}
+
 pub(crate) fn place_nodes_with_forced(
     cells: &[SurfaceCell],
     adjacency: &CsrAdjacency,
+    columns: &ColumnGrid<(i32, u32)>,
     wall: &[f32],
     config: GraphConfig,
     forced_cells: &[SurfaceCell],
@@ -603,6 +728,129 @@ pub(crate) fn place_nodes_with_forced(
             if !is_selected[index] && wall[index] + 1e-6 >= clearance {
                 is_selected[index] = true;
                 nodes.push(index);
+            }
+        }
+    } else if spacing <= 4 && columns.as_dense().is_some() {
+        // Direct L2-resident 1-bit suppression mask: when a node is placed, mark all
+        // surface cells in nearby dense columns within squared distance `< spacing^2`
+        // (excluding same-column multi-floor levels). Eliminates ~9x random CoarseBuckets
+        // probes per rejected candidate (~75% of cells) with bit-exact parity.
+        let min_dist_sq = spacing * spacing;
+        let step = spacing as i32;
+        let dense = columns.as_dense().unwrap();
+        let mut offsets: Vec<(i32, i32, i32)> = Vec::new();
+        for dx in -(step - 1)..=(step - 1) {
+            for dy in -(step - 1)..=(step - 1) {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let r2 = i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
+                if r2 < min_dist_sq {
+                    let rem = (min_dist_sq - 1 - r2) as f64;
+                    let mut max_dz = rem.sqrt().floor() as i32;
+                    while r2 + i64::from(max_dz + 1) * i64::from(max_dz + 1) < min_dist_sq {
+                        max_dz += 1;
+                    }
+                    while max_dz > 0 && r2 + i64::from(max_dz) * i64::from(max_dz) >= min_dist_sq {
+                        max_dz -= 1;
+                    }
+                    offsets.push((dx, dy, max_dz));
+                }
+            }
+        }
+        let mut blocked = vec![0u64; (cells.len() + 63) >> 6];
+        let mark_blocked = |c: SurfaceCell, blocked: &mut [u64]| {
+            for &(dx, dy, max_dz) in &offsets {
+                let gx = (c.x + dx).wrapping_sub(dense.min_x) as u32 as usize;
+                let gy = (c.y + dy).wrapping_sub(dense.min_y) as u32 as usize;
+                if gx >= dense.width || gy >= dense.height {
+                    continue;
+                }
+                let slot = gy * dense.width + gx;
+                let len = dense.lens[slot] as usize;
+                if len == 0 {
+                    continue;
+                }
+                let start = dense.starts[slot] as usize;
+                if len == 1 {
+                    let (oz, oidx) = dense.values[start];
+                    if (oz - c.z).abs() <= max_dz {
+                        let oi = oidx as usize;
+                        blocked[oi >> 6] |= 1u64 << (oi & 63);
+                    }
+                } else {
+                    for &(oz, oidx) in &dense.values[start..start + len] {
+                        if (oz - c.z).abs() <= max_dz {
+                            let oi = oidx as usize;
+                            blocked[oi >> 6] |= 1u64 << (oi & 63);
+                        }
+                    }
+                }
+            }
+        };
+        for &idx in &nodes {
+            blocked[idx >> 6] |= 1u64 << (idx & 63);
+            mark_blocked(cells[idx], &mut blocked);
+        }
+
+        let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
+        let mut all_non_neg = sorted_order && cells.len() >= RADIX_SORT_MIN_CELLS;
+        if all_non_neg {
+            let mut radix_cands: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
+            for index in 0..cells.len() {
+                if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
+                    continue;
+                }
+                let w = wall[index];
+                if w + 1e-6 < clearance {
+                    continue;
+                }
+                let bits = w.to_bits();
+                if bits > 0x7f80_0000 {
+                    all_non_neg = false;
+                    break;
+                }
+                radix_cands.push((u32::MAX - bits, index as u32));
+            }
+            if all_non_neg {
+                let ordered = radix_sort_desc_wall(radix_cands);
+                for (_, index_u32) in ordered {
+                    let index = index_u32 as usize;
+                    if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
+                        continue;
+                    }
+                    nodes.push(index);
+                    is_selected[index] = true;
+                    blocked[index >> 6] |= 1u64 << (index & 63);
+                    mark_blocked(cells[index], &mut blocked);
+                }
+            }
+        }
+        if !all_non_neg {
+            let mut candidates: Vec<(f32, u32)> = (0..cells.len())
+                .filter(|&index| {
+                    (blocked[index >> 6] & (1u64 << (index & 63))) == 0
+                        && wall[index] + 1e-6 >= clearance
+                })
+                .map(|index| (wall[index], index as u32))
+                .collect();
+            if sorted_order {
+                candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            } else {
+                candidates.sort_unstable_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
+                });
+            }
+            for (_, index_u32) in candidates {
+                let index = index_u32 as usize;
+                if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
+                    continue;
+                }
+                nodes.push(index);
+                is_selected[index] = true;
+                blocked[index >> 6] |= 1u64 << (index & 63);
+                mark_blocked(cells[index], &mut blocked);
             }
         }
     } else {
@@ -778,9 +1026,10 @@ mod tests {
                         max_link_cells: 1,
                         ..GraphConfig::default()
                     };
-                    let adjacency = crate::adjacency::build_adjacency(&cells, config);
+                    let columns = ColumnGrid::from_sorted_indexed(&cells);
+                    let adjacency = crate::adjacency::build_adjacency_with_columns(&cells, &columns, config);
                     assert_eq!(
-                        place_nodes_with_forced(&cells, &adjacency, &wall, config, &forced),
+                        place_nodes_with_forced(&cells, &adjacency, &columns, &wall, config, &forced),
                         general_placement(&cells, &adjacency, &wall, config, &forced),
                         "spacing={spacing} clearance={clearance} layers={levels:?}",
                     );

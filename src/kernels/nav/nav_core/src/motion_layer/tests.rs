@@ -262,7 +262,7 @@ fn bench_20k_mid360_motion_layer() {
         pred_us / nf,
         (update_us + pred_us) / nf,
         layer.hit_cells.size(),
-        layer.hit_cells.slots.len(),
+        layer.hit_cells.slots_len(),
         layer.free_cells.size(),
     );
 }
@@ -592,4 +592,265 @@ fn coarsen_cbrt_keeps_full_64_coverage() {
     layer.update_from_scan(origin, &pts, 1.0, None);
     let kept = layer.prepare_snapshot(64, 1.0);
     assert_eq!(kept, 64, "cbrt(512/64)=2 coarsening must retain all 64 representatives");
+}
+
+// Direct coarse-inflated snapshot stays <= max_points while preserving nearest
+// obstacle coverage and max-height tie-breaking when raw obstacle_cells > max_points.
+#[test]
+fn coarse_snapshot_bounds_and_coverage() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.inflation_radius_m = 0.12;
+    cfg.decay_s = 10.0;
+    cfg.ray_clearing_enabled = 0;
+    let mut layer = MotionLayer::new(cfg);
+
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.50,
+        valid: 1,
+    };
+    // Build a dense 60x50 wall (> 3000 obstacle cells) to trigger direct coarse inflation at max_points=500.
+    let mut cloud = Vec::with_capacity(3000 * 4);
+    for ix in 0..60 {
+        for iy in 0..50 {
+            let x = 1.0 + ix as f32 * 0.08;
+            let y = -2.0 + iy as f32 * 0.08;
+            let z = 0.40 + ((ix + iy) % 4) as f32 * 0.10;
+            cloud.extend_from_slice(&[x, y, z, z + 0.25]);
+        }
+    }
+    layer.update_from_scan(origin, &cloud, 1.0, None);
+    assert!(layer.stats().obstacle_cells > 500);
+
+    let count = layer.prepare_snapshot(500, 1.0);
+    assert!(count > 0 && count <= 500, "unexpected snapshot count: {count}");
+    let pts = &layer.last_points_scratch;
+    assert_eq!(pts.len(), count * 4);
+    // Inflated nearest front face must reach x <= 1.0 - 0.08 (from 0.12 m inflation).
+    let min_x = pts
+        .chunks_exact(4)
+        .map(|p| p[0])
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_x <= 0.93,
+        "inflated front boundary missing in coarse snapshot: min_x={min_x}"
+    );
+    // Unbounded snapshot (max_points = 0) takes the exact fine-inflation path.
+    let fine_count = layer.prepare_snapshot(0, 1.0);
+    assert!(fine_count > layer.stats().obstacle_cells);
+}
+
+// Downward-scanning multi-beam LiDAR adapts its vertical FoV envelope so mid-FoV actors at
+// -5 deg confirm after entering persistent void (> decay_s), while wide flat road wafers do not.
+#[test]
+fn adaptive_fov_persistent_void_and_wafer_guard() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.12;
+    cfg.decay_s = 0.65;
+    cfg.ray_clear_max_range_m = 15.0;
+    cfg.max_clearing_rays = 4096;
+    cfg.dynamic_min_cells = 4;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 8.0;
+    cfg.dynamic_match_distance_m = 1.5;
+
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 1.73, valid: 1 };
+
+    // Pre-clear air with multi-beam rays projected through x=6.6..7.2, z=0.55..1.45 (-10..+2 deg)
+    // plus one steep downward ray (-22 deg) so observed FoV expands below Mid-360 -7 deg.
+    let mut free_rays = Vec::new();
+    for iy in -6..=6 {
+        let y = iy as f32 * 0.12;
+        for iz in 0..=16 {
+            let z_mid = 0.48 + iz as f32 * 0.06;
+            let z_far = 1.73_f32 + (12.0 / 6.9) * (z_mid - 1.73);
+            free_rays.extend_from_slice(&[12.0, y * (12.0 / 6.9), z_far, 0.80]);
+        }
+    }
+    free_rays.extend_from_slice(&[4.0, 0.0, 0.10, 0.10]);
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    assert_eq!(
+        layer.free_cells.overflow_len(),
+        0,
+        "15m free-space ring must stay overflow-free"
+    );
+
+    // Wait 1.5 s (> decay_s = 0.65 s): persistent multi-frame void must still recall a moving actor
+    // centered at elevation ~ -5.5 deg (which would fail a hardcoded Mid-360 -7 deg edge guard).
+    let make_actor = |cx: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.12_f32, 0.0, 0.12] {
+            for dz in [0.60_f32, 0.72, 0.84, 0.96, 1.08, 1.20] {
+                pts.extend_from_slice(&[cx + dx, 0.0, dz, dz]);
+            }
+        }
+        pts
+    };
+    for (k, x) in [7.2_f32, 6.9, 6.6].iter().enumerate() {
+        let t = 1.8 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_actor(*x), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(
+        layer.observed_dynamic_clusters().len(),
+        1,
+        "actor at -5.5 deg in persistent void must confirm on downward-scanning LiDAR"
+    );
+
+    // Wide 1-voxel horizontal road wafer below sensor (r > 0.5 m, dz = 0.0 m) must be rejected.
+    let mut wafer_layer = MotionLayer::new(cfg);
+    for s in [0.1, 0.2, 0.3] {
+        wafer_layer.update_from_scan(origin, &free_rays, s, None);
+    }
+    let make_wafer = |cx: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for ix in -4..=4 {
+            for iy in -4..=4 {
+                let x = cx + ix as f32 * 0.12;
+                let y = iy as f32 * 0.12;
+                pts.extend_from_slice(&[x, y, 0.30, 0.30]);
+            }
+        }
+        pts
+    };
+    for (k, x) in [7.2_f32, 6.9, 6.6].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.1;
+        wafer_layer.update_from_scan(origin, &make_wafer(*x), t, None);
+        let _ = wafer_layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(
+        wafer_layer.observed_dynamic_clusters().len(),
+        0,
+        "wide 1-voxel horizontal ground wafer must be rejected"
+    );
+}
+
+// Confirmed fast mover retains track association across a curved 0.1 s step exceeding the
+// base match distance by modest curvature slack, while unconfirmed candidates stay strictly gated.
+#[test]
+fn confirmed_track_keeps_curved_match() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 512;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_match_distance_m = 0.20;
+    cfg.dynamic_max_speed_mps = 3.5;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.8, valid: 1 };
+
+    let mut clear_rays = Vec::new();
+    for iy in -24..=0 {
+        let y = iy as f32 * 0.08;
+        for iz in [0.40_f32, 0.56, 0.72, 0.88] {
+            clear_rays.extend_from_slice(&[5.5, y, iz, iz]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dz in [0.40_f32, 0.56, 0.72, 0.88] {
+                pts.extend_from_slice(&[cx + dx, cy, dz, dz]);
+            }
+        }
+        pts
+    };
+    // Confirm at 1.6 m/s in +Y, then curve sideways by 0.22 m (> 0.20 m base gate, < 0.24 m confirmed slack).
+    let path = [
+        (3.0_f32, -1.20_f32),
+        (3.0, -1.04),
+        (3.0, -0.88),
+        (3.0, -0.72),
+        (3.22, -0.56),
+    ];
+    let mut confirmed_id = None;
+    for (k, &(x, y)) in path.iter().enumerate() {
+        let t = 0.4 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_box(x, y), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+        if k == 3 {
+            let cs = layer.observed_dynamic_clusters();
+            assert_eq!(cs.len(), 1);
+            confirmed_id = Some(cs[0].id);
+        }
+    }
+    let clusters = layer.observed_dynamic_clusters();
+    assert_eq!(clusters.len(), 1, "confirmed curving mover must keep its track");
+    assert_eq!(
+        Some(clusters[0].id),
+        confirmed_id,
+        "confirmed continuity gate must preserve track ID across modest curve drift"
+    );
+}
+
+// A vertical column with two Z-separated segments bridged through a neighbor column must
+// emit each voxel exactly once (no double-counting when the second segment consumes `col_z`).
+#[test]
+fn split_column_no_double_emit() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.10;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 512;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_match_distance_m = 0.40;
+    cfg.dynamic_max_speed_mps = 3.5;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.8, valid: 1 };
+
+    // Clear the volume the C-shaped actor will traverse.
+    let mut clear_rays = Vec::new();
+    for iy in -12..=12 {
+        let y = iy as f32 * 0.10 + 0.05;
+        for iz in 2..=12 {
+            let z = iz as f32 * 0.10 + 0.05;
+            clear_rays.extend_from_slice(&[5.5, y, z, z]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    // Build a 10-voxel C-shape: column x=cx has two Z-separated segments (z=3..=4 and z=9..=10)
+    // linked through neighbor column x=cx+0.10 (z=5..=8), all in the same 5x5x5 component.
+    let make_c = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for iz in [3, 4, 9, 10] {
+            let z = iz as f32 * 0.10 + 0.05;
+            pts.extend_from_slice(&[cx, cy, z, z]);
+            pts.extend_from_slice(&[cx, cy + 0.10, z, z]);
+        }
+        for iz in [5, 6, 7, 8] {
+            let z = iz as f32 * 0.10 + 0.05;
+            pts.extend_from_slice(&[cx + 0.10, cy, z, z]);
+        }
+        pts
+    };
+
+    for (k, &y) in [-0.60_f32, -0.45, -0.30, -0.15].iter().enumerate() {
+        let t = 0.4 + k as f64 * 0.1;
+        layer.update_from_scan(origin, &make_c(2.55, y), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    let cs = layer.observed_dynamic_clusters();
+    assert_eq!(cs.len(), 1, "C-shaped moving actor should confirm as 1 cluster");
+    assert_eq!(
+        cs[0].cells,
+        layer.stats().dynamic_cells,
+        "split-column BFS must not double-emit voxels (cluster.cells={} vs unique dynamic_cells={})",
+        cs[0].cells,
+        layer.stats().dynamic_cells
+    );
 }

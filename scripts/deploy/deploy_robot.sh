@@ -123,25 +123,115 @@ fi
 
 echo "[3/5] Building native runtimes selected by the Product..."
 if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}"
-    export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR}}"
+    export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
     export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
     export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
     if [ -f "${REPO}/scripts/build/rust_env.sh" ]; then
         # shellcheck source=scripts/build/rust_env.sh
         source "${REPO}/scripts/build/rust_env.sh"
     fi
+    echo "  mode: pure-rust=${LINGTU_PURE_RUST} (set LINGTU_PURE_RUST=0 for legacy CMake)"
+
+    unified_rust_ok=0
+    unified_profile="release"
+    unified_profile_args=(--release)
+    if [ "${CMAKE_BUILD_TYPE:-Release}" = "Debug" ] || [ "${CMAKE_BUILD_TYPE:-Release}" = "debug" ]; then
+        unified_profile="debug"
+        unified_profile_args=()
+    fi
+    if [ -f "${REPO}/Cargo.toml" ]; then
+        # shellcheck disable=SC1091
+        ROOT="${REPO}" source "${REPO}/scripts/build/cargo_fast.sh"
+        lingtu_cargo_fast_env
+    fi
+    export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}}"
+    if command -v cargo >/dev/null 2>&1 && [ -f "${REPO}/Cargo.toml" ]; then
+        rust_pkgs=()
+        rust_bins=()
+        for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
+            case "${build_script}" in
+                scripts/build/build_slam_core.sh)
+                    rust_pkgs+=(-p lingtu_slam_rt)
+                    rust_bins+=(--bin slamd --bin slamctl)
+                    ;;
+                scripts/build/build_mapd.sh)
+                    rust_pkgs+=(-p lingtu_map_core_rs -p lingtu_maps_rt)
+                    rust_bins+=(--bin prune --bin mapd)
+                    ;;
+                scripts/build/build_map_opt.sh)
+                    rust_pkgs+=(-p lingtu_map_opt_core)
+                    rust_bins+=(--bin lt_pgo --bin lt_loop_verify)
+                    ;;
+                scripts/build/build_nav_endpoint.sh)
+                    rust_pkgs+=(-p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs)
+                    rust_bins+=(--bin navd)
+                    ;;
+                scripts/build/build_dds_probe.sh)
+                    rust_pkgs+=(-p lingtu_zenoh_bus)
+                    rust_bins+=(--bin lingtu_dds_probe)
+                    ;;
+                scripts/build/build_driver.sh)
+                    rust_pkgs+=(-p lingtu_motion_core_rs -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin lingtu_driver)
+                    ;;
+                scripts/build/build_livox_sdk2_stream.sh)
+                    rust_pkgs+=(-p lingtu_livox_lidar -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin livox_sdk2_stream)
+                    ;;
+                scripts/build/build_camera_dds.sh)
+                    rust_pkgs+=(-p lingtu_camera_rt -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin lingtu_camera_dds)
+                    ;;
+                scripts/build/build_gateway_rt.sh)
+                    rust_pkgs+=(-p lingtu_gateway)
+                    rust_bins+=(--bin lingtu_gateway)
+                    ;;
+                scripts/build/build_native_recording.sh)
+                    rust_pkgs+=(-p lingtu_recording_cli)
+                    rust_bins+=(--bin lingtu_recorder)
+                    ;;
+                scripts/build/build_camera_video.sh)
+                    rust_pkgs+=(-p lingtu_whep -p lingtu_camera_rt)
+                    rust_bins+=(--bin lingtu_whep --bin lingtu_video_enc --bin lingtu_camera_webrtc)
+                    ;;
+                scripts/build/build_gnss_dds.sh)
+                    rust_pkgs+=(-p lingtu_gnss_dds)
+                    rust_bins+=(--bin lingtu_gnss_dds)
+                    ;;
+            esac
+        done
+        if [ -f "${REPO}/scripts/build/build_python_kernels.sh" ]; then
+            rust_pkgs+=(-p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus)
+        fi
+        if [ "${#rust_pkgs[@]}" -gt 0 ]; then
+            echo "  -> unified cargo build (${unified_profile}: ${rust_bins[*]:-libs})"
+            cargo build \
+                ${unified_profile_args[@]+"${unified_profile_args[@]}"} \
+                "${LINGTU_CARGO_COMMON_ARGS[@]}" \
+                "${rust_pkgs[@]}" \
+                --lib \
+                ${rust_bins[@]+"${rust_bins[@]}"}
+            unified_rust_ok=1
+        fi
+    fi
+
     for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
         echo "  -> ${build_script}"
         if [ "${build_script}" = "scripts/build/build_driver.sh" ]; then
             LINGTU_DRIVER_BACKEND="${BACKEND}" bash "${REPO}/${build_script}"
         else
-            bash "${REPO}/${build_script}"
+            LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
+            LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \
+            LINGTU_PREBUILT_CARGO_PROFILE="${unified_profile}" \
+                bash "${REPO}/${build_script}"
         fi
     done
     if [ -f "${REPO}/scripts/build/build_python_kernels.sh" ]; then
         echo "  -> scripts/build/build_python_kernels.sh"
-        bash "${REPO}/scripts/build/build_python_kernels.sh"
+        LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
+        LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \
+        LINGTU_PREBUILT_CARGO_PROFILE="${unified_profile}" \
+            bash "${REPO}/scripts/build/build_python_kernels.sh"
     fi
 else
     echo "  skipped: set LINGTU_DEPLOY_BUILD_NATIVE=1 to enable native builds"

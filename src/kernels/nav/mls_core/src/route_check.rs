@@ -267,6 +267,10 @@ impl Index {
         }
     }
 
+    pub(crate) fn into_occupied(self) -> ColumnGrid<i32> {
+        self.occupied
+    }
+
     pub(crate) fn new(state: &PlannerState) -> Self {
         let surface = if let Some(qs) = state.query_surface.get() {
             Arc::clone(qs.columns_arc())

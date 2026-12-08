@@ -57,9 +57,14 @@ static POOL: OnceLock<PoolHolder> = OnceLock::new();
 
 fn pool() -> &'static StaticPool {
     let holder = POOL.get_or_init(|| {
-        let total_threads = thread::available_parallelism()
+        let hw = thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, MAX_POOL_THREADS);
+            .max(1);
+        let total_threads = std::env::var("LINGTU_SLAM_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, hw.min(MAX_POOL_THREADS)))
+            .unwrap_or_else(|| hw.clamp(1, MAX_POOL_THREADS));
         let inner = Box::new(StaticPool {
             total_threads,
             run_lock: Mutex::new(()),
@@ -263,6 +268,47 @@ where
         // subranges of `slice`, and `dispatch_or_fallback` joins all workers before returning.
         let sub = unsafe { base.slice_mut(start, end) };
         f(start, sub);
+    });
+}
+
+pub(crate) fn parallel_for_chunks_aligned<T, F>(
+    slice: &mut [T],
+    unit: usize,
+    min_units: usize,
+    f: F,
+) where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let u = unit.max(1);
+    assert_eq!(slice.len() % u, 0, "slice length must be a multiple of unit");
+    let total_units = slice.len() / u;
+    let min_u = min_units.max(1);
+    if total_units <= min_u {
+        f(0, slice);
+        return;
+    }
+    let total_threads = pool().total_threads;
+    if total_threads <= 1 {
+        f(0, slice);
+        return;
+    }
+    let max_chunks = (total_units + min_u - 1) / min_u;
+    let target_tasks = (total_threads * 2).min(max_chunks).max(1);
+    let chunk_u = ((total_units + target_tasks - 1) / target_tasks).max(min_u);
+    let num_tasks = (total_units + chunk_u - 1) / chunk_u;
+    if num_tasks <= 1 {
+        f(0, slice);
+        return;
+    }
+
+    let base = SyncMutPtr(slice.as_mut_ptr());
+    dispatch_or_fallback(num_tasks, |task_idx| {
+        let start_u = task_idx * chunk_u;
+        let end_u = (start_u + chunk_u).min(total_units);
+        // SAFETY: Disjoint `[start_u*u..end_u*u)` slices joined before return.
+        let sub = unsafe { base.slice_mut(start_u * u, end_u * u) };
+        f(start_u, sub);
     });
 }
 

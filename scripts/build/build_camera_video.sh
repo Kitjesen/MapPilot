@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${LINGTU_CAMERA_VIDEO_BUILD_DIR:-${ROOT}/build/camera_video}"
 TARGET_DIR="${LINGTU_CAMERA_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"

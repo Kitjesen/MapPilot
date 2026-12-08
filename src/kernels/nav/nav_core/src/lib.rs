@@ -39,6 +39,8 @@ pub mod scan_grid;
 #[forbid(unsafe_code)]
 pub mod terrain;
 
+pub(crate) mod worker_pool;
+
 pub const LT_NAV_CORE_ABI_VERSION: u32 = 7;
 
 #[cfg(test)]

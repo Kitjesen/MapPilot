@@ -1,6 +1,10 @@
 //! Packed 3x21-bit sparse voxel maps, free-space cache, and 3D local bit-grid.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::worker_pool;
 
 use super::same_frame;
 
@@ -144,14 +148,6 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     #[inline]
-    pub(super) fn find_mut(&mut self, key: VoxelKey) -> Option<&mut V> {
-        if !can_pack_key(key) {
-            return self.overflow.get_mut(&key);
-        }
-        self.find_packed_mut(pack_key(key))
-    }
-
-    #[inline]
     pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
         if self.slots.is_empty() {
             return None;
@@ -258,16 +254,30 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     // Incremental backshift-delete + swap-remove avoids full-table rehash on steady-state
-    // prunes (<33% expired), and visits every surviving entry once so stats fuse cleanly.
+    // prunes (<limit expired), while sampling skips doomed backshift work on bulk expiry.
     pub(super) fn erase_if_and_visit<F: FnMut(&V) -> bool, K: FnMut(&V)>(
         &mut self,
         mut pred: F,
         mut on_keep: K,
     ) {
-        if !self.slots.is_empty() && self.entries.len() > 64 {
+        let n_entries = self.entries.len();
+        let limit = (n_entries / 16).clamp(16, 1024);
+        let mut try_incremental = !self.slots.is_empty() && n_entries > 64;
+        if try_incremental && n_entries > 2048 {
+            let step = n_entries / 64;
+            let mut sample_expired = 0usize;
+            for k in 0..64 {
+                if pred(&self.entries[k * step].value) {
+                    sample_expired += 1;
+                }
+            }
+            if sample_expired.saturating_mul(n_entries) >= limit.saturating_mul(64) {
+                try_incremental = false;
+            }
+        }
+        if try_incremental {
             let mask = self.slots.len() - 1;
             let gen_u64 = self.gen as u64;
-            let limit = (self.entries.len() / 3).max(16);
             let mut erased = 0usize;
             let mut i = 0usize;
             let mut fallback = false;
@@ -335,17 +345,19 @@ impl<V: Clone> FlatVoxelMap<V> {
                     self.rehash(target);
                 }
             } else {
-                let mut write = i;
-                for read in i..self.entries.len() {
-                    if !pred(&self.entries[read].value) {
-                        if write != read {
-                            self.entries.swap(write, read);
-                        }
-                        on_keep(&self.entries[write].value);
-                        write += 1;
+                let mut cur = 0usize;
+                self.entries.retain(|e| {
+                    let pos = cur;
+                    cur += 1;
+                    if pos < i {
+                        true
+                    } else if pred(&e.value) {
+                        false
+                    } else {
+                        on_keep(&e.value);
+                        true
                     }
-                }
-                self.entries.truncate(write);
+                });
                 let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len()
                 {
                     Self::required_capacity(self.entries.len()).max(64)
@@ -418,6 +430,139 @@ impl<V: Clone> FlatVoxelMap<V> {
                 idx = (idx + 1) & mask;
             }
             self.slots[idx] = slot_tag_gen(gen, h) | (i as u64);
+        }
+    }
+}
+
+pub(super) const HIT_SHARDS: usize = 16;
+
+#[inline(always)]
+pub(super) fn shard_for_packed(packed: u64) -> usize {
+    // Use middle hash bits [35..32], independent of low bucket bits and high 22-bit slot tags.
+    ((hash_packed_key_u64(packed) >> 32) as usize) & (HIT_SHARDS - 1)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShardPruneStats {
+    pub(super) free_cells: usize,
+    pub(super) occupied_cells: usize,
+    pub(super) static_cells: usize,
+    pub(super) obstacle_cells: usize,
+    pub(super) cleared_cells: usize,
+    pub(super) unknown_cells: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct HitShard<V: Clone> {
+    pub(super) map: FlatVoxelMap<V>,
+    pub(super) new_cells: Vec<(usize, u64)>,
+    pub(super) cur_hits: Vec<u64>,
+    pub(super) cleared_bits: Vec<(usize, u64)>,
+    pub(super) cleared_count: usize,
+    pub(super) prune_stats: ShardPruneStats,
+}
+
+impl<V: Clone> Default for HitShard<V> {
+    fn default() -> Self {
+        Self {
+            map: FlatVoxelMap::default(),
+            new_cells: Vec::new(),
+            cur_hits: Vec::new(),
+            cleared_bits: Vec::new(),
+            cleared_count: 0,
+            prune_stats: ShardPruneStats::default(),
+        }
+    }
+}
+
+impl<V: Clone> HitShard<V> {
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.new_cells.clear();
+        self.cur_hits.clear();
+        self.cleared_bits.clear();
+        self.cleared_count = 0;
+        self.prune_stats = ShardPruneStats::default();
+    }
+}
+
+/// 16-shard L2-resident sparse voxel map enabling lock-free parallel ingest,
+/// ray-clearing phase-2 scans, and parallel compaction/rehash during prune.
+#[derive(Clone)]
+pub(super) struct ShardedVoxelMap<V: Clone> {
+    pub(super) shards: [HitShard<V>; HIT_SHARDS],
+    pub(super) overflow: HashMap<VoxelKey, V>,
+}
+
+impl<V: Clone> Default for ShardedVoxelMap<V> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| HitShard::default()),
+            overflow: HashMap::new(),
+        }
+    }
+}
+
+impl<V: Clone> ShardedVoxelMap<V> {
+    pub(super) fn clear(&mut self) {
+        for s in &mut self.shards {
+            s.clear();
+        }
+        self.overflow.clear();
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.overflow.is_empty() && self.shards.iter().all(|s| s.map.entries.is_empty())
+    }
+
+    #[inline]
+    pub(super) fn packed_len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.entries.len()).sum()
+    }
+
+    #[inline]
+    pub(super) fn size(&self) -> usize {
+        self.packed_len() + self.overflow.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn slots_len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.slots.len()).sum()
+    }
+
+    #[inline(always)]
+    pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
+        self.shards[shard_for_packed(packed)].map.find_packed(packed)
+    }
+
+    #[inline]
+    pub(super) fn find(&self, key: VoxelKey) -> Option<&V> {
+        if can_pack_key(key) {
+            self.find_packed(pack_key(key))
+        } else {
+            self.overflow.get(&key)
+        }
+    }
+
+    #[inline]
+    pub(super) fn find_mut(&mut self, key: VoxelKey) -> Option<&mut V> {
+        if can_pack_key(key) {
+            let packed = pack_key(key);
+            self.shards[shard_for_packed(packed)]
+                .map
+                .find_packed_mut(packed)
+        } else {
+            self.overflow.get_mut(&key)
+        }
+    }
+
+    #[inline]
+    pub(super) fn emplace_overflow(&mut self, key: VoxelKey, value: V) -> (&mut V, bool) {
+        use std::collections::hash_map::Entry;
+        match self.overflow.entry(key) {
+            Entry::Occupied(e) => (e.into_mut(), false),
+            Entry::Vacant(e) => (e.insert(value), true),
         }
     }
 }
@@ -855,13 +1000,59 @@ impl FreeVoxelMap {
         }
     }
 
+    /// Zero out cells scrolled past the trailing edge of the rolling 3D ring without
+    /// spilling out-of-range voxels into the slow HashMap overflow.
+    fn discard_box(
+        &mut self,
+        lx0: usize,
+        lx1: usize,
+        ly0: usize,
+        ly1: usize,
+        lz0: usize,
+        lz1: usize,
+    ) {
+        let mut any_zero = false;
+        let mut removed = 0usize;
+        for lz in lz0..lz1 {
+            let pz = ring_wrap_add(self.ring_off[2], lz, self.sz);
+            let z_base = pz * self.plane_xy;
+            for ly in ly0..ly1 {
+                let py = ring_wrap_add(self.ring_off[1], ly, self.sy);
+                let row = z_base + py * self.sx;
+                for lx in lx0..lx1 {
+                    let px = ring_wrap_add(self.ring_off[0], lx, self.sx);
+                    let p = row + px;
+                    let raw = self.cells[p];
+                    if raw != 0 {
+                        self.cells[p] = 0;
+                        let id = (raw & 0xFFFF) as usize;
+                        if self.stamp_alive[id] {
+                            self.stamp_counts[id] -= 1;
+                            if self.stamp_counts[id] == 0 {
+                                any_zero = true;
+                            }
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.ring_live_size -= removed;
+        if any_zero {
+            self.note_stamp_freed();
+        }
+    }
+
     /// Ensure the 3D free ring covers the active ray-clearing window around `center`.
     pub(super) fn prepare_ring(&mut self, center: VoxelKey, cap_xy: i32, cap_z: i32) {
-        let want_xy = ((cap_xy * 2 + 16) as usize).clamp(32, 176);
-        let want_z = ((cap_z * 2 + 8) as usize).clamp(16, 64);
+        let want_xy = ((cap_xy * 2 + 16) as usize).clamp(32, 400);
+        let wide_range = cap_xy > 88;
+        let max_z = if wide_range { 80 } else { 64 };
+        let want_z = ((cap_z * 2 + 8) as usize).clamp(16, max_z);
         // Asymmetric Z bias: [-16, +47] at want_z=64 ([-1.28 m, +3.76 m] at 8 cm)
-        // matches Mid-360 -7/+52 deg upward FoV without increasing ring memory.
-        let z_below = (want_z as i32 / 4).min(16);
+        // matches Mid-360 -7/+52 deg upward FoV without increasing ring memory;
+        // wide-range outdoor sensors (>88 xy) allow deeper downward rays (`z_below <= 24`).
+        let z_below = (want_z as i32 / 4).min(if wide_range { 24 } else { 16 });
         let target_origin = [
             center.x - (want_xy as i32) / 2,
             center.y - (want_xy as i32) / 2,
@@ -891,7 +1082,16 @@ impl FreeVoxelMap {
             || (dy.unsigned_abs() as usize) >= self.sy
             || (dz.unsigned_abs() as usize) >= self.sz
         {
-            self.evict_all_to_overflow();
+            self.cells.fill(0);
+            for id in self.oldest_alive.max(1)..self.stamps.len() {
+                if self.stamp_alive[id] {
+                    self.stamp_alive[id] = false;
+                    self.stamp_counts[id] = 0;
+                }
+            }
+            self.ring_live_size = 0;
+            self.note_stamp_freed();
+            self.advance_oldest_alive();
             self.origin = target_origin;
             self.ring_off = [0, 0, 0];
             return;
@@ -899,7 +1099,7 @@ impl FreeVoxelMap {
         if dx != 0 {
             let count = dx.unsigned_abs() as usize;
             let (e0, e1) = if dx > 0 { (0, count) } else { (self.sx - count, self.sx) };
-            self.evict_box_to_overflow(e0, e1, 0, self.sy, 0, self.sz);
+            self.discard_box(e0, e1, 0, self.sy, 0, self.sz);
             self.origin[0] += dx;
             self.ring_off[0] =
                 ((self.ring_off[0] as isize + dx as isize).rem_euclid(self.sx as isize)) as usize;
@@ -907,7 +1107,7 @@ impl FreeVoxelMap {
         if dy != 0 {
             let count = dy.unsigned_abs() as usize;
             let (e0, e1) = if dy > 0 { (0, count) } else { (self.sy - count, self.sy) };
-            self.evict_box_to_overflow(0, self.sx, e0, e1, 0, self.sz);
+            self.discard_box(0, self.sx, e0, e1, 0, self.sz);
             self.origin[1] += dy;
             self.ring_off[1] =
                 ((self.ring_off[1] as isize + dy as isize).rem_euclid(self.sy as isize)) as usize;
@@ -915,7 +1115,7 @@ impl FreeVoxelMap {
         if dz != 0 {
             let count = dz.unsigned_abs() as usize;
             let (e0, e1) = if dz > 0 { (0, count) } else { (self.sz - count, self.sz) };
-            self.evict_box_to_overflow(0, self.sx, 0, self.sy, e0, e1);
+            self.discard_box(0, self.sx, 0, self.sy, e0, e1);
             self.origin[2] += dz;
             self.ring_off[2] =
                 ((self.ring_off[2] as isize + dz as isize).rem_euclid(self.sz as isize)) as usize;
@@ -925,6 +1125,240 @@ impl FreeVoxelMap {
     #[inline(always)]
     pub(super) fn begin_frame_stamp(&mut self, stamp_s: f64) -> Option<u16> {
         self.alloc_stamp_id(stamp_s)
+    }
+
+    /// Parallel Z-slice bulk sweep of `free_seen_grid` into the 3D free ring when the
+    /// window fits inside the ring. Any rare rows overlapping `overflow_bbox` are collected
+    /// and processed sequentially via `mark_free_row_word` after join for exact parity.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mark_free_grid_parallel(
+        &mut self,
+        seen_words: &[u64],
+        dilated_words: &[u64],
+        free_z_dirty: [u64; 2],
+        x0: i32,
+        y0: i32,
+        z0: i32,
+        sx_grid: usize,
+        sy_grid: usize,
+        sz_grid: usize,
+        row_words: usize,
+        stamp_id: u16,
+        stamp_s: f64,
+    ) -> Option<usize> {
+        let n_stamps = self.stamp_counts.len();
+        if !self.initialized || n_stamps > 4096 {
+            return None;
+        }
+        let lx_min = (x0 as i64) - (self.origin[0] as i64);
+        let ly_min = (y0 as i64) - (self.origin[1] as i64);
+        let lz_min = (z0 as i64) - (self.origin[2] as i64);
+        if lx_min < 0
+            || ly_min < 0
+            || lz_min < 0
+            || (lx_min as usize) + sx_grid > self.sx
+            || (ly_min as usize) + sy_grid > self.sy
+            || (lz_min as usize) + sz_grid > self.sz
+        {
+            return None;
+        }
+        let lx_min_u = lx_min as usize;
+        let ly_min_u = ly_min as usize;
+        let ring_sx = self.sx;
+        let ring_sy = self.sy;
+        let ring_sz = self.sz;
+        let plane_xy = self.plane_xy;
+        let rx = self.ring_off[0];
+        let ry = self.ring_off[1];
+        let rz = self.ring_off[2];
+        let origin_z = self.origin[2];
+        let plane_w = sy_grid * row_words;
+        let sid_u32 = stamp_id as u32;
+        let sid_usize = stamp_id as usize;
+        let alive: &[bool] = &self.stamp_alive;
+        let ov_bbox = self.overflow_bbox;
+        let has_ov = !self.overflow.is_empty();
+
+        let total_raycast = AtomicUsize::new(0);
+        let total_added = AtomicUsize::new(0);
+        let total_new_live = AtomicUsize::new(0);
+        let dec_totals: Mutex<Vec<usize>> = Mutex::new(vec![0usize; n_stamps]);
+        let spills_mu: Mutex<Vec<(VoxelKey, u32)>> = Mutex::new(Vec::new());
+        let ov_words_mu: Mutex<Vec<(i32, i32, i32, u64)>> = Mutex::new(Vec::new());
+
+        worker_pool::parallel_for_chunks_mut(&mut self.cells, plane_xy, 1, |pz_start, cells_sub| {
+            let n_slices = cells_sub.len() / plane_xy;
+            let mut local_raycast = 0usize;
+            let mut local_added = 0usize;
+            let mut local_new_live = 0usize;
+            let mut local_dec_stack = [0usize; 128];
+            let mut local_dec_heap: Vec<usize> = Vec::new();
+            let mut local_spills: Vec<(VoxelKey, u32)> = Vec::new();
+            let mut local_ov_words: Vec<(i32, i32, i32, u64)> = Vec::new();
+            let mut touched_dec = false;
+
+            for off in 0..n_slices {
+                let pz = pz_start + off;
+                let lz = if pz >= rz { pz - rz } else { pz + ring_sz - rz };
+                let gz = origin_z + lz as i32;
+                let kz_i = gz - z0;
+                if kz_i < 0 || (kz_i as usize) >= sz_grid {
+                    continue;
+                }
+                let kz = kz_i as usize;
+                if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                    continue;
+                }
+                let dec_buf: &mut [usize] = if n_stamps <= 128 {
+                    &mut local_dec_stack[..n_stamps]
+                } else {
+                    if local_dec_heap.is_empty() {
+                        local_dec_heap.resize(n_stamps, 0);
+                    }
+                    &mut local_dec_heap[..n_stamps]
+                };
+                let slice = &mut cells_sub[off * plane_xy..(off + 1) * plane_xy];
+                let wi_plane = kz * plane_w;
+                let z_may_hit_ov = has_ov && gz >= ov_bbox[4] && gz <= ov_bbox[5];
+                for ky in 0..sy_grid {
+                    let gy = y0 + ky as i32;
+                    let py = ring_wrap_add(ry, ly_min_u + ky, ring_sy);
+                    let row_off = py * ring_sx;
+                    let wi_row = wi_plane + ky * row_words;
+                    let yz_may_hit_ov = z_may_hit_ov && gy >= ov_bbox[2] && gy <= ov_bbox[3];
+                    for wx in 0..row_words {
+                        let wi = wi_row + wx;
+                        let w_seen = seen_words[wi];
+                        if w_seen == 0 {
+                            continue;
+                        }
+                        local_raycast += w_seen.count_ones() as usize;
+                        let mut w_pure = w_seen & !dilated_words[wi];
+                        if w_pure == 0 {
+                            continue;
+                        }
+                        let gx_base = x0 + ((wx << 6) as i32);
+                        if yz_may_hit_ov && gx_base + 63 >= ov_bbox[0] && gx_base <= ov_bbox[1] {
+                            local_ov_words.push((gx_base, gy, gz, w_pure));
+                            continue;
+                        }
+                        let lx0 = lx_min_u + (wx << 6);
+                        let no_wrap = rx + lx0 + 64 <= ring_sx;
+                        let flat_base = row_off + rx + lx0;
+                        while w_pure != 0 {
+                            let tz = w_pure.trailing_zeros() as usize;
+                            w_pure &= w_pure - 1;
+                            let p = if no_wrap {
+                                flat_base + tz
+                            } else {
+                                row_off + ring_wrap_add(rx, lx0 + tz, ring_sx)
+                            };
+                            let raw = slice[p];
+                            let old_id = (raw & 0xFFFF) as usize;
+                            if old_id == sid_usize {
+                                continue;
+                            }
+                            if old_id == 0 || !alive[old_id] {
+                                slice[p] = (1u32 << 16) | sid_u32;
+                                local_added += 1;
+                                local_new_live += 1;
+                            } else {
+                                let frames = raw >> 16;
+                                dec_buf[old_id] += 1;
+                                touched_dec = true;
+                                if frames < FREE_RING_MAX_FRAMES {
+                                    slice[p] = ((frames + 1) << 16) | sid_u32;
+                                    local_added += 1;
+                                } else {
+                                    slice[p] = 0;
+                                    local_spills.push((
+                                        VoxelKey {
+                                            x: gx_base + tz as i32,
+                                            y: gy,
+                                            z: gz,
+                                        },
+                                        frames + 1,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if local_raycast != 0 {
+                total_raycast.fetch_add(local_raycast, Ordering::Relaxed);
+            }
+            if local_added != 0 {
+                total_added.fetch_add(local_added, Ordering::Relaxed);
+            }
+            if local_new_live != 0 {
+                total_new_live.fetch_add(local_new_live, Ordering::Relaxed);
+            }
+            if touched_dec {
+                let src: &[usize] = if n_stamps <= 128 {
+                    &local_dec_stack[..n_stamps]
+                } else {
+                    &local_dec_heap[..n_stamps]
+                };
+                let mut dst = dec_totals.lock().unwrap_or_else(|e| e.into_inner());
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s;
+                }
+            }
+            if !local_spills.is_empty() {
+                spills_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_spills);
+            }
+            if !local_ov_words.is_empty() {
+                ov_words_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_ov_words);
+            }
+        });
+
+        let decs = dec_totals.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut any_zero = false;
+        for (id, &dec) in decs.iter().enumerate() {
+            if dec != 0 {
+                self.stamp_counts[id] -= dec;
+                if self.stamp_counts[id] == 0 {
+                    any_zero = true;
+                }
+            }
+        }
+        self.stamp_counts[sid_usize] += total_added.load(Ordering::Relaxed);
+        self.ring_live_size += total_new_live.load(Ordering::Relaxed);
+        if any_zero {
+            self.note_stamp_freed();
+        }
+        let mut spills = spills_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !spills.is_empty() {
+            spills.sort_unstable_by(|a, b| {
+                a.0.x
+                    .cmp(&b.0.x)
+                    .then_with(|| a.0.y.cmp(&b.0.y))
+                    .then_with(|| a.0.z.cmp(&b.0.z))
+            });
+            for (key, next_frames) in spills {
+                self.ring_live_size -= 1;
+                self.insert_overflow(
+                    key,
+                    FreeCell {
+                        last_free_s: stamp_s,
+                        free_frames: next_frames.min(1_000_000),
+                    },
+                );
+            }
+        }
+        let ov_words = ov_words_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (gx_base, gy, gz, w_pure) in ov_words {
+            self.mark_free_row_word(gx_base, gy, gz, w_pure, Some(stamp_id), stamp_s);
+        }
+        Some(total_raycast.load(Ordering::Relaxed))
     }
 
     /// Fast bulk row marking for all set bits in a 64-bit word `w_pure` guaranteed absent

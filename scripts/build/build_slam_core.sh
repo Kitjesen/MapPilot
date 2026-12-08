@@ -21,6 +21,8 @@ for deprecated_var in \
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${LINGTU_SLAM_OUT_DIR:-${ROOT}/build/slam_core}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 BUILD_DDS_RUNTIME="${LINGTU_SLAM_BUILD_DDS_RUNTIME:-ON}"
@@ -61,16 +63,29 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 mkdir -p "${OUT_DIR}"
 
 if bool_on "${BUILD_DDS_RUNTIME}"; then
-  (
-    cd "${ROOT}"
-    CARGO_TARGET_DIR="${TARGET_DIR}" \
-      cargo build "${PROFILE_ARGS[@]}" -p lingtu_slam_rt --bin slamd --bin slamctl
-  )
-
   BIN="${OUT_DIR}/slamd${EXT}"
   CONTROL_BIN="${OUT_DIR}/slamctl${EXT}"
-  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamd${EXT}" "${BIN}"
-  install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamctl${EXT}" "${CONTROL_BIN}"
+  if [[ -z "${EXT}" ]]; then
+    if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+      (
+        cd "${ROOT}"
+        CARGO_TARGET_DIR="${TARGET_DIR}" \
+          cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_slam_rt --bin slamd
+      )
+    fi
+    install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamd" "${BIN}"
+    ln -f "${BIN}" "${CONTROL_BIN}"
+  else
+    if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}" 1; then
+      (
+        cd "${ROOT}"
+        CARGO_TARGET_DIR="${TARGET_DIR}" \
+          cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_slam_rt --bin slamd --bin slamctl
+      )
+    fi
+    install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamd${EXT}" "${BIN}"
+    install -m 0755 "${TARGET_DIR}/${PROFILE_DIR}/slamctl${EXT}" "${CONTROL_BIN}"
+  fi
 
   if [[ ! -x "${BIN}" ]]; then
     echo "ERROR: build finished but native SLAM DDS runtime is missing: ${BIN}" >&2
@@ -83,13 +98,11 @@ if bool_on "${BUILD_DDS_RUNTIME}"; then
   fi
 
   if [[ -z "${EXT}" ]] && command -v ldd >/dev/null 2>&1; then
-    for bin in "${BIN}" "${CONTROL_BIN}"; do
-      if ldd "${bin}" | grep -Eq 'libddsc|libpcl_|libgtsam|libstdc\+\+'; then
-        echo "ERROR: pure-Rust SLAM binary must not link CycloneDDS/PCL/GTSAM/libstdc++: ${bin}" >&2
-        ldd "${bin}" >&2
-        exit 1
-      fi
-    done
+    if ldd "${BIN}" | grep -Eq 'libddsc|libpcl_|libgtsam|libstdc\+\+'; then
+      echo "ERROR: pure-Rust SLAM binary must not link CycloneDDS/PCL/GTSAM/libstdc++: ${BIN}" >&2
+      ldd "${BIN}" >&2
+      exit 1
+    fi
   fi
 fi
 

@@ -10,8 +10,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::body::{LtNavAabb, LtNavVec3, NavTerrain};
+use crate::worker_pool;
 
 const HIT_SCAN_MASK: u32 = (1u32 << 26) - 1;
 const HIT_FREE_SHIFT: u32 = 26;
@@ -58,7 +61,7 @@ impl HitBoundsMap {
     fn with_capacity(min_entries: usize) -> Self {
         let cap = (min_entries.saturating_mul(10) / 6 + 2)
             .next_power_of_two()
-            .max(16_384);
+            .max(2048);
         Self {
             meta: Vec::with_capacity(min_entries),
             bounds: Vec::with_capacity(min_entries),
@@ -99,10 +102,16 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
-    fn upsert(&mut self, phys: u32, pb: [f32; 6], scan_off: u32) {
+    fn upsert_bounds(
+        &mut self,
+        phys: u32,
+        nb: [f32; 6],
+        scan_off: u32,
+    ) -> (usize, bool) {
         if (self.meta.len() + 1) * 10 >= self.slots.len() * 6 {
             self.rehash(self.slots.len() * 2);
         }
+        let scan_masked = scan_off & HIT_SCAN_MASK;
         let h = hit_hash(phys);
         let tag = h & 0xFF00_0000;
         let mask = self.slots.len() - 1;
@@ -112,29 +121,38 @@ impl HitBoundsMap {
             if sv == 0 {
                 let idx = self.meta.len();
                 if idx >= 0x00FF_FFFF {
-                    return;
+                    return (usize::MAX, false);
                 }
-                self.meta.push(hit_meta_pack(phys, scan_off & HIT_SCAN_MASK));
-                self.bounds.push(pb);
+                self.meta.push(hit_meta_pack(phys, scan_masked));
+                self.bounds.push(nb);
                 self.slots[s] = tag | ((idx as u32) + 1);
-                return;
+                return (idx, true);
             }
             if (sv & 0xFF00_0000) == tag {
                 let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
-                if hit_meta_phys(self.meta[idx]) == phys {
-                    self.meta[idx] = hit_meta_pack(phys, scan_off & HIT_SCAN_MASK);
+                let mv = self.meta[idx];
+                if hit_meta_phys(mv) == phys {
+                    let first_this_scan = hit_meta_scan_off(mv) != scan_masked;
+                    if first_this_scan {
+                        self.meta[idx] = hit_meta_pack(phys, scan_masked);
+                    }
                     let b = &mut self.bounds[idx];
-                    if pb[0] < b[0] { b[0] = pb[0]; }
-                    if pb[1] < b[1] { b[1] = pb[1]; }
-                    if pb[2] < b[2] { b[2] = pb[2]; }
-                    if pb[3] > b[3] { b[3] = pb[3]; }
-                    if pb[4] > b[4] { b[4] = pb[4]; }
-                    if pb[5] > b[5] { b[5] = pb[5]; }
-                    return;
+                    if nb[0] < b[0] { b[0] = nb[0]; }
+                    if nb[1] < b[1] { b[1] = nb[1]; }
+                    if nb[2] < b[2] { b[2] = nb[2]; }
+                    if nb[3] > b[3] { b[3] = nb[3]; }
+                    if nb[4] > b[4] { b[4] = nb[4]; }
+                    if nb[5] > b[5] { b[5] = nb[5]; }
+                    return (idx, first_this_scan);
                 }
             }
             s = (s + 1) & mask;
         }
+    }
+
+    #[inline(always)]
+    fn upsert_point(&mut self, phys: u32, fx: f32, fy: f32, fz: f32, scan_off: u32) -> (usize, bool) {
+        self.upsert_bounds(phys, [fx, fy, fz, fx, fy, fz], scan_off)
     }
 
     #[inline(always)]
@@ -198,6 +216,76 @@ impl HitBoundsMap {
             }
             s = (s + 1) & mask;
         }
+    }
+}
+
+const HIT_BOUNDS_SHARDS: usize = 8;
+
+#[inline(always)]
+fn hit_bounds_shard(phys: u32) -> usize {
+    // Bits [18..16] are disjoint from both low slot indices and high 8-bit tags [31..24].
+    ((hit_hash(phys) >> 16) as usize) & (HIT_BOUNDS_SHARDS - 1)
+}
+
+struct HitBoundsShard {
+    map: HitBoundsMap,
+    out_hit_cells: Vec<u32>,
+    out_ray_targets: Vec<RayTarget>,
+}
+
+/// 8-shard L2-resident hit-bounds table enabling lock-free parallel ingest and
+/// neighbor-mask scans without per-scan single-threaded hash contention.
+struct HitBoundsSharded {
+    shards: [HitBoundsShard; HIT_BOUNDS_SHARDS],
+}
+
+impl HitBoundsSharded {
+    fn with_capacity(min_entries: usize) -> Self {
+        let per = (min_entries / HIT_BOUNDS_SHARDS).max(256);
+        Self {
+            shards: std::array::from_fn(|_| HitBoundsShard {
+                map: HitBoundsMap::with_capacity(per),
+                out_hit_cells: Vec::new(),
+                out_ray_targets: Vec::new(),
+            }),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.map.len()).sum()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.map.is_empty())
+    }
+
+    fn clear(&mut self) {
+        for s in &mut self.shards {
+            s.map.clear();
+            s.out_hit_cells.clear();
+            s.out_ray_targets.clear();
+        }
+    }
+
+    #[inline(always)]
+    fn upsert_point(
+        &mut self,
+        phys: u32,
+        fx: f32,
+        fy: f32,
+        fz: f32,
+        scan_off: u32,
+    ) -> (usize, usize, bool) {
+        let sh = hit_bounds_shard(phys);
+        let (idx, first) = self.shards[sh].map.upsert_point(phys, fx, fy, fz, scan_off);
+        (sh, idx, first)
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, phys: u32) {
+        self.shards[hit_bounds_shard(phys)].map.remove(phys);
     }
 }
 
@@ -281,6 +369,41 @@ struct RayTarget {
     lx: i32,
     ly: i32,
     lz: i32,
+}
+
+#[derive(Clone, Copy)]
+struct NearAgg {
+    phys: u32,
+    bounds: [f32; 6],
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+}
+
+struct LocalIngestLane {
+    buckets: [Vec<NearAgg>; HIT_BOUNDS_SHARDS],
+    far_targets: Vec<RayTarget>,
+}
+
+impl Default for LocalIngestLane {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            far_targets: Vec::new(),
+        }
+    }
+}
+
+impl LocalIngestLane {
+    fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.far_targets.clear();
+    }
 }
 
 
@@ -427,13 +550,15 @@ pub struct LocalObstacleMap {
     dilate_scratch: Vec<u64>,
 
     // Per-occupied-cell actual LiDAR hit AABB, last-hit scan sequence, and 6-neighbor free mask.
-    hit_bounds: HitBoundsMap,
+    hit_bounds: HitBoundsSharded,
 
     // Reusable per-scan scratch (zero allocations after first scan)
     // ray_seen_mask (physical-indexed, power-of-2 len for bounds-check-free masked writes)
     // deduplicates hits during ingest, then collects all cleared ray voxels in Phase 1.
     ray_seen_words: usize,
-    ray_seen_mask: Vec<u64>,
+    ray_seen_mask_len: usize,
+    ray_worker_masks: Vec<Vec<u64>>,
+    ingest_lanes: Vec<LocalIngestLane>,
     ray_z_dirty: Vec<u64>,
     hit_cells: Vec<u32>,
     ray_targets: Vec<RayTarget>,
@@ -442,6 +567,7 @@ pub struct LocalObstacleMap {
     dedup_slots: Vec<u64>,
     dedup_gen: u16,
     dedup_ray_targets: Vec<RayTarget>,
+    dedup_far_targets: Vec<RayTarget>,
     dedup_ray_dists: Vec<f32>,
 
     // Reusable scratch for overlay_negative_obstacles (lazy-sized, zero alloc per frame).
@@ -504,6 +630,27 @@ fn set_bit(words: &mut [u64], idx: usize) {
 #[inline(always)]
 fn clear_bit(words: &mut [u64], idx: usize) {
     words[idx >> 6] &= !(1u64 << (idx & 63));
+}
+
+#[inline]
+fn active_bit_span(words: &[u64], limit: usize) -> Option<(usize, usize)> {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for (wi, &w) in words.iter().enumerate() {
+        if w != 0 {
+            let first = (wi << 6) + w.trailing_zeros() as usize;
+            let last = (wi << 6) + (63 - w.leading_zeros() as usize);
+            if first < limit {
+                lo = lo.min(first);
+                hi = hi.max(last.min(limit - 1));
+            }
+        }
+    }
+    if lo == usize::MAX {
+        None
+    } else {
+        Some((lo, hi + 1))
+    }
 }
 
 #[inline(always)]
@@ -956,10 +1103,6 @@ fn pack_all_rows_to_bytes(
     }
 }
 
-#[inline(always)]
-fn flush_hit_bounds(hit_bounds: &mut HitBoundsMap, phys: u32, pb: [f32; 6], scan_off: u32) {
-    hit_bounds.upsert(phys, pb, scan_off);
-}
 
 #[inline(always)]
 fn shrd64(lo: u64, hi: u64, sh: u32) -> u64 {
@@ -1498,8 +1641,10 @@ fn dedup_rays_by_coarse_bucket(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trace_rays_batch(
-    mask: &mut [u64],
+fn trace_rays_batches(
+    worker_masks: &mut Vec<Vec<u64>>,
+    mask_len: usize,
+    n_words: usize,
     z_dirty: &mut [u64],
     sx: usize,
     sy: usize,
@@ -1523,48 +1668,152 @@ fn trace_rays_batch(
     frac_neg_y: f64,
     frac_pos_z: f64,
     frac_neg_z: f64,
-    targets: &[RayTarget],
-    stop_before_end: bool,
+    near_targets: &[RayTarget],
+    far_targets: &[RayTarget],
 ) {
-    assert!(mask.len().is_power_of_two());
-    let mut min_lz = z0;
-    let mut max_lz = z0;
-    for target in targets {
-        min_lz = min_lz.min(target.lz);
-        max_lz = max_lz.max(target.lz);
-        trace_ray_fast(
-            mask,
-            sx,
-            sy,
-            sz,
-            plane,
-            x0,
-            y0,
-            z0,
-            start_px,
-            start_py,
-            start_pz,
-            start_p,
-            frac_pos_x,
-            frac_neg_x,
-            frac_pos_y,
-            frac_neg_y,
-            frac_pos_z,
-            frac_neg_z,
-            target.lx,
-            target.ly,
-            target.lz,
-            target.p as usize,
-            (target.ex - ox) * inv_res,
-            (target.ey - oy) * inv_res,
-            (target.ez - oz) * inv_res,
-            stop_before_end,
-        );
+    let near_len = near_targets.len();
+    let total = near_len + far_targets.len();
+    if total == 0 {
+        return;
     }
-    if !targets.is_empty() {
+
+    let threads = worker_pool::worker_threads();
+    if total >= 256 && threads > 1 {
+        while worker_masks.len() < threads {
+            worker_masks.push(vec![0u64; mask_len]);
+        }
+        let lanes = &mut worker_masks[..threads];
+        let min_lz_atom = AtomicI32::new(z0);
+        let max_lz_atom = AtomicI32::new(z0);
+        let next_ray = AtomicUsize::new(0);
+        const RAY_CHUNK: usize = 64;
+
+        // Each worker steals 64-ray batches into its own private L2-hot bitmask (zero atomics
+        // inside DDA, zero cache-line bouncing, balanced across near/wall/far ray lengths).
+        worker_pool::parallel_for_lanes(lanes, |_, _, lane_mask| {
+            let mut local_min = z0;
+            let mut local_max = z0;
+            let buf = lane_mask.as_mut_slice();
+            loop {
+                let start = next_ray.fetch_add(RAY_CHUNK, Ordering::Relaxed);
+                if start >= total {
+                    break;
+                }
+                let end = (start + RAY_CHUNK).min(total);
+                for idx in start..end {
+                    let (target, stop_before_end) = if idx < near_len {
+                        (&near_targets[idx], true)
+                    } else {
+                        (&far_targets[idx - near_len], false)
+                    };
+                    local_min = local_min.min(target.lz);
+                    local_max = local_max.max(target.lz);
+                    trace_ray_fast(
+                        buf,
+                        sx,
+                        sy,
+                        sz,
+                        plane,
+                        x0,
+                        y0,
+                        z0,
+                        start_px,
+                        start_py,
+                        start_pz,
+                        start_p,
+                        frac_pos_x,
+                        frac_neg_x,
+                        frac_pos_y,
+                        frac_neg_y,
+                        frac_pos_z,
+                        frac_neg_z,
+                        target.lx,
+                        target.ly,
+                        target.lz,
+                        target.p as usize,
+                        (target.ex - ox) * inv_res,
+                        (target.ey - oy) * inv_res,
+                        (target.ez - oz) * inv_res,
+                        stop_before_end,
+                    );
+                }
+            }
+            min_lz_atom.fetch_min(local_min, Ordering::Relaxed);
+            max_lz_atom.fetch_max(local_max, Ordering::Relaxed);
+        });
+
+        let min_lz = min_lz_atom.load(Ordering::Relaxed);
+        let max_lz = max_lz_atom.load(Ordering::Relaxed);
         for lz in (min_lz as usize)..=(max_lz as usize) {
             set_bit(z_dirty, wrap_add(rz, lz, sz));
         }
+
+        // Merge lanes 1..threads into lane 0 and clear lanes 1..threads in one parallel pass.
+        if (plane & 63) == 0 {
+            if let Some((pz0, pz1)) = active_bit_span(z_dirty, sz) {
+                worker_pool::parallel_merge_clear_lanes(lanes, plane >> 6, pz0, pz1, z_dirty);
+            }
+        } else {
+            let (first, rest) = lanes.split_at_mut(1);
+            let primary = &mut first[0];
+            for other in rest.iter_mut() {
+                let mut prev = 0usize;
+                for pz in 0..sz {
+                    if !test_bit(z_dirty, pz) {
+                        continue;
+                    }
+                    let wi0 = ((pz * plane) >> 6).max(prev);
+                    let wi1 = (((pz + 1) * plane + 63) >> 6).min(n_words);
+                    prev = wi1;
+                    for wi in wi0..wi1 {
+                        primary[wi] |= other[wi];
+                        other[wi] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let mask = worker_masks[0].as_mut_slice();
+    let mut min_lz = z0;
+    let mut max_lz = z0;
+    for &(targets, stop_before_end) in &[(near_targets, true), (far_targets, false)] {
+        for target in targets {
+            min_lz = min_lz.min(target.lz);
+            max_lz = max_lz.max(target.lz);
+            trace_ray_fast(
+                mask,
+                sx,
+                sy,
+                sz,
+                plane,
+                x0,
+                y0,
+                z0,
+                start_px,
+                start_py,
+                start_pz,
+                start_p,
+                frac_pos_x,
+                frac_neg_x,
+                frac_pos_y,
+                frac_neg_y,
+                frac_pos_z,
+                frac_neg_z,
+                target.lx,
+                target.ly,
+                target.lz,
+                target.p as usize,
+                (target.ex - ox) * inv_res,
+                (target.ey - oy) * inv_res,
+                (target.ez - oz) * inv_res,
+                stop_before_end,
+            );
+        }
+    }
+    for lz in (min_lz as usize)..=(max_lz as usize) {
+        set_bit(z_dirty, wrap_add(rz, lz, sz));
     }
 }
 
@@ -1799,9 +2048,11 @@ impl LocalObstacleMap {
             all_slices_dirty: false,
             tmp_z_plane: vec![0; plane_words_padded],
             dilate_scratch: Vec::new(),
-            hit_bounds: HitBoundsMap::with_capacity(8192),
+            hit_bounds: HitBoundsSharded::with_capacity(8192),
             ray_seen_words: words,
-            ray_seen_mask: vec![0; words.next_power_of_two()],
+            ray_seen_mask_len: words.next_power_of_two(),
+            ray_worker_masks: vec![vec![0u64; words.next_power_of_two()]],
+            ingest_lanes: Vec::new(),
             ray_z_dirty: vec![0; z_words],
             hit_cells: Vec::with_capacity(4096),
             ray_targets: Vec::with_capacity(4096),
@@ -1809,6 +2060,7 @@ impl LocalObstacleMap {
             dedup_slots: Vec::new(),
             dedup_gen: 0,
             dedup_ray_targets: Vec::new(),
+            dedup_far_targets: Vec::new(),
             dedup_ray_dists: Vec::new(),
             neg_floor_z: Vec::new(),
             neg_horiz_z: Vec::new(),
@@ -1841,6 +2093,9 @@ impl LocalObstacleMap {
         self.inf_z_dirty.fill(0);
         self.all_slices_dirty = false;
         self.hit_bounds.clear();
+        for lane in &mut self.ingest_lanes {
+            lane.clear();
+        }
         self.origin_cell = [0, 0, 0];
         self.ring = [0, 0, 0];
         self.initialized = false;
@@ -1916,9 +2171,11 @@ impl LocalObstacleMap {
     }
 
     pub fn for_each_hit_bounds<F: FnMut([f32; 6])>(&self, mut f: F) {
-        for (&m, &b) in self.hit_bounds.meta.iter().zip(self.hit_bounds.bounds.iter()) {
-            if test_bit(&self.occupied_bits, hit_meta_phys(m) as usize) {
-                f(b);
+        for sh in &self.hit_bounds.shards {
+            for (&m, &b) in sh.map.meta.iter().zip(sh.map.bounds.iter()) {
+                if test_bit(&self.occupied_bits, hit_meta_phys(m) as usize) {
+                    f(b);
+                }
             }
         }
     }
@@ -2046,7 +2303,103 @@ impl LocalObstacleMap {
             }
         };
 
-        if full_rebuild {
+        let meas_pack_unit = if pack_cached { slice_bytes } else { 0 };
+        let occ_bits = &self.occupied_bits;
+        let z_occ = &self.z_occ_counts;
+
+        let dirty_meas_cnt: usize = if full_rebuild {
+            sz
+        } else {
+            self.occ_z_dirty
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum()
+        };
+
+        if !full_rebuild {
+            self.inf_z_dirty.fill(0);
+            for wi in 0..self.occ_z_dirty.len() {
+                let mut w = self.occ_z_dirty[wi];
+                while w != 0 {
+                    let lz = (wi << 6) + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let nz0 = (lz as i32 + self.dz_min).max(0);
+                    let nz1 = (lz as i32 + self.dz_max).min(sz as i32 - 1);
+                    if nz0 <= nz1 {
+                        for nz in nz0 as usize..=nz1 as usize {
+                            set_bit(&mut self.inf_z_dirty, nz);
+                        }
+                    }
+                }
+            }
+        }
+
+        if dirty_meas_cnt >= 6 && worker_pool::worker_threads() > 1 {
+            let (lz0, lz1) = if full_rebuild {
+                (0, sz)
+            } else {
+                active_bit_span(&self.occ_z_dirty, sz).unwrap_or((0, 0))
+            };
+            let span = lz1 - lz0;
+            let occ_z_dirty = &self.occ_z_dirty;
+            let pack_slice = if pack_cached {
+                &mut self.measured_packed[lz0 * slice_bytes..lz1 * slice_bytes]
+            } else {
+                &mut []
+            };
+            worker_pool::parallel_for_chunks_mut3(
+                span,
+                &mut self.measured_row_bits[lz0 * pwp..lz1 * pwp],
+                pwp,
+                pack_slice,
+                meas_pack_unit,
+                &mut self.measured_slice_nonempty[lz0..lz1],
+                1,
+                1,
+                |rel_start, rel_end, meas_rows_sub, meas_pack_sub, nonempty_sub| {
+                    for off in 0..(rel_end - rel_start) {
+                        let lz = lz0 + rel_start + off;
+                        if !full_rebuild && !test_bit(occ_z_dirty, lz) {
+                            continue;
+                        }
+                        let pz = wrap_add(rz, lz, sz);
+                        let dst = &mut meas_rows_sub[off * pwp..(off + 1) * pwp];
+                        if z_occ[pz] == 0 {
+                            if nonempty_sub[off] {
+                                dst.fill(0);
+                                if pack_cached {
+                                    meas_pack_sub[off * slice_bytes..(off + 1) * slice_bytes]
+                                        .fill(0);
+                                }
+                                nonempty_sub[off] = false;
+                            }
+                        } else {
+                            unpack_phys_slice_to_rows(
+                                occ_bits,
+                                pz * plane,
+                                sx,
+                                sy,
+                                rx,
+                                ry,
+                                row_words,
+                                tail_mask,
+                                dst,
+                            );
+                            if pack_cached {
+                                pack_rows_slice_to_bytes(
+                                    dst,
+                                    sx,
+                                    sy,
+                                    row_words,
+                                    &mut meas_pack_sub[off * slice_bytes..(off + 1) * slice_bytes],
+                                );
+                            }
+                            nonempty_sub[off] = true;
+                        }
+                    }
+                },
+            );
+        } else if full_rebuild {
             for lz in 0..sz {
                 let pz = wrap_add(rz, lz, sz);
                 refresh_measured(
@@ -2059,16 +2412,9 @@ impl LocalObstacleMap {
                     &mut self.measured_packed,
                 );
             }
-            self.all_slices_dirty = false;
-            self.occ_z_dirty.fill(0);
         } else {
-            self.inf_z_dirty.fill(0);
             for wi in 0..self.occ_z_dirty.len() {
                 let mut w = self.occ_z_dirty[wi];
-                if w == 0 {
-                    continue;
-                }
-                self.occ_z_dirty[wi] = 0;
                 while w != 0 {
                     let lz = (wi << 6) + w.trailing_zeros() as usize;
                     w &= w - 1;
@@ -2082,19 +2428,131 @@ impl LocalObstacleMap {
                         &mut self.measured_slice_nonempty,
                         &mut self.measured_packed,
                     );
-                    let nz0 = (lz as i32 + self.dz_min).max(0);
-                    let nz1 = (lz as i32 + self.dz_max).min(sz as i32 - 1);
-                    if nz0 <= nz1 {
-                        for nz in nz0 as usize..=nz1 as usize {
-                            set_bit(&mut self.inf_z_dirty, nz);
-                        }
-                    }
                 }
             }
         }
+        self.all_slices_dirty = false;
+        self.occ_z_dirty.fill(0);
 
         let dz_min = self.dz_min;
         let dz_max = self.dz_max;
+        let dirty_inf_cnt: usize = if full_rebuild {
+            sz
+        } else {
+            self.inf_z_dirty
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum()
+        };
+
+        if dirty_inf_cnt >= 6 && worker_pool::worker_threads() > 1 {
+            let (nz0, nz1) = if full_rebuild {
+                (0, sz)
+            } else {
+                active_bit_span(&self.inf_z_dirty, sz).unwrap_or((0, 0))
+            };
+            let span = nz1 - nz0;
+            let inf_z_dirty = &self.inf_z_dirty;
+            let meas_rows = &self.measured_row_bits;
+            let meas_nonempty = &self.measured_slice_nonempty;
+            let dilate_plan = &self.dilate_plan;
+            let span_slots = &self.span_slots;
+            let dilate_slots = self.dilate_slots;
+            let pack_slice = if pack_cached {
+                &mut self.inflated_packed[nz0 * slice_bytes..nz1 * slice_bytes]
+            } else {
+                &mut []
+            };
+            worker_pool::parallel_for_chunks_mut3(
+                span,
+                &mut self.inflated_row_bits[nz0 * pwp..nz1 * pwp],
+                pwp,
+                pack_slice,
+                meas_pack_unit,
+                &mut self.z_inf_counts[nz0..nz1],
+                1,
+                1,
+                |rel_start, rel_end, inf_rows_sub, inf_pack_sub, counts_sub| {
+                    let mut tmp_plane: Vec<u64> = Vec::new();
+                    let mut scratch = Vec::new();
+                    for off in 0..(rel_end - rel_start) {
+                        let nz = nz0 + rel_start + off;
+                        if !full_rebuild && !test_bit(inf_z_dirty, nz) {
+                            continue;
+                        }
+                        let lo_i = (nz as i32 - dz_max).max(0);
+                        let hi_i = (nz as i32 - dz_min).min(sz as i32 - 1);
+                        let mut active_cnt = 0usize;
+                        let mut first_lz = 0usize;
+                        if lo_i <= hi_i {
+                            for lz in lo_i as usize..=hi_i as usize {
+                                if meas_nonempty[lz] {
+                                    if active_cnt == 0 {
+                                        first_lz = lz;
+                                    }
+                                    active_cnt += 1;
+                                }
+                            }
+                        }
+                        let dst_slice = &mut inf_rows_sub[off * pwp..(off + 1) * pwp];
+                        if active_cnt == 0 {
+                            if counts_sub[off] > 0 {
+                                counts_sub[off] = 0;
+                                dst_slice.fill(0);
+                                if pack_cached {
+                                    inf_pack_sub[off * slice_bytes..(off + 1) * slice_bytes]
+                                        .fill(0);
+                                }
+                            }
+                            continue;
+                        }
+                        let src_2d: &[u64] = if active_cnt == 1 {
+                            &meas_rows[first_lz * pwp..(first_lz + 1) * pwp]
+                        } else {
+                            if tmp_plane.is_empty() {
+                                tmp_plane.resize(pwp, 0);
+                            }
+                            tmp_plane
+                                .copy_from_slice(&meas_rows[first_lz * pwp..(first_lz + 1) * pwp]);
+                            for lz in (first_lz + 1)..=(hi_i as usize) {
+                                if !meas_nonempty[lz] {
+                                    continue;
+                                }
+                                let slice = &meas_rows[lz * pwp..(lz + 1) * pwp];
+                                for (dst, &s) in tmp_plane.iter_mut().zip(slice.iter()) {
+                                    *dst |= s;
+                                }
+                            }
+                            &tmp_plane
+                        };
+                        let new_cnt = dilate_plane_2d(
+                            src_2d,
+                            dst_slice,
+                            sy,
+                            row_words,
+                            tail_mask,
+                            dilate_plan,
+                            span_slots,
+                            dilate_slots,
+                            &mut scratch,
+                        );
+                        counts_sub[off] = new_cnt as u32;
+                        if pack_cached {
+                            pack_rows_slice_to_bytes(
+                                dst_slice,
+                                sx,
+                                sy,
+                                row_words,
+                                &mut inf_pack_sub[off * slice_bytes..(off + 1) * slice_bytes],
+                            );
+                        }
+                    }
+                },
+            );
+            self.inflated_count = self.z_inf_counts.iter().map(|&c| c as usize).sum();
+            return;
+        }
+
         for nz in 0..sz {
             if !full_rebuild && !test_bit(&self.inf_z_dirty, nz) {
                 continue;
@@ -2521,154 +2979,362 @@ impl LocalObstacleMap {
 
         let next_scan = self.scan_seq + 1;
         if next_scan - self.scan_epoch_base >= HIT_SCAN_REBASE_AT {
-            for m in &mut self.hit_bounds.meta {
-                let phys = hit_meta_phys(*m);
-                let off = hit_meta_scan_off(*m).saturating_sub(HIT_SCAN_REBASE_STEP as u32);
-                let mask = hit_meta_free_mask(*m);
-                *m = hit_meta_pack(phys, off | ((mask as u32) << HIT_FREE_SHIFT));
+            for sh in &mut self.hit_bounds.shards {
+                for m in &mut sh.map.meta {
+                    let phys = hit_meta_phys(*m);
+                    let off = hit_meta_scan_off(*m).saturating_sub(HIT_SCAN_REBASE_STEP as u32);
+                    let mask = hit_meta_free_mask(*m);
+                    *m = hit_meta_pack(phys, off | ((mask as u32) << HIT_FREE_SHIFT));
+                }
             }
             self.scan_epoch_base += HIT_SCAN_REBASE_STEP;
         }
         let next_scan_off = (next_scan - self.scan_epoch_base) as u32;
         let mut prev_phys: u32 = u32::MAX;
-        let mut prev_b: [f32; 6] = [0.0; 6];
+        let mut prev_sh: usize = 0;
+        let mut prev_idx: usize = usize::MAX;
         let mut prev_far_p: u32 = u32::MAX;
+        let n_pts = points_xyzh.len() / 4;
+        let threads = worker_pool::worker_threads();
 
-        for chunk in points_xyzh.chunks_exact(4) {
-            let fx = chunk[0];
-            let fy = chunk[1];
-            let fz = chunk[2];
-            let px = fx as f64;
-            let py = fy as f64;
-            let pz = fz as f64;
-            let dx = px - ox;
-            let dy = py - oy;
-            let dz = pz - oz;
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            if !(dist_sq >= min_r_sq) {
-                continue;
+        if n_pts >= 4096 && threads > 1 {
+            let n_lanes = threads.min(n_pts / 2048).max(2);
+            let mut lanes = std::mem::take(&mut self.ingest_lanes);
+            if lanes.len() < n_lanes {
+                lanes.resize_with(n_lanes, LocalIngestLane::default);
             }
-            if dist_sq <= max_r_sq {
-                let lx_i = cell_floor(px, res) - orig_x;
-                let ly_i = cell_floor(py, res) - orig_y;
-                let lz_i = cell_floor(pz, res) - orig_z;
-                if (lx_i as u32) < (sx_i as u32)
-                    && (ly_i as u32) < (sy_i as u32)
-                    && (lz_i as u32) < (sz_i as u32)
-                {
-                    let lx = lx_i as usize;
-                    let ly = ly_i as usize;
-                    let lz = lz_i as usize;
-                    let ppx = wrap_add(rx, lx, sx);
-                    let ppy = wrap_add(ry, ly, sy);
-                    let ppz = wrap_add(rz, lz, sz);
-                    let phys = ppz * plane + ppy * sx + ppx;
-                    let phys_u32 = phys as u32;
-                    if phys_u32 == prev_phys {
-                        if fx < prev_b[0] { prev_b[0] = fx; }
-                        if fy < prev_b[1] { prev_b[1] = fy; }
-                        if fz < prev_b[2] { prev_b[2] = fz; }
-                        if fx > prev_b[3] { prev_b[3] = fx; }
-                        if fy > prev_b[4] { prev_b[4] = fy; }
-                        if fz > prev_b[5] { prev_b[5] = fz; }
+            worker_pool::parallel_for_lanes(&mut lanes[..n_lanes], |lane_idx, total, lane| {
+                lane.clear();
+                let chunk_pts = n_pts.div_ceil(total);
+                let start = (lane_idx * chunk_pts).min(n_pts);
+                let end = (start + chunk_pts).min(n_pts);
+                const L1_SIZE: usize = 512;
+                const L1_MASK: usize = L1_SIZE - 1;
+                let mut cache_phys = [u32::MAX; L1_SIZE];
+                let mut cache_sh = [0u8; L1_SIZE];
+                let mut cache_idx = [0u32; L1_SIZE];
+                let mut l_prev_phys: u32 = u32::MAX;
+                let mut l_prev_sh: usize = 0;
+                let mut l_prev_idx: usize = usize::MAX;
+                let mut l_prev_far_p: u32 = u32::MAX;
+                for chunk in points_xyzh[start * 4..end * 4].chunks_exact(4) {
+                    let fx = chunk[0];
+                    let fy = chunk[1];
+                    let fz = chunk[2];
+                    let px = fx as f64;
+                    let py = fy as f64;
+                    let pz = fz as f64;
+                    let dx = px - ox;
+                    let dy = py - oy;
+                    let dz = pz - oz;
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    if dist_sq.is_nan() || dist_sq < min_r_sq {
                         continue;
                     }
-                    if prev_phys != u32::MAX {
-                        flush_hit_bounds(&mut self.hit_bounds, prev_phys, prev_b, next_scan_off);
+                    if dist_sq <= max_r_sq {
+                        let lx_i = fast_floor_i32(px * inv_res) - orig_x;
+                        let ly_i = fast_floor_i32(py * inv_res) - orig_y;
+                        let lz_i = fast_floor_i32(pz * inv_res) - orig_z;
+                        if (lx_i as u32) < (sx_i as u32)
+                            && (ly_i as u32) < (sy_i as u32)
+                            && (lz_i as u32) < (sz_i as u32)
+                        {
+                            let ppx = wrap_add(rx, lx_i as usize, sx);
+                            let ppy = wrap_add(ry, ly_i as usize, sy);
+                            let ppz = wrap_add(rz, lz_i as usize, sz);
+                            let phys_u32 = (ppz * plane + ppy * sx + ppx) as u32;
+                            if phys_u32 == l_prev_phys && l_prev_idx != usize::MAX {
+                                let b = &mut lane.buckets[l_prev_sh][l_prev_idx].bounds;
+                                if fx < b[0] { b[0] = fx; }
+                                if fy < b[1] { b[1] = fy; }
+                                if fz < b[2] { b[2] = fz; }
+                                if fx > b[3] { b[3] = fx; }
+                                if fy > b[4] { b[4] = fy; }
+                                if fz > b[5] { b[5] = fz; }
+                                continue;
+                            }
+                            let h = hit_hash(phys_u32);
+                            let slot = (h as usize) & L1_MASK;
+                            if cache_phys[slot] == phys_u32 {
+                                let sh = cache_sh[slot] as usize;
+                                let idx = cache_idx[slot] as usize;
+                                let b = &mut lane.buckets[sh][idx].bounds;
+                                if fx < b[0] { b[0] = fx; }
+                                if fy < b[1] { b[1] = fy; }
+                                if fz < b[2] { b[2] = fz; }
+                                if fx > b[3] { b[3] = fx; }
+                                if fy > b[4] { b[4] = fy; }
+                                if fz > b[5] { b[5] = fz; }
+                                l_prev_phys = phys_u32;
+                                l_prev_sh = sh;
+                                l_prev_idx = idx;
+                                continue;
+                            }
+                            let sh = ((h >> 16) as usize) & (HIT_BOUNDS_SHARDS - 1);
+                            let bvec = &mut lane.buckets[sh];
+                            let idx = bvec.len();
+                            bvec.push(NearAgg {
+                                phys: phys_u32,
+                                bounds: [fx, fy, fz, fx, fy, fz],
+                                ex: px,
+                                ey: py,
+                                ez: pz,
+                                lx: lx_i,
+                                ly: ly_i,
+                                lz: lz_i,
+                            });
+                            cache_phys[slot] = phys_u32;
+                            cache_sh[slot] = sh as u8;
+                            cache_idx[slot] = idx as u32;
+                            l_prev_phys = phys_u32;
+                            l_prev_sh = sh;
+                            l_prev_idx = idx;
+                        } else if let Some((cx, cy, cz)) = clip_ray(dx, dy, dz) {
+                            let clx = fast_floor_i32(cx * inv_res) - orig_x;
+                            let cly = fast_floor_i32(cy * inv_res) - orig_y;
+                            let clz = fast_floor_i32(cz * inv_res) - orig_z;
+                            if (clx as u32) < (sx_i as u32)
+                                && (cly as u32) < (sy_i as u32)
+                                && (clz as u32) < (sz_i as u32)
+                            {
+                                let phys = (wrap_add(rz, clz as usize, sz) * plane
+                                    + wrap_add(ry, cly as usize, sy) * sx
+                                    + wrap_add(rx, clx as usize, sx)) as u32;
+                                if phys != l_prev_far_p {
+                                    l_prev_far_p = phys;
+                                    lane.far_targets.push(RayTarget {
+                                        p: phys,
+                                        ex: cx,
+                                        ey: cy,
+                                        ez: cz,
+                                        lx: clx,
+                                        ly: cly,
+                                        lz: clz,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        if !dist_sq.is_finite() {
+                            continue;
+                        }
+                        let scale = max_r / dist_sq.sqrt();
+                        let mut ex = ox + dx * scale;
+                        let mut ey = oy + dy * scale;
+                        let mut ez = oz + dz * scale;
+                        let mut lx_i = fast_floor_i32(ex * inv_res) - orig_x;
+                        let mut ly_i = fast_floor_i32(ey * inv_res) - orig_y;
+                        let mut lz_i = fast_floor_i32(ez * inv_res) - orig_z;
+                        let in_box = (lx_i as u32) < (sx_i as u32)
+                            && (ly_i as u32) < (sy_i as u32)
+                            && (lz_i as u32) < (sz_i as u32);
+                        let ok = if in_box {
+                            true
+                        } else if let Some((cx, cy, cz)) = clip_ray(ex - ox, ey - oy, ez - oz) {
+                            ex = cx;
+                            ey = cy;
+                            ez = cz;
+                            lx_i = fast_floor_i32(ex * inv_res) - orig_x;
+                            ly_i = fast_floor_i32(ey * inv_res) - orig_y;
+                            lz_i = fast_floor_i32(ez * inv_res) - orig_z;
+                            (lx_i as u32) < (sx_i as u32)
+                                && (ly_i as u32) < (sy_i as u32)
+                                && (lz_i as u32) < (sz_i as u32)
+                        } else {
+                            false
+                        };
+                        if ok {
+                            let phys = (wrap_add(rz, lz_i as usize, sz) * plane
+                                + wrap_add(ry, ly_i as usize, sy) * sx
+                                + wrap_add(rx, lx_i as usize, sx)) as u32;
+                            if phys != l_prev_far_p {
+                                l_prev_far_p = phys;
+                                lane.far_targets.push(RayTarget {
+                                    p: phys,
+                                    ex,
+                                    ey,
+                                    ez,
+                                    lx: lx_i,
+                                    ly: ly_i,
+                                    lz: lz_i,
+                                });
+                            }
+                        }
                     }
-                    prev_phys = phys_u32;
-                    prev_b = [fx, fy, fz, fx, fy, fz];
+                }
+            });
 
-                    let wi = phys >> 6;
-                    let bit = 1u64 << (phys & 63);
-                    if (self.ray_seen_mask[wi] & bit) == 0 {
-                        self.ray_seen_mask[wi] |= bit;
-                        self.hit_cells.push(phys_u32);
-                        self.ray_targets.push(RayTarget {
-                            p: phys_u32,
-                            ex: px,
-                            ey: py,
-                            ez: pz,
-                            lx: lx_i,
-                            ly: ly_i,
-                            lz: lz_i,
-                        });
-                    }
-                } else if let Some((cx, cy, cz)) = clip_ray(dx, dy, dz) {
-                    let clx = cell_floor(cx, res) - orig_x;
-                    let cly = cell_floor(cy, res) - orig_y;
-                    let clz = cell_floor(cz, res) - orig_z;
-                    if (clx as u32) < (sx_i as u32)
-                        && (cly as u32) < (sy_i as u32)
-                        && (clz as u32) < (sz_i as u32)
-                    {
-                        let phys = (wrap_add(rz, clz as usize, sz) * plane
-                            + wrap_add(ry, cly as usize, sy) * sx
-                            + wrap_add(rx, clx as usize, sx)) as u32;
-                        if phys != prev_far_p {
-                            prev_far_p = phys;
-                            self.far_targets.push(RayTarget {
-                                p: phys,
-                                ex: cx,
-                                ey: cy,
-                                ez: cz,
-                                lx: clx,
-                                ly: cly,
-                                lz: clz,
+            let lanes_ro = &lanes[..n_lanes];
+            worker_pool::parallel_for_lanes(&mut self.hit_bounds.shards, |sh, _, shard| {
+                shard.out_hit_cells.clear();
+                shard.out_ray_targets.clear();
+                for lane in lanes_ro {
+                    for agg in &lane.buckets[sh] {
+                        let (_, first_this_scan) =
+                            shard.map.upsert_bounds(agg.phys, agg.bounds, next_scan_off);
+                        if first_this_scan {
+                            shard.out_hit_cells.push(agg.phys);
+                            shard.out_ray_targets.push(RayTarget {
+                                p: agg.phys,
+                                ex: agg.ex,
+                                ey: agg.ey,
+                                ez: agg.ez,
+                                lx: agg.lx,
+                                ly: agg.ly,
+                                lz: agg.lz,
                             });
                         }
                     }
                 }
-            } else {
-                if !dist_sq.is_finite() {
-                    continue;
-                }
-                let scale = max_r / dist_sq.sqrt();
-                let mut ex = ox + dx * scale;
-                let mut ey = oy + dy * scale;
-                let mut ez = oz + dz * scale;
-                let mut lx_i = cell_floor(ex, res) - orig_x;
-                let mut ly_i = cell_floor(ey, res) - orig_y;
-                let mut lz_i = cell_floor(ez, res) - orig_z;
-                let in_box = (lx_i as u32) < (sx_i as u32)
-                    && (ly_i as u32) < (sy_i as u32)
-                    && (lz_i as u32) < (sz_i as u32);
-                let ok = if in_box {
-                    true
-                } else if let Some((cx, cy, cz)) = clip_ray(ex - ox, ey - oy, ez - oz) {
-                    ex = cx;
-                    ey = cy;
-                    ez = cz;
-                    lx_i = cell_floor(ex, res) - orig_x;
-                    ly_i = cell_floor(ey, res) - orig_y;
-                    lz_i = cell_floor(ez, res) - orig_z;
-                    (lx_i as u32) < (sx_i as u32)
-                        && (ly_i as u32) < (sy_i as u32)
-                        && (lz_i as u32) < (sz_i as u32)
-                } else {
-                    false
-                };
-                if ok {
-                    let phys = (wrap_add(rz, lz_i as usize, sz) * plane
-                        + wrap_add(ry, ly_i as usize, sy) * sx
-                        + wrap_add(rx, lx_i as usize, sx)) as u32;
-                    if phys != prev_far_p {
-                        prev_far_p = phys;
-                        self.far_targets.push(RayTarget {
-                            p: phys,
-                            ex,
-                            ey,
-                            ez,
-                            lx: lx_i,
-                            ly: ly_i,
-                            lz: lz_i,
-                        });
+            });
+
+            for shard in &self.hit_bounds.shards {
+                self.hit_cells.extend_from_slice(&shard.out_hit_cells);
+                self.ray_targets.extend_from_slice(&shard.out_ray_targets);
+            }
+            for lane in &lanes[..n_lanes] {
+                if !lane.far_targets.is_empty() {
+                    let skip = usize::from(lane.far_targets[0].p == prev_far_p);
+                    if skip < lane.far_targets.len() {
+                        self.far_targets
+                            .extend_from_slice(&lane.far_targets[skip..]);
+                        prev_far_p = lane.far_targets[lane.far_targets.len() - 1].p;
                     }
                 }
             }
-        }
-        if prev_phys != u32::MAX {
-            flush_hit_bounds(&mut self.hit_bounds, prev_phys, prev_b, next_scan_off);
+            self.ingest_lanes = lanes;
+        } else {
+            for chunk in points_xyzh.chunks_exact(4) {
+                let fx = chunk[0];
+                let fy = chunk[1];
+                let fz = chunk[2];
+                let px = fx as f64;
+                let py = fy as f64;
+                let pz = fz as f64;
+                let dx = px - ox;
+                let dy = py - oy;
+                let dz = pz - oz;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq.is_nan() || dist_sq < min_r_sq {
+                    continue;
+                }
+                if dist_sq <= max_r_sq {
+                    let lx_i = fast_floor_i32(px * inv_res) - orig_x;
+                    let ly_i = fast_floor_i32(py * inv_res) - orig_y;
+                    let lz_i = fast_floor_i32(pz * inv_res) - orig_z;
+                    if (lx_i as u32) < (sx_i as u32)
+                        && (ly_i as u32) < (sy_i as u32)
+                        && (lz_i as u32) < (sz_i as u32)
+                    {
+                        let lx = lx_i as usize;
+                        let ly = ly_i as usize;
+                        let lz = lz_i as usize;
+                        let ppx = wrap_add(rx, lx, sx);
+                        let ppy = wrap_add(ry, ly, sy);
+                        let ppz = wrap_add(rz, lz, sz);
+                        let phys = ppz * plane + ppy * sx + ppx;
+                        let phys_u32 = phys as u32;
+                        if phys_u32 == prev_phys && prev_idx != usize::MAX {
+                            let b = &mut self.hit_bounds.shards[prev_sh].map.bounds[prev_idx];
+                            if fx < b[0] { b[0] = fx; }
+                            if fy < b[1] { b[1] = fy; }
+                            if fz < b[2] { b[2] = fz; }
+                            if fx > b[3] { b[3] = fx; }
+                            if fy > b[4] { b[4] = fy; }
+                            if fz > b[5] { b[5] = fz; }
+                            continue;
+                        }
+                        let (sh, idx, first_this_scan) =
+                            self.hit_bounds
+                                .upsert_point(phys_u32, fx, fy, fz, next_scan_off);
+                        prev_phys = phys_u32;
+                        prev_sh = sh;
+                        prev_idx = idx;
+                        if first_this_scan {
+                            self.hit_cells.push(phys_u32);
+                            self.ray_targets.push(RayTarget {
+                                p: phys_u32,
+                                ex: px,
+                                ey: py,
+                                ez: pz,
+                                lx: lx_i,
+                                ly: ly_i,
+                                lz: lz_i,
+                            });
+                        }
+                    } else if let Some((cx, cy, cz)) = clip_ray(dx, dy, dz) {
+                        let clx = fast_floor_i32(cx * inv_res) - orig_x;
+                        let cly = fast_floor_i32(cy * inv_res) - orig_y;
+                        let clz = fast_floor_i32(cz * inv_res) - orig_z;
+                        if (clx as u32) < (sx_i as u32)
+                            && (cly as u32) < (sy_i as u32)
+                            && (clz as u32) < (sz_i as u32)
+                        {
+                            let phys = (wrap_add(rz, clz as usize, sz) * plane
+                                + wrap_add(ry, cly as usize, sy) * sx
+                                + wrap_add(rx, clx as usize, sx)) as u32;
+                            if phys != prev_far_p {
+                                prev_far_p = phys;
+                                self.far_targets.push(RayTarget {
+                                    p: phys,
+                                    ex: cx,
+                                    ey: cy,
+                                    ez: cz,
+                                    lx: clx,
+                                    ly: cly,
+                                    lz: clz,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    if !dist_sq.is_finite() {
+                        continue;
+                    }
+                    let scale = max_r / dist_sq.sqrt();
+                    let mut ex = ox + dx * scale;
+                    let mut ey = oy + dy * scale;
+                    let mut ez = oz + dz * scale;
+                    let mut lx_i = fast_floor_i32(ex * inv_res) - orig_x;
+                    let mut ly_i = fast_floor_i32(ey * inv_res) - orig_y;
+                    let mut lz_i = fast_floor_i32(ez * inv_res) - orig_z;
+                    let in_box = (lx_i as u32) < (sx_i as u32)
+                        && (ly_i as u32) < (sy_i as u32)
+                        && (lz_i as u32) < (sz_i as u32);
+                    let ok = if in_box {
+                        true
+                    } else if let Some((cx, cy, cz)) = clip_ray(ex - ox, ey - oy, ez - oz) {
+                        ex = cx;
+                        ey = cy;
+                        ez = cz;
+                        lx_i = fast_floor_i32(ex * inv_res) - orig_x;
+                        ly_i = fast_floor_i32(ey * inv_res) - orig_y;
+                        lz_i = fast_floor_i32(ez * inv_res) - orig_z;
+                        (lx_i as u32) < (sx_i as u32)
+                            && (ly_i as u32) < (sy_i as u32)
+                            && (lz_i as u32) < (sz_i as u32)
+                    } else {
+                        false
+                    };
+                    if ok {
+                        let phys = (wrap_add(rz, lz_i as usize, sz) * plane
+                            + wrap_add(ry, ly_i as usize, sy) * sx
+                            + wrap_add(rx, lx_i as usize, sx)) as u32;
+                        if phys != prev_far_p {
+                            prev_far_p = phys;
+                            self.far_targets.push(RayTarget {
+                                p: phys,
+                                ex,
+                                ey,
+                                ez,
+                                lx: lx_i,
+                                ly: ly_i,
+                                lz: lz_i,
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         let dedup_rays = self.ray_targets.len() + self.far_targets.len() > 1500
@@ -2723,8 +3389,25 @@ impl LocalObstacleMap {
                 } else {
                     &self.ray_targets
                 };
-                trace_rays_batch(
-                    self.ray_seen_mask.as_mut_slice(),
+                let far_targets: &[RayTarget] = if dedup_rays && self.far_targets.len() > 1 {
+                    dedup_rays_by_coarse_bucket(
+                        ox,
+                        oy,
+                        oz,
+                        &self.far_targets,
+                        &mut self.dedup_slots,
+                        &mut self.dedup_gen,
+                        &mut self.dedup_far_targets,
+                        &mut self.dedup_ray_dists,
+                    );
+                    &self.dedup_far_targets
+                } else {
+                    &self.far_targets
+                };
+                trace_rays_batches(
+                    &mut self.ray_worker_masks,
+                    self.ray_seen_mask_len,
+                    self.ray_seen_words,
                     self.ray_z_dirty.as_mut_slice(),
                     sx,
                     sy,
@@ -2749,50 +3432,7 @@ impl LocalObstacleMap {
                     frac_pos_z,
                     frac_neg_z,
                     near_targets,
-                    true,
-                );
-                let far_targets: &[RayTarget] = if dedup_rays && self.far_targets.len() > 1 {
-                    dedup_rays_by_coarse_bucket(
-                        ox,
-                        oy,
-                        oz,
-                        &self.far_targets,
-                        &mut self.dedup_slots,
-                        &mut self.dedup_gen,
-                        &mut self.dedup_ray_targets,
-                        &mut self.dedup_ray_dists,
-                    );
-                    &self.dedup_ray_targets
-                } else {
-                    &self.far_targets
-                };
-                trace_rays_batch(
-                    self.ray_seen_mask.as_mut_slice(),
-                    self.ray_z_dirty.as_mut_slice(),
-                    sx,
-                    sy,
-                    sz,
-                    rz,
-                    plane,
-                    x0,
-                    y0,
-                    z0,
-                    start_px,
-                    start_py,
-                    start_pz,
-                    start_p,
-                    ox,
-                    oy,
-                    oz,
-                    inv_res,
-                    frac_pos_x,
-                    frac_neg_x,
-                    frac_pos_y,
-                    frac_neg_y,
-                    frac_pos_z,
-                    frac_neg_z,
                     far_targets,
-                    false,
                 );
                 true
             } else {
@@ -2800,8 +3440,9 @@ impl LocalObstacleMap {
             };
 
         // Exclude this scan's hit endpoints before Phase 2 so hit cells never receive a miss.
+        let ray_mask_mut = self.ray_worker_masks[0].as_mut_slice();
         for &p in &self.hit_cells {
-            clear_bit(&mut self.ray_seen_mask, p as usize);
+            clear_bit(ray_mask_mut, p as usize);
         }
 
         // Phase 2: dirty-Z-slice sweep with word-level ANDN skipping already-saturated-free
@@ -2810,84 +3451,233 @@ impl LocalObstacleMap {
         if traced_rays {
             let n_words = self.ray_seen_words;
             let total_cells = self.log_odds.len();
-            let mut prev_end_wi = 0usize;
-            for pz in 0..sz {
-                if !test_bit(&self.ray_z_dirty, pz) {
-                    continue;
-                }
-                let wi0 = ((pz * plane) >> 6).max(prev_end_wi);
-                let wi1 = (((pz + 1) * plane + 63) >> 6).min(n_words);
-                prev_end_wi = wi1;
-                for wi in wi0..wi1 {
-                    let w_seen = self.ray_seen_mask[wi];
-                    if w_seen == 0 {
-                        continue;
-                    }
-                    let mut w = w_seen & !self.saturated_free_bits[wi];
-                    if w == 0 {
-                        continue;
-                    }
-                    let base = wi << 6;
-                    let occ_w = self.occupied_bits[wi];
-                    if (occ_w & w) == 0 {
-                        let kf_w = self.known_free_bits[wi];
-                        let newly_free = w & !kf_w;
-                        if newly_free != 0 {
-                            self.known_free_bits[wi] = kf_w | newly_free;
-                            self.known_free_count += newly_free.count_ones() as usize;
-                            if base < pz * plane && pz > 0 {
-                                self.z_has_kf[pz - 1] = true;
+            let dirty_z_cnt: usize = self
+                .ray_z_dirty
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum();
+            if (plane & 63) == 0
+                && dirty_z_cnt >= 4
+                && sz <= 256
+                && worker_pool::worker_threads() > 1
+            {
+                let (pz0, pz1) = active_bit_span(&self.ray_z_dirty, sz).unwrap_or((0, 0));
+                let span = pz1 - pz0;
+                let slice_words = plane >> 6;
+                let ray_mask: &[u64] = &self.ray_worker_masks[0];
+                let ray_z_dirty = &self.ray_z_dirty;
+                let occ_bits = &self.occupied_bits;
+                let kf_added = AtomicUsize::new(0);
+                let z_kf_mask = [
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                ];
+                let occ_miss_words: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+                worker_pool::parallel_for_chunks_mut3(
+                    span,
+                    &mut self.log_odds[pz0 * plane..pz1 * plane],
+                    plane,
+                    &mut self.known_free_bits[pz0 * slice_words..pz1 * slice_words],
+                    slice_words,
+                    &mut self.saturated_free_bits[pz0 * slice_words..pz1 * slice_words],
+                    slice_words,
+                    1,
+                    |rel_start, rel_end, lo_sub, kf_sub, sat_sub| {
+                        let mut local_kf = 0usize;
+                        let mut local_z_kf = [0u64; 4];
+                        let mut local_occ: Vec<(usize, u64)> = Vec::new();
+                        for off in 0..(rel_end - rel_start) {
+                            let pz = pz0 + rel_start + off;
+                            if !test_bit(ray_z_dirty, pz) {
+                                continue;
                             }
-                            self.z_has_kf[pz] = true;
-                            if base + 64 > (pz + 1) * plane && pz + 1 < sz {
-                                self.z_has_kf[pz + 1] = true;
+                            let wi_base = pz * slice_words;
+                            let lo_slice = &mut lo_sub[off * plane..(off + 1) * plane];
+                            let kf_slice = &mut kf_sub[off * slice_words..(off + 1) * slice_words];
+                            let sat_slice =
+                                &mut sat_sub[off * slice_words..(off + 1) * slice_words];
+                            let mut slice_kf = false;
+                            for local_wi in 0..slice_words {
+                                let wi = wi_base + local_wi;
+                                let w_seen = ray_mask[wi];
+                                if w_seen == 0 {
+                                    continue;
+                                }
+                                let w = w_seen & !sat_slice[local_wi];
+                                if w == 0 {
+                                    continue;
+                                }
+                                let occ_w = occ_bits[wi];
+                                let w_occ = w & occ_w;
+                                if w_occ != 0 {
+                                    local_occ.push((wi, w_occ));
+                                }
+                                let mut w_free = w & !occ_w;
+                                if w_free != 0 {
+                                    let kf_w = kf_slice[local_wi];
+                                    let newly_free = w_free & !kf_w;
+                                    if newly_free != 0 {
+                                        kf_slice[local_wi] = kf_w | newly_free;
+                                        local_kf += newly_free.count_ones() as usize;
+                                        slice_kf = true;
+                                    }
+                                    let base = local_wi << 6;
+                                    let mut sat_set = 0u64;
+                                    if w_free == u64::MAX {
+                                        let lo = &mut lo_slice[base..base + 64];
+                                        let mut k = 0usize;
+                                        while k < 64 {
+                                            let mut byte = 0u8;
+                                            for j in 0..8 {
+                                                let next =
+                                                    lo[k + j].saturating_add(L_MISS).max(L_MIN);
+                                                lo[k + j] = next;
+                                                byte |= u8::from(next == L_MIN) << j;
+                                            }
+                                            sat_set |= (byte as u64) << k;
+                                            k += 8;
+                                        }
+                                    } else {
+                                        while w_free != 0 {
+                                            let tz = w_free.trailing_zeros() as usize;
+                                            w_free &= w_free - 1;
+                                            let p = base + tz;
+                                            let next =
+                                                lo_slice[p].saturating_add(L_MISS).max(L_MIN);
+                                            lo_slice[p] = next;
+                                            if next == L_MIN {
+                                                sat_set |= 1u64 << tz;
+                                            }
+                                        }
+                                    }
+                                    if sat_set != 0 {
+                                        sat_slice[local_wi] |= sat_set;
+                                    }
+                                }
+                            }
+                            if slice_kf {
+                                local_z_kf[pz >> 6] |= 1u64 << (pz & 63);
                             }
                         }
-                        let mut sat_set = 0u64;
-                        if w == u64::MAX && base + 64 <= total_cells {
-                            let lo = &mut self.log_odds[base..base + 64];
-                            let mut k = 0usize;
-                            while k < 64 {
-                                let mut byte = 0u8;
-                                for j in 0..8 {
-                                    let next = lo[k + j].saturating_add(L_MISS).max(L_MIN);
-                                    lo[k + j] = next;
-                                    byte |= u8::from(next == L_MIN) << j;
+                        if local_kf != 0 {
+                            kf_added.fetch_add(local_kf, Ordering::Relaxed);
+                        }
+                        for i in 0..4 {
+                            if local_z_kf[i] != 0 {
+                                z_kf_mask[i].fetch_or(local_z_kf[i], Ordering::Relaxed);
+                            }
+                        }
+                        if !local_occ.is_empty() {
+                            occ_miss_words
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_occ);
+                        }
+                    },
+                );
+
+                self.known_free_count += kf_added.load(Ordering::Relaxed);
+                for pz in pz0..pz1 {
+                    if (z_kf_mask[pz >> 6].load(Ordering::Relaxed) & (1u64 << (pz & 63))) != 0 {
+                        self.z_has_kf[pz] = true;
+                    }
+                }
+                let mut occ_words = occ_miss_words.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !occ_words.is_empty() {
+                    occ_words.sort_unstable_by_key(|&(wi, _)| wi);
+                    for (wi, mut w_occ) in occ_words {
+                        let base = wi << 6;
+                        while w_occ != 0 {
+                            let tz = w_occ.trailing_zeros() as usize;
+                            w_occ &= w_occ - 1;
+                            self.apply_miss_phys_deferred(base + tz);
+                        }
+                        self.ray_worker_masks[0][wi] &= self.known_free_bits[wi];
+                    }
+                }
+            } else {
+                let mut prev_end_wi = 0usize;
+                for pz in 0..sz {
+                    if !test_bit(&self.ray_z_dirty, pz) {
+                        continue;
+                    }
+                    let wi0 = ((pz * plane) >> 6).max(prev_end_wi);
+                    let wi1 = (((pz + 1) * plane + 63) >> 6).min(n_words);
+                    prev_end_wi = wi1;
+                    for wi in wi0..wi1 {
+                        let w_seen = self.ray_worker_masks[0][wi];
+                        if w_seen == 0 {
+                            continue;
+                        }
+                        let mut w = w_seen & !self.saturated_free_bits[wi];
+                        if w == 0 {
+                            continue;
+                        }
+                        let base = wi << 6;
+                        let occ_w = self.occupied_bits[wi];
+                        if (occ_w & w) == 0 {
+                            let kf_w = self.known_free_bits[wi];
+                            let newly_free = w & !kf_w;
+                            if newly_free != 0 {
+                                self.known_free_bits[wi] = kf_w | newly_free;
+                                self.known_free_count += newly_free.count_ones() as usize;
+                                if base < pz * plane && pz > 0 {
+                                    self.z_has_kf[pz - 1] = true;
                                 }
-                                sat_set |= (byte as u64) << k;
-                                k += 8;
+                                self.z_has_kf[pz] = true;
+                                if base + 64 > (pz + 1) * plane && pz + 1 < sz {
+                                    self.z_has_kf[pz + 1] = true;
+                                }
+                            }
+                            let mut sat_set = 0u64;
+                            if w == u64::MAX && base + 64 <= total_cells {
+                                let lo = &mut self.log_odds[base..base + 64];
+                                let mut k = 0usize;
+                                while k < 64 {
+                                    let mut byte = 0u8;
+                                    for j in 0..8 {
+                                        let next = lo[k + j].saturating_add(L_MISS).max(L_MIN);
+                                        lo[k + j] = next;
+                                        byte |= u8::from(next == L_MIN) << j;
+                                    }
+                                    sat_set |= (byte as u64) << k;
+                                    k += 8;
+                                }
+                            } else {
+                                while w != 0 {
+                                    let tz = w.trailing_zeros() as usize;
+                                    w &= w - 1;
+                                    let p = base + tz;
+                                    let next = self.log_odds[p].saturating_add(L_MISS).max(L_MIN);
+                                    self.log_odds[p] = next;
+                                    if next == L_MIN {
+                                        sat_set |= 1u64 << tz;
+                                    }
+                                }
+                            }
+                            if sat_set != 0 {
+                                self.saturated_free_bits[wi] |= sat_set;
                             }
                         } else {
                             while w != 0 {
                                 let tz = w.trailing_zeros() as usize;
                                 w &= w - 1;
                                 let p = base + tz;
-                                let next = self.log_odds[p].saturating_add(L_MISS).max(L_MIN);
-                                self.log_odds[p] = next;
-                                if next == L_MIN {
-                                    sat_set |= 1u64 << tz;
-                                }
+                                self.apply_miss_phys_deferred(p);
                             }
+                            // Leave only known-free ray cells so neighbor probes need one bitset.
+                            self.ray_worker_masks[0][wi] &= self.known_free_bits[wi];
                         }
-                        if sat_set != 0 {
-                            self.saturated_free_bits[wi] |= sat_set;
-                        }
-                    } else {
-                        while w != 0 {
-                            let tz = w.trailing_zeros() as usize;
-                            w &= w - 1;
-                            let p = base + tz;
-                            self.apply_miss_phys_deferred(p);
-                        }
-                        // Leave only known-free ray cells so neighbor probes need one bitset.
-                        self.ray_seen_mask[wi] &= self.known_free_bits[wi];
                     }
                 }
             }
 
             // Record post-hit orthogonal free-ray neighbors for unhit occupied cells so
             // prune_ray_adjacent_ghosts stays exact without a 6-8 MB per-voxel timestamp grid.
-            let ray_mask = &self.ray_seen_mask;
+            let ray_mask: &[u64] = &self.ray_worker_masks[0];
             let ray_z_dirty = &self.ray_z_dirty;
             let div_plane = self.div_plane;
             let div_sx = self.div_sx;
@@ -2897,62 +3687,74 @@ impl LocalObstacleMap {
             let rx_last = if rx == 0 { sx - 1 } else { rx - 1 };
             let ry_last = if ry == 0 { sy - 1 } else { ry - 1 };
             let rz_last = if rz == 0 { sz - 1 } else { rz - 1 };
-            for meta_slot in &mut self.hit_bounds.meta {
-                let mv = *meta_slot;
-                let mut m = hit_meta_free_mask(mv);
-                if hit_meta_scan_off(mv) == next_scan_off || m == 0b0011_1111 {
-                    continue;
-                }
-                let p = hit_meta_phys(mv) as usize;
-                let (pz, rem) = div_plane.div_rem(p);
-                let z_cur_dirty = test_bit(ray_z_dirty, pz);
-                let z_dn_dirty =
-                    pz != rz && test_bit(ray_z_dirty, if pz == 0 { sz - 1 } else { pz - 1 });
-                let z_up_dirty =
-                    pz != rz_last && test_bit(ray_z_dirty, if pz + 1 == sz { 0 } else { pz + 1 });
-                if !z_cur_dirty && !z_dn_dirty && !z_up_dirty {
-                    continue;
-                }
-                if z_cur_dirty {
-                    let (py, px) = div_sx.div_rem(rem);
-                    if (m & 1) == 0 && px != rx {
-                        let np = if px == 0 { p + x_wrap } else { p - 1 };
-                        if test_bit(ray_mask, np) {
-                            m |= 1;
+            let scan_shard = |shard: &mut HitBoundsShard| {
+                for meta_slot in &mut shard.map.meta {
+                    let mv = *meta_slot;
+                    let mut m = hit_meta_free_mask(mv);
+                    if hit_meta_scan_off(mv) == next_scan_off || m == 0b0011_1111 {
+                        continue;
+                    }
+                    let p = hit_meta_phys(mv) as usize;
+                    let (pz, rem) = div_plane.div_rem(p);
+                    let z_cur_dirty = test_bit(ray_z_dirty, pz);
+                    let z_dn_dirty =
+                        pz != rz && test_bit(ray_z_dirty, if pz == 0 { sz - 1 } else { pz - 1 });
+                    let z_up_dirty = pz != rz_last
+                        && test_bit(ray_z_dirty, if pz + 1 == sz { 0 } else { pz + 1 });
+                    if !z_cur_dirty && !z_dn_dirty && !z_up_dirty {
+                        continue;
+                    }
+                    if z_cur_dirty {
+                        let (py, px) = div_sx.div_rem(rem);
+                        if (m & 1) == 0 && px != rx {
+                            let np = if px == 0 { p + x_wrap } else { p - 1 };
+                            if test_bit(ray_mask, np) {
+                                m |= 1;
+                            }
+                        }
+                        if (m & 2) == 0 && px != rx_last {
+                            let np = if px + 1 == sx { p - x_wrap } else { p + 1 };
+                            if test_bit(ray_mask, np) {
+                                m |= 2;
+                            }
+                        }
+                        if (m & 4) == 0 && py != ry {
+                            let np = if py == 0 { p + y_wrap } else { p - sx };
+                            if test_bit(ray_mask, np) {
+                                m |= 4;
+                            }
+                        }
+                        if (m & 8) == 0 && py != ry_last {
+                            let np = if py + 1 == sy { p - y_wrap } else { p + sx };
+                            if test_bit(ray_mask, np) {
+                                m |= 8;
+                            }
                         }
                     }
-                    if (m & 2) == 0 && px != rx_last {
-                        let np = if px + 1 == sx { p - x_wrap } else { p + 1 };
+                    if (m & 16) == 0 && z_dn_dirty {
+                        let np = if pz == 0 { p + z_wrap } else { p - plane };
                         if test_bit(ray_mask, np) {
-                            m |= 2;
+                            m |= 16;
                         }
                     }
-                    if (m & 4) == 0 && py != ry {
-                        let np = if py == 0 { p + y_wrap } else { p - sx };
+                    if (m & 32) == 0 && z_up_dirty {
+                        let np = if pz + 1 == sz { p - z_wrap } else { p + plane };
                         if test_bit(ray_mask, np) {
-                            m |= 4;
+                            m |= 32;
                         }
                     }
-                    if (m & 8) == 0 && py != ry_last {
-                        let np = if py + 1 == sy { p - y_wrap } else { p + sx };
-                        if test_bit(ray_mask, np) {
-                            m |= 8;
-                        }
-                    }
+                    *meta_slot =
+                        (mv & !((0x3Fu64) << HIT_FREE_SHIFT)) | ((m as u64) << HIT_FREE_SHIFT);
                 }
-                if (m & 16) == 0 && z_dn_dirty {
-                    let np = if pz == 0 { p + z_wrap } else { p - plane };
-                    if test_bit(ray_mask, np) {
-                        m |= 16;
-                    }
+            };
+            if threads > 1 && self.hit_bounds.len() >= 4096 {
+                worker_pool::parallel_for_lanes(&mut self.hit_bounds.shards, |_, _, shard| {
+                    scan_shard(shard);
+                });
+            } else {
+                for shard in &mut self.hit_bounds.shards {
+                    scan_shard(shard);
                 }
-                if (m & 32) == 0 && z_up_dirty {
-                    let np = if pz + 1 == sz { p - z_wrap } else { p + plane };
-                    if test_bit(ray_mask, np) {
-                        m |= 32;
-                    }
-                }
-                *meta_slot = (mv & !((0x3Fu64) << HIT_FREE_SHIFT)) | ((m as u64) << HIT_FREE_SHIFT);
             }
             let mut clear_prev = 0usize;
             for pz in 0..sz {
@@ -2962,7 +3764,7 @@ impl LocalObstacleMap {
                 let wi0 = ((pz * plane) >> 6).max(clear_prev);
                 let wi1 = (((pz + 1) * plane + 63) >> 6).min(n_words);
                 clear_prev = wi1;
-                self.ray_seen_mask[wi0..wi1].fill(0);
+                self.ray_worker_masks[0][wi0..wi1].fill(0);
             }
         }
 
@@ -3259,40 +4061,42 @@ impl LocalObstacleMap {
             return None;
         }
         let mut samples = Vec::with_capacity(self.hit_bounds.len());
-        for (&mv, b) in self.hit_bounds.meta.iter().zip(self.hit_bounds.bounds.iter()) {
-            if !test_bit(&self.occupied_bits, hit_meta_phys(mv) as usize) {
-                continue;
+        for shard in &self.hit_bounds.shards {
+            for (&mv, b) in shard.map.meta.iter().zip(shard.map.bounds.iter()) {
+                if !test_bit(&self.occupied_bits, hit_meta_phys(mv) as usize) {
+                    continue;
+                }
+                let min_x = b[0] as f64;
+                let min_y = b[1] as f64;
+                let min_z = b[2] as f64;
+                let max_x = b[3] as f64;
+                let max_y = b[4] as f64;
+                let max_z = b[5] as f64;
+                if !min_x.is_finite()
+                    || !min_y.is_finite()
+                    || !min_z.is_finite()
+                    || !max_x.is_finite()
+                    || !max_y.is_finite()
+                    || !max_z.is_finite()
+                    || max_x < min_x
+                    || max_y < min_y
+                    || max_z < min_z
+                {
+                    continue;
+                }
+                samples.push(LtNavAabb {
+                    center: LtNavVec3 {
+                        x: (min_x + max_x) * 0.5,
+                        y: (min_y + max_y) * 0.5,
+                        z: (min_z + max_z) * 0.5,
+                    },
+                    half_size: LtNavVec3 {
+                        x: (max_x - min_x) * 0.5,
+                        y: (max_y - min_y) * 0.5,
+                        z: (max_z - min_z) * 0.5,
+                    },
+                });
             }
-            let min_x = b[0] as f64;
-            let min_y = b[1] as f64;
-            let min_z = b[2] as f64;
-            let max_x = b[3] as f64;
-            let max_y = b[4] as f64;
-            let max_z = b[5] as f64;
-            if !min_x.is_finite()
-                || !min_y.is_finite()
-                || !min_z.is_finite()
-                || !max_x.is_finite()
-                || !max_y.is_finite()
-                || !max_z.is_finite()
-                || max_x < min_x
-                || max_y < min_y
-                || max_z < min_z
-            {
-                continue;
-            }
-            samples.push(LtNavAabb {
-                center: LtNavVec3 {
-                    x: (min_x + max_x) * 0.5,
-                    y: (min_y + max_y) * 0.5,
-                    z: (min_z + max_z) * 0.5,
-                },
-                half_size: LtNavVec3 {
-                    x: (max_x - min_x) * 0.5,
-                    y: (max_y - min_y) * 0.5,
-                    z: (max_z - min_z) * 0.5,
-                },
-            });
         }
         if samples.is_empty() {
             return None;
@@ -4161,59 +4965,61 @@ impl LocalObstacleMap {
         let x_wrap = sx - 1;
         let mut to_clear: Vec<(usize, usize, usize, usize)> = Vec::new();
 
-        for &mv in &self.hit_bounds.meta {
-            let m = hit_meta_free_mask(mv);
-            let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
-            if m.count_ones() < 2 || self.scan_seq.saturating_sub(last_scan) < min_age_scans {
-                continue;
-            }
-            let p = hit_meta_phys(mv) as usize;
-            if !test_bit(&self.occupied_bits, p) {
-                continue;
-            }
-            let (px, py, pz) = self.phys_to_coords(p);
-            let lx = unwrap_sub(px, rx, sx);
-            let ly = unwrap_sub(py, ry, sy);
-            let lz = unwrap_sub(pz, rz, sz);
-            let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
-            if cz < min_z_world {
-                continue;
-            }
-            let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
-            let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
-            let dx = cx - sensor_origin[0];
-            let dy = cy - sensor_origin[1];
-            if dx * dx + dy * dy > max_r_sq {
-                continue;
-            }
-            let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
-            let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
-            // Protect real thin vertical poles / table legs / doorway jambs with >=2-hit
-            // occupancy evidence (> L_HIT) and vertical support; 1-hit turn/drift smears prune.
-            if self.log_odds[p] > L_HIT
-                && ((lz > 0 && test_bit(&self.occupied_bits, p_z_dn))
-                    || (lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up)))
-            {
-                continue;
-            }
-            let mut free_neighbors = 0u8;
-            let mut check_nb = |bit: u8, cond: bool, np: usize| {
-                if (m & bit) != 0
-                    && cond
-                    && test_bit(&self.known_free_bits, np)
-                    && !test_bit(&self.occupied_bits, np)
-                {
-                    free_neighbors += 1;
+        for shard in &self.hit_bounds.shards {
+            for &mv in &shard.map.meta {
+                let m = hit_meta_free_mask(mv);
+                let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
+                if m.count_ones() < 2 || self.scan_seq.saturating_sub(last_scan) < min_age_scans {
+                    continue;
                 }
-            };
-            check_nb(1, lx > 0, if px == 0 { p + x_wrap } else { p - 1 });
-            check_nb(2, lx + 1 < sx, if px + 1 == sx { p - x_wrap } else { p + 1 });
-            check_nb(4, ly > 0, if py == 0 { p + y_wrap } else { p - sx });
-            check_nb(8, ly + 1 < sy, if py + 1 == sy { p - y_wrap } else { p + sx });
-            check_nb(16, lz > 0, p_z_dn);
-            check_nb(32, lz + 1 < sz, p_z_up);
-            if free_neighbors >= 2 {
-                to_clear.push((lx, ly, lz, p));
+                let p = hit_meta_phys(mv) as usize;
+                if !test_bit(&self.occupied_bits, p) {
+                    continue;
+                }
+                let (px, py, pz) = self.phys_to_coords(p);
+                let lx = unwrap_sub(px, rx, sx);
+                let ly = unwrap_sub(py, ry, sy);
+                let lz = unwrap_sub(pz, rz, sz);
+                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                if cz < min_z_world {
+                    continue;
+                }
+                let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
+                let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
+                let dx = cx - sensor_origin[0];
+                let dy = cy - sensor_origin[1];
+                if dx * dx + dy * dy > max_r_sq {
+                    continue;
+                }
+                let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
+                let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
+                // Protect real thin vertical poles / table legs / doorway jambs with >=2-hit
+                // occupancy evidence (> L_HIT) and vertical support; 1-hit turn/drift smears prune.
+                if self.log_odds[p] > L_HIT
+                    && ((lz > 0 && test_bit(&self.occupied_bits, p_z_dn))
+                        || (lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up)))
+                {
+                    continue;
+                }
+                let mut free_neighbors = 0u8;
+                let mut check_nb = |bit: u8, cond: bool, np: usize| {
+                    if (m & bit) != 0
+                        && cond
+                        && test_bit(&self.known_free_bits, np)
+                        && !test_bit(&self.occupied_bits, np)
+                    {
+                        free_neighbors += 1;
+                    }
+                };
+                check_nb(1, lx > 0, if px == 0 { p + x_wrap } else { p - 1 });
+                check_nb(2, lx + 1 < sx, if px + 1 == sx { p - x_wrap } else { p + 1 });
+                check_nb(4, ly > 0, if py == 0 { p + y_wrap } else { p - sx });
+                check_nb(8, ly + 1 < sy, if py + 1 == sy { p - y_wrap } else { p + sx });
+                check_nb(16, lz > 0, p_z_dn);
+                check_nb(32, lz + 1 < sz, p_z_up);
+                if free_neighbors >= 2 {
+                    to_clear.push((lx, ly, lz, p));
+                }
             }
         }
 
@@ -4779,49 +5585,51 @@ impl LocalObstacleMap {
         // Exclude unrefreshed transient trails from global pre-blocking while keeping them in
         // LocalObstacleMap for local collision avoidance.
         const MAX_LIVE_OBS_AGE_SCANS: u64 = 30;
-        for &mv in &self.hit_bounds.meta {
-            let p = hit_meta_phys(mv) as usize;
-            if !test_bit(&self.occupied_bits, p) {
-                continue;
-            }
-            let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
-            if self.scan_seq.saturating_sub(last_scan) > MAX_LIVE_OBS_AGE_SCANS {
-                continue;
-            }
-            let (px, py, pz) = self.phys_to_coords(p);
-            let lx = unwrap_sub(px, self.ring[0], sx);
-            let ly = unwrap_sub(py, self.ring[1], sy);
-            let lz = unwrap_sub(pz, self.ring[2], sz);
-            let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
-            let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
-            let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
-            if cz < surf_z_lo || cz > z_hi {
-                continue;
-            }
-            let dx = cx - sensor_origin[0];
-            let dy = cy - sensor_origin[1];
-            if dx * dx + dy * dy > max_r_sq {
-                continue;
-            }
-            let gx = (cx / col_res_m).floor() as i32;
-            let gy = (cy / col_res_m).floor() as i32;
-            let in_obs_band = cz >= z_lo;
-            let entry = cols.entry((gx, gy)).or_insert(LiveCol {
-                obs_cnt: 0,
-                obs_min_z: f64::INFINITY,
-                obs_max_z: f64::NEG_INFINITY,
-                surf_min_z: cz,
-                surf_max_z: cz,
-                walkable: false,
-            });
-            entry.surf_min_z = entry.surf_min_z.min(cz);
-            entry.surf_max_z = entry.surf_max_z.max(cz);
-            if in_obs_band {
-                entry.obs_cnt += 1;
-                entry.obs_min_z = entry.obs_min_z.min(cz);
-                entry.obs_max_z = entry.obs_max_z.max(cz);
-                if entry.obs_cnt >= 2 {
-                    has_obs_col = true;
+        for shard in &self.hit_bounds.shards {
+            for &mv in &shard.map.meta {
+                let p = hit_meta_phys(mv) as usize;
+                if !test_bit(&self.occupied_bits, p) {
+                    continue;
+                }
+                let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
+                if self.scan_seq.saturating_sub(last_scan) > MAX_LIVE_OBS_AGE_SCANS {
+                    continue;
+                }
+                let (px, py, pz) = self.phys_to_coords(p);
+                let lx = unwrap_sub(px, self.ring[0], sx);
+                let ly = unwrap_sub(py, self.ring[1], sy);
+                let lz = unwrap_sub(pz, self.ring[2], sz);
+                let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
+                let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
+                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                if cz < surf_z_lo || cz > z_hi {
+                    continue;
+                }
+                let dx = cx - sensor_origin[0];
+                let dy = cy - sensor_origin[1];
+                if dx * dx + dy * dy > max_r_sq {
+                    continue;
+                }
+                let gx = (cx / col_res_m).floor() as i32;
+                let gy = (cy / col_res_m).floor() as i32;
+                let in_obs_band = cz >= z_lo;
+                let entry = cols.entry((gx, gy)).or_insert(LiveCol {
+                    obs_cnt: 0,
+                    obs_min_z: f64::INFINITY,
+                    obs_max_z: f64::NEG_INFINITY,
+                    surf_min_z: cz,
+                    surf_max_z: cz,
+                    walkable: false,
+                });
+                entry.surf_min_z = entry.surf_min_z.min(cz);
+                entry.surf_max_z = entry.surf_max_z.max(cz);
+                if in_obs_band {
+                    entry.obs_cnt += 1;
+                    entry.obs_min_z = entry.obs_min_z.min(cz);
+                    entry.obs_max_z = entry.obs_max_z.max(cz);
+                    if entry.obs_cnt >= 2 {
+                        has_obs_col = true;
+                    }
                 }
             }
         }
@@ -6117,7 +6925,7 @@ mod tests {
         }
         let nf = frames as f64;
         eprintln!(
-            "[local_map 20k 200x200x80] update={:.1}us prune/2={:.1}us pack_inf={:.1}us pack_meas={:.1}us pack_free={:.1}us | occ={} inf={}",
+            "[local_map 20k 200x200x80] update={:.1}us prune/2={:.1}us pack_inf={:.1}us pack_meas={:.1}us pack_free={:.1}us | occ={} inf={} free={}",
             update_us / nf,
             prune_us / nf,
             pack_inf_us / nf,
@@ -6125,7 +6933,10 @@ mod tests {
             pack_free_us / nf,
             map.occupied_count,
             map.inflated_count,
+            map.known_free_count,
         );
+        assert_eq!(map.occupied_count, 17745);
+        assert_eq!(map.inflated_count, 463600);
     }
 
     // Descending 30 deg stairs must not be walled off by overlay_negative_obstacles_live,

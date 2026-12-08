@@ -1,16 +1,198 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
+use crate::fast_grid::{fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet};
 use crate::ground_query::{self, GroundQueryFailure};
 use crate::pcd::{self, MetricBounds, PcdError};
 #[cfg(test)]
 use crate::SurfaceGraph;
+use crate::stable_graph::{LocalWallUpdate, SurfaceGraphSlotOps, WallSeedSource};
 use crate::{
     edges, query, route_check, surfaces, GraphConfig, IncrementalGraph, LtMlsGroundConfig,
     LtMlsMetricRegion, LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell,
     SurfaceConfig, SurfaceMap,
 };
+
+const DEDUP_HASH_THRESHOLD: usize = 4096;
+const DEDUP_PARALLEL_THRESHOLD: usize = 100_000;
+const DEDUP_MAX_THREADS: usize = 8;
+const PACK_BIAS: i64 = 1 << 20;
+const PACK_LIMIT: i64 = 1 << 21;
+const PACK_MASK: u64 = (1 << 21) - 1;
+
+#[inline]
+fn try_pack_cell(c: SurfaceCell) -> Option<u64> {
+    let bx = i64::from(c.x).wrapping_add(PACK_BIAS);
+    let by = i64::from(c.y).wrapping_add(PACK_BIAS);
+    let bz = i64::from(c.z).wrapping_add(PACK_BIAS);
+    if (bx | by | bz) >= 0 && bx < PACK_LIMIT && by < PACK_LIMIT && bz < PACK_LIMIT {
+        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn unpack_cell(key: u64) -> SurfaceCell {
+    let cx = (((key >> 42) & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    let cy = (((key >> 21) & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    let cz = ((key & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    SurfaceCell::new(cx, cy, cz)
+}
+
+fn dedup_chunk(chunk: &[SurfaceCell]) -> (FastHashSet<u64>, Vec<SurfaceCell>) {
+    let mut set = fast_set_with_capacity::<u64>((chunk.len() / 8).clamp(64, 524_288));
+    let mut overflow = Vec::new();
+    let mut last_key = u64::MAX;
+    for &cell in chunk {
+        if let Some(key) = try_pack_cell(cell) {
+            if key != last_key {
+                last_key = key;
+                set.insert(key);
+            }
+        } else {
+            overflow.push(cell);
+        }
+    }
+    (set, overflow)
+}
+
+/// Deduplicate and lexicographically sort `(x, y, z)` cells via quantile-sharded
+/// parallel packed-`u64` partitioning (eliminating single-threaded HashSet merges
+/// and single-threaded full-map sorting on multi-million-point clouds).
+fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
+    if cells.len() < DEDUP_HASH_THRESHOLD {
+        cells.sort_unstable();
+        cells.dedup();
+        return cells;
+    }
+    if cells.windows(2).all(|w| w[0] < w[1]) {
+        return cells;
+    }
+    let threads = if cells.len() >= DEDUP_PARALLEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, DEDUP_MAX_THREADS)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        let (merged_set, mut overflow) = dedup_chunk(&cells);
+        drop(cells);
+        let mut keys: Vec<u64> = merged_set.into_iter().collect();
+        keys.sort_unstable();
+        let out: Vec<SurfaceCell> = keys.into_iter().map(unpack_cell).collect();
+        if overflow.is_empty() {
+            return out;
+        }
+        overflow.sort_unstable();
+        overflow.dedup();
+        return merge_sorted_dedup(&out, &overflow);
+    }
+
+    // Sample up to 2048 packed keys to pick `threads - 1` strictly-ordered quantile pivots
+    // so every shard owns a disjoint, balanced range of packed `(x, y, z)` keys.
+    let sample_n = 2048usize.min(cells.len());
+    let sample_step = (cells.len() / sample_n).max(1);
+    let mut samples: Vec<u64> = Vec::with_capacity(sample_n);
+    let mut idx = 0usize;
+    while idx < cells.len() && samples.len() < sample_n {
+        if let Some(k) = try_pack_cell(cells[idx]) {
+            samples.push(k);
+        }
+        idx += sample_step;
+    }
+    samples.sort_unstable();
+    let mut pivots: Vec<u64> = Vec::with_capacity(threads - 1);
+    if !samples.is_empty() {
+        for p in 1..threads {
+            let k = samples[p * samples.len() / threads];
+            if pivots.last() != Some(&k) {
+                pivots.push(k);
+            }
+        }
+    }
+    let shards = pivots.len() + 1;
+    let pivots_ref = pivots.as_slice();
+    let chunk_size = cells.len().div_ceil(threads);
+
+    // Phase 1: parallel per-chunk hash dedup (collapses 10x-40x point duplication in L2 cache),
+    // then scatter only the unique keys into disjoint quantile shards.
+    let scattered: Vec<(Vec<Vec<u64>>, Vec<SurfaceCell>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in cells.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let (set, overflow) = dedup_chunk(chunk);
+                let mut buckets: Vec<Vec<u64>> = (0..shards)
+                    .map(|_| Vec::with_capacity((set.len() / shards).max(16)))
+                    .collect();
+                for key in set {
+                    let sid = match pivots_ref.binary_search(&key) {
+                        Ok(pos) => pos + 1,
+                        Err(pos) => pos,
+                    };
+                    buckets[sid].push(key);
+                }
+                (buckets, overflow)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("cell scatter worker panicked"))
+            .collect()
+    });
+    drop(cells);
+
+    let mut per_shard: Vec<Vec<Vec<u64>>> = (0..shards)
+        .map(|_| Vec::with_capacity(scattered.len()))
+        .collect();
+    let mut overflow = Vec::new();
+    for (mut buckets, mut ov) in scattered {
+        overflow.append(&mut ov);
+        for sid in (0..shards).rev() {
+            let v = buckets.pop().unwrap();
+            if !v.is_empty() {
+                per_shard[sid].push(v);
+            }
+        }
+    }
+
+    // Phase 2: parallel L2-hot sort + dedup + unpack per disjoint shard.
+    let sorted_shards: Vec<Vec<SurfaceCell>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(shards);
+        for inputs in per_shard {
+            handles.push(scope.spawn(move || {
+                let raw_n: usize = inputs.iter().map(Vec::len).sum();
+                if raw_n == 0 {
+                    return Vec::new();
+                }
+                let mut keys = Vec::with_capacity(raw_n);
+                for v in inputs {
+                    keys.extend_from_slice(&v);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                keys.into_iter().map(unpack_cell).collect()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("cell sort worker panicked"))
+            .collect()
+    });
+
+    let total_out: usize = sorted_shards.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total_out);
+    for shard in sorted_shards {
+        out.extend_from_slice(&shard);
+    }
+    if overflow.is_empty() {
+        return out;
+    }
+    overflow.sort_unstable();
+    overflow.dedup();
+    merge_sorted_dedup(&out, &overflow)
+}
 
 pub(crate) struct WallPatchBase {
     pub(crate) columns: Arc<ColumnGrid<(i32, u32)>>,
@@ -82,15 +264,13 @@ impl PlannerState {
     }
 
     pub fn new(
-        mut occupied: Vec<SurfaceCell>,
-        mut known_free: Vec<SurfaceCell>,
+        occupied: Vec<SurfaceCell>,
+        known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Self {
-        occupied.sort_unstable();
-        occupied.dedup();
-        known_free.sort_unstable();
-        known_free.dedup();
+        let occupied = sort_dedup_cells(occupied);
+        let known_free = sort_dedup_cells(known_free);
         Self::from_sorted_evidence(occupied, known_free, surface_config, graph_config, None, None)
     }
 
@@ -229,14 +409,12 @@ impl PlannerState {
 
     pub fn set_geometry(
         &mut self,
-        mut occupied: Vec<SurfaceCell>,
-        mut known_free: Vec<SurfaceCell>,
+        occupied: Vec<SurfaceCell>,
+        known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
     ) {
-        occupied.sort_unstable();
-        occupied.dedup();
-        known_free.sort_unstable();
-        known_free.dedup();
+        let occupied = sort_dedup_cells(occupied);
+        let known_free = sort_dedup_cells(known_free);
         self.occupied = occupied;
         self.known_free = known_free;
         self.surface_config = surface_config;
@@ -256,23 +434,31 @@ impl PlannerState {
         if self.surface_source {
             return Err("source updates require an occupied/free artifact");
         }
-        let prev_surface = self.query_surface.take();
-        self.geometry_index.take();
-        if let Some(qs) = prev_surface {
-            let (columns, wall) = qs.into_wall_base();
-            let has_any_wall = wall.iter().any(|&w| w > 0.0 && w.is_finite());
-            self.wall_patch_base = Some(WallPatchBase {
+        // Take `geometry_index` first to drop its `Arc<ColumnGrid>` clone so `prev_surface`
+        // holds unique ownership (`Arc::strong_count == 1`) for zero-copy in-place patching.
+        let mut prev_occ = self
+            .geometry_index
+            .take()
+            .map(route_check::Index::into_occupied);
+        let mut prev_surface = self.query_surface.take();
+
+        let precomputed_aabbs = prev_surface.as_ref().map(|qs| qs.edge_aabbs());
+        let incremental_graph = self.incremental_graph.get_or_insert_with(|| {
+            IncrementalGraph::from_graph_for_state(&self.artifact.graph, precomputed_aabbs)
+        });
+
+        let wall_source = if let Some(ref qs) = prev_surface {
+            let (columns, wall, has_any_wall) = qs.wall_base_parts();
+            Some(WallSeedSource::LiveSurface {
                 columns,
                 wall,
-                overlay: fast_map_with_capacity(0),
                 has_any_wall,
-                dirty: Vec::new(),
-            });
-        }
-        let incremental_graph = self.incremental_graph.get_or_insert_with(|| {
-            IncrementalGraph::from_graph_for_state(&self.artifact.graph)
-        });
-        let report = update_region_sorted(
+            })
+        } else {
+            self.wall_patch_base.as_mut().map(WallSeedSource::PatchBase)
+        };
+
+        let (report, patch_info) = update_region_sorted(
             &mut self.artifact,
             &mut self.occupied,
             &mut self.known_free,
@@ -282,11 +468,96 @@ impl PlannerState {
             self.surface_config,
             self.graph_config,
             incremental_graph,
-            self.wall_patch_base.as_mut(),
+            wall_source,
         );
+
         if report.graph_rebuilt_globally {
             self.wall_patch_base = None;
+            return Ok(report);
         }
+
+        // Fast no-op or in-place cache maintenance: keeps `query_surface` and `geometry_index`
+        // hot across consecutive region updates without full-map rebuilds.
+        if let Some(mut qs) = prev_surface.take() {
+            let nothing_changed = patch_info.occ_dirty.is_none()
+                && patch_info.surface_dirty.is_none()
+                && patch_info.slot_ops.is_none();
+            let surface_ok = if nothing_changed {
+                true
+            } else if patch_info.repair_region.is_none() {
+                // Only `known_free` or interior `occupied` changed without affecting surfaces or graph.
+                true
+            } else if let (Some(ref wall_upd), Some(ref slot_ops)) =
+                (&patch_info.wall_update, &patch_info.slot_ops)
+            {
+                qs.apply_incremental_patch(
+                    &self.artifact.surface,
+                    &self.artifact.graph,
+                    patch_info.surface_dirty,
+                    wall_upd,
+                    slot_ops,
+                )
+            } else {
+                false
+            };
+
+            if surface_ok {
+                let surface_arc = Arc::clone(qs.columns_arc());
+                let _ = self.query_surface.set(qs);
+                self.wall_patch_base = None;
+                if let Some(mut occ_grid) = prev_occ.take() {
+                    let occ_ok = match patch_info.occ_dirty {
+                        Some(dirty) => occ_grid.patch_xy_range_from_sorted(
+                            &self.occupied,
+                            dirty.min_x,
+                            dirty.max_x,
+                            dirty.min_y,
+                            dirty.max_y,
+                        ),
+                        None => true,
+                    };
+                    if occ_ok {
+                        let _ = self
+                            .geometry_index
+                            .set(route_check::Index::from_grids(occ_grid, surface_arc));
+                    }
+                }
+            } else {
+                // Fallback: preserve `WallPatchBase` for lazy rebuild on next query.
+                let (_, _, has_any_wall) = qs.wall_base_parts();
+                let (columns, mut wall) = qs.into_wall_base();
+                let mut overlay = fast_map_with_capacity(0);
+                let mut has_wall = has_any_wall;
+                let mut dirty = Vec::new();
+                if let Some(wall_upd) = patch_info.wall_update {
+                    for (&cell, &w) in wall_upd.local_cells.iter().zip(wall_upd.local_wall.iter()) {
+                        if w > 0.0 && w.is_finite() {
+                            has_wall = true;
+                        }
+                        if let Some(pi) = columns.find_index(cell) {
+                            wall[pi] = w;
+                        } else {
+                            overlay.insert(cell, w);
+                        }
+                    }
+                    if !wall_upd.own_resolved_in_window {
+                        if let Some(rr) = patch_info.repair_region {
+                            dirty.push(rr);
+                        }
+                    }
+                } else if let Some(rr) = patch_info.repair_region {
+                    dirty.push(rr);
+                }
+                self.wall_patch_base = Some(WallPatchBase {
+                    columns,
+                    wall,
+                    overlay,
+                    has_any_wall: has_wall,
+                    dirty,
+                });
+            }
+        }
+
         Ok(report)
     }
 
@@ -930,6 +1201,14 @@ fn splice_region(
 /// the configured closing/clearance halo. The stable graph owns node and edge
 /// identity across the update.
 #[allow(clippy::too_many_arguments)]
+struct RegionPatchInfo {
+    occ_dirty: Option<RegionBounds>,
+    surface_dirty: Option<RegionBounds>,
+    repair_region: Option<RegionBounds>,
+    wall_update: Option<LocalWallUpdate>,
+    slot_ops: Option<SurfaceGraphSlotOps>,
+}
+
 pub fn update_region(
     artifact: &mut PlannerArtifact,
     occupied: &mut Vec<SurfaceCell>,
@@ -957,6 +1236,7 @@ pub fn update_region(
         incremental_graph,
         None,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,8 +1250,8 @@ fn update_region_sorted(
     surface_config: SurfaceConfig,
     graph_config: GraphConfig,
     incremental_graph: &mut IncrementalGraph,
-    wall_base: Option<&mut WallPatchBase>,
-) -> RegionUpdateReport {
+    wall_source: Option<WallSeedSource<'_>>,
+) -> (RegionUpdateReport, RegionPatchInfo) {
     debug_assert!(replacement_occupied
         .iter()
         .all(|cell| region.contains(*cell)));
@@ -983,23 +1263,32 @@ fn update_region_sorted(
     let free_dirty = splice_region(known_free, region, replacement_known_free);
 
     let Some(src_dirty) = union_bounds(occ_dirty, free_dirty) else {
-        return RegionUpdateReport {
-            expanded_region: region,
-            replaced_occupied: replacement_occupied.len(),
-            replaced_known_free: replacement_known_free.len(),
-            surface_cells_rebuilt: 0,
-            affected_nodes: 0,
-            affected_edges: 0,
-            preserved_nodes: artifact.graph.nodes.len(),
-            preserved_edges: artifact.graph.edges.len(),
-            reused_nodes: artifact.graph.nodes.len(),
-            new_nodes: 0,
-            removed_nodes: 0,
-            reused_edges: artifact.graph.edges.len(),
-            rebuilt_edges: 0,
-            route_replan_required: false,
-            graph_rebuilt_globally: false,
-        };
+        return (
+            RegionUpdateReport {
+                expanded_region: region,
+                replaced_occupied: replacement_occupied.len(),
+                replaced_known_free: replacement_known_free.len(),
+                surface_cells_rebuilt: 0,
+                affected_nodes: 0,
+                affected_edges: 0,
+                preserved_nodes: artifact.graph.nodes.len(),
+                preserved_edges: artifact.graph.edges.len(),
+                reused_nodes: artifact.graph.nodes.len(),
+                new_nodes: 0,
+                removed_nodes: 0,
+                reused_edges: artifact.graph.edges.len(),
+                rebuilt_edges: 0,
+                route_replan_required: false,
+                graph_rebuilt_globally: false,
+            },
+            RegionPatchInfo {
+                occ_dirty,
+                surface_dirty: None,
+                repair_region: None,
+                wall_update: None,
+                slot_ops: None,
+            },
+        );
     };
 
     let closing = if surface_config.closing_radius_cells > 0.0 {
@@ -1051,30 +1340,38 @@ fn update_region_sorted(
     let obs_dirty = splice_region(&mut artifact.surface.observed, expanded, &local_observed);
     let inf_dirty = splice_region(&mut artifact.surface.inferred, expanded, &local_inferred);
 
+    let surface_dirty = union_bounds(obs_dirty, inf_dirty);
+
     // Tighten graph repair to the exact cells whose surface or wall-adjacent
     // occupied evidence changed, avoiding rebuilding unchanged outer halo bands.
-    let graph_dirty = union_bounds(
-        union_bounds(obs_dirty, inf_dirty),
-        occ_dirty.map(|b| b.expand(1, 0)),
-    );
+    let graph_dirty = union_bounds(surface_dirty, occ_dirty.map(|b| b.expand(1, 0)));
     let Some(repair_region) = graph_dirty else {
-        return RegionUpdateReport {
-            expanded_region: expanded,
-            replaced_occupied: replacement_occupied.len(),
-            replaced_known_free: replacement_known_free.len(),
-            surface_cells_rebuilt: local_surface_cells,
-            affected_nodes: 0,
-            affected_edges: 0,
-            preserved_nodes: artifact.graph.nodes.len(),
-            preserved_edges: artifact.graph.edges.len(),
-            reused_nodes: artifact.graph.nodes.len(),
-            new_nodes: 0,
-            removed_nodes: 0,
-            reused_edges: artifact.graph.edges.len(),
-            rebuilt_edges: 0,
-            route_replan_required: false,
-            graph_rebuilt_globally: false,
-        };
+        return (
+            RegionUpdateReport {
+                expanded_region: expanded,
+                replaced_occupied: replacement_occupied.len(),
+                replaced_known_free: replacement_known_free.len(),
+                surface_cells_rebuilt: local_surface_cells,
+                affected_nodes: 0,
+                affected_edges: 0,
+                preserved_nodes: artifact.graph.nodes.len(),
+                preserved_edges: artifact.graph.edges.len(),
+                reused_nodes: artifact.graph.nodes.len(),
+                new_nodes: 0,
+                removed_nodes: 0,
+                reused_edges: artifact.graph.edges.len(),
+                rebuilt_edges: 0,
+                route_replan_required: false,
+                graph_rebuilt_globally: false,
+            },
+            RegionPatchInfo {
+                occ_dirty,
+                surface_dirty,
+                repair_region: None,
+                wall_update: None,
+                slot_ops: None,
+            },
+        );
     };
 
     let (affected_nodes, affected_edges) = incremental_graph.count_affected(repair_region);
@@ -1082,30 +1379,40 @@ fn update_region_sorted(
     let preserved_edges = artifact.graph.edges.len().saturating_sub(affected_edges);
 
     let old_node_count = artifact.graph.nodes.len();
-    let (graph_report, patch_delta) = incremental_graph.update_local_surface(
+    let (graph_report, patch_delta, wall_update) = incremental_graph.update_local_surface(
         &artifact.surface,
         repair_region,
         graph_config,
         occupied,
         surface_config.clearance_cells,
-        wall_base,
+        wall_source,
     );
-    incremental_graph.apply_patch_to_surface_graph(&mut artifact.graph, &patch_delta);
-    RegionUpdateReport {
-        expanded_region: repair_region,
-        replaced_occupied: replacement_occupied.len(),
-        replaced_known_free: replacement_known_free.len(),
-        surface_cells_rebuilt: local_surface_cells,
-        affected_nodes,
-        affected_edges,
-        preserved_nodes,
-        preserved_edges,
-        reused_nodes: old_node_count.saturating_sub(graph_report.removed_nodes),
-        new_nodes: graph_report.added_nodes,
-        removed_nodes: graph_report.removed_nodes,
-        reused_edges: graph_report.reused_edges,
-        rebuilt_edges: graph_report.rebuilt_edges,
-        route_replan_required: affected_nodes > 0 || affected_edges > 0,
-        graph_rebuilt_globally: graph_report.global_fallback,
-    }
+    let slot_ops =
+        incremental_graph.apply_patch_to_surface_graph(&mut artifact.graph, &patch_delta);
+    (
+        RegionUpdateReport {
+            expanded_region: repair_region,
+            replaced_occupied: replacement_occupied.len(),
+            replaced_known_free: replacement_known_free.len(),
+            surface_cells_rebuilt: local_surface_cells,
+            affected_nodes,
+            affected_edges,
+            preserved_nodes,
+            preserved_edges,
+            reused_nodes: old_node_count.saturating_sub(graph_report.removed_nodes),
+            new_nodes: graph_report.added_nodes,
+            removed_nodes: graph_report.removed_nodes,
+            reused_edges: graph_report.reused_edges,
+            rebuilt_edges: graph_report.rebuilt_edges,
+            route_replan_required: affected_nodes > 0 || affected_edges > 0,
+            graph_rebuilt_globally: graph_report.global_fallback,
+        },
+        RegionPatchInfo {
+            occ_dirty,
+            surface_dirty,
+            repair_region: Some(repair_region),
+            wall_update,
+            slot_ops: Some(slot_ops),
+        },
+    )
 }

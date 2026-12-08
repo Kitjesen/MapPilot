@@ -115,13 +115,11 @@ fn hash_packed_u64(k: u64) -> u64 {
     h ^ (h >> 32)
 }
 
-/// Reusable zero-allocation open-addressing voxel set using compact `u64` packed keys
-/// (8 bytes/slot) with generation stamps (`O(1)` clear) and `[i64; 3]` overflow fallback.
+/// Reusable zero-allocation open-addressing voxel set using compact 8-byte `u64` keys
+/// (`0` = empty, bit 63 always set on valid keys) so a 64k-slot table fits in 512 KB L2 cache.
 #[derive(Clone, Debug)]
 struct FlatVoxelSet {
-    packed_keys: Vec<u64>,
-    stamps: Vec<u32>,
-    generation: u32,
+    slots: Vec<u64>,
     mask: usize,
     shift: u32,
     overflow_keys: Vec<[i64; 3]>,
@@ -130,9 +128,7 @@ struct FlatVoxelSet {
 impl FlatVoxelSet {
     fn new() -> Self {
         Self {
-            packed_keys: Vec::new(),
-            stamps: Vec::new(),
-            generation: 1,
+            slots: Vec::new(),
             mask: 0,
             shift: 63,
             overflow_keys: Vec::new(),
@@ -142,39 +138,35 @@ impl FlatVoxelSet {
     fn prepare(&mut self, max_entries: usize) {
         self.overflow_keys.clear();
         let needed = (max_entries.saturating_mul(2)).max(64).next_power_of_two();
-        if self.packed_keys.len() < needed {
-            self.packed_keys.resize(needed, 0);
-            self.stamps.clear();
-            self.stamps.resize(needed, 0);
-            self.generation = 1;
-            self.mask = needed - 1;
-            self.shift = 64 - needed.trailing_zeros();
+        if self.slots.len() < needed {
+            self.slots.clear();
+            self.slots.resize(needed, 0);
         } else {
-            self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                self.stamps.fill(0);
-                self.generation = 1;
+            self.slots[..needed].fill(0);
+        }
+        self.mask = needed - 1;
+    }
+
+    #[inline]
+    fn insert_packed(&mut self, pk: u64) -> bool {
+        let mut slot = (hash_packed_u64(pk) as usize) & self.mask;
+        loop {
+            let cur = self.slots[slot];
+            if cur == 0 {
+                self.slots[slot] = pk;
+                return true;
             }
+            if cur == pk {
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
         }
     }
 
     #[inline(always)]
     fn insert(&mut self, key: [i64; 3]) -> bool {
         if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
-            let mut slot = ((pk.wrapping_mul(0x517cc1b727220a95)) >> self.shift) as usize;
-            let gen = self.generation;
-            let mask = self.mask;
-            loop {
-                if self.stamps[slot] != gen {
-                    self.stamps[slot] = gen;
-                    self.packed_keys[slot] = pk;
-                    return true;
-                }
-                if self.packed_keys[slot] == pk {
-                    return false;
-                }
-                slot = (slot + 1) & mask;
-            }
+            return self.insert_packed(pk);
         }
         if self.overflow_keys.contains(&key) {
             false
@@ -183,6 +175,21 @@ impl FlatVoxelSet {
             true
         }
     }
+}
+
+/// Order-preserving IEEE-754 `f32` -> `u32` key matching `curvature_cmp` (normalizing `-0.0` to `+0.0`).
+#[inline(always)]
+fn f32_sortable_u32(v: f32) -> u32 {
+    let nv = if v == 0.0 { 0.0_f32 } else { v };
+    let bits = nv.to_bits();
+    let mask = ((bits as i32) >> 31) as u32;
+    bits ^ (mask | 0x8000_0000)
+}
+
+#[inline(always)]
+fn fast_floor_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i - i64::from(x < (i as f64))
 }
 
 pub struct ScaleAwareVoxelizer {
@@ -198,7 +205,10 @@ pub struct ScaleAwareVoxelizer {
     probe_ranges: Vec<f64>,
     mapping_pairs: Vec<(f32, u32)>,
     mapping_scratch: Vec<u32>,
+    sort_keys: Vec<(u64, u64)>,
     estimation_scratch: Vec<u32>,
+    map_idx_scratch: Vec<u32>,
+    est_idx_scratch: Vec<u32>,
 }
 
 impl ScaleAwareVoxelizer {
@@ -225,7 +235,10 @@ impl ScaleAwareVoxelizer {
             probe_ranges: Vec::new(),
             mapping_pairs: Vec::new(),
             mapping_scratch: Vec::new(),
+            sort_keys: Vec::new(),
             estimation_scratch: Vec::new(),
+            map_idx_scratch: Vec::new(),
+            est_idx_scratch: Vec::new(),
         })
     }
 
@@ -343,12 +356,12 @@ impl ScaleAwareVoxelizer {
         };
 
         // 1. Fused finite/blind filter + probe voxelization at current `leaf_size`.
-        let probe_leaf = self.leaf_size;
         self.finite_indices.clear();
         self.finite_indices.reserve(point_count);
+        let inv_probe_leaf = 1.0 / self.leaf_size;
         self.voxel_set.prepare(point_count);
         self.probe_ranges.clear();
-        self.probe_ranges.reserve(point_count);
+        self.probe_ranges.reserve(point_count / 2);
         for i in 0..point_count {
             let base = i * stride_floats + xyz_offset;
             let x = buf[base] as f64;
@@ -358,9 +371,9 @@ impl ScaleAwareVoxelizer {
             if r2.is_finite() && r2 >= blind_sq {
                 self.finite_indices.push(i as u32);
                 let key = [
-                    (x / probe_leaf).floor() as i64,
-                    (y / probe_leaf).floor() as i64,
-                    (z / probe_leaf).floor() as i64,
+                    fast_floor_i64(x * inv_probe_leaf),
+                    fast_floor_i64(y * inv_probe_leaf),
+                    fast_floor_i64(z * inv_probe_leaf),
                 ];
                 if self.voxel_set.insert(key) {
                     self.probe_ranges.push(r2);
@@ -382,45 +395,46 @@ impl ScaleAwareVoxelizer {
         let (scale_indicator, setpoint, tracking_error) =
             self.step_controller(probe_count, median_range, scan_end_time);
 
-        // 2. Dense mapping selection (`leaf_size * 0.5`), sorted by (curvature, original_idx)
-        //    in L1-hot 8-byte pairs with zero heap scratch (identical to stable curvature sort).
-        let map_leaf = self.leaf_size * 0.5;
+        // 2. Dense mapping selection (`leaf_size * 0.5`), sorted by curvature via packed u64 keys.
+        //    Also precomputes the coarse (`leaf_size`) packed voxel key `key >> 1` so Pass 3
+        //    never randomly re-reads the strided input buffer in curvature-sorted order.
+        let inv_est_leaf = 1.0 / self.leaf_size;
+        let inv_map_leaf = 2.0 * inv_est_leaf;
         self.voxel_set.prepare(self.finite_indices.len());
-        self.mapping_pairs.clear();
+        self.sort_keys.clear();
         for &idx in &self.finite_indices {
-            let row = (idx as usize) * stride_floats;
-            let base = row + xyz_offset;
-            let key = [
-                ((buf[base] as f64) / map_leaf).floor() as i64,
-                ((buf[base + 1] as f64) / map_leaf).floor() as i64,
-                ((buf[base + 2] as f64) / map_leaf).floor() as i64,
-            ];
-            if self.voxel_set.insert(key) {
-                let raw_c = buf[row + curvature_offset];
-                let norm_c = if raw_c == 0.0 { 0.0_f32 } else { raw_c };
-                self.mapping_pairs.push((norm_c, idx));
+            let pt_base = (idx as usize) * stride_floats;
+            let base = pt_base + xyz_offset;
+            let kx = fast_floor_i64((buf[base] as f64) * inv_map_leaf);
+            let ky = fast_floor_i64((buf[base + 1] as f64) * inv_map_leaf);
+            let kz = fast_floor_i64((buf[base + 2] as f64) * inv_map_leaf);
+            if self.voxel_set.insert([kx, ky, kz]) {
+                let curv_key = f32_sortable_u32(buf[pt_base + curvature_offset]) as u64;
+                let est_pk = pack_fast_voxel_key(kx >> 1, ky >> 1, kz >> 1).unwrap_or(0);
+                self.sort_keys.push(((curv_key << 32) | (idx as u64), est_pk));
             }
         }
-        self.mapping_pairs
-            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.sort_keys.sort_unstable_by_key(|&(k, _)| k);
         self.mapping_scratch.clear();
-        self.mapping_scratch.reserve(self.mapping_pairs.len());
-        for &(_, idx) in &self.mapping_pairs {
-            self.mapping_scratch.push(idx);
-        }
+        self.mapping_scratch.reserve(self.sort_keys.len());
 
-        // 3. Coarse estimation selection (`leaf_size`) from `mapping_scratch` (already sorted!).
-        let est_leaf = self.leaf_size;
-        self.voxel_set.prepare(self.mapping_scratch.len());
+        // 3. Coarse estimation selection (`leaf_size`) directly from curvature-sorted `sort_keys`.
+        self.voxel_set.prepare(self.sort_keys.len());
         self.estimation_scratch.clear();
-        for &idx in &self.mapping_scratch {
-            let base = (idx as usize) * stride_floats + xyz_offset;
-            let key = [
-                ((buf[base] as f64) / est_leaf).floor() as i64,
-                ((buf[base + 1] as f64) / est_leaf).floor() as i64,
-                ((buf[base + 2] as f64) / est_leaf).floor() as i64,
-            ];
-            if self.voxel_set.insert(key) {
+        for &(packed, est_pk) in &self.sort_keys {
+            let idx = packed as u32;
+            self.mapping_scratch.push(idx);
+            let inserted = if est_pk != 0 {
+                self.voxel_set.insert_packed(est_pk)
+            } else {
+                let base = (idx as usize) * stride_floats + xyz_offset;
+                self.voxel_set.insert([
+                    fast_floor_i64((buf[base] as f64) * inv_est_leaf),
+                    fast_floor_i64((buf[base + 1] as f64) * inv_est_leaf),
+                    fast_floor_i64((buf[base + 2] as f64) * inv_est_leaf),
+                ])
+            };
+            if inserted {
                 self.estimation_scratch.push(idx);
             }
         }
@@ -476,7 +490,11 @@ impl ScaleAwareVoxelizer {
         let float_slice = unsafe {
             std::slice::from_raw_parts(points.as_ptr() as *const f32, points.len() * 8)
         };
-        let stats = self.process_strided_core(
+        let mut map_idx = std::mem::take(&mut self.map_idx_scratch);
+        let mut est_idx = std::mem::take(&mut self.est_idx_scratch);
+        map_idx.resize(points.len(), 0);
+        est_idx.resize(points.len(), 0);
+        let result = self.process_strided_indices(
             float_slice,
             points.len(),
             8,
@@ -484,19 +502,24 @@ impl ScaleAwareVoxelizer {
             7,
             scan_end_time,
             blind_distance,
-        )?;
+            &mut map_idx,
+            &mut est_idx,
+        );
+        self.map_idx_scratch = map_idx;
+        self.est_idx_scratch = est_idx;
+        let stats = result?;
         if mapping_out.len() < stats.mapping_count || estimation_out.len() < stats.estimation_count {
             return Err("output point capacity too small");
         }
         for (dst, &idx) in mapping_out[..stats.mapping_count]
             .iter_mut()
-            .zip(&self.mapping_scratch)
+            .zip(&self.map_idx_scratch[..stats.mapping_count])
         {
             *dst = points[idx as usize];
         }
         for (dst, &idx) in estimation_out[..stats.estimation_count]
             .iter_mut()
-            .zip(&self.estimation_scratch)
+            .zip(&self.est_idx_scratch[..stats.estimation_count])
         {
             *dst = points[idx as usize];
         }
@@ -562,9 +585,7 @@ struct VoxelCentroidAccum {
 #[derive(Default)]
 struct CentroidFilterScratch {
     packed_keys: Vec<u64>,
-    stamps: Vec<u32>,
     indices: Vec<u32>,
-    generation: u32,
     mask: usize,
     overflow: Vec<([i64; 3], u32)>,
     accums: Vec<VoxelCentroidAccum>,
@@ -576,19 +597,13 @@ impl CentroidFilterScratch {
         self.accums.clear();
         let needed = (point_count.saturating_mul(2)).max(64).next_power_of_two();
         if self.packed_keys.len() < needed {
+            self.packed_keys.clear();
             self.packed_keys.resize(needed, 0);
             self.indices.resize(needed, 0);
-            self.stamps.clear();
-            self.stamps.resize(needed, 0);
-            self.generation = 1;
-            self.mask = needed - 1;
         } else {
-            self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                self.stamps.fill(0);
-                self.generation = 1;
-            }
+            self.packed_keys[..needed].fill(0);
         }
+        self.mask = needed - 1;
     }
 }
 
@@ -671,11 +686,9 @@ pub fn voxel_centroid_filter_strided(
     CENTROID_FILTER_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         scratch.prepare(point_count);
-        let gen = scratch.generation;
         let mask = scratch.mask;
         let CentroidFilterScratch {
             ref mut packed_keys,
-            ref mut stamps,
             ref mut indices,
             ref mut overflow,
             ref mut accums,
@@ -693,62 +706,88 @@ pub fn voxel_centroid_filter_strided(
             }
 
             let key = [
-                (x * inv_leaf).floor() as i64,
-                (y * inv_leaf).floor() as i64,
-                (z * inv_leaf).floor() as i64,
+                fast_floor_i64(x * inv_leaf),
+                fast_floor_i64(y * inv_leaf),
+                fast_floor_i64(z * inv_leaf),
             ];
-            let acc_idx = if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
+            let make_first = || VoxelCentroidAccum {
+                x,
+                y,
+                z,
+                intensity: buf[base + intensity_offset] as f64,
+                nx: buf[base + normal_offset] as f64,
+                ny: buf[base + normal_offset + 1] as f64,
+                nz: buf[base + normal_offset + 2] as f64,
+                curvature: buf[base + curvature_offset] as f64,
+                count: 1,
+            };
+            let existing = if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
                 let mut slot = (hash_packed_u64(pk) as usize) & mask;
                 loop {
-                    if stamps[slot] != gen {
+                    let cur = packed_keys[slot];
+                    if cur == 0 {
                         let new_idx = accums.len() as u32;
-                        stamps[slot] = gen;
                         packed_keys[slot] = pk;
                         indices[slot] = new_idx;
-                        accums.push(VoxelCentroidAccum::default());
-                        break new_idx as usize;
+                        accums.push(make_first());
+                        break None;
                     }
-                    if packed_keys[slot] == pk {
-                        break indices[slot] as usize;
+                    if cur == pk {
+                        break Some(indices[slot] as usize);
                     }
                     slot = (slot + 1) & mask;
                 }
             } else if let Some(&(_, idx)) = overflow.iter().find(|&&(k, _)| k == key) {
-                idx as usize
+                Some(idx as usize)
             } else {
                 let new_idx = accums.len() as u32;
                 overflow.push((key, new_idx));
-                accums.push(VoxelCentroidAccum::default());
-                new_idx as usize
+                accums.push(make_first());
+                None
             };
 
-            let acc = &mut accums[acc_idx];
-            acc.x += x;
-            acc.y += y;
-            acc.z += z;
-            acc.intensity += buf[base + intensity_offset] as f64;
-            acc.nx += buf[base + normal_offset] as f64;
-            acc.ny += buf[base + normal_offset + 1] as f64;
-            acc.nz += buf[base + normal_offset + 2] as f64;
-            acc.curvature += buf[base + curvature_offset] as f64;
-            acc.count += 1;
+            if let Some(acc_idx) = existing {
+                let acc = &mut accums[acc_idx];
+                acc.x += x;
+                acc.y += y;
+                acc.z += z;
+                acc.intensity += buf[base + intensity_offset] as f64;
+                acc.nx += buf[base + normal_offset] as f64;
+                acc.ny += buf[base + normal_offset + 1] as f64;
+                acc.nz += buf[base + normal_offset + 2] as f64;
+                acc.curvature += buf[base + curvature_offset] as f64;
+                acc.count += 1;
+            }
         }
 
         if out.len() < accums.len() {
             return Err("output capacity too small for downsampled voxels");
         }
         for (dst, acc) in out[..accums.len()].iter_mut().zip(accums.iter()) {
-            let inv_n = 1.0 / (acc.count as f64);
-            *dst = LtSlamPoint {
-                x: (acc.x * inv_n) as f32,
-                y: (acc.y * inv_n) as f32,
-                z: (acc.z * inv_n) as f32,
-                intensity: (acc.intensity * inv_n) as f32,
-                normal_x: (acc.nx * inv_n) as f32,
-                normal_y: (acc.ny * inv_n) as f32,
-                normal_z: (acc.nz * inv_n) as f32,
-                curvature: (acc.curvature * inv_n) as f32,
-            };
+            if acc.count == 1 {
+                *dst = LtSlamPoint {
+                    x: acc.x as f32,
+                    y: acc.y as f32,
+                    z: acc.z as f32,
+                    intensity: acc.intensity as f32,
+                    normal_x: acc.nx as f32,
+                    normal_y: acc.ny as f32,
+                    normal_z: acc.nz as f32,
+                    curvature: acc.curvature as f32,
+                };
+            } else {
+                let inv_n = 1.0 / (acc.count as f64);
+                *dst = LtSlamPoint {
+                    x: (acc.x * inv_n) as f32,
+                    y: (acc.y * inv_n) as f32,
+                    z: (acc.z * inv_n) as f32,
+                    intensity: (acc.intensity * inv_n) as f32,
+                    normal_x: (acc.nx * inv_n) as f32,
+                    normal_y: (acc.ny * inv_n) as f32,
+                    normal_z: (acc.nz * inv_n) as f32,
+                    curvature: (acc.curvature * inv_n) as f32,
+                };
+            }
         }
         Ok(accums.len())
     })

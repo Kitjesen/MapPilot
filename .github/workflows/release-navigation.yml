@@ -63,6 +63,25 @@ jobs:
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo and ccache artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/cargo-target
+            ~/.ccache
+          key: native-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            native-release-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache Orbbec SDK by pinned fetch script
+        uses: actions/cache@v4
+        with:
+          path: build/deps/orbbec-sdk
+          key: orbbec-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build/fetch_orbbec_sdk.sh') }}
+
       - name: Determine release metadata
         id: version
         env:
@@ -117,6 +136,7 @@ jobs:
             libgtest-dev \
             lld \
             ninja-build \
+            pigz \
             pkg-config \
             protobuf-compiler \
             python3 \
@@ -128,7 +148,7 @@ jobs:
         if: env.LINGTU_DRIVER_BACKEND == 'doso'
         run: |
           sdk_prefix="${RUNNER_TEMP}/doso-sdk"
-          cmake -S build/deps/doso-sdk -B build/deps/doso-sdk-build \
+          cmake -G Ninja -S build/deps/doso-sdk -B build/deps/doso-sdk-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF
           cmake --build build/deps/doso-sdk-build --parallel "${LINGTU_BUILD_JOBS}"
