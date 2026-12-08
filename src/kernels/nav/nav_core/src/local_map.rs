@@ -6935,8 +6935,9 @@ mod tests {
             map.inflated_count,
             map.known_free_count,
         );
-        assert_eq!(map.occupied_count, 17745);
-        assert_eq!(map.inflated_count, 463600);
+        // Matches the `> L_HIT` 1-hit smear pruning threshold merged from autonomy-p1.
+        assert_eq!(map.occupied_count, 17744);
+        assert_eq!(map.inflated_count, 463598);
     }
 
     // Descending 30 deg stairs must not be walled off by overlay_negative_obstacles_live,
