@@ -1,0 +1,12 @@
+[package]
+name = "lingtu_map_occ"
+version = "0.1.0"
+edition = "2021"
+description = "LingTu rolling occupancy, surface index, block grid, voxel, stairs, no-go, and map editing kernels"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+lingtu_map_io = { path = "../map_io" }

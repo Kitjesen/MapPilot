@@ -1,20 +1,14 @@
 //! LingTu zero-dependency Rust spatial, voxel, occupancy, no-go, stair, PCD,
 //! 2D grid, exploration projection, and point-cloud edit kernel (`lingtu_map_core_rs`).
+//!
+//! Composed from `lingtu_map_io`, `lingtu_map_dufo`, and `lingtu_map_occ`.
 
-pub mod block_grid;
-pub mod common;
-pub mod dufo;
-pub mod edit;
-pub mod exploration_projection;
-pub mod grids;
-pub mod no_go;
-pub mod pcd;
-pub mod rolling_occupancy;
-pub mod spatial_chunks;
-pub mod stairs;
-pub mod surface;
-pub mod under_floor;
-pub mod voxel;
+pub use lingtu_map_dufo::{dufo, under_floor};
+pub use lingtu_map_io::{common, pcd, spatial_chunks};
+pub use lingtu_map_occ::{
+    block_grid, edit, exploration_projection, grids, no_go, rolling_occupancy, stairs, surface,
+    voxel,
+};
 
 #[cfg(test)]
 mod tests;

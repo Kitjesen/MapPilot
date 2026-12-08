@@ -2,13 +2,17 @@
 name = "lingtu_nav_core"
 version = "0.1.0"
 edition = "2021"
-description = "LingTu unified navigation core: in-process 3D rolling obstacle map and pure-Rust navigation kernels"
+description = "LingTu unified navigation core facade over lingtu_nav_geom, lingtu_nav_local, lingtu_nav_traj, and lingtu_nav_ctrl"
 license = "Apache-2.0"
 
 [lib]
 crate-type = ["rlib"]
 
 [dependencies]
+lingtu_nav_ctrl = { path = "../nav_ctrl" }
+lingtu_nav_geom = { path = "../nav_geom" }
+lingtu_nav_local = { path = "../nav_local" }
+lingtu_nav_traj = { path = "../nav_traj" }
 
 [lints.clippy]
 field_reassign_with_default = "allow"

@@ -9,6 +9,9 @@ members = [
     "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
+    "src/kernels/maps/map_dufo",
+    "src/kernels/maps/map_io",
+    "src/kernels/maps/map_occ",
     "src/kernels/maps/maps_rt",
     "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
@@ -16,6 +19,10 @@ members = [
     "src/kernels/nav/mls_core",
     "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_core",
+    "src/kernels/nav/nav_ctrl",
+    "src/kernels/nav/nav_geom",
+    "src/kernels/nav/nav_local",
+    "src/kernels/nav/nav_traj",
     "src/kernels/nav/nav_rt",
     "src/kernels/perception/follow_core",
     "src/kernels/perception/follow_rt",
@@ -39,6 +46,9 @@ default-members = [
     "src/kernels/gateway/gateway_rt",
     "src/kernels/gateway/pointcloud_codec",
     "src/kernels/maps/map_core",
+    "src/kernels/maps/map_dufo",
+    "src/kernels/maps/map_io",
+    "src/kernels/maps/map_occ",
     "src/kernels/maps/maps_rt",
     "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
@@ -46,6 +56,10 @@ default-members = [
     "src/kernels/nav/mls_core",
     "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_core",
+    "src/kernels/nav/nav_ctrl",
+    "src/kernels/nav/nav_geom",
+    "src/kernels/nav/nav_local",
+    "src/kernels/nav/nav_traj",
     "src/kernels/nav/nav_rt",
     "src/kernels/perception/follow_core",
     "src/kernels/perception/follow_rt",
@@ -81,6 +95,18 @@ opt-level = 0
 opt-level = 0
 
 [profile.test.package.lingtu_nav_core]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_geom]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_local]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_traj]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_ctrl]
 opt-level = 2
 
 [profile.test.package.lingtu_mls_core]
