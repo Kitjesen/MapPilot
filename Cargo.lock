@@ -1913,6 +1913,29 @@ dependencies = [
 [[package]]
 name = "lingtu_map_core_rs"
 version = "0.1.0"
+dependencies = [
+ "lingtu_map_dufo",
+ "lingtu_map_io",
+ "lingtu_map_occ",
+]
+
+[[package]]
+name = "lingtu_map_dufo"
+version = "0.1.0"
+dependencies = [
+ "lingtu_map_io",
+]
+
+[[package]]
+name = "lingtu_map_io"
+version = "0.1.0"
+
+[[package]]
+name = "lingtu_map_occ"
+version = "0.1.0"
+dependencies = [
+ "lingtu_map_io",
+]
 
 [[package]]
 name = "lingtu_map_opt_core"
@@ -1961,6 +1984,32 @@ dependencies = [
 [[package]]
 name = "lingtu_nav_core"
 version = "0.1.0"
+dependencies = [
+ "lingtu_nav_ctrl",
+ "lingtu_nav_geom",
+ "lingtu_nav_local",
+ "lingtu_nav_traj",
+]
+
+[[package]]
+name = "lingtu_nav_ctrl"
+version = "0.1.0"
+dependencies = [
+ "lingtu_nav_geom",
+ "lingtu_nav_local",
+ "lingtu_nav_traj",
+]
+
+[[package]]
+name = "lingtu_nav_geom"
+version = "0.1.0"
+
+[[package]]
+name = "lingtu_nav_local"
+version = "0.1.0"
+dependencies = [
+ "lingtu_nav_geom",
+]
 
 [[package]]
 name = "lingtu_nav_rt"
@@ -1976,6 +2025,14 @@ dependencies = [
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lingtu_nav_traj"
+version = "0.1.0"
+dependencies = [
+ "lingtu_nav_geom",
+ "lingtu_nav_local",
 ]
 
 [[package]]
