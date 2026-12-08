@@ -5,14 +5,22 @@
 //! thread spawn overhead. All `unsafe` scoped-borrow plumbing is isolated inside
 //! this module so domain kernels keep `#[forbid(unsafe_code)]`.
 
+use std::hint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 const MAX_DEFAULT_THREADS: usize = 4;
 const MAX_CONFIGURED_THREADS: usize = 8;
+// Adaptive hybrid spin: keep back-to-back per-frame phases sub-microsecond in single-stream
+// execution (~40-80 us), dropping to ~1 us immediately when `run_lock` detects oversubscription.
+const WORKER_SPIN_FAST: u32 = 4_000;
+const MAIN_SPIN_FAST: u32 = 8_000;
+const WORKER_SPIN_CONTENDED: u32 = 64;
+const MAIN_SPIN_CONTENDED: u32 = 128;
+const CONTENTION_DECAY_STEPS: u32 = 64;
 
 struct JobDesc {
     data: *const (),
@@ -25,23 +33,19 @@ struct JobDesc {
 unsafe impl Sync for JobDesc {}
 unsafe impl Send for JobDesc {}
 
-#[derive(Clone, Copy)]
-struct JobPtr(NonNull<JobDesc>);
-
-unsafe impl Send for JobPtr {}
-unsafe impl Sync for JobPtr {}
-
-struct PoolState {
-    generation: u64,
-    job: Option<JobPtr>,
-    active_workers: usize,
-}
-
 struct NavPool {
     total_threads: usize,
+    num_workers: AtomicUsize,
     run_lock: Mutex<()>,
-    state_mu: Mutex<PoolState>,
+    job_ptr: AtomicUsize,
+    generation: AtomicU64,
+    done_workers: AtomicUsize,
+    sleeping_workers: AtomicUsize,
+    main_sleeping: AtomicBool,
+    contention_decay: AtomicU32,
+    sleep_mu: Mutex<()>,
     work_cv: Condvar,
+    done_mu: Mutex<()>,
     done_cv: Condvar,
 }
 
@@ -75,13 +79,17 @@ fn pool() -> &'static NavPool {
         let total_threads = resolve_thread_count();
         let inner = Box::new(NavPool {
             total_threads,
+            num_workers: AtomicUsize::new(0),
             run_lock: Mutex::new(()),
-            state_mu: Mutex::new(PoolState {
-                generation: 0,
-                job: None,
-                active_workers: 0,
-            }),
+            job_ptr: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            done_workers: AtomicUsize::new(0),
+            sleeping_workers: AtomicUsize::new(0),
+            main_sleeping: AtomicBool::new(false),
+            contention_decay: AtomicU32::new(0),
+            sleep_mu: Mutex::new(()),
             work_cv: Condvar::new(),
+            done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
         });
         let raw: *const NavPool = &*inner;
@@ -100,6 +108,7 @@ fn pool() -> &'static NavPool {
                 workers.push(handle);
             }
         }
+        inner.num_workers.store(workers.len(), Ordering::Release);
         PoolHolder {
             inner,
             _workers: workers,
@@ -110,7 +119,13 @@ fn pool() -> &'static NavPool {
 
 #[inline]
 pub(crate) fn worker_threads() -> usize {
-    pool().total_threads
+    let p = pool();
+    1 + p.num_workers.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn is_uncontended() -> bool {
+    pool().contention_decay.load(Ordering::Relaxed) == 0
 }
 
 fn run_job_loop(job: &JobDesc) {
@@ -130,26 +145,49 @@ fn run_job_loop(job: &JobDesc) {
 
 fn worker_main(pool_ref: &NavPool) {
     let mut seen_gen = 0_u64;
-    let mut state = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        while state.job.is_none() || state.generation == seen_gen {
-            state = pool_ref
-                .work_cv
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+        let mut gen = pool_ref.generation.load(Ordering::Acquire);
+        if gen == seen_gen {
+            let spin_limit = if pool_ref.contention_decay.load(Ordering::Relaxed) == 0 {
+                WORKER_SPIN_FAST
+            } else {
+                WORKER_SPIN_CONTENDED
+            };
+            for _ in 0..spin_limit {
+                hint::spin_loop();
+                gen = pool_ref.generation.load(Ordering::Acquire);
+                if gen != seen_gen {
+                    break;
+                }
+            }
         }
-        seen_gen = state.generation;
-        let job_ptr = state.job.expect("checked is_some").0;
-        state.active_workers += 1;
-        drop(state);
+        if gen == seen_gen {
+            let mut guard = pool_ref.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+            pool_ref.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+            loop {
+                gen = pool_ref.generation.load(Ordering::SeqCst);
+                if gen != seen_gen {
+                    break;
+                }
+                guard = pool_ref
+                    .work_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            pool_ref.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+        }
+        seen_gen = gen;
 
-        // SAFETY: Dispatcher keeps `JobDesc` on its stack until `active_workers == 0`.
-        let job_ref = unsafe { job_ptr.as_ref() };
+        // SAFETY: `generation` Release/Acquire publishes `job_ptr`, and the dispatcher
+        // keeps `JobDesc` on its stack until all `num_workers` increment `done_workers`.
+        let ptr = pool_ref.job_ptr.load(Ordering::Relaxed) as *const JobDesc;
+        let job_ref = unsafe { &*NonNull::new_unchecked(ptr as *mut JobDesc).as_ptr() };
         run_job_loop(job_ref);
 
-        state = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_workers -= 1;
-        if state.active_workers == 0 {
+        let w = pool_ref.num_workers.load(Ordering::Acquire);
+        let prev = pool_ref.done_workers.fetch_add(1, Ordering::SeqCst);
+        if prev + 1 == w && pool_ref.main_sleeping.load(Ordering::SeqCst) {
+            let _guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.done_cv.notify_one();
         }
     }
@@ -168,7 +206,8 @@ fn dispatch_tasks<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
         return;
     }
     let pool_ref = pool();
-    if pool_ref.total_threads <= 1 {
+    let num_workers = pool_ref.num_workers.load(Ordering::Acquire);
+    if num_workers == 0 || pool_ref.total_threads <= 1 {
         for idx in 0..num_tasks {
             task_fn(idx);
         }
@@ -176,11 +215,18 @@ fn dispatch_tasks<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
     }
     // Nested or concurrent calls degrade cleanly to sequential execution without deadlock.
     let Ok(_run_guard) = pool_ref.run_lock.try_lock() else {
+        pool_ref
+            .contention_decay
+            .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
         for idx in 0..num_tasks {
             task_fn(idx);
         }
         return;
     };
+    let decay = pool_ref.contention_decay.load(Ordering::Relaxed);
+    if decay > 0 {
+        pool_ref.contention_decay.store(decay - 1, Ordering::Relaxed);
+    }
 
     let job = JobDesc {
         data: (&task_fn as *const F) as *const (),
@@ -189,28 +235,47 @@ fn dispatch_tasks<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
         next_task: AtomicUsize::new(0),
         panicked: AtomicBool::new(false),
     };
-    let job_ptr = JobPtr(NonNull::from(&job));
 
-    {
-        let mut state = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state.generation = state.generation.wrapping_add(1);
-        state.job = Some(job_ptr);
+    pool_ref
+        .job_ptr
+        .store((&job as *const JobDesc) as usize, Ordering::Relaxed);
+    pool_ref.done_workers.store(0, Ordering::Relaxed);
+    let next_gen = pool_ref.generation.load(Ordering::Relaxed).wrapping_add(1);
+    pool_ref.generation.store(next_gen, Ordering::SeqCst);
+    if pool_ref.sleeping_workers.load(Ordering::SeqCst) > 0 {
+        let _guard = pool_ref.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
         pool_ref.work_cv.notify_all();
     }
 
     // Calling thread participates in work stealing alongside woken workers.
     run_job_loop(&job);
 
-    // Clear job and join any still-active workers under a single lock acquisition.
-    {
-        let mut state = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state.job = None;
-        while state.active_workers > 0 {
-            state = pool_ref
+    // Wait for every worker to leave `run_job_loop` before dropping stack-resident `job`.
+    let mut done = pool_ref.done_workers.load(Ordering::Acquire);
+    if done < num_workers {
+        let spin_limit = if pool_ref.contention_decay.load(Ordering::Relaxed) == 0 {
+            MAIN_SPIN_FAST
+        } else {
+            MAIN_SPIN_CONTENDED
+        };
+        for _ in 0..spin_limit {
+            hint::spin_loop();
+            done = pool_ref.done_workers.load(Ordering::Acquire);
+            if done == num_workers {
+                break;
+            }
+        }
+    }
+    if done < num_workers {
+        let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        pool_ref.main_sleeping.store(true, Ordering::SeqCst);
+        while pool_ref.done_workers.load(Ordering::SeqCst) < num_workers {
+            guard = pool_ref
                 .done_cv
-                .wait(state)
+                .wait(guard)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        pool_ref.main_sleeping.store(false, Ordering::Relaxed);
     }
 
     if job.panicked.load(Ordering::Acquire) {
@@ -407,6 +472,67 @@ pub(crate) fn parallel_for_chunks_mut3<A, B, C, F>(
         };
         let sub_c = unsafe { base_c.slice_mut(start_u * unit_c, end_u * unit_c) };
         f(start_u, end_u, sub_a, sub_b, sub_c);
+    });
+}
+
+/// Partition four aligned mutable slices over `total_units` into disjoint chunks and
+/// execute `f(start_u, end_u, a_sub, b_sub, c_sub, d_sub)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parallel_for_chunks_mut4<A, B, C, D, F>(
+    total_units: usize,
+    a: &mut [A],
+    unit_a: usize,
+    b: &mut [B],
+    unit_b: usize,
+    c: &mut [C],
+    unit_c: usize,
+    d: &mut [D],
+    unit_d: usize,
+    min_units: usize,
+    f: F,
+) where
+    A: Send,
+    B: Send,
+    C: Send,
+    D: Send,
+    F: Fn(usize, usize, &mut [A], &mut [B], &mut [C], &mut [D]) + Sync,
+{
+    if total_units == 0 {
+        return;
+    }
+    assert_eq!(a.len(), total_units * unit_a);
+    assert_eq!(b.len(), total_units * unit_b);
+    assert_eq!(c.len(), total_units * unit_c);
+    assert_eq!(d.len(), total_units * unit_d);
+
+    let min_u = min_units.max(1);
+    let total_threads = pool().total_threads;
+    if total_units <= min_u || total_threads <= 1 {
+        f(0, total_units, a, b, c, d);
+        return;
+    }
+    let max_chunks = total_units.div_ceil(min_u);
+    let target_tasks = (total_threads * 4).min(max_chunks).max(1);
+    let chunk_u = total_units.div_ceil(target_tasks).max(min_u);
+    let num_tasks = total_units.div_ceil(chunk_u);
+    if num_tasks <= 1 {
+        f(0, total_units, a, b, c, d);
+        return;
+    }
+
+    let base_a = SyncMutPtr(a.as_mut_ptr());
+    let base_b = SyncMutPtr(b.as_mut_ptr());
+    let base_c = SyncMutPtr(c.as_mut_ptr());
+    let base_d = SyncMutPtr(d.as_mut_ptr());
+    dispatch_tasks(num_tasks, |task_idx| {
+        let start_u = task_idx * chunk_u;
+        let end_u = (start_u + chunk_u).min(total_units);
+        // SAFETY: Disjoint unit ranges `[start_u..end_u)` across `a..d`, joined before return.
+        let sub_a = unsafe { base_a.slice_mut(start_u * unit_a, end_u * unit_a) };
+        let sub_b = unsafe { base_b.slice_mut(start_u * unit_b, end_u * unit_b) };
+        let sub_c = unsafe { base_c.slice_mut(start_u * unit_c, end_u * unit_c) };
+        let sub_d = unsafe { base_d.slice_mut(start_u * unit_d, end_u * unit_d) };
+        f(start_u, end_u, sub_a, sub_b, sub_c, sub_d);
     });
 }
 

@@ -175,11 +175,17 @@ impl DynamicClearCore {
     }
 
     #[inline(always)]
+    fn fast_floor_i32(x: f64) -> i32 {
+        let i = x as i32;
+        i - i32::from(x < i as f64)
+    }
+
+    #[inline(always)]
     fn voxel_coords(x: f32, y: f32, z: f32, inv: f64) -> (i32, i32, i32) {
         (
-            ((x as f64) * inv).floor() as i32,
-            ((y as f64) * inv).floor() as i32,
-            ((z as f64) * inv).floor() as i32,
+            Self::fast_floor_i32((x as f64) * inv),
+            Self::fast_floor_i32((y as f64) * inv),
+            Self::fast_floor_i32((z as f64) * inv),
         )
     }
 
@@ -239,12 +245,30 @@ impl DynamicClearCore {
         res.dynamic_xyzi.reserve(rolling_xyzi.len() / 2);
         let win_active = self.win_active;
         let win_origin = self.win_origin;
+        let mut prev_v = (i32::MIN, i32::MIN, i32::MIN);
+        let mut prev_keep = false;
+        let mut prev_ray_cleared = false;
         for chunk in rolling_xyzi.chunks_exact(4) {
             let (x, y, z, intensity) = (chunk[0], chunk[1], chunk[2], chunk[3]);
             let (vx, vy, vz) = Self::voxel_coords(x, y, z, inv_voxel);
+            if (vx, vy, vz) == prev_v {
+                if prev_keep {
+                    res.kept_xyzi.extend_from_slice(&[x, y, z, intensity]);
+                } else {
+                    res.dynamic_xyzi
+                        .extend_from_slice(&[x, y, z, -intensity.abs().max(0.1)]);
+                    if prev_ray_cleared {
+                        res.stats.ray_cleared_points += 1;
+                    }
+                }
+                continue;
+            }
             if win_active {
                 if let Some(bit) = Self::window_bit(win_origin, vx, vy, vz) {
                     if (self.hit_bits[bit >> 6] & (1u64 << (bit & 63))) != 0 {
+                        prev_v = (vx, vy, vz);
+                        prev_keep = true;
+                        prev_ray_cleared = false;
                         res.kept_xyzi.extend_from_slice(&[x, y, z, intensity]);
                         continue;
                     }
@@ -257,6 +281,9 @@ impl DynamicClearCore {
             };
             let keep = ev_opt
                 .is_some_and(|ev| self.should_keep(ev, stamp_s, cur_frame, &mut ray_cleared));
+            prev_v = (vx, vy, vz);
+            prev_keep = keep;
+            prev_ray_cleared = ray_cleared;
             if keep {
                 res.kept_xyzi.extend_from_slice(&[x, y, z, intensity]);
             } else {

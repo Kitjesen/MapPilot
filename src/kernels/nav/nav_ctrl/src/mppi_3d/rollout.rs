@@ -11,6 +11,7 @@ impl Mppi3dController {
         start_cy: f64,
         start_sy: f64,
         cyl_off: f64,
+        max_step_disp: f64,
     ) {
         let preds = grid.grid.predictions();
         let (pred_age, pred_horizon) = grid.grid.prediction_timing();
@@ -39,13 +40,23 @@ impl Mppi3dController {
             let dyn_buf = hard_r + 0.42 + age_pad;
             let stop_r = hard_r + 0.10;
             let tube_r = hard_r + 0.10 + 0.5 * age_pad;
-            let (has_tube, rdx, rdy, inv_rlen_sq) = if plen_sq > 0.04 {
+            let (has_tube, rdx, rdy, inv_rlen_sq, rlen, inv_rlen) = if plen_sq > 0.04 {
                 let rdx = pdx * ray_scale;
                 let rdy = pdy * ray_scale;
-                (true, rdx, rdy, 1.0 / (rdx * rdx + rdy * rdy))
+                let rlen_sq = rdx * rdx + rdy * rdy;
+                let rlen = rlen_sq.sqrt();
+                (true, rdx, rdy, 1.0 / rlen_sq, rlen, 1.0 / rlen.max(1e-6))
             } else {
-                (false, 0.0, 0.0, 0.0)
+                (false, 0.0, 0.0, 0.0, 0.0, 0.0)
             };
+            let plen = plen_sq.sqrt();
+            let pred_half_step = 0.5 * HORIZON_DT_S * inv_h * plen;
+            let tube_reach = if has_tube { tube_r + rlen } else { 0.0 };
+            let broad_r = (dyn_buf + 0.5 * max_step_disp + pred_half_step).max(tube_reach)
+                + cyl_off
+                + 1e-3;
+            let f4 = ((base_t + 4.0 * HORIZON_DT_S) * inv_h).clamp(0.0, 1.35);
+            let broad_early_r = broad_r.max(stop_r + f4 * plen + cyl_off + 1e-3);
             let f0 = (base_t * inv_h).clamp(0.0, 1.35);
             let px0 = pred.start_x + f0 * pdx;
             let py0 = pred.start_y + f0 * pdy;
@@ -62,7 +73,16 @@ impl Mppi3dController {
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;
             slot.tube_r_sq = tube_r * tube_r;
+            slot.tube_cull_r_sq = if has_tube {
+                let tr = tube_r + rlen + 1e-4;
+                tr * tr
+            } else {
+                0.0
+            };
             slot.inv_tube_r = 1.0 / tube_r.max(0.20);
+            slot.inv_rlen = inv_rlen;
+            slot.broad_cull_sq = broad_r * broad_r;
+            slot.broad_cull_early_sq = broad_early_r * broad_early_r;
             slot.rdx = rdx;
             slot.rdy = rdy;
             slot.inv_rlen_sq = inv_rlen_sq;
@@ -490,22 +510,40 @@ impl Mppi3dController {
 
             // 2. 3D timed dynamic obstacle predictions (compiled out completely when HAS_PREDS = false).
             if HAS_PREDS {
-                let mx = 0.5 * (prev_x + x);
-                let my = 0.5 * (prev_y + y);
-                let mfx = mx + cyl_off * mc;
-                let mfy = my + cyl_off * ms;
-                let mrx = mx - cyl_off * mc;
-                let mry = my - cyl_off * ms;
                 let fx = x + ox;
                 let fy = y + oy;
                 let rx = x - ox;
                 let ry = y - oy;
+                let mut mid_ready = false;
+                let (mut mfx, mut mfy, mut mrx, mut mry) = (0.0, 0.0, 0.0, 0.0);
                 for pred in cached_preds {
                     if z < pred.min_z || z > pred.max_z {
                         continue;
                     }
-                    let [px_m, py_m] = pred.mid_xy[t];
                     let [px, py] = pred.end_xy[t];
+                    // Exact triangle-inequality broad-phase skip when all dynamic terms are zero.
+                    let dcx = x - px;
+                    let dcy = y - py;
+                    let cull_sq = if t < 4 {
+                        pred.broad_cull_early_sq
+                    } else {
+                        pred.broad_cull_sq
+                    };
+                    if dcx * dcx + dcy * dcy >= cull_sq {
+                        continue;
+                    }
+                    if !mid_ready {
+                        let mx = 0.5 * (prev_x + x);
+                        let my = 0.5 * (prev_y + y);
+                        let mox = cyl_off * mc;
+                        let moy = cyl_off * ms;
+                        mfx = mx + mox;
+                        mfy = my + moy;
+                        mrx = mx - mox;
+                        mry = my - moy;
+                        mid_ready = true;
+                    }
+                    let [px_m, py_m] = pred.mid_xy[t];
                     let d_mid_sq = ((mfx - px_m) * (mfx - px_m) + (mfy - py_m) * (mfy - py_m))
                         .min((mrx - px_m) * (mrx - px_m) + (mry - py_m) * (mry - py_m));
                     let d_end_sq = ((fx - px) * (fx - px) + (fy - py) * (fy - py))
@@ -558,7 +596,7 @@ impl Mppi3dController {
                             cost += 45.0 * spen * spen * DT;
                         }
                     }
-                    if pred.has_tube {
+                    if pred.has_tube && d_end_sq < pred.tube_cull_r_sq {
                         let u_proj = (((x - px) * pred.rdx + (y - py) * pred.rdy)
                             * pred.inv_rlen_sq)
                             .clamp(0.0, 1.0);
@@ -573,6 +611,16 @@ impl Mppi3dController {
                     }
                 }
                 if !extra_preds.is_empty() {
+                    if !mid_ready {
+                        let mx = 0.5 * (prev_x + x);
+                        let my = 0.5 * (prev_y + y);
+                        let mox = cyl_off * mc;
+                        let moy = cyl_off * ms;
+                        mfx = mx + mox;
+                        mfy = my + moy;
+                        mrx = mx - mox;
+                        mry = my - moy;
+                    }
                     let t_mid = (t as f64 + 0.5) * DT;
                     let t_end = (t as f64 + 1.0) * DT;
                     let inv_h = 1.0 / pred_horizon;
@@ -832,8 +880,7 @@ impl Mppi3dController {
                     let ry_p = y - pred.curr_xy[1];
                     let along = (rx_p * pred.rdx + ry_p * pred.rdy) * pred.inv_rlen_sq;
                     if along > -0.15 {
-                        let rlen = (pred.rdx * pred.rdx + pred.rdy * pred.rdy).sqrt();
-                        let d_lane = (rx_p * pred.rdy - ry_p * pred.rdx).abs() / rlen.max(1e-6);
+                        let d_lane = (rx_p * pred.rdy - ry_p * pred.rdx).abs() * pred.inv_rlen;
                         let shortfall = (0.95 - d_lane).max(0.0);
                         lane_pen += 6.5 * shortfall * shortfall;
                     }

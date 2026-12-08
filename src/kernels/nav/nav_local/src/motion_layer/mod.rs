@@ -235,6 +235,7 @@ fn fast_floor_i32(x: f64) -> i32 {
     i.saturating_sub(i32::from(x < (i as f64)))
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn fast_round_i64(x: f64) -> i64 {
     if x >= 0.0 {
@@ -898,7 +899,7 @@ impl MotionLayer {
                 let chunk = count.div_ceil(total);
                 let start = (lane_idx * chunk).min(count);
                 let end = (start + chunk).min(count);
-                const L1_SIZE: usize = 512;
+                const L1_SIZE: usize = 2048;
                 const L1_MASK: usize = L1_SIZE - 1;
                 let mut cache_keys = [u64::MAX; L1_SIZE];
                 let mut cache_sh = [0u8; L1_SIZE];
@@ -1313,7 +1314,16 @@ impl MotionLayer {
                     self.hit_raw_words.resize(total_words, 0);
                 }
                 let raw_words = &mut self.hit_raw_words[..total_words];
-                raw_words.fill(0);
+                if total_words >= 32_768 && worker_pool::worker_threads() > 1 {
+                    const CHUNK: usize = 4096;
+                    let full = (total_words / CHUNK) * CHUNK;
+                    worker_pool::parallel_for_chunks_mut(&mut raw_words[..full], CHUNK, 1, |_, sub| {
+                        sub.fill(0);
+                    });
+                    raw_words[full..total_words].fill(0);
+                } else {
+                    raw_words.fill(0);
+                }
                 if self.hit_tmp_plane.len() < plane_words {
                     self.hit_tmp_plane.resize(plane_words, 0);
                 }
@@ -1389,82 +1399,133 @@ impl MotionLayer {
                     }
                 }
 
-                // Word-level SWAR 3x3x3 dilation over non-empty Z slices (~9x fewer RMWs).
-                let tmp_plane = &mut self.hit_tmp_plane[..plane_words];
-                for z_wi in 0..2 {
-                    let mut zm = z_has_raw[z_wi];
-                    while zm != 0 {
-                        let lz = (z_wi << 6) + zm.trailing_zeros() as usize;
-                        zm &= zm - 1;
-                        let src_slice = &raw_words[lz * plane_words..(lz + 1) * plane_words];
-                        if row_words == 2 {
-                            for ly in 0..sy_u {
-                                let r = ly * 2;
-                                let a0 = src_slice[r];
-                                let a1 = src_slice[r + 1];
-                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (a1 << 63);
-                                tmp_plane[r + 1] = a1 | (a1 << 1) | (a0 >> 63) | (a1 >> 1);
-                            }
-                        } else if row_words == 1 {
-                            for ly in 0..sy_u {
-                                let a0 = src_slice[ly];
-                                tmp_plane[ly] = a0 | (a0 << 1) | (a0 >> 1);
-                            }
+                // Gather-based separable SWAR 3x3x3 dilation: OR_Z -> dilate_X -> dilate_Y.
+                // Each output slice `nz` is disjoint, enabling lock-free multi-core scaling.
+                let z_dil_dirty = [
+                    z_has_raw[0] | (z_has_raw[0] << 1) | (z_has_raw[0] >> 1) | (z_has_raw[1] << 63),
+                    z_has_raw[1] | (z_has_raw[1] << 1) | (z_has_raw[1] >> 1) | (z_has_raw[0] >> 63),
+                ];
+                let dirty_out_z = (z_dil_dirty[0].count_ones() + z_dil_dirty[1].count_ones()) as usize;
+                let dilate_slice = |nz: usize, dst_slice: &mut [u64], z_buf: &mut [u64], x_buf: &mut [u64]| {
+                    let lo = nz.saturating_sub(1);
+                    let hi = (nz + 1).min(sz_u - 1);
+                    let mut first = true;
+                    for lz in lo..=hi {
+                        if (z_has_raw[lz >> 6] & (1u64 << (lz & 63))) == 0 {
+                            continue;
+                        }
+                        let src = &raw_words[lz * plane_words..(lz + 1) * plane_words];
+                        if first {
+                            z_buf.copy_from_slice(src);
+                            first = false;
                         } else {
-                            for ly in 0..sy_u {
-                                let r = ly * row_words;
-                                let mut any = 0u64;
-                                for k in 0..row_words {
-                                    any |= src_slice[r + k];
-                                }
-                                if any == 0 {
-                                    for k in 0..row_words {
-                                        tmp_plane[r + k] = 0;
-                                    }
-                                    continue;
-                                }
-                                let a0 = src_slice[r];
-                                tmp_plane[r] = a0 | (a0 << 1) | (a0 >> 1) | (src_slice[r + 1] << 63);
-                                for k in 1..row_words - 1 {
-                                    let a = src_slice[r + k];
-                                    tmp_plane[r + k] = a
-                                        | (a << 1)
-                                        | (src_slice[r + k - 1] >> 63)
-                                        | (a >> 1)
-                                        | (src_slice[r + k + 1] << 63);
-                                }
-                                let last = row_words - 1;
-                                let a = src_slice[r + last];
-                                tmp_plane[r + last] =
-                                    a | (a << 1) | (src_slice[r + last - 1] >> 63) | (a >> 1);
+                            for (d, &s) in z_buf.iter_mut().zip(src.iter()) {
+                                *d |= s;
                             }
                         }
-                        let nz0 = lz.saturating_sub(1);
-                        let nz1 = (lz + 1).min(sz_u - 1);
+                    }
+                    if first {
+                        return;
+                    }
+                    if row_words == 2 {
+                        for ly in 0..sy_u {
+                            let r = ly * 2;
+                            let a0 = z_buf[r];
+                            let a1 = z_buf[r + 1];
+                            x_buf[r] = a0 | (a0 << 1) | (a0 >> 1) | (a1 << 63);
+                            x_buf[r + 1] = a1 | (a1 << 1) | (a0 >> 63) | (a1 >> 1);
+                        }
+                    } else if row_words == 1 {
+                        for ly in 0..sy_u {
+                            let a0 = z_buf[ly];
+                            x_buf[ly] = a0 | (a0 << 1) | (a0 >> 1);
+                        }
+                    } else {
                         for ly in 0..sy_u {
                             let r = ly * row_words;
+                            let mut any = 0u64;
                             for k in 0..row_words {
-                                let mut v = tmp_plane[r + k];
-                                if ly > 0 {
-                                    v |= tmp_plane[r - row_words + k];
+                                any |= z_buf[r + k];
+                            }
+                            if any == 0 {
+                                for k in 0..row_words {
+                                    x_buf[r + k] = 0;
                                 }
-                                if ly + 1 < sy_u {
-                                    v |= tmp_plane[r + row_words + k];
-                                }
-                                if v != 0 {
-                                    for nz in nz0..=nz1 {
-                                        dilated_words[nz * plane_words + r + k] |= v;
-                                    }
-                                }
+                                continue;
+                            }
+                            let a0 = z_buf[r];
+                            x_buf[r] = a0 | (a0 << 1) | (a0 >> 1) | (z_buf[r + 1] << 63);
+                            for k in 1..row_words - 1 {
+                                let a = z_buf[r + k];
+                                x_buf[r + k] = a
+                                    | (a << 1)
+                                    | (z_buf[r + k - 1] >> 63)
+                                    | (a >> 1)
+                                    | (z_buf[r + k + 1] << 63);
+                            }
+                            let last = row_words - 1;
+                            let a = z_buf[r + last];
+                            x_buf[r + last] =
+                                a | (a << 1) | (z_buf[r + last - 1] >> 63) | (a >> 1);
+                        }
+                    }
+                    for ly in 0..sy_u {
+                        let r = ly * row_words;
+                        for k in 0..row_words {
+                            let mut v = x_buf[r + k];
+                            if ly > 0 {
+                                v |= x_buf[r - row_words + k];
+                            }
+                            if ly + 1 < sy_u {
+                                v |= x_buf[r + row_words + k];
+                            }
+                            if v != 0 {
+                                dst_slice[r + k] |= v;
                             }
                         }
+                    }
+                };
+                if dirty_out_z >= 6 && plane_words >= 512 && worker_pool::worker_threads() > 1 {
+                    let dil_all = &mut dilated_words[..total_words];
+                    worker_pool::parallel_for_chunks_mut(dil_all, plane_words, 1, |nz_start, sub| {
+                        let n_slices = sub.len() / plane_words;
+                        let mut z_buf: Vec<u64> = Vec::new();
+                        let mut x_buf: Vec<u64> = Vec::new();
+                        for off in 0..n_slices {
+                            let nz = nz_start + off;
+                            if (z_dil_dirty[nz >> 6] & (1u64 << (nz & 63))) == 0 {
+                                continue;
+                            }
+                            if z_buf.is_empty() {
+                                z_buf.resize(plane_words, 0);
+                                x_buf.resize(plane_words, 0);
+                            }
+                            dilate_slice(
+                                nz,
+                                &mut sub[off * plane_words..(off + 1) * plane_words],
+                                &mut z_buf,
+                                &mut x_buf,
+                            );
+                        }
+                    });
+                } else {
+                    let mut z_buf = vec![0u64; plane_words];
+                    let tmp_plane = &mut self.hit_tmp_plane[..plane_words];
+                    for nz in 0..sz_u {
+                        if (z_dil_dirty[nz >> 6] & (1u64 << (nz & 63))) == 0 {
+                            continue;
+                        }
+                        dilate_slice(
+                            nz,
+                            &mut dilated_words[nz * plane_words..(nz + 1) * plane_words],
+                            &mut z_buf,
+                            tmp_plane,
+                        );
                     }
                 }
             }
 
-            // Phase 1: ray marching into L1/L2-hot free_seen_grid with Q32.32 stepping
-            // and multi-core lane reduction.
-            const Q32_SCALE: f64 = 4_294_967_296.0;
+            // Phase 1: ray marching into L1/L2-hot free_seen_grid with multi-core lane reduction.
             let orig_vx = origin.x * inv_voxel;
             let orig_vy = origin.y * inv_voxel;
             let orig_vz = origin.z * inv_voxel;
