@@ -360,16 +360,16 @@ def test_follow_status_explains_rejected_depth_and_recovers_on_valid_observation
 
 def test_follow_status_distinguishes_three_frame_evidence_from_missing_verifier():
     class Dino:
-        def encode(self, _crop):
-            return np.array([1.0, 0.0])
+        def encode(self, crop):
+            return np.array([0.8, 0.6]) if int(crop[0, 0, 0]) == 2 else np.array([1.0, 0.0])
 
-    mod = VisualServoModule()
+    mod = VisualServoModule(person_appearance_min_similarity=0.90)
     mod._person_tracker.set_dino_encoder(Dino())
-    mod._person_tracker.LOCAL_REACQUIRE_MIN_SIMILARITY = 1.01
     mod._on_servo_target("follow_id:original")
-    frame = np.ones((16, 16, 3), dtype=np.uint8)
+    original_frame = np.ones((16, 16, 3), dtype=np.uint8)
+    returned_frame = np.full((16, 16, 3), 2, dtype=np.uint8)
 
-    def observe(identifier, timestamp):
+    def observe(identifier, timestamp, frame=original_frame):
         _deliver_image(mod, Image(data=frame, format=ImageFormat.BGR, ts=timestamp))
         _deliver_detections(mod, [Detection3D(
             id=identifier, label="person", confidence=0.9,
@@ -379,11 +379,11 @@ def test_follow_status_distinguishes_three_frame_evidence_from_missing_verifier(
 
     observe("original", 20.0)
     identity = mod.get_servo_status()["target_identity_id"]
-    observe("returned", 28.0)
+    observe("returned", 28.0, returned_frame)
     assert mod.get_servo_status()["reason"] == "confirming"
-    observe("returned", 28.03)
+    observe("returned", 28.03, returned_frame)
     assert mod.get_servo_status()["reason"] == "confirming"
-    observe("returned", 28.06)
+    observe("returned", 28.06, returned_frame)
     status = mod.get_servo_status()
     assert status["reason"] == "identity_verification_unavailable"
     assert status["target_visible"] is False
@@ -774,7 +774,7 @@ def test_follow_loss_stops_the_owned_navigation_task_before_reselection():
     )
     reference = np.full((20, 10, 3), 77, dtype=np.uint8)
     mod._follow_reference_crop = reference.copy()
-    mod._person_tracker._person.last_seen -= 1.0
+    mod._person_tracker._person.last_seen_mono -= 1.0
     assert mod._publish_goal_from_3d(np.array([2.5, 0.0, 0.2])) is True
 
     _deliver_detections(mod, [])
@@ -812,7 +812,6 @@ def test_follow_with_identity_reference_waits_for_the_same_person_and_resumes_go
         np.ones((16, 16, 3), dtype=np.uint8),
     )
     mod._person_tracker.is_lost = lambda: True
-    mod._person_tracker.needs_vlm_reselect = lambda: True
     resets = []
     selections = []
     updates = []
@@ -887,17 +886,17 @@ def test_follow_with_identity_reference_waits_for_the_same_person_and_resumes_go
 def test_reacquisition_requires_three_distinct_observation_images():
     class _Dino:
         @staticmethod
-        def encode(_crop):
-            return np.array([1.0, 0.0])
+        def encode(crop):
+            return np.array([0.8, 0.6]) if int(crop[0, 0, 0]) == 2 else np.array([1.0, 0.0])
 
-    mod = VisualServoModule()
+    mod = VisualServoModule(person_appearance_min_similarity=0.90)
     mod.setup()
     mod._mode = "follow"
     mod._target_label = "person in red"
     mod._follow_select_method = "clip"
     mod._person_tracker.set_dino_encoder(_Dino())
-    mod._person_tracker.LOCAL_REACQUIRE_MIN_SIMILARITY = 1.01
     reference = np.ones((16, 16, 3), dtype=np.uint8)
+    returned_img = np.full((16, 16, 3), 2, dtype=np.uint8)
     mod._person_tracker.lock_target(
         {
             "id": "original",
@@ -910,7 +909,7 @@ def test_reacquisition_requires_three_distinct_observation_images():
     )
 
     def image(timestamp: float) -> Image:
-        return Image(data=reference.copy(), format=ImageFormat.BGR, ts=timestamp)
+        return Image(data=returned_img.copy(), format=ImageFormat.BGR, ts=timestamp)
 
     def detection(timestamp: float) -> Detection3D:
         return Detection3D(
@@ -966,7 +965,7 @@ def test_follow_cancels_its_goal_when_the_locked_person_is_not_in_the_current_fr
     assert len(goals) == 1
 
     mod._last_goal_time -= 1.1
-    mod._person_tracker._person.last_seen -= 1.0
+    mod._person_tracker._person.last_seen_mono -= 1.0
     _deliver_detections(mod,
         [
             Detection3D(
@@ -1020,7 +1019,7 @@ def test_follow_cancels_its_goal_for_a_duplicate_detection_timestamp():
     assert status["desired_distance_m"] == pytest.approx(1.5)
 
     mod._last_goal_time -= 1.1
-    mod._person_tracker._person.last_seen -= 1.0
+    mod._person_tracker._person.last_seen_mono -= 1.0
     _deliver_detections(mod,
         [
             Detection3D(
@@ -1040,6 +1039,13 @@ def test_follow_cancels_its_goal_for_a_duplicate_detection_timestamp():
 
 
 def test_idle_person_detection_publishes_follow_availability():
+    class _Clip:
+        def encode_text(self, _texts):
+            return np.array([[1.0, 0.0]])
+
+        def encode_image(self, _crop):
+            return np.array([1.0, 0.0])
+
     mod = VisualServoModule()
     mod.setup()
     statuses = []
@@ -1055,6 +1061,22 @@ def test_idle_person_detection_publishes_follow_availability():
                 position=Vector3(4.0, 0.0, 1.2),
                 bbox_2d=[0.0, 0.0, 30.0, 30.0],
                 ts=20.0,
+            )
+        ]
+    )
+
+    assert mod.can_select_follow_target() is False
+    assert statuses[-1]["follow_available"] is False
+    mod._person_tracker.set_clip_encoder(_Clip())
+    _deliver_detections(mod,
+        [
+            Detection3D(
+                id="person-1",
+                label="person",
+                confidence=0.9,
+                position=Vector3(4.0, 0.0, 1.2),
+                bbox_2d=[0.0, 0.0, 30.0, 30.0],
+                ts=21.0,
             )
         ]
     )
@@ -1134,7 +1156,7 @@ def test_follow_id_wrong_current_track_cancels_goal_without_changing_identity():
     )
     assert len(goals) == 1
 
-    mod._person_tracker._person.last_seen -= 1.0
+    mod._person_tracker._person.last_seen_mono -= 1.0
     _deliver_detections(mod,
         [
             Detection3D(
@@ -1528,7 +1550,7 @@ def test_mapless_follow_publishes_goals():
 # rotates in place toward the person's last exit side in bounded steps and stops on reacquire or exhaustion.
 def test_lost_target_inplace_search(monkeypatch):
     mono = [100.0]
-    monkeypatch.setattr("decision.modules.visual_servo.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
 
     mod = VisualServoModule(
         lost_timeout=5.0,
@@ -1564,7 +1586,7 @@ def test_lost_target_inplace_search(monkeypatch):
     chase_req_id = mod._goal_requests[chase_task_id]
 
     # Target disappears past 0.5s grace -> first cancels forward chase goal, no blind forward goal.
-    mod._person_tracker._person.last_seen -= 1.0
+    mod._person_tracker._person.last_seen_mono -= 1.0
     mono[0] += 0.6
     _deliver_detections(mod, [])
     assert _cancel_reasons(cancels) == ["visual_servo_target_lost"]
@@ -1604,3 +1626,118 @@ def test_lost_target_inplace_search(monkeypatch):
     _deliver_detections(mod, [])
     assert mod.get_servo_status()["search_active"] is False
     assert "visual_servo_search_exhausted" in _cancel_reasons(cancels)
+
+
+def test_reached_goal_no_spam(monkeypatch):
+    """REACHED terminal feedback keeps goal cache so stationary targets do not spam goals."""
+    mono = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+
+    mod = VisualServoModule()
+    mod.setup()
+    goals = []
+    mod.goal_pose._add_callback(goals.append)
+    mod._on_servo_target("follow_id:person-1")
+    _deliver_pose(mod, PoseStamped(pose=Pose(position=Vector3(0.0, 0.0, 0.2)), ts=1.0, frame_id="map"))
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.9,
+        position=Vector3(4.0, 0.0, 1.2), bbox_2d=[0.0, 0.0, 20.0, 40.0], ts=1.0,
+    )])
+    assert len(goals) == 1
+    task_id = mod._navigation_task_id
+    req_id = mod._goal_requests[task_id]
+    _deliver_native_goal_status(mod, NavigationGoalState.REACHED, task_id=task_id, request_id=req_id, reason="reached", sequence=1)
+
+    # Stationary target past rate-limit interval must not re-publish identical goal.
+    mono[0] += 1.0
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.9,
+        position=Vector3(4.0, 0.0, 1.2), bbox_2d=[0.0, 0.0, 20.0, 40.0], ts=2.0,
+    )])
+    assert len(goals) == 1
+
+    # Moving target beyond deadband publishes an updated goal.
+    mono[0] += 1.0
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.9,
+        position=Vector3(5.0, 0.0, 1.2), bbox_2d=[0.0, 0.0, 20.0, 40.0], ts=3.0,
+    )])
+    assert len(goals) == 2
+
+
+def test_lost_search_survives_timeout(monkeypatch):
+    """Active lost-target search is not aborted by is_lost() before exhaustion."""
+    mono = [200.0]
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+
+    mod = VisualServoModule(
+        lost_timeout=1.0,
+        lost_search_enabled=True,
+        lost_search_timeout_s=5.0,
+        lost_search_step_deg=45.0,
+        lost_search_max_angle_deg=90.0,
+    )
+    mod.setup()
+    mod._follow_select_method = "clip"
+    cancels = []
+    mod.goal_cancel._add_callback(cancels.append)
+    mod._on_servo_target("follow_id:person-1")
+    _deliver_pose(mod, PoseStamped(pose=Pose(position=Vector3(0.0, 0.0, 0.2)), ts=1.0, frame_id="map"))
+    _deliver_detections(mod, [Detection3D(
+        id="person-1", label="person", confidence=0.95,
+        position=Vector3(3.0, 0.5, 1.2), bbox_2d=[0.0, 10.0, 12.0, 40.0], ts=1.0,
+    )])
+    task_id = mod._navigation_task_id
+    req_id = mod._goal_requests[task_id]
+
+    mono[0] += 0.6
+    _deliver_detections(mod, [])
+    _deliver_native_goal_status(mod, NavigationGoalState.CANCELLED, task_id=task_id, request_id=req_id, reason="visual_servo_target_lost", sequence=1)
+    for tid in list(mod._navigation_tasks):
+        _deliver_native_goal_status(mod, NavigationGoalState.CANCELLED, task_id=tid, request_id=mod._goal_requests[tid], reason="superseded", sequence=2)
+
+    mono[0] += 0.2
+    _deliver_detections(mod, [])
+    assert mod._lost_search.active is True
+
+    # Past lost_timeout (1.0s) but before search timeout (5.0s), search must stay active.
+    mono[0] += 1.5
+    _deliver_detections(mod, [])
+    assert mod._lost_search.active is True
+    assert "visual_servo_target_lost" == _cancel_reasons(cancels)[-1]
+
+    mono[0] += 5.0
+    _deliver_detections(mod, [])
+    assert mod._lost_search.active is False
+    assert _cancel_reasons(cancels)[-1] == "visual_servo_search_exhausted"
+
+
+def test_context_cancel_publishes_status():
+    """Terminating a follow task on context change must force-publish terminal status."""
+    mod = VisualServoModule(product_session_id="session")
+    mod.setup()
+    statuses = []
+    mod.servo_status.subscribe(statuses.append)
+    receipt = mod.start_follow(target_id="person-1")
+    now = time.time()
+    # First observation locks person-1 without robot_pose so no native nav task is queued yet.
+    mod._on_observation(SemanticObservation(
+        product_session_id="session", sequence=1, source_ts=now, completed_ts=now,
+        source_generation=1, map_id="map-a", content_epoch=1, status="positive",
+        detections=(Detection3D(
+            id="person-1", label="person", confidence=0.9,
+            position=Vector3(4.0, 0.0, 1.2), bbox_2d=[0.0, 0.0, 20.0, 40.0], ts=now,
+        ),),
+    ))
+    assert mod._person_tracker.target_selected is True
+    statuses.clear()
+
+    mod._on_observation(SemanticObservation(
+        product_session_id="session", sequence=2, source_ts=now + 0.1, completed_ts=now + 0.1,
+        source_generation=2, map_id="map-b", content_epoch=1, status="negative",
+    ))
+
+    task = mod.get_follow_task(receipt["follow_task_id"], "session")
+    assert task["terminal"] is True
+    assert task["state"] == "cancelled"
+    assert statuses and statuses[-1]["task_terminal"] is True and statuses[-1]["mode"] == "idle"

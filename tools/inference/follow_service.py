@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -21,13 +23,12 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
-from tools.datasets.person_follow import TrackerInput
 from tools.datasets.qwen_chat import QwenChat
 
 from perception.backends import DetectorSpec
 from perception.encoding.clip_encoder import CLIPEncoder
 from perception.encoding.dino import DinoEncoder
-from perception.tracking.native_byte_tracker import NativeByteTracker
+from perception.tracking.native_byte_tracker import NativeByteTracker, TrackerInput
 from runtime.registry import get
 
 
@@ -36,6 +37,8 @@ class ObserveRequest(BaseModel):
     prompt: str = "person"
     confidence: float = Field(default=0.1, ge=0.0, le=1.0)
     source_ts: int | float | str | None = None
+    stream_id: str = "default"
+    source_generation: int = 0
 
 
 class EmbedRequest(BaseModel):
@@ -148,6 +151,8 @@ def _valid_track_crops(
 class FollowInferenceService:
     """Loaded models, native tracker, and serialized inference operations."""
 
+    _MAX_TRACKERS = 16
+
     def __init__(
         self,
         *,
@@ -163,10 +168,36 @@ class FollowInferenceService:
         self.dino = dino
         self.chat_model = chat
         self.tracker = tracker or NativeByteTracker(frame_rate=30)
-        self.lock = asyncio.Lock()
+        self._trackers: OrderedDict[tuple[str, int], Any] = (
+            OrderedDict([(("default", 0), tracker)]) if tracker is not None else OrderedDict()
+        )
+        self._observe_lock = asyncio.Lock()
+        self._embed_lock = asyncio.Lock()
+        self._chat_lock = asyncio.Lock()
+        self.lock = self._observe_lock
         self.statistics = ServiceStatistics()
         self.warmup_ms = warmup_ms or {}
         self.ready = True
+
+    def _tracker_for(self, stream_id: str, source_generation: int) -> Any:
+        key = (str(stream_id or "default"), int(source_generation or 0))
+        tracker = self._trackers.get(key)
+        if tracker is None:
+            tracker = self.tracker if key == ("default", 0) else NativeByteTracker(frame_rate=30)
+            self._trackers[key] = tracker
+            while len(self._trackers) > self._MAX_TRACKERS:
+                self._trackers.popitem(last=False)
+        else:
+            self._trackers.move_to_end(key)
+        return tracker
+
+    @staticmethod
+    def _numeric_source_ts(value: Any) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            parsed = float(value)
+            if math.isfinite(parsed):
+                return parsed
+        return None
 
     @classmethod
     def load(cls, config: FollowServiceConfig) -> FollowInferenceService:
@@ -234,31 +265,52 @@ class FollowInferenceService:
 
     def close(self) -> None:
         self.ready = False
-        self.detector.shutdown()
-        self.clip.shutdown()
+        for resource in (self.detector, self.clip, self.dino, self.chat_model):
+            if resource is None:
+                continue
+            for method_name in ("shutdown", "close"):
+                method = getattr(resource, method_name, None)
+                if callable(method):
+                    method()
+                    break
 
     async def observe(self, request: ObserveRequest) -> dict[str, Any]:
         started = time.perf_counter()
         image = _decode_image(request.image_b64)
-        async with self.lock:
+        stream_id = str(getattr(request, "stream_id", "default") or "default")
+        generation = int(getattr(request, "source_generation", 0) or 0)
+        source_ts = self._numeric_source_ts(request.source_ts)
+        async with self._observe_lock:
+            tracker = self._tracker_for(stream_id, generation)
             self.detector.confidence = request.confidence
             detections = self.detector.detect(image, request.prompt or "person")
-            tracks = self.tracker.update(TrackerInput(detections), image)
+            tracker_input = TrackerInput(detections)
+            if source_ts is not None:
+                try:
+                    tracks = tracker.update(tracker_input, image, timestamp=source_ts)
+                except TypeError:
+                    tracks = tracker.update(tracker_input, image)
+            else:
+                tracks = tracker.update(tracker_input, image)
             kept_rows, crops = _valid_track_crops(image, tracks)
-            features = self.dino.encode_batch(crops)
+            if self.dino is not None:
+                async with self._embed_lock:
+                    features = self.dino.encode_batch(crops)
+            else:
+                features = [None] * len(kept_rows)
         serialized = []
         for row, feature in zip(kept_rows, features, strict=True):
             detection_index = int(row[7])
             label = detections[detection_index].label
-            serialized.append(
-                {
-                    "bbox_xyxy": [float(value) for value in row[:4]],
-                    "score": float(row[5]),
-                    "label": label,
-                    "track_id": int(row[4]),
-                    "dino_feature": _feature_list(feature, expected_size=384),
-                }
-            )
+            item: dict[str, Any] = {
+                "bbox_xyxy": [float(value) for value in row[:4]],
+                "score": float(row[5]),
+                "label": label,
+                "track_id": int(row[4]),
+            }
+            if feature is not None:
+                item["dino_feature"] = _feature_list(feature, expected_size=384)
+            serialized.append(item)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.statistics.observe_ms.append(elapsed_ms)
         return {
@@ -269,8 +321,10 @@ class FollowInferenceService:
 
     async def embed(self, request: EmbedRequest) -> dict[str, Any]:
         started = time.perf_counter()
-        async with self.lock:
+        async with self._embed_lock:
             if request.kind == "clip_text":
+                if self.clip is None:
+                    raise RuntimeError("clip_unavailable")
                 if not request.texts:
                     raise ValueError("clip_text_requires_texts")
                 features = self.clip.encode_text(request.texts)
@@ -279,8 +333,12 @@ class FollowInferenceService:
                     raise ValueError(f"{request.kind}_requires_images")
                 images = [_decode_image(value) for value in request.images]
                 if request.kind == "clip_image":
+                    if self.clip is None:
+                        raise RuntimeError("clip_unavailable")
                     features = [self.clip.encode_image(image) for image in images]
                 else:
+                    if self.dino is None:
+                        raise RuntimeError("dino_unavailable")
                     features = self.dino.encode_batch(images)
         serialized = [_feature_list(feature) for feature in features]
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -288,8 +346,10 @@ class FollowInferenceService:
         return {"features": serialized, "elapsed_ms": elapsed_ms}
 
     async def chat(self, request: ChatRequest) -> dict[str, Any]:
+        if self.chat_model is None:
+            raise RuntimeError("chat_unavailable")
         started = time.perf_counter()
-        async with self.lock:
+        async with self._chat_lock:
             text = await self.chat_model.chat(request.messages)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.statistics.chat_ms.append(elapsed_ms)
@@ -345,10 +405,15 @@ def create_app(loader: ServiceLoader | None = None) -> FastAPI:
             return await service(request).embed(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @application.post("/chat")
     async def chat(payload: ChatRequest, request: Request) -> dict[str, Any]:
-        return await service(request).chat(payload)
+        try:
+            return await service(request).chat(payload)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return application
 

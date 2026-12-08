@@ -225,6 +225,7 @@ pub struct DepthSupplementFilter {
     frame_counts: FastVoxelMap<(i32, i32, i32), u16>,
     stats: DepthStats,
     last_applied_mono_s: Option<f64>,
+    last_source_stamp_s: Option<f64>,
 }
 
 impl DepthSupplementFilter {
@@ -257,6 +258,7 @@ impl DepthSupplementFilter {
                 ..DepthStats::default()
             },
             last_applied_mono_s: None,
+            last_source_stamp_s: None,
         }
     }
 
@@ -289,6 +291,13 @@ impl DepthSupplementFilter {
         }
         if !intr.is_valid() || !mono_s.is_finite() {
             return false;
+        }
+        if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
+            if let Some(prev_src) = self.last_source_stamp_s {
+                if (frame.stamp_s - prev_src).abs() <= 1e-9 {
+                    return false;
+                }
+            }
         }
         let min_period_s = 1.0 / self.cfg.max_hz.clamp(1.0, 30.0);
         if let Some(prev_s) = self.last_applied_mono_s {
@@ -552,6 +561,9 @@ impl DepthSupplementFilter {
         }
 
         self.last_applied_mono_s = Some(mono_s);
+        if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
+            self.last_source_stamp_s = Some(frame.stamp_s);
+        }
         self.stats.frames_applied += 1;
         self.stats.last_mono_s = Some(mono_s);
         self.rebuild_confirmed()
@@ -812,10 +824,11 @@ mod tests {
                 }
             }
         }
-        let frame = make_u16_frame(w, h, &depths, 100.0);
+        let mut frame = make_u16_frame(w, h, &depths, 100.0);
 
         assert!(!filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.0));
         assert_eq!(filter.stats().confirmed_voxels, 0);
+        frame.stamp_s = 100.15;
         assert!(filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.15));
 
         let box_hits: Vec<[f64; 3]> = filter
