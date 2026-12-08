@@ -96,7 +96,7 @@ pub struct DeletePoiRequest {
     pub name: Option<String>,
 }
 
-fn read_active_map_file(maps_dir: &Path) -> Option<String> {
+pub(crate) fn read_active_map_file(maps_dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(maps_dir.join("active_map.txt")).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || !is_safe_map_name(trimmed) {
@@ -189,7 +189,7 @@ fn list_maps_fs(maps_dir: &Path) -> (Vec<Value>, Option<String>) {
     (maps, active)
 }
 
-fn load_pois_for_dir(dir: &Path) -> Vec<PoiEntry> {
+pub(crate) fn load_pois_for_dir(dir: &Path) -> Vec<PoiEntry> {
     let json_path = dir.join("pois.json");
     if let Ok(raw) = fs::read_to_string(&json_path) {
         if let Ok(list) = serde_json::from_str::<Vec<PoiEntry>>(&raw) {

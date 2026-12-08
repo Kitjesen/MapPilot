@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "src/kernels/calibration/camera_lidar_optimizer",
+    "src/kernels/decision/cloud_ai",
     "src/kernels/drivers/gnss",
     "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",
@@ -39,6 +40,7 @@ members = [
 # feature omits libpython at link time, which breaks `cargo test` binaries.
 default-members = [
     "src/kernels/calibration/camera_lidar_optimizer",
+    "src/kernels/decision/cloud_ai",
     "src/kernels/drivers/gnss",
     "src/kernels/drivers/livox_lidar",
     "src/kernels/drivers/motion_core",

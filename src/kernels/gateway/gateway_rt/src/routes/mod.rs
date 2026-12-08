@@ -1,5 +1,6 @@
 //! HTTP/SSE/WS router assembly for `lingtu_gateway`.
 
+pub mod agent;
 pub mod commands;
 pub mod diagnostics;
 pub mod health;
@@ -509,7 +510,19 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/v1/camera/status", get(realtime::get_camera_status))
         .route("/api/v1/camera/snapshot", get(realtime::get_camera_snapshot))
-        // Optional semantic AI sidecar reverse proxy
+        // Native Rust Cloud AI Agent (falls back to --agent-upstream reverse proxy when configured)
+        .route("/api/v1/instruction", post(agent::post_instruction))
+        .route("/api/v1/agent/options", get(agent::get_agent_options))
+        .route(
+            "/api/v1/agent/connections/test",
+            post(agent::post_agent_connection_test),
+        )
+        .route("/api/v1/agent/runs/{run_id}", get(agent::get_agent_run))
+        .route(
+            "/api/v1/agent/runs/{run_id}/cancel",
+            post(agent::post_agent_run_cancel),
+        )
+        // Optional semantic AI sidecar reverse proxy for remaining agent/conversation routes
         .route("/api/v1/agent", any(realtime::proxy_agent_upstream))
         .route("/api/v1/agent/{*path}", any(realtime::proxy_agent_upstream))
         .route("/api/v1/conversations", any(realtime::proxy_agent_upstream))
@@ -522,7 +535,6 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/observations/{*path}",
             any(realtime::proxy_agent_upstream),
         )
-        .route("/api/v1/instruction", any(realtime::proxy_agent_upstream))
         .route("/api/v1/follow", any(realtime::proxy_agent_upstream))
         .route(
             "/api/v1/follow/{*path}",
