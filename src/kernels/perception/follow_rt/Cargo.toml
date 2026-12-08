@@ -17,6 +17,7 @@ path = "src/bin/lingtu_followd.rs"
 [dependencies]
 lingtu_follow_core = { path = "../follow_core" }
 lingtu_camera_rt = { path = "../../media/camera_rt" }
+lingtu_cloud_ai = { path = "../../decision/cloud_ai" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
 lingtu_nav_client = { path = "../../nav/nav_client" }
 base64 = "0.22"

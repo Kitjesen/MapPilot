@@ -3,10 +3,16 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use lingtu_follow_core::{FollowConfig, GoalAdmissionUpdate};
+use lingtu_follow_rt::backends::{DosoGatewayVlmBackend, VlmBackend};
+use lingtu_follow_rt::{FollowGoalSink, FollowRuntime, FollowRuntimeConfig};
+use lingtu_cloud_ai::{
+    DosoAuthConfig, DosoGatewayClient, DosoGatewayConfig, RobotAgentRuntime, DEFAULT_NAV_PURPOSE,
+};
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
 use lingtu_pointcloud_codec::LtCloudSceneCache;
 use lingtu_recording_core_rs::recording_manager::{recording_state_name, RecordingState};
@@ -20,6 +26,7 @@ use crate::auth::AuthConfig;
 use crate::http_util::{iso_now_utc, unix_now_s};
 use crate::mode_controller::RuntimeModeController;
 use crate::proxy::UpstreamTarget;
+use crate::routes::agent::GatewayToolExecutor;
 use crate::static_ui::StaticUi;
 use crate::yunzhuo_bridge::{build_control_state, YunzhuoBridgeHandle};
 use crate::zenoh_bridge::{check_recording_catalog_active, resolve_recording_root};
@@ -54,6 +61,8 @@ pub struct GatewayConfig {
     pub inspection_dir: PathBuf,
     pub whep_url: String,
     pub agent_upstream: Option<String>,
+    pub cloud_gateway_url: Option<String>,
+    pub cloud_gateway_token: Option<String>,
     pub brainstem_admin_url: Option<String>,
     pub robot_model: String,
     pub no_zenoh: bool,
@@ -160,6 +169,16 @@ impl Default for GatewayConfig {
             5.0,
         );
 
+        let cloud_gateway_url = std::env::var("DOSO_VOICE_GATEWAY_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let cloud_gateway_token = std::env::var("DOSO_VOICE_GATEWAY_TOKEN")
+            .or_else(|_| std::env::var("DOSO_DEVICE_TOKEN"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Self {
             host: "0.0.0.0".to_owned(),
             port: DEFAULT_PORT,
@@ -170,6 +189,8 @@ impl Default for GatewayConfig {
             inspection_dir,
             whep_url,
             agent_upstream,
+            cloud_gateway_url,
+            cloud_gateway_token,
             brainstem_admin_url,
             robot_model,
             no_zenoh: false,
@@ -900,6 +921,9 @@ pub struct GatewayState {
     pub static_ui: StaticUi,
     pub whep_upstream: Option<UpstreamTarget>,
     pub agent_upstream: Option<UpstreamTarget>,
+    pub cloud_ai: Option<Arc<DosoGatewayClient>>,
+    pub cloud_agent: Option<Arc<RobotAgentRuntime>>,
+    pub follow: Arc<FollowRuntime>,
     pub backend: Arc<dyn RuntimeBackend>,
     pub mode_controller: RuntimeModeController,
     pub yunzhuo: Arc<YunzhuoBridgeHandle>,
@@ -932,6 +956,7 @@ impl GatewayState {
             .agent_upstream
             .as_deref()
             .and_then(|u| UpstreamTarget::parse(u).ok());
+        let cloud_ai = build_cloud_ai_client(&config);
         let mode_controller = RuntimeModeController::load(&config.modes_dir);
         let yunzhuo = Arc::new(YunzhuoBridgeHandle::new());
         let runtime_logs = RuntimeLogBuffer::default();
@@ -945,14 +970,30 @@ impl GatewayState {
         let (event_tx, _) = broadcast::channel(256);
         let (cloud_tx, _) = broadcast::channel(32);
 
-        Arc::new(Self {
+        let session_id = uuid::Uuid::new_v4().to_string();
+
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
+                state: weak.clone(),
+            });
+            let follow = build_follow_runtime(&session_id, sink, cloud_ai.as_ref());
+            let cloud_agent = cloud_ai.as_ref().map(|client| {
+                let exec = Arc::new(GatewayToolExecutor {
+                    state: weak.clone(),
+                });
+                RobotAgentRuntime::new(Arc::clone(client), exec)
+            });
+            Self {
             config,
             started_at: Instant::now(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            session_id,
             auth,
             static_ui,
             whep_upstream,
             agent_upstream,
+            cloud_ai,
+            cloud_agent,
+            follow,
             backend,
             mode_controller,
             yunzhuo,
@@ -976,6 +1017,7 @@ impl GatewayState {
             http_requests: AtomicU64::new(0),
             ws_connections: AtomicU64::new(0),
             shutdown_flag: AtomicBool::new(false),
+            }
         })
     }
 
@@ -1699,9 +1741,129 @@ impl GatewayState {
                 "mapping": true,
                 "exploration": true,
                 "video_whep": self.whep_upstream.is_some(),
-                "semantic_agent": self.agent_upstream.is_some(),
+                "semantic_agent": self.agent_upstream.is_some() || self.cloud_agent.is_some(),
                 "auth_enabled": self.auth.enabled(),
             }
         })
     }
+}
+
+
+fn build_cloud_ai_client(cfg: &GatewayConfig) -> Option<Arc<DosoGatewayClient>> {
+    let url = cfg.cloud_gateway_url.as_deref()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let mut auth = DosoAuthConfig::from_env();
+    if let Some(ref tok) = cfg.cloud_gateway_token {
+        auth.static_token = Some(tok.clone());
+    }
+    let client_cfg = DosoGatewayConfig {
+        gateway_url: url.to_owned(),
+        default_model: DEFAULT_NAV_PURPOSE.to_owned(),
+        default_purpose: DEFAULT_NAV_PURPOSE.to_owned(),
+        timeout: Duration::from_secs(90),
+        auth,
+    };
+    match DosoGatewayClient::new(client_cfg) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(err) => {
+            tracing::warn!("invalid cloud_gateway_url '{url}': {err}");
+            None
+        }
+    }
+}
+
+
+struct GatewayFollowSink {
+    state: Weak<GatewayState>,
+}
+
+impl FollowGoalSink for GatewayFollowSink {
+    fn dispatch_goal(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f64,
+        task_id: &str,
+        request_id: &str,
+        _product_session_id: &str,
+    ) -> Result<GoalAdmissionUpdate, String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("gateway_shutting_down".to_owned());
+        };
+        let req = GoalDispatch {
+            x,
+            y,
+            z,
+            yaw: Some(yaw),
+            task_id: task_id.to_owned(),
+            acceptance_radius_m: 0.35,
+            max_speed_mps: 0.0,
+            continue_motion: true,
+        };
+        let outcome = state.backend.send_nav_goal(&req)?;
+        Ok(GoalAdmissionUpdate {
+            action: "visual_servo".to_owned(),
+            task_id: if outcome.task_id.is_empty() {
+                task_id.to_owned()
+            } else {
+                outcome.task_id
+            },
+            request_id: if outcome.request_id.is_empty() {
+                request_id.to_owned()
+            } else {
+                outcome.request_id
+            },
+            accepted: outcome.accepted,
+            admission_unconfirmed: false,
+            state: if outcome.accepted { "accepted" } else { "rejected" }.to_owned(),
+            reason: outcome.reason,
+        })
+    }
+
+    fn cancel_goals(&self, task_ids: &[String], reason: &str, _product_session_id: &str) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let targets: Vec<String> = if task_ids.is_empty() {
+            vec![String::new()]
+        } else {
+            task_ids.to_vec()
+        };
+        for tid in targets {
+            let _ = state.backend.send_nav_simple(
+                enums::NavigationCommandKind::TASK_CANCEL,
+                &tid,
+                reason,
+            );
+        }
+    }
+
+    fn on_status(&self, status: Value) {
+        if let Some(state) = self.state.upgrade() {
+            state.emit_event("servo_status", status);
+        }
+    }
+
+    fn on_task_terminated(&self, follow_task_id: &str, reason: &str) {
+        tracing::info!("follow task {follow_task_id} terminated: {reason}");
+    }
+}
+
+fn build_follow_runtime(
+    session_id: &str,
+    sink: Arc<dyn FollowGoalSink>,
+    cloud_ai: Option<&Arc<DosoGatewayClient>>,
+) -> Arc<FollowRuntime> {
+    let vlm: Option<Arc<dyn VlmBackend>> = cloud_ai.map(|client| {
+        Arc::new(DosoGatewayVlmBackend::new(Arc::clone(client))) as Arc<dyn VlmBackend>
+    });
+    let mut follow_cfg = FollowRuntimeConfig::default();
+    follow_cfg.follow = FollowConfig {
+        product_session_id: session_id.to_owned(),
+        ..Default::default()
+    };
+    FollowRuntime::new(follow_cfg, None, None, vlm, sink)
 }

@@ -37,6 +37,7 @@ Usage: lingtu_gateway [OPTIONS]
   --inspection-dir DIR        Inspection storage directory (overrides LINGTU_INSPECTION_DIR)
   --whep-url URL              Local WHEP server URL (default: http://127.0.0.1:8889)
   --agent-upstream URL        Optional Python semantic AI sidecar base URL
+  --cloud-gateway-url URL     DOSO cloud AI gateway base URL (overrides DOSO_VOICE_GATEWAY_URL)
   --brainstem-admin-url URL   Brainstem admin HTTP base URL (default: http://127.0.0.1:5054)
   --robot-model MODEL         Robot hardware model (overrides LINGTU_ROBOT_MODEL)
   --no-zenoh                  Run with deterministic offline mock backend (no Zenoh bus)
@@ -107,6 +108,15 @@ pub fn parse_cli_args(args: &[String]) -> Result<GatewayConfig, CliParseError> {
             "--agent-upstream" => {
                 let raw = next(i)?.trim();
                 cfg.agent_upstream = if raw.is_empty() || raw == "-" {
+                    None
+                } else {
+                    Some(raw.to_owned())
+                };
+                i += 2;
+            }
+            "--cloud-gateway-url" => {
+                let raw = next(i)?.trim();
+                cfg.cloud_gateway_url = if raw.is_empty() || raw == "-" {
                     None
                 } else {
                     Some(raw.to_owned())

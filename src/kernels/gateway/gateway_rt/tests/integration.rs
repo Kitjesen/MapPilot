@@ -103,6 +103,8 @@ async fn spawn_server(
         inspection_dir: ws.root.join("inspection"),
         whep_url: "http://127.0.0.1:1".to_owned(),
         agent_upstream: None,
+        cloud_gateway_url: None,
+        cloud_gateway_token: None,
         brainstem_admin_url: None,
         robot_model: String::new(),
         no_zenoh: true,
@@ -2879,6 +2881,8 @@ async fn spawn_custom_server(
         inspection_dir: ws.root.join("inspection"),
         whep_url: "http://127.0.0.1:1".to_owned(),
         agent_upstream: None,
+        cloud_gateway_url: None,
+        cloud_gateway_token: None,
         brainstem_admin_url: None,
         robot_model: String::new(),
         no_zenoh: true,
@@ -4559,4 +4563,161 @@ async fn step4_recordings_streaming_mcap_and_inspection_parity() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(err["code"], "inspection_evidence_integrity_failed");
+}
+
+#[tokio::test]
+async fn pure_rust_cloud_ai_agent_navigates_poi_inspects_camera_and_tests_health() {
+    use axum::http::{HeaderMap, HeaderName};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let nav_calls = Arc::new(AtomicUsize::new(0));
+    let nav_calls_bg = Arc::clone(&nav_calls);
+    let vision_calls = Arc::new(AtomicUsize::new(0));
+    let vision_calls_bg = Arc::clone(&vision_calls);
+
+    let mock_cloud = Router::new()
+        .route(
+            "/voice/healthz",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"ok":true,"service":"doso-voice-gateway","upstreams":{"chat":true}}"#,
+                )
+            }),
+        )
+        .route(
+            "/voice/v1/chat/completions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let nav_calls = Arc::clone(&nav_calls_bg);
+                let vision_calls = Arc::clone(&vision_calls_bg);
+                async move {
+                    let _ = body;
+                    assert_eq!(headers["authorization"], "Bearer rust-test-token");
+                    let purpose = headers["x-voice-purpose"].to_str().unwrap();
+                    if purpose == "vision" {
+                        vision_calls.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "application/json"),
+                                (HeaderName::from_static("x-doso-provider"), "dashscope"),
+                                (HeaderName::from_static("x-doso-model"), "qwen3-vl-plus"),
+                                (HeaderName::from_static("x-doso-route-purpose"), "vision"),
+                                (HeaderName::from_static("x-doso-failover"), "false"),
+                            ],
+                            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"门口无障碍物"}}]}"#,
+                        )
+                            .into_response();
+                    }
+                    assert_eq!(purpose, "nav_plan");
+                    let n = nav_calls.fetch_add(1, Ordering::SeqCst);
+                    let resp_body = if n == 0 {
+                        r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"t1","type":"function","function":{"name":"navigate_to_poi","arguments":"{\"name\":\"charger\"}"}},{"id":"t2","type":"function","function":{"name":"inspect_camera","arguments":"{\"question\":\"前方有没有障碍？\"}"}}]}}]}"#
+                    } else {
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"已前往充电桩，画面显示门口无障碍物。"}}]}"#
+                    };
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (HeaderName::from_static("x-doso-provider"), "dashscope"),
+                            (HeaderName::from_static("x-doso-model"), "kimi-k3.1-pro"),
+                            (HeaderName::from_static("x-doso-route-purpose"), "nav_plan"),
+                            (HeaderName::from_static("x-doso-failover"), "false"),
+                        ],
+                        resp_body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_addr = cloud_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cloud_listener, mock_cloud).await;
+    });
+
+    let srv = spawn_server("rust_cloud_agent", |cfg, ws| {
+        cfg.agent_upstream = None;
+        cfg.cloud_gateway_url = Some(format!("http://{cloud_addr}/voice"));
+        cfg.cloud_gateway_token = Some("rust-test-token".to_owned());
+        let map_dir = ws.maps_dir.join("office_hq");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "office_hq\n").unwrap();
+        fs::write(
+            map_dir.join("pois.json"),
+            r#"[{"id":"p1","name":"charger","x":4.2,"y":-1.5,"z":0.0,"yaw":1.57,"label":"充电桩","notes":""}]"#,
+        )
+        .unwrap();
+    })
+    .await;
+    srv.mock.set_camera_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9], 640, 480);
+
+    // 1. /api/v1/agent/options reports doso_gateway routes with zero local keys
+    let (st, opts) = http_json(srv.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(opts["available"], true);
+    assert_eq!(opts["provider"], "doso_gateway");
+    assert_eq!(opts["default_model"], "nav_plan");
+
+    // 2. /api/v1/agent/connections/test verifies live /voice/healthz
+    let (st, conn) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/agent/connections/test",
+        &[],
+        Some(json!({"provider": "doso_gateway"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conn["ok"], true);
+    assert_eq!(conn["endpoint_verified"], true);
+
+    // 3. POST /api/v1/instruction drives pure-Rust agent -> navigate_to_poi + inspect_camera
+    let (st, sub) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/instruction",
+        &[],
+        Some(json!({"text": "去充电桩看看有没有障碍"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sub["accepted"], true);
+    assert_eq!(sub["executor"], "rust_agent");
+    let run_id = sub["run_id"].as_str().unwrap().to_owned();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let final_run = loop {
+        let (st, run) = http_json(
+            srv.addr,
+            Method::GET,
+            &format!("/api/v1/agent/runs/{run_id}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(run["found"], true);
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(std::time::Instant::now() < deadline, "rust agent run timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(final_run["state"], "completed");
+    assert_eq!(final_run["provider"], "dashscope");
+    assert_eq!(final_run["model"], "kimi-k3.1-pro");
+    assert_eq!(final_run["steps"].as_array().unwrap().len(), 2);
+    assert!(final_run["reply"].as_str().unwrap().contains("门口无障碍物"));
+    assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
+
+    // Confirm real navigation goal was dispatched into GatewayState telemetry
+    let (st, nav) = http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(nav["state"], "EXECUTING");
 }

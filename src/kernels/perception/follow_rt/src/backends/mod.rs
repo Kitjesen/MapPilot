@@ -1,5 +1,6 @@
 //! Pluggable detector, appearance encoder, and VLM backends for `lingtu_follow_rt`.
 
+pub mod doso_gateway;
 pub mod mock;
 pub mod remote_http;
 pub mod trt_ffi;
@@ -10,6 +11,7 @@ use std::pin::Pin;
 use lingtu_follow_core::{Detection2D, ImageBgr};
 use serde_json::Value;
 
+pub use doso_gateway::DosoGatewayVlmBackend;
 pub use mock::{MockAppearanceBackend, MockDetectorBackend, MockVlmBackend};
 pub use remote_http::{OpenAiVlmBackend, RemoteVisionBackend};
 pub use trt_ffi::{TrtDinoBackend, TrtYoloBackend};
