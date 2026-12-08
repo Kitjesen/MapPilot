@@ -1153,17 +1153,7 @@ impl FreeVoxelMap {
         let lx_min = (x0 as i64) - (self.origin[0] as i64);
         let ly_min = (y0 as i64) - (self.origin[1] as i64);
         let lz_min = (z0 as i64) - (self.origin[2] as i64);
-        if lx_min < 0
-            || ly_min < 0
-            || lz_min < 0
-            || (lx_min as usize) + sx_grid > self.sx
-            || (ly_min as usize) + sy_grid > self.sy
-            || (lz_min as usize) + sz_grid > self.sz
-        {
-            return None;
-        }
-        let lx_min_u = lx_min as usize;
-        let ly_min_u = ly_min as usize;
+        let z_all_in_ring = lz_min >= 0 && (lz_min as usize) + sz_grid <= self.sz;
         let ring_sx = self.sx;
         let ring_sy = self.sy;
         let ring_sz = self.sz;
@@ -1171,13 +1161,60 @@ impl FreeVoxelMap {
         let rx = self.ring_off[0];
         let ry = self.ring_off[1];
         let rz = self.ring_off[2];
+        let origin_x = self.origin[0];
+        let origin_y = self.origin[1];
         let origin_z = self.origin[2];
         let plane_w = sy_grid * row_words;
+
+        // Pre-promote any overflow entries that fall inside the active ring and are marked
+        // pure-free this frame, preventing a wide out-of-ring `overflow_bbox` from forcing
+        // hundreds of thousands of in-ring words onto the slow HashMap fallback.
+        let mut has_ov = false;
+        if !self.overflow.is_empty() {
+            let mut matched_ov: Vec<VoxelKey> = Vec::new();
+            let sx_u64 = sx_grid as u64;
+            let sy_u64 = sy_grid as u64;
+            let sz_u64 = sz_grid as u64;
+            let rsx_u64 = ring_sx as u64;
+            let rsy_u64 = ring_sy as u64;
+            let rsz_u64 = ring_sz as u64;
+            for &key in self.overflow.keys() {
+                let rlx = (key.x as i64 - origin_x as i64) as u64;
+                let rly = (key.y as i64 - origin_y as i64) as u64;
+                let rlz = (key.z as i64 - origin_z as i64) as u64;
+                if rlx >= rsx_u64 || rly >= rsy_u64 || rlz >= rsz_u64 {
+                    continue;
+                }
+                let kx = (key.x as i64 - x0 as i64) as u64;
+                let ky = (key.y as i64 - y0 as i64) as u64;
+                let kz = (key.z as i64 - z0 as i64) as u64;
+                if kx < sx_u64 && ky < sy_u64 && kz < sz_u64 {
+                    let kzu = kz as usize;
+                    if (free_z_dirty[kzu >> 6] & (1u64 << (kzu & 63))) == 0 {
+                        continue;
+                    }
+                    let kxu = kx as usize;
+                    let wi = kzu * plane_w + (ky as usize) * row_words + (kxu >> 6);
+                    let mask = 1u64 << (kxu & 63);
+                    if ((seen_words[wi] & !dilated_words[wi]) & mask) != 0 {
+                        matched_ov.push(key);
+                    }
+                }
+            }
+            for key in matched_ov {
+                if let Some(p) = self.ring_index(key.x, key.y, key.z) {
+                    self.mark_ring_cell(p, key, stamp_id, stamp_s);
+                    if self.cells[p] == 0 {
+                        // Ultra-rare >65535-frame re-spill back into overflow; keep bbox guard on.
+                        has_ov = true;
+                    }
+                }
+            }
+        }
         let sid_u32 = stamp_id as u32;
         let sid_usize = stamp_id as usize;
         let alive: &[bool] = &self.stamp_alive;
         let ov_bbox = self.overflow_bbox;
-        let has_ov = !self.overflow.is_empty();
 
         let total_raycast = AtomicUsize::new(0);
         let total_added = AtomicUsize::new(0);
@@ -1222,9 +1259,25 @@ impl FreeVoxelMap {
                 let z_may_hit_ov = has_ov && gz >= ov_bbox[4] && gz <= ov_bbox[5];
                 for ky in 0..sy_grid {
                     let gy = y0 + ky as i32;
-                    let py = ring_wrap_add(ry, ly_min_u + ky, ring_sy);
-                    let row_off = py * ring_sx;
                     let wi_row = wi_plane + ky * row_words;
+                    let ly_i = ly_min + ky as i64;
+                    if (ly_i as u64) >= (ring_sy as u64) {
+                        for wx in 0..row_words {
+                            let wi = wi_row + wx;
+                            let w_seen = seen_words[wi];
+                            if w_seen == 0 {
+                                continue;
+                            }
+                            local_raycast += w_seen.count_ones() as usize;
+                            let w_pure = w_seen & !dilated_words[wi];
+                            if w_pure != 0 {
+                                local_ov_words.push((x0 + ((wx << 6) as i32), gy, gz, w_pure));
+                            }
+                        }
+                        continue;
+                    }
+                    let py = ring_wrap_add(ry, ly_i as usize, ring_sy);
+                    let row_off = py * ring_sx;
                     let yz_may_hit_ov = z_may_hit_ov && gy >= ov_bbox[2] && gy <= ov_bbox[3];
                     for wx in 0..row_words {
                         let wi = wi_row + wx;
@@ -1238,13 +1291,53 @@ impl FreeVoxelMap {
                             continue;
                         }
                         let gx_base = x0 + ((wx << 6) as i32);
-                        if yz_may_hit_ov && gx_base + 63 >= ov_bbox[0] && gx_base <= ov_bbox[1] {
+                        let lx_i = lx_min + ((wx << 6) as i64);
+                        if lx_i < 0
+                            || (lx_i as usize) + 64 > ring_sx
+                            || (yz_may_hit_ov
+                                && gx_base + 63 >= ov_bbox[0]
+                                && gx_base <= ov_bbox[1])
+                        {
                             local_ov_words.push((gx_base, gy, gz, w_pure));
                             continue;
                         }
-                        let lx0 = lx_min_u + (wx << 6);
+                        let lx0 = lx_i as usize;
                         let no_wrap = rx + lx0 + 64 <= ring_sx;
                         let flat_base = row_off + rx + lx0;
+                        if w_pure == u64::MAX && no_wrap {
+                            let dst = &mut slice[flat_base..flat_base + 64];
+                            for (tz, cell) in dst.iter_mut().enumerate() {
+                                let raw = *cell;
+                                let old_id = (raw & 0xFFFF) as usize;
+                                if old_id == sid_usize {
+                                    continue;
+                                }
+                                if old_id == 0 || !alive[old_id] {
+                                    *cell = (1u32 << 16) | sid_u32;
+                                    local_added += 1;
+                                    local_new_live += 1;
+                                } else {
+                                    let frames = raw >> 16;
+                                    dec_buf[old_id] += 1;
+                                    touched_dec = true;
+                                    if frames < FREE_RING_MAX_FRAMES {
+                                        *cell = ((frames + 1) << 16) | sid_u32;
+                                        local_added += 1;
+                                    } else {
+                                        *cell = 0;
+                                        local_spills.push((
+                                            VoxelKey {
+                                                x: gx_base + tz as i32,
+                                                y: gy,
+                                                z: gz,
+                                            },
+                                            frames + 1,
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         while w_pure != 0 {
                             let tz = w_pure.trailing_zeros() as usize;
                             w_pure &= w_pure - 1;
@@ -1358,7 +1451,44 @@ impl FreeVoxelMap {
         for (gx_base, gy, gz, w_pure) in ov_words {
             self.mark_free_row_word(gx_base, gy, gz, w_pure, Some(stamp_id), stamp_s);
         }
-        Some(total_raycast.load(Ordering::Relaxed))
+        let mut extra_raycast = 0usize;
+        if !z_all_in_ring {
+            for kz in 0..sz_grid {
+                let gz = z0 + kz as i32;
+                let lz_i = (gz as i64) - (origin_z as i64);
+                if (lz_i as u64) < (ring_sz as u64) {
+                    continue;
+                }
+                if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                    continue;
+                }
+                let wi_plane = kz * plane_w;
+                for ky in 0..sy_grid {
+                    let gy = y0 + ky as i32;
+                    let wi_row = wi_plane + ky * row_words;
+                    for wx in 0..row_words {
+                        let wi = wi_row + wx;
+                        let w_seen = seen_words[wi];
+                        if w_seen == 0 {
+                            continue;
+                        }
+                        extra_raycast += w_seen.count_ones() as usize;
+                        let w_pure = w_seen & !dilated_words[wi];
+                        if w_pure != 0 {
+                            self.mark_free_row_word(
+                                x0 + ((wx << 6) as i32),
+                                gy,
+                                gz,
+                                w_pure,
+                                Some(stamp_id),
+                                stamp_s,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(total_raycast.load(Ordering::Relaxed) + extra_raycast)
     }
 
     /// Fast bulk row marking for all set bits in a 64-bit word `w_pure` guaranteed absent
@@ -1736,8 +1866,22 @@ impl LocalBitGrid3D {
         self.stride_y = self.row_words << 6;
         self.stride_z = self.stride_y * (self.sy as usize);
         let needed_words = self.row_words * (self.sy as usize) * (self.sz as usize);
-        self.words.clear();
-        self.words.resize(needed_words + 1, 0);
+        let target_len = needed_words + 1;
+        if self.words.len() < target_len {
+            self.words.resize(target_len, 0);
+        } else {
+            self.words.truncate(target_len);
+        }
+        if target_len >= 32_768 && worker_pool::worker_threads() > 1 {
+            const CHUNK: usize = 4096;
+            let full = (target_len / CHUNK) * CHUNK;
+            worker_pool::parallel_for_chunks_mut(&mut self.words[..full], CHUNK, 1, |_, sub| {
+                sub.fill(0);
+            });
+            self.words[full..target_len].fill(0);
+        } else {
+            self.words.fill(0);
+        }
     }
 
     #[inline(always)]
@@ -1765,6 +1909,7 @@ impl LocalBitGrid3D {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct DenseSlot {
     pub(super) gen: u32,
@@ -1774,12 +1919,14 @@ pub(super) struct DenseSlot {
 
 /// Generation-stamped flat 3D index grid: O(1) zero-memset clear and direct
 /// array indexing for bounded local inflation/coarsening without hash probes.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(super) struct DenseIndexGrid3D {
     pub(super) slots: Vec<DenseSlot>,
     pub(super) gen: u32,
 }
 
+#[allow(dead_code)]
 impl DenseIndexGrid3D {
     pub(super) fn prepare(&mut self, total_cells: usize) -> u32 {
         if self.slots.len() < total_cells {

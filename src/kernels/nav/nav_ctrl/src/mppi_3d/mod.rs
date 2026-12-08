@@ -141,7 +141,11 @@ struct PrecompPred {
     stop_r_sq: f64,
     tube_r: f64,
     tube_r_sq: f64,
+    tube_cull_r_sq: f64,
     inv_tube_r: f64,
+    inv_rlen: f64,
+    broad_cull_sq: f64,
+    broad_cull_early_sq: f64,
     rdx: f64,
     rdy: f64,
     inv_rlen_sq: f64,
@@ -167,7 +171,11 @@ impl Default for PrecompPred {
             stop_r_sq: 0.0,
             tube_r: 0.0,
             tube_r_sq: 0.0,
+            tube_cull_r_sq: 0.0,
             inv_tube_r: 0.0,
+            inv_rlen: 0.0,
+            broad_cull_sq: 0.0,
+            broad_cull_early_sq: 0.0,
             rdx: 0.0,
             rdy: 0.0,
             inv_rlen_sq: 0.0,
@@ -699,7 +707,11 @@ impl Mppi3dController {
             (init_exec_u, 0.0)
         };
 
-        self.prepare_pred_cache(grid, pos, start_cy, start_sy, cyl_off);
+        let max_step_disp = (v_max.max(init_exec_u[0].abs()).max(inflight_u[0].abs())
+            + v_max.max(init_exec_u[1].abs()))
+            * HORIZON_DT_S
+            + 0.05;
+        self.prepare_pred_cache(grid, pos, start_cy, start_sy, cyl_off, max_step_disp);
         let flat_plane = if self.ref_is_flat {
             esdf.flat_plane(pos)
         } else {
@@ -1777,13 +1789,8 @@ impl Mppi3dController {
         };
         let n = pts.len();
 
-        // Compute total path length and find closest segment with forward cursor bias.
-        let mut cum_s = 0.0;
-        let mut total_len = 0.0;
-        for i in 0..(n - 1) {
-            total_len += (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
-        }
-
+        // Find closest segment with forward cursor bias, then compute total_len, cum_s, and
+        // seg_len in a single pass.
         let search_lo = self.path_cursor.saturating_sub(4).min(n - 2);
         let search_hi = (self.path_cursor + 24).min(n - 2);
         let (mut best_seg, mut best_t, mut best_d2) =
@@ -1799,11 +1806,19 @@ impl Mppi3dController {
         let _ = best_d2;
         self.path_cursor = best_seg;
 
-        for i in 0..best_seg {
-            cum_s += (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
+        let mut cum_s = 0.0;
+        let mut total_len = 0.0;
+        let mut seg_len = 0.0;
+        for i in 0..(n - 1) {
+            let dx = pts[i + 1][0] - pts[i][0];
+            let dy = pts[i + 1][1] - pts[i][1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if i == best_seg {
+                cum_s = total_len;
+                seg_len = len;
+            }
+            total_len += len;
         }
-        let seg_len = (pts[best_seg + 1][0] - pts[best_seg][0])
-            .hypot(pts[best_seg + 1][1] - pts[best_seg][1]);
         let start_s = cum_s + best_t * seg_len;
         let progress = if total_len > 1e-4 {
             (start_s / total_len).clamp(0.0, 1.0)
