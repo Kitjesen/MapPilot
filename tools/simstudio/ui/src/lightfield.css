@@ -1162,7 +1162,7 @@
   height: calc(100dvh - 3.8125rem);
   min-height: 38.1875rem;
   overflow: hidden;
-  background-image: url("/assets/world-forge/factory-park-authoring-preview.png");
+  background-image: url("/assets/world-forge/factory-park-authoring-preview.webp");
   background-position: center center;
   background-size: cover;
   isolation: isolate;

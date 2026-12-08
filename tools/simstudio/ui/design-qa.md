@@ -26,7 +26,7 @@ Blocked for the same reason. The intended focused regions are the 61 px topbar, 
 
 **Static implementation evidence**
 
-- The full-bleed canvas uses `/assets/world-forge/factory-park-authoring-preview.png`.
+- The full-bleed canvas uses `/assets/world-forge/factory-park-authoring-preview.webp`.
 - Eight individual asset thumbnails are present; ThunderV4 uses the black wheeled-leg form.
 - The interface labels the background as `Authoring preview · not a live UE frame` and demo collaborators as `3 demo`.
 - The prompt, tool selection, asset selection, road properties, navigation toggle, inspector close/open, Save, Run routing, refresh, and message dismissal have executable handlers.
