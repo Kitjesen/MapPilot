@@ -304,13 +304,52 @@ pub fn undistort_scan_points(
         return Ok(());
     }
 
-    let mut pt_idx = 0usize;
-    let n_pts = points.len();
+    let mut intervals = Vec::with_capacity(imu_poses.len() - 1);
     for pair in imu_poses.windows(2) {
-        let kin = IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?;
+        intervals.push(IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?);
+    }
+
+    // Check monotonic timestamps once (~15 us for 30k pts); when sorted (normal LiDAR scans),
+    // parallelize directly across disjoint point chunks with bit-for-bit identical results.
+    let n_pts = points.len();
+    let mut is_monotonic = true;
+    for w in points.windows(2) {
+        if !(w[0].curvature <= w[1].curvature) {
+            is_monotonic = false;
+            break;
+        }
+    }
+    if is_monotonic && n_pts >= 2048 {
+        let last_limit = intervals[intervals.len() - 1].tail_offset_limit;
+        crate::worker_pool::parallel_for_chunks(points, 1024, |_, chunk| {
+            let first_t = (chunk[0].curvature as f64) * 1e-3;
+            if first_t > last_limit {
+                return;
+            }
+            let mut iv = intervals.partition_point(|k| k.tail_offset_limit < first_t);
+            let n_iv = intervals.len();
+            for pt in chunk.iter_mut() {
+                let point_time = (pt.curvature as f64) * 1e-3;
+                while iv < n_iv && point_time > intervals[iv].tail_offset_limit {
+                    iv += 1;
+                }
+                if iv >= n_iv {
+                    break;
+                }
+                let p_le = intervals[iv].deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
+                pt.x = p_le[0];
+                pt.y = p_le[1];
+                pt.z = p_le[2];
+            }
+        });
+        return Ok(());
+    }
+
+    let mut pt_idx = 0usize;
+    for kin in &intervals {
         while pt_idx < n_pts {
             let pt = &mut points[pt_idx];
-            let point_time = (pt.curvature as f64) / 1000.0;
+            let point_time = (pt.curvature as f64) * 1e-3;
             if point_time > kin.tail_offset_limit {
                 break;
             }
@@ -356,12 +395,67 @@ pub fn undistort_scan_strided(
         return Ok(());
     }
 
-    let mut pt_idx = 0usize;
+    let mut intervals = Vec::with_capacity(imu_poses.len() - 1);
     for pair in imu_poses.windows(2) {
-        let kin = IntervalKinematics::from_pair(&r_le_w, t_le_w, &pair[0], &pair[1])?;
+        intervals.push(IntervalKinematics::from_pair(
+            &r_le_w, t_le_w, &pair[0], &pair[1],
+        )?);
+    }
+
+    let mut is_monotonic = true;
+    for i in 1..point_count {
+        let prev = buf[(i - 1) * stride_floats + curvature_offset];
+        let cur = buf[i * stride_floats + curvature_offset];
+        if !(prev <= cur) {
+            is_monotonic = false;
+            break;
+        }
+    }
+    if is_monotonic && point_count >= 2048 {
+        let last_limit = intervals[intervals.len() - 1].tail_offset_limit;
+        crate::worker_pool::parallel_for_chunks_aligned(
+            &mut buf[..required_floats],
+            stride_floats,
+            1024,
+            |_, chunk| {
+                let n_local = chunk.len() / stride_floats;
+                let first_t = (chunk[curvature_offset] as f64) * 1e-3;
+                if first_t > last_limit {
+                    return;
+                }
+                let mut iv = intervals.partition_point(|k| k.tail_offset_limit < first_t);
+                let n_iv = intervals.len();
+                for j in 0..n_local {
+                    let base = j * stride_floats;
+                    let point_time = (chunk[base + curvature_offset] as f64) * 1e-3;
+                    while iv < n_iv && point_time > intervals[iv].tail_offset_limit {
+                        iv += 1;
+                    }
+                    if iv >= n_iv {
+                        break;
+                    }
+                    let p_le = intervals[iv].deskew_point(
+                        &r_il,
+                        t_il,
+                        chunk[base + xyz_offset],
+                        chunk[base + xyz_offset + 1],
+                        chunk[base + xyz_offset + 2],
+                        point_time,
+                    );
+                    chunk[base + xyz_offset] = p_le[0];
+                    chunk[base + xyz_offset + 1] = p_le[1];
+                    chunk[base + xyz_offset + 2] = p_le[2];
+                }
+            },
+        );
+        return Ok(());
+    }
+
+    let mut pt_idx = 0usize;
+    for kin in &intervals {
         while pt_idx < point_count {
             let base = pt_idx * stride_floats;
-            let point_time = (buf[base + curvature_offset] as f64) / 1000.0;
+            let point_time = (buf[base + curvature_offset] as f64) * 1e-3;
             if point_time > kin.tail_offset_limit {
                 break;
             }

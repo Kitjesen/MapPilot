@@ -41,6 +41,7 @@ pub mod scan_grid;
 pub mod terrain;
 
 pub mod ffi;
+pub(crate) mod worker_pool;
 pub use ffi::*;
 
 use body::{LtNavBodyPart, LtNavPreparedPart, LtNavTerrainSurface};

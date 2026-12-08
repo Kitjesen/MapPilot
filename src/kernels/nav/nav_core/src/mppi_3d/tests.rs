@@ -3458,6 +3458,7 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         inflight_u: [0.0; 3],
         delay_frac: 0.0,
         start_s,
+        z_ref_offset: 0.0,
         target_s: (start_s + 1.4).min(ctrl.ref_total_s),
         target_pt: [1.4, 0.0, 0.45],
         goal_xyz: [2.5, 0.0, 0.45],
@@ -3473,6 +3474,7 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         ref_blocked_ahead: false,
         bypass_lat: 0.0,
         reverse_yield: false,
+        start_esdf,
         departure_floor: (start_esdf - 0.04).max(0.31 * 0.50),
         esdf_valid: true,
         esdf_safe_shell: 0.31 + 0.75 * 0.05 + 0.05 + 0.02,
@@ -3802,4 +3804,244 @@ fn dynamic_evasion_parity_50hz_and_100hz() {
             "dt={dt}: minimum separation {min_ped_dist:.3} m too close to pedestrian"
         );
     }
+}
+
+// In an open hall with converging multi-actor threats, MPPI must execute a live escape velocity
+// instead of freezing at zero speed or reporting a large yaw error that triggers safety-stop loops.
+#[test]
+fn open_hall_multi_threat_escapes_without_freeze() {
+    let pts = Vec::new();
+    let pos = [0.0, 0.0, 0.45];
+    let yaw = 0.0;
+    let preds = vec![
+        LtScanPrediction {
+            start_x: 1.4,
+            start_y: 0.0,
+            end_x: 0.1,
+            end_y: 0.0,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 1.3,
+            start_y: 0.9,
+            end_x: 0.2,
+            end_y: 0.1,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 1.2,
+            start_y: -1.1,
+            end_x: 0.4,
+            end_y: -0.2,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+        LtScanPrediction {
+            start_x: 2.0,
+            start_y: 0.3,
+            end_x: 0.5,
+            end_y: -0.3,
+            radius: 0.78,
+            min_z: 0.0,
+            max_z: 1.7,
+        },
+    ];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, preds, 1.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let ref_path = [[0.0, 0.0, 0.45], [5.0, 0.0, 0.45]];
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let outcome = ctrl.step(
+        pos,
+        yaw,
+        LtNavTwist::default(),
+        &ref_path,
+        [5.0, 0.0, 0.45],
+        None,
+        false,
+        0.10,
+        &cfg,
+        &view,
+        &esdf,
+    );
+    match outcome {
+        Mppi3dStepOutcome::Command {
+            twist,
+            execution_frozen,
+            yaw_error_rad,
+            ..
+        } => {
+            assert!(!execution_frozen, "open-hall multi-threat escape must not freeze");
+            let motion = twist.vx.hypot(twist.vy) + twist.wz.abs();
+            assert!(
+                motion > 0.10,
+                "expected active escape command, got ({:.3},{:.3},{:.3})",
+                twist.vx,
+                twist.vy,
+                twist.wz
+            );
+            assert!(
+                yaw_error_rad.abs() <= 1e-6,
+                "active dynamic escape must suppress yaw-align safety stop (got {yaw_error_rad:.3})"
+            );
+        }
+        other => panic!("expected live escape Command, got {other:?}"),
+    }
+}
+
+// Static MLS-vs-odom Z offset on a 3D slope must not levitate rollouts over a low rock ledge.
+#[test]
+fn near_z_anchor_blocks_ledge_jump() {
+    let slope = 0.05_f64;
+    let mut pts = Vec::new();
+    // Low protruding rock ledge sitting on the slope (z = 0.33 + x*slope, inflates +0.20 m to
+    // 0.53 + x*slope: hits robot body at 0.45 + x*slope, but would be missed if rollouts jumped
+    // +0.10 m/step toward an elevated MLS z_ref).
+    let mut x = 1.00_f32;
+    while x <= 1.35 {
+        let lz = 0.33 + x * slope as f32;
+        let mut y = -0.45_f32;
+        while y <= 0.20 {
+            pts.extend_from_slice(&[x, y, lz, lz]);
+            y += 0.05;
+        }
+        x += 0.05;
+    }
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let ref_path = [
+        [0.0, 0.0, 0.61],
+        [1.5, 0.0, 0.61 + 1.5 * slope],
+        [3.0, 0.0, 0.61 + 3.0 * slope],
+    ];
+    let goal = [3.0, 0.0, 0.61 + 3.0 * slope];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, [1.0, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+    let mut ctrl = Mppi3dController::new();
+    let cfg = Mppi3dConfig::default();
+    let mut vel = LtNavTwist::default();
+    let mut reached = false;
+    let mut max_y = 0.0_f64;
+    let dt = 0.02;
+
+    for tick in 1..=500 {
+        let t = tick as f64 * dt;
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        let (z_lo, z_hi) = Mppi3dController::local_z_bounds(pos, &ref_path, 0.17);
+        esdf.update_if_needed_for_z_range(&view, pos, z_lo, z_hi, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let alpha = dt / 0.12;
+                vel.vx += alpha * (twist.vx - vel.vx);
+                vel.vy += alpha * (0.35 * twist.vy - vel.vy);
+                vel.wz += alpha * (twist.wz - vel.wz);
+                pos[0] += (vel.vx * yaw.cos() - vel.vy * yaw.sin()) * dt;
+                pos[1] += (vel.vx * yaw.sin() + vel.vy * yaw.cos()) * dt;
+                pos[2] = 0.45 + pos[0] * slope;
+                yaw = normalize_angle(yaw + vel.wz * dt);
+                max_y = max_y.max(pos[1]);
+                assert_eq!(
+                    view.cylinder_occupancy(pos, yaw),
+                    0,
+                    "levitated into low rock ledge at {pos:?} yaw={yaw:.2}"
+                );
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("unexpected block ({r}) at {pos:?}"),
+        }
+    }
+    assert!(reached, "should detour around low ledge and reach goal: ended at {pos:?}");
+    assert!(max_y > 0.35, "should detour toward +y around ledge: max_y={max_y:.3}");
+}
+
+// While starting inside inflated margin (`occ != 0`), rollouts for t>=1 must not ratchet below start_esdf.
+#[test]
+fn margin_escape_blocks_ratchet() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, 0.45, -1.5, 0.45, 1.5);
+    // Front cylinder center at x=0.17 is 0.28 m from wall x=0.45 (< 0.31 m radius -> occ != 0).
+    let pos = [0.0, 0.0, 0.45];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    assert_ne!(view.cylinder_occupancy(pos, 0.0), 0);
+    let start_esdf = esdf.twin_cylinder_distance_pitched(pos, 1.0, 0.0, 0.17, 0.0) as f64;
+    let ref_path = [[0.0, 0.0, 0.45], [2.5, 0.0, 0.45]];
+    let mut ctrl = Mppi3dController::new();
+    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, [2.5, 0.0, 0.45]);
+    let ctx = RolloutCtx {
+        start_pos: pos,
+        start_yaw: 0.0,
+        start_cy: 1.0,
+        start_sy: 0.0,
+        init_exec_u: [0.0; 3],
+        inflight_u: [0.0; 3],
+        delay_frac: 0.0,
+        start_s,
+        z_ref_offset: 0.0,
+        target_s: (start_s + 1.4).min(ctrl.ref_total_s),
+        target_pt: [1.4, 0.0, 0.45],
+        goal_xyz: [2.5, 0.0, 0.45],
+        goal_yaw_sc: None,
+        align_terminal_yaw: false,
+        v_max: 0.8,
+        acc_rad: 0.25,
+        cyl_rad: 0.31,
+        cyl_off: 0.17,
+        in_start_margin: true,
+        on_stair_now: false,
+        in_stair_regime: false,
+        ref_blocked_ahead: false,
+        bypass_lat: 0.0,
+        reverse_yield: false,
+        start_esdf,
+        departure_floor: (start_esdf - 0.04).max(0.31 * 0.50),
+        esdf_valid: true,
+        esdf_safe_shell: 0.31 + 0.75 * 0.05 + 0.05 + 0.02,
+        esdf_hard_reject: (0.31_f64 - 0.05 - 0.02).max(0.05),
+        eff_esdf_margin: 0.36,
+        inv_margin: 1.0 / 0.36,
+        crit_margin: 0.10,
+        inv_crit: 10.0,
+        cross_w: 4.2,
+        inv_two_acc: 1.0 / 2.4,
+        end_goal_s_thr: ctrl.ref_total_s - 0.35,
+        v_bound_dt: 0.11,
+        flat_plane: None,
+        flat_z_slice: None,
+        flat_occ_plane: None,
+        flat_occ_z: None,
+        actuator: ActuatorModel::quadruped_default(),
+        grid: &view,
+        esdf: &esdf,
+    };
+    // Creep forward at 0.12 m/s toward the wall: t=0 moves within 4 cm slack,
+    // t=1 moves deeper below start_esdf while still occ != 0 -> must be rejected.
+    let creep_into_wall = [[0.12, 0.0, 0.0]; HORIZON_STEPS];
+    let eval = ctrl.evaluate_rollout_impl::<false, false, false, true>(
+        &creep_into_wall,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    assert!(
+        !eval.feasible,
+        "creeping deeper into wall from occ!=0 must be infeasible (cost={:.2})",
+        eval.cost
+    );
 }

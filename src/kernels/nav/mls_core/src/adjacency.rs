@@ -5,6 +5,128 @@ const PARALLEL_THRESHOLD_CELLS: usize = 4096;
 const MAX_THREADS: usize = 8;
 const FLAT_TILE_SHIFT: i32 = 3;
 const MAX_FLAT_TILES: usize = 16_384;
+const MAX_XMAJ_SINGLE_Z_CELLS: usize = 4_000_000;
+const XMAJ_MIN_CELLS: usize = 131_072;
+
+/// Temporary X-major single-level column cache aligned with `(x, y, z)` cell scan order.
+/// Encodes each column's level in one `i32` (`i32::MIN` = empty, `z` = single-level,
+/// `i32::MAX` = multi-level fallback to `DenseCols`), cutting random 3-array DRAM misses
+/// during 48-column rise scans and stencil checks on 3D multi-floor/sloped maps.
+struct XmajCache<'a> {
+    dense: DenseCols<'a>,
+    single_z: Vec<i32>,
+    single_idx: Vec<u32>,
+}
+
+impl<'a> XmajCache<'a> {
+    fn try_build(dense: DenseCols<'a>) -> Option<Self> {
+        let total = dense.width.checked_mul(dense.height)?;
+        if total == 0 || total > MAX_XMAJ_SINGLE_Z_CELLS {
+            return None;
+        }
+        let w = dense.width;
+        let h = dense.height;
+        let mut single_z = vec![i32::MIN; total];
+        let mut single_idx = vec![0u32; total];
+        for y in 0..h {
+            let y_row = y * w;
+            for x in 0..w {
+                let dslot = y_row + x;
+                let len = dense.lens[dslot];
+                if len == 0 {
+                    continue;
+                }
+                let xslot = x * h + y;
+                if len == 1 {
+                    let (tz, idx) = dense.values[dense.starts[dslot] as usize];
+                    single_z[xslot] = tz;
+                    single_idx[xslot] = idx;
+                } else {
+                    single_z[xslot] = i32::MAX;
+                }
+            }
+        }
+        Some(Self {
+            dense,
+            single_z,
+            single_idx,
+        })
+    }
+
+    #[inline(always)]
+    fn find_z(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dx = x.wrapping_sub(self.dense.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.dense.min_y) as u32 as usize;
+        if dx >= self.dense.width || dy >= self.dense.height {
+            return None;
+        }
+        let xslot = dx * self.dense.height + dy;
+        let sz = self.single_z[xslot];
+        if sz == z {
+            return Some(self.single_idx[xslot]);
+        }
+        if sz != i32::MAX {
+            return None;
+        }
+        self.dense.find_z_slot(dy * self.dense.width + dx, z)
+    }
+
+    #[inline(always)]
+    fn has_level(&self, x: i32, y: i32, z_lo: i32, z_hi: i32) -> bool {
+        let dx = x.wrapping_sub(self.dense.min_x) as u32 as usize;
+        let dy = y.wrapping_sub(self.dense.min_y) as u32 as usize;
+        if dx >= self.dense.width || dy >= self.dense.height {
+            return false;
+        }
+        let xslot = dx * self.dense.height + dy;
+        let sz = self.single_z[xslot];
+        if sz == i32::MIN {
+            return false;
+        }
+        if sz != i32::MAX {
+            return sz >= z_lo && sz <= z_hi;
+        }
+        let dslot = dy * self.dense.width + dx;
+        let start = self.dense.starts[dslot] as usize;
+        let len = self.dense.lens[dslot] as usize;
+        let levels = &self.dense.values[start..start + len];
+        if len <= 8 {
+            levels.iter().any(|&(tz, _)| tz >= z_lo && tz <= z_hi)
+        } else {
+            let pos = levels.partition_point(|&(tz, _)| tz < z_lo);
+            pos < len && levels[pos].0 <= z_hi
+        }
+    }
+}
+
+#[inline]
+fn eval_stencil_xmaj(cell: SurfaceCell, steps: &[StencilStep], xmaj: &XmajCache<'_>) -> bool {
+    for &s in steps {
+        let band_lo = cell.z + s.dlo;
+        let band_hi = cell.z + s.dhi;
+        if s.ox != i32::MIN && !xmaj.has_level(cell.x + s.ox, cell.y + s.oy, band_lo, band_hi) {
+            return false;
+        }
+        match s.diag_mode {
+            1 => {
+                if !(xmaj.has_level(cell.x + s.diag_ax, cell.y + s.diag_ay, band_lo, band_hi)
+                    || xmaj.has_level(cell.x + s.diag_bx, cell.y + s.diag_by, band_lo, band_hi))
+                {
+                    return false;
+                }
+            }
+            2 => {
+                if !(xmaj.has_level(cell.x + s.diag_ax, cell.y + s.diag_ay, band_lo, band_hi)
+                    && xmaj.has_level(cell.x + s.diag_bx, cell.y + s.diag_by, band_lo, band_hi))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 /// Compact CSR adjacency storing `(neighbor_cell_idx, base_cost)` per surface cell.
 #[derive(Clone, Debug, Default)]
@@ -656,6 +778,123 @@ impl AdjacencySpec {
         }
     }
 
+    fn neighbors_for_cell_xmaj(
+        &self,
+        cell: SurfaceCell,
+        xmaj: &XmajCache<'_>,
+        sorted_cells: bool,
+        out: &mut Vec<(u32, f32)>,
+    ) {
+        out.clear();
+        let (x, y, z) = (cell.x, cell.y, cell.z);
+        let diag = self.diag_cost;
+        let xm = xmaj.find_z(x - 1, y, z);
+        let xp = xmaj.find_z(x + 1, y, z);
+        let ym = xmaj.find_z(x, y - 1, z);
+        let yp = xmaj.find_z(x, y + 1, z);
+        if xm.is_some() && ym.is_some() {
+            if let Some(o) = xmaj.find_z(x - 1, y - 1, z) {
+                out.push((o, diag));
+            }
+        }
+        if let Some(o) = xm {
+            out.push((o, 1.0));
+        }
+        if xm.is_some() && yp.is_some() {
+            if let Some(o) = xmaj.find_z(x - 1, y + 1, z) {
+                out.push((o, diag));
+            }
+        }
+        if let Some(o) = ym {
+            out.push((o, 1.0));
+        }
+        if let Some(o) = yp {
+            out.push((o, 1.0));
+        }
+        if xp.is_some() && ym.is_some() {
+            if let Some(o) = xmaj.find_z(x + 1, y - 1, z) {
+                out.push((o, diag));
+            }
+        }
+        if let Some(o) = xp {
+            out.push((o, 1.0));
+        }
+        if xp.is_some() && yp.is_some() {
+            if let Some(o) = xmaj.find_z(x + 1, y + 1, z) {
+                out.push((o, diag));
+            }
+        }
+        let flat_len = out.len();
+        let d = &xmaj.dense;
+        let w = d.width;
+        let h = d.height;
+        let max_rise = self.max_rise;
+        for &col in &self.rise_columns {
+            let nx = (x + col.dx).wrapping_sub(d.min_x) as u32 as usize;
+            let ny = (y + col.dy).wrapping_sub(d.min_y) as u32 as usize;
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let xslot = nx * h + ny;
+            let sz = xmaj.single_z[xslot];
+            if sz == i32::MIN || sz == z {
+                continue;
+            }
+            let entries = &self.rise_entries
+                [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
+            if sz != i32::MAX {
+                let dz = sz - z;
+                let rise = dz.abs();
+                if rise > max_rise {
+                    continue;
+                }
+                for entry in entries {
+                    if entry.rise == rise {
+                        let (s_start, s_len) = if dz > 0 {
+                            (entry.pos_start, entry.pos_len)
+                        } else {
+                            (entry.neg_start, entry.neg_len)
+                        };
+                        if eval_stencil_xmaj(cell, self.stencil_slice(s_start, s_len), xmaj) {
+                            out.push((xmaj.single_idx[xslot], entry.cost));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                let dslot = ny * w + nx;
+                let start = d.starts[dslot] as usize;
+                let len = d.lens[dslot] as usize;
+                for &(tz, other) in &d.values[start..start + len] {
+                    let dz = tz - z;
+                    if dz == 0 {
+                        continue;
+                    }
+                    let rise = dz.abs();
+                    if rise > max_rise {
+                        continue;
+                    }
+                    for entry in entries {
+                        if entry.rise == rise {
+                            let (s_start, s_len) = if dz > 0 {
+                                (entry.pos_start, entry.pos_len)
+                            } else {
+                                (entry.neg_start, entry.neg_len)
+                            };
+                            if eval_stencil_xmaj(cell, self.stencil_slice(s_start, s_len), xmaj) {
+                                out.push((other, entry.cost));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !sorted_cells || out.len() > flat_len {
+            out.sort_unstable_by_key(|&(other, cost)| (other, cost.to_bits()));
+        }
+    }
+
     fn neighbors_for_cell_fast(
         &self,
         cell: SurfaceCell,
@@ -804,9 +1043,14 @@ impl FlatTileMask {
         }
         // Boyer-Moore majority vote finds the true dominant floor elevation even when
         // an obstacle sits at the middle index of a local update window.
-        let mut z_dom = cells[0].z;
+        let mut z_dom = 0i32;
         let mut vote = 0i32;
+        let mut has_live = false;
         for &c in cells {
+            if c.x == i32::MIN {
+                continue;
+            }
+            has_live = true;
             if vote == 0 {
                 z_dom = c.z;
                 vote = 1;
@@ -816,6 +1060,9 @@ impl FlatTileMask {
                 vote -= 1;
             }
         }
+        if !has_live {
+            return (Self::AllFlat, false);
+        }
         let mut min_x = i32::MAX;
         let mut max_x = i32::MIN;
         let mut min_y = i32::MAX;
@@ -824,14 +1071,18 @@ impl FlatTileMask {
         let mut max_z = i32::MIN;
         let mut non_dom_count = 0usize;
         let mut strictly_sorted = true;
-        let mut prev = cells[0];
-        for (idx, &c) in cells.iter().enumerate() {
-            if idx > 0 {
-                if prev >= c {
+        let mut prev: Option<SurfaceCell> = None;
+        for &c in cells {
+            if c.x == i32::MIN {
+                strictly_sorted = false;
+                continue;
+            }
+            if let Some(p) = prev {
+                if p >= c {
                     strictly_sorted = false;
                 }
-                prev = c;
             }
+            prev = Some(c);
             min_x = min_x.min(c.x);
             max_x = max_x.max(c.x);
             min_y = min_y.min(c.y);
@@ -857,7 +1108,10 @@ impl FlatTileMask {
                         let rx = spec.max_rise_dx.max(0) as usize;
                         let ry = spec.max_rise_dy.max(0) as usize;
                         for &c in cells {
-                            if c.z == z_dom || (c.z - z_dom).abs() > spec.max_rise {
+                            if c.x == i32::MIN
+                                || c.z == z_dom
+                                || (c.z - z_dom).abs() > spec.max_rise
+                            {
                                 continue;
                             }
                             let cx = (c.x - gx0) as usize;
@@ -906,6 +1160,9 @@ impl FlatTileMask {
         }
         let mut tile_z = vec![(i32::MAX, i32::MIN); tile_count];
         for &c in cells {
+            if c.x == i32::MIN {
+                continue;
+            }
             let slot = ((c.y >> FLAT_TILE_SHIFT) - ty0) as usize * tw
                 + ((c.x >> FLAT_TILE_SHIFT) - tx0) as usize;
             let entry = &mut tile_z[slot];
@@ -949,11 +1206,13 @@ impl FlatTileMask {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn fill_neighbors(
         &self,
         cell: SurfaceCell,
         columns: &ColumnGrid<(i32, u32)>,
         dense: Option<&DenseCols<'_>>,
+        xmaj: Option<&XmajCache<'_>>,
         spec: &AdjacencySpec,
         sorted_cells: bool,
         out: &mut Vec<(u32, f32)>,
@@ -969,6 +1228,8 @@ impl FlatTileMask {
                     } else {
                         spec.neighbors_for_cell_dom_z(cell, columns, dense, dom, sorted_cells, out);
                     }
+                } else if let Some(xc) = xmaj {
+                    spec.neighbors_for_cell_xmaj(cell, xc, sorted_cells, out);
                 } else {
                     spec.neighbors_for_cell_fast(cell, columns, dense, sorted_cells, out);
                 }
@@ -978,11 +1239,19 @@ impl FlatTileMask {
                     + ((cell.x >> FLAT_TILE_SHIFT) - *tx0) as usize;
                 if flat[slot] {
                     spec.neighbors_for_cell_flat(cell, columns, dense, sorted_cells, out);
+                } else if let Some(xc) = xmaj {
+                    spec.neighbors_for_cell_xmaj(cell, xc, sorted_cells, out);
                 } else {
                     spec.neighbors_for_cell_fast(cell, columns, dense, sorted_cells, out);
                 }
             }
-            Self::None => spec.neighbors_for_cell_fast(cell, columns, dense, sorted_cells, out),
+            Self::None => {
+                if let Some(xc) = xmaj {
+                    spec.neighbors_for_cell_xmaj(cell, xc, sorted_cells, out);
+                } else {
+                    spec.neighbors_for_cell_fast(cell, columns, dense, sorted_cells, out);
+                }
+            }
         }
     }
 }
@@ -1000,6 +1269,24 @@ pub(crate) fn build_adjacency_with_spec(
     }
     let (flat_mask, sorted_cells) = FlatTileMask::build(cells, columns, spec);
     let dense = columns.as_dense();
+    let xmaj = if n >= XMAJ_MIN_CELLS && !matches!(flat_mask, FlatTileMask::AllFlat) {
+        dense.as_ref().and_then(|d| {
+            if d.width.saturating_mul(d.height) > n.saturating_mul(6) {
+                return None;
+            }
+            XmajCache::try_build(DenseCols {
+                min_x: d.min_x,
+                min_y: d.min_y,
+                width: d.width,
+                height: d.height,
+                starts: d.starts,
+                lens: d.lens,
+                values: d.values,
+            })
+        })
+    } else {
+        None
+    };
     let threads = if n >= PARALLEL_THRESHOLD_CELLS {
         std::thread::available_parallelism()
             .map_or(1, |p| p.get())
@@ -1016,7 +1303,19 @@ pub(crate) fn build_adjacency_with_spec(
         let mut scratch = Vec::with_capacity(32);
         offsets.push(0u32);
         for &cell in cells {
-            flat_mask.fill_neighbors(cell, columns, dense.as_ref(), spec, sorted_cells, &mut scratch);
+            if cell.x == i32::MIN {
+                offsets.push(edges.len() as u32);
+                continue;
+            }
+            flat_mask.fill_neighbors(
+                cell,
+                columns,
+                dense.as_ref(),
+                xmaj.as_ref(),
+                spec,
+                sorted_cells,
+                &mut scratch,
+            );
             edges.extend_from_slice(&scratch);
             offsets.push(edges.len() as u32);
         }
@@ -1026,6 +1325,7 @@ pub(crate) fn build_adjacency_with_spec(
     let chunk_size = n.div_ceil(threads);
     let flat_ref = &flat_mask;
     let dense_ref = dense.as_ref();
+    let xmaj_ref = xmaj.as_ref();
     let chunk_results: Vec<AdjChunk> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for chunk in cells.chunks(chunk_size) {
@@ -1034,7 +1334,19 @@ pub(crate) fn build_adjacency_with_spec(
                 let mut local_edges = Vec::with_capacity(chunk.len().saturating_mul(10));
                 let mut scratch = Vec::with_capacity(32);
                 for &cell in chunk {
-                    flat_ref.fill_neighbors(cell, columns, dense_ref, spec, sorted_cells, &mut scratch);
+                    if cell.x == i32::MIN {
+                        counts.push(0u32);
+                        continue;
+                    }
+                    flat_ref.fill_neighbors(
+                        cell,
+                        columns,
+                        dense_ref,
+                        xmaj_ref,
+                        spec,
+                        sorted_cells,
+                        &mut scratch,
+                    );
                     local_edges.extend_from_slice(&scratch);
                     counts.push(scratch.len() as u32);
                 }

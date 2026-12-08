@@ -5,6 +5,7 @@
 //! Metric route checks consume explicit robot geometry and raw map evidence.
 
 mod adjacency;
+mod alt;
 mod cache;
 mod corridor;
 mod edge_repair;

@@ -73,7 +73,7 @@ pub(crate) fn build_graph_with_cache_occupied(
     )
 }
 
-const PARALLEL_BOUNDARY_CELLS: usize = 16_384;
+const PARALLEL_BOUNDARY_CELLS: usize = 131_072;
 const MAX_BOUNDARY_THREADS: usize = 8;
 
 fn build_graph_core(
@@ -207,7 +207,7 @@ fn build_graph_core(
     };
     let clearance = config.wall_clearance_cells.max(0) as f32;
     let node_cells =
-        nodes::place_nodes_with_forced(&sorted, &adjacency, &wall, config, forced_nodes);
+        nodes::place_nodes_with_forced(&sorted, &adjacency, &columns, &wall, config, forced_nodes);
     let nodes: Vec<Node> = node_cells
         .iter()
         .enumerate()
@@ -348,7 +348,7 @@ fn build_graph_core(
     } else {
         1
     };
-    let boundaries = if boundary_threads <= 1 {
+    let (edges, corridor_pool) = if boundary_threads <= 1 {
         let mut boundaries =
             fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
         for current in 0..n {
@@ -374,8 +374,6 @@ fn build_graph_core(
                 let crossing =
                     base + pen.eval(cur_cell.z, sorted[next].z, cur_wall.min(wall[next]));
                 let cost = cur_dist + crossing + distance[next];
-                // Gate `hop_clears_wall` behind the incumbent cost: skips redundant reverse-direction
-                // hops and strictly worse boundary crossings with zero behavior change.
                 if let Some(existing) = boundaries.get(&key) {
                     if cost >= existing.0 {
                         continue;
@@ -389,26 +387,83 @@ fn build_graph_core(
                 boundaries.insert(key, (cost, current_u32, next_u32));
             }
         }
-        boundaries
+        let mut sorted_boundaries: Vec<(u64, (f32, u32, u32))> =
+            boundaries.into_iter().collect();
+        sorted_boundaries.sort_unstable_by_key(|&(key, _)| key);
+
+        let fill_chain = |start: u32, out: &mut Vec<u32>| {
+            out.clear();
+            let mut cursor = start;
+            out.push(cursor);
+            while !is_source[cursor as usize] {
+                let next = predecessor[cursor as usize];
+                if next == u32::MAX || next == cursor {
+                    break;
+                }
+                cursor = next;
+                out.push(cursor);
+            }
+        };
+        let mut edges = Vec::with_capacity(sorted_boundaries.len());
+        let mut corridor_pool = Vec::with_capacity(sorted_boundaries.len().saturating_mul(4));
+        let mut left_chain: Vec<u32> = Vec::with_capacity(16);
+        let mut right_chain: Vec<u32> = Vec::with_capacity(16);
+        for (key, (cost, current, next)) in sorted_boundaries {
+            let a = (key >> 32) as u32;
+            let b = key as u32;
+            let (left, right) = if owner[current as usize] == a {
+                (current, next)
+            } else {
+                (next, current)
+            };
+            fill_chain(left, &mut left_chain);
+            fill_chain(right, &mut right_chain);
+            let offset = corridor_pool.len() as u32;
+            let mut last = u32::MAX;
+            for &idx in left_chain.iter().rev().chain(right_chain.iter()) {
+                if idx != last {
+                    corridor_pool.push(sorted[idx as usize]);
+                    last = idx;
+                }
+            }
+            let len = (corridor_pool.len() as u32) - offset;
+            edges.push(Edge {
+                a,
+                b,
+                cost,
+                corridor_offset: offset,
+                corridor_len: len,
+            });
+        }
+        (edges, corridor_pool)
     } else {
-        let chunk_size = n.div_ceil(boundary_threads);
+        // Two-phase contiguous-range sharded boundary extraction:
+        // Phase A streams boundary candidates into `P` shards by contiguous `min(a, b)` ranges
+        // (eliminating single-threaded HashMap merges). Phase B deduplicates, sorts, and traces
+        // corridors per shard in parallel; concatenating shards preserves global key order.
+        let num_nodes = nodes.len().max(1);
+        let shards = boundary_threads;
+        let chunk_size = n.div_ceil(shards);
         let sorted_ref = &sorted;
         let wall_ref = &wall;
         let owner_ref = &owner;
         let dist_ref = &distance;
+        let pred_ref = &predecessor;
+        let src_ref = &is_source;
         let adj_ref = &adjacency;
         let cols_ref = &columns;
-        let partials: Vec<_> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(boundary_threads);
-            for t in 0..boundary_threads {
+
+        let worker_shards: Vec<Vec<Vec<(u64, f32, u32, u32)>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(shards);
+            for t in 0..shards {
                 let start = t * chunk_size;
                 if start >= n {
                     break;
                 }
                 let end = (start + chunk_size).min(n);
-                let cap_hint = (nodes.len() * 4 / boundary_threads).max(64);
                 handles.push(scope.spawn(move || {
-                    let mut local = fast_map_with_capacity::<u64, (f32, u32, u32)>(cap_hint);
+                    let mut out: Vec<Vec<(u64, f32, u32, u32)>> =
+                        (0..shards).map(|_| Vec::new()).collect();
                     for current in start..end {
                         if wall_ref[current] + 1e-6 < clearance || owner_ref[current] == u32::MAX {
                             continue;
@@ -424,11 +479,8 @@ fn build_graph_core(
                             if b == u32::MAX || a == b || wall_ref[next] + 1e-6 < clearance {
                                 continue;
                             }
-                            let key = if a < b {
-                                (u64::from(a) << 32) | u64::from(b)
-                            } else {
-                                (u64::from(b) << 32) | u64::from(a)
-                            };
+                            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                            let key = (u64::from(lo) << 32) | u64::from(hi);
                             let crossing = base
                                 + pen.eval(
                                     cur_cell.z,
@@ -436,15 +488,47 @@ fn build_graph_core(
                                     cur_wall.min(wall_ref[next]),
                                 );
                             let cost = cur_dist + crossing + dist_ref[next];
-                            if let Some(existing) = local.get(&key) {
-                                if cost >= existing.0 {
+                            let sid = ((lo as usize) * shards) / num_nodes;
+                            out[sid].push((key, cost, current_u32, next_u32));
+                        }
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("boundary scatter worker panicked"))
+                .collect()
+        });
+
+        let mut per_shard_inputs: Vec<Vec<Vec<(u64, f32, u32, u32)>>> =
+            (0..shards).map(|_| Vec::with_capacity(worker_shards.len())).collect();
+        for mut w in worker_shards {
+            for sid in (0..shards).rev() {
+                let v = w.pop().unwrap();
+                if !v.is_empty() {
+                    per_shard_inputs[sid].push(v);
+                }
+            }
+        }
+
+        let shard_outputs: Vec<(Vec<Edge>, Vec<SurfaceCell>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(shards);
+            for inputs in per_shard_inputs {
+                handles.push(scope.spawn(move || {
+                    let est: usize = inputs.iter().map(Vec::len).sum::<usize>() / 3 + 16;
+                    let mut best = fast_map_with_capacity::<u64, (f32, u32, u32)>(est);
+                    for vec in inputs {
+                        for (key, cost, u, v) in vec {
+                            if let Some(cur) = best.get(&key) {
+                                if cost > cur.0 || (cost == cur.0 && (u, v) >= (cur.1, cur.2)) {
                                     continue;
                                 }
                             }
                             if clearance > 0.0
                                 && !hop_clears_wall(
-                                    cur_cell,
-                                    sorted_ref[next],
+                                    sorted_ref[u as usize],
+                                    sorted_ref[v as usize],
                                     cols_ref,
                                     wall_ref,
                                     clearance,
@@ -452,85 +536,79 @@ fn build_graph_core(
                             {
                                 continue;
                             }
-                            local.insert(key, (cost, current_u32, next_u32));
+                            best.insert(key, (cost, u, v));
                         }
                     }
-                    local
+                    let mut pairs: Vec<(u64, (f32, u32, u32))> = best.into_iter().collect();
+                    pairs.sort_unstable_by_key(|&(key, _)| key);
+
+                    let mut local_edges = Vec::with_capacity(pairs.len());
+                    let mut local_pool = Vec::with_capacity(pairs.len().saturating_mul(4));
+                    let mut left_chain: Vec<u32> = Vec::with_capacity(16);
+                    let mut right_chain: Vec<u32> = Vec::with_capacity(16);
+                    let fill_chain = |start: u32, out: &mut Vec<u32>| {
+                        out.clear();
+                        let mut cursor = start;
+                        out.push(cursor);
+                        while !src_ref[cursor as usize] {
+                            let next = pred_ref[cursor as usize];
+                            if next == u32::MAX || next == cursor {
+                                break;
+                            }
+                            cursor = next;
+                            out.push(cursor);
+                        }
+                    };
+                    for (key, (cost, current, next)) in pairs {
+                        let a = (key >> 32) as u32;
+                        let b = key as u32;
+                        let (left, right) = if owner_ref[current as usize] == a {
+                            (current, next)
+                        } else {
+                            (next, current)
+                        };
+                        fill_chain(left, &mut left_chain);
+                        fill_chain(right, &mut right_chain);
+                        let offset = local_pool.len() as u32;
+                        let mut last = u32::MAX;
+                        for &idx in left_chain.iter().rev().chain(right_chain.iter()) {
+                            if idx != last {
+                                local_pool.push(sorted_ref[idx as usize]);
+                                last = idx;
+                            }
+                        }
+                        let len = (local_pool.len() as u32) - offset;
+                        local_edges.push(Edge {
+                            a,
+                            b,
+                            cost,
+                            corridor_offset: offset,
+                            corridor_len: len,
+                        });
+                    }
+                    (local_edges, local_pool)
                 }));
             }
             handles
                 .into_iter()
-                .map(|h| h.join().expect("boundary worker panicked"))
+                .map(|h| h.join().expect("boundary reduce worker panicked"))
                 .collect()
         });
-        let mut merged =
-            fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
-        for part in partials {
-            for (key, val) in part {
-                merged
-                    .entry(key)
-                    .and_modify(|cur| {
-                        if val.0 < cur.0
-                            || (val.0 == cur.0 && (val.1, val.2) < (cur.1, cur.2))
-                        {
-                            *cur = val;
-                        }
-                    })
-                    .or_insert(val);
+
+        let total_edges: usize = shard_outputs.iter().map(|(e, _)| e.len()).sum();
+        let total_pool: usize = shard_outputs.iter().map(|(_, p)| p.len()).sum();
+        let mut edges = Vec::with_capacity(total_edges);
+        let mut corridor_pool = Vec::with_capacity(total_pool);
+        for (mut local_edges, local_pool) in shard_outputs {
+            let base_off = corridor_pool.len() as u32;
+            corridor_pool.extend_from_slice(&local_pool);
+            for e in &mut local_edges {
+                e.corridor_offset += base_off;
             }
+            edges.extend_from_slice(&local_edges);
         }
-        merged
+        (edges, corridor_pool)
     };
-
-    let mut sorted_boundaries: Vec<(u64, (f32, u32, u32))> =
-        boundaries.into_iter().collect();
-    sorted_boundaries.sort_unstable_by_key(|&(key, _)| key);
-
-    let fill_chain = |start: u32, out: &mut Vec<u32>| {
-        out.clear();
-        let mut cursor = start;
-        out.push(cursor);
-        while !is_source[cursor as usize] {
-            let next = predecessor[cursor as usize];
-            if next == u32::MAX || next == cursor {
-                break;
-            }
-            cursor = next;
-            out.push(cursor);
-        }
-    };
-
-    let mut edges = Vec::with_capacity(sorted_boundaries.len());
-    let mut corridor_pool = Vec::with_capacity(sorted_boundaries.len().saturating_mul(4));
-    let mut left_chain: Vec<u32> = Vec::with_capacity(16);
-    let mut right_chain: Vec<u32> = Vec::with_capacity(16);
-    for (key, (cost, current, next)) in sorted_boundaries {
-        let a = (key >> 32) as u32;
-        let b = key as u32;
-        let (left, right) = if owner[current as usize] == a {
-            (current, next)
-        } else {
-            (next, current)
-        };
-        fill_chain(left, &mut left_chain);
-        fill_chain(right, &mut right_chain);
-        let offset = corridor_pool.len() as u32;
-        let mut last = u32::MAX;
-        for &idx in left_chain.iter().rev().chain(right_chain.iter()) {
-            if idx != last {
-                corridor_pool.push(sorted[idx as usize]);
-                last = idx;
-            }
-        }
-        let len = (corridor_pool.len() as u32) - offset;
-        edges.push(Edge {
-            a,
-            b,
-            cost,
-            corridor_offset: offset,
-            corridor_len: len,
-        });
-    }
     (
         SurfaceGraph {
             nodes,
