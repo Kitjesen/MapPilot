@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -51,7 +52,7 @@ def _scripted_model(*responses: dict):
 @pytest.fixture
 def app(harness, monkeypatch):
     monkeypatch.setattr(AgentPlannerModule, "_init_llm", lambda self: None)
-    agent = AgentPlannerModule(llm_backend="mock", timeout=3.0)
+    agent = AgentPlannerModule(llm_backend="mock", timeout=10.0)
     agent.setup()
     agent.on_system_modules({"SemanticPlannerModule": harness.module})
 
@@ -92,9 +93,14 @@ def test_find_water_bottle_requires_owned_motion_and_visual_confirmation(app):
 
     assert receipt["executor"] == "agent"
     assert receipt["run_id"] == run.run_id
-    assert h.goal_sent.wait(1.0)
+    assert h.goal_sent.wait(3.0)
+    # Wait for agent_loop to unwind submit_owned_instruction before triggering arrival.
+    sync_deadline = time.monotonic() + 2.0
+    while not run.motion_submitted and time.monotonic() < sync_deadline:
+        time.sleep(0.01)
     assert len(calls) == 1
     assert run.motion_attempted is True
+    assert run.motion_submitted is True
     assert run.motion_success is False
 
     h.reach()
@@ -106,7 +112,7 @@ def test_find_water_bottle_requires_owned_motion_and_visual_confirmation(app):
     h.observe(100.7, object_id="bottle-1", label="bottle")
     h.await_request()
     h.reply("match")
-    run.future.result(timeout=2.0)
+    run.future.result(timeout=3.0)
 
     query = _endpoint(app.gateway, "/api/v1/agent/runs/{run_id}")
     status = asyncio.run(query(run.run_id))

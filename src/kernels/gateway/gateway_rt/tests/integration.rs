@@ -3245,6 +3245,8 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
     let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(boot["media"]["teleop_ws"], "/ws/teleop");
+    assert_eq!(boot["media"]["map_minimap"], "/api/v1/maps/{name}/minimap");
+    assert_eq!(boot["links"]["map_minimap"], "/api/v1/maps/{name}/minimap");
     assert!(boot["control"]["teleop"]["limits"]["max_vx_mps"].is_number());
     assert!(boot["robot"].is_object());
 

@@ -114,6 +114,10 @@ pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Respon
                 "whep_url": "/api/v1/webrtc/whep",
                 "video_status": "/api/v1/video/status",
                 "camera_snapshot": "/api/v1/camera/snapshot",
+                "map_minimap": "/api/v1/maps/{name}/minimap",
+            },
+            "links": {
+                "map_minimap": "/api/v1/maps/{name}/minimap",
             },
             "control": {
                 "teleop": {
