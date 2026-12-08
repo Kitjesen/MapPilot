@@ -266,6 +266,9 @@ class TrackingConfig:
     clip_threshold: float = 0.75
     max_objects: int = 200
     stale_timeout: float = 300.0
+    dynamic_stale_timeout: float = 3.0
+    dynamic_merge_distance: float = 1.5
+    max_fov_miss_streak: int = 5
     max_views: int = 300
 
     # Stage 1a matching improvements (gated, default OFF to preserve behavior)

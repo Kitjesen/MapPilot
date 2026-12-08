@@ -91,7 +91,7 @@ def test_gnss_native_dds_entrypoint_is_product_service() -> None:
     assert "LINGTU_GNSS_PUBLISH_ODOM=0" in service
     assert catalog_entry is not None
     assert catalog_entry.start_units == ("lt-gnss.service",)
-    assert catalog_entry.retired_units == ("lingtu-gnss-dds.service",)
+    assert catalog_entry.retired_units == ()
     assert 'catalog install-unit "${SERVICE}"' in installer
     assert 'catalog retired-units "${SERVICE}"' in installer
 

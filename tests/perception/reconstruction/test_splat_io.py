@@ -9,19 +9,19 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from tools.reconstruction.server.backends.base import Keyframe
+from tools.reconstruction.server.backends.registry import get_backend, list_backends
+from tools.reconstruction.video_scene_pipeline import (
+    VideoReconOptions,
+    export_aligned_scene_from_ply,
+)
 
-from perception.reconstruction.server.backends.base import Keyframe
-from perception.reconstruction.server.backends.registry import get_backend, list_backends
 from perception.reconstruction.splat_io import (
     SPLAT_RECORD_BYTES,
     load_3dgs_ply,
     ply_to_splat,
     read_splat_file,
     write_3dgs_ply_for_test,
-)
-from perception.reconstruction.video_scene_pipeline import (
-    VideoReconOptions,
-    export_aligned_scene_from_ply,
 )
 
 

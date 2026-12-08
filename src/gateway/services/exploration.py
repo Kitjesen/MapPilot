@@ -70,7 +70,7 @@ def external_explore_binding(gw: Any) -> dict[str, Any]:
         blockers.append("native_exploration_status_unavailable")
         return _finish_binding(result)
     result["native_status"] = dict(status)
-    if not str(status.get("boot_id") or "").strip():
+    if not str(status.get("boot_id") or status.get("producer_boot_id") or "").strip():
         blockers.append("native_exploration_boot_identity_missing")
     if not _native_runtime_ready(status, variant=str(state.explore_route or "")):
         blockers.append("native_exploration_not_ready")

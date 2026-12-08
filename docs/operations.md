@@ -41,12 +41,11 @@ activation and localization handover still use their owning lifecycle steps.
 Use diagnostics when investigating a problem, not as a required startup step:
 
 ```bash
-PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.service_readiness --pretty
+PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.field_check --json
 ```
 
-Optional `--dds-seconds` samples DDS traffic; `--strict` makes diagnostic failures
-affect the command's exit code. Neither option acquires control or publishes
-motion. Engineering acceptance remains in
+Use `diagnostics.field.dds_readiness` when sampling live bus traffic. Neither
+tool acquires control or publishes motion. Engineering acceptance remains in
 [Testing](testing.md#field-no-motion-order).
 
 Choose reports by the question being investigated:
@@ -55,7 +54,7 @@ Choose reports by the question being investigated:
 | --- | --- |
 | Which Product and processes are running? | `lingtu status` |
 | Why did a task stop or reject a target? | Navigation status and the native command result |
-| Are services, files and communication available? | Optional `diagnostics.field.service_readiness` report; add `--dds-seconds` only to sample traffic |
+| Are services, files and communication available? | Optional `diagnostics.field.field_check` and `diagnostics.field.dds_readiness` reports |
 | Does this release/platform meet acceptance criteria? | The explicit procedures in `docs/testing.md` |
 
 In the diagnostic driver section, `ok` and `blockers` describe service/status
@@ -64,11 +63,11 @@ the driver's report without recomputing motion permission. A successful service
 report does not mean the robot can move. The full diagnostic inventory can
 include services outside the selected Product; it is not a Product startup gate.
 
-ProductControl owns `switch`, `status`, and lifecycle `stop`. Web submits the
-same lifecycle requests; `systemctl` and `journalctl` are diagnostic tools,
+`lingtu.control` owns `up`, `mode`, `status`, and `down`. Web submits the
+same mode and lifecycle requests; `systemctl` and `journalctl` are diagnostic tools,
 not an alternative startup sequence.
 
-现场生命周期入口统一为 **switch / status / stop**。Web、CLI 和诊断工具可按各自角色独立观测；当前 RunPlan 与 ProductControl 统一拥有 Product 选择、进程生命周期和回退结果。不要通过单独启动或重启某个 systemd unit 绕过这条边界。
+现场生命周期与在线模式入口统一为 **up / mode / status / down**。Web、CLI 和诊断工具可按各自角色独立观测；当前 RunPlan 与 `RuntimeModeController` 统一拥有启动编排、在线切模式和回退结果。不要通过单独启动或重启某个 systemd unit 绕过这条边界。
 
 ### Navigation health issue codes
 
@@ -89,6 +88,17 @@ gates.
 | `21201` | `input_gate_not_ready`：导航输入缺失、过期或无效 | `motion_hold` | 最终输出保持零速度，等待输入恢复 |
 | `21301` | `resume_required`：接管或恢复确认尚未完成 | `motion_hold` | 完成既有恢复事务后才能继续 |
 | `21401` | `estop_latched`：软件急停已锁定 | `motion_blocking` | 完成急停释放事务前阻止新运动 |
+| `22001` | `battery_low`：电量低于返航阈值（≤ 25%） | `mission_preempt` | 建议暂停或结束当前任务并返航充电 |
+| `22002` | `battery_critical`：电量极低（≤ 12%） | `motion_blocking` | 阻止继续自主任务，立即安全停稳充电 |
+| `22101` | `motor_temp_high`：最高电机温度偏高（≥ 70 °C） | `motion_degrading` | 降载或暂停等待散热 |
+| `22102` | `motor_temp_critical`：最高电机温度超限（≥ 85 °C） | `motion_blocking` | 立即停稳趴下冷却 |
+| `23001` | `disk_space_low`：数据/录包分区剩余空间偏低（< min(10 GiB, 20%)） | `diagnostic_only` | 清理或归档旧录包，防止长时巡检写满磁盘 |
+| `23002` | `disk_space_critical`：数据/录包分区剩余空间严重不足（< min(6 GiB, 15%)） | `motion_degrading` | 立即释放磁盘空间，避免录包与巡检日志写入失败 |
+| `24001` | `driver_hw_estop`：底盘物理急停激活 | `motion_blocking` | 复位物理急停并复核姿态前禁止运动 |
+| `24002` | `driver_tilt_fault`：机身滚转/俯仰角超限 | `motion_blocking` | 核查净空后再执行姿态恢复 |
+| `24003` | `driver_critical_fault`：底盘上报严重硬件故障 | `motion_blocking` | 排查并清除底盘硬件故障前禁止运动 |
+| `25001` | `runtime_drift_detected`：常驻守护进程状态漂移或重启 | `motion_hold` | 等待 Reconciler 收敛或触发 `/api/v1/mode/reconcile` |
+| `25002` | `runtime_reconcile_failed`：自动状态收敛失败 | `motion_degrading` | 检查收敛器错误与对应服务日志后再恢复自主 |
 
 `motion_update_last` is a completed worker-job duration. It is not the current
 control-thread work duration and it does not directly set `overrun_ms`. A slow
@@ -198,6 +208,13 @@ wait for the corresponding robot state. The task card provides **暂停**,
 **继续导航**, and cancellation for a single navigation task; the continuous
 route card provides its own **暂停**, **恢复**, and **取消路线** controls.
 
+When a mode switch requires a stop, the Gateway waits for `navd` to report
+`motion_stop_evidence.state = CONFIRMED` for that STOP's `request_id` before
+reconfiguring the map or localization service. If confirmation times out,
+check the navigation status file and the driver's zero-output feedback before
+retrying. This confirms driver output. Physical rest requires separate motion
+feedback from the robot.
+
 Current Product profiles resolve planar navigation to a **sqrt(2) m/s norm
 budget (about 1.414 m/s)** with independent **1.0 m/s x/y axis limits**. A
 lower single-goal speed applies to that goal; continuous routes use the active
@@ -269,7 +286,7 @@ Go2's factory handheld remote is a separate vendor control path. It is not yet
 routed through this panel or the native operator-input protocol. Its supported
 handoff requires disabling competing firmware joystick motion while preserving
 the intended stop behavior and obtaining usable remote input after that change.
-See the [driver control boundary](../src/drivers/real/motion/README.md#control-assurance-and-vendor-leases).
+See the [driver control boundary](../src/drivers/real/README.md).
 Do not treat factory motion outside LingTu as a tested navigation takeover.
 
 ## Stop and recovery
@@ -367,8 +384,8 @@ identity mismatch, or an unready process without requesting motion:
 
 ```bash
 bash /opt/lingtu/current/scripts/lingtu status --robot unitree/go2 --env real --json
-PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.soak \
-  --duration 120 --interval 2 --json --strict
+PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.runtime_evidence \
+  --duration-sec 20 --json
 ```
 
 Use the status report to choose relevant logs, for example:

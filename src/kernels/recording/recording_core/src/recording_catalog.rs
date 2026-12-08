@@ -1,14 +1,30 @@
 //! Recording session manifest validation and bounded catalog inspection.
 
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::path_util::{lexically_normal, make_absolute, weakly_canonical, RecError, RecResult};
+use crate::path_util::{
+    lexically_normal, make_absolute, replace_file_durable, weakly_canonical, RecError, RecResult,
+};
 use crate::platform::{disk_space, open_shared_read, DiskSpace};
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub const MANAGER_LOCK_FILE: &str = ".manager.lock";
+
+pub fn host_boot_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordingManifestSnapshot {
@@ -17,6 +33,7 @@ pub struct RecordingManifestSnapshot {
     pub session_id: String,
     pub state: String,
     pub manager_process_id: i64,
+    pub manager_boot_id: String,
     pub modified_unix_secs: i64,
     pub modified_subsec_nanos: u32,
 }
@@ -337,21 +354,124 @@ pub fn read_recording_manifest(session_directory: &Path) -> RecResult<RecordingM
         );
     }
 
+    let manager_boot_id = json_string_field(&manifest_json, "manager_boot_id", &path)
+        .unwrap_or_default();
+
     let modified = match fs::metadata(&path).and_then(|m| m.modified()) {
         Ok(t) => t,
         Err(_) => return invalid_manifest(&path, "modification time cannot be read"),
     };
     let (modified_unix_secs, modified_subsec_nanos) = system_time_to_unix(modified);
 
-    Ok(RecordingManifestSnapshot {
+    let mut snap = RecordingManifestSnapshot {
         session_directory: normalized_session,
         manifest_json,
         session_id,
         state,
         manager_process_id,
+        manager_boot_id,
         modified_unix_secs,
         modified_subsec_nanos,
-    })
+    };
+    converge_orphaned_manifest(&mut snap);
+    Ok(snap)
+}
+
+fn session_manager_lock_held(session_dir: &Path) -> bool {
+    let lock_path = session_dir.join(MANAGER_LOCK_FILE);
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return true;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return true;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(_) => true,
+    }
+}
+
+fn try_acquire_orphan_lock(session_dir: &Path, manager_boot_id: &str) -> Option<Option<File>> {
+    let lock_path = session_dir.join(MANAGER_LOCK_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_file() {
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) {
+                return match file.try_lock() {
+                    Ok(()) => Some(Some(file)),
+                    Err(TryLockError::WouldBlock) | Err(_) => None,
+                };
+            }
+        }
+    }
+    if !manager_boot_id.is_empty() {
+        let cur_boot = host_boot_id();
+        if !cur_boot.is_empty() && cur_boot != manager_boot_id {
+            return Some(None);
+        }
+    }
+    None
+}
+
+pub fn session_manager_orphaned(session_dir: &Path, manager_boot_id: &str) -> bool {
+    try_acquire_orphan_lock(session_dir, manager_boot_id).is_some()
+}
+
+fn converge_orphaned_manifest(snap: &mut RecordingManifestSnapshot) -> bool {
+    if !recording_state_is_active(&snap.state) {
+        return false;
+    }
+    let Some(lock_guard) = try_acquire_orphan_lock(&snap.session_directory, &snap.manager_boot_id)
+    else {
+        return false;
+    };
+    let old_state_kv = format!("\"state\":\"{}\"", snap.state);
+    if !snap.manifest_json.contains(&old_state_kv) {
+        return false;
+    }
+    let mut updated = snap.manifest_json.replacen(&old_state_kv, "\"state\":\"failed\"", 1);
+    if updated.contains("\"error\":null") {
+        updated = updated.replacen(
+            "\"error\":null",
+            "\"error\":\"manager_terminated_unexpectedly\"",
+            1,
+        );
+    }
+    let final_path = snap.session_directory.join("session.json");
+    let unique_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = snap.session_directory.join(format!(
+        "session.json.recover.{}.{}.tmp",
+        std::process::id(),
+        unique_ns
+    ));
+    let mut converged_on_disk = false;
+    if let Ok(mut f) = File::create(&tmp_path) {
+        let wrote = f.write_all(updated.as_bytes()).is_ok()
+            && f.flush().is_ok()
+            && f.sync_data().is_ok();
+        drop(f);
+        if wrote && replace_file_durable(&tmp_path, &final_path).is_ok() {
+            converged_on_disk = true;
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+    drop(lock_guard);
+    if converged_on_disk {
+        let _ = fs::remove_file(snap.session_directory.join(MANAGER_LOCK_FILE));
+    }
+    snap.state = "failed".to_owned();
+    snap.manifest_json = updated;
+    true
 }
 
 pub fn inspect_recording_catalog_with_space<F>(
@@ -431,9 +551,20 @@ where
             }
             let manifest_path = entry_path.join("session.json");
             match fs::symlink_metadata(&manifest_path) {
-                Ok(_) => {
-                    sessions.push(read_recording_manifest(&entry_path)?);
-                }
+                Ok(_) => match read_recording_manifest(&entry_path) {
+                    Ok(snap) => sessions.push(snap),
+                    Err(e) if e.catalog_code() == Some("recording_manifest_invalid") => {
+                        if session_manager_lock_held(&entry_path) {
+                            return Err(e);
+                        }
+                        eprintln!(
+                            "recording_catalog: skipping corrupt manifest {}: {}",
+                            manifest_path.display(),
+                            e.message()
+                        );
+                    }
+                    Err(e) => return Err(e),
+                },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(RecError::catalog(

@@ -42,7 +42,8 @@ def test_unaligned_or_invalidated_observations_are_not_model_images(agent, chang
     elif change == "pose_skew":
         agent._current_robot_pose.ts = 99.9
     elif change == "stale":
-        monkeypatch.setattr("decision.modules.agent_planner.time.time", lambda: 102.0)
+        rx = agent._scene_rx_mono
+        monkeypatch.setattr("decision.modules.agent_planner.time.monotonic", lambda: rx + 2.0)
     elif change == "wrong_frame":
         agent._current_scene_graph.frame_id = "odom"
     else:
@@ -57,3 +58,11 @@ def test_retained_old_tracks_are_not_reported_as_current_detections(agent):
     agent._current_scene_graph.objects[0].ts = 98.0
     assert agent._agent_context()["visible_objects"] == "none"
     assert "not visible" in agent._tool_detect_object("chair")
+
+
+# Sensor stamps 919.6 s behind host wall time (no RTC, NTP step) stay usable when aligned.
+def test_sensor_clock_skew_keeps_aligned_observations(agent, monkeypatch):
+    monkeypatch.setattr("decision.modules.agent_planner.time.time", lambda: 100.0 + 919.6)
+    context = agent._agent_context()
+    assert context["camera_available"]
+    assert context["visible_objects"] == "chair"

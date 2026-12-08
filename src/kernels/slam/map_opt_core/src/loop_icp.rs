@@ -2619,6 +2619,8 @@ fn apply_consensus(
             continue;
         }
         let mut cluster = vec![index];
+        // Track whether this cluster advances in the same (+1) or reverse (-1) corridor direction.
+        let mut cluster_dir: Option<i8> = None;
         for other in (index + 1)..verified.len() {
             if assigned[other] {
                 continue;
@@ -2630,14 +2632,23 @@ fn apply_consensus(
             let from_step = (rhs.from_index as i64) - (lhs.from_index as i64);
             let to_step = (rhs.to_index as i64) - (lhs.to_index as i64);
             let step_gap = from_gap.abs_diff(to_gap);
+            let pair_dir = if (from_step > 0 && to_step > 0) || (from_step < 0 && to_step < 0) {
+                1i8
+            } else if (from_step > 0 && to_step < 0) || (from_step < 0 && to_step > 0) {
+                -1i8
+            } else {
+                0i8
+            };
             if from_gap > 0
                 && to_gap > 0
-                && ((from_step > 0 && to_step > 0) || (from_step < 0 && to_step < 0))
+                && pair_dir != 0
+                && cluster_dir.is_none_or(|dir| dir == pair_dir)
                 && from_gap <= options.consensus_anchor_tolerance
                 && to_gap <= options.consensus_anchor_tolerance
                 && step_gap <= options.consensus_step_tolerance
                 && correction_consistent(&verified[index], &verified[other], options)
             {
+                cluster_dir = Some(pair_dir);
                 cluster.push(other);
             }
         }

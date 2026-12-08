@@ -482,7 +482,12 @@ class LocalRpcServer:
                     code="handler_failed",
                     message=message[:512],
                 )
-            connection.send_bytes(response.to_bytes())
+            try:
+                connection.send_bytes(response.to_bytes())
+            except (BrokenPipeError, ConnectionResetError, EOFError, OSError) as exc:
+                raise SupervisorProtocolError(
+                    f"supervisor client disconnected before receiving response: {exc}"
+                ) from exc
             return response
         finally:
             connection.close()

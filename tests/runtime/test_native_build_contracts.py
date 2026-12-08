@@ -16,26 +16,62 @@ def test_pure_rust_bbs3d_localizer_owns_global_relocalization():
     assert not (REPO_ROOT / "src/localization/relocalization").exists()
 
 
-def test_nav_cpp_propagates_openmp_to_local_planning():
-    cmake = _read_repo_file("src/nav/cpp/cmake/NavCoreTargets.cmake")
+def test_retired_cpp_nav_maps_and_ffi_trees_are_absent():
+    for retired in (
+        "src/nav/cpp",
+        "tests/nav/cpp",
+        "src/maps/CMakeLists.txt",
+        "src/maps/cpp",
+        "src/maps/include",
+        "src/kernels/nav/nav_core_ffi",
+        "src/kernels/nav/nav_core/include",
+        "src/kernels/nav/mls_core/src/ffi",
+        "src/kernels/nav/mls_core/include",
+        "src/kernels/maps/map_core/src/ffi",
+        "src/kernels/maps/map_core/include",
+        "src/localization/leg_odometry",
+        "src/perception/inspection/native_bridge.cpp",
+        "src/perception/inspection/native_bridge.h",
+        "src/explore",
+        "tests/explore",
+        "scripts/build/build_explore_py.sh",
+        "src/kernels/explore/explore_core/include",
+        "src/drivers/real/motion",
+        "tests/drivers/real/motion",
+        "src/kernels/drivers/motion_core/src/ffi",
+        "src/kernels/drivers/motion_core/include",
+        "src/drivers/real/lidar/module.py",
+        "src/drivers/real/lidar/sdk2_stream",
+        "src/drivers/real/lidar/deps",
+        "src/drivers/real/lidar/native/dds_module.cpp",
+        "tests/drivers/cpp/lidar/sdk2_stream",
+        "src/drivers/sim/lidar",
+        "src/diagnostics/field/map_acceptance.py",
+        "src/diagnostics/field/ble.py",
+        "src/diagnostics/field/system_acceptance.py",
+        "src/drivers/sim/mujoco/scene.py",
+    ):
+        assert not (REPO_ROOT / retired).exists(), retired
 
-    assert "find_package(OpenMP QUIET)" in cmake
-    assert "target_link_libraries(lingtu_nav_local_planner PUBLIC" in cmake
-    assert "OpenMP::OpenMP_CXX" in cmake
-    assert "ament_" not in cmake
 
+def test_pure_rust_nav_and_maps_crates_own_runtime_targets():
+    nav_rt = _read_repo_file("src/kernels/nav/nav_rt/Cargo.toml")
+    mls_core = _read_repo_file("src/kernels/nav/mls_core/Cargo.toml")
+    nav_core = _read_repo_file("src/kernels/nav/nav_core/Cargo.toml")
+    map_core = _read_repo_file("src/kernels/maps/map_core/Cargo.toml")
+    explore_core = _read_repo_file("src/kernels/explore/explore_core/Cargo.toml")
+    motion_core = _read_repo_file("src/kernels/drivers/motion_core/Cargo.toml")
+    livox_lidar = _read_repo_file("src/kernels/drivers/livox_lidar/Cargo.toml")
 
-def test_nav_cpp_cmake_comments_are_ascii_to_avoid_mojibake():
-    cmake = _read_repo_file("src/nav/cpp/CMakeLists.txt")
-
-    for line in cmake.splitlines():
-        if line.lstrip().startswith("#"):
-            assert line.isascii(), line
-
-
-def test_nav_cpp_does_not_enable_fast_math_globally():
-    cmake = _read_repo_file("src/nav/cpp/CMakeLists.txt")
-    targets = _read_repo_file("src/nav/cpp/cmake/NavCoreTargets.cmake")
-
-    assert "-ffast-math" not in cmake
-    assert "-ffast-math" not in targets
+    assert 'name = "navd"' in nav_rt
+    assert 'name = "octoplanner3d_headless"' in mls_core
+    assert 'name = "octoplanner3d_verify_path"' in mls_core
+    assert 'name = "prune"' in map_core
+    assert 'name = "lingtu_driver"' in motion_core
+    assert 'name = "livox_sdk2_stream"' in livox_lidar
+    assert 'crate-type = ["rlib"]' in nav_core
+    assert 'crate-type = ["rlib"]' in mls_core
+    assert 'crate-type = ["rlib"]' in map_core
+    assert 'crate-type = ["rlib"]' in explore_core
+    assert 'crate-type = ["rlib"]' in motion_core
+    assert 'crate-type = ["rlib"]' in livox_lidar

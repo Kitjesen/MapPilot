@@ -12,7 +12,6 @@ from lingtu.assembly.config.native_navigation import compile_native_nav_config
 from lingtu.assembly.config.product import resolve_product_host_runtime
 from lingtu.assembly.graph.loader import RuntimeGraph, load_runtime_graph, resolve_product_variant_spec
 from lingtu.products import (
-    OPERATOR_PRODUCT_LIFECYCLES,
     ProductName,
     product_lifecycle,
 )
@@ -29,7 +28,8 @@ def test_operator_products_come_from_the_runtime_graph() -> None:
         if product.get("operator_switchable") is True
     }
 
-    assert set(OPERATOR_PRODUCT_LIFECYCLES) == expected
+    for name in expected:
+        assert product_lifecycle(name).product == name
     assert set(get_args(ProductName)) == set(products)
 
 
@@ -62,12 +62,12 @@ def test_runtime_graph_is_the_operator_product_source_of_truth() -> None:
     products = load_runtime_graph().products
     switchable = {name for name, product in products.items() if product.get("operator_switchable") is True}
 
-    assert switchable == set(OPERATOR_PRODUCT_LIFECYCLES)
+    lifecycles = {name: product_lifecycle(name) for name in switchable}
     assert switchable == set(products)
 
     defaults = {
         contract.session_mode: profile
-        for profile, contract in OPERATOR_PRODUCT_LIFECYCLES.items()
+        for profile, contract in lifecycles.items()
         if contract.default_for_session_mode
     }
     assert defaults == {
@@ -210,13 +210,14 @@ def test_product_native_nav_contract_matches_operator_mode() -> None:
 
 
 def test_operator_mode_switches_match_the_cold_restart_executor() -> None:
-    for contract in OPERATOR_PRODUCT_LIFECYCLES.values():
+    for name in load_runtime_graph().products:
+        contract = product_lifecycle(name)
         assert contract.switch_policy == "cold_restart", contract.product
         assert contract.online_hot_switch_supported is False, contract.product
 
 
 def test_teleop_avoid_is_map_free_native_assisted_teleop() -> None:
-    lifecycle = OPERATOR_PRODUCT_LIFECYCLES["teleop_avoid"]
+    lifecycle = product_lifecycle("teleop_avoid")
     product = load_runtime_graph().products["teleop_avoid"]
     contract = resolve_product_variant_spec("teleop_avoid", product)
 
@@ -229,27 +230,28 @@ def test_teleop_avoid_is_map_free_native_assisted_teleop() -> None:
 
 def test_product_claims_match_enabled_features() -> None:
     products = load_runtime_graph().products
+    assert "inspection" not in products
+    assert "tracking" not in products
     explore = products["explore"]
     mapped_explore = resolve_product_variant_spec(
         "explore",
         explore,
         product_variant="map",
     )
-    inspection = products["inspection"]
-    tracking = products["tracking"]
+    nav_semantic = resolve_product_variant_spec(
+        "nav",
+        products["nav"],
+        product_variant="semantic",
+    )
     explore_contract = resolve_product_variant_spec("explore", explore)
     mapped_explore_contract = resolve_product_variant_spec(
         "explore",
         explore,
         product_variant="map",
     )
-    inspection_contract = resolve_product_variant_spec("inspection", inspection)
-    tracking_contract = resolve_product_variant_spec("tracking", tracking)
 
-    assert "semantic_or_scheduled_goal_source" not in tuple(inspection_contract["capabilities"])
-    assert "target_chain" not in inspection
-    assert "target_chain" not in tracking
-    assert tuple(tracking_contract["topics"]) == tuple(tracking["topics"])
+    assert "inspection_evidence_capture_and_result_ack" in tuple(nav_semantic["capabilities"])
+    assert "VisualServoModule" in tuple(nav_semantic["critical_modules"])
     live_explore = resolve_product_variant_spec("explore", explore)
     assert live_explore["requires_map"] is False
     assert live_explore["slam_mode"] == "mapping"

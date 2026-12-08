@@ -173,9 +173,7 @@ def test_catalog_installer_does_not_activate_a_product_process() -> None:
     assert "systemctl start" not in script
     assert "sudo chown lingtu:lingtu" in script
     assert "/var/lib/lingtu/task_journal" in script
-    assert "does not activate Product processes" in script
-    assert "scripts/lingtu switch <product>" in script
-    assert "--robot <vendor/model> --env real" in script
+    assert "ProductControl owns Product role activation." in script
     assert "reapply" not in script
 
 
@@ -201,7 +199,7 @@ def test_gateway_key_helper_points_to_product_switch() -> None:
     script = _read("scripts/deploy/thunder/configure_gateway_api_key.sh")
 
     assert "systemctl restart lt-host.service" not in script
-    assert "scripts/lingtu switch <product>" in script
+    assert "scripts/lingtu up --profile standard" in script
     assert "--robot <vendor/model> --env real" in script
     assert "svc restart" not in script
 
@@ -383,6 +381,8 @@ def test_native_installer_product_control_command_uses_resolved_python(tmp_path:
 
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "system-python.log").exists()
-    call = (tmp_path / "python.log").read_text(encoding="utf-8")
-    assert call.startswith(f"{selected}|{tmp_path / 'old-release'}|-m lingtu.control switch nav")
-    assert "--map plant-a --variant camera" in call
+    calls = (tmp_path / "python.log").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    assert calls[0].startswith(f"{selected}|{tmp_path / 'old-release'}|-m lingtu.control up --profile camera")
+    assert calls[1].startswith(f"{selected}|{tmp_path / 'old-release'}|-m lingtu.control mode nav")
+    assert "--map plant-a" in calls[1]

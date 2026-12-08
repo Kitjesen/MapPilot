@@ -242,7 +242,7 @@ def test_remote_chat_keeps_identity_evidence_images_in_order(vision_service) -> 
     np.testing.assert_allclose(decoded_means, [20, 40, 60, 100, 120, 140], atol=2.0)
 
 
-def test_runtime_detection_dino_tail_roundtrips_and_old_payload_stays_valid() -> None:
+def test_runtime_detection_dino_dict_summary_omits_raw_vectors() -> None:
     legacy = RuntimeDetection3D(
         id="track_7",
         label="person",
@@ -252,15 +252,18 @@ def test_runtime_detection_dino_tail_roundtrips_and_old_payload_stays_valid() ->
         clip_feature=np.array([0.2, 0.4], dtype=np.float32),
         ts=12.5,
     )
-    restored_legacy = RuntimeDetection3D.decode(legacy.encode())
+    legacy_dict = legacy.to_dict()
+    assert legacy_dict["has_dino_feature"] is False
+    restored_legacy = RuntimeDetection3D.from_dict(legacy_dict)
     assert restored_legacy.dino_feature is None
 
     current = RuntimeDetection3D(**{**legacy.__dict__, "dino_feature": np.array([0.1, 0.3, 0.9], dtype=np.float32)})
-    restored = RuntimeDetection3D.decode(current.encode())
-    np.testing.assert_allclose(restored.clip_feature, current.clip_feature)
-    np.testing.assert_allclose(restored.dino_feature, current.dino_feature)
-    assert restored.to_dict()["has_dino_feature"] is True
-    assert "dino_feature" not in restored.to_dict()
+    current_dict = current.to_dict()
+    assert current_dict["has_dino_feature"] is True
+    assert "dino_feature" not in current_dict
+    restored = RuntimeDetection3D.from_dict(current_dict)
+    assert restored.id == current.id
+    assert restored.label == current.label
 
 
 def test_perception_stack_passes_remote_service_url_to_detector_spec() -> None:

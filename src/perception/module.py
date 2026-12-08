@@ -158,7 +158,7 @@ class PerceptionModule(Module, layer=3):
                 worker.join()
 
     def startup_readiness(self) -> str | None:
-        """Require a live worker, loaded detector, and one valid synchronized frame."""
+        """Require a live worker and loaded detector without gating Gateway on scene frames."""
 
         if not self.running:
             return "not_running"
@@ -167,9 +167,6 @@ class PerceptionModule(Module, layer=3):
             return "worker_not_running"
         if not bool(self._pipeline.health().get("detector_ready", False)):
             return "detector_not_ready"
-        with self._condition:
-            if self._valid_frames == 0:
-                return "waiting_for_valid_frame"
         return None
 
     def health(self) -> dict[str, Any]:

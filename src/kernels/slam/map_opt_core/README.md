@@ -1,6 +1,6 @@
 # `lingtu_map_opt_core`
 
-Zero-dependency (`std`-only) Rust compute kernel (`staticlib` + `rlib`) for LingTu's SLAM backend pose-graph optimization, loop-closure registration/verification, online LIO-SAM incremental loop-closure backend, and map assembly.
+Zero-dependency (`std`-only) Rust compute kernel (`rlib` + `lt_pgo` / `lt_loop_verify` binaries) for LingTu's SLAM backend pose-graph optimization, loop-closure registration/verification, online LIO-SAM incremental loop-closure backend, and map assembly.
 
 ## Submodules (`#[forbid(unsafe_code)]`)
 
@@ -12,16 +12,7 @@ Zero-dependency (`std`-only) Rust compute kernel (`staticlib` + `rlib`) for Ling
 | `src/assembly.rs` | Pose-corrected cloud transformation, deterministic voxel deduplication, save-time dynamic/outlier map assembly, constraint merging, and sequential bridge selection. |
 | `src/online_backend.rs` | Online incremental LIO-SAM pose-graph backend (gauge-anchored sparse Cholesky LM with Huber loops, uncapped voxel submaps, 32-hypothesis 3-step Kabsch-SVD coarse matching, point-to-point SVD ICP + unbounded fitness + overlap/RMSE verification, ambiguity & 4-pose raw-odometry SE(3) cycle consistency, deterministic archive restore) and adaptive resolution-doubling preview voxel accumulator. |
 
-FFI entrypoints live under `src/ffi/{se3,pgo,loop_icp,assembly,online_backend}.rs` with a lean `src/lib.rs` root.
-
-## C ABI Contract
-
-Header: `include/lingtu_map_opt_core.h` (`LT_MAP_OPT_CORE_ABI_VERSION = 2`).
-
-- Non-unwinding `extern "C"` boundary (`catch_unwind` guard on every entry point).
-- Entry null, bounds, and `checked_mul`/`checked_add` overflow validation.
-- Struct-size probes for all 16 `#[repr(C)]` types and thread-local `lt_map_opt_last_error()`.
-- Zero GTSAM, PCL, or Eigen runtime dependencies.
+Zero GTSAM, PCL, or Eigen runtime dependencies.
 
 ## Build & Test
 

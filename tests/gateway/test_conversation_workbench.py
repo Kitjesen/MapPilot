@@ -263,6 +263,7 @@ async def test_observation_cards_do_not_read_or_mutate_robot_until_opened():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
 async def test_runtime_mode_tools_read_switch_and_preserve_safety_gates():
     from lingtu.mode_controller import MODES, ModeSwitchError, RuntimeModeController
     from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
@@ -273,7 +274,7 @@ async def test_runtime_mode_tools_read_switch_and_preserve_safety_gates():
         def __init__(self, *, fail_stop: bool = False):
             self.fail_stop = fail_stop
 
-        def stop_motion(self, reason: str = "stop") -> bool:
+        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
             nav_calls.append(("stop_motion", reason))
             if self.fail_stop:
                 raise RuntimeError("navd stop timeout")

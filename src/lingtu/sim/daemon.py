@@ -69,6 +69,8 @@ class _SimulationRequestHandler:
                 if request.action == "status":
                     if self._apply_report is None:
                         self._apply_report = self._manager.status(plan)
+                        if self._apply_report.ok:
+                            self._active = True
                     report = self._apply_report
                 elif request.action == "apply":
                     if self._apply_report is None:
@@ -228,6 +230,17 @@ def serve_supervisor(
         name="lingtu-sim-supervisor-monitor",
         daemon=True,
     )
+    import signal as _signal
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    prev_sigterm = _signal.getsignal(_signal.SIGTERM) if hasattr(_signal, "SIGTERM") else None
+    if hasattr(_signal, "SIGTERM"):
+        try:
+            _signal.signal(_signal.SIGTERM, _on_term)
+        except ValueError:
+            pass
     try:
         with LocalRpcServer(session) as server:
             _write_record(
@@ -243,6 +256,11 @@ def serve_supervisor(
                 except SupervisorProtocolError:
                     continue
     finally:
+        if hasattr(_signal, "SIGTERM") and prev_sigterm is not None:
+            try:
+                _signal.signal(_signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
         monitor_stop.set()
         if monitor.is_alive():
             monitor.join(timeout=1.0)
@@ -303,6 +321,7 @@ def ensure_sim_supervisor(
                         "simulation supervisor daemon exited before readiness"
                     )
                 load_connection(session)
+                _detach_daemon(child)
                 return SimulationSupervisorClient(session)
             if child.poll() is not None:
                 raise SimulationSupervisorDaemonError(
@@ -484,6 +503,17 @@ def _clean_supervisor_files(session_root: Path) -> None:
         supervisor_dir.rmdir()
     except OSError:
         pass
+
+
+def _detach_daemon(child: subprocess.Popen[bytes]) -> None:
+    """Release the parent Popen handle after the detached daemon is ready."""
+    handle = getattr(child, "_handle", None)
+    if handle is not None and hasattr(handle, "Close"):
+        handle.Close()
+    active = getattr(subprocess, "_active", None)
+    if active is not None and child.poll() is None:
+        active.append(child)
+    child._child_created = False  # type: ignore[attr-defined]
 
 
 def _terminate_spawned_daemon(child: subprocess.Popen[bytes]) -> None:

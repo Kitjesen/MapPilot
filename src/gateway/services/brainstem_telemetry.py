@@ -265,6 +265,13 @@ class BrainstemTelemetryBridge:
         else:
             self._gw._latest_robot_status = dict(payload)
         self._gw.push_event(payload)
+        voice_bridge = getattr(self._gw, "_voice_cue_bridge", None)
+        observe_robot = getattr(voice_bridge, "observe_robot_status", None)
+        if callable(observe_robot):
+            try:
+                observe_robot(payload)
+            except Exception:
+                logger.debug("BrainstemTelemetryBridge: voice robot_status notify skipped", exc_info=True)
         return payload
 
     def _sample_optional(self, sensor: str) -> Mapping[str, Any] | None:

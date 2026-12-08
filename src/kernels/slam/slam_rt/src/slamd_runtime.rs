@@ -23,7 +23,7 @@ use lingtu_zenoh_bus::{BusSession, CdrDecode, TypedPublisher, TypedSubscriber};
 use serde_json::Value;
 
 use crate::distance::TravelDistance;
-use crate::frames::resolve_map_frames;
+use crate::frames::{compose_poses, resolve_map_frames};
 use crate::imu_frame_contract::{
     imu_frame_rejection_reason, validate_imu_frame, ImuFrameValidation, IMU_FRAME_ID,
 };
@@ -54,6 +54,7 @@ pub const DEFAULT_LIDAR_SCAN_SNAPSHOT_HZ: f64 = 10.0;
 pub const DEFAULT_TRACK_AGAINST_MAP_PERIOD_S: f64 = 5.0;
 
 pub const TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT: i32 = 3;
+pub const TRACK_AGAINST_MAP_ONGOING_DEGRADED_FAILURE_COUNT: i32 = 6;
 pub const SENSOR_STREAM_CATCHUP_BATCHES: usize = 16;
 pub const SENSOR_STREAM_BATCH_SAMPLES: usize = 16;
 pub const SENSOR_STREAM_MAX_SAMPLES: usize =
@@ -76,6 +77,20 @@ fn now_seconds() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn now_boottime_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
+        if let Some(tok) = raw.split_whitespace().next() {
+            if let Ok(secs) = tok.parse::<f64>() {
+                if secs.is_finite() && secs > 0.0 {
+                    return (secs * 1_000_000_000.0) as u64;
+                }
+            }
+        }
+    }
+    0
 }
 
 pub fn runtime_instance_id() -> &'static str {
@@ -681,6 +696,7 @@ pub struct RuntimeMapTrackingStatus {
     pub waits: u64,
     pub last_success_age_s: f64,
     pub async_in_flight: bool,
+    pub global_cooldown_remaining_s: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -726,13 +742,24 @@ pub struct RateCounter {
     hz: f64,
 }
 
+fn interval_due(last: &mut Option<Instant>, now: Instant, period: Duration) -> bool {
+    if last.is_none_or(|prev| now.saturating_duration_since(prev) >= period) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
 impl RateCounter {
     pub fn mark(&mut self, t: f64) {
         if !t.is_finite() || t <= 0.0 {
             return;
         }
-        if self.window_start_s <= 0.0 {
+        if self.window_start_s <= 0.0 || t < self.window_start_s {
             self.window_start_s = t;
+            self.count = 1;
+            return;
         }
         self.count += 1;
         let span_s = t - self.window_start_s;
@@ -748,14 +775,58 @@ impl RateCounter {
     }
 }
 
+fn is_stationary_for_recovery(out: &SlamOutputs) -> bool {
+    let Some(twist) = out.odometry_twist_body.as_ref() else {
+        return false;
+    };
+    let lin = twist.vx.hypot(twist.vy).hypot(twist.vz);
+    let ang = twist.wx.hypot(twist.wy).hypot(twist.wz);
+    let vel = out
+        .ltlio_velocity_x
+        .hypot(out.ltlio_velocity_y)
+        .hypot(out.ltlio_velocity_z);
+    lin.is_finite()
+        && ang.is_finite()
+        && vel.is_finite()
+        && lin <= 0.08
+        && ang <= 0.10
+        && vel <= 0.08
+}
+
+fn stationary_recovery_seed(out: &SlamOutputs, consecutive_failures: i32) -> Option<Pose3d> {
+    if consecutive_failures < TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+        || !is_stationary_for_recovery(out)
+    {
+        return None;
+    }
+    if !matches!(
+        out.last_relocalization_message.as_str(),
+        "relocalization_translation_jump_rejected" | "relocalization_yaw_jump_rejected"
+    ) {
+        return None;
+    }
+    let tf = out.map_odom_tf.as_ref()?;
+    let odom_body = out.state_estimation_at_scan.or(out.odometry_odom_body)?;
+    let guess = compose_poses(&tf.pose, &odom_body);
+    guess.is_finite().then_some(guess)
+}
+
 fn map_tracking_search(
     out: &SlamOutputs,
     has_seed: bool,
     explicit_seed: bool,
     consecutive_failures: i32,
 ) -> Option<RelocalizationSearch> {
-    // Active map tracking uses bounded local drift alignment only; never run unbounded Global jumps mid-motion.
+    // Active map tracking stays local while moving so symmetric bays never trigger mid-motion jumps.
+    // Once repeated failures have already degraded tracking and twist confirms the robot is stopped,
+    // allow stationary Global BBS3D recovery to break permanent jump/divergence deadlocks.
     if out.map_odom_tf.is_some() && out.state != SlamState::Lost {
+        if consecutive_failures >= TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 2
+            && is_stationary_for_recovery(out)
+            && out.global_relocalization_supported
+        {
+            return Some(RelocalizationSearch::Global);
+        }
         return Some(RelocalizationSearch::Automatic);
     }
     let seed_limit = if explicit_seed && has_seed {
@@ -791,7 +862,11 @@ fn projected_health(
             consecutive_failures: tracking.consecutive_failures,
             successes: tracking.successes,
             last_success_age_s: tracking.last_success_age_s,
-            degraded_failure_count: TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT,
+            degraded_failure_count: if tracking.successes > 0 {
+                TRACK_AGAINST_MAP_ONGOING_DEGRADED_FAILURE_COUNT
+            } else {
+                TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+            },
             transport_active: out.elevator.active,
         },
     )
@@ -973,6 +1048,18 @@ pub fn global_mapping_json(out: &SlamOutputs) -> String {
     )
 }
 
+fn relocalization_progress_json(out: &SlamOutputs) -> String {
+    let p = &out.relocalization_progress;
+    format!(
+        "{{\"active\":{},\"phase\":\"{}\",\"progress\":{},\"attempt\":{},\"elapsed_s\":{}}}",
+        p.active,
+        json_escape(&p.phase),
+        finite_json_number(p.progress.clamp(0.0, 1.0)),
+        p.attempt,
+        finite_json_number(p.elapsed_s.max(0.0))
+    )
+}
+
 pub fn health_json(
     out: &SlamOutputs,
     tracking: &RuntimeMapTrackingStatus,
@@ -981,8 +1068,10 @@ pub fn health_json(
     let health = projected_health(out, tracking);
     let tf_json = map_odom_tf_json(out.map_odom_tf.as_ref(), out.stamp_s);
     format!(
-        "{{\"runtime_instance_id\":\"{}\",\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
+        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"implementation\":\"rust_zenoh_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"global_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
         json_escape(runtime_instance_id()),
+        json_escape(&out.mode),
+        out.map_loaded,
         health.state.as_str(),
         finite_json_number(out.stamp_s),
         finite_json_number(health.confidence),
@@ -998,7 +1087,9 @@ pub fn health_json(
         health.degraded,
         out.relocalization_supported,
         out.saved_map_relocalization_supported,
+        out.global_relocalization_supported,
         json_escape(&out.relocalization_state),
+        relocalization_progress_json(out),
         json_escape(&out.last_relocalization_message),
         finite_json_number(out.relocalization_quality),
         out.relocalization_refine_input_points,
@@ -1114,6 +1205,7 @@ pub fn status_snapshot_json(
         "{{\"schema_version\":\"lingtu.slam.status_snapshot.v1\",\
 \"runtime_instance_id\":\"{}\",\
 \"source\":\"cpp_cyclone_slam\",\
+\"implementation\":\"rust_zenoh_slam\",\
 {}\
 \"backend\":\"{}\",\
 \"mode\":\"{}\",\
@@ -1122,6 +1214,7 @@ pub fn status_snapshot_json(
 \"alive\":{},\
 \"has_odom\":{},\
 \"snapshot_written_at_s\":{},\
+\"boottime_ns\":{},\
 \"stamp_s\":{},\
 \"confidence\":{},\
 \"localization_quality\":{},\
@@ -1145,6 +1238,7 @@ pub fn status_snapshot_json(
 \"source_epoch\":{},\
 \"map_points\":{},\
 \"saved_map_points\":{},\
+\"saved_map_revision\":{},\
 \"global_mapping\":{},\
 \"registered_cloud_frame_id\":\"{}\",\
 \"map_cloud_frame_id\":\"{}\",\
@@ -1165,8 +1259,10 @@ pub fn status_snapshot_json(
 \"map_frame_jump_sequence\":{},\
 \"relocalization_supported\":{},\
 \"saved_map_relocalization_supported\":{},\
-\"track_against_map\":{{\"enabled\":{},\"period_s\":{},\"consecutive_failures\":{},\"attempts\":{},\"successes\":{},\"rejections\":{},\"waits\":{},\"last_success_age_s\":{},\"async_in_flight\":{},\"stale_after_s\":{},\"degraded\":{}}},\
+\"global_relocalization_supported\":{},\
+\"track_against_map\":{{\"enabled\":{},\"period_s\":{},\"consecutive_failures\":{},\"attempts\":{},\"successes\":{},\"rejections\":{},\"waits\":{},\"last_success_age_s\":{},\"async_in_flight\":{},\"global_cooldown_remaining_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\
 \"relocalization_state\":\"{}\",\
+\"relocalization_progress\":{},\
 \"last_relocalization_message\":\"{}\",\
 \"relocalization_quality\":{},\
 \"relocalization_map_body\":{},\
@@ -1197,6 +1293,7 @@ pub fn status_snapshot_json(
         out.alive,
         out.odometry_odom_body.is_some(),
         finite_json_number(now_seconds()),
+        now_boottime_ns(),
         finite_json_number(out.stamp_s),
         finite_json_number(health.confidence),
         finite_json_number(localization_quality),
@@ -1222,6 +1319,7 @@ pub fn status_snapshot_json(
         out.source_epoch,
         map_points,
         saved_map_points,
+        out.saved_map_revision,
         global_mapping_json(out),
         json_escape(registered_cloud_frame_id),
         json_escape(map_cloud_frame_id),
@@ -1242,6 +1340,7 @@ pub fn status_snapshot_json(
         out.map_frame_jump_sequence,
         out.relocalization_supported,
         out.saved_map_relocalization_supported,
+        out.global_relocalization_supported,
         tracking.enabled,
         finite_json_number(tracking.period_s),
         tracking.consecutive_failures,
@@ -1251,9 +1350,11 @@ pub fn status_snapshot_json(
         tracking.waits,
         finite_json_number(tracking.last_success_age_s),
         tracking.async_in_flight,
+        finite_json_number(tracking.global_cooldown_remaining_s),
         finite_json_number(health.stale_after_s),
         health.degraded,
         json_escape(&out.relocalization_state),
+        relocalization_progress_json(out),
         json_escape(&out.last_relocalization_message),
         finite_json_number(out.relocalization_quality),
         relocalization_map_body_json,
@@ -1422,6 +1523,9 @@ pub fn load_track_seed(path: &str, map_path: &str) -> Option<Pose3d> {
     })
 }
 
+const GLOBAL_RELOC_COOLDOWN_BASE_S: f64 = 30.0;
+const GLOBAL_RELOC_COOLDOWN_MAX_S: f64 = 120.0;
+
 #[derive(Clone, Debug)]
 struct MapTrackingState {
     enabled: bool,
@@ -1435,7 +1539,10 @@ struct MapTrackingState {
     waits: u64,
     last_success_s: f64,
     last_attempt_s: f64,
-    last_scan_s: f64,
+    last_scan_sequence: u64,
+    in_flight_global: bool,
+    global_failures: u32,
+    global_cooldown_until_s: f64,
 }
 
 impl MapTrackingState {
@@ -1457,8 +1564,11 @@ impl MapTrackingState {
             rejections: 0,
             waits: 0,
             last_success_s: -1.0,
-            last_attempt_s: 0.0,
-            last_scan_s: -1.0,
+            last_attempt_s: -1.0,
+            last_scan_sequence: 0,
+            in_flight_global: false,
+            global_failures: 0,
+            global_cooldown_until_s: -1.0,
         }
     }
 
@@ -1466,8 +1576,39 @@ impl MapTrackingState {
         self.failures = 0;
         self.successes = 0;
         self.last_success_s = -1.0;
-        self.last_attempt_s = 0.0;
-        self.last_scan_s = -1.0;
+        self.last_attempt_s = -1.0;
+        self.last_scan_sequence = 0;
+        self.reset_global_cooldown();
+    }
+
+    fn reset_global_cooldown(&mut self) {
+        self.in_flight_global = false;
+        self.global_failures = 0;
+        self.global_cooldown_until_s = -1.0;
+    }
+
+    fn global_reloc_allowed(&self, now_s: f64) -> bool {
+        self.global_cooldown_until_s < 0.0 || now_s >= self.global_cooldown_until_s
+    }
+
+    fn global_cooldown_remaining_s(&self, now_s: f64) -> f64 {
+        if self.global_cooldown_until_s < 0.0 {
+            0.0
+        } else {
+            (self.global_cooldown_until_s - now_s).max(0.0)
+        }
+    }
+
+    fn note_global_failure(&mut self, now_s: f64) {
+        self.global_failures = self.global_failures.saturating_add(1);
+        let shift = (self.global_failures - 1).min(4);
+        let cooldown = (GLOBAL_RELOC_COOLDOWN_BASE_S * (1u32 << shift) as f64)
+            .min(GLOBAL_RELOC_COOLDOWN_MAX_S);
+        self.global_cooldown_until_s = now_s + cooldown;
+    }
+
+    fn attempt_due(&self, now_s: f64, period_s: f64) -> bool {
+        self.enabled && (self.last_attempt_s < 0.0 || now_s - self.last_attempt_s >= period_s)
     }
 
     fn reset_for_mode(
@@ -1544,6 +1685,7 @@ impl MapTrackingState {
                 -1.0
             },
             async_in_flight,
+            global_cooldown_remaining_s: self.global_cooldown_remaining_s(now_s),
         }
     }
 }
@@ -1575,7 +1717,11 @@ pub fn normalized_relocalization_action(action: &str) -> String {
         }
         "global-relocalize" => "global_relocalize".to_owned(),
         "status" | "query-status" => "query_status".to_owned(),
-        "track-against-map" => "track_against_map".to_owned(),
+        "track-against-map" | "enable-map-tracking" | "enable_map_tracking" => {
+            "track_against_map".to_owned()
+        }
+        "disable-map-tracking" | "disable_map_tracking" => "disable_map_tracking".to_owned(),
+        "reset" => "start_odometry".to_owned(),
         "pause-mapping"
         | "resume-mapping"
         | "restore-mapping"
@@ -2221,22 +2367,15 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     };
     let mut resume_after_alignment =
         !odometry_only && runtime_mode == SlamMode::Mapping && !cli.map_path.is_empty();
-    let mode_status = if resume_after_alignment {
+    let mode_status = if odometry_only {
+        backend.start_odometry()
+    } else if resume_after_alignment {
         backend.restore_mapping(&cli.map_path)
     } else {
         backend.set_mode(runtime_mode, &cli.map_path)
     };
     if !mode_status.ok {
         return Err(format!("SLAM mode set failed: {}", mode_status.message));
-    }
-    if odometry_only {
-        let pause_st = backend.pause_mapping(true);
-        if !pause_st.ok {
-            return Err(format!(
-                "SLAM odometry mode pause failed: {}",
-                pause_st.message
-            ));
-        }
     }
     if resume_after_alignment {
         runtime_mode = SlamMode::Localization;
@@ -2245,9 +2384,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut bus = ZenohSlamBus::open(cli.domain_id)?;
     let period = Duration::from_secs_f64(1.0 / cli.tick_hz);
 
-    let mut last_log_s = 0.0_f64;
-    let mut last_status_json_s = 0.0_f64;
-    let mut last_cloud_snapshot_s = 0.0_f64;
+    let mono_origin = Instant::now();
+    // Positive monotonic seconds for internal rates and tracking windows (NTP-safe).
+    let mono_s = || mono_origin.elapsed().as_secs_f64() + 1.0;
+    let mut last_log_at: Option<Instant> = None;
+    let mut last_status_json_at: Option<Instant> = None;
+    let mut last_cloud_snapshot_at: Option<Instant> = None;
     let mut last_global_snapshot_epoch = 0_u64;
     let mut last_global_snapshot_revision = 0_u64;
     let mut last_registered_snapshot_epoch = 0_u64;
@@ -2262,6 +2404,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut last_map_cloud_stamp_s = -1.0_f64;
     let mut last_odometry_stamp_s = -1.0_f64;
     let mut last_state_estimation_stamp_s = -1.0_f64;
+    let mut last_tf_stamp_s = -1.0_f64;
+    let mut last_tf_epoch = 0_u64;
+    let mut last_tf_jump_seq = 0_u64;
+    let mut last_tf_pose: Option<Pose3d> = None;
     let mut last_map_observation_epoch = 0_u64;
     let mut last_map_observation_sequence = 0_u64;
     let mut observation_reference_path = String::new();
@@ -2272,16 +2418,12 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut recent_reloc_responses = RecentRelocResponses::default();
     let mut last_lidar_scan_snapshot_stamp_s = -1.0_f64;
 
-    let status_json_period_s = if cli.status_json_hz > 0.0 {
-        1.0 / cli.status_json_hz
-    } else {
-        0.0
-    };
-    let cloud_snapshot_period_s = if cli.cloud_snapshot_hz > 0.0 {
-        1.0 / cli.cloud_snapshot_hz
-    } else {
-        0.0
-    };
+    let status_json_period = (cli.status_json_hz > 0.0)
+        .then(|| Duration::from_secs_f64(1.0 / cli.status_json_hz));
+    let cloud_snapshot_period = (cli.cloud_snapshot_hz > 0.0)
+        .then(|| Duration::from_secs_f64(1.0 / cli.cloud_snapshot_hz));
+    let log_status_period = (cli.log_status_s > 0.0)
+        .then(|| Duration::from_secs_f64(cli.log_status_s));
     let lidar_scan_snapshot_period_s = if cli.lidar_scan_snapshot_hz > 0.0 {
         1.0 / cli.lidar_scan_snapshot_hz
     } else {
@@ -2305,6 +2447,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
 
     let mut manual_relocalization = ManualRelocalization::new();
     let mut travel_distance = TravelDistance::new();
+    let mut last_snapshot_jump_seq: u64 = 0;
     let stop_file_path = (!cli.stop_file.is_empty()).then(|| PathBuf::from(&cli.stop_file));
 
     let write_manual_reply = |bus: &ZenohSlamBus,
@@ -2354,7 +2497,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 return;
             }
             imu_frame_input.accept();
-            imu_input_rate.mark(now_seconds());
+            imu_input_rate.mark(mono_s());
             let sample = to_imu_sample(&raw);
             let s = backend.feed_imu(&sample);
             if !s.ok {
@@ -2364,7 +2507,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
 
         // 2. Drain LiDAR stream (latest frame only).
         bus.drain_lidar(|raw| {
-            lidar_input_rate.mark(now_seconds());
+            lidar_input_rate.mark(mono_s());
             let frame = to_lidar_frame(&raw);
             if !cli.cloud_snapshot_dir.is_empty() && lidar_scan_snapshot_period_s > 0.0 {
                 let first_snapshot = last_lidar_scan_snapshot_stamp_s < 0.0;
@@ -2674,6 +2817,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 )
             {
                 backend.cancel_relocalize_async();
+                tracking.in_flight_global = false;
             }
             if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
                 let out = backend.outputs();
@@ -2684,6 +2828,23 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     &out,
                     runtime_mode == SlamMode::Localization,
                     tracking.enabled,
+                    tracking.failures,
+                );
+                recent_reloc_responses.record(&resp);
+                bus.write_relocalization_response(&resp);
+                return;
+            }
+            if action == "disable_map_tracking" {
+                tracking.enabled = false;
+                tracking.in_flight_global = false;
+                let out = backend.outputs();
+                let resp = relocalization_response(
+                    &request,
+                    true,
+                    "map_tracking_disabled",
+                    &out,
+                    runtime_mode == SlamMode::Localization,
+                    false,
                     tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
@@ -3033,7 +3194,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             }
         }
 
-        slam_tick_rate.mark(now_seconds());
+        slam_tick_rate.mark(mono_s());
         let mut out = backend.outputs();
 
         if let Some(completed) = manual_relocalization.poll(backend.as_mut()) {
@@ -3041,10 +3202,11 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             if completed.status.ok {
                 tracking.enabled = repeat_track_against_map;
                 tracking.failures = 0;
+                tracking.reset_global_cooldown();
                 tracking.successes += 1;
-                tracking.last_success_s = now_seconds();
+                tracking.last_success_s = mono_s();
                 tracking.last_attempt_s = tracking.last_success_s;
-                tracking.last_scan_s = -1.0;
+                tracking.last_scan_sequence = 0;
                 tracking.seed = None;
                 tracking.seed_explicit = false;
                 if !tracking.path.is_empty() {
@@ -3068,12 +3230,14 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
 
         // 7. Periodic / startup track-against-map scheduler.
         if tracking.enabled && !manual_relocalization.pending() && pending_map_load.is_none() {
-            let t = now_seconds();
+            let t = mono_s();
             if let Some(completed) = backend.poll_relocalize_async() {
+                let was_global = std::mem::take(&mut tracking.in_flight_global);
                 if completed.ok {
                     tracking.seed = None;
                     tracking.seed_explicit = false;
                     tracking.failures = 0;
+                    tracking.reset_global_cooldown();
                     tracking.successes += 1;
                     tracking.last_success_s = t;
                     if !repeat_track_against_map {
@@ -3085,6 +3249,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 } else {
                     tracking.failures += 1;
                     tracking.rejections += 1;
+                    if was_global {
+                        tracking.note_global_failure(t);
+                    }
                     eprintln!("track_against_map: {}", completed.message);
                     if should_discard_track_seed(
                         tracking.seed_explicit,
@@ -3114,7 +3281,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     );
                 }
             }
-            if tracking.enabled && t - tracking.last_attempt_s >= track_against_map_period_s {
+            if tracking.attempt_due(t, track_against_map_period_s) {
                 tracking.last_attempt_s = t;
                 if backend.relocalize_async_in_flight() {
                     tracking.waits += 1;
@@ -3122,7 +3289,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 } else if out.observation_sequence == 0 {
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_unavailable");
-                } else if (out.stamp_s - tracking.last_scan_s).abs() <= 1.0e-6 {
+                } else if out.observation_sequence == tracking.last_scan_sequence {
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: registered_cloud_stale");
                 } else if let Some(search) = map_tracking_search(
@@ -3131,31 +3298,56 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     tracking.seed_explicit,
                     tracking.failures,
                 ) {
-                    tracking.last_scan_s = out.stamp_s;
-                    tracking.attempts += 1;
-                    let start_st = backend.start_relocalize_async(tracking.seed.as_ref(), search);
-                    if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
+                    if search == RelocalizationSearch::Global && !tracking.global_reloc_allowed(t) {
                         tracking.waits += 1;
-                        eprintln!("track_against_map waiting: {}", start_st.message);
-                    } else if !start_st.ok {
-                        tracking.failures += 1;
-                        tracking.rejections += 1;
-                        eprintln!("track_against_map: {}", start_st.message);
-                        if should_discard_track_seed(
-                            tracking.seed_explicit,
-                            tracking.successes,
-                            tracking.failures,
-                        ) {
-                            tracking.seed = None;
-                        }
+                        eprintln!("track_against_map waiting: global_relocalization_cooldown");
                     } else {
-                        eprintln!(
-                            "track_against_map async start scan_sequence={} stamp={:.6}",
-                            out.observation_sequence, out.stamp_s
-                        );
+                        tracking.last_scan_sequence = out.observation_sequence;
+                        tracking.attempts += 1;
+                        let recovery_seed = if tracking.seed.is_none()
+                            && search == RelocalizationSearch::Automatic
+                        {
+                            stationary_recovery_seed(&out, tracking.failures)
+                        } else {
+                            None
+                        };
+                        let effective_seed = tracking.seed.or(recovery_seed);
+                        let start_st =
+                            backend.start_relocalize_async(effective_seed.as_ref(), search);
+                        if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
+                            tracking.waits += 1;
+                            eprintln!("track_against_map waiting: {}", start_st.message);
+                        } else if !start_st.ok {
+                            tracking.failures += 1;
+                            tracking.rejections += 1;
+                            if search == RelocalizationSearch::Global {
+                                tracking.note_global_failure(t);
+                            }
+                            eprintln!("track_against_map: {}", start_st.message);
+                            if should_discard_track_seed(
+                                tracking.seed_explicit,
+                                tracking.successes,
+                                tracking.failures,
+                            ) {
+                                tracking.seed = None;
+                            }
+                        } else {
+                            tracking.in_flight_global = search == RelocalizationSearch::Global;
+                            if recovery_seed.is_some() {
+                                eprintln!(
+                                    "track_against_map stationary recovery start failures={} scan_sequence={} stamp={:.6}",
+                                    tracking.failures, out.observation_sequence, out.stamp_s
+                                );
+                            } else {
+                                eprintln!(
+                                    "track_against_map async start scan_sequence={} stamp={:.6}",
+                                    out.observation_sequence, out.stamp_s
+                                );
+                            }
+                        }
                     }
                 } else {
-                    tracking.last_scan_s = out.stamp_s;
+                    tracking.last_scan_sequence = out.observation_sequence;
                     tracking.waits += 1;
                     eprintln!("track_against_map waiting: initial_pose_required");
                 }
@@ -3192,7 +3384,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         }
 
         // 9. Publish outputs over Zenoh.
-        let tracking_status_t = now_seconds();
+        let tracking_status_t = mono_s();
         let tracking_status = tracking.status(
             tracking_status_t,
             track_against_map_period_s,
@@ -3201,7 +3393,20 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         let health = projected_health(&out, &tracking_status);
 
         if let Some(tf) = out.map_odom_tf.as_ref() {
-            bus.write_tf(&to_dds_tf_message(tf, out.stamp_s));
+            // Avoid spamming frozen /tf timestamps when both IMU and LiDAR stop streaming.
+            let tf_changed = (out.stamp_s - last_tf_stamp_s).abs() > 1.0e-6
+                || out.source_epoch != last_tf_epoch
+                || out.map_frame_jump_sequence != last_tf_jump_seq
+                || last_tf_pose != Some(tf.pose);
+            if tf_changed {
+                last_tf_stamp_s = out.stamp_s;
+                last_tf_epoch = out.source_epoch;
+                last_tf_jump_seq = out.map_frame_jump_sequence;
+                last_tf_pose = Some(tf.pose);
+                bus.write_tf(&to_dds_tf_message(tf, out.stamp_s));
+            }
+        } else {
+            last_tf_pose = None;
         }
         if let Some(odom_pose) = out.odometry_odom_body.as_ref() {
             if (out.stamp_s - last_odometry_stamp_s).abs() > 1.0e-6 {
@@ -3280,7 +3485,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 if bus.has_map_subscribers() {
                     bus.write_map(&to_dds_cloud(map_cloud));
                 }
-                processed_scan_rate.mark(now_seconds());
+                processed_scan_rate.mark(mono_s());
             }
         }
 
@@ -3297,10 +3502,10 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         }
 
         // 10. Optional binary cloud snapshots.
-        if !cli.cloud_snapshot_dir.is_empty() && cloud_snapshot_period_s > 0.0 {
-            let t = now_seconds();
-            if t - last_cloud_snapshot_s >= cloud_snapshot_period_s {
-                last_cloud_snapshot_s = t;
+        if let Some(snap_period) = cloud_snapshot_period {
+            if !cli.cloud_snapshot_dir.is_empty()
+                && interval_due(&mut last_cloud_snapshot_at, Instant::now(), snap_period)
+            {
                 let base = Path::new(&cli.cloud_snapshot_dir);
                 if let Some(c) = out.registered_cloud_body.as_ref() {
                     if (last_registered_snapshot_epoch != out.source_epoch
@@ -3368,13 +3573,19 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         }
 
         // 11. Quality, health, atomic slam.status.json, and periodic diagnostics log.
+        let mode_label = if odometry_only {
+            "odometry"
+        } else {
+            runtime_mode.as_str()
+        };
+        out.mode = mode_label.to_owned();
         bus.write_quality(projected_localization_quality(&out, &health) as f32);
         bus.write_health(health_json(&out, &tracking_status, &imu_frame_input));
 
-        if !cli.status_json_path.is_empty() && status_json_period_s > 0.0 {
-            let t = now_seconds();
-            if t - last_status_json_s >= status_json_period_s {
-                last_status_json_s = t;
+        if let Some(status_period) = status_json_period {
+            if !cli.status_json_path.is_empty()
+                && interval_due(&mut last_status_json_at, Instant::now(), status_period)
+            {
                 let rates = RuntimeRates {
                     status_target_hz: cli.status_json_hz,
                     imu_input_hz: imu_input_rate.hz(),
@@ -3382,13 +3593,18 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     slam_tick_hz: slam_tick_rate.hz(),
                     processed_scan_hz: processed_scan_rate.hz(),
                 };
-                let mode_label = if odometry_only {
-                    "odometry"
-                } else {
-                    runtime_mode.as_str()
-                };
+                let mut snap_out = out.clone();
+                if snap_out.map_frame_jump_sequence < last_snapshot_jump_seq {
+                    // Backend reset cleared SlamOutputs counters; rebase cursor before latching.
+                    last_snapshot_jump_seq = 0;
+                }
+                if snap_out.map_frame_jump_sequence > last_snapshot_jump_seq {
+                    // Latch discrete relocalization jumps across 50 Hz ticks until 10 Hz snapshot emits them.
+                    snap_out.map_frame_jump = true;
+                    last_snapshot_jump_seq = snap_out.map_frame_jump_sequence;
+                }
                 let snapshot = status_snapshot_json(
-                    &out,
+                    &snap_out,
                     &slam_config.backend,
                     mode_label,
                     &rates,
@@ -3401,10 +3617,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             }
         }
 
-        if cli.log_status_s > 0.0 {
-            let t = now_seconds();
-            if t - last_log_s >= cli.log_status_s {
-                last_log_s = t;
+        if let Some(log_period) = log_status_period {
+            if interval_due(&mut last_log_at, Instant::now(), log_period) {
                 let reg_pts = out
                     .registered_cloud_body
                     .as_ref()
@@ -3412,13 +3626,16 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 let map_pts = out.map_cloud_map.as_ref().map_or(0, |c| c.points.len());
                 let pose = out.odometry_odom_body.unwrap_or_default();
                 eprintln!(
-                    "slam_status state={} reason={} quality={:.3} imu_buffer={} lidar_buffer={} \
+                    "slam_status state={} reason={} quality={:.3} lidar_hz={:.1} imu_hz={:.1} \
+imu_buffer={} lidar_buffer={} \
 imu_batch={} drops_lidar={} drops_imu={} registered_points={} map_points={} odom={} \
 odom_prior={} prior_age={:.3} prior_error_xy={:.3} prior_map_points={} \
 x={:.3} y={:.3} z={:.3} stamp={:.3}",
                     out.state.as_str(),
                     out.reason,
                     out.localization_quality,
+                    lidar_input_rate.hz(),
+                    imu_input_rate.hz(),
                     out.imu_buffer,
                     out.lidar_buffer,
                     out.imu_batch,
@@ -3515,6 +3732,7 @@ mod tests {
     fn status_and_health_json_match_schema() {
         let mut out = SlamOutputs::default();
         out.alive = true;
+        out.mode = "mapping".to_owned();
         out.state = SlamState::Mapping;
         out.reason = "mapping".to_owned();
         out.stamp_s = 12.5;
@@ -3552,6 +3770,8 @@ mod tests {
         );
         let status: Value = serde_json::from_str(&status_raw).expect("valid status JSON");
         assert_eq!(status["schema_version"], "lingtu.slam.status_snapshot.v1");
+        assert!(status.get("global_relocalization_supported").is_some());
+        assert_eq!(status["track_against_map"]["global_cooldown_remaining_s"], 0.0);
         assert_eq!(status["source"], "cpp_cyclone_slam");
         assert_eq!(status["backend"], "ltlio");
         assert_eq!(status["mode"], "mapping");
@@ -3564,8 +3784,24 @@ mod tests {
         let health_raw = health_json(&out, &tracking, &imu_in);
         let health: Value = serde_json::from_str(&health_raw).expect("valid health JSON");
         assert_eq!(health["backend"], "cpp_cyclone_slam");
+        assert_eq!(health["mode"], "mapping");
+        assert_eq!(health["map_loaded"], false);
         assert_eq!(health["state"], "MAPPING");
         assert_eq!(health["source_epoch"], 99);
+
+        out.mode = "odometry".to_owned();
+        out.map_loaded = false;
+        let odom_health: Value =
+            serde_json::from_str(&health_json(&out, &tracking, &imu_in)).expect("valid odom health");
+        assert_eq!(odom_health["mode"], "odometry");
+        assert_eq!(odom_health["map_loaded"], false);
+
+        out.mode = "localization".to_owned();
+        out.map_loaded = true;
+        let loc_health: Value =
+            serde_json::from_str(&health_json(&out, &tracking, &imu_in)).expect("valid loc health");
+        assert_eq!(loc_health["mode"], "localization");
+        assert_eq!(loc_health["map_loaded"], true);
     }
 
     #[test]
@@ -3712,6 +3948,49 @@ mod tests {
         );
     }
 
+    // Degraded map tracking breaks jump deadlocks when stationary without allowing mid-motion global jumps.
+    #[test]
+    fn stationary_degraded_tracking_recovers() {
+        let mut out = SlamOutputs {
+            state: SlamState::Tracking,
+            map_odom_tf: Some(Transform3d {
+                frame_id: "map".into(),
+                child_frame_id: "odom".into(),
+                pose: Pose3d::translation(1.0, 2.0, 0.0),
+            }),
+            odometry_odom_body: Some(Pose3d::translation(0.5, -0.5, 0.0)),
+            odometry_twist_body: Some(BodyTwist {
+                vx: 0.35,
+                ..BodyTwist::default()
+            }),
+            last_relocalization_message: "relocalization_translation_jump_rejected".into(),
+            global_relocalization_supported: true,
+            ..SlamOutputs::default()
+        };
+
+        // Moving robot stays strictly local even after many failures.
+        assert!(stationary_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT).is_none());
+        assert_eq!(
+            map_tracking_search(&out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 2),
+            Some(RelocalizationSearch::Automatic)
+        );
+
+        // Stationary degraded robot first tries seeded local re-anchor, then escalates to Global BBS3D.
+        out.odometry_twist_body = Some(BodyTwist::default());
+        let seed = stationary_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT)
+            .expect("stationary recovery seed");
+        assert!((seed.x - 1.5).abs() < 1e-9);
+        assert!((seed.y - 1.5).abs() < 1e-9);
+        assert_eq!(
+            map_tracking_search(&out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
+            Some(RelocalizationSearch::Automatic)
+        );
+        assert_eq!(
+            map_tracking_search(&out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 2),
+            Some(RelocalizationSearch::Global)
+        );
+    }
+
     // Mode switch out of nav and back must reset successes/last_success_s and propagate explicit seeds.
     #[test]
     fn mode_switch_resets_tracking_health() {
@@ -3771,5 +4050,63 @@ mod tests {
         assert_eq!(tracking.path, "/maps/c/map.pcd");
         assert!(!tracking.seed_explicit);
         assert!(tracking.seed.is_none());
+    }
+
+    // Verifies monotonic periodic timer and RateCounter recovery if timestamps step backward.
+    #[test]
+    fn interval_due_and_rate_counter() {
+        let base = Instant::now();
+        let period = Duration::from_secs(2);
+        let mut last: Option<Instant> = None;
+        assert!(interval_due(&mut last, base, period));
+        assert!(!interval_due(&mut last, base + Duration::from_secs(1), period));
+        assert!(interval_due(&mut last, base + Duration::from_secs(2), period));
+
+        let mut rate = RateCounter::default();
+        rate.mark(100.0);
+        // Backward timestamp must reset the window rather than stalling hz forever.
+        rate.mark(50.0);
+        for i in 1..=10 {
+            rate.mark(50.0 + (i as f64) * 0.1);
+        }
+        assert!((rate.hz() - 11.0).abs() < 0.2, "unexpected hz: {}", rate.hz());
+    }
+
+    // Verifies initial and post-reset map tracking attempts fire immediately on low monotonic t.
+    #[test]
+    fn tracking_attempt_due_startup() {
+        let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
+        assert!(tracking.attempt_due(1.0, 5.0));
+        tracking.last_attempt_s = 1.0;
+        assert!(!tracking.attempt_due(4.0, 5.0));
+        assert!(tracking.attempt_due(6.0, 5.0));
+        tracking.reset_counters();
+        assert!(tracking.attempt_due(6.1, 5.0));
+    }
+
+    // Repeated global BBS3D failures back off exponentially (30s -> 60s -> 120s cap) and reset on success.
+    #[test]
+    fn global_reloc_exponential_cooldown() {
+        let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
+        assert!(tracking.global_reloc_allowed(10.0));
+
+        tracking.note_global_failure(10.0);
+        assert!(!tracking.global_reloc_allowed(39.9));
+        assert!(tracking.global_reloc_allowed(40.0));
+
+        tracking.note_global_failure(40.0);
+        assert!(!tracking.global_reloc_allowed(99.9));
+        assert!(tracking.global_reloc_allowed(100.0));
+
+        tracking.note_global_failure(100.0);
+        assert!(!tracking.global_reloc_allowed(219.9));
+        assert!(tracking.global_reloc_allowed(220.0));
+
+        tracking.note_global_failure(220.0);
+        assert!(!tracking.global_reloc_allowed(339.9));
+        assert!(tracking.global_reloc_allowed(340.0));
+
+        tracking.reset_global_cooldown();
+        assert!(tracking.global_reloc_allowed(221.0));
     }
 }

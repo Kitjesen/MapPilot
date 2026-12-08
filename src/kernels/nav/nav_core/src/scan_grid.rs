@@ -181,16 +181,6 @@ pub struct LtScanGridConfig {
     pub prediction_count: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtScanBodyConfig {
-    pub parts: *const LtNavBodyPart,
-    pub part_count: usize,
-    pub margin_m: f64,
-    pub horizontal_margin_m: f64,
-    pub terrain_handle: *const crate::LtNavTerrainHandle,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScanBitmaps<'a> {
     pub inflated: &'a [u8],
@@ -262,7 +252,7 @@ impl<'a> ScanGridView<'a> {
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_pitched(
+    pub fn cylinder_occupancy_pitched(
         &self,
         center: [f64; 3],
         yaw: f64,
@@ -2111,7 +2101,7 @@ impl ScanGrid {
     }
 
     #[inline]
-    pub(crate) fn cylinder_occupancy_pitched(
+    pub fn cylinder_occupancy_pitched(
         &self,
         bits: ScanBitmaps<'_>,
         center: [f64; 3],

@@ -694,12 +694,10 @@ def test_mujoco_catalog_declares_persistent_products() -> None:
         "teleop_avoid",
         "map",
         "nav",
-        "tracking",
-        "inspection",
         "explore",
     )
     assert backend["supported_product_variants"] == {
-        "map": ["standard"], "nav": ["standard"], "tracking": ["standard"],
+        "map": ["standard"], "nav": ["standard", "semantic"],
     }
     assert "acceptance" not in backend
     assert "acceptance_manifests" not in backend
@@ -817,12 +815,13 @@ def test_mujoco_explore_supports_live_and_saved_map_routes(
     assert live != saved_map
 
 
-@pytest.mark.parametrize("product", ("nav", "tracking", "inspection"))
+@pytest.mark.parametrize(("product", "product_variant"), (("nav", None), ("nav", "semantic")))
 def test_mujoco_saved_map_navigation_products_resolve_exact_chain(
     product: str,
+    product_variant: str | None,
     linux_sim_plan: Callable[..., RunPlan],
 ) -> None:
-    plan = linux_sim_plan(product)
+    plan = linux_sim_plan(product, product_variant=product_variant)
 
     assert plan.lifecycle["requires_map"] is True
     expected = {
@@ -835,25 +834,26 @@ def test_mujoco_saved_map_navigation_products_resolve_exact_chain(
         "nav_runtime",
         "host_runtime",
     }
-    if product in {"inspection", "tracking"}:
+    if product_variant == "semantic":
         expected.add("camera_publisher")
     assert {process.name for process in plan.processes} == expected
     assert "acceptance" not in plan.as_dict()["launch"]
-    assert plan.host_config["enable_camera"] is (product in {"inspection", "tracking"})
+    assert plan.host_config["enable_camera"] is (product_variant == "semantic")
 
 
 def test_inspection_truth_run_plan_reuses_nav_world_and_spawn(allow_unbuilt_process_artifacts) -> None:
     env_config = {"backend": "mujoco", "localization": "truth"}
     nav = compile_run_plan("nav", "sim", robot="doso/thunder_v4", env_config=env_config)
     inspection = compile_run_plan(
-        "inspection",
+        "nav",
         "sim",
         robot="doso/thunder_v4",
+        product_variant="semantic",
         env_config=env_config,
     )
 
     assert nav.simulation["session_source"].endswith("/nav.yaml")
-    assert inspection.simulation["session_source"].endswith("/default.yaml")
+    assert inspection.simulation["session_source"].endswith("/nav.yaml")
     nav_session = nav.simulation["session"]
     inspection_session = inspection.simulation["session"]
     assert inspection_session["world"] == nav_session["world"] == "factory_workshop@2.0.0"
@@ -2370,7 +2370,7 @@ def test_tracking_gate_is_attach_only_and_preflight_does_not_call_gateway(
     tmp_path: Path,
     linux_sim_plan: Callable[..., RunPlan],
 ) -> None:
-    plan = linux_sim_plan("tracking")
+    plan = linux_sim_plan("nav", product_variant="semantic")
     product_session_id = "e" * 32
     plan_path = plan.write(tmp_path / f"plan-{product_session_id}.json")
     sim_switch._commit_current(
@@ -2435,7 +2435,7 @@ def test_tracking_attached_runner_follows_moving_person_then_cancels_native_goal
             if path == "/ready":
                 return {
                     "product_contract": {
-                        "product": "tracking",
+                        "product": "nav",
                         "product_session_id": product_session_id,
                     }
                 }
@@ -2443,7 +2443,7 @@ def test_tracking_attached_runner_follows_moving_person_then_cancels_native_goal
                 return {
                     "authoritative": True,
                     "available": True,
-                    "run_plan": {"identity": {"product": "tracking", "env": "sim"}},
+                    "run_plan": {"identity": {"product": "nav", "env": "sim"}},
                 }
             if path == "/api/v1/scene_graph":
                 self.scene_reads += 1
@@ -2577,7 +2577,7 @@ def test_inspection_gate_is_attach_only_and_preflight_does_not_call_gateway(
     tmp_path: Path,
     linux_sim_plan: Callable[..., RunPlan],
 ) -> None:
-    plan = linux_sim_plan("inspection")
+    plan = linux_sim_plan("nav", product_variant="semantic")
     product_session_id = "f" * 32
     plan_path = plan.write(tmp_path / f"plan-{product_session_id}.json")
     sim_switch._commit_current(
@@ -2851,7 +2851,7 @@ class _ThreePointInspectionGateway:
                 "status": "ready",
                 "ready": True,
                 "product_contract": {
-                    "product": "inspection",
+                    "product": "nav",
                     "product_session_id": self.product_session_id,
                 }
             }
@@ -2859,7 +2859,7 @@ class _ThreePointInspectionGateway:
             return {
                 "authoritative": True,
                 "available": True,
-                "run_plan": {"identity": {"product": "inspection", "env": "sim"}},
+                "run_plan": {"identity": {"product": "nav", "env": "sim"}},
             }
         if path == f"/api/v1/inspection/tasks/{self.task_id}":
             events = self._evidence_events()
@@ -3260,7 +3260,7 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
                     "status": "ready",
                     "ready": True,
                     "product_contract": {
-                        "product": "inspection",
+                        "product": "nav",
                         "product_session_id": product_session_id,
                     }
                 }
@@ -3270,7 +3270,7 @@ def test_inspection_attached_runner_fails_closed_and_cancels_only_own_task(
                     "available": True,
                     "run_plan": {
                         "identity": {
-                            "product": "inspection",
+                            "product": "nav",
                             "env": "sim",
                             "product_session_id": product_session_id,
                         }
@@ -3521,8 +3521,11 @@ def test_mujoco_product_dispatcher_resolves_persistent_product_run_plans(
     capsys: pytest.CaptureFixture[str],
     linux_sim_plan: Callable[..., RunPlan],
 ) -> None:
+    resolved_product = "nav" if product in {"tracking", "inspection"} else product
+    product_variant = "semantic" if product in {"tracking", "inspection"} else None
     plan = linux_sim_plan(
-        product,
+        resolved_product,
+        product_variant=product_variant,
         local_planner="scan" if product == "teleop_avoid" else None,
     )
     plan_path = plan.write(tmp_path / f"plan-{PRODUCT_SESSION_ID}.json")
@@ -3533,7 +3536,7 @@ def test_mujoco_product_dispatcher_resolves_persistent_product_run_plans(
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["backend"] == "mujoco"
-    assert payload["product"] == product
+    assert payload["product"] == resolved_product
     assert payload["acceptance_scope"]["coverage"] == "component"
     if product in {"teleop", "teleop_avoid", "map"}:
         assert payload["executed"] is False

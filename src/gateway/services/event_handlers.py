@@ -83,6 +83,13 @@ def handle_visual_servo_status(gw: Any, status: Any) -> None:
     with gw._state_lock:
         gw._visual_servo_status = data
     gw.push_event({"type": "visual_servo_status", "data": data})
+    voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+    observe_follow = getattr(voice_bridge, "observe_visual_servo", None)
+    if callable(observe_follow):
+        try:
+            observe_follow(data)
+        except Exception:
+            logger.debug("handle_visual_servo_status: voice cue notify skipped", exc_info=True)
     if data.get("task_terminal") is True and getattr(gw, "_follow_auto_standby_mode", None):
         task_id = str(data.get("follow_task_id") or "").strip() or None
         import threading
@@ -360,20 +367,6 @@ def handle_gnss_fusion_health(gw: Any, state: Any) -> None:
     data = state if isinstance(state, dict) else {"raw": str(state)}
     gw._blackbox.record("gnss", data)
     gw.push_event({"type": "gnss_fusion", "data": data})
-
-
-def handle_tare_stats(gw: Any, stats: Any) -> None:
-    data = stats if isinstance(stats, dict) else {"raw": str(stats)}
-    with gw._state_lock:
-        gw._last_tare_stats = dict(data)
-    gw.push_event({"type": "tare_stats", "data": data})
-
-
-def handle_exploration_supervisor(gw: Any, state: Any) -> None:
-    data = state if isinstance(state, dict) else {"raw": str(state)}
-    with gw._state_lock:
-        gw._exploration_supervisor_state = dict(data)
-    gw.push_event({"type": "exploration_supervisor", "data": data})
 
 
 _AGENT_SSE_EVENT_TYPES = frozenset({"agent_message", "agent_turn", "agent_approval", "agent_thought"})

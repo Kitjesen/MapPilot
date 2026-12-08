@@ -2,11 +2,36 @@
 name = "lingtu_motion_core_rs"
 version = "0.1.0"
 edition = "2021"
-description = "LingTu zero-dependency Rust motion driver safety gates, core, posture, profile switch, config, and status kernel"
+description = "LingTu pure-Rust motion driver safety kernel, Brainstem gRPC & Go2 adapters, Zenoh bus, and lingtu_driver binary"
 license = "Apache-2.0"
 
 [lib]
 name = "lingtu_motion_core_rs"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "lingtu_driver"
+path = "src/bin/lingtu_driver.rs"
+
+[features]
+default = []
+go2 = []
 
 [dependencies]
+http = "1"
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-ring"] }
+tonic-prost = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tonic = { version = "0.14", default-features = false, features = ["router", "tls-ring", "transport"] }
+tower-service = "0.3"

@@ -8,7 +8,10 @@ import pytest
 import yaml
 
 from decision.modules.visual_servo import VisualServoModule
-from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
+from lingtu.assembly.compile_plan import (
+    compile_profile_run_plan,
+    host_builder_from_run_plan,
+)
 from lingtu.assembly.graph.processes import ProcessArtifact
 from lingtu.assembly.host.build import host_builder
 from lingtu.assembly.host.stacks import perception as perception_stack
@@ -75,13 +78,15 @@ def test_inspection_evidence_uses_host_process_dds_domain(
 
 
 def test_product_and_stack_interfaces_do_not_expose_perception_encoder() -> None:
-    for product in ("tracking", "inspection"):
-        data = yaml.safe_load(
-            (REPO_ROOT / "config" / "system" / "products" / f"{product}.yaml").read_text(
-                encoding="utf-8"
-            )
+    data = yaml.safe_load(
+        (REPO_ROOT / "config" / "system" / "products" / "nav.yaml").read_text(
+            encoding="utf-8"
         )
-        assert "encoder" not in data["host"]
+    )
+    assert "encoder" not in data["host"]
+    assert "encoder" not in data["variants"]["semantic"]["host"]
+    assert not (REPO_ROOT / "config" / "system" / "products" / "tracking.yaml").exists()
+    assert not (REPO_ROOT / "config" / "system" / "products" / "inspection.yaml").exists()
 
     assert "encoder" not in inspect.signature(perception_stack.perception).parameters
     assert "encoder" not in inspect.signature(compose_full_stack_modules).parameters
@@ -295,11 +300,14 @@ def test_sim_run_plan_builds_complete_sim_scene_detector_spec(monkeypatch) -> No
         "from_repository_path",
         classmethod(lambda cls, root, path: cls(str(path))),
     )
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
     )
 
     host_builder = host_builder_from_run_plan(plan)
@@ -331,11 +339,14 @@ def test_sim_run_plan_forces_sim_scene_over_explicit_detector_override(monkeypat
         classmethod(lambda cls, root, path: cls(str(path))),
     )
 
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
         overrides={"detector": "yoloe"},
     )
 

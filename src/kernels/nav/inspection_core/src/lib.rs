@@ -2,9 +2,9 @@
 //! and filesystem route/checkpoint store (`lingtu_inspection_core_rs`).
 //!
 //! Conforms to `src/kernels/CONTRACT.md`:
-//! - `std`-only, zero external crates (`staticlib` + `rlib`)
+//! - `std`-only, zero external crates (`rlib` + `cdylib`)
 //! - `#[forbid(unsafe_code)]` on all domain, validation, codec, and store modules
-//! - Non-unwinding `extern "C"` boundary with ABI version and struct-size probes
+//! - Non-unwinding `extern "C"` store boundary (`store_c_api`) for Python ctypes
 
 #[forbid(unsafe_code)]
 pub mod executor;
@@ -13,7 +13,6 @@ pub mod store;
 #[forbid(unsafe_code)]
 pub mod types;
 
-pub mod ffi;
 pub mod store_c_api;
 
 #[cfg(test)]

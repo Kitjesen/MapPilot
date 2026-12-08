@@ -89,6 +89,8 @@ install_stack_target() {
     local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
     sudo cp "${SCRIPT_DIR}/lt-stack.target" "${systemd_dir}/lt-stack.target"
     sudo chmod 0644 "${systemd_dir}/lt-stack.target"
+    sudo cp "${SCRIPT_DIR}/lt-safe-lockout.service" "${systemd_dir}/lt-safe-lockout.service"
+    sudo chmod 0644 "${systemd_dir}/lt-safe-lockout.service"
 }
 
 catalog_services_for_mode() {
@@ -162,6 +164,21 @@ PY
     if [ "${include_stack_target}" = "1" ]; then
         install_stack_target
         installed_units+=("lt-stack.target")
+        if [ -f "${SCRIPT_DIR}/lt-agent.service" ]; then
+            sudo cp "${SCRIPT_DIR}/lt-agent.service" "${systemd_dir}/lt-agent.service"
+            sudo chmod 0644 "${systemd_dir}/lt-agent.service"
+            installed_units+=("lt-agent.service")
+            echo "Installed Thunder lt-agent service: ${systemd_dir}/lt-agent.service"
+        fi
+    fi
+
+    if [ -f "${SCRIPT_DIR}/configure_platform_overrides.py" ]; then
+        sudo env LINGTU_CPU_AFFINITY="${LINGTU_CPU_AFFINITY:-auto}" \
+            "${PYTHON_BIN}" "${SCRIPT_DIR}/configure_platform_overrides.py" \
+            --systemd-dir "${systemd_dir}" \
+            --voice-env "${LINGTU_VOICE_ENV_FILE:-/etc/lingtu/voice.env}" \
+            --pin-rt-irqs \
+            "${installed_units[@]}"
     fi
 
     sudo systemctl daemon-reload

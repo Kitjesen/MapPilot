@@ -314,7 +314,10 @@ impl PostureControl {
         if external_selected && !disable {
             return self.finish(reply, false, 0, "external_control_selected", false);
         }
-        if (enable || disable) && !body.capabilities().motor_power {
+        if enable && !body.capabilities().motor_power {
+            return self.finish(reply, false, 0, "motor_power_unsupported", false);
+        }
+        if disable && !body.capabilities().motor_power && !body.capabilities().damp {
             return self.finish(reply, false, 0, "motor_power_unsupported", false);
         }
 
@@ -349,6 +352,24 @@ impl PostureControl {
         if disable {
             if request.phase != 0 {
                 return self.finish(reply, false, 0, "posture_not_prepared", false);
+            }
+            if !body.capabilities().motor_power && body.capabilities().damp {
+                let res = body.act(BodyAction::Damp);
+                if body.aborted() {
+                    return reply;
+                }
+                let transport_ok = res.transport_ok;
+                let ok_accepted = res.ok && res.accepted;
+                let reason = res.state.reason.clone();
+                reply.result = Some(res);
+                let now = body.now_ns();
+                if !transport_ok {
+                    return self.finish(reply, true, now, "posture_action_ack_unknown", false);
+                }
+                if !ok_accepted {
+                    return self.finish(reply, true, now, reason, false);
+                }
+                return self.finish(reply, true, now, "motors_damped", true);
             }
             let inspection = body.inspect_control();
             if body.aborted() {

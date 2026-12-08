@@ -64,6 +64,20 @@ class Detection3D:
     height_3d: float = 0.0
 
 
+def box_half_extent(det: Detection3D, fx: float) -> np.ndarray | None:
+    """Estimate the world AABB using the tracker's equal-horizontal-sides model."""
+    width = det.width_3d
+    height = det.height_3d
+    if width <= 0 or height <= 0:
+        if fx <= 0 or det.depth <= 0 or det.bbox_2d.size != 4:
+            return None
+        x1, y1, x2, y2 = det.bbox_2d
+        width = max(float(x2 - x1), 1.0) * det.depth / fx
+        height = max(float(y2 - y1), 1.0) * det.depth / fx
+    horizontal = max(width * 0.5, 0.05)
+    return np.array([horizontal, horizontal, max(height * 0.5, 0.05)])
+
+
 def depth_scale_for_image(
     depth_image: Image,
     intrinsics: CameraIntrinsics,
@@ -340,14 +354,6 @@ def project_to_3d(
     If K and D are provided and D is non-zero, pixel coordinates are
     undistorted before back-projection using cv2.undistortPoints.
     """
-    if (
-        not np.isfinite(intrinsics.fx)
-        or not np.isfinite(intrinsics.fy)
-        or intrinsics.fx <= 0.0
-        or intrinsics.fy <= 0.0
-    ):
-        raise ValueError("camera focal lengths must be finite and positive")
-
     u, v = pixel_u, pixel_v
     if D is not None and K is not None and not np.allclose(D, 0):
         u_arr, v_arr = undistort_points(
@@ -358,10 +364,14 @@ def project_to_3d(
         )
         u, v = float(u_arr[0]), float(v_arr[0])
 
-    x = (u - intrinsics.cx) * depth_m / intrinsics.fx
-    y = (v - intrinsics.cy) * depth_m / intrinsics.fy
-    z = depth_m
-    return np.array([x, y, z])
+    ray = _pinhole_ray(u, v, depth_m, intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy)
+    return np.asarray(ray, dtype=np.float64)
+
+
+def _py_pinhole_ray(u, v, depth, fx, fy, cx, cy):
+    if not (np.isfinite(fx) and np.isfinite(fy) and fx > 0 and fy > 0):
+        raise ValueError("camera focal lengths must be finite and positive")
+    return ((u - cx) * depth / fx, (v - cy) * depth / fy, depth)
 
 
 def transform_point(
@@ -487,6 +497,9 @@ def _voxel_downsample(
 
     每个体素保留一个点 (体素内均值), 控制总点数。
     """
+    if _voxel_downsample_points is not None and _voxel_first_indices is not _py_voxel_first_indices:
+        return _voxel_downsample_points(points, voxel_size, max_points)
+
     if len(points) == 0:
         return points
 
@@ -505,13 +518,7 @@ def _voxel_downsample(
 
     quantized = np.floor(points / voxel_size).astype(np.int32)
 
-    _, unique_indices = np.unique(
-        quantized,
-        axis=0,
-        return_index=True,
-    )
-
-    downsampled = points[unique_indices]
+    downsampled = points[_voxel_first_indices(quantized)]
 
     if len(downsampled) > max_points:
         indices = np.random.choice(len(downsampled), max_points, replace=False)
@@ -520,11 +527,21 @@ def _voxel_downsample(
     return downsampled
 
 
+def _py_voxel_first_indices(keys: np.ndarray) -> np.ndarray:
+    return np.unique(keys, axis=0, return_index=True)[1]
+
+
 def pointcloud_centroid(points: np.ndarray) -> np.ndarray:
     """计算点云质心。"""
     if points is None or len(points) == 0:
         return np.zeros(3)
     return np.asarray(np.mean(points, axis=0))
+
+
+def _py_bbox_depth_stats(roi, scale, low, high):
+    depth = roi.astype(np.float32) * scale
+    valid = depth[np.isfinite(depth) & (depth > 0) & (depth >= low) & (depth <= high)]
+    return (float(np.median(valid)), valid.size) if valid.size else None
 
 
 def bbox_median_depth_to_detection3d(
@@ -566,34 +583,53 @@ def bbox_median_depth_to_detection3d(
     if x2 <= x1 or y2 <= y1:
         return None
 
-    roi = depth_image[y1:y2, x1:x2]
-    total_pixels = roi.size
-    if total_pixels == 0:
-        return None
-
-    roi_m = roi.astype(np.float32) * depth_scale
-    finite_mask = np.isfinite(roi_m) & (roi_m > 0.0)
-    range_mask = (roi_m >= min_depth) & (roi_m <= max_depth)
-    valid_mask = finite_mask & range_mask
-    valid_depths = roi_m[valid_mask]
-
-    if valid_depths.size < min_valid_pixels:
-        return None
-
-    d_median = float(np.median(valid_depths))
-    confidence_3d = float(valid_depths.size) / float(total_pixels)
-
     px = (bbox[0] + bbox[2]) / 2.0
     py = (bbox[1] + bbox[3]) / 2.0
-    p_cam = project_to_3d(px, py, d_median, intrinsics, K=K, D=D)
-    p_world = (tf_camera_to_world @ np.array([*p_cam, 1.0]))[:3]
-
-    fx = intrinsics.fx if intrinsics.fx != 0.0 else 600.0
-    fy = intrinsics.fy if intrinsics.fy != 0.0 else 600.0
     bbox_w_px = max(1.0, float(bbox[2] - bbox[0]))
     bbox_h_px = max(1.0, float(bbox[3] - bbox[1]))
-    width_3d = bbox_w_px * d_median / fx
-    height_3d = bbox_h_px * d_median / fy
+    if (K is None or D is None) and _bbox_depth_project is not None:
+        projected = _bbox_depth_project(
+            depth_image,
+            y1,
+            y2,
+            x1,
+            x2,
+            float(px),
+            float(py),
+            bbox_w_px,
+            bbox_h_px,
+            float(intrinsics.fx),
+            float(intrinsics.fy),
+            float(intrinsics.cx),
+            float(intrinsics.cy),
+            tf_camera_to_world,
+            float(depth_scale),
+            float(min_depth),
+            float(max_depth),
+            int(min_valid_pixels),
+        )
+        if projected is None:
+            return None
+        p_world, d_median, confidence_3d, width_3d, height_3d = projected
+    else:
+        roi = depth_image[y1:y2, x1:x2]
+        total_pixels = roi.size
+        if total_pixels == 0:
+            return None
+
+        stats = _bbox_depth_stats(roi, depth_scale, min_depth, max_depth)
+        if stats is None or stats[1] < min_valid_pixels:
+            return None
+        d_median, count = stats
+        confidence_3d = count / total_pixels
+
+        p_cam = project_to_3d(px, py, d_median, intrinsics, K=K, D=D)
+        p_world = (tf_camera_to_world @ np.array([*p_cam, 1.0]))[:3]
+
+        fx = intrinsics.fx if intrinsics.fx != 0.0 else 600.0
+        fy = intrinsics.fy if intrinsics.fy != 0.0 else 600.0
+        width_3d = bbox_w_px * d_median / fx
+        height_3d = bbox_h_px * d_median / fy
 
     det3d = Detection3D(
         position=p_world,
@@ -613,6 +649,11 @@ def bbox_median_depth_to_detection3d(
 
 from kernels.perception.vision_core.loader import load_vision_fn
 
+_bbox_depth_stats = load_vision_fn("bbox_depth_stats", _py_bbox_depth_stats)
+_bbox_depth_project = load_vision_fn("bbox_depth_project", None)
+_pinhole_ray = load_vision_fn("pinhole_ray", _py_pinhole_ray)
+_voxel_first_indices = load_vision_fn("voxel_first_indices", _py_voxel_first_indices)
+_voxel_downsample_points = load_vision_fn("voxel_downsample_points", None)
 _py_mask_to_pointcloud = mask_to_pointcloud
 _py_person_depth_sample = person_depth_sample
 mask_to_pointcloud = load_vision_fn("mask_to_pointcloud", _py_mask_to_pointcloud)

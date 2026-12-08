@@ -1,7 +1,7 @@
 //! Recording session manager: lifecycle state machine, durable manifest JSON, and child coordination.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +12,7 @@ use crate::path_util::{
     weakly_canonical, RecError, RecResult,
 };
 use crate::platform::disk_space;
+use crate::recording_catalog::{host_boot_id, MANAGER_LOCK_FILE};
 
 pub const DEFAULT_STORAGE_PROBE_INTERVAL_MS: u64 = 1000;
 const RUNTIME_FAILURE_GRACE_PERIOD: Duration = Duration::from_secs(2);
@@ -161,6 +162,7 @@ pub struct RecordingStatus {
     pub session_directory: PathBuf,
     pub context: RecordingContext,
     pub manager_process_id: i64,
+    pub manager_boot_id: String,
     pub state: RecordingState,
     pub created_at_unix_ns: u64,
     pub started_at_unix_ns: u64,
@@ -179,6 +181,7 @@ impl Default for RecordingStatus {
             session_directory: PathBuf::new(),
             context: RecordingContext::default(),
             manager_process_id: -1,
+            manager_boot_id: String::new(),
             state: RecordingState::Idle,
             created_at_unix_ns: 0,
             started_at_unix_ns: 0,
@@ -358,6 +361,10 @@ pub fn format_manifest_json(status: &RecordingStatus) -> String {
     out.push_str(&status.available_bytes_at_start.to_string());
     out.push_str("},\"manager_pid\":");
     out.push_str(&status.manager_process_id.to_string());
+    if !status.manager_boot_id.is_empty() {
+        out.push_str(",\"manager_boot_id\":");
+        push_json_string(&mut out, &status.manager_boot_id);
+    }
     out.push_str(",\"created_at_unix_ns\":");
     out.push_str(&status.created_at_unix_ns.to_string());
     out.push_str(",\"started_at_unix_ns\":");
@@ -532,6 +539,7 @@ pub struct RecordingManager<F: RecordingProcessFactory, P: RecordingStorageProbe
     storage_directory: PathBuf,
     current: RecordingStatus,
     processes: Vec<Box<dyn RecordingProcess>>,
+    session_lock: Option<File>,
 }
 
 impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P> {
@@ -553,6 +561,7 @@ impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P
             storage_directory: PathBuf::new(),
             current: RecordingStatus::default(),
             processes: Vec::new(),
+            session_lock: None,
         })
     }
 
@@ -602,11 +611,24 @@ impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P
             RecError::runtime(format!("failed to sync recording directory: {e}"))
         })?;
 
+        let lock_path = spec.session_directory.join(MANAGER_LOCK_FILE);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .map_err(|e| RecError::runtime(format!("failed to create session lock: {e}")))?;
+        lock_file
+            .try_lock()
+            .map_err(|e| RecError::runtime(format!("failed to lock recording session: {e}")))?;
+        self.session_lock = Some(lock_file);
+
         self.current.session_id = spec.session_id.clone();
         self.storage_directory = storage_dir;
         self.current.session_directory = spec.session_directory.clone();
         self.current.context = spec.context.clone();
         self.current.manager_process_id = std::process::id() as i64;
+        self.current.manager_boot_id = host_boot_id();
         self.current.minimum_free_bytes = spec.minimum_free_bytes;
         self.current.available_bytes_at_start = available_bytes;
         self.current.state = RecordingState::Preparing;
@@ -841,6 +863,8 @@ impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P
             RecordingState::Completed
         };
         write_manifest(&mut self.current)?;
+        self.session_lock = None;
+        let _ = fs::remove_file(session_dir.join(MANAGER_LOCK_FILE));
         Ok(self.current.clone())
     }
 

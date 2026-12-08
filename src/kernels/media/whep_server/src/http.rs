@@ -1,16 +1,21 @@
 //! Minimal HTTP/1.1 RFC 8840 WHEP + health server built directly on Tokio TCP.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::hub::{HubError, WhepHubHandle};
 
 const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -33,6 +38,7 @@ pub async fn serve_whep_http(
     cfg: HttpConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -41,12 +47,22 @@ pub async fn serve_whep_http(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
-                    break;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("lingtu_whep: HTTP accept error (retrying): {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
                 };
                 let conn_hub = hub.clone();
                 let conn_cfg = cfg.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_connection(stream, conn_hub, conn_cfg).await;
                 });
             }
@@ -63,8 +79,10 @@ async fn handle_connection(
     let mut reader = BufReader::new(read_half);
 
     loop {
-        let Some(req) = read_request(&mut reader).await? else {
-            break;
+        let req = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader)).await {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(e)) => return Err(e),
         };
         let keep_alive = !req
             .headers
@@ -74,8 +92,16 @@ async fn handle_connection(
             && req.version == "HTTP/1.1";
 
         let resp = dispatch(&req, &hub, &cfg).await;
-        write_response(&mut write_half, &resp, keep_alive).await?;
-        write_half.flush().await?;
+        match tokio::time::timeout(WRITE_TIMEOUT, async {
+            write_response(&mut write_half, &resp, keep_alive).await?;
+            write_half.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break,
+        }
         if !keep_alive {
             break;
         }

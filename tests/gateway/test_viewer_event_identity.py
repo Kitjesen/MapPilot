@@ -66,6 +66,27 @@ def test_empty_local_path_is_a_clear_event_even_when_throttled() -> None:
     assert gateway._last_local_path == []
 
 
+def test_first_local_path_after_clear_emits_immediately() -> None:
+    gateway = FakeGateway()
+    handle_local_path(gateway, _path(frame_id="map", ts=21.0))
+    assert len(gateway.events) == 1
+    assert gateway.events[0]["type"] == "local_path"
+    assert len(gateway.events[0]["points"]) == 1
+
+    # Immediate duplicate within 80ms rate cap is suppressed, while clear always passes.
+    handle_local_path(gateway, _path(frame_id="map", ts=21.01))
+    assert len(gateway.events) == 1
+
+    handle_local_path(gateway, Path(poses=[], frame_id="map", ts=21.02))
+    assert len(gateway.events) == 2
+    assert gateway.events[1]["points"] == []
+
+    # First non-empty path after clear emits immediately without waiting for throttle window.
+    handle_local_path(gateway, _path(frame_id="map", ts=21.03))
+    assert len(gateway.events) == 3
+    assert len(gateway.events[2]["points"]) == 1
+
+
 def test_scene_graph_empty_objects_clear_previous_markers() -> None:
     gateway = FakeGateway()
     object_graph = SimpleNamespace(

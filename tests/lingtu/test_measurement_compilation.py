@@ -7,7 +7,11 @@ from types import SimpleNamespace
 import pytest
 from sim.catalog import CatalogResolver
 
-from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
+from lingtu.assembly.compile_plan import (
+    compile_profile_run_plan,
+    compile_run_plan,
+    host_builder_from_run_plan,
+)
 from lingtu.assembly.graph import ProcessArtifact, load_runtime_graph
 
 
@@ -28,7 +32,16 @@ def measurement_stream(kind, sensor_id=None, *, instance_id="thunder_01", frame_
 def baseline_plan():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ProcessArtifact, "from_repository_path", classmethod(lambda cls, root, path: cls(str(path))))
-        return compile_run_plan("tracking", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
+        return compile_run_plan(
+            "nav",
+            "sim",
+            robot="doso/thunder_v4",
+            product_variant="semantic",
+            env_config={
+                "backend": "mujoco",
+                "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+            },
+        )
 
 
 @pytest.fixture
@@ -39,7 +52,17 @@ def compilation(monkeypatch, allow_unbuilt_process_artifacts, baseline_plan):
     monkeypatch.setattr(CatalogResolver, "resolve", lambda self, path: SimpleNamespace(**deepcopy(snapshot)))
 
     def compile_plan(**kwargs):
-        return compile_run_plan("tracking", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"}, **kwargs)
+        return compile_run_plan(
+            "nav",
+            "sim",
+            robot="doso/thunder_v4",
+            product_variant="semantic",
+            env_config={
+                "backend": "mujoco",
+                "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+            },
+            **kwargs,
+        )
 
     return baseline, snapshot, compile_plan
 
@@ -95,7 +118,7 @@ def test_inspection_rebuild_connects_reader_capture_and_gateway_without_starting
     for kind in ("thermal", "acoustic", "semantic"):
         snapshot["sensor_plan"]["streams"][kind] = [measurement_stream(kind)]
     monkeypatch.delenv("LINGTU_PRODUCT_SESSION_ID", raising=False)
-    plan = compile_run_plan("inspection", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
+    plan = compile_profile_run_plan("semantic", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
     assert "measurements" in plan.critical_modules
     monkeypatch.setenv("LINGTU_PRODUCT_SESSION_ID", "active-inspection-product")
     monkeypatch.setenv("LINGTU_DDS_DOMAIN_ID", "6")
@@ -284,12 +307,10 @@ def test_duplicate_sensor_identity_across_measurement_kinds_is_rejected(compilat
 
 
 def test_measurements_do_not_invent_a_camera_process(compilation):
-    _, snapshot, compile_plan = compilation
+    _, snapshot, _ = compilation
     snapshot["sensor_plan"]["streams"]["acoustic"] = [measurement_stream("acoustic", "thunder_01.microphone")]
-    graph = deepcopy(load_runtime_graph())
-    graph.products["tracking"]["processes"].remove("camera")
     with pytest.raises(ValueError, match=r"measurement.*selected native camera"):
-        compile_plan(graph=graph)
+        compile_run_plan("nav", "sim", robot="doso/thunder_v4", env_config={"backend": "mujoco"})
 
 
 def test_matching_explicit_session_argument_is_not_duplicated(compilation):

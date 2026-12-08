@@ -328,3 +328,39 @@ class TestAgentPlannerToolDiscovery:
         mod = AgentPlannerModule(llm_backend="mock")
         with pytest.raises(ValueError, match="duplicate skill 'hello'"):
             mod.on_system_modules({"skill.a": _FakeSkillModule(), "skill.b": _FakeSkillModule()})
+
+
+# BackendManager resolves TopologySemGraph from SemanticMapperModule._tsg without warning spam.
+def test_backend_manager_resolves_topo_from_mapper(caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from decision.backends import BackendManager
+
+    sentinel_tsg = object()
+    with caplog.at_level(logging.WARNING, logger="decision.backends"):
+        mgr = BackendManager(
+            {
+                "VectorMemoryModule": object(),
+                "TaggedLocationsModule": object(),
+                "SemanticMapperModule": SimpleNamespace(_tsg=sentinel_tsg),
+                "LLMModule": object(),
+            }
+        )
+    assert mgr.topo_graph is sentinel_tsg
+    assert mgr.has_topo_graph is True
+    assert not caplog.records
+
+    # Missing TopologySemGraph degrades quietly at debug level instead of warning twice on boot.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="decision.backends"):
+        mgr_missing = BackendManager(
+            {
+                "VectorMemoryModule": object(),
+                "TaggedLocationsModule": object(),
+                "SemanticMapperModule": SimpleNamespace(_tsg=None),
+                "LLMModule": object(),
+            }
+        )
+    assert mgr_missing.has_topo_graph is False
+    assert not caplog.records

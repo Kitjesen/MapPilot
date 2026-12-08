@@ -11,7 +11,7 @@ pytest.importorskip("mujoco")
 from tools.bench.body_model import BodyModel
 
 ROOT = Path(__file__).resolve().parents[2]
-URDF = ROOT / "web/public/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"
+URDF = ROOT / "tools/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"
 
 
 def test_imports_every_collision_and_mount():

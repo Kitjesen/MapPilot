@@ -76,10 +76,9 @@ struct VoxelKey {
     z: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ColumnKey {
-    x: i32,
-    y: i32,
+#[inline(always)]
+fn pack_col_key(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +94,8 @@ pub struct VoxelCloudSnapshot {
 pub struct VoxelLayer {
     config: LtMapVoxelConfig,
     voxels: FastHashMap<VoxelKey, f32>,
+    scratch_frame_counts: FastHashMap<VoxelKey, f32>,
+    scratch_observed_columns: FastHashSet<u64>,
     last_stats: LtMapVoxelUpdateStats,
     last_stats_frame_id: String,
     last_frame_id: String,
@@ -146,6 +147,8 @@ impl VoxelLayer {
         Ok(Self {
             config,
             voxels: fast_map_with_capacity(0),
+            scratch_frame_counts: fast_map_with_capacity(0),
+            scratch_observed_columns: fast_set_with_capacity(0),
             last_stats,
             last_stats_frame_id: "map".to_string(),
             last_frame_id: "map".to_string(),
@@ -155,6 +158,8 @@ impl VoxelLayer {
 
     pub fn reset(&mut self) {
         self.voxels.clear();
+        self.scratch_frame_counts.clear();
+        self.scratch_observed_columns.clear();
         self.last_stats = LtMapVoxelUpdateStats {
             column_carving: self.config.column_carving,
             ..Default::default()
@@ -213,10 +218,12 @@ impl VoxelLayer {
         }
 
         let voxel_size = self.config.voxel_size_m;
-        let mut frame_counts: FastHashMap<VoxelKey, f32> =
-            fast_map_with_capacity(cloud.point_count.min(65_536));
-        let mut observed_columns: FastHashSet<ColumnKey> =
-            fast_set_with_capacity(cloud.point_count.min(65_536));
+        self.scratch_frame_counts.clear();
+        self.scratch_observed_columns.clear();
+        let reserve_hint = cloud.point_count.min(65_536);
+        if self.scratch_frame_counts.capacity() < reserve_hint {
+            self.scratch_frame_counts.reserve(reserve_hint);
+        }
 
         let mut stats = LtMapVoxelUpdateStats {
             input_points: cloud.point_count,
@@ -231,39 +238,56 @@ impl VoxelLayer {
 
         let max_range_sq = self.config.max_range_m * self.config.max_range_m;
         let check_range = self.config.max_range_m > 0.0;
+        let min_z = self.config.min_z_m;
+        let max_z = self.config.max_z_m;
+        let ox = params.sensor_origin_x_m;
+        let oy = params.sensor_origin_y_m;
+        let oz = params.sensor_origin_z_m;
 
-        for i in 0..cloud.point_count {
-            let Some((x_m, y_m, z_m)) = cloud.read_f32(i) else {
-                continue;
-            };
-            if !x_m.is_finite() || !y_m.is_finite() || !z_m.is_finite() {
-                continue;
-            }
-            if z_m < self.config.min_z_m || z_m > self.config.max_z_m {
-                continue;
-            }
-            if check_range {
-                let dx = (x_m as f64 - params.sensor_origin_x_m) as f32;
-                let dy = (y_m as f64 - params.sensor_origin_y_m) as f32;
-                let dz = (z_m as f64 - params.sensor_origin_z_m) as f32;
-                if dx * dx + dy * dy + dz * dz > max_range_sq {
+        {
+            use std::collections::hash_map::Entry;
+            let frame_counts = &mut self.scratch_frame_counts;
+            let observed_columns = &mut self.scratch_observed_columns;
+            for i in 0..cloud.point_count {
+                let Some((x_m, y_m, z_m)) = cloud.read_f32(i) else {
+                    continue;
+                };
+                if !x_m.is_finite() || !y_m.is_finite() || !z_m.is_finite() {
                     continue;
                 }
-            }
-            let key = Self::to_key(x_m, y_m, z_m, voxel_size);
-            if let Some(w) = window {
-                if !Self::inside_window(key, voxel_size, w) {
+                if z_m < min_z || z_m > max_z {
                     continue;
                 }
+                if check_range {
+                    let dx = (x_m as f64 - ox) as f32;
+                    let dy = (y_m as f64 - oy) as f32;
+                    let dz = (z_m as f64 - oz) as f32;
+                    if dx * dx + dy * dy + dz * dz > max_range_sq {
+                        continue;
+                    }
+                }
+                let key = Self::to_key(x_m, y_m, z_m, voxel_size);
+                if let Some(w) = window {
+                    if !Self::inside_window(key, voxel_size, w) {
+                        continue;
+                    }
+                }
+                match frame_counts.entry(key) {
+                    Entry::Occupied(mut e) => {
+                        *e.get_mut() += 1.0;
+                    }
+                    Entry::Vacant(v) => {
+                        v.insert(1.0);
+                        observed_columns.insert(pack_col_key(key.x, key.y));
+                    }
+                }
+                stats.accepted_points += 1;
             }
-            *frame_counts.entry(key).or_insert(0.0) += 1.0;
-            observed_columns.insert(ColumnKey { x: key.x, y: key.y });
-            stats.accepted_points += 1;
         }
 
-        stats.input_voxels = frame_counts.len();
-        stats.input_columns = observed_columns.len();
-        if frame_counts.is_empty() && window.is_none() {
+        stats.input_voxels = self.scratch_frame_counts.len();
+        stats.input_columns = self.scratch_observed_columns.len();
+        if self.scratch_frame_counts.is_empty() && window.is_none() {
             self.last_stats = stats;
             self.last_stats_frame_id = resolved_frame_id;
             return Ok(stats);
@@ -277,8 +301,8 @@ impl VoxelLayer {
         self.last_frame_id = resolved_frame_id.clone();
         self.last_stamp_ns = params.stamp_ns;
 
-        if self.config.column_carving != 0 && !observed_columns.is_empty() {
-            stats.carved_columns = observed_columns.len();
+        if self.config.column_carving != 0 && !self.scratch_observed_columns.is_empty() {
+            stats.carved_columns = self.scratch_observed_columns.len();
             let (min_z, max_z) = if params.column_carving_z_range_enabled != 0 {
                 (
                     (params.column_carving_min_z_m / voxel_size).floor() as i32,
@@ -287,21 +311,23 @@ impl VoxelLayer {
             } else {
                 (i32::MIN, i32::MAX)
             };
+            let observed_columns = &self.scratch_observed_columns;
             let before = self.voxels.len();
             self.voxels.retain(|key, _| {
                 !(key.z >= min_z
                     && key.z <= max_z
-                    && observed_columns.contains(&ColumnKey { x: key.x, y: key.y }))
+                    && observed_columns.contains(&pack_col_key(key.x, key.y)))
             });
             stats.carved_voxels = before - self.voxels.len();
         }
 
-        for (key, count) in frame_counts {
+        let max_voxels = self.config.max_voxels;
+        for (key, count) in self.scratch_frame_counts.drain() {
             if let Some(existing) = self.voxels.get_mut(&key) {
                 *existing += count;
                 continue;
             }
-            if self.voxels.len() >= self.config.max_voxels {
+            if self.voxels.len() >= max_voxels {
                 stats.capacity_rejected_voxels += 1;
                 continue;
             }

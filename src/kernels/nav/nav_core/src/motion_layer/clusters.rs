@@ -170,10 +170,10 @@ impl MotionLayer {
         let est_inflated_for_coarse = self
             .stats
             .obstacle_cells
-            .saturating_mul(self.inflation_offsets.len().clamp(2, 3));
+            .saturating_mul(self.inflation_offsets.len().clamp(1, 3));
         if max_points > 0 && est_inflated_for_coarse > max_points {
             let est_fine = est_inflated_for_coarse as f64;
-            let initial_ratio = (est_fine / (max_points as f64)).powf(0.45);
+            let initial_ratio = (est_fine / (max_points as f64)).cbrt();
             let coarse_size = (voxel_size_m * initial_ratio.max(1.0)).max(voxel_size_m);
             let inv_csize = 1.0 / coarse_size;
             let r_m = self.config.inflation_radius_m;
@@ -390,10 +390,10 @@ impl MotionLayer {
             self.reduced_cells_scratch.clear();
             let mut coarse_size = if let Some(prev_cs) = coarse_size_used {
                 let ratio = (self.output_cells_scratch.size() as f64) / (max_points as f64);
-                prev_cs * ratio.powf(0.45).max(1.25)
+                prev_cs * ratio.cbrt().max(1.25)
             } else {
                 let ratio = (self.output_cells_scratch.size() as f64) / (max_points as f64);
-                voxel_size_m * ratio.powf(0.45).max(1.0)
+                voxel_size_m * ratio.cbrt().max(1.0)
             };
             for _attempt in 0..8 {
                 self.reduced_cells_scratch.clear();

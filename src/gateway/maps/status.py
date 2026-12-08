@@ -16,6 +16,9 @@ _DEFAULT_FRESHNESS_LIMIT_S = 5.0
 @dataclass(frozen=True)
 class _SceneSnapshot:
     source_stamp_s: float | None
+    # MapScene stamps are sensor time, which can differ from host wall time after
+    # an NTP step on boards without an RTC; freshness uses monotonic receipt.
+    received_mono: float
     frame_id: str | None
     map_id: str | None
     reset_epoch: int | None
@@ -103,7 +106,7 @@ class EnvironmentMapFeedback:
         self._scene: _SceneSnapshot | None = None
         self._reset_pending = False
 
-    def observe_scene(self, frame: Any) -> None:
+    def observe_scene(self, frame: Any, *, received_mono: float | None = None) -> None:
         """Accept the current coherent MapScene, never its heavy raster payload."""
 
         raw = _as_mapping(frame)
@@ -136,6 +139,7 @@ class EnvironmentMapFeedback:
 
         scene = _SceneSnapshot(
             source_stamp_s=_finite_float(raw.get("ts")),
+            received_mono=time.monotonic() if received_mono is None else received_mono,
             frame_id=frame_id,
             map_id=map_id,
             reset_epoch=_positive_int_or_none(metadata.get("reset_epoch")),
@@ -162,17 +166,21 @@ class EnvironmentMapFeedback:
         traversability_status: Mapping[str, Any] | None,
         nav_endpoint_status: Mapping[str, Any] | None,
         now_s: float | None = None,
+        now_mono: float | None = None,
     ) -> dict[str, Any]:
         """Return a small user-facing projection of all environment-map layers."""
 
         now = time.time() if now_s is None else now_s
+        mono = time.monotonic() if now_mono is None else now_mono
         if not math.isfinite(now):
             raise ValueError("now_s must be finite")
+        if not math.isfinite(mono):
+            raise ValueError("now_mono must be finite")
         with self._lock:
             scene = self._scene
             reset_pending = self._reset_pending
 
-        scene_layer, elevation_layer = self._scene_layers(scene, reset_pending=reset_pending, now_s=now)
+        scene_layer, elevation_layer = self._scene_layers(scene, reset_pending=reset_pending, now_mono=mono)
         traversability_layer = self._traversability_layer(
             traversability_status,
             nav_endpoint_status,
@@ -200,7 +208,7 @@ class EnvironmentMapFeedback:
         scene: _SceneSnapshot | None,
         *,
         reset_pending: bool,
-        now_s: float,
+        now_mono: float,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if scene is None:
             state = "updating" if reset_pending else "unavailable"
@@ -220,7 +228,7 @@ class EnvironmentMapFeedback:
                 displayable=False,
             )
 
-        age_s = None if scene.source_stamp_s is None else max(0.0, now_s - scene.source_stamp_s)
+        age_s = None if scene.source_stamp_s is None else max(0.0, now_mono - scene.received_mono)
         if age_s is None:
             scene_state, scene_code = "updating", "map_scene_timestamp_pending"
         elif age_s > self._freshness_limit_s:

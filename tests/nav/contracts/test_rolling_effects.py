@@ -4,6 +4,8 @@ ROOT = Path(__file__).resolve().parents[3]
 NAV_RT = ROOT / "src" / "kernels" / "nav" / "nav_rt"
 NAVD_LIB = NAV_RT / "src" / "navd.rs"
 NAVD_BIN = NAV_RT / "src" / "bin" / "navd.rs"
+NAVD_GOAL_FLOW = NAV_RT / "src" / "bin" / "navd" / "goal_flow.rs"
+NAVD_LIFECYCLE = NAV_RT / "src" / "bin" / "navd" / "lifecycle.rs"
 NAVD_CARGO = NAV_RT / "Cargo.toml"
 NAVD_E2E = NAV_RT / "tests" / "navd_e2e.rs"
 BUILD_SCRIPT = ROOT / "scripts" / "build" / "build_nav_endpoint.sh"
@@ -42,7 +44,7 @@ def test_cargo_manifest_wires_navd_and_rolling_segment_library() -> None:
 
 
 def test_native_endpoint_handles_rolling_segments_through_dedicated_methods() -> None:
-    source = _read(NAVD_BIN)
+    source = _read(NAVD_BIN) + "\n" + _read(NAVD_GOAL_FLOW) + "\n" + _read(NAVD_LIFECYCLE)
     assert "fn handle_segment_request(" in source
     assert "fn cancel_active_segment(" in source
     assert "rt.handle_segment_request(" in source
@@ -64,4 +66,4 @@ def test_rolling_segment_planner_stays_transport_free() -> None:
 
 def test_nav_endpoint_build_script_runs_nav_rt_tests() -> None:
     script = _read(BUILD_SCRIPT)
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script

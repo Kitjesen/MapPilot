@@ -9,7 +9,7 @@ response.
 | `app.py` | Client bootstrap, capabilities, and traffic endpoints |
 | `../navigation/routes.py` | Navigation goals, task control, and status queries |
 | `commands.py` | Shared operator commands: stop, mode, lease, instruction, visual servo |
-| `../maps/` | Map operations, map layers, tagged locations, and semantic places |
+| `../maps/` | Map operations, map layers, and tagged locations |
 | `../navigation/diagnostics.py` | Planned paths and native navigation evidence |
 | `status.py` | Read-only aggregate state, scene graph, and localization queries |
 | `health.py` | Health, metrics, liveness, and readiness probes |

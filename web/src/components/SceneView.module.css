@@ -537,6 +537,21 @@
   background: rgba(255, 255, 255, 0.13);
 }
 
+.saveContinueBtn[data-primary='true'] {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.saveContinueBtn[data-primary='true']:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.saveContinueBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .saveStatusErrorLine {
   font-size: 11.5px;
   line-height: 1.45;
@@ -778,6 +793,10 @@
   pointer-events: none;
 }
 
+:global(body:has([data-system-alerts='true'])) .canvasOverlayTop {
+  top: 124px;
+}
+
 .quickRelocBanner {
   pointer-events: auto;
   display: inline-flex;
@@ -838,6 +857,17 @@
   background: var(--hud-sep);
   flex-shrink: 0;
   margin: 0 2px;
+}
+
+.toolRelocWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.locPopoverRight {
+  left: auto;
+  right: 0;
 }
 
 .cameraToggle {
@@ -4081,6 +4111,20 @@
   display: none;
 }
 
+@media (max-width: 1199px) {
+  /* Below 1200px, .mode-switcher-bar drops to top: 68px; keep .bottomRightHud right-aligned instead of shifting into center. */
+  .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud,
+  .workspace:has(.cameraPip:not(.cameraDockEmpty)) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+    top: var(--scene-panel-top);
+    right: var(--scene-tools-inset);
+  }
+
+  .workspace:has(> .drawer) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud,
+  .workspace:has(> .sidePanel) .canvasWrap:has(.missionDock .singleGoalPanel, .missionDock .routeDraftPanel, .missionDock .missionPanelSlot:not(:empty)) .bottomRightHud {
+    display: none;
+  }
+}
+
 .navigationPanels {
   position: absolute;
   left: 50%;
@@ -4701,6 +4745,24 @@
   }
 }
 
+@media (max-width: 1199px) {
+  .workspace {
+    --scene-panel-top: calc(var(--camera-empty-top) + 96px + var(--robot-summary-height, 0px));
+  }
+
+  .workspace:has(.cameraPip:not(.cameraDockEmpty)) {
+    --scene-panel-top: calc(var(--camera-empty-top) + var(--robot-summary-height, 0px) + var(--camera-width) * .75 + 108px);
+  }
+
+  .cameraPip {
+    top: calc(var(--camera-empty-top) + 96px + var(--robot-summary-height, 0px));
+  }
+
+  .cameraPip.cameraPipExpanded {
+    max-height: calc(100% - var(--scene-task-inset, 32px) - var(--camera-empty-top) - 96px);
+  }
+}
+
 @media (max-width: 960px) {
   .workspace {
     --camera-empty-top: 16px;
@@ -4710,6 +4772,19 @@
 @media (max-width: 700px) {
   .workspace {
     --camera-empty-top: 112px;
+    --scene-panel-top: calc(var(--camera-empty-top) + 64px + var(--robot-summary-height, 0px));
+  }
+
+  .workspace:has(.cameraPip:not(.cameraDockEmpty)) {
+    --scene-panel-top: calc(var(--camera-empty-top) + var(--robot-summary-height, 0px) + var(--camera-width) * .75 + 76px);
+  }
+
+  .cameraPip {
+    top: calc(var(--camera-empty-top) + 64px + var(--robot-summary-height, 0px));
+  }
+
+  .cameraPip.cameraPipExpanded {
+    max-height: calc(100% - var(--scene-task-inset, 32px) - var(--camera-empty-top) - 64px);
   }
 }
 
@@ -5206,7 +5281,7 @@
   }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1199px) {
   .centerTelemetry {
     top: 112px;
   }
@@ -5347,10 +5422,15 @@
     transform: translateX(-50%);
     max-width: calc(100% - 24px);
   }
+
+  :global(body:has([data-system-alerts='true'])) .canvasOverlayTop {
+    top: 158px;
+  }
 }
 
 @media (max-width: 700px) {
-  .canvasOverlayTop {
+  .canvasOverlayTop,
+  :global(body:has([data-system-alerts='true'])) .canvasOverlayTop {
     top: 172px;
   }
 }

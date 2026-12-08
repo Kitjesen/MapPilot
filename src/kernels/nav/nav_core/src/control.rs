@@ -1420,6 +1420,10 @@ pub fn evaluate_final_safety_with_grid_pitched(
     let pitched = eff_pitch.abs() > 0.08;
     const MEASURED_SWAY_LINEAR_MPS: f64 = 0.06;
     const MEASURED_SWAY_YAW_RPS: f64 = 0.12;
+    let measured_non_finite = input.measured_velocity_valid != 0
+        && (!input.measured.vx.is_finite()
+            || !input.measured.vy.is_finite()
+            || !input.measured.wz.is_finite());
     let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
         || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
     let pose_occ = if input.has_pose == 0 {
@@ -1438,6 +1442,7 @@ pub fn evaluate_final_safety_with_grid_pitched(
     };
     let measured_blocked = input.has_pose == 0
         || pose_occ != 0
+        || measured_non_finite
         || (input.measured_velocity_valid != 0
             && measured_moving
             && (if pitched {
@@ -1577,7 +1582,7 @@ pub fn clamp_direct_yaw(
     } else {
         nominal_dt_s
     };
-    if !dt.is_finite() || dt < 0.0 || dt > DIRECT_YAW_MAX_GAP_S {
+    if !dt.is_finite() || !(0.0..=DIRECT_YAW_MAX_GAP_S).contains(&dt) {
         dt = 0.0;
     }
     let step = direct_yaw_accel_rad_s2 * dt;

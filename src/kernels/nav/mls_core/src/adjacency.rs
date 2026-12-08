@@ -224,7 +224,13 @@ pub(crate) struct AdjacencySpec {
     stencils: Vec<StencilStep>,
 }
 
-fn compile_stencil(dx: i32, dy: i32, dz: i32, pool: &mut Vec<StencilStep>) -> (u32, u16) {
+fn compile_stencil(
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    max_slope: f32,
+    pool: &mut Vec<StencilStep>,
+) -> (u32, u16) {
     let start = pool.len() as u32;
     let z_lo_rel = 0.min(dz);
     let z_hi_rel = 0.max(dz);
@@ -255,8 +261,18 @@ fn compile_stencil(dx: i32, dy: i32, dz: i32, pool: &mut Vec<StencilStep>) -> (u
         let ox = (dx as f32 * t).round() as i32;
         let oy = (dy as f32 * t).round() as i32;
         let z_mid_rel = (dz as f32 * t).round() as i32;
-        let dlo = z_lo_rel.max(z_mid_rel - 1);
-        let dhi = z_hi_rel.min(z_mid_rel + 1);
+        let mut dlo = z_lo_rel.max(z_mid_rel - 1);
+        let mut dhi = z_hi_rel.min(z_mid_rel + 1);
+        if max_slope > 0.0 && (ox != 0 || oy != 0) && (ox != dx || oy != dy) {
+            // Bound intermediate height from both endpoints (allowing 0.5-cell Z quantization)
+            // so multi-cell steps cannot bridge a vertical cliff.
+            let r_src = (ox as f32).hypot(oy as f32);
+            let r_dst = ((dx - ox) as f32).hypot((dy - oy) as f32);
+            let dz_src = ((max_slope * r_src + 0.5 + 1e-6).floor() as i32).max(1);
+            let dz_dst = ((max_slope * r_dst + 0.5 + 1e-6).floor() as i32).max(1);
+            dlo = dlo.max(-dz_src).max(dz - dz_dst);
+            dhi = dhi.min(dz_src).min(dz + dz_dst);
+        }
 
         let known_source = ox == 0 && oy == 0 && 0 >= dlo && 0 <= dhi;
         let known_target = ox == dx && oy == dy && dz >= dlo && dz <= dhi;
@@ -396,8 +412,10 @@ impl AdjacencySpec {
                     if run > max_run + 1e-6 {
                         continue;
                     }
-                    let (pos_start, pos_len) = compile_stencil(dx, dy, rise, &mut stencils);
-                    let (neg_start, neg_len) = compile_stencil(dx, dy, -rise, &mut stencils);
+                    let (pos_start, pos_len) =
+                        compile_stencil(dx, dy, rise, config.max_slope, &mut stencils);
+                    let (neg_start, neg_len) =
+                        compile_stencil(dx, dy, -rise, config.max_slope, &mut stencils);
                     let entry = RiseEntry {
                         rise,
                         cost: run.hypot(rise as f32),
@@ -1425,8 +1443,18 @@ mod tests {
                 let mx = x + (dx as f32 * t).round() as i32;
                 let my = y + (dy as f32 * t).round() as i32;
                 let z_mid = z + (dz as f32 * t).round() as i32;
-                let band_lo = z_lo.max(z_mid - 1);
-                let band_hi = z_hi.min(z_mid + 1);
+                let mut band_lo = z_lo.max(z_mid - 1);
+                let mut band_hi = z_hi.min(z_mid + 1);
+                let ox = mx - x;
+                let oy = my - y;
+                if config.max_slope > 0.0 && (ox != 0 || oy != 0) && (ox != dx || oy != dy) {
+                    let r_src = (ox as f32).hypot(oy as f32);
+                    let r_dst = ((dx - ox) as f32).hypot((dy - oy) as f32);
+                    let dz_src = ((config.max_slope * r_src + 0.5 + 1e-6).floor() as i32).max(1);
+                    let dz_dst = ((config.max_slope * r_dst + 0.5 + 1e-6).floor() as i32).max(1);
+                    band_lo = band_lo.max(z - dz_src).max(z + dz - dz_dst);
+                    band_hi = band_hi.min(z + dz_src).min(z + dz + dz_dst);
+                }
                 if !has_lvl(mx, my, band_lo, band_hi) {
                     return false;
                 }

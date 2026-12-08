@@ -90,11 +90,6 @@ class TestVector3:
         assert Vector3().is_zero()
         assert not Vector3(0.1, 0, 0).is_zero()
 
-    def test_encode_decode(self):
-        v = Vector3(1.5, -2.7, 3.14)
-        v2 = Vector3.decode(v.encode())
-        assert v == v2
-
     def test_to_from_dict(self):
         v = Vector3(1, 2, 3)
         assert Vector3.from_dict(v.to_dict()) == v
@@ -165,11 +160,6 @@ class TestQuaternion:
         qn = q.normalize()
         norm = math.sqrt(qn.x**2 + qn.y**2 + qn.z**2 + qn.w**2)
         assert abs(norm - 1.0) < 1e-12
-
-    def test_encode_decode(self):
-        q = Quaternion(0.1, 0.2, 0.3, 0.927)
-        q2 = Quaternion.decode(q.encode())
-        assert q == q2
 
     def test_to_from_dict(self):
         q = Quaternion(0.1, 0.2, 0.3, 0.927)
@@ -253,11 +243,6 @@ class TestPose:
         delta = p2 - p1
         assert delta.position == Vector3(3, 3, 3)
 
-    def test_encode_decode(self):
-        p = Pose(1.5, 2.5, 3.5, 0, 0, 0.1, 0.995)
-        p2 = Pose.decode(p.encode())
-        assert p == p2
-
     def test_to_from_dict(self):
         p = Pose(1, 2, 3)
         assert Pose.from_dict(p.to_dict()) == p
@@ -272,12 +257,6 @@ class TestPoseStamped:
         ps = PoseStamped(pose=Pose(1, 2, 3), ts=100.0, frame_id="odom")
         assert ps.x == 1.0 and ps.frame_id == "odom"
         assert abs(ps.ts - 100.0) < 1e-9
-
-    def test_encode_decode(self):
-        ps = PoseStamped(pose=Pose(1, 2, 3, 0, 0, 0.1, 0.995), ts=99.0, frame_id="map")
-        ps2 = PoseStamped.decode(ps.encode())
-        assert ps == ps2
-        assert ps2.frame_id == "map"
 
     def test_to_from_dict(self):
         ps = PoseStamped(pose=Pose(1, 2, 3), ts=50.0, frame_id="odom")
@@ -301,11 +280,6 @@ class TestTwist:
         assert s.linear == Vector3(1, 1, 0)
         assert s.angular == Vector3(0, 0, 1.0)
 
-    def test_encode_decode(self):
-        t = Twist(Vector3(0.5, 0, 0), Vector3(0, 0, 0.1))
-        t2 = Twist.decode(t.encode())
-        assert t == t2
-
     def test_to_from_dict(self):
         t = Twist(Vector3(1, 2, 3), Vector3(4, 5, 6))
         assert Twist.from_dict(t.to_dict()) == t
@@ -316,12 +290,13 @@ class TestTwist:
 # ---------------------------------------------------------------------------
 
 class TestTwistStamped:
-    def test_encode_decode(self):
+    def test_basic(self):
         ts = TwistStamped(Vector3(0.5, 0, 0), Vector3(0, 0, 0.1),
                           ts=123.0, frame_id="body")
-        ts2 = TwistStamped.decode(ts.encode())
-        assert ts == ts2
-        assert ts2.frame_id == "body"
+        assert ts.linear == Vector3(0.5, 0, 0)
+        assert ts.angular == Vector3(0, 0, 0.1)
+        assert ts.frame_id == "body"
+        assert abs(ts.ts - 123.0) < 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -360,20 +335,6 @@ class TestTransform:
         ti = t.inverse()
         assert ti.frame_id == "body"
         assert ti.child_frame_id == "map"
-
-    def test_encode_decode(self):
-        t = Transform(
-            translation=Vector3(1.5, -2.0, 3.0),
-            rotation=Quaternion.from_euler(0.1, 0.2, 0.3),
-            frame_id="odom",
-            child_frame_id="base_link",
-            ts=500.0,
-        )
-        t2 = Transform.decode(t.encode())
-        assert t == t2
-        assert t2.frame_id == "odom"
-        assert t2.child_frame_id == "base_link"
-        assert abs(t2.ts - 500.0) < 1e-9
 
     def test_to_from_dict(self):
         t = Transform(

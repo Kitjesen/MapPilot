@@ -18,7 +18,7 @@ from sim.scripts.mujoco.formal_feeder import (
     _Services,
 )
 
-from lingtu.assembly.compile_plan import compile_run_plan
+from lingtu.assembly.compile_plan import compile_profile_run_plan
 from perception.detection.sim_scene_observer import SimSceneObserver
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,11 +27,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_tracking_run_plan_exposes_one_dynamic_mujoco_person(
     allow_unbuilt_process_artifacts: None,
 ) -> None:
-    plan = compile_run_plan(
-        "tracking",
+    plan = compile_profile_run_plan(
+        "semantic",
         "sim",
         robot="doso/thunder_v4",
-        env_config={"backend": "mujoco"},
+        env_config={
+            "backend": "mujoco",
+            "session": "sim/sessions/products/doso/thunder_v4/tracking.yaml",
+        },
     )
     config = _run_plan_runtime_config(_parser().parse_args([]), plan)
     runtime = ScenarioRuntime.from_plan(config.scenario_plan)

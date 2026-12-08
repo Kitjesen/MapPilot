@@ -41,7 +41,6 @@ reading aid; do not create wrapper directories such as `capabilities/`,
 | Capability | [`localization/`](localization/README.md) | SLAM, localization, relocalization, and GNSS fusion. |
 | Capability | [`maps/`](maps/README.md) | Live and persistent map services, layers, stores, pruning, and native map components. |
 | Capability | [`nav/`](nav/README.md) | Navigation commands, goals, skills, planning, tracking, safety, and native endpoint composition. |
-| Capability | [`explore/`](explore/README.md) | Frontier selection, TARE, exploration supervision, native policy, and exploration endpoint source. |
 | Capability | [`perception/`](perception/README.md) | Detection, encoding, tracking, scene graph, and reconstruction. |
 | Capability | [`decision/`](decision/README.md) | Goal reasoning, semantic planning, task decomposition, and visual servo. |
 | Capability | [`memory/`](memory/README.md) | Semantic, episodic, tagged, vector, temporal, and graph-backed memory. |
@@ -49,11 +48,10 @@ reading aid; do not create wrapper directories such as `capabilities/`,
 | Shared native | [`native/`](native/README.md) | Native services that belong to neither one functional domain nor one portable kernel. |
 
 `real/` and `sim/` below an owner describe environment implementations, not
-Product ownership. `src/nav/cpp/` remains the canonical navigation
-implementation. Exploration endpoint sources live in
-`src/explore/cpp/endpoint/`; the existing nav endpoint CMake still composes the
-public `lingtu_explore_dds` executable. `src/kernels/` is reserved for portable
-compute shared by more than one domain.
+Product ownership. Navigation and exploration hot paths live in pure-Rust
+crates under `src/kernels/nav/` and `src/kernels/explore/explore_core/`
+(`navd`, `lingtu_explore_dds`). `src/kernels/` owns portable compute and
+native runtime services.
 
 Create lower-level folders only when the owner needs them: `modules/`,
 `adapters/<protocol>/`, `cpp/` or `rust/`, and `real/` or `sim/`.

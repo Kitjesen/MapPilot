@@ -1,196 +1,18 @@
 use std::time::Instant;
 
 use crate::block_grid::{LtMapBlockGridConfig, PersistentBlockGrid};
-use crate::common::{
-    CloudSlice, LtMapBounds, LtMapPointXyz, LT_MAP_ERR_INVALID_ARG, LT_MAP_ERR_NO_MATCH,
-    LT_MAP_ERR_NULL_PTR, LT_MAP_OK,
-};
-use crate::edit::{
-    LtMapEditOperation, LT_MAP_EDIT_ADD_PLANE, LT_MAP_EDIT_AXIS_Z, LT_MAP_EDIT_PLANE_CROP,
-    LT_MAP_EDIT_STATISTICAL, LT_MAP_EDIT_VOXEL,
-};
-use crate::exploration_projection::{
-    LtMapExplorationGridSummary, LtMapExplorationProjectionConfig,
-};
+use crate::common::{self, CloudSlice, LtMapBounds, LtMapPointXyz};
 use crate::grids::{self, LtMapGridMeta};
 use crate::no_go::{self, LtMapNoGoBox, NoGoRegion};
 use crate::pcd;
 use crate::rolling_occupancy::{
     self, LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
-    OCCUPANCY_FREE, OCCUPANCY_OCCUPIED, OCCUPANCY_UNKNOWN,
 };
 use crate::spatial_chunks;
 use crate::stairs::{
     self, LtMapStairRecognitionOptions, StairAnnotation, StairPoint,
 };
 use crate::voxel::{LtMapVoxelConfig, LtMapVoxelFrameParams, VoxelLayer};
-use crate::*;
-
-#[test]
-fn test_abi_probes_and_null_guards() {
-    assert_eq!(lt_map_core_abi_version(), LT_MAP_CORE_ABI_VERSION);
-    assert_eq!(LT_MAP_CORE_ABI_VERSION, 2);
-    assert_eq!(lt_map_point_xyz_size(), 12);
-    assert!(lt_map_bounds_size() > 0);
-    assert!(lt_map_cloud_view_size() > 0);
-    assert_eq!(lt_map_no_go_box_size(), 48);
-    assert!(lt_map_stair_surface_size() > 0);
-    assert!(lt_map_voxel_config_size() > 0);
-    assert!(lt_map_block_grid_config_size() > 0);
-    assert!(lt_map_rolling_occ_config_size() > 0);
-    assert!(lt_map_pcd_filter_options_size() > 0);
-    assert!(lt_map_grid_meta_size() > 0);
-    assert!(lt_map_chunk_tile_meta_size() > 0);
-    assert_eq!(
-        lt_map_exploration_projection_config_size(),
-        std::mem::size_of::<LtMapExplorationProjectionConfig>()
-    );
-    assert_eq!(
-        lt_map_rolling_snapshot_view_size(),
-        std::mem::size_of::<LtMapRollingSnapshotView>()
-    );
-    assert_eq!(
-        lt_map_exploration_grid_summary_size(),
-        std::mem::size_of::<LtMapExplorationGridSummary>()
-    );
-    assert_eq!(
-        lt_map_edit_operation_size(),
-        std::mem::size_of::<LtMapEditOperation>()
-    );
-
-    assert_eq!(
-        lt_map_no_go_intersects_aabb(std::ptr::null(), std::ptr::null(), std::ptr::null()),
-        LT_MAP_ERR_NULL_PTR
-    );
-    assert!(lt_map_voxel_create(std::ptr::null()).is_null());
-    assert!(lt_map_block_grid_create(std::ptr::null()).is_null());
-    assert!(lt_map_rolling_occ_create(std::ptr::null()).is_null());
-    assert_eq!(
-        lt_map_project_exploration_grid(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-        ),
-        LT_MAP_ERR_NULL_PTR
-    );
-    assert_eq!(lt_map_edit_validate(std::ptr::null(), 1), LT_MAP_ERR_NULL_PTR);
-    assert!(lt_map_edit_select(std::ptr::null(), 1, std::ptr::null(), 0).is_null());
-    assert!(lt_map_edit_apply(std::ptr::null(), 0, std::ptr::null(), 1).is_null());
-}
-
-#[test]
-fn test_ffi_exploration_projection_and_edit_roundtrip() {
-    let mut state = vec![OCCUPANCY_UNKNOWN; 27];
-    for y in 0..3 {
-        for x in 0..3 {
-            state[(1 * 3 + y) * 3 + x] = OCCUPANCY_FREE;
-        }
-    }
-    state[(1 * 3 + 1) * 3 + 1] = OCCUPANCY_OCCUPIED;
-    let snap = LtMapRollingSnapshotView {
-        resolution_m: 1.0,
-        size_x: 3,
-        size_y: 3,
-        size_z: 3,
-        _pad: 0,
-        origin_x_m: -1.5,
-        origin_y_m: -1.5,
-        origin_z_m: -1.5,
-        state: state.as_ptr(),
-        state_len: state.len(),
-    };
-    let cfg = LtMapExplorationProjectionConfig {
-        robot_z_m: 0.0,
-        obstacle_min_z_m: -0.1,
-        obstacle_max_z_m: 0.6,
-        inflation_radius_m: 1.01,
-    };
-    let mut grid = vec![0.0f32; 9];
-    let mut obs = vec![0u8; 9];
-    let mut summary = LtMapExplorationGridSummary::default();
-    let rc = lt_map_project_exploration_grid(
-        &snap,
-        &cfg,
-        grid.as_mut_ptr(),
-        obs.as_mut_ptr(),
-        grid.len(),
-        &mut summary,
-    );
-    assert_eq!(rc, LT_MAP_OK);
-    assert_eq!(summary.occupied_cells, 5);
-    assert_eq!(summary.free_cells, 4);
-    assert_eq!(summary.unknown_cells, 0);
-
-    // Edit FFI validate + select + apply + plane_crop error code
-    let pts = [
-        LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-        LtMapPointXyz { x: 0.01, y: 0.0, z: 0.0 },
-        LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
-    ];
-    let vox = LtMapEditOperation {
-        kind: LT_MAP_EDIT_VOXEL,
-        voxel_size: 0.1,
-        ..Default::default()
-    };
-    assert_eq!(lt_map_edit_validate(&vox, 1), LT_MAP_OK);
-    let sel_h = lt_map_edit_select(pts.as_ptr(), pts.len(), &vox, 1);
-    assert!(!sel_h.is_null());
-    assert_eq!(lt_map_edit_result_selected_len(sel_h), 2);
-    let sel_slice = unsafe {
-        std::slice::from_raw_parts(
-            lt_map_edit_result_selected_data(sel_h),
-            lt_map_edit_result_selected_len(sel_h),
-        )
-    };
-    assert_eq!(sel_slice, &[0, 2]);
-    lt_map_edit_result_destroy(sel_h);
-
-    let add_plane = LtMapEditOperation {
-        kind: LT_MAP_EDIT_ADD_PLANE,
-        axis: LT_MAP_EDIT_AXIS_Z,
-        bounds: LtMapBounds {
-            enabled: 1,
-            _pad: [0; 7],
-            min_x: 0.0,
-            min_y: 0.0,
-            min_z: 0.0,
-            max_x: 1.0,
-            max_y: 1.0,
-            max_z: 1.0,
-        },
-        offset: 0.5,
-        spacing: 0.5,
-        ..Default::default()
-    };
-    assert!(lt_map_edit_select(pts.as_ptr(), pts.len(), &add_plane, 1).is_null());
-    assert_eq!(lt_map_last_error_code(), LT_MAP_ERR_INVALID_ARG);
-
-    let app_h = lt_map_edit_apply(pts.as_ptr(), pts.len(), &add_plane, 1);
-    assert!(!app_h.is_null());
-    assert_eq!(lt_map_edit_result_appended_len(app_h), 9);
-    assert_eq!(lt_map_edit_result_selected_len(app_h), 12);
-    lt_map_edit_result_destroy(app_h);
-
-    let plane_crop = LtMapEditOperation {
-        kind: LT_MAP_EDIT_PLANE_CROP,
-        distance_threshold: 0.01,
-        margin: 0.1,
-        ..Default::default()
-    };
-    assert!(lt_map_edit_select(pts.as_ptr(), pts.len(), &plane_crop, 1).is_null());
-    assert_eq!(lt_map_last_error_code(), LT_MAP_ERR_NO_MATCH);
-
-    let bad_sor = LtMapEditOperation {
-        kind: LT_MAP_EDIT_STATISTICAL,
-        neighbors: 0,
-        std_ratio: 1.0,
-        ..Default::default()
-    };
-    assert_eq!(lt_map_edit_validate(&bad_sor, 1), LT_MAP_ERR_INVALID_ARG);
-}
 
 #[test]
 fn test_no_go_geometry_and_json_roundtrip() {
@@ -431,6 +253,20 @@ fn test_rolling_occupancy_and_clear_free() {
 }
 
 #[test]
+fn pcd_chunked_file() {
+    let path = std::env::temp_dir().join(format!("lingtu-pcd-chunk-{}.pcd", std::process::id()));
+    let points: Vec<_> = (0..100_001)
+        .map(|i| LtMapPointXyz { x: i as f32 * 0.001, y: -0.0, z: 1.25 })
+        .collect();
+    for sample in [&points[..], &points[..0]] {
+        pcd::write_binary_xyz_pcd_file(&path, sample).unwrap();
+        assert!(std::fs::read(&path).unwrap() == pcd::encode_binary_xyz_pcd(sample));
+        assert!(pcd::load_pcd_file(&path).unwrap() == sample);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn test_pcd_grids_and_spatial_chunks() {
     assert_eq!(grids::crc32(b"123456789"), 0xcbf4_3926);
     let occ_meta = LtMapGridMeta {
@@ -578,4 +414,408 @@ fn bench_rolling_occ_50k_pcd_100k_and_no_go_swept() {
         "[BENCH lingtu_map_core_rs] rolling_occ_50k={:.2}ms (unique_rays={}, free={}, hit={}) | pcd_100k_encode={:.2}ms pcd_100k_parse={:.2}ms | no_go_100kx16_swept={:.2}ms (hits={})",
         occ_ms, st.unique_rays, st.free_updates, st.hit_updates, encode_ms, parse_ms, nogo_ms, hits
     );
+}
+
+#[test]
+#[ignore]
+fn bench_w6_map_core() {
+    use std::hint::black_box;
+    use crate::dufo::{DufoMap, LtMapDufoConfig, LtMapDufoPointXyzi, LtMapDufoPose};
+    use crate::surface::{LtMapSurfaceBuildOptions, SurfaceIndex};
+
+    fn median_us<F: FnMut()>(warmup: usize, samples: usize, inner_iters: usize, mut f: F) -> f64 {
+        for _ in 0..warmup {
+            f();
+        }
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let t0 = Instant::now();
+            for _ in 0..inner_iters {
+                f();
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1e6 / (inner_iters as f64));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times[samples / 2]
+    }
+
+    const N_SCAN: usize = 20_000;
+    let mut xyz = Vec::with_capacity(N_SCAN * 3);
+    let mut dufo_pts = Vec::with_capacity(N_SCAN);
+    let mut rng = 0xDEAD_BEEF_CAFE_0001u64;
+    let mut next_f32 = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for i in 0..N_SCAN {
+        let az = (i % 1000) as f32 * (std::f32::consts::TAU / 1000.0) + next_f32() * 0.004;
+        let el = -0.3 + ((i / 1000) as f32 / 20.0) * 0.6;
+        let r = 2.0 + (i % 7) as f32 * 0.65 + next_f32() * 0.08;
+        let x = r * el.cos() * az.cos();
+        let y = r * el.cos() * az.sin();
+        let z = 0.35 + r * el.sin();
+        xyz.extend_from_slice(&[x, y, z]);
+        dufo_pts.push(LtMapDufoPointXyzi {
+            x,
+            y,
+            z,
+            intensity: 1.0,
+        });
+    }
+    let cs = CloudSlice {
+        point_count: N_SCAN,
+        layout: common::LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
+        interleaved: &xyz,
+        x: &[],
+        y: &[],
+        z: &[],
+        precise_xyz: None,
+    };
+
+    // 1. VoxelLayer 20k update with column carving
+    let mut vlayer = VoxelLayer::new(LtMapVoxelConfig {
+        voxel_size_m: 0.10,
+        max_range_m: 12.0,
+        min_z_m: -1.0,
+        max_z_m: 3.0,
+        decay_rate: 0.0,
+        prune_below_count: 0.0,
+        max_voxels: 200_000,
+        column_carving: 1,
+        _pad: [0; 7],
+    })
+    .unwrap();
+    let vparams = LtMapVoxelFrameParams {
+        stamp_ns: 100_000_000,
+        sensor_origin_x_m: 0.0,
+        sensor_origin_y_m: 0.0,
+        sensor_origin_z_m: 0.35,
+        column_carving_min_z_m: -0.5,
+        column_carving_max_z_m: 2.5,
+        column_carving_z_range_enabled: 1,
+        _pad: [0; 7],
+    };
+    let vox_us = median_us(2, 7, 5, || {
+        let st = vlayer.update(black_box(&cs), "map", &vparams, None).unwrap();
+        black_box(st.total_voxels);
+    });
+
+    // 2. RollingOccupancyGrid 20k update
+    let rcfg = LtMapRollingOccConfig {
+        size_x: 160,
+        size_y: 160,
+        size_z: 48,
+        roll_margin_x: 40,
+        roll_margin_y: 40,
+        roll_margin_z: 12,
+        resolution_m: 0.10,
+        max_ray_range_m: 8.0,
+        hit_log_odds: 1.7346,
+        miss_log_odds: 0.8473,
+        min_log_odds: -1.9924,
+        max_log_odds: 3.8918,
+        occupied_probability: 0.80,
+        inflation_radius_m: 0.30,
+        inflation_z_up_m: 0.20,
+        inflation_z_down_m: 0.20,
+        ground_height_m: 0.0,
+        local_update_range_x_m: 0.0,
+        local_update_range_y_m: 0.0,
+        local_update_range_z_m: 0.0,
+        decay_after_ns: 0,
+        decay_factor: 0.90,
+        auto_roll: 0,
+        reject_out_of_order: 0,
+        _pad: [0; 6],
+    };
+    let mut rocc = RollingOccupancyGrid::new(rcfg).unwrap();
+    rocc.reset("map", 0.0, 0.0, 0.0, 1).unwrap();
+    let rparams = LtMapRollingOccFrameParams {
+        stamp_ns: 100_000_000,
+        decay_stamp_ns: 100_000_000,
+        sensor_origin_x_m: 0.0,
+        sensor_origin_y_m: 0.0,
+        sensor_origin_z_m: 0.35,
+    };
+    let rocc_us = median_us(2, 7, 3, || {
+        let st = rocc.update(black_box(&cs), "map", &rparams).unwrap();
+        black_box(st.free_updates);
+    });
+
+    // 3. SurfaceIndex build_from_points on 100k room points
+    let mut surf_pts = Vec::with_capacity(100_000);
+    for i in 0..100_000usize {
+        let x = (i % 250) as f32 * 0.08 - 10.0;
+        let y = ((i / 250) % 250) as f32 * 0.08 - 10.0;
+        let z = if i % 5 == 0 { ((i % 20) as f32) * 0.1 } else { 0.02 };
+        surf_pts.push(LtMapPointXyz { x, y, z });
+    }
+    let sopt = LtMapSurfaceBuildOptions {
+        resolution: 0.20,
+        headroom: 0.80,
+        radius: 0.30,
+        max_hole_area_m2: 1.5,
+        max_slope: 0.6,
+    };
+    let surf_us = median_us(1, 5, 2, || {
+        let si = SurfaceIndex::build_from_points(black_box(&surf_pts), &sopt).unwrap();
+        black_box(si.stats().observed_surfaces);
+    });
+
+    // 4. DufoMap integrate single 20k scan
+    let dcfg = LtMapDufoConfig {
+        resolution_m: 0.10,
+        num_threads: 1,
+        ..LtMapDufoConfig::default()
+    };
+    let mut dufo = DufoMap::new(dcfg).unwrap();
+    let dpose = LtMapDufoPose::default();
+    let dufo_us = median_us(1, 5, 2, || {
+        dufo.observe(black_box(&dufo_pts), &dpose, [0.0, 0.0, 0.35]).unwrap();
+        black_box(dufo.seen_free(1.0, 0.0, 0.35));
+    });
+
+    println!(
+        "[W6_BENCH map_core] voxel_layer_20k={vox_us:.1}us | rolling_occ_20k={rocc_us:.1}us | surface_build_100k={surf_us:.1}us | dufo_integrate_20k={dufo_us:.1}us"
+    );
+}
+
+// Adversarial moving-robot benchmark for RollingOccupancyGrid with auto_roll and decay enabled.
+#[test]
+#[ignore]
+fn bench_falsify_moving_map_core() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const N_PTS: usize = 20_000;
+    let mut base_rel = Vec::with_capacity(N_PTS);
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_f32 = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for i in 0..N_PTS {
+        let az = (i as f32) * (std::f32::consts::TAU / 1000.0) + next_f32() * 0.005;
+        let el = -0.20 + ((i % 40) as f32 / 40.0) * 0.65;
+        let r = 1.2 + (i % 10) as f32 * 0.5 + next_f32() * 0.1;
+        let x = r * el.cos() * az.cos();
+        let y = r * el.cos() * az.sin();
+        let z = (0.35 + r * el.sin()).clamp(0.0, 2.5);
+        base_rel.push([x, y, z]);
+    }
+
+    let rcfg = LtMapRollingOccConfig {
+        size_x: 160,
+        size_y: 160,
+        size_z: 48,
+        roll_margin_x: 40,
+        roll_margin_y: 40,
+        roll_margin_z: 12,
+        resolution_m: 0.10,
+        max_ray_range_m: 8.0,
+        hit_log_odds: 1.7346,
+        miss_log_odds: 0.8473,
+        min_log_odds: -1.9924,
+        max_log_odds: 3.8918,
+        occupied_probability: 0.80,
+        inflation_radius_m: 0.30,
+        inflation_z_up_m: 0.20,
+        inflation_z_down_m: 0.20,
+        ground_height_m: 0.0,
+        local_update_range_x_m: 0.0,
+        local_update_range_y_m: 0.0,
+        local_update_range_z_m: 0.0,
+        decay_after_ns: 2_000_000_000,
+        decay_factor: 0.90,
+        auto_roll: 1,
+        reject_out_of_order: 0,
+        _pad: [0; 6],
+    };
+    let mut rocc = RollingOccupancyGrid::new(rcfg).unwrap();
+    rocc.reset("map", 0.0, 0.0, 0.0, 1).unwrap();
+    let mut xyz = vec![0.0f32; N_PTS * 3];
+    let mut step = 0usize;
+    let mut total_rolls = 0u64;
+    let mut last_free = 0usize;
+
+    let mut run_one = || {
+        step += 1;
+        let rx = step as f32 * 0.25;
+        let jitter = ((step % 7) as f32 - 3.0) * 0.08;
+        for (i, &[bx, by, bz]) in base_rel.iter().enumerate() {
+            xyz[i * 3] = rx + bx + if i % 17 == 0 { jitter } else { 0.0 };
+            xyz[i * 3 + 1] = by + if i % 29 == 0 { jitter } else { 0.0 };
+            xyz[i * 3 + 2] = bz;
+        }
+        let cs = CloudSlice {
+            point_count: N_PTS,
+            layout: common::LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
+            interleaved: &xyz,
+            x: &[],
+            y: &[],
+            z: &[],
+            precise_xyz: None,
+        };
+        let rparams = LtMapRollingOccFrameParams {
+            stamp_ns: 100_000_000 + step as i64 * 100_000_000,
+            decay_stamp_ns: 100_000_000 + step as i64 * 100_000_000,
+            sensor_origin_x_m: rx as f64,
+            sensor_origin_y_m: 0.0,
+            sensor_origin_z_m: 0.35,
+        };
+        let st = rocc.update(black_box(&cs), "map", &rparams).unwrap();
+        if st.rolled != 0 {
+            total_rolls += 1;
+        }
+        last_free = st.free_updates;
+        black_box(st.free_updates);
+    };
+
+    for _ in 0..2 {
+        run_one();
+    }
+    let mut times = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            run_one();
+        }
+        times.push(t0.elapsed().as_secs_f64() * 1e6 / 3.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "[FALSIFY_MOVING map_core] moving_rolling_occ_20k={:.1}us | rolls={total_rolls} | last_free_updates={last_free}",
+        times[times.len() / 2]
+    );
+}
+
+// Binary PCD reader streams payloads > 64 KiB across chunks and filters non-finite points.
+#[test]
+fn pcd_binary_streams_across_multiple_chunks() {
+    use std::io::Write;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "lingtu_pcd_stream_test_{}.pcd",
+        std::process::id()
+    ));
+    let total_points = 6_000usize; // 6000 * 16 bytes = 96,000 bytes (> 64 KiB chunk)
+    let mut bytes = format!(
+        "# .PCD v0.7 - Point Cloud Data file format\n\
+         VERSION 0.7\n\
+         FIELDS x y z intensity\n\
+         SIZE 4 4 4 4\n\
+         TYPE F F F F\n\
+         COUNT 1 1 1 1\n\
+         WIDTH {total_points}\n\
+         HEIGHT 1\n\
+         VIEWPOINT 0 0 0 1 0 0 0\n\
+         POINTS {total_points}\n\
+         DATA binary\n"
+    )
+    .into_bytes();
+    for i in 0..total_points {
+        let x = if i == 4_500 { f32::NAN } else { i as f32 * 0.01 };
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&(i as f32 * 0.02).to_le_bytes());
+        bytes.extend_from_slice(&(i as f32 * 0.005).to_le_bytes());
+        bytes.extend_from_slice(&42.0_f32.to_le_bytes());
+    }
+    let mut f = std::fs::File::create(&tmp).unwrap();
+    f.write_all(&bytes).unwrap();
+    f.flush().unwrap();
+
+    let pts = pcd::load_pcd_file(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(pts.len(), total_points - 1);
+    assert!((pts[0].x - 0.0).abs() < 1e-6);
+    let last = pts.last().unwrap();
+    assert!((last.x - ((total_points - 1) as f32 * 0.01)).abs() < 1e-3);
+}
+
+// Codex witnesses: rolling DDA must anchor to world_to_cell_fast and preserve exact corners.
+#[test]
+fn rolling_occ_dda_anchor_and_exact_corner() {
+    use crate::rolling_occupancy::{OCCUPANCY_FREE, OCCUPANCY_UNKNOWN};
+
+    let base_cfg = |res: f64, sx: i32, sy: i32, sz: i32| LtMapRollingOccConfig {
+        size_x: sx,
+        size_y: sy,
+        size_z: sz,
+        roll_margin_x: 4,
+        roll_margin_y: 4,
+        roll_margin_z: 2,
+        resolution_m: res,
+        max_ray_range_m: 8.0,
+        hit_log_odds: 1.7346,
+        miss_log_odds: 0.8473,
+        min_log_odds: -1.9924,
+        max_log_odds: 3.8918,
+        occupied_probability: 0.80,
+        inflation_radius_m: 0.0,
+        inflation_z_up_m: 0.0,
+        inflation_z_down_m: 0.0,
+        ground_height_m: 0.0,
+        local_update_range_x_m: 0.0,
+        local_update_range_y_m: 0.0,
+        local_update_range_z_m: 0.0,
+        decay_after_ns: 0,
+        decay_factor: 0.90,
+        auto_roll: 0,
+        reject_out_of_order: 0,
+        _pad: [0; 6],
+    };
+    fn make_cloud(pts: &[f32]) -> CloudSlice<'_> {
+        CloudSlice {
+            point_count: pts.len() / 3,
+            layout: common::LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
+            interleaved: pts,
+            x: &[],
+            y: &[],
+            z: &[],
+            precise_xyz: None,
+        }
+    }
+
+    // Witness A: res=0.07, interior non-wrapping ray, endpoint=(1.75, 0, 0), sensor=(1.76, 0.14, 0).
+    let mut g1 = RollingOccupancyGrid::new(base_cfg(0.07, 80, 40, 16)).unwrap();
+    g1.reset("map", 0.0, 0.0, 0.0, 1).unwrap();
+    let pts1 = [1.75_f32, 0.0, 0.0];
+    let cs1 = make_cloud(&pts1);
+    let p1 = LtMapRollingOccFrameParams {
+        stamp_ns: 1,
+        decay_stamp_ns: 1,
+        sensor_origin_x_m: 1.76,
+        sensor_origin_y_m: 0.14,
+        sensor_origin_z_m: 0.0,
+    };
+    let s1 = g1.update(&cs1, "map", &p1).unwrap();
+    assert_eq!(s1.accepted_points, 1);
+    let st1 = |ix: i32, iy: i32| g1.state_at((ix as f64 + 0.5) * 0.07, (iy as f64 + 0.5) * 0.07, 0.035);
+    assert_eq!(st1(25, 0), OCCUPANCY_FREE, "(25,0,0) must be carved free");
+    assert_eq!(st1(25, 1), OCCUPANCY_FREE, "(25,1,0) must be carved free");
+    assert_eq!(st1(24, 1), OCCUPANCY_UNKNOWN, "(24,1,0) must stay unknown");
+    assert_eq!(st1(24, 2), OCCUPANCY_UNKNOWN, "(24,2,0) must stay unknown");
+
+    // Witness B: res=0.0625, reverse ray from (0,0,0) to sensor (1.375, 0.125, 0) crosses exact corner.
+    let mut g2 = RollingOccupancyGrid::new(base_cfg(0.0625, 64, 32, 16)).unwrap();
+    g2.reset("map", 0.0, 0.0, 0.0, 1).unwrap();
+    let pts2 = [0.0_f32, 0.0, 0.0];
+    let cs2 = make_cloud(&pts2);
+    let p2 = LtMapRollingOccFrameParams {
+        stamp_ns: 1,
+        decay_stamp_ns: 1,
+        sensor_origin_x_m: 1.375,
+        sensor_origin_y_m: 0.125,
+        sensor_origin_z_m: 0.0,
+    };
+    let s2 = g2.update(&cs2, "map", &p2).unwrap();
+    assert_eq!(s2.accepted_points, 1);
+    let st2 = |ix: i32, iy: i32| g2.state_at((ix as f64 + 0.5) * 0.0625, (iy as f64 + 0.5) * 0.0625, 0.03125);
+    assert_eq!(st2(10, 0), OCCUPANCY_FREE, "(10,0,0) must be carved free");
+    assert_eq!(st2(11, 1), OCCUPANCY_FREE, "(11,1,0) must be carved free");
+    assert_eq!(st2(11, 0), OCCUPANCY_UNKNOWN, "(11,0,0) must stay unknown at exact corner");
 }

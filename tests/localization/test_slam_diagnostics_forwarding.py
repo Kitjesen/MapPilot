@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 
 from localization.adapters.status import CppSlamStatusAdapterModule
-from runtime.contracts.messages import validate_message
 
 
 def _payload() -> dict:
@@ -79,7 +78,6 @@ def test_cpp_slam_adapter_forwards_ltlio_degeneracy_metrics() -> None:
 
     status = statuses[-1]
     assert status["degeneracy"] == "SEVERE"
-    assert validate_message("localization_status", status) == []
     assert status["degeneracy_detected"] is True
     assert status["degenerate_dof_count"] == 2
     assert status["condition_number"] == 42000.0

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # P0-05: emergency stop reflex.
 #
-# Verifies the Gateway stop command is accepted and that the robot-reported
-# navigation speed settles to zero after the stop. This script uses current
-# Gateway contracts only: POST /api/v1/stop and GET /api/v1/state.
+# Verifies the Gateway stop command is accepted, stop_confirmation reaches
+# CONFIRMED, and observed robot motion settles to QUIET. Uses current
+# Gateway contracts only: POST /api/v1/stop and GET /api/v1/navigation/status.
 
 set -e
 
@@ -12,13 +12,18 @@ mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_p0_estop.log"
 exec > >(tee -a "$LOG") 2>&1
 
+AUTH_ARGS=()
+if [[ -n "${LINGTU_API_KEY:-}" ]]; then
+  AUTH_ARGS=(-H "X-API-Key: ${LINGTU_API_KEY}")
+fi
+
 echo "=== P0-05 E-stop reflex - $(date) ==="
 
 STOP_ON_EXIT=0
 STOP_SENT=0
 
 stop_robot() {
-  curl -sf -X POST http://localhost:5050/api/v1/stop \
+  curl -sf "${AUTH_ARGS[@]}" -X POST http://localhost:5050/api/v1/stop \
     -H 'Content-Type: application/json' \
     -d '{"request_id":"p0-estop-cleanup","client_id":"p0_estop"}' \
     >/dev/null 2>&1 || true
@@ -34,42 +39,43 @@ cleanup_stop() {
 
 trap cleanup_stop EXIT
 
-read_speed() {
-  curl -sf http://localhost:5050/api/v1/state 2>/dev/null | python3 -c '
+read_motion_axes() {
+  curl -sf "${AUTH_ARGS[@]}" http://localhost:5050/api/v1/navigation/status 2>/dev/null | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-motion = d.get("navigation", {}).get("motion", {})
-value = motion.get("current_speed_mps")
-if value is None:
-    raise SystemExit(2)
-print(value)
+motion = d.get("motion") or {}
+obs = str(motion.get("observation") or "UNKNOWN").strip().upper()
+conf = str(motion.get("stop_confirmation") or "UNKNOWN").strip().upper()
+perm = str(motion.get("permission") or "UNKNOWN").strip().upper()
+print(f"{obs}|{conf}|{perm}")
 '
 }
 
 echo "[1/4] Baseline health"
-curl -sf http://localhost:5050/api/v1/health > /dev/null || {
+curl -sf "${AUTH_ARGS[@]}" http://localhost:5050/api/v1/health > /dev/null || {
   echo "FAIL: Gateway down"
   exit 2
 }
 
-echo "[2/4] Please manually drive the robot so reported speed is non-zero."
+echo "[2/4] Please manually drive the robot so reported motion observation is MOVING."
 echo "      Press [Enter] when ready to issue Gateway stop."
 read -r
 STOP_ON_EXIT=1
-PRE_STOP_SPEED="$(read_speed 2>/dev/null || echo "")"
-if [[ -z "$PRE_STOP_SPEED" ]]; then
-  echo "FAIL: cannot read pre-stop navigation.motion.current_speed_mps"
+PRE_AXES="$(read_motion_axes 2>/dev/null || echo "")"
+if [[ -z "$PRE_AXES" ]]; then
+  echo "FAIL: cannot read pre-stop /api/v1/navigation/status motion axes"
   exit 3
 fi
-if [[ "$(python3 -c "print(abs(float('$PRE_STOP_SPEED')) >= 0.03)")" != "True" ]]; then
-  echo "FAIL: pre-stop speed is not non-zero enough for an estop test (speed=$PRE_STOP_SPEED)"
+IFS='|' read -r PRE_OBS PRE_CONF PRE_PERM <<< "$PRE_AXES"
+if [[ "$PRE_OBS" != "MOVING" ]]; then
+  echo "FAIL: pre-stop motion observation must be MOVING (got axes=$PRE_AXES)"
   exit 4
 fi
-echo "  pre-stop speed: $PRE_STOP_SPEED m/s"
+echo "  pre-stop motion: $PRE_AXES"
 
 echo "[3/4] Sending stop command and measuring RPC latency ..."
 T0=$(date +%s%3N)
-curl -sf -X POST http://localhost:5050/api/v1/stop \
+curl -sf "${AUTH_ARGS[@]}" -X POST http://localhost:5050/api/v1/stop \
   -H 'Content-Type: application/json' \
   -d '{"request_id":"p0-estop","client_id":"p0_estop"}' \
   | python3 -m json.tool
@@ -79,27 +85,28 @@ T1=$(date +%s%3N)
 RTT=$((T1 - T0))
 echo "  stop RPC round-trip: ${RTT} ms"
 
-echo "[4/4] Waiting for navigation speed -> zero (deadline 2s) ..."
-ZERO_TICKS=0
-DEADLINE=$((SECONDS + 2))
-LAST_SPEED="?"
+echo "[4/4] Waiting for motion QUIET + stop_confirmation CONFIRMED (deadline 2.5s) ..."
+QUIET_TICKS=0
+DEADLINE=$((SECONDS + 3))
+LAST_AXES="?"
 while [[ $SECONDS -lt $DEADLINE ]]; do
-  SPEED="$(read_speed 2>/dev/null || echo "1.0")"
-  LAST_SPEED="$SPEED"
-  if [[ "$(python3 -c "print(abs(float('$SPEED')) < 0.01)")" == "True" ]]; then
-    ZERO_TICKS=$((ZERO_TICKS + 1))
-    [[ "$ZERO_TICKS" -ge 3 ]] && break
+  AXES="$(read_motion_axes 2>/dev/null || echo "UNKNOWN|UNKNOWN|UNKNOWN")"
+  LAST_AXES="$AXES"
+  IFS='|' read -r OBS CONF PERM <<< "$AXES"
+  if [[ "$OBS" == "QUIET" && "$CONF" == "CONFIRMED" ]]; then
+    QUIET_TICKS=$((QUIET_TICKS + 1))
+    [[ "$QUIET_TICKS" -ge 3 ]] && break
   else
-    ZERO_TICKS=0
+    QUIET_TICKS=0
   fi
   sleep 0.1
 done
 
-if [[ "$ZERO_TICKS" -lt 3 ]]; then
-  echo "FAIL: reported navigation speed did not reach zero within 2s (speed=$LAST_SPEED)"
+if [[ "$QUIET_TICKS" -lt 3 ]]; then
+  echo "FAIL: motion did not settle to QUIET+CONFIRMED within deadline (axes=$LAST_AXES)"
   exit 5
 fi
 
 echo ""
-echo "=== PASS - stop accepted (rpc=${RTT}ms), speed ${PRE_STOP_SPEED} -> zero ==="
+echo "=== PASS - stop accepted (rpc=${RTT}ms), motion $PRE_AXES -> $LAST_AXES ==="
 echo "Log: $LOG"

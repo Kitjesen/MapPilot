@@ -71,23 +71,24 @@ def test_architecture_layer_manifest_rejects_equal_paths_with_trailing_slash_dri
     tmp_path: Path,
 ) -> None:
     manifest = copy.deepcopy(load_architecture_layers())
-    manifest["layers"][3]["owns"].append("src/nav/cpp")
+    manifest["layers"][3]["owns"].append("src/kernels")
 
     violations, _manifest = validate_architecture_layer_manifest(_write_manifest(tmp_path, manifest))
 
-    assert any("owns duplicate path" in item and "src/nav/cpp" in item for item in violations)
+    assert any("owns duplicate path" in item and "src/kernels" in item for item in violations)
 
 
 def test_architecture_layer_manifest_uses_most_specific_path_owner() -> None:
     assert architecture_layer_for_path("src/nav/commands/module.py")["id"] == "L4_capability_modules"
     assert architecture_layer_for_path("src/nav/services/goals.py")["id"] == "L4_capability_modules"
     assert architecture_layer_for_path("src/nav/skills/skills_module.py")["id"] == "L4_capability_modules"
-    assert architecture_layer_for_path("src/nav/cpp/planning/local/scan/backend.cpp")["id"] == "L5_algorithm_kernels"
-    assert architecture_layer_for_path("src/explore/cpp/tare_policy.cpp")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/nav/nav_core/src/mppi_3d/mod.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/explore/explore_core/src/tare_policy.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/drivers/motion_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/runtime/adapters/dds/reader.py")["id"] == "L3_adapter_layer"
-    assert architecture_layer_for_path("src/nav/cpp/CMakeLists.txt")["id"] == ("L5_algorithm_kernels")
-    assert architecture_layer_for_path("src/nav/adapters/dds/nav/path_bridge.py")["id"] == ("L3_adapter_layer")
+    assert architecture_layer_for_path("src/kernels/nav/mls_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/nav/adapters/dds/nav/path_bridge.py")["id"] == "L3_adapter_layer"
 
 
 def test_product_composition_does_not_import_runtime_bootstrap_surfaces() -> None:

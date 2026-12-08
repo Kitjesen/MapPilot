@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Zero-dependency L-BFGS optimizer with More-Thuente (upstream SCAN default)
 //! and Lewis-Overton weak-Wolfe line search.
 //!
@@ -482,11 +481,12 @@ where
             *stp = stpmax;
         }
 
-        if (brackt != 0
-            && ((*stp <= stmin || stmax <= *stp)
+        if brackt != 0
+            && (*stp <= stmin
+                || stmax <= *stp
                 || param.max_linesearch <= count + 1
-                || uinfo != 0))
-            || (brackt != 0 && (stmax - stmin <= param.xtol * stmax))
+                || uinfo != 0
+                || stmax - stmin <= param.xtol * stmax)
         {
             *stp = stx;
         }

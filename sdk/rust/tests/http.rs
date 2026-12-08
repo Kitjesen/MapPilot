@@ -618,3 +618,36 @@ fn map_wait_observes_owned_operation_without_resubmitting() {
         assert!(requests[1].starts_with("GET /api/v1/maps/operations/job-1 HTTP/1.1"));
     }
 }
+
+#[test]
+fn mode_control_routes_use_online_mode_endpoints() {
+    let (client, server) = serve("200 OK", br#"{"mode":"teleop"}"#, None);
+    assert_eq!(client.system().mode_status().unwrap()["mode"], "teleop");
+    assert!(server
+        .join()
+        .unwrap()
+        .starts_with("GET /api/v1/mode HTTP/1.1"));
+
+    let (client, server) = serve("200 OK", br#"{"ok":true,"mode":"nav"}"#, None);
+    client
+        .system()
+        .switch_mode("nav", json!({"map_name":"hall","request_id":"m-1"}))
+        .unwrap();
+    let req = server.join().unwrap();
+    assert!(req.starts_with("POST /api/v1/mode/switch HTTP/1.1"));
+    let body: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body, json!({"mode":"nav","map_name":"hall","request_id":"m-1"}));
+
+    let (client, server) = serve("200 OK", br#"{"ok":true,"mode":"teleop"}"#, None);
+    client.system().set_mode("teleop").unwrap();
+    let req = server.join().unwrap();
+    assert!(req.starts_with("POST /api/v1/mode/switch HTTP/1.1"));
+
+    let (client, server) = serve("200 OK", br#"{"ok":true}"#, None);
+    client
+        .system()
+        .stop_mode(json!({"reason":"operator_stop","request_id":"s-1"}))
+        .unwrap();
+    let req = server.join().unwrap();
+    assert!(req.starts_with("POST /api/v1/mode/stop HTTP/1.1"));
+}

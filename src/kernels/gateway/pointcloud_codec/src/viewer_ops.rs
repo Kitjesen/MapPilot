@@ -8,7 +8,32 @@
 //! - `_semantic_colors` deterministic HSV-like fallback LUT + palette overrides
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
+
+#[derive(Default)]
+struct FastI32Hasher(u64);
+
+impl Hasher for FastI32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0.rotate_left(5) ^ (v as u32 as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastI32Map<V> = HashMap<i32, V, BuildHasherDefault<FastI32Hasher>>;
 
 /// Output statistics for `downsample_min_observed_z_f32` (24 bytes, zero padding).
 #[repr(C)]
@@ -307,9 +332,19 @@ fn fallback_color_lut() -> &'static [[u8; 3]; 360] {
 }
 
 #[inline]
+fn fallback_idx(label: i32) -> usize {
+    if (label as u32) < 360 {
+        label as usize
+    } else if label >= 0 {
+        ((label as u32) % 360) as usize
+    } else {
+        (label as i64).rem_euclid(360) as usize
+    }
+}
+
+#[inline]
 pub fn fallback_label_color(label: i32) -> [u8; 3] {
-    let idx = (label as i64).rem_euclid(360) as usize;
-    fallback_color_lut()[idx]
+    fallback_color_lut()[fallback_idx(label)]
 }
 
 /// Maps `labels` to contiguous `(N, 3)` RGB bytes using `palette_labels` / `palette_rgb`
@@ -335,29 +370,30 @@ pub fn map_semantic_colors_i32(
 
     if palette_labels.is_empty() {
         for (&lbl, rgb_out) in labels.iter().zip(dst.chunks_exact_mut(3)) {
-            let c = fb[(lbl as i64).rem_euclid(360) as usize];
+            let c = fb[fallback_idx(lbl)];
             rgb_out.copy_from_slice(&c);
         }
         return Ok(());
     }
 
-    // Fast path: all palette override keys fit in a small direct-indexed L1 table.
-    let mut max_pal = 0i32;
-    let mut all_small_nonneg = true;
-    for &k in palette_labels {
-        if k < 0 || k > 4095 {
-            all_small_nonneg = false;
-            break;
+    // Fast path: all palette override keys span a small contiguous range (including e.g. -1).
+    let mut min_pal = palette_labels[0];
+    let mut max_pal = palette_labels[0];
+    for &k in &palette_labels[1..] {
+        if k < min_pal {
+            min_pal = k;
         }
         if k > max_pal {
             max_pal = k;
         }
     }
+    let span = (max_pal as i64) - (min_pal as i64);
 
-    if all_small_nonneg {
-        let mut overrides = vec![[0u8; 4]; (max_pal as usize) + 1];
+    if span <= 4095 {
+        let table_len = (span as usize) + 1;
+        let mut overrides = vec![[0u8; 4]; table_len];
         for (&k, rgb) in palette_labels.iter().zip(palette_rgb.chunks_exact(3)) {
-            let slot = &mut overrides[k as usize];
+            let slot = &mut overrides[((k as i64) - (min_pal as i64)) as usize];
             if slot[3] == 0 {
                 slot[0] = rgb[0];
                 slot[1] = rgb[1];
@@ -365,10 +401,9 @@ pub fn map_semantic_colors_i32(
                 slot[3] = 1;
             }
         }
-        let table_len = overrides.len();
         for (&lbl, rgb_out) in labels.iter().zip(dst.chunks_exact_mut(3)) {
-            if lbl >= 0 && (lbl as usize) < table_len {
-                let entry = overrides[lbl as usize];
+            if lbl >= min_pal && lbl <= max_pal {
+                let entry = overrides[((lbl as i64) - (min_pal as i64)) as usize];
                 if entry[3] != 0 {
                     rgb_out[0] = entry[0];
                     rgb_out[1] = entry[1];
@@ -376,11 +411,12 @@ pub fn map_semantic_colors_i32(
                     continue;
                 }
             }
-            let c = fb[(lbl as i64).rem_euclid(360) as usize];
+            let c = fb[fallback_idx(lbl)];
             rgb_out.copy_from_slice(&c);
         }
     } else {
-        let mut map: HashMap<i32, [u8; 3]> = HashMap::with_capacity(palette_labels.len());
+        let mut map: FastI32Map<[u8; 3]> =
+            FastI32Map::with_capacity_and_hasher(palette_labels.len(), Default::default());
         for (&k, rgb) in palette_labels.iter().zip(palette_rgb.chunks_exact(3)) {
             map.entry(k).or_insert([rgb[0], rgb[1], rgb[2]]);
         }
@@ -388,7 +424,7 @@ pub fn map_semantic_colors_i32(
             if let Some(c) = map.get(&lbl) {
                 rgb_out.copy_from_slice(c);
             } else {
-                let c = fb[(lbl as i64).rem_euclid(360) as usize];
+                let c = fb[fallback_idx(lbl)];
                 rgb_out.copy_from_slice(&c);
             }
         }

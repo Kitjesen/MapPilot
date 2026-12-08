@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
 use crate::common::{fast_map_with_capacity, CloudSlice, FastHashMap, MapError, MapResult};
 
 const LOG_ODDS_SCALE: f64 = 256.0;
@@ -332,6 +335,339 @@ fn checked_cell_count(config: &LtMapRollingOccConfig) -> MapResult<usize> {
     Ok(count as usize)
 }
 
+#[derive(Clone, Copy)]
+struct RayJob {
+    hit_x: f64,
+    hit_y: f64,
+    hit_z: f64,
+    endpoint: CellCoord,
+}
+
+struct OccRayBatch {
+    jobs: Vec<RayJob>,
+    ep_bits: Vec<u64>,
+    ep_summary: Vec<u64>,
+    chunk_size: usize,
+    n_words: usize,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+    ring_x: i32,
+    ring_y: i32,
+    ring_z: i32,
+    map_min_x: i64,
+    map_min_y: i64,
+    map_min_z: i64,
+    res: f64,
+    max_steps: usize,
+    sensor_x: f64,
+    sensor_y: f64,
+    sensor_z: f64,
+    sc: CellCoord,
+    sensor_p: usize,
+}
+
+struct OccRayWorkerOut {
+    free_bits: Vec<u64>,
+    dirty_words: Vec<u32>,
+    ep_hits: Vec<u32>,
+}
+
+#[inline(always)]
+fn flush_ray_word_worker(
+    wi: usize,
+    bits: u64,
+    ep_summary: &[u64],
+    ep_bits: &[u64],
+    fb: &mut [u64],
+    dirty: &mut Vec<u32>,
+    eh: &mut Vec<u32>,
+) {
+    if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) == 0 {
+        let prev = fb[wi];
+        if (prev & bits) != bits {
+            if prev == 0 {
+                dirty.push(wi as u32);
+            }
+            fb[wi] = prev | bits;
+        }
+        return;
+    }
+    let ep_w = ep_bits[wi];
+    let free_m = bits & !ep_w;
+    if free_m != 0 {
+        let prev = fb[wi];
+        if (prev & free_m) != free_m {
+            if prev == 0 {
+                dirty.push(wi as u32);
+            }
+            fb[wi] = prev | free_m;
+        }
+    }
+    let mut ep_m = bits & ep_w;
+    if ep_m != 0 {
+        let base = (wi << 6) as u32;
+        while ep_m != 0 {
+            eh.push(base + ep_m.trailing_zeros());
+            ep_m &= ep_m - 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn flush_ray_word_main(
+    wi: usize,
+    bits: u64,
+    ep_summary: &[u64],
+    ep_bits: &[u64],
+    fb: &mut [u64],
+    ray_total: &mut [u32],
+) {
+    if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) == 0 {
+        let prev = fb[wi];
+        if (prev & bits) != bits {
+            fb[wi] = prev | bits;
+        }
+        return;
+    }
+    let ep_w = ep_bits[wi];
+    let free_m = bits & !ep_w;
+    if free_m != 0 {
+        let prev = fb[wi];
+        if (prev & free_m) != free_m {
+            fb[wi] = prev | free_m;
+        }
+    }
+    let mut ep_m = bits & ep_w;
+    if ep_m != 0 {
+        let base = wi << 6;
+        while ep_m != 0 {
+            ray_total[base + ep_m.trailing_zeros() as usize] += 1;
+            ep_m &= ep_m - 1;
+        }
+    }
+}
+
+struct OccRayPoolState {
+    gen: u64,
+    shutdown: bool,
+    active_workers: usize,
+    remaining: usize,
+    batch: Option<Arc<OccRayBatch>>,
+}
+
+struct OccRayPoolShared {
+    state: Mutex<OccRayPoolState>,
+    cv_work: Condvar,
+    cv_done: Condvar,
+    outputs: Vec<Mutex<OccRayWorkerOut>>,
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) persistent worker pool for large-frame rolling
+/// occupancy ray tracing (`Drop`-joined, zero per-frame OS thread spawns or copies).
+struct OccRayPool {
+    num_workers: usize,
+    shared: Arc<OccRayPoolShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl OccRayPool {
+    fn new(num_workers: usize) -> Self {
+        let mut outputs = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            outputs.push(Mutex::new(OccRayWorkerOut {
+                free_bits: Vec::new(),
+                dirty_words: Vec::with_capacity(2048),
+                ep_hits: Vec::new(),
+            }));
+        }
+        let shared = Arc::new(OccRayPoolShared {
+            state: Mutex::new(OccRayPoolState {
+                gen: 0,
+                shutdown: false,
+                active_workers: 0,
+                remaining: 0,
+                batch: None,
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+            outputs,
+        });
+        let mut handles = Vec::with_capacity(num_workers);
+        for id in 0..num_workers {
+            let s = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut seen_gen = 0u64;
+                loop {
+                    let batch = {
+                        let mut st = s.state.lock().unwrap();
+                        while st.gen == seen_gen && !st.shutdown {
+                            st = s.cv_work.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        seen_gen = st.gen;
+                        if id < st.active_workers {
+                            st.batch.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(b) = batch {
+                        let start = (id + 1) * b.chunk_size;
+                        let end = (start + b.chunk_size).min(b.jobs.len());
+                        {
+                            let mut out = s.outputs[id].lock().unwrap();
+                            if out.free_bits.len() < b.n_words {
+                                out.free_bits.resize(b.n_words, 0);
+                            }
+                            out.ep_hits.clear();
+                            if start < end {
+                                let ep_bits = b.ep_bits.as_slice();
+                                let ep_summary = b.ep_summary.as_slice();
+                                let out_ref = &mut *out;
+                                let fb = &mut out_ref.free_bits[..b.n_words];
+                                let dirty = &mut out_ref.dirty_words;
+                                let eh = &mut out_ref.ep_hits;
+                                for job in &b.jobs[start..end] {
+                                    let mut cur_wi = usize::MAX;
+                                    let mut cur_bits = 0u64;
+                                    RollingOccupancyGrid::trace_ray_free(
+                                        b.size_x, b.size_y, b.size_z, b.ring_x, b.ring_y, b.ring_z,
+                                        b.map_min_x, b.map_min_y, b.map_min_z, b.res, b.max_steps,
+                                        b.sensor_x, b.sensor_y, b.sensor_z, b.sc, b.sensor_p,
+                                        job.hit_x, job.hit_y, job.hit_z, job.endpoint,
+                                        |physical| {
+                                            let wi = physical >> 6;
+                                            let bit = 1u64 << (physical & 63);
+                                            if wi != cur_wi {
+                                                if cur_wi != usize::MAX {
+                                                    flush_ray_word_worker(
+                                                        cur_wi, cur_bits, ep_summary, ep_bits, fb,
+                                                        dirty, eh,
+                                                    );
+                                                }
+                                                cur_wi = wi;
+                                                cur_bits = bit;
+                                            } else {
+                                                cur_bits |= bit;
+                                            }
+                                        },
+                                    );
+                                    if cur_wi != usize::MAX {
+                                        flush_ray_word_worker(
+                                            cur_wi, cur_bits, ep_summary, ep_bits, fb, dirty, eh,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        drop(b);
+                        let mut st = s.state.lock().unwrap();
+                        st.remaining -= 1;
+                        if st.remaining == 0 {
+                            st.batch = None;
+                            s.cv_done.notify_one();
+                        }
+                    }
+                }
+            }));
+        }
+        Self {
+            num_workers,
+            shared,
+            handles,
+        }
+    }
+
+    fn run(
+        &self,
+        batch: OccRayBatch,
+        active_workers: usize,
+        main_free: &mut [u64],
+        ray_total: &mut [u32],
+    ) -> (Vec<RayJob>, Vec<u64>, Vec<u64>) {
+        let active = active_workers.min(self.num_workers);
+        let arc = Arc::new(batch);
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.batch = Some(Arc::clone(&arc));
+            st.active_workers = active;
+            st.remaining = active;
+            st.gen = st.gen.wrapping_add(1);
+            self.shared.cv_work.notify_all();
+        }
+        let end0 = arc.chunk_size.min(arc.jobs.len());
+        let ep_bits = arc.ep_bits.as_slice();
+        let ep_summary = arc.ep_summary.as_slice();
+        for job in &arc.jobs[..end0] {
+            let mut cur_wi = usize::MAX;
+            let mut cur_bits = 0u64;
+            RollingOccupancyGrid::trace_ray_free(
+                arc.size_x, arc.size_y, arc.size_z, arc.ring_x, arc.ring_y, arc.ring_z,
+                arc.map_min_x, arc.map_min_y, arc.map_min_z, arc.res, arc.max_steps,
+                arc.sensor_x, arc.sensor_y, arc.sensor_z, arc.sc, arc.sensor_p,
+                job.hit_x, job.hit_y, job.hit_z, job.endpoint,
+                |physical| {
+                    let wi = physical >> 6;
+                    let bit = 1u64 << (physical & 63);
+                    if wi != cur_wi {
+                        if cur_wi != usize::MAX {
+                            flush_ray_word_main(
+                                cur_wi, cur_bits, ep_summary, ep_bits, main_free, ray_total,
+                            );
+                        }
+                        cur_wi = wi;
+                        cur_bits = bit;
+                    } else {
+                        cur_bits |= bit;
+                    }
+                },
+            );
+            if cur_wi != usize::MAX {
+                flush_ray_word_main(cur_wi, cur_bits, ep_summary, ep_bits, main_free, ray_total);
+            }
+        }
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            while st.remaining > 0 {
+                st = self.shared.cv_done.wait(st).unwrap();
+            }
+        }
+        for id in 0..active {
+            let mut out = self.shared.outputs[id].lock().unwrap();
+            let out_ref = &mut *out;
+            for &wi_u32 in &out_ref.dirty_words {
+                let wi = wi_u32 as usize;
+                main_free[wi] |= out_ref.free_bits[wi];
+                out_ref.free_bits[wi] = 0;
+            }
+            out_ref.dirty_words.clear();
+            for &p in &out_ref.ep_hits {
+                ray_total[p as usize] += 1;
+            }
+        }
+        let owned = Arc::try_unwrap(arc)
+            .ok()
+            .expect("all rolling occupancy ray workers drop batch Arc before completion");
+        (owned.jobs, owned.ep_bits, owned.ep_summary)
+    }
+}
+
+impl Drop for OccRayPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.shutdown = true;
+            self.shared.cv_work.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct RollingOccupancyGrid {
     config: LtMapRollingOccConfig,
     occupied_log_odds_threshold: f64,
@@ -341,10 +677,20 @@ pub struct RollingOccupancyGrid {
     ray_total_counts: Vec<u32>,
     ray_hit_counts: Vec<u32>,
     touched_indices: Vec<usize>,
-    ray_endpoint_bits: Vec<u64>,
+    /// Split endpoint and free bitsets so Pass 2 workers read immutable `ray_ep_bits`
+    /// and write private free bitsets with zero atomics or false sharing.
+    ray_ep_bits: Vec<u64>,
+    /// L1-hot 1-bit-per-word summary (`ray_ep_bits[wi] != 0`) skipping `ray_ep_bits` reads on ~97% of words.
+    ray_ep_summary: Vec<u64>,
+    ray_free_bits: Vec<u64>,
+    ray_pool: Option<OccRayPool>,
+    ray_jobs: Vec<RayJob>,
     observed_bits: Vec<u64>,
     measured_occupied_bits: Vec<u64>,
     known_free_bits: Vec<u64>,
+    /// Bit = 1 iff the cell is already at saturated `min_log_odds` free with no hit bounds,
+    /// letting Pass 3b skip stable-free words 64 voxels at a time without touching `cells`.
+    stable_free_bits: Vec<u64>,
     occupied_bits: Vec<u64>,
     inflation_counts: Vec<u16>,
     inflated_bits: Vec<u64>,
@@ -501,10 +847,15 @@ impl RollingOccupancyGrid {
             ray_total_counts: vec![0u32; count],
             ray_hit_counts: vec![0u32; count],
             touched_indices: Vec::new(),
-            ray_endpoint_bits: vec![0u64; words],
+            ray_ep_bits: vec![0u64; words],
+            ray_ep_summary: vec![0u64; words.div_ceil(BITS_PER_WORD)],
+            ray_free_bits: vec![0u64; words],
+            ray_pool: None,
+            ray_jobs: Vec::new(),
             observed_bits: vec![0u64; words],
             measured_occupied_bits: vec![0u64; words],
             known_free_bits: vec![0u64; words],
+            stable_free_bits: vec![0u64; words],
             occupied_bits: vec![0u64; words],
             inflation_counts: vec![0u16; count],
             inflated_bits: vec![0u64; words],
@@ -569,10 +920,14 @@ impl RollingOccupancyGrid {
         self.ray_total_counts.fill(0);
         self.ray_hit_counts.fill(0);
         self.touched_indices.clear();
-        self.ray_endpoint_bits.fill(0);
+        self.ray_ep_bits.fill(0);
+        self.ray_ep_summary.fill(0);
+        self.ray_free_bits.fill(0);
+        self.ray_jobs.clear();
         self.observed_bits.fill(0);
         self.measured_occupied_bits.fill(0);
         self.known_free_bits.fill(0);
+        self.stable_free_bits.fill(0);
         self.occupied_bits.fill(0);
         self.inflation_counts.fill(0);
         self.inflated_bits.fill(0);
@@ -657,20 +1012,31 @@ impl RollingOccupancyGrid {
             + (px as usize)
     }
 
-    #[inline]
+    #[inline(always)]
     fn physical_to_logical(&self, physical: usize) -> CellCoord {
         let sx = self.config.size_x as usize;
         let sy = self.config.size_y as usize;
         let plane = sx * sy;
         let pz = (physical / plane) as i32;
-        let rem = physical % plane;
+        let rem = physical - (pz as usize) * plane;
         let py = (rem / sx) as i32;
-        let px = (rem % sx) as i32;
-        CellCoord {
-            x: (px - self.ring_x).rem_euclid(self.config.size_x),
-            y: (py - self.ring_y).rem_euclid(self.config.size_y),
-            z: (pz - self.ring_z).rem_euclid(self.config.size_z),
-        }
+        let px = (rem - (py as usize) * sx) as i32;
+        let lx = if px >= self.ring_x {
+            px - self.ring_x
+        } else {
+            px + self.config.size_x - self.ring_x
+        };
+        let ly = if py >= self.ring_y {
+            py - self.ring_y
+        } else {
+            py + self.config.size_y - self.ring_y
+        };
+        let lz = if pz >= self.ring_z {
+            pz - self.ring_z
+        } else {
+            pz + self.config.size_z - self.ring_z
+        };
+        CellCoord { x: lx, y: ly, z: lz }
     }
 
     #[inline]
@@ -822,6 +1188,15 @@ impl RollingOccupancyGrid {
             self.hit_bounds.remove(&physical);
             self.cells[physical].has_hit_bounds = false;
         }
+        let has_hit_bounds = self.cells[physical].has_hit_bounds;
+        let is_stable_free = cell.observed
+            && !cell.unresolved_hit
+            && cell.ray_free
+            && !has_hit_bounds
+            && cell.log_odds == self.config.min_log_odds
+            && known_free
+            && !is_occupied;
+        set_bit(&mut self.stable_free_bits, physical, is_stable_free);
         if was_occupied != is_occupied {
             let logical = self.physical_to_logical(physical);
             self.update_inflation(logical, if is_occupied { 1 } else { -1 })?;
@@ -950,6 +1325,7 @@ impl RollingOccupancyGrid {
             self.observed_bits.fill(0);
             self.measured_occupied_bits.fill(0);
             self.known_free_bits.fill(0);
+            self.stable_free_bits.fill(0);
             self.occupied_bits.fill(0);
             self.inflation_counts.fill(0);
             self.inflated_bits.fill(0);
@@ -1059,6 +1435,7 @@ impl RollingOccupancyGrid {
                 set_bit(&mut self.observed_bits, index, false);
                 set_bit(&mut self.measured_occupied_bits, index, false);
                 set_bit(&mut self.known_free_bits, index, false);
+                set_bit(&mut self.stable_free_bits, index, false);
                 set_bit(&mut self.occupied_bits, index, false);
                 self.inflation_counts[index] = 0;
                 set_bit(&mut self.inflated_bits, index, false);
@@ -1223,12 +1600,16 @@ impl RollingOccupancyGrid {
         ring_x: i32,
         ring_y: i32,
         ring_z: i32,
+        map_min_x: i64,
+        map_min_y: i64,
+        map_min_z: i64,
         res: f64,
         max_steps: usize,
         origin_x_m: f64,
         origin_y_m: f64,
         origin_z_m: f64,
         sensor: CellCoord,
+        sensor_p: usize,
         end_x_m: f64,
         end_y_m: f64,
         end_z_m: f64,
@@ -1238,127 +1619,212 @@ impl RollingOccupancyGrid {
         if endpoint == sensor {
             return;
         }
-        let mut current = endpoint;
         let size_x_u = size_x as usize;
         let size_y_u = size_y as usize;
-        let mut px = current.x + ring_x;
+        let plane = size_x_u * size_y_u;
+        let mut px = endpoint.x + ring_x;
         if px >= size_x {
             px -= size_x;
         }
-        let mut py = current.y + ring_y;
+        let mut py = endpoint.y + ring_y;
         if py >= size_y {
             py -= size_y;
         }
-        let mut pz = current.z + ring_z;
+        let mut pz = endpoint.z + ring_z;
         if pz >= size_z {
             pz -= size_z;
         }
 
+        // Anchor fractional start offsets to the exact global cell selected by `world_to_cell_fast`
+        // so `/ res` and `* (1/res)` never disagree on the starting cell boundary.
         let start_x = end_x_m / res;
         let start_y = end_y_m / res;
         let start_z = end_z_m / res;
         let dx = (origin_x_m - end_x_m) / res;
         let dy = (origin_y_m - end_y_m) / res;
         let dz = (origin_z_m - end_z_m) / res;
+        let cell_x = (map_min_x + endpoint.x as i64) as f64;
+        let cell_y = (map_min_y + endpoint.y as i64) as f64;
+        let cell_z = (map_min_z + endpoint.z as i64) as f64;
 
-        let sign = |v: f64| -> i32 {
-            if v == 0.0 {
-                0
-            } else if v < 0.0 {
-                -1
-            } else {
-                1
-            }
-        };
-        let integer_boundary = |val: f64, delta: f64| -> f64 {
-            if delta > 0.0 {
-                (val.floor() + 1.0 - val) / delta
-            } else if delta < 0.0 {
-                (val - val.floor()) / -delta
-            } else {
-                f64::INFINITY
-            }
-        };
-        let step_x = sign(dx);
-        let step_y = sign(dy);
-        let step_z = sign(dz);
-        let mut t_max_x = integer_boundary(start_x, dx);
-        let mut t_max_y = integer_boundary(start_y, dy);
-        let mut t_max_z = integer_boundary(start_z, dz);
-        let t_delta_x = if dx == 0.0 {
-            f64::INFINITY
+        let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+        let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+        let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
+
+        let mut rem_x = (sensor.x - endpoint.x).abs();
+        let mut rem_y = (sensor.y - endpoint.y).abs();
+        let mut rem_z = (sensor.z - endpoint.z).abs();
+
+        let (t_delta_x, mut t_max_x) = if rem_x > 0 && step_x > 0 {
+            let inv = 1.0 / dx;
+            (inv, (cell_x + 1.0 - start_x).clamp(0.0, 1.0) * inv)
+        } else if rem_x > 0 && step_x < 0 {
+            let inv = -1.0 / dx;
+            (inv, (start_x - cell_x).clamp(0.0, 1.0) * inv)
         } else {
-            (1.0 / dx).abs()
+            (f64::INFINITY, f64::INFINITY)
         };
-        let t_delta_y = if dy == 0.0 {
-            f64::INFINITY
+        let (t_delta_y, mut t_max_y) = if rem_y > 0 && step_y > 0 {
+            let inv = 1.0 / dy;
+            (inv, (cell_y + 1.0 - start_y).clamp(0.0, 1.0) * inv)
+        } else if rem_y > 0 && step_y < 0 {
+            let inv = -1.0 / dy;
+            (inv, (start_y - cell_y).clamp(0.0, 1.0) * inv)
         } else {
-            (1.0 / dy).abs()
+            (f64::INFINITY, f64::INFINITY)
         };
-        let t_delta_z = if dz == 0.0 {
-            f64::INFINITY
+        let (t_delta_z, mut t_max_z) = if rem_z > 0 && step_z > 0 {
+            let inv = 1.0 / dz;
+            (inv, (cell_z + 1.0 - start_z).clamp(0.0, 1.0) * inv)
+        } else if rem_z > 0 && step_z < 0 {
+            let inv = -1.0 / dz;
+            (inv, (start_z - cell_z).clamp(0.0, 1.0) * inv)
         } else {
-            (1.0 / dz).abs()
+            (f64::INFINITY, f64::INFINITY)
         };
 
-        for visited in 0..=max_steps {
-            if current == sensor {
+        // Fast path when the entire segment from endpoint to sensor stays inside physical [0, size)
+        // without crossing a ring boundary: exact f64 DDA with incremental `p` and zero wraps.
+        let no_wrap = (if step_x >= 0 { px + rem_x < size_x } else { px >= rem_x })
+            && (if step_y >= 0 { py + rem_y < size_y } else { py >= rem_y })
+            && (if step_z >= 0 { pz + rem_z < size_z } else { pz >= rem_z });
+
+        if no_wrap {
+            let mut p = ((pz as usize) * size_y_u + (py as usize)) * size_x_u + (px as usize);
+            let dp_x = step_x as isize;
+            let dp_y = (step_y as isize) * (size_x_u as isize);
+            let dp_z = (step_z as isize) * (plane as isize);
+            let limit = ((rem_x + rem_y + rem_z) as usize).min(max_steps);
+            if limit == 0 {
+                return;
+            }
+            // Peel step 0 (endpoint itself is skipped by callback).
+            {
+                let crossing = t_max_x.min(t_max_y).min(t_max_z);
+                let thresh = crossing + 4.0 * f64::EPSILON * crossing.max(1.0);
+                if t_max_x <= thresh {
+                    p = p.wrapping_add_signed(dp_x);
+                    rem_x -= 1;
+                    t_max_x = if rem_x == 0 { f64::INFINITY } else { t_max_x + t_delta_x };
+                }
+                if t_max_y <= thresh {
+                    p = p.wrapping_add_signed(dp_y);
+                    rem_y -= 1;
+                    t_max_y = if rem_y == 0 { f64::INFINITY } else { t_max_y + t_delta_y };
+                }
+                if t_max_z <= thresh {
+                    p = p.wrapping_add_signed(dp_z);
+                    rem_z -= 1;
+                    t_max_z = if rem_z == 0 { f64::INFINITY } else { t_max_z + t_delta_z };
+                }
+            }
+            for _ in 1..=limit {
+                if p == sensor_p {
+                    break;
+                }
+                callback(p);
+                let crossing = t_max_x.min(t_max_y).min(t_max_z);
+                let thresh = crossing + 4.0 * f64::EPSILON * crossing.max(1.0);
+                if t_max_x <= thresh {
+                    p = p.wrapping_add_signed(dp_x);
+                    rem_x -= 1;
+                    t_max_x = if rem_x == 0 { f64::INFINITY } else { t_max_x + t_delta_x };
+                }
+                if t_max_y <= thresh {
+                    p = p.wrapping_add_signed(dp_y);
+                    rem_y -= 1;
+                    t_max_y = if rem_y == 0 { f64::INFINITY } else { t_max_y + t_delta_y };
+                }
+                if t_max_z <= thresh {
+                    p = p.wrapping_add_signed(dp_z);
+                    rem_z -= 1;
+                    t_max_z = if rem_z == 0 { f64::INFINITY } else { t_max_z + t_delta_z };
+                }
+            }
+            return;
+        }
+
+        let mut p = ((pz as usize) * size_y_u + (py as usize)) * size_x_u + (px as usize);
+        let plane_minus_sx = plane - size_x_u;
+        let z_wrap = (size_z as usize - 1) * plane;
+        let limit = ((rem_x + rem_y + rem_z) as usize).min(max_steps);
+        for visited in 0..=limit {
+            if p == sensor_p {
                 break;
             }
             if visited > 0 {
-                let physical =
-                    ((pz as usize) * size_y_u + (py as usize)) * size_x_u + (px as usize);
-                callback(physical);
-            }
-            if current.x == sensor.x {
-                t_max_x = f64::INFINITY;
-            }
-            if current.y == sensor.y {
-                t_max_y = f64::INFINITY;
-            }
-            if current.z == sensor.z {
-                t_max_z = f64::INFINITY;
+                callback(p);
             }
             let crossing = t_max_x.min(t_max_y).min(t_max_z);
-            let tolerance = 4.0 * f64::EPSILON * crossing.abs().max(1.0);
-            if t_max_x - crossing <= tolerance {
-                current.x += step_x;
-                t_max_x += t_delta_x;
-                px += step_x;
-                if px == size_x {
-                    px = 0;
-                } else if px < 0 {
+            let thresh = crossing + 4.0 * f64::EPSILON * crossing.max(1.0);
+            if t_max_x <= thresh {
+                if step_x > 0 {
+                    if px + 1 == size_x {
+                        px = 0;
+                        p -= size_x_u - 1;
+                    } else {
+                        px += 1;
+                        p += 1;
+                    }
+                } else if px == 0 {
                     px = size_x - 1;
+                    p += size_x_u - 1;
+                } else {
+                    px -= 1;
+                    p -= 1;
                 }
+                rem_x -= 1;
+                t_max_x = if rem_x == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_x + t_delta_x
+                };
             }
-            if t_max_y - crossing <= tolerance {
-                current.y += step_y;
-                t_max_y += t_delta_y;
-                py += step_y;
-                if py == size_y {
-                    py = 0;
-                } else if py < 0 {
+            if t_max_y <= thresh {
+                if step_y > 0 {
+                    if py + 1 == size_y {
+                        py = 0;
+                        p -= plane_minus_sx;
+                    } else {
+                        py += 1;
+                        p += size_x_u;
+                    }
+                } else if py == 0 {
                     py = size_y - 1;
+                    p += plane_minus_sx;
+                } else {
+                    py -= 1;
+                    p -= size_x_u;
                 }
+                rem_y -= 1;
+                t_max_y = if rem_y == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_y + t_delta_y
+                };
             }
-            if t_max_z - crossing <= tolerance {
-                current.z += step_z;
-                t_max_z += t_delta_z;
-                pz += step_z;
-                if pz == size_z {
-                    pz = 0;
-                } else if pz < 0 {
+            if t_max_z <= thresh {
+                if step_z > 0 {
+                    if pz + 1 == size_z {
+                        pz = 0;
+                        p -= z_wrap;
+                    } else {
+                        pz += 1;
+                        p += plane;
+                    }
+                } else if pz == 0 {
                     pz = size_z - 1;
+                    p += z_wrap;
+                } else {
+                    pz -= 1;
+                    p -= plane;
                 }
-            }
-            if current.x < 0
-                || current.x >= size_x
-                || current.y < 0
-                || current.y >= size_y
-                || current.z < 0
-                || current.z >= size_z
-            {
-                break;
+                rem_z -= 1;
+                t_max_z = if rem_z == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_z + t_delta_z
+                };
             }
         }
     }
@@ -1367,9 +1833,12 @@ impl RollingOccupancyGrid {
         for &physical in &self.touched_indices {
             self.ray_total_counts[physical] = 0;
             self.ray_hit_counts[physical] = 0;
-            self.ray_endpoint_bits[physical / BITS_PER_WORD] = 0;
+            let ep_wi = physical / BITS_PER_WORD;
+            self.ray_ep_bits[ep_wi] = 0;
+            self.ray_ep_summary[ep_wi >> 6] = 0;
         }
         self.touched_indices.clear();
+        self.ray_jobs.clear();
     }
 
     pub fn update(
@@ -1512,7 +1981,12 @@ impl RollingOccupancyGrid {
         let ring_y = self.ring_y;
         let ring_z = self.ring_z;
         let max_steps = self.cells.len();
+        self.ray_jobs.clear();
+        if sensor_coord.is_some() {
+            self.ray_jobs.reserve(cloud.point_count);
+        }
 
+        // Pass 1: ingest endpoints, record hit bounds + ray_endpoint_bits, and queue ray jobs.
         for point in 0..cloud.point_count {
             let (mut hit_x, mut hit_y, mut hit_z) = match cloud.read_f64_checked(point) {
                 Ok(p) => p,
@@ -1528,18 +2002,20 @@ impl RollingOccupancyGrid {
             let dx = hit_x - sensor_x;
             let dy = hit_y - sensor_y;
             let dz = hit_z - sensor_z;
-            let mut length = (dx * dx + dy * dy + dz * dz).sqrt();
+            let len_sq = dx * dx + dy * dy + dz * dz;
+            let max_r = self.config.max_ray_range_m;
+            let max_r_sq = max_r * max_r;
             let in_local_range =
                 dx.abs() <= local_range_x && dy.abs() <= local_range_y && dz.abs() <= local_range_z;
-            if !in_local_range && length <= self.config.max_ray_range_m {
+            if !in_local_range && len_sq <= max_r_sq {
                 stats.rejected_points += 1;
                 continue;
             }
 
             let hit_coord_opt = world_to_cell_fast(hit_x, hit_y, hit_z);
             let (endpoint_coord, has_hit, hit_coord) = if let Some(hc) = hit_coord_opt {
-                if length > self.config.max_ray_range_m {
-                    let scale = self.config.max_ray_range_m / length;
+                if len_sq > max_r_sq {
+                    let scale = max_r / len_sq.sqrt();
                     hit_x = sensor_x + dx * scale;
                     hit_y = sensor_y + dy * scale;
                     hit_z = sensor_z + dz * scale;
@@ -1585,9 +2061,9 @@ impl RollingOccupancyGrid {
                 let cdx = hit_x - sensor_x;
                 let cdy = hit_y - sensor_y;
                 let cdz = hit_z - sensor_z;
-                length = (cdx * cdx + cdy * cdy + cdz * cdz).sqrt();
-                if length > self.config.max_ray_range_m {
-                    let scale = self.config.max_ray_range_m / length;
+                let clen_sq = cdx * cdx + cdy * cdy + cdz * cdz;
+                if clen_sq > max_r_sq {
+                    let scale = max_r / clen_sq.sqrt();
                     hit_x = sensor_x + cdx * scale;
                     hit_y = sensor_y + cdy * scale;
                     hit_z = sensor_z + cdz * scale;
@@ -1618,6 +2094,7 @@ impl RollingOccupancyGrid {
                             max_z: hit_z,
                         });
                         self.cells[endpoint].has_hit_bounds = true;
+                        set_bit(&mut self.stable_free_bits, endpoint, false);
                         self.collision_dirty = true;
                     }
                     Entry::Occupied(mut o) => {
@@ -1648,40 +2125,128 @@ impl RollingOccupancyGrid {
             if reached_hit {
                 self.ray_hit_counts[endpoint] += 1;
             }
-            if !bit_set(&self.ray_endpoint_bits, endpoint) {
-                set_bit(&mut self.ray_endpoint_bits, endpoint, true);
+            let ep_wi = endpoint >> 6;
+            let ep_bit = 1u64 << (endpoint & 63);
+            if (self.ray_ep_bits[ep_wi] & ep_bit) == 0 {
+                self.ray_ep_bits[ep_wi] |= ep_bit;
+                self.ray_ep_summary[ep_wi >> 6] |= 1u64 << (ep_wi & 63);
                 stats.unique_rays += 1;
             }
-
             if let Some(sc) = sensor_coord {
-                let ray_total = &mut self.ray_total_counts;
-                let touched = &mut self.touched_indices;
-                Self::trace_ray_free(
-                    size_x,
-                    size_y,
-                    size_z,
-                    ring_x,
-                    ring_y,
-                    ring_z,
-                    res,
-                    max_steps,
-                    sensor_x,
-                    sensor_y,
-                    sensor_z,
-                    sc,
-                    hit_x,
-                    hit_y,
-                    hit_z,
-                    endpoint_coord,
-                    |physical| {
-                        if ray_total[physical] == 0 {
-                            touched.push(physical);
-                        }
-                        ray_total[physical] += 1;
-                    },
-                );
+                if endpoint_coord != sc {
+                    self.ray_jobs.push(RayJob {
+                        hit_x,
+                        hit_y,
+                        hit_z,
+                        endpoint: endpoint_coord,
+                    });
+                }
             }
         }
+
+        // Pass 2: exact f64 ray tracing against immutable `ray_ep_bits`. Large frames split
+        // across up to half the host cores into private free bitsets + endpoint-hit lists.
+        let mut traced_free_rays = false;
+        if let Some(sc) = sensor_coord {
+            if !self.ray_jobs.is_empty() {
+                traced_free_rays = true;
+                let sensor_p = self.physical_index(sc);
+                let jobs = &self.ray_jobs;
+                let ep_bits = self.ray_ep_bits.as_slice();
+                let n_words = self.ray_free_bits.len();
+                let n_threads = if jobs.len() >= 2048 {
+                    let cores = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1);
+                    (cores / 2).clamp(1, 8).min(jobs.len() / 1024).max(1)
+                } else {
+                    1
+                };
+                if n_threads <= 1 {
+                    let free_bits = self.ray_free_bits.as_mut_slice();
+                    let ray_total = self.ray_total_counts.as_mut_slice();
+                    let ep_summary = self.ray_ep_summary.as_slice();
+                    for job in jobs {
+                        let mut cur_wi = usize::MAX;
+                        let mut cur_bits = 0u64;
+                        Self::trace_ray_free(
+                            size_x, size_y, size_z, ring_x, ring_y, ring_z, map_min_x, map_min_y,
+                            map_min_z, res, max_steps, sensor_x, sensor_y, sensor_z, sc, sensor_p,
+                            job.hit_x, job.hit_y, job.hit_z, job.endpoint,
+                            |physical| {
+                                let wi = physical >> 6;
+                                let bit = 1u64 << (physical & 63);
+                                if wi != cur_wi {
+                                    if cur_wi != usize::MAX {
+                                        flush_ray_word_main(
+                                            cur_wi, cur_bits, ep_summary, ep_bits, free_bits,
+                                            ray_total,
+                                        );
+                                    }
+                                    cur_wi = wi;
+                                    cur_bits = bit;
+                                } else {
+                                    cur_bits |= bit;
+                                }
+                            },
+                        );
+                        if cur_wi != usize::MAX {
+                            flush_ray_word_main(
+                                cur_wi, cur_bits, ep_summary, ep_bits, free_bits, ray_total,
+                            );
+                        }
+                    }
+                } else {
+                    let extra = n_threads - 1;
+                    let pool = self.ray_pool.get_or_insert_with(|| {
+                        let cores = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(1);
+                        let max_extra = (cores / 2).clamp(1, 8).saturating_sub(1).max(1);
+                        OccRayPool::new(max_extra)
+                    });
+                    let active_extra = extra.min(pool.num_workers);
+                    let active_total = active_extra + 1;
+                    let chunk_size = self.ray_jobs.len().div_ceil(active_total);
+                    let taken_jobs = std::mem::take(&mut self.ray_jobs);
+                    let taken_ep = std::mem::take(&mut self.ray_ep_bits);
+                    let taken_ep_sum = std::mem::take(&mut self.ray_ep_summary);
+                    let batch = OccRayBatch {
+                        jobs: taken_jobs,
+                        ep_bits: taken_ep,
+                        ep_summary: taken_ep_sum,
+                        chunk_size,
+                        n_words,
+                        size_x,
+                        size_y,
+                        size_z,
+                        ring_x,
+                        ring_y,
+                        ring_z,
+                        map_min_x,
+                        map_min_y,
+                        map_min_z,
+                        res,
+                        max_steps,
+                        sensor_x,
+                        sensor_y,
+                        sensor_z,
+                        sc,
+                        sensor_p,
+                    };
+                    let (jobs_back, ep_back, ep_sum_back) = pool.run(
+                        batch,
+                        active_extra,
+                        self.ray_free_bits.as_mut_slice(),
+                        self.ray_total_counts.as_mut_slice(),
+                    );
+                    self.ray_jobs = jobs_back;
+                    self.ray_ep_bits = ep_back;
+                    self.ray_ep_summary = ep_sum_back;
+                }
+            }
+        }
+        self.ray_jobs.clear();
 
         let global_cell = |val: f64| -> i64 { (val / res).floor() as i64 };
         let local_min_x = map_min_x.max(global_cell(sensor_x - local_range_x));
@@ -1700,51 +2265,82 @@ impl RollingOccupancyGrid {
             && local_min_z == map_min_z
             && local_max_z == map_min_z + size_z as i64 - 1;
         let track_decay = !self.last_observed_ns.is_empty();
+        let min_lo = self.config.min_log_odds;
+        let max_lo = self.config.max_log_odds;
+        let hit_lo = self.config.hit_log_odds;
+        let miss_lo = self.config.miss_log_odds;
 
+        // Pass 3a: resolve all endpoints (exact majority vote hits >= total - hits).
         let touched = std::mem::take(&mut self.touched_indices);
         for &physical in &touched {
             let hits = self.ray_hit_counts[physical];
             let total = self.ray_total_counts[physical];
             let hit = hits >= total - hits;
-            {
+            let (was_stable_occ, was_stable_free, cur_lo) = {
                 let cell = &mut self.cells[physical];
+                let stable_occ =
+                    cell.observed && cell.unresolved_hit && !cell.ray_free && cell.log_odds == max_lo;
+                let stable_free = cell.observed
+                    && !cell.unresolved_hit
+                    && cell.ray_free
+                    && !cell.has_hit_bounds
+                    && cell.log_odds == min_lo;
                 cell.unresolved_hit = hits > 0;
                 cell.ray_free = hits == 0;
                 cell.observed = true;
-            }
-            let update = if hit {
-                self.config.hit_log_odds
-            } else {
-                -self.config.miss_log_odds
+                (stable_occ, stable_free, cell.log_odds)
             };
-            let cur_lo = self.cells[physical].log_odds;
-            if update >= 0.0 && cur_lo >= self.config.max_log_odds {
+            let update = if hit { hit_lo } else { -miss_lo };
+            if update >= 0.0 && cur_lo >= max_lo {
                 if track_decay {
                     self.last_observed_ns[physical] = decay_stamp_ns;
                 }
-                if let Err(err) = self.refresh_membership(physical) {
-                    self.touched_indices = touched;
-                    self.cleanup_touched();
-                    return Err(err);
+                if !(hits > 0
+                    && was_stable_occ
+                    && bit_set(&self.occupied_bits, physical)
+                    && bit_set(&self.measured_occupied_bits, physical)
+                    && !bit_set(&self.known_free_bits, physical))
+                {
+                    if let Err(err) = self.refresh_membership(physical) {
+                        self.touched_indices = touched;
+                        self.cleanup_touched();
+                        if traced_free_rays {
+                            self.ray_free_bits.fill(0);
+                        }
+                        return Err(err);
+                    }
                 }
                 self.ray_total_counts[physical] = 0;
                 self.ray_hit_counts[physical] = 0;
-                self.ray_endpoint_bits[physical / BITS_PER_WORD] = 0;
+                let ep_wi = physical / BITS_PER_WORD;
+                self.ray_ep_bits[ep_wi] = 0;
+                self.ray_ep_summary[ep_wi >> 6] = 0;
                 continue;
             }
-            if update <= 0.0 && cur_lo <= self.config.min_log_odds {
-                self.cells[physical].log_odds = self.config.min_log_odds;
+            if update <= 0.0 && cur_lo <= min_lo {
+                self.cells[physical].log_odds = min_lo;
                 if track_decay {
                     self.last_observed_ns[physical] = decay_stamp_ns;
                 }
-                if let Err(err) = self.refresh_membership(physical) {
-                    self.touched_indices = touched;
-                    self.cleanup_touched();
-                    return Err(err);
+                if !(hits == 0
+                    && was_stable_free
+                    && bit_set(&self.known_free_bits, physical)
+                    && !bit_set(&self.occupied_bits, physical))
+                {
+                    if let Err(err) = self.refresh_membership(physical) {
+                        self.touched_indices = touched;
+                        self.cleanup_touched();
+                        if traced_free_rays {
+                            self.ray_free_bits.fill(0);
+                        }
+                        return Err(err);
+                    }
                 }
                 self.ray_total_counts[physical] = 0;
                 self.ray_hit_counts[physical] = 0;
-                self.ray_endpoint_bits[physical / BITS_PER_WORD] = 0;
+                let ep_wi = physical / BITS_PER_WORD;
+                self.ray_ep_bits[ep_wi] = 0;
+                self.ray_ep_summary[ep_wi >> 6] = 0;
                 stats.free_updates += 1;
                 continue;
             }
@@ -1761,10 +2357,13 @@ impl RollingOccupancyGrid {
                     && gz >= local_min_z
                     && gz <= local_max_z;
                 if !in_local {
-                    self.cells[physical].log_odds = self.config.min_log_odds;
+                    self.cells[physical].log_odds = min_lo;
                     if let Err(err) = self.refresh_membership(physical) {
                         self.touched_indices = touched;
                         self.cleanup_touched();
+                        if traced_free_rays {
+                            self.ray_free_bits.fill(0);
+                        }
                         return Err(err);
                     }
                 }
@@ -1772,8 +2371,7 @@ impl RollingOccupancyGrid {
 
             {
                 let cell = &mut self.cells[physical];
-                cell.log_odds = (cell.log_odds + update)
-                    .clamp(self.config.min_log_odds, self.config.max_log_odds);
+                cell.log_odds = (cell.log_odds + update).clamp(min_lo, max_lo);
                 if hit {
                     cell.hits = cell.hits.saturating_add(1);
                     stats.hit_updates += 1;
@@ -1788,14 +2386,112 @@ impl RollingOccupancyGrid {
             if let Err(err) = self.refresh_membership(physical) {
                 self.touched_indices = touched;
                 self.cleanup_touched();
+                if traced_free_rays {
+                    self.ray_free_bits.fill(0);
+                }
                 return Err(err);
             }
             self.ray_total_counts[physical] = 0;
             self.ray_hit_counts[physical] = 0;
-            self.ray_endpoint_bits[physical / BITS_PER_WORD] = 0;
+            let ep_wi = physical / BITS_PER_WORD;
+            self.ray_ep_bits[ep_wi] = 0;
+            self.ray_ep_summary[ep_wi >> 6] = 0;
         }
         self.touched_indices = touched;
         self.touched_indices.clear();
+
+        // Pass 3b: strictly ascending sequential sweep over pure ray-free cells (`hits == 0`).
+        // When decay tracking is disabled, skip already-stable-free cells 64 voxels at a time
+        // via `stable_free_bits` without touching the 20 MB `cells` array.
+        if traced_free_rays {
+            let n_words = self.ray_free_bits.len();
+            for wi in 0..n_words {
+                let mut w = self.ray_free_bits[wi];
+                if w == 0 {
+                    continue;
+                }
+                self.ray_free_bits[wi] = 0;
+                if !track_decay {
+                    let stable_hits = w & self.stable_free_bits[wi];
+                    if stable_hits != 0 {
+                        stats.free_updates += stable_hits.count_ones() as usize;
+                        w &= !stable_hits;
+                        if w == 0 {
+                            continue;
+                        }
+                    }
+                }
+                let base = wi << 6;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let physical = base + tz;
+                    let (was_stable_free, cur_lo) = {
+                        let cell = &mut self.cells[physical];
+                        let stable_free = cell.observed
+                            && !cell.unresolved_hit
+                            && cell.ray_free
+                            && !cell.has_hit_bounds
+                            && cell.log_odds == min_lo;
+                        cell.unresolved_hit = false;
+                        cell.ray_free = true;
+                        cell.observed = true;
+                        (stable_free, cell.log_odds)
+                    };
+                    if cur_lo <= min_lo {
+                        self.cells[physical].log_odds = min_lo;
+                        if track_decay {
+                            self.last_observed_ns[physical] = decay_stamp_ns;
+                        }
+                        if !(was_stable_free
+                            && bit_set(&self.known_free_bits, physical)
+                            && !bit_set(&self.occupied_bits, physical))
+                        {
+                            if let Err(err) = self.refresh_membership(physical) {
+                                self.ray_free_bits[wi + 1..].fill(0);
+                                return Err(err);
+                            }
+                        }
+                        stats.free_updates += 1;
+                        continue;
+                    }
+
+                    if !full_window_local {
+                        let logical = self.physical_to_logical(physical);
+                        let gx = map_min_x + logical.x as i64;
+                        let gy = map_min_y + logical.y as i64;
+                        let gz = map_min_z + logical.z as i64;
+                        let in_local = gx >= local_min_x
+                            && gx <= local_max_x
+                            && gy >= local_min_y
+                            && gy <= local_max_y
+                            && gz >= local_min_z
+                            && gz <= local_max_z;
+                        if !in_local {
+                            self.cells[physical].log_odds = min_lo;
+                            if let Err(err) = self.refresh_membership(physical) {
+                                self.ray_free_bits[wi + 1..].fill(0);
+                                return Err(err);
+                            }
+                        }
+                    }
+
+                    {
+                        let cell = &mut self.cells[physical];
+                        cell.log_odds = (cell.log_odds - miss_lo).clamp(min_lo, max_lo);
+                        cell.misses = cell.misses.saturating_add(1);
+                        stats.free_updates += 1;
+                    }
+                    if track_decay {
+                        self.last_observed_ns[physical] = decay_stamp_ns;
+                    }
+                    if let Err(err) = self.refresh_membership(physical) {
+                        self.ray_free_bits[wi + 1..].fill(0);
+                        return Err(err);
+                    }
+                }
+            }
+        }
 
         if stats.rolled != 0 || self.collision_dirty {
             self.generation += 1;

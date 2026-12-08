@@ -308,6 +308,8 @@ class SemanticMapperModule(Module, layer=3):
             new_tsg = TopologySemGraph.load_from_file(tsg_path)
             if new_tsg is not None:
                 self._tsg = new_tsg
+                self._room_name_to_id = {r.name: r.node_id for r in new_tsg.rooms}
+                self._next_room_id = max((r.node_id for r in new_tsg.rooms), default=-1) + 1
                 logger.info("TSG hot-reloaded from %s", tsg_path)
             else:
                 ok = False
@@ -369,8 +371,13 @@ class SemanticMapperModule(Module, layer=3):
                 "rooms": len(self._tsg.rooms) if self._tsg else 0,
                 "frontiers": len(self._tsg.frontiers) if self._tsg else 0,
                 "current_room": (
-                    self._tsg.get_node(self._tsg.current_room_id).name
-                    if self._tsg and self._tsg.current_room_id >= 0 else "unknown"
+                    node.name
+                    if (
+                        self._tsg
+                        and self._tsg.current_room_id >= 0
+                        and (node := self._tsg.get_node(self._tsg.current_room_id)) is not None
+                    )
+                    else "unknown"
                 ),
             },
             "save_dir": self._save_dir,

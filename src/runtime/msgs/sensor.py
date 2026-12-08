@@ -26,7 +26,6 @@ from runtime.tf.frames import camera_frame_id, map_frame_id
 
 from .geometry import Quaternion, Vector3
 from .numpy_compat import is_numpy_array, np, numpy_import_is_safe
-from .protocol import json_message_decode, json_message_encode
 
 SENSOR_CAMERA_FRAME_ID = camera_frame_id()
 SENSOR_MAP_FRAME_ID = map_frame_id()
@@ -70,13 +69,6 @@ class JointState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> JointState:
         return cls(**data)
-
-    def encode(self) -> bytes:
-        return json_message_encode(self)
-
-    @classmethod
-    def decode(cls, data: bytes) -> JointState:
-        return json_message_decode(data, cls)
 
 _POINT_FIELDS = [
     ("x", "<f4"),
@@ -515,55 +507,6 @@ class Image:
             source_sequence=self.source_sequence,
         )
 
-    # -- serialisation -------------------------------------------------------
-
-    def encode(self) -> bytes:
-        """Serialise to raw bytes:  header + pixel data.
-
-        Header: format_len(u32) + format_str + ndim(u32)
-                + shape(u32×ndim) + dtype_len(u32) + dtype_str + ts(f64) + frame_len(u32) + frame_str
-        """
-        fmt_bytes = self.format.value.encode()
-        dtype_bytes = self.data.dtype.str.encode()
-        frame_bytes = self.frame_id.encode()
-        buf = bytearray()
-        buf += struct.pack("<I", len(fmt_bytes)) + fmt_bytes
-        buf += struct.pack("<I", self.data.ndim)
-        for s in self.data.shape:
-            buf += struct.pack("<I", s)
-        buf += struct.pack("<I", len(dtype_bytes)) + dtype_bytes
-        buf += struct.pack("<d", self.ts)
-        buf += struct.pack("<I", len(frame_bytes)) + frame_bytes
-        buf += self.data.tobytes()
-        return bytes(buf)
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Image:
-        """Reconstruct from bytes produced by :meth:`encode`."""
-        off = 0
-
-        def _read_u32() -> int:
-            nonlocal off
-            val = struct.unpack_from("<I", raw, off)[0]
-            off += 4
-            return val
-
-        fmt_len = _read_u32()
-        fmt_str = raw[off: off + fmt_len].decode()
-        off += fmt_len
-        ndim = _read_u32()
-        shape = tuple(_read_u32() for _ in range(ndim))
-        dtype_len = _read_u32()
-        dtype_str = raw[off: off + dtype_len].decode()
-        off += dtype_len
-        ts = struct.unpack_from("<d", raw, off)[0]
-        off += 8
-        frame_len = _read_u32()
-        frame_id = raw[off: off + frame_len].decode()
-        off += frame_len
-        data = np.frombuffer(raw, dtype=np.dtype(dtype_str), offset=off).reshape(shape)
-        return cls(data=data.copy(), format=ImageFormat(fmt_str), ts=ts, frame_id=frame_id)
-
     # -- introspection -------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
@@ -603,10 +546,6 @@ class Image:
 # ---------------------------------------------------------------------------
 # CameraIntrinsics
 # ---------------------------------------------------------------------------
-
-_INTRINSICS_FMT = struct.Struct("<6d2I")  # fx,fy,cx,cy,depth_scale, _pad, W, H  → 56 bytes
-# Actually: fx(d) fy(d) cx(d) cy(d) depth_scale(d) width(I) height(I) → 48 bytes
-_INTRINSICS_FMT = struct.Struct("<5dII")  # 5×8 + 2×4 = 48 bytes
 
 
 @dataclass
@@ -786,20 +725,6 @@ class CameraIntrinsics:
                 "do_rectify": False,
             },
         }
-
-    # -- binary encode / decode ----------------------------------------------
-
-    def encode(self) -> bytes:
-        """48 bytes: 5×float64 + 2×uint32."""
-        return _INTRINSICS_FMT.pack(
-            self.fx, self.fy, self.cx, self.cy, self.depth_scale,
-            self.width, self.height,
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> CameraIntrinsics:
-        fx, fy, cx, cy, ds, w, h = _INTRINSICS_FMT.unpack(data[: _INTRINSICS_FMT.size])
-        return cls(fx=fx, fy=fy, cx=cx, cy=cy, width=w, height=h, depth_scale=ds)
 
     def __repr__(self) -> str:
         return (f"CameraIntrinsics(fx={self.fx:.1f}, fy={self.fy:.1f}, "
@@ -1152,9 +1077,6 @@ class PointCloud2:
 # Imu
 # ---------------------------------------------------------------------------
 
-_IMU_LEGACY_FMT = struct.Struct("<10d")  # quat(4) + gyro(3) + accel(3)
-_IMU_FMT = struct.Struct("<37d")  # quat(4) + cov(9) + gyro(3) + cov(9) + accel(3) + cov(9)
-
 
 def _covariance9_unknown() -> list[float]:
     return [0.0] * 9
@@ -1171,15 +1093,6 @@ def _coerce_covariance9(name: str, values: Any) -> list[float]:
     if len(out) != 9:
         raise ValueError(f"{name} must contain 9 values, got {len(out)}")
     return out
-
-
-def _read_frame_id(raw: bytes, off: int) -> tuple[str, int]:
-    frame_len = struct.unpack_from("<I", raw, off)[0]
-    off += 4
-    end = off + frame_len
-    if end > len(raw):
-        raise ValueError("IMU frame_id extends past payload")
-    return raw[off:end].decode(), end
 
 
 @dataclass
@@ -1253,67 +1166,6 @@ class Imu:
             ),
             ts=float(d.get("ts", time.time())),
             frame_id=str(d.get("frame_id", "imu_link")),
-        )
-
-    # -- encode / decode -----------------------------------------------------
-
-    def encode(self) -> bytes:
-        """Binary: ROS Imu numeric fields + ts(f64) + frame."""
-        frame_bytes = self.frame_id.encode()
-        buf = bytearray()
-        buf += _IMU_FMT.pack(
-            self.orientation.x, self.orientation.y,
-            self.orientation.z, self.orientation.w,
-            *self.orientation_covariance,
-            self.angular_velocity.x, self.angular_velocity.y, self.angular_velocity.z,
-            *self.angular_velocity_covariance,
-            self.linear_acceleration.x, self.linear_acceleration.y, self.linear_acceleration.z,
-            *self.linear_acceleration_covariance,
-        )
-        buf += struct.pack("<d", self.ts)
-        buf += struct.pack("<I", len(frame_bytes)) + frame_bytes
-        return bytes(buf)
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Imu:
-        if len(raw) >= _IMU_FMT.size + 12:
-            try:
-                return cls._decode_full(raw)
-            except (struct.error, UnicodeDecodeError, ValueError):
-                pass
-        return cls._decode_legacy(raw)
-
-    @classmethod
-    def _decode_full(cls, raw: bytes) -> Imu:
-        vals = _IMU_FMT.unpack_from(raw, 0)
-        off = _IMU_FMT.size
-        ts = struct.unpack_from("<d", raw, off)[0]
-        off += 8
-        frame_id, _ = _read_frame_id(raw, off)
-        return cls(
-            orientation=Quaternion(vals[0], vals[1], vals[2], vals[3]),
-            orientation_covariance=list(vals[4:13]),
-            angular_velocity=Vector3(vals[13], vals[14], vals[15]),
-            angular_velocity_covariance=list(vals[16:25]),
-            linear_acceleration=Vector3(vals[25], vals[26], vals[27]),
-            linear_acceleration_covariance=list(vals[28:37]),
-            ts=ts,
-            frame_id=frame_id,
-        )
-
-    @classmethod
-    def _decode_legacy(cls, raw: bytes) -> Imu:
-        vals = _IMU_LEGACY_FMT.unpack_from(raw, 0)
-        off = _IMU_LEGACY_FMT.size
-        ts = struct.unpack_from("<d", raw, off)[0]
-        off += 8
-        frame_id, _ = _read_frame_id(raw, off)
-        return cls(
-            orientation=Quaternion(vals[0], vals[1], vals[2], vals[3]),
-            angular_velocity=Vector3(vals[4], vals[5], vals[6]),
-            linear_acceleration=Vector3(vals[7], vals[8], vals[9]),
-            ts=ts,
-            frame_id=frame_id,
         )
 
     def __repr__(self) -> str:

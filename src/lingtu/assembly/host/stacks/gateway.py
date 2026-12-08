@@ -49,6 +49,22 @@ def gateway(
         }.items()
         if value is not None
     }
+    raw_host = os.environ.get("LINGTU_GATEWAY_HOST", "").strip()
+    if raw_host:
+        gateway_config["host"] = raw_host
+    if os.environ.get("LINGTU_AGENT_SIDECAR", "").strip() == "1":
+        sidecar_host = (os.environ.get("LINGTU_AGENT_HOST") or raw_host or "127.0.0.1").strip()
+        if sidecar_host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(f"lt-agent sidecar must bind strictly to loopback, got {sidecar_host!r}")
+        raw_agent_port = (os.environ.get("LINGTU_AGENT_PORT") or "5051").strip()
+        try:
+            agent_port = int(raw_agent_port)
+        except ValueError as exc:
+            raise ValueError(f"LINGTU_AGENT_PORT must be an integer, got {raw_agent_port!r}") from exc
+        if not 1 <= agent_port <= 65535:
+            raise ValueError(f"LINGTU_AGENT_PORT out of range: {agent_port}")
+        gateway_config["host"] = sidecar_host
+        gateway_config["port"] = agent_port
     raw_grpc_port = os.environ.get("LINGTU_GATEWAY_GRPC_PORT", "").strip()
     if raw_grpc_port:
         try:

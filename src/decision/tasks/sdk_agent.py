@@ -220,7 +220,8 @@ async def run_turn(
         from openai import AsyncOpenAI
 
         definitions = [tool["function"] for tool in tools if tool["function"]["name"] not in {"ask_user", "done", "propose_plan"}]
-        if allow_specialists:
+        # CodexAppServer serializes turns behind one process lock, so nested specialist turns deadlock.
+        if allow_specialists and resolve_llm_backend(config.backend) != "codex":
             definitions.append({"name": "review_with_specialists",
                 "description": "Ask map and robot-observation specialists to review a complex task in parallel. Read-only, once per turn. Use only when collaboration is requested or both domains need checking; provide exact context and map IDs. Manager must synthesize findings and failures; this does not execute the task.",
                 "parameters": {"type": "object", "properties": {"task": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["task"], "additionalProperties": False}})

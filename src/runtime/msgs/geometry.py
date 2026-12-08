@@ -8,7 +8,6 @@ Encoding: little-endian double ('<d').
 from __future__ import annotations
 
 import math
-import struct
 import time
 from typing import Any, ClassVar
 
@@ -51,7 +50,6 @@ class Vector3:
 
     msg_name: ClassVar[str] = "geometry_msgs.Vector3"
     __slots__ = ("x", "y", "z")
-    _FMT = struct.Struct("<3d")  # 24 bytes, little-endian
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if kwargs and not args:
@@ -217,18 +215,6 @@ class Vector3:
         """Construct from a dict with keys x, y, z (defaults to 0)."""
         return cls(d.get("x", 0.0), d.get("y", 0.0), d.get("z", 0.0))
 
-    # -- binary --------------------------------------------------------------
-
-    def encode(self) -> bytes:
-        """Binary encode (24 bytes, little-endian doubles)."""
-        return self._FMT.pack(self.x, self.y, self.z)
-
-    @classmethod
-    def decode(cls, data: bytes) -> Vector3:
-        """Binary decode from 24-byte little-endian double buffer."""
-        x, y, z = cls._FMT.unpack(data[: cls._FMT.size])
-        return cls(x, y, z)
-
 
 def _to_vec3(v: Any) -> Vector3:
     """Convenience: list / tuple / ndarray → Vector3."""
@@ -254,7 +240,6 @@ class Quaternion:
 
     msg_name: ClassVar[str] = "geometry_msgs.Quaternion"
     __slots__ = ("w", "x", "y", "z")
-    _FMT = struct.Struct("<4d")  # 32 bytes
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if kwargs and not args:
@@ -448,18 +433,6 @@ class Quaternion:
         return cls(d.get("x", 0.0), d.get("y", 0.0),
                    d.get("z", 0.0), d.get("w", 1.0))
 
-    # -- binary --------------------------------------------------------------
-
-    def encode(self) -> bytes:
-        """Binary encode (32 bytes, little-endian doubles)."""
-        return self._FMT.pack(self.x, self.y, self.z, self.w)
-
-    @classmethod
-    def decode(cls, data: bytes) -> Quaternion:
-        """Binary decode from 32-byte little-endian double buffer."""
-        x, y, z, w = cls._FMT.unpack(data[: cls._FMT.size])
-        return cls(x, y, z, w)
-
 
 # ---------------------------------------------------------------------------
 # Pose
@@ -609,23 +582,6 @@ class Pose:
             orientation=Quaternion.from_dict(o),
         )
 
-    # Binary: 7 doubles = 56 bytes (position xyz + orientation xyzw)
-    _FMT = struct.Struct("<7d")
-
-    def encode(self) -> bytes:
-        """Binary encode (56 bytes, little-endian doubles)."""
-        return self._FMT.pack(
-            self.position.x, self.position.y, self.position.z,
-            self.orientation.x, self.orientation.y,
-            self.orientation.z, self.orientation.w,
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> Pose:
-        """Binary decode from 56-byte little-endian double buffer."""
-        px, py, pz, qx, qy, qz, qw = cls._FMT.unpack(data[: cls._FMT.size])
-        return cls(Vector3(px, py, pz), Quaternion(qx, qy, qz, qw))
-
 
 # ---------------------------------------------------------------------------
 # PoseStamped
@@ -740,23 +696,6 @@ class PoseStamped:
             frame_id=str(d.get("frame_id", GEOMETRY_MAP_FRAME_ID)),
         )
 
-    # Binary header: ts (double 8B) + frame_id length (uint32 4B) = 12 bytes
-    _META = struct.Struct("<dI")
-
-    def encode(self) -> bytes:
-        """Binary encode with header: ts + frame_id length + frame_id + pose."""
-        frame_bytes = self.frame_id.encode("utf-8")
-        return self._META.pack(self.ts, len(frame_bytes)) + frame_bytes + self.pose.encode()
-
-    @classmethod
-    def decode(cls, data: bytes) -> PoseStamped:
-        """Binary decode from encoded bytes."""
-        ts, flen = cls._META.unpack(data[: cls._META.size])
-        off = cls._META.size
-        frame_id = data[off : off + flen].decode("utf-8")
-        pose = Pose.decode(data[off + flen :])
-        return cls(pose=pose, ts=ts, frame_id=frame_id)
-
 
 # ---------------------------------------------------------------------------
 # Twist
@@ -833,21 +772,6 @@ class Twist:
         an = d.get("angular", {})
         return cls(Vector3.from_dict(li), Vector3.from_dict(an))
 
-    _FMT = struct.Struct("<6d")  # 48 bytes
-
-    def encode(self) -> bytes:
-        """Binary encode (48 bytes, little-endian doubles)."""
-        return self._FMT.pack(
-            self.linear.x, self.linear.y, self.linear.z,
-            self.angular.x, self.angular.y, self.angular.z,
-        )
-
-    @classmethod
-    def decode(cls, data: bytes) -> Twist:
-        """Binary decode from 48-byte little-endian double buffer."""
-        lx, ly, lz, ax, ay, az = cls._FMT.unpack(data[: cls._FMT.size])
-        return cls(Vector3(lx, ly, lz), Vector3(ax, ay, az))
-
 
 # ---------------------------------------------------------------------------
 # TwistStamped
@@ -915,26 +839,6 @@ class TwistStamped(Twist):
             ts=d.get("ts", 0.0),
             frame_id=d.get("frame_id", GEOMETRY_BODY_FRAME_ID),
         )
-
-    _HEADER = struct.Struct("<dH")  # ts (8) + frame_id len (2) = 10 bytes
-
-    def encode(self) -> bytes:
-        """Binary encode with header: ts + frame_id length + frame_id + velocities."""
-        fid = self.frame_id.encode("utf-8")
-        header = self._HEADER.pack(self.ts, len(fid)) + fid
-        return header + self.linear.encode() + self.angular.encode()
-
-    @classmethod
-    def decode(cls, data: bytes) -> TwistStamped:
-        """Binary decode from encoded bytes."""
-        ts, fid_len = cls._HEADER.unpack(data[: cls._HEADER.size])
-        off = cls._HEADER.size
-        frame_id = data[off : off + fid_len].decode("utf-8")
-        off += fid_len
-        lin = Vector3.decode(data[off : off + 24])
-        off += 24
-        ang = Vector3.decode(data[off : off + 24])
-        return cls(lin, ang, ts=ts, frame_id=frame_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1067,26 +971,3 @@ class Transform:
             child_frame_id=d.get("child_frame_id", GEOMETRY_BODY_FRAME_ID),
             ts=d.get("ts", 0.0),
         )
-
-    _HEADER = struct.Struct("<dHH")  # ts (8) + frame_id len (2) + child len (2) = 12
-
-    def encode(self) -> bytes:
-        """Binary encode with header: ts + frame_id + child_frame_id + translation + rotation."""
-        fid = self.frame_id.encode("utf-8")
-        cid = self.child_frame_id.encode("utf-8")
-        header = self._HEADER.pack(self.ts, len(fid), len(cid)) + fid + cid
-        return header + self.translation.encode() + self.rotation.encode()
-
-    @classmethod
-    def decode(cls, data: bytes) -> Transform:
-        """Binary decode from encoded bytes."""
-        ts, fid_len, cid_len = cls._HEADER.unpack(data[: cls._HEADER.size])
-        off = cls._HEADER.size
-        frame_id = data[off : off + fid_len].decode("utf-8")
-        off += fid_len
-        child_frame_id = data[off : off + cid_len].decode("utf-8")
-        off += cid_len
-        t = Vector3.decode(data[off : off + 24])
-        off += 24
-        r = Quaternion.decode(data[off : off + 32])
-        return cls(t, r, frame_id=frame_id, child_frame_id=child_frame_id, ts=ts)

@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <iostream>
 
-#include "camera_record.hpp"
+#include "record_writer.hpp"
 
 namespace {
 

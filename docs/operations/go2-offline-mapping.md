@@ -28,7 +28,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=192.168.123.18
 ### 网线直连（现场无局域网 Wi-Fi 时）
 
 1. 操作电脑有线网卡配置静态 IPv4 `192.168.123.100/24`，网关与 DNS 留空。
-2. 登录或启动建图可使用 [`scripts/deploy/windows/start_go2_mapping.ps1`](../../scripts/deploy/windows/start_go2_mapping.ps1)：
+2. 通过 SSH 登录 NX 启动或切换建图模式：
 
 ```powershell
 ssh -t -i "$env:USERPROFILE/.ssh/inovxio_deploy" unitree@192.168.123.18

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_nav_core::dynamic_clear::{DynamicClearCore, DynamicClearParams};
 use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
+use lingtu_nav_rt::navd::is_tf_jump_at_body;
 use lingtu_nav_rt::traversability::{
     build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_grid, cloud_to_map_xyz,
     encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta, to_occupancy_msg,
@@ -486,6 +487,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     };
 
     let mut map_odom: Option<RigidTransform> = None;
+    let mut map_odom_rx_at: Option<Instant> = None;
     let mut odom_body: Option<RigidTransform> = None;
     let mut odom_frame = String::new();
     let mut cloud_input_frame = String::new();
@@ -580,12 +582,24 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         while let Ok(Some((tf, _))) = tf_sub.take() {
             tf_count += 1;
             if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
-                map_odom = Some(next_tf);
-                map_odom_buf.push(next_tf.stamp_s, next_tf);
-                if let Some(ob) = odom_body {
-                    let mb = if odom_frame == "map" { ob } else { next_tf.compose(&ob) };
-                    map_body_buf.push(ob.stamp_s, mb);
+                if let Some(prev_tf) = map_odom {
+                    if is_tf_jump_at_body(&prev_tf, &next_tf, odom_body.as_ref()) {
+                        clear_maps(
+                            &worker_slot,
+                            &mut observed_free,
+                            &mut rolling_exp,
+                            &mut terrain_risk,
+                            slow_gen,
+                            &mut slow_reset_gen,
+                            &mut exp_reset_epoch,
+                        );
+                        map_body_buf.clear();
+                        map_odom_buf.clear();
+                    }
                 }
+                map_odom = Some(next_tf);
+                map_odom_rx_at = Some(Instant::now());
+                map_odom_buf.push(next_tf.stamp_s, next_tf);
             }
         }
         while let Ok(Some((odom, _))) = odom_sub.take() {
@@ -593,10 +607,24 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if let Some(ob) = RigidTransform::from_odometry(&odom) {
                 odom_frame = odom.header.frame_id.clone();
                 odom_body = Some(ob);
+                let tf_rx_fresh = map_odom_rx_at
+                    .is_some_and(|t| t.elapsed().as_secs_f64() <= cfg.tf_max_age_s);
                 let mb = if odom_frame == "map" {
                     Some(ob)
                 } else if odom_frame == "odom" {
-                    map_odom.map(|mo| mo.compose(&ob))
+                    let mo = map_odom_buf
+                        .sample(ob.stamp_s, 0.50)
+                        .map(|(t, _)| t)
+                        .or_else(|| {
+                            if !tf_rx_fresh {
+                                return None;
+                            }
+                            map_odom.filter(|tf| {
+                                tf.stamp_s <= 0.0
+                                    || (ob.stamp_s - tf.stamp_s).abs() <= cfg.tf_max_age_s
+                            })
+                        });
+                    mo.map(|m| m.compose(&ob))
                 } else {
                     None
                 };
@@ -663,14 +691,19 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 other => other.to_owned(),
             };
             let now_inst = Instant::now();
-            let due = last_pub_inst.map_or(true, |t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
+            let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
             if due {
                 let c_stamp = (cloud_msg.header.stamp.sec as f64) + (cloud_msg.header.stamp.nanosec as f64) * 1e-9;
                 if let Some((mb, _)) = map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s) {
+                    let tf_rx_fresh = map_odom_rx_at
+                        .is_some_and(|t| t.elapsed().as_secs_f64() <= cfg.tf_max_age_s);
                     let mo = map_odom_buf
                         .sample(c_stamp, cfg.tf_max_age_s.min(cfg.cloud_pose_max_gap_s))
                         .map(|(t, _)| t)
                         .or_else(|| {
+                            if !tf_rx_fresh {
+                                return None;
+                            }
                             map_odom.filter(|tf| {
                                 tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= cfg.tf_max_age_s
                             })

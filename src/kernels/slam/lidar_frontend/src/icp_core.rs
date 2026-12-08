@@ -514,19 +514,27 @@ pub fn plane_residual_variance(
         -plane.normal[1],
         -plane.normal[2],
     ];
-    let mut plane_term = 0.0_f64;
-    for r in 0..6 {
-        let mut row_dot = 0.0_f64;
-        let base = r * 6;
-        for c in 0..6 {
-            row_dot += plane.covariance[base + c] * j[c];
-        }
-        plane_term += j[r] * row_dot;
-    }
+    // `plane.covariance` is symmetric 6x6; exploit upper triangle (21 terms vs 36).
+    let c = &plane.covariance;
+    let diag = c[0] * j[0] * j[0]
+        + c[7] * j[1] * j[1]
+        + c[14] * j[2] * j[2]
+        + c[21] * j[3] * j[3]
+        + c[28] * j[4] * j[4]
+        + c[35] * j[5] * j[5];
+    let off = j[0] * (c[1] * j[1] + c[2] * j[2] + c[3] * j[3] + c[4] * j[4] + c[5] * j[5])
+        + j[1] * (c[8] * j[2] + c[9] * j[3] + c[10] * j[4] + c[11] * j[5])
+        + j[2] * (c[15] * j[3] + c[16] * j[4] + c[17] * j[5])
+        + j[3] * (c[22] * j[4] + c[23] * j[5])
+        + j[4] * (c[29] * j[5]);
+    let plane_term = diag + 2.0 * off;
     let n = plane.normal;
-    let m0 = meas_cov_row_major[0] * n[0] + meas_cov_row_major[1] * n[1] + meas_cov_row_major[2] * n[2];
-    let m1 = meas_cov_row_major[3] * n[0] + meas_cov_row_major[4] * n[1] + meas_cov_row_major[5] * n[2];
-    let m2 = meas_cov_row_major[6] * n[0] + meas_cov_row_major[7] * n[1] + meas_cov_row_major[8] * n[2];
+    let m0 =
+        meas_cov_row_major[0] * n[0] + meas_cov_row_major[1] * n[1] + meas_cov_row_major[2] * n[2];
+    let m1 =
+        meas_cov_row_major[3] * n[0] + meas_cov_row_major[4] * n[1] + meas_cov_row_major[5] * n[2];
+    let m2 =
+        meas_cov_row_major[6] * n[0] + meas_cov_row_major[7] * n[1] + meas_cov_row_major[8] * n[2];
     plane_term + (n[0] * m0 + n[1] * m1 + n[2] * m2)
 }
 

@@ -24,8 +24,9 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT_DIR / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _path in (ROOT_DIR, SRC_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         StructuralMeshConfig,
         build_structural_glb_from_pcd,
     )
-    from perception.reconstruction.video_scene_pipeline import (
+    from tools.reconstruction.video_scene_pipeline import (
         VideoReconOptions,
         probe_toolchain,
         reconstruct_from_video,

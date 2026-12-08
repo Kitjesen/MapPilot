@@ -97,7 +97,7 @@
 
 ## 10. [P2] WebRTC 连接正常被当作视频持续正常
 
-- 位置：[CameraFeed.tsx](../../../../web/src/components/CameraFeed.tsx:35)，
+- 位置：`web/src/components/CameraFeed.tsx:35`（历史组件），
   [useWHEP.ts](../../../../web/src/hooks/useWHEP.ts:90)。
 - 触发：启用可选 go2rtc/WebRTC 后，相机停止视频帧，但 ICE/PeerConnection 仍 connected。
 - 原因：hasVideo 与相机健康只取 whep.connected，并据此关闭 JPEG；没有以视频解码帧进展判定实时性。

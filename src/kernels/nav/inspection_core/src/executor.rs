@@ -1029,7 +1029,7 @@ impl Executor {
             self.advance_or_finish(now_s, false);
             return;
         }
-        self.fail(reason, 0.0);
+        self.fail(reason, now_s);
     }
 
     fn reset_arrival_stability(&mut self) {

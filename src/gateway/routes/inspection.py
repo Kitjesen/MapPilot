@@ -1416,7 +1416,7 @@ async def get_task(gw, task_id: str):
     return ensure_inspection_task_timeline(gw).query(task_id)
 
 
-def register_inspection_routes(app, gw) -> None:
+def register_inspection_routes(app, gw, *, profile: str = "full") -> None:
     if gw is None:
         return
 
@@ -1739,4 +1739,5 @@ def register_inspection_routes(app, gw) -> None:
             return rejection
         return await start_inspection_task(body)
 
-    register_inspection_schedule_routes(app, gw, dispatch_scheduled_task, validate_scheduled_route)
+    if profile != "compact":
+        register_inspection_schedule_routes(app, gw, dispatch_scheduled_task, validate_scheduled_route)

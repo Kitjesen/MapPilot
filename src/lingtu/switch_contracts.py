@@ -227,19 +227,6 @@ def map_identity_as_record(identity: MapIdentity | None) -> dict[str, Any] | Non
     }
 
 
-def optional_map_identity_from_native(
-    value: Any,
-    *,
-    field_name: str,
-) -> MapIdentity | None:
-    """Parse one native optional-map record."""
-
-    if not isinstance(value, Mapping):
-        raise RuntimeError(f"native {field_name} identity is missing")
-    present = required_bool(value.get("present"), f"native {field_name} present")
-    return map_identity_from_native(value, field_name=field_name) if present else None
-
-
 def map_identity_from_native(value: Any, *, field_name: str) -> MapIdentity:
     """Parse one required native map record."""
 
@@ -396,7 +383,6 @@ __all__ = [
     "map_identity_from_record",
     "new_product_session_id",
     "occupancy_artifact",
-    "optional_map_identity_from_native",
     "pointcloud_artifact",
     "required_bool",
     "required_positive_int",

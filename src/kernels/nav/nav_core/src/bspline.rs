@@ -158,7 +158,7 @@ pub fn evaluate_de_boor_nd(
     if rows == 0 || cols <= degree || knots.len() <= last_knot || out.len() < rows {
         return;
     }
-    if rows == 3 && degree <= 3 && last_knot >= 2 * degree + 1 {
+    if rows == 3 && degree <= 3 && last_knot > 2 * degree {
         let v = evaluate_de_boor_3d(controls, cols, degree, last_knot, knots, false, 0.0, u);
         out[0] = v[0];
         out[1] = v[1];
@@ -166,7 +166,7 @@ pub fn evaluate_de_boor_nd(
         return;
     }
     let bounded = u.max(knots[degree]).min(knots[last_knot - degree]);
-    let knot = if last_knot >= 2 * degree + 1 {
+    let knot = if last_knot > 2 * degree {
         find_knot_span(knots, degree, last_knot, false, 0.0, bounded)
     } else {
         degree

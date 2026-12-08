@@ -180,8 +180,11 @@ test('a failed connection closes promptly and reconnects with bounded backoff', 
   manager.stop()
 })
 
-test('a WHEP offer that never receives an answer times out and retries', async () => {
+test('a WHEP offer that never receives an answer times out and retries', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const posted = new Deferred<void>()
   const { runtime, peers } = setup(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+    posted.resolve()
     init?.signal?.addEventListener(
       'abort',
       () => reject(new DOMException('aborted', 'AbortError')),
@@ -196,7 +199,9 @@ test('a WHEP offer that never receives an answer times out and retries', async (
   })
   manager.start()
   peers[0].resolveOffer()
-  await new Promise(resolve => setTimeout(resolve, 80))
+  await posted.promise
+  t.mock.timers.tick(10)
+  await manager.settled()
 
   assert.equal(peers[0].closed, true)
   assert.ok(events.includes('error:signalling'))

@@ -43,7 +43,7 @@ _TUNING_ENVIRONMENT = {
     "control_loop_deadline_miss_ratio_limit": "LINGTU_NAV_CONTROL_LOOP_DEADLINE_MISS_RATIO_LIMIT",
     "control_loop_p95_utilization_limit": "LINGTU_NAV_CONTROL_LOOP_P95_UTILIZATION_LIMIT",
     "localization_health_max_age_s": "LINGTU_NAV_LOCALIZATION_HEALTH_MAX_AGE_S",
-    "driver_control_max_age_s": "LINGTU_DRIVER_CONTROL_MAX_AGE_S",
+    "driver_control_max_age_s": "LINGTU_NAV_DRIVER_CONTROL_MAX_AGE_S",
     "odom_max_age_s": "LINGTU_NAV_ODOM_MAX_AGE_S",
     "tf_max_age_s": "LINGTU_NAV_TF_MAX_AGE_S",
     "cloud_max_age_s": "LINGTU_NAV_CLOUD_MAX_AGE_S",

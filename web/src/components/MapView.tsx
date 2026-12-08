@@ -249,7 +249,7 @@ export function MapView({
 
   const nameValidator = (v: string) => {
     if (!/^[a-zA-Z0-9_-]+$/.test(v)) return '仅支持字母、数字、下划线和横线'
-    if (v.length > 32) return '名称过长 (最多 32 字符)'
+    if (v.length > 32) return '最多 32 字符'
     return null
   }
 
@@ -343,18 +343,17 @@ export function MapView({
         title={useMapTarget?.action === 'map' ? '基于此图续建图' : useMapTarget?.action === 'explore' ? '基于此图探索' : '使用此地图导航'}
         message={<>
           <p>{useMapTarget?.action === 'map'
-            ? '加载所选地图并继续建图，完成后可另存或覆盖。'
+            ? '加载此图继续建图。'
             : useMapTarget?.action === 'explore'
-            ? '加载所选地图并继续自主探索未知区域。'
+            ? '加载此图开始探索。'
             : session?.product === 'map'
-            ? '将结束本次建图并加载所选地图，随后在导航页选择目标并预览路线。'
-            : '将停止当前任务并加载所选地图，随后在导航页选择目标并预览路线。'}</p>
+            ? '结束建图并加载此图导航。'
+            : '加载此图进入导航。'}</p>
           <label className={styles.poseOption}>
             <input type="checkbox" checked={useInitialPose} onChange={event => setUseInitialPose(event.target.checked)} />
             指定初始位姿
           </label>
-          {useInitialPose ? <>
-            <p>填写机身在所选地图中的位置与航向。</p>
+          {useInitialPose ? (
             <div className={styles.poseFields}>
               {(['x', 'y', 'z', 'yaw'] as const).map(key => <label key={key}>
                 {key === 'yaw' ? '航向（°）' : `${key.toUpperCase()}（m）`}
@@ -362,7 +361,7 @@ export function MapView({
                   onChange={event => setInitialPose(value => ({ ...value, [key]: event.target.value }))} />
               </label>)}
             </div>
-          </> : <p>优先尝试此地图的上次定位；匹配失败后自动全局搜索。已知当前位置时可指定初值。</p>}
+          ) : <p>未指定时自动重定位。</p>}
         </>}
         confirmLabel={useMapTarget?.action === 'map' ? '开始续建图' : useMapTarget?.action === 'explore' ? '开始探索' : '切换导航'}
         onCancel={() => setUseMapTarget(null)}
@@ -464,7 +463,7 @@ export function MapView({
         open={saveOpen}
         nonBlocking
         title="保存地图"
-        message={`${capacityNotice ? `${capacityNotice} ` : ''}保存当前建图存档；同名会覆盖原地图。`}
+        message={`${capacityNotice ? `${capacityNotice} ` : ''}同名会覆盖原地图。`}
         placeholder="例如 building_2f"
         confirmLabel="保存"
         icon={<Save size={18} />}
@@ -494,7 +493,7 @@ export function MapView({
       <ConfirmModal
         open={deleteFrom != null}
         title="删除地图"
-        message={`确定要删除地图 "${deleteFrom}" 吗？此操作无法撤销。`}
+        message={`删除「${deleteFrom}」？无法撤销。`}
         confirmLabel="删除"
         danger
         onConfirm={confirmDelete}

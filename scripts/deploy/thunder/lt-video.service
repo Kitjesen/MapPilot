@@ -1,11 +1,17 @@
 [Unit]
-Description=LingTu native camera WebRTC preview
+Description=LingTu pure-Rust camera WebRTC preview (lingtu_camera_webrtc + lingtu_video_enc + lingtu_whep)
 After=network-online.target
 Wants=network-online.target
+PartOf=lt-stack.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 Group=lingtu
+# Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
+LimitMEMLOCK=256M
+LimitNOFILE=65536
 UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current

@@ -27,6 +27,7 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
   const materials = new Set<THREE.Material>()
   const textures = new Set<THREE.Texture>()
   obj.traverse(child => {
+    if (child instanceof THREE.InstancedMesh) child.dispose()
     const mesh = child as THREE.Mesh
     if (mesh.geometry) geometries.add(mesh.geometry)
     if (mesh.material) (Array.isArray(mesh.material) ? mesh.material : [mesh.material])
@@ -141,35 +142,35 @@ export function createSemanticSceneGraphLayer(
   const textures: THREE.CanvasTexture[] = []
   for (const obj of sceneGraph.objects) {
     const [tx, ty, tz] = lingtuToThree([obj.x, obj.y, obj.z ?? 0.5])
-    const sphereGeo = new THREE.SphereGeometry(0.2, 8, 8)
+    const sphereGeo = new THREE.SphereGeometry(0.08, 8, 8)
     const conf = Math.max(0, Math.min(1, obj.confidence ?? 0.5))
-    const sphereMat = new THREE.MeshBasicMaterial({ color: new THREE.Color().setHSL(conf * 0.33, 1, 0.55) })
+    const sphereMat = new THREE.MeshBasicMaterial({ color: new THREE.Color().setHSL(conf * 0.33, 0.85, 0.55) })
     const sphere = new THREE.Mesh(sphereGeo, sphereMat)
     sphere.position.set(tx, ty, tz)
     group.add(sphere)
 
     const lineGeo = new THREE.BufferGeometry()
     lineGeo.setAttribute('position', new THREE.Float32BufferAttribute([tx, 0, tz, tx, ty, tz], 3))
-    group.add(new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0x44ffaa, opacity: 0.5, transparent: true })))
+    group.add(new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0x44ffaa, opacity: 0.35, transparent: true })))
 
     const cv = document.createElement('canvas')
-    cv.width = 256; cv.height = 64
+    cv.width = 160; cv.height = 44
     const ctx = cv.getContext('2d')
     if (!ctx) continue
-    ctx.fillStyle = 'rgba(8,10,24,0.82)'
+    ctx.fillStyle = 'rgba(10,14,24,0.82)'
     ctx.beginPath()
-    ;(ctx as CanvasRenderingContext2D & { roundRect: (...args: unknown[]) => void }).roundRect(2, 2, 252, 60, 8)
+    ;(ctx as CanvasRenderingContext2D & { roundRect: (...args: unknown[]) => void }).roundRect(2, 2, 156, 40, 8)
     ctx.fill()
-    ctx.font = 'bold 26px sans-serif'
-    ctx.fillStyle = '#a5f3fc'
+    ctx.font = '600 20px sans-serif'
+    ctx.fillStyle = '#bae6fd'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText(obj.label, 128, 32)
+    ctx.fillText(obj.label, 80, 22)
     const tex = new THREE.CanvasTexture(cv)
     textures.push(tex)
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }))
-    sprite.position.set(tx, ty + 0.9, tz)
-    sprite.scale.set(2.2, 0.55, 1)
+    sprite.position.set(tx, ty + 0.36, tz)
+    sprite.scale.set(0.65, 0.18, 1)
     group.add(sprite)
   }
   return { group, textures }

@@ -470,23 +470,25 @@ def test_cpp_camera_service_uses_shm_as_default_image_data_plane():
     from lingtu.assembly.config.camera import camera_environment
     from runtime.config import CameraConfig
 
-    source = Path("src/drivers/real/camera/native/camera_dds.cpp").read_text(encoding="utf-8")
-    contract = Path("src/drivers/real/camera/native/shm_frame_ring.hpp").read_text(encoding="utf-8")
+    source = Path("src/kernels/media/camera_rt/src/camera_dds.rs").read_text(encoding="utf-8")
+    runner = Path("src/kernels/media/camera_rt/src/bin/lingtu_camera_dds.rs").read_text(encoding="utf-8")
+    contract = Path("src/kernels/media/camera_rt/src/shm.rs").read_text(encoding="utf-8")
     service = Path("scripts/deploy/thunder/lt-camera.service").read_text(encoding="utf-8")
 
     settings_dir = Path("config/system/settings")
     settings = yaml.safe_load((settings_dir / "camera.yaml").read_text(encoding="utf-8"))["camera"]
-    assert "publish_image_dds{lingtu::settings::camera::camera::shm::publish_image_dds}" in source
+    assert "publish_image_dds: settings::SHM_PUBLISH_IMAGE_DDS" in source
     assert settings["shm"]["publish_image_dds"] is False
     assert "inline constexpr bool publish_image_dds = false;" in generate(settings_dir)
     assert camera_environment(settings, CameraConfig(), include_video=False)["LINGTU_CAMERA_PUBLISH_IMAGE_DDS"] == "0"
     assert "EnvironmentFile=-/run/lingtu/session.env" in service
     assert "Environment=LINGTU_CAMERA_PUBLISH_IMAGE_DDS=1" not in service
-    assert 'arg == "--publish-image-dds"' in source
-    assert "FrameWriter color_shm" in source
-    assert "FrameWriter depth_shm" in source
-    assert "FrameWriter info_shm" in source
-    assert "kSchemaVersion = 1" in contract
+    assert '"--publish-image-dds" =>' in source
+    assert "let mut color_shm =" in runner
+    assert "let mut depth_shm =" in runner
+    assert "let mut info_shm =" in runner
+    assert "FrameWriter::open(" in runner
+    assert "SHM_SCHEMA_VERSION: u16 = 1" in contract
     assert "payload_crc32" in contract
 
 

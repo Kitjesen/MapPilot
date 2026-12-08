@@ -212,38 +212,6 @@ def validate_tf_contract(data: dict[str, Any]) -> list[str]:
     return errors
 
 
-def validate_gazebo_bridge_contract(contract_topics: set[str]) -> tuple[list[str], set[str]]:
-    """Validate generated Gazebo bridge LingTu topics against the contract."""
-
-    try:
-        root_src = os.path.join(ROOT_DIR, "src")
-        for path in (ROOT_DIR, root_src):
-            if path not in sys.path:
-                sys.path.insert(0, path)
-        from sim.adapters.gazebo.gazebo_bridge import GazeboBridgeConfig
-    except Exception as exc:
-        return [f"  ERROR: cannot import GazeboBridgeConfig: {exc}"], set()
-
-    errors: list[str] = []
-    used: set[str] = set()
-    cfg = GazeboBridgeConfig()
-    for name, topic in sorted(cfg.required_lingtu_topics().items()):
-        if RUNTIME_TOPIC_VALUE_RE.fullmatch(topic):
-            used.add(topic)
-            if topic not in contract_topics:
-                errors.append(f"  ERROR: Gazebo bridge topic {name}={topic} not in contract")
-        elif not topic.startswith("/lingtu/gazebo/"):
-            errors.append(f"  ERROR: Gazebo bridge topic {name}={topic} has unexpected namespace")
-
-    for name, topic in sorted(cfg.raw_ros_topics().items()):
-        if topic.startswith(("/nav/", "/slam/")):
-            errors.append(
-                f"  ERROR: raw Gazebo topic {name} must not publish directly into "
-                f"runtime namespaces: {topic}"
-            )
-    return errors, used
-
-
 def _format_is_declared(format_name: str, declared_formats: set[str]) -> bool:
     return (
         format_name in declared_formats
@@ -458,16 +426,6 @@ def main() -> int:
             print(err)
     else:
         info("  OK: topic payload formats declared for contract endpoints")
-
-    print("\nChecking: Gazebo bridge generated topics")
-    gazebo_errors, gazebo_topics = validate_gazebo_bridge_contract(contract_topics)
-    used_topics.update(gazebo_topics)
-    if gazebo_errors:
-        errors.extend(gazebo_errors)
-        for err in gazebo_errors:
-            print(err)
-    else:
-        info(f"  OK: {len(gazebo_topics)} Gazebo runtime topics are in contract")
 
     print("\nChecking: grpc_gateway.yaml")
     if os.path.exists(GATEWAY_PATH):

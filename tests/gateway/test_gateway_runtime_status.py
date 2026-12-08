@@ -163,19 +163,6 @@ class _FilesystemMapdClient:
         return {"action": action, "success": False, "reason_code": "unsupported_test_action"}
 
 
-def test_diagnostics_plugin_catalog_route():
-    from gateway.gateway_module import GatewayModule
-    from gateway.routes.diagnostics import clear_diagnostics_cache
-
-    clear_diagnostics_cache()
-
-    gateway = GatewayModule()
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/diagnostics/plugins")())
-
-    assert payload["schema_version"] == 1
-    assert "gateway" in payload["categories"]
-
-
 def test_localization_status_covers_product_states():
     from gateway.gateway_module import GatewayModule
     from gateway.services.runtime_status import build_localization_status
@@ -1355,6 +1342,11 @@ def test_localizer_health_topic_recovered_marks_gateway_ready_when_icp_quality_i
             "localizer_health_fitness": 0.0215,
             "relocalization_supported": True,
             "saved_map_relocalization_supported": True,
+            "global_relocalization_supported": True,
+            "track_against_map": {
+                "enabled": True,
+                "global_cooldown_remaining_s": 12.5,
+            },
             "restart_recovery_supported": True,
             "recovery_method": "relocalize_service",
             "relocalization_state": "idle",
@@ -1372,10 +1364,46 @@ def test_localizer_health_topic_recovered_marks_gateway_ready_when_icp_quality_i
     assert payload["localizer_health_fitness"] == 0.0215
     assert payload["relocalization_supported"] is True
     assert payload["saved_map_relocalization_supported"] is True
+    assert payload["global_relocalization_supported"] is True
+    assert payload["map_tracking"]["global_cooldown_remaining_s"] == 12.5
     assert payload["restart_recovery_supported"] is True
     assert payload["recovery_method"] == "relocalize_service"
     assert payload["relocalization_state"] == "idle"
     assert payload["reasons"] == []
+
+
+# Native SLAM confidence in (0, 0.5) must not satisfy legacy residual icp_ok < 0.5.
+def test_native_low_confidence_unhealthy():
+    from gateway.services.runtime_status import localizer_algorithm_healthy
+
+    low_conf = {
+        "health_source": "slam_runtime",
+        "state": "TRACKING",
+        "confidence": 0.25,
+        "quality": 0.25,
+        "pose_fresh": True,
+        "localizer_health_fitness": 0.02,
+    }
+    assert localizer_algorithm_healthy(low_conf, 0.25) is False
+
+    stale_pose = {
+        "health_source": "slam_runtime",
+        "state": "TRACKING",
+        "confidence": 0.90,
+        "quality": 0.90,
+        "pose_fresh": False,
+        "localizer_health_fitness": 0.02,
+    }
+    assert localizer_algorithm_healthy(stale_pose, 0.90) is False
+
+    healthy = {
+        "health_source": "slam_runtime",
+        "state": "TRACKING",
+        "confidence": 0.85,
+        "quality": 0.85,
+        "pose_fresh": True,
+    }
+    assert localizer_algorithm_healthy(healthy, 0.85) is True
 
 
 
@@ -1632,8 +1660,7 @@ def test_runtime_dataflow_route_exposes_product_runtime_observability(monkeypatc
         ("teleop_avoid", None),
         ("map", None),
         ("nav", None),
-        ("tracking", None),
-        ("inspection", None),
+        ("nav", "semantic"),
         ("explore", "live"),
         ("explore", "map"),
     ],

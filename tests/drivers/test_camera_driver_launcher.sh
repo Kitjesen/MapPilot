@@ -2,9 +2,13 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 tmp="$(mktemp -d)"
-trap 'rm -f "$tmp/dds" "$tmp/out"; rmdir "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@"\n' > "$tmp/dds"
 chmod +x "$tmp/dds"
+mkdir -p "$tmp/usb/1-1" "$tmp/usb/1-2"
+echo 2bc5 > "$tmp/usb/1-1/idVendor"
+echo 8086 > "$tmp/usb/1-2/idVendor"
+export LINGTU_USB_SYSFS_DIR="$tmp/usb"
 export LINGTU_CAMERA_DDS_BIN="$tmp/dds"
 export LINGTU_ORBBEC_CAPTURE_BIN=/bin/true
 export LINGTU_REALSENSE_CAPTURE_BIN=/bin/true
@@ -30,4 +34,10 @@ if grep -qx test-d435i "$tmp/out"; then exit 1; fi
 if LINGTU_CAMERA_DRIVER=unknown bash "$root/scripts/deploy/thunder/run_camera_dds.sh" > "$tmp/out" 2>&1; then
   echo 'unsupported driver accepted' >&2; exit 1
 fi
+# Unplugged camera waits with a precise status instead of exiting into a restart loop.
+rm "$tmp/usb/1-1/idVendor"
+if LINGTU_CAMERA_DRIVER=orbbec_native timeout 2 bash "$root/scripts/deploy/thunder/run_camera_dds.sh" > "$tmp/out" 2>&1; then
+  echo 'missing camera did not wait' >&2; exit 1
+fi
+grep -q 'camera device not detected' "$tmp/status.json"
 echo 'camera driver launcher: PASS'

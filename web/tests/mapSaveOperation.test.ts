@@ -267,18 +267,19 @@ test('successful save with skipped PGO does not claim optimization or navigation
     } },
   })
   assert.equal(status.state, 'saved')
-  assert.match(status.summary!, /优化未完成（连续轨迹约束不完整）/)
-  assert.doesNotMatch(status.summary!, /优化已完成/)
-  assert.match(status.summary!, /动态点清理完成/)
+  assert.match(status.summary!, /未优化：连续轨迹约束不完整/)
+  assert.doesNotMatch(status.summary!, /已优化|（/)
+  assert.match(status.summary!, /已清理动态点/)
   assert.equal(status.detail, '地图已保存')
   assert.doesNotMatch(status.detail, /保存成功不等于可走/)
   assert.equal(status.location, '机载地图 / warehouse')
   const unconfirmed = savedMapStatus({ ...admission(), success: true })
-  assert.match(unconfirmed.summary!, /优化未完成.*动态点清理未确认/)
+  assert.match(unconfirmed.summary!, /未优化.*未清理动态点/)
+  assert.doesNotMatch(unconfirmed.summary!, /（/)
   const completed = savedMapStatus({ ...admission(), success: true, operation: { processing: {
     optimization: { success: true, performed: true }, cleanup: { success: true },
   } } })
-  assert.match(completed.summary!, /优化已完成；动态点清理完成/)
+  assert.match(completed.summary!, /已优化 · 已清理动态点/)
 })
 
 test('both save callbacks continue the pending operation without resubmitting or requiring mapping mode', async () => {
@@ -445,7 +446,7 @@ test('reoptimization keeps the native failure reason', async () => {
     assert.ok(error instanceof MapSaveError)
     assert.equal(error.result.reason_code, 'patch_bundle_incomplete')
     assert.equal(error.message, 'Original scans are missing.')
-    assert.match(mapSaveReason(error.result), /缺少完整的分帧扫描或位姿/)
+    assert.match(mapSaveReason(error.result), /扫描数据不完整/)
     return true
   })
 })
@@ -643,7 +644,7 @@ test('expired snapshot retry keeps the operation reason for the history recovery
   await assert.rejects(retryMapSaveOperation('failed-1'), error => {
     assert.ok(error instanceof MapSaveError)
     assert.equal(error.result.operation_id, 'failed-1')
-    assert.equal(mapSaveReason(error.result.operation!), '原建图会话已结束，请重新保存地图。')
+    assert.equal(mapSaveReason(error.result.operation!), '建图会话已结束')
     assert.match(mapSaveReason(error.result.operation!, true), /snapshot_session_expired/)
     return true
   })
@@ -670,4 +671,78 @@ test('map save pipeline maps live phases, failures, and completion processing no
   assert.deepEqual(saved.map(s => s.status), ['done', 'done', 'done', 'done', 'done'])
   assert.equal(saved[1].note, '已优化')
   assert.equal(saved[2].note, '已清理')
+})
+
+test('shared SaveMap contract: WAITING_SNAPSHOT 202 polls to SUCCEEDED and snapshot_timeout rejects', async () => {
+  const waitingAdmission: SaveMapResult = {
+    schema_version: 1,
+    ok: true,
+    success: null,
+    accepted: true,
+    operation_id: 'save-42',
+    name: 'live_site',
+    operation: {
+      operation_id: 'save-42',
+      state: 'WAITING_SNAPSHOT',
+      phase: 'CAPTURE',
+      source_saved: false,
+    },
+    ts: 100,
+  }
+  const pollReplies: SaveMapResult[] = [
+    {
+      schema_version: 1,
+      ok: true,
+      success: true,
+      operation_id: 'save-42',
+      operation: { operation_id: 'save-42', state: 'RUNNING', phase: 'BUILD_ARTIFACTS', source_saved: true },
+      ts: 101,
+    },
+    {
+      schema_version: 1,
+      ok: true,
+      success: true,
+      operation_id: 'save-42',
+      operation: {
+        operation_id: 'save-42',
+        state: 'SUCCEEDED',
+        phase: 'DONE',
+        source_saved: true,
+        processing: {
+          optimization: { performed: true, reason_code: 'optimized' },
+          cleanup: { performed: true, success: true, reason_code: 'cleaned' },
+        },
+      },
+      ts: 102,
+    },
+  ]
+  globalThis.fetch = async () => new Response(JSON.stringify(pollReplies.shift()), { status: 200 })
+
+  const done = await waitForMapSaveOperation(waitingAdmission, {
+    timeoutMs: 1_000,
+    pollIntervalMs: 0,
+  })
+  assert.equal(done.state, 'saved')
+  assert.equal(done.result.operation?.state, 'SUCCEEDED')
+  assert.equal(done.result.operation?.processing?.cleanup?.reason_code, 'cleaned')
+
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    schema_version: 1,
+    ok: true,
+    success: true,
+    operation_id: 'save-42',
+    operation: {
+      operation_id: 'save-42',
+      state: 'FAILED',
+      phase: 'CAPTURE',
+      reason_code: 'snapshot_timeout',
+      message: 'Map save timed out waiting for snapshot.',
+    },
+    ts: 103,
+  }), { status: 200 })
+
+  await assert.rejects(
+    waitForMapSaveOperation(waitingAdmission, { timeoutMs: 1_000, pollIntervalMs: 0 }),
+    error => error instanceof MapSaveError && error.message.includes('timed out'),
+  )
 })

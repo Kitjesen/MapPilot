@@ -155,6 +155,9 @@ pub struct OnlineLoopBackend {
     dropped_frames: usize,
     optimizations: usize,
     optimization_failures: usize,
+    next_patch_idx: usize,
+    stamp_offset_s: f64,
+    needs_stamp_rebase: bool,
 }
 
 impl OnlineLoopBackend {
@@ -173,6 +176,9 @@ impl OnlineLoopBackend {
             dropped_frames: 0,
             optimizations: 0,
             optimization_failures: 0,
+            next_patch_idx: 0,
+            stamp_offset_s: 0.0,
+            needs_stamp_rebase: false,
         })
     }
 
@@ -208,6 +214,21 @@ impl OnlineLoopBackend {
         self.dropped_frames = 0;
         self.optimizations = 0;
         self.optimization_failures = 0;
+        self.next_patch_idx = 0;
+        self.stamp_offset_s = 0.0;
+        self.needs_stamp_rebase = false;
+    }
+
+    fn effective_stamp_s(&self, raw_stamp_s: f64) -> f64 {
+        if self.needs_stamp_rebase {
+            if let Some(last) = self.keyframes.last() {
+                if raw_stamp_s <= last.stamp_s {
+                    return last.stamp_s + 0.1;
+                }
+            }
+            return raw_stamp_s;
+        }
+        raw_stamp_s + self.stamp_offset_s
     }
 
     pub fn should_accept_keyframe(
@@ -222,7 +243,11 @@ impl OnlineLoopBackend {
         let Some(last) = self.keyframes.last() else {
             return true;
         };
-        if !stamp_s.is_finite() || stamp_s <= last.stamp_s {
+        if !stamp_s.is_finite() {
+            return false;
+        }
+        let eff_stamp = self.effective_stamp_s(stamp_s);
+        if eff_stamp <= last.stamp_s {
             return false;
         }
         if force {
@@ -231,7 +256,7 @@ impl OnlineLoopBackend {
         let cur = pose_to_opt(odom_pose);
         let dist = pose_translation_distance(last.raw_odom, cur);
         let yaw = pose_yaw_difference(last.raw_odom, cur);
-        let dt = stamp_s - last.stamp_s;
+        let dt = eff_stamp - last.stamp_s;
         if self.cfg.keyframe_min_interval_s > 0.0 && dt < self.cfg.keyframe_min_interval_s {
             return false;
         }
@@ -273,9 +298,22 @@ impl OnlineLoopBackend {
         };
         let odom_opt = pose_to_opt(odom_pose);
         let initial_map_opt = initial_map_pose.map(pose_to_opt);
+        if self.needs_stamp_rebase {
+            if let Some(last) = self.keyframes.last() {
+                self.stamp_offset_s = if stamp_s <= last.stamp_s {
+                    (last.stamp_s - stamp_s) + 0.1
+                } else {
+                    0.0
+                };
+            } else {
+                self.stamp_offset_s = 0.0;
+            }
+            self.needs_stamp_rebase = false;
+        }
+        let adj_stamp_s = stamp_s + self.stamp_offset_s;
         let loops_before = self.backend.loops();
         let loop_res = match self.backend.append_anchored(
-            stamp_s,
+            adj_stamp_s,
             odom_opt,
             initial_map_opt,
             &body_cloud,
@@ -291,9 +329,11 @@ impl OnlineLoopBackend {
         };
 
         let index = self.keyframes.len();
-        let patch_name = format!("patch_{index:06}.pcd");
+        let patch_num = self.next_patch_idx.max(index);
+        self.next_patch_idx = patch_num + 1;
+        let patch_name = format!("patch_{patch_num:06}.pcd");
         self.keyframes.push(KeyframeRecord {
-            stamp_s,
+            stamp_s: adj_stamp_s,
             patch_name,
             raw_odom: odom_opt,
             body_cloud,
@@ -432,33 +472,58 @@ impl OnlineLoopBackend {
         let timestamps = load_keyframe_timestamps(&map_dir.join("keyframes.timestamps.txt"));
 
         self.reset();
+        let mut last_stamp_s = 0.0_f64;
         for (idx, kf) in keyframes.iter().enumerate() {
             let patch_path = patches_dir.join(&kf.patch_name);
             let cloud = read_point_cloud(&patch_path)?;
             if cloud.is_empty() {
                 continue;
             }
-            let stamp_s = timestamps
+            let restored_idx = self.keyframes.len();
+            let raw_stamp = timestamps
                 .get(idx)
                 .copied()
                 .filter(|t| t.is_finite())
                 .unwrap_or((idx + 1) as f64);
+            let stamp_s = if restored_idx > 0 && raw_stamp <= last_stamp_s {
+                last_stamp_s + 0.1
+            } else {
+                raw_stamp
+            };
+            last_stamp_s = stamp_s;
             let raw_odom = raw_keyframes
                 .as_ref()
                 .and_then(|v| v.get(idx))
                 .map(|r| r.pose)
                 .unwrap_or(kf.pose);
 
+            // Replay archived poses without re-running live loop detection against already-closed poses.
+            let archived_rec = LtMapOptOnlineLoopResult {
+                current: restored_idx,
+                stamp_s,
+                previous: -1,
+                accepted: 0,
+                ..LtMapOptOnlineLoopResult::default()
+            };
             let res = self
                 .backend
-                .append(stamp_s, kf.pose, &cloud, false, None)
+                .append_anchored(
+                    stamp_s,
+                    kf.pose,
+                    None,
+                    &cloud,
+                    false,
+                    Some((&archived_rec, &[])),
+                )
                 .map_err(|e| format!("restore_append_failed: {e}"))?;
             let target_frames = self
                 .backend
-                .record_target_frames(self.keyframes.len())
+                .record_target_frames(restored_idx)
                 .map(|s| s.to_vec())
                 .unwrap_or_default();
-            self.preview.add_transformed_points(&cloud, kf.pose);
+            if let Some(num) = parse_patch_number(&kf.patch_name) {
+                self.next_patch_idx = self.next_patch_idx.max(num + 1);
+            }
             self.keyframes.push(KeyframeRecord {
                 stamp_s,
                 patch_name: kf.patch_name.clone(),
@@ -467,9 +532,17 @@ impl OnlineLoopBackend {
             });
             self.loop_results.push((res, target_frames));
         }
+        self.next_patch_idx = self.next_patch_idx.max(self.keyframes.len());
+        self.needs_stamp_rebase = !self.keyframes.is_empty();
+        self.rebuild_preview();
         self.revision += 1;
         Ok(self.keyframes.len())
     }
+}
+
+fn parse_patch_number(name: &str) -> Option<usize> {
+    let stem = name.strip_prefix("patch_")?.strip_suffix(".pcd")?;
+    stem.parse::<usize>().ok()
 }
 
 #[allow(clippy::too_many_arguments)]

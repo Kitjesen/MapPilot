@@ -82,6 +82,50 @@ export function currentNativeLocalPath(native: RecordValue | null | undefined,
   return projectScenePath(points, native.planning_frame_id)
 }
 
+function hasNonZeroTwist(value: unknown, threshold = 0.001): boolean {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as RecordValue
+  const linear = rec.linear as RecordValue | undefined
+  const angular = rec.angular as RecordValue | undefined
+  const nums = [rec.vx, rec.vy, rec.wz, linear?.x, linear?.y, angular?.z]
+  return nums.some(v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) > threshold)
+}
+
+/** Detect active operator teleop/avoidance motion across Rust navd and Gateway snapshots. */
+export function hasRequestedTeleopMotion(params: {
+  connected: boolean
+  nativeFresh: boolean
+  nativeStatus: RecordValue | null | undefined
+  cmdVel?: { active_source?: string; operator_motion?: RecordValue | null } | null
+  avoidModeActive: boolean
+  localPath: { points?: readonly unknown[]; stamp_s?: number | null } | null | undefined
+  nowS: number
+}): boolean {
+  if (!params.connected) return false
+  if (params.nativeFresh && params.nativeStatus) {
+    const legacyTeleop = params.nativeStatus.teleop as RecordValue | undefined
+    if (hasNonZeroTwist(legacyTeleop?.request)) return true
+    if (params.nativeStatus.active_cmd_source === 'teleop') return true
+    const opMotion = (params.cmdVel?.operator_motion ?? params.nativeStatus.operator_motion) as RecordValue | undefined
+    const opStatus = opMotion?.status as RecordValue | undefined
+    if (opStatus?.has_active_sample === true) return true
+    if (hasNonZeroTwist(opMotion?.teleop_output)) return true
+    const mode = params.nativeStatus.control_mode
+    if ((mode === 'teleop_avoid' || mode === 'teleop') && hasNonZeroTwist(params.nativeStatus.final_cmd_vel)) {
+      return true
+    }
+  }
+  if (
+    params.avoidModeActive
+    && Array.isArray(params.localPath?.points)
+    && params.localPath.points.length > 0
+    && freshSource(params.localPath.stamp_s, params.nowS)
+  ) {
+    return true
+  }
+  return false
+}
+
 export function scanCanStandAlone(scan: { count: number; frameId: string | null; epoch: number | null },
   map: { count: number; frameId: string | null; epoch: number | null }): boolean {
   return map.count === 0 && scan.count > 0 && scan.frameId === 'map' && scan.epoch !== null

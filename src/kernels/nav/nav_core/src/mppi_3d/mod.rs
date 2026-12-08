@@ -644,7 +644,6 @@ impl Mppi3dController {
         if !self.aligning_heading {
             self.align_turn_dir = 0;
         }
-
         // 3. Check starting 3D clearance & whether monotonic-ESDF margin departure is active.
         let cyl_rad = grid.grid.cylinder_radius().max(0.10);
         let cyl_off = grid.grid.cylinder_offset().max(0.0);
@@ -682,6 +681,8 @@ impl Mppi3dController {
             0.0
         };
 
+        // Hysteresis for large initial heading alignment (prevents wide corner swing).
+        // Do not latch in-place alignment while actively dodging dynamic obstacles, where
         // 4. Compute in-flight command-delay feedforward (exact 60 ms ZOH over `cmd_hist`) +
         //    precompute dynamic-obstacle trajectory positions and flat-floor slices once per tick.
         let init_exec_u = if measured_vel.vx.is_finite()
@@ -950,11 +951,12 @@ impl Mppi3dController {
         }
 
         // Backing away from stairs onto a flat landing uses normal `cfg_v_max` (not the forward
-        // stair-approach speed cap) so bay-pullout arcs can clear oncoming actors cleanly.
+        // stair-approach speed cap) so bay-pullout arcs can clear oncoming actors cleanly,
+        // while still respecting low task speed caps (< 0.35 m/s).
         let v_rev_max = if on_stair_footing {
-            v_max.clamp(0.45, 0.56)
+            v_max.clamp(0.45_f64.min(v_max), 0.56_f64.min(v_max))
         } else {
-            (0.85 * cfg_v_max).clamp(0.35, 0.72)
+            (0.85 * cfg_v_max).clamp(0.35_f64.min(cfg_v_max), 0.72_f64.min(cfg_v_max))
         };
         let mut relaxed_dyn = false;
         let mut reverse_yielding = false;
@@ -1100,7 +1102,7 @@ impl Mppi3dController {
                 &mut feasible_count,
                 &mut best_eval,
             );
-            if best_k.is_none() {
+            if best_k.is_none() && saved_best_seq.is_none() {
                 relaxed_dyn = true;
                 self.eval_range(
                     0..rev_k,
@@ -1256,12 +1258,15 @@ impl Mppi3dController {
                     let mut rel_rev_feas = 0usize;
                     let mut rel_rev_eval = best_eval;
                     ctx.reverse_yield = true;
+                    // In tight corridors strict reverse already ran above, so escalate straight
+                    // to relaxed reverse; in open corridors try strict reverse before relaxed.
+                    relaxed_dyn = tight_corridor && !wide_open_dyn;
                     self.eval_range(
                         rev_start..rev_end,
                         &ctx,
                         flat_fast,
                         true,
-                        !tight_corridor && !wide_open_dyn,
+                        tight_corridor && !wide_open_dyn,
                         prune_margin,
                         &mut rel_rev_min,
                         &mut rel_rev_best,
@@ -1269,6 +1274,7 @@ impl Mppi3dController {
                         &mut rel_rev_eval,
                     );
                     if rel_rev_best.is_none() && (!tight_corridor || wide_open_dyn) {
+                        relaxed_dyn = true;
                         self.eval_range(
                             rev_start..rev_end,
                             &ctx,
@@ -1647,9 +1653,7 @@ impl Mppi3dController {
         }
 
         // 8. Shift warm-start horizon forward for next tick.
-        for t in 0..(HORIZON_STEPS - 1) {
-            self.u_seq[t] = u_star[t + 1];
-        }
+        self.u_seq[..(HORIZON_STEPS - 1)].copy_from_slice(&u_star[1..HORIZON_STEPS]);
         self.u_seq[HORIZON_STEPS - 1] = u_star[HORIZON_STEPS - 1];
 
         // 9. Shape immediate control command cleanly for physical actuator limits & min_speed_mps.
@@ -1731,7 +1735,8 @@ impl Mppi3dController {
         } else if execution_frozen || raw_cmd.vx < 0.08 {
             start_yaw_err
         } else {
-            let step_dir = if local_path.len() >= 3 {
+            
+            if local_path.len() >= 3 {
                 let lp = local_path[2];
                 let dx = lp[0] - pos[0];
                 let dy = lp[1] - pos[1];
@@ -1742,8 +1747,7 @@ impl Mppi3dController {
                 }
             } else {
                 0.0
-            };
-            step_dir
+            }
         };
         self.last_yaw_error_rad = exec_yaw_err;
         self.consecutive_blocked = 0;
@@ -1755,7 +1759,7 @@ impl Mppi3dController {
             yaw_error_rad: exec_yaw_err,
             min_clearance_m: star_eval.min_clearance_m,
             local_path,
-            margin_escaping: in_start_margin,
+            margin_escaping: star_eval.escaped_margin,
         }
     }
 

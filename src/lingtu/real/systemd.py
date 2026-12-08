@@ -85,6 +85,16 @@ class Systemd:
         )
         return result.returncode == 0
 
+    def stopping_needed(self, target: str) -> bool:
+        """Return whether *target* is active or in auto-restart backoff."""
+
+        result = self._run(
+            ["systemctl", "show", "-p", "ActiveState", "--value", target],
+            timeout_s=5.0,
+        )
+        state = (result.stdout or "").strip()
+        return result.returncode == 0 and state in {"active", "activating", "reloading", "deactivating"}
+
     def identity(self, target: str) -> dict[str, int | str]:
         """Return the exact live systemd invocation identity for *target*."""
 
@@ -241,11 +251,19 @@ class _ServiceInspector:
         if "dds" in spec.checks:
             observed["dds"] = self._dds(spec, blockers) if dds_check else {"checked": False}
         if "http" in spec.checks:
-            observed["http"] = self._http(service, blockers) if http_check else {"checked": False}
+            observed["http"] = (
+                self._http(service, blockers, environment=self._environment)
+                if http_check
+                else {"checked": False}
+            )
         if "whep" in spec.checks:
             status_files = observed.get("status_file", {}).get("files", [])
             endpoint = status_files[0].get("endpoint") if status_files else None
-            observed["whep"] = self._whep(blockers, endpoint=endpoint) if http_check else {"checked": False}
+            observed["whep"] = (
+                self._whep(blockers, endpoint=endpoint, environment=self._environment)
+                if http_check
+                else {"checked": False}
+            )
 
         return {
             service: {
@@ -334,8 +352,17 @@ class _ServiceInspector:
         return {"ok": not any(item.startswith("status_file_") for item in blockers), "files": rows}
 
     @staticmethod
-    def _whep(blockers: list[str], *, endpoint: str | None = None) -> dict[str, Any]:
-        url = endpoint or os.environ.get("LINGTU_WEBRTC_URL", "http://127.0.0.1:9090/whep/endpoint")
+    def _whep(
+        blockers: list[str],
+        *,
+        endpoint: str | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        env = environment if environment is not None else os.environ
+        url = endpoint or env.get(
+            "LINGTU_WEBRTC_URL",
+            os.environ.get("LINGTU_WEBRTC_URL", "http://127.0.0.1:9090/whep/endpoint"),
+        )
         scheme = urllib.parse.urlparse(url).scheme.lower()
         if scheme not in {"http", "https"}:
             blockers.append(f"whep_url_invalid_scheme:{scheme or 'missing'}")
@@ -343,9 +370,13 @@ class _ServiceInspector:
         status_code: int | None = None
         try:
             request = urllib.request.Request(url, method="OPTIONS")
+            timeout_raw = env.get(
+                "LINGTU_VIDEO_WHEP_CHECK_TIMEOUT",
+                os.environ.get("LINGTU_VIDEO_WHEP_CHECK_TIMEOUT", "1.0"),
+            )
             with urllib.request.urlopen(
                 request,
-                timeout=max(0.1, float(os.environ.get("LINGTU_VIDEO_WHEP_CHECK_TIMEOUT", "1.0"))),
+                timeout=max(0.1, float(timeout_raw)),
             ) as response:
                 status_code = int(getattr(response, "status", 0) or 0)
         except urllib.error.HTTPError as exc:
@@ -361,15 +392,24 @@ class _ServiceInspector:
         topics = list(spec.dds_topics or spec.topics)
         root = Path(__file__).resolve().parents[3]
         command = [
-            os.environ.get(
+            self._environment.get(
                 "LINGTU_DDS_PROBE_BIN",
-                str(root / "build" / "dds_probe" / "lingtu_dds_probe"),
+                os.environ.get(
+                    "LINGTU_DDS_PROBE_BIN",
+                    str(root / "build" / "dds_probe" / "lingtu_dds_probe"),
+                ),
             ),
             "--json",
             "--seconds",
-            os.environ.get("LINGTU_SERVICE_DDS_CHECK_TIMEOUT", "2.0"),
+            self._environment.get(
+                "LINGTU_SERVICE_DDS_CHECK_TIMEOUT",
+                os.environ.get("LINGTU_SERVICE_DDS_CHECK_TIMEOUT", "2.0"),
+            ),
             "--domain",
-            os.environ.get("LINGTU_DDS_DOMAIN_ID", "0"),
+            self._environment.get(
+                "LINGTU_DDS_DOMAIN_ID",
+                os.environ.get("LINGTU_DDS_DOMAIN_ID", "0"),
+            ),
             *topics,
         ]
         samples = {topic: 0 for topic in topics}
@@ -393,8 +433,17 @@ class _ServiceInspector:
         return {"ok": all(samples.values()), "checked": True, "topics": topics, "samples": samples}
 
     @staticmethod
-    def _http(service: str, blockers: list[str]) -> dict[str, Any]:
-        url = os.environ.get("LINGTU_SERVICE_HTTP_URL", "http://127.0.0.1:5050/ready")
+    def _http(
+        service: str,
+        blockers: list[str],
+        *,
+        environment: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        env = environment if environment is not None else os.environ
+        url = env.get(
+            "LINGTU_SERVICE_HTTP_URL",
+            os.environ.get("LINGTU_SERVICE_HTTP_URL", "http://127.0.0.1:5050/ready"),
+        )
         scheme = urllib.parse.urlparse(url).scheme.lower()
         if scheme not in {"http", "https"}:
             blockers.append(f"http_url_invalid_scheme:{scheme or 'missing'}")
@@ -403,9 +452,13 @@ class _ServiceInspector:
         status_code: int | None = None
         response_body: bytes | str = b""
         try:
+            timeout_raw = env.get(
+                "LINGTU_SERVICE_HTTP_CHECK_TIMEOUT",
+                os.environ.get("LINGTU_SERVICE_HTTP_CHECK_TIMEOUT", "1.0"),
+            )
             with urllib.request.urlopen(
                 url,
-                timeout=max(0.1, float(os.environ.get("LINGTU_SERVICE_HTTP_CHECK_TIMEOUT", "1.0"))),
+                timeout=max(0.1, float(timeout_raw)),
             ) as response:
                 status_code = int(getattr(response, "status", 0) or 0)
                 response_body = response.read()
@@ -419,7 +472,9 @@ class _ServiceInspector:
                 payload = json.loads(response_body)
             except (json.JSONDecodeError, UnicodeDecodeError):
                 blockers.append("http_invalid_json")
-        host_ready = isinstance(payload, dict) and payload.get("startup_state") == "ready"
+        host_ready = isinstance(payload, dict) and (
+            payload.get("startup_state") == "ready" or payload.get("ready") is True
+        )
         if not isinstance(payload, dict):
             blockers.append("http_payload_invalid")
         elif not host_ready:
@@ -589,7 +644,6 @@ class SystemdRunner:
         plan: RunPlan,
         *,
         dry_run: bool = False,
-        defer_rollback: bool = False,
         on_process_ready: Callable[[ProcessSpec], None] | None = None,
         on_process_started: Callable[[ProcessSpec], None] | None = None,
     ) -> ProcessReport:
@@ -629,7 +683,7 @@ class SystemdRunner:
             for target in plan.stop_before_start:
                 conflicting_process = process_by_target.get(target)
                 if conflicting_process is None:
-                    if not self._manager.active(target):
+                    if not self._target_needs_stop(target):
                         continue
                     self._manager.stop(target, float(timeouts.get(target, 15)))
                 else:
@@ -703,8 +757,7 @@ class SystemdRunner:
         except Exception as exc:
             report.error = str(exc) or exc.__class__.__name__
             report.status = "failed"
-            if not defer_rollback:
-                self._rollback(plan, started, report)
+            self._rollback(plan, started, report)
             raise ProcessFailed(report) from exc
 
         report.ok = True
@@ -751,59 +804,6 @@ class SystemdRunner:
                 for target, error in failures
             )
             report.error = f"failed to stop Product processes: {details}"
-            report.status = "failed"
-            raise ProcessFailed(report) from failures[0][1]
-        report.ok = True
-        report.status = "stopped"
-        return report
-
-    def quiesce(self, plan: RunPlan, *, dry_run: bool = False) -> ProcessReport:
-        """Stop every mode target that can conflict with this plan."""
-
-        self._validate_plan(plan)
-        self._require_processes(plan)
-        targets = tuple(plan.stop_before_start)
-        report = ProcessReport(
-            product=plan.product,
-            env=plan.env,
-            action="quiesce",
-            dry_run=dry_run,
-            planned=list(targets),
-        )
-        if dry_run:
-            report.ok = True
-            report.status = "planned"
-            return report
-
-        process_by_target = {
-            process.target: process for process in plan.available_processes
-        }
-        timeouts = {
-            process.target: process.timeout_s for process in plan.available_processes
-        }
-        failures: list[tuple[str, Exception]] = []
-        for target in targets:
-            try:
-                process = process_by_target.get(target)
-                if process is None:
-                    if not self._manager.active(target):
-                        continue
-                    self._manager.stop(target, float(timeouts.get(target, 15)))
-                else:
-                    if not self._should_stop_process(process):
-                        continue
-                    evidence = self._stop_process(
-                        process,
-                        float(process.timeout_s),
-                    )
-                    if evidence:
-                        report.stop_evidence[process.name] = evidence
-                report.stopped.append(target)
-            except Exception as exc:
-                failures.append((target, exc))
-        if failures:
-            details = "; ".join(f"{target}: {str(error) or error.__class__.__name__}" for target, error in failures)
-            report.error = f"failed to quiesce Product processes: {details}"
             report.status = "failed"
             raise ProcessFailed(report) from failures[0][1]
         report.ok = True
@@ -1005,10 +1005,16 @@ class SystemdRunner:
             and command.shutdown.kind == "file"
         )
 
+    def _target_needs_stop(self, target: str) -> bool:
+        needs_stop = getattr(self._manager, "stopping_needed", None)
+        if callable(needs_stop):
+            return bool(needs_stop(target))
+        return bool(self._manager.active(target))
+
     def _should_stop_process(self, process: ProcessSpec) -> bool:
         """Keep evidence-bearing stops independent of transient liveness probes."""
 
-        return self._requires_stop_evidence(process) or self._manager.active(
+        return self._requires_stop_evidence(process) or self._target_needs_stop(
             process.target
         )
 

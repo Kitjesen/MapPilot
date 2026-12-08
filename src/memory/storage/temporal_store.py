@@ -13,6 +13,7 @@ Schema:
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -65,29 +66,32 @@ class TemporalStore:
         raw = db_path or DEFAULT_DB_PATH
         self._path = raw if raw == ":memory:" else str(Path(raw).expanduser())
         self._conn: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Connection management
     # ------------------------------------------------------------------
 
     def _get_conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            if self._path != ":memory:":
-                Path(self._path).parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._path, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(_DDL)
-            conn.commit()
-            self._conn = conn
-        return self._conn
+        with self._lock:
+            if self._conn is None:
+                if self._path != ":memory:":
+                    Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(self._path, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(_DDL)
+                conn.commit()
+                self._conn = conn
+            return self._conn
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     def __del__(self) -> None:
         self.close()
@@ -124,15 +128,16 @@ class TemporalStore:
                 emb_blob = np.asarray(embedding, dtype=np.float32).tobytes()
             except Exception:
                 pass
-        conn = self._get_conn()
-        conn.execute(
-            """INSERT INTO entity_observations
-               (label, confidence, pos_x, pos_y, robot_x, robot_y, ts, session_id, embedding)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (label, float(confidence), float(pos_x), float(pos_y),
-             float(robot_x), float(robot_y), float(ts), sid, emb_blob),
-        )
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute(
+                """INSERT INTO entity_observations
+                   (label, confidence, pos_x, pos_y, robot_x, robot_y, ts, session_id, embedding)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (label, float(confidence), float(pos_x), float(pos_y),
+                 float(robot_x), float(robot_y), float(ts), sid, emb_blob),
+            )
+            conn.commit()
 
     # ------------------------------------------------------------------
     # Query
@@ -172,7 +177,8 @@ class TemporalStore:
         )
         params.append(sql_limit)
 
-        rows = self._get_conn().execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
         results: list[dict[str, Any]] = []
         for row in rows:
             lbl, conf, px, py, rx, ry, ts_val = row
@@ -237,7 +243,8 @@ class TemporalStore:
         )
         params.append(top_k * 20)  # fetch more candidates than needed
 
-        rows = self._get_conn().execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
         if not rows:
             return []
 
@@ -269,22 +276,24 @@ class TemporalStore:
 
     def count(self, label: str | None = None) -> int:
         """Return total observation count (optionally filtered by label)."""
-        if label:
-            row = self._get_conn().execute(
-                "SELECT COUNT(*) FROM entity_observations WHERE label = ?", (label,)
-            ).fetchone()
-        else:
-            row = self._get_conn().execute(
-                "SELECT COUNT(*) FROM entity_observations"
-            ).fetchone()
+        with self._lock:
+            if label:
+                row = self._get_conn().execute(
+                    "SELECT COUNT(*) FROM entity_observations WHERE label = ?", (label,)
+                ).fetchone()
+            else:
+                row = self._get_conn().execute(
+                    "SELECT COUNT(*) FROM entity_observations"
+                ).fetchone()
         return int(row[0]) if row else 0
 
     def purge_older_than(self, max_age_days: float = 7.0) -> int:
         """Delete observations older than max_age_days. Returns deleted count."""
         cutoff = time.time() - max_age_days * 86400.0
-        conn = self._get_conn()
-        cur = conn.execute(
-            "DELETE FROM entity_observations WHERE ts < ?", (cutoff,)
-        )
-        conn.commit()
-        return cur.rowcount
+        with self._lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "DELETE FROM entity_observations WHERE ts < ?", (cutoff,)
+            )
+            conn.commit()
+            return cur.rowcount

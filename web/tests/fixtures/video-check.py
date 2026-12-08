@@ -57,7 +57,6 @@ def gateway(args: argparse.Namespace) -> None:
     register_video_routes(
         app,
         SimpleNamespace(
-            _go2rtc_upstream=args.go2rtc_url,
             _webrtc_upstream=args.native_endpoint,
             _webrtc_ice_servers=[],
             _webrtc_rotation=0,
@@ -88,9 +87,8 @@ def main() -> None:
     source_parser.set_defaults(run=source)
     gateway_parser = commands.add_parser("gateway", help="serve real signalling and synthetic JPEG on localhost")
     gateway_parser.add_argument("--port", type=int, default=5094)
-    gateway_parser.add_argument("--native-endpoint", default="", help="existing native WHEP endpoint; empty uses go2rtc")
+    gateway_parser.add_argument("--native-endpoint", default="", help="existing native WHEP endpoint")
     gateway_parser.add_argument("--native-status-file", default="", help="native --status-file snapshot, when configured")
-    gateway_parser.add_argument("--go2rtc-url", default="http://127.0.0.1:1984")
     gateway_parser.set_defaults(run=gateway)
     args = parser.parse_args()
     if args.command == "source" and sys.platform != "linux":

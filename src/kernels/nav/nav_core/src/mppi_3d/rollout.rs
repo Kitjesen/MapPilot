@@ -520,14 +520,12 @@ impl Mppi3dController {
                         if !RELAXED_DYN && t < 10 {
                             return infeasible(last_s);
                         }
-                        if RELAXED_DYN
-                            && t == 0
-                            && vx > 0.05
-                            && pred.init_sep_sq <= (pred.hard_r + 0.04) * (pred.hard_r + 0.04)
-                        {
+                        if RELAXED_DYN && t == 0 {
                             let [cx0, cy0] = pred.curr_xy;
                             let d_curr_sq = ((fx - cx0) * (fx - cx0) + (fy - cy0) * (fy - cy0))
                                 .min((rx - cx0) * (rx - cx0) + (ry - cy0) * (ry - cy0));
+                            // Reject moving closer to an active actor in any direction (vx/vy/wz)
+                            // while still allowing evasive pull-away into an open shoulder.
                             if d_curr_sq < pred.init_sep_sq - 0.004 {
                                 return infeasible(last_s);
                             }
@@ -578,6 +576,8 @@ impl Mppi3dController {
                     let t_mid = (t as f64 + 0.5) * DT;
                     let t_end = (t as f64 + 1.0) * DT;
                     let inv_h = 1.0 / pred_horizon;
+                    let age_hard_pad = (pred_age.max(0.0) * 0.22).min(0.06);
+                    let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
                     for pred in extra_preds {
                         if z < pred.min_z || z > pred.max_z {
                             continue;
@@ -595,10 +595,30 @@ impl Mppi3dController {
                         let d_end_sq = ((fx - px) * (fx - px) + (fy - py) * (fy - py))
                             .min((rx - px) * (rx - px) + (ry - py) * (ry - py));
                         let d_dyn_sq = d_mid_sq.min(d_end_sq);
-                        let hard_r = pred.radius;
+                        let hard_r = pred.radius + age_hard_pad;
                         if d_dyn_sq <= hard_r * hard_r {
                             if !RELAXED_DYN && t < 10 {
                                 return infeasible(last_s);
+                            }
+                            if RELAXED_DYN && t == 0 {
+                                let f_now = (pred_age * inv_h).clamp(0.0, 1.35);
+                                let cx0 = pred.start_x + f_now * pdx;
+                                let cy0 = pred.start_y + f_now * pdy;
+                                let init_fx = ctx.start_pos[0] + cyl_off * ctx.start_cy;
+                                let init_fy = ctx.start_pos[1] + cyl_off * ctx.start_sy;
+                                let init_rx = ctx.start_pos[0] - cyl_off * ctx.start_cy;
+                                let init_ry = ctx.start_pos[1] - cyl_off * ctx.start_sy;
+                                let init_sep_sq = ((init_fx - cx0) * (init_fx - cx0)
+                                    + (init_fy - cy0) * (init_fy - cy0))
+                                .min(
+                                    (init_rx - cx0) * (init_rx - cx0)
+                                        + (init_ry - cy0) * (init_ry - cy0),
+                                );
+                                let d_curr_sq = ((fx - cx0) * (fx - cx0) + (fy - cy0) * (fy - cy0))
+                                    .min((rx - cx0) * (rx - cx0) + (ry - cy0) * (ry - cy0));
+                                if d_curr_sq < init_sep_sq - 0.004 {
+                                    return infeasible(last_s);
+                                }
                             }
                             let d_dyn = d_dyn_sq.sqrt();
                             let pen = (hard_r - d_dyn) * (1.0 / 0.25);
@@ -609,7 +629,7 @@ impl Mppi3dController {
                                 cost += (140.0 + 360.0 * pen * pen) * DT;
                             }
                         } else {
-                            let dyn_buf = hard_r + 0.42;
+                            let dyn_buf = hard_r + 0.42 + age_pad;
                             if d_dyn_sq < dyn_buf * dyn_buf {
                                 let d_dyn = d_dyn_sq.sqrt();
                                 let pen = (dyn_buf - d_dyn) * (1.0 / 0.42);
@@ -845,6 +865,10 @@ impl Mppi3dController {
             cost += 15.0 * (ctx.start_s - last_s);
         }
 
+        // A margin-start rollout that never reaches collision-free space is not a valid escape.
+        if ctx.in_start_margin && !departed_to_free {
+            return infeasible(last_s);
+        }
         let escaped_margin = ctx.in_start_margin && departed_to_free;
         if escaped_margin {
             cost -= 1.2;

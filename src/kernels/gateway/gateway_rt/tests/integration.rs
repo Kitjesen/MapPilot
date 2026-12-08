@@ -1,0 +1,4562 @@
+//! End-to-end integration tests for `lingtu_gateway` over real loopback TCP sockets.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::{delete, get, post};
+use axum::Router;
+use bytes::Bytes;
+use http::{header, Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use lingtu_pointcloud_codec::codec::{decode_payload, parse_and_validate_frame};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use lingtu_gateway::mode_controller::is_safe_map_name;
+use lingtu_gateway::ws::{
+    derive_accept_key, encode_frame, WsMessage, WsReader, OP_CLOSE, OP_TEXT,
+};
+use lingtu_gateway::zenoh_bridge::{
+    apply_nav_state_to_telemetry, check_recording_catalog_active, extract_active_save_map_job,
+};
+use lingtu_gateway::state::{
+    CommandOutcome, GoalDispatch, MapActivationOp, RuntimeBackend, SlamRelocOutcome,
+};
+use lingtu_gateway::{
+    parse_cli_args, serve_listener, CliParseError, GatewayConfig, GatewayState, OfflineMockBackend,
+};
+use lingtu_zenoh_bus::generated::messages as msg;
+
+struct TempWorkspace {
+    root: PathBuf,
+    web_dist: PathBuf,
+    maps_dir: PathBuf,
+    outside_secret: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "lingtu_gw_test_{}_{}",
+            tag,
+            uuid::Uuid::new_v4()
+        ));
+        let web_dist = root.join("web_dist");
+        let assets = web_dist.join("assets");
+        let maps_dir = root.join("maps");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&maps_dir).unwrap();
+        fs::write(web_dist.join("index.html"), "<html><body>LingTu SPA</body></html>").unwrap();
+        fs::write(assets.join("app.js"), "console.log('lingtu');").unwrap();
+        let outside_secret = root.join("secret.txt");
+        fs::write(&outside_secret, "TOP_SECRET_VALUE").unwrap();
+        Self {
+            root,
+            web_dist,
+            maps_dir,
+            outside_secret,
+        }
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    state: Arc<GatewayState>,
+    mock: Arc<OfflineMockBackend>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    _workspace: TempWorkspace,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn spawn_server(
+    tag: &str,
+    configure: impl FnOnce(&mut GatewayConfig, &TempWorkspace),
+) -> TestServer {
+    let ws = TempWorkspace::new(tag);
+    let mut cfg = GatewayConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        web_dist: Some(ws.web_dist.clone()),
+        maps_dir: ws.maps_dir.clone(),
+        modes_dir: PathBuf::from("config/system/modes"),
+        recording_root: ws.root.join("recordings"),
+        inspection_dir: ws.root.join("inspection"),
+        whep_url: "http://127.0.0.1:1".to_owned(),
+        agent_upstream: None,
+        brainstem_admin_url: None,
+        robot_model: String::new(),
+        no_zenoh: true,
+        domain_id: 0,
+        api_key: None,
+        camera_shm_name: "/lingtu_test_unused".to_owned(),
+        teleop_deadman_ms: 150,
+        teleop_max_linear_mps: 0.5,
+        teleop_max_lateral_mps: 0.5,
+        teleop_max_yaw_rps: 1.0,
+        profile: "standard".to_owned(),
+        robot_name: "testbot".to_owned(),
+    };
+    configure(&mut cfg, &ws);
+
+    let mock = OfflineMockBackend::new();
+    mock.set_stop_confirmed(true);
+    let state = GatewayState::new(cfg, mock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    let state_clone = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, state_clone, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    TestServer {
+        addr,
+        state,
+        mock,
+        shutdown_tx: Some(tx),
+        _workspace: ws,
+    }
+}
+
+async fn http_req(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, addr.to_string());
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Full::new(body.into())).unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, resp_headers, resp_body)
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut hdrs: Vec<(&str, &str)> = headers.to_vec();
+    let body = match payload {
+        Some(v) => {
+            hdrs.push(("content-type", "application/json"));
+            Bytes::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Bytes::new(),
+    };
+    let (status, _, raw) = http_req(addr, method, path, &hdrs, body).await;
+    let parsed = serde_json::from_slice::<Value>(&raw)
+        .unwrap_or_else(|e| panic!("non-JSON body ({status}): {e}: {}", String::from_utf8_lossy(&raw)));
+    (status, parsed)
+}
+
+/// Opens a raw RFC 6455 WebSocket client connection over TCP and verifies the 101 handshake.
+async fn ws_connect(addr: SocketAddr, path: &str, extra_headers: &str) -> (WsReader<tokio::io::ReadHalf<TcpStream>>, tokio::io::WriteHalf<TcpStream>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let sec_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {sec_key}\r\n{extra_headers}\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !resp_buf.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        resp_buf.push(byte[0]);
+    }
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {resp_text}"
+    );
+    let expected_accept = derive_accept_key(sec_key);
+    assert!(
+        resp_text
+            .to_ascii_lowercase()
+            .contains(&format!("sec-websocket-accept: {}", expected_accept.to_ascii_lowercase())),
+        "missing or mismatched Sec-WebSocket-Accept in: {resp_text}"
+    );
+
+    let (r, w) = tokio::io::split(stream);
+    (WsReader::new(r, false), w)
+}
+
+#[tokio::test]
+async fn auth_enforcement_and_exemptions() {
+    let srv = spawn_server("auth", |cfg, _| {
+        cfg.api_key = Some("super-secret-42".to_owned());
+    })
+    .await;
+
+    // Health and static UI are exempt.
+    let (st, health) = http_json(srv.addr, Method::GET, "/api/v1/health", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["ok"], true);
+
+    let (st, _, body) = http_req(srv.addr, Method::GET, "/", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("LingTu SPA"));
+
+    // CORS preflight OPTIONS is exempt.
+    let (st, hdrs, _) = http_req(srv.addr, Method::OPTIONS, "/api/v1/status", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(hdrs.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // Protected API without key -> 401.
+    let (st, err) = http_json(srv.addr, Method::GET, "/api/v1/status", &[], None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"], "unauthorized");
+
+    // Wrong key -> 403.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/status",
+        &[("x-api-key", "wrong-key")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"], "forbidden");
+
+    // Valid key via X-API-Key, Bearer, query, and cookie -> 200.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/status",
+        &[("x-api-key", "super-secret-42")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/session",
+        &[("authorization", "Bearer super-secret-42")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/readiness?api_key=super-secret-42",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/mode",
+        &[("cookie", "lingtu_api_key=super-secret-42")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn static_spa_serving_and_traversal_rejection() {
+    let srv = spawn_server("static", |_, _| {}).await;
+    assert!(srv._workspace.outside_secret.is_file());
+
+    // Exact static asset with proper MIME type.
+    let (st, hdrs, body) =
+        http_req(srv.addr, Method::GET, "/assets/app.js", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("javascript"));
+    assert_eq!(body.as_ref(), b"console.log('lingtu');");
+
+    // SPA route falls back to index.html.
+    let (st, hdrs, body) =
+        http_req(srv.addr, Method::GET, "/console/nav", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    assert!(String::from_utf8_lossy(&body).contains("LingTu SPA"));
+
+    // Missing file with extension returns 404.
+    let (st, _, _) =
+        http_req(srv.addr, Method::GET, "/assets/missing.js", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Path traversal variants must all be rejected and never leak outside_secret.
+    for bad in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/assets/..%2f..%2fsecret.txt",
+        "/..\\secret.txt",
+    ] {
+        let (st, _, body) = http_req(srv.addr, Method::GET, bad, &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {bad}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("TOP_SECRET_VALUE"),
+            "leaked secret on {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mode_controller_safety_gates_and_failure_fallback() {
+    let srv = spawn_server("mode", |_, ws| {
+        let map_dir = ws.maps_dir.join("office_a");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+    })
+    .await;
+
+    // Default boot mode is teleop_avoid.
+    let (st, mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mode["mode"], "teleop_avoid");
+
+    // nav without map_name is rejected.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "nav"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "map_name_required");
+
+    // SaveMap active blocks mode switch with 409.
+    srv.mock.set_active_save_job(Some("save-job-7".to_owned()));
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "map_save_in_progress");
+    srv.mock.set_active_save_job(None);
+
+    // Active recording blocks mode switch with 409.
+    srv.mock.set_active_recording(Some("recording".to_owned()));
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_in_progress");
+    srv.mock.set_active_recording(None);
+
+    // Valid transition to map -> nav -> explore -> stop.
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["mode"], "map");
+    assert_eq!(res["map_save_allowed"], true);
+
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "nav", "map_name": "office_a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["mode"], "nav");
+    assert_eq!(res["map_name"], "office_a");
+
+    let (st, res) = http_json(srv.addr, Method::POST, "/api/v1/mode/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["mode"], "teleop_avoid");
+
+    // Inject slamd failure during switch to map -> must fail safe back to teleop_avoid.
+    srv.mock
+        .set_fail_slam_action(Some("start-mapping".to_owned()));
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["code"], "mode_switch_failed");
+    assert_eq!(err["fallback_applied"], true);
+    assert_eq!(err["mode"]["mode"], "teleop_avoid");
+}
+
+#[tokio::test]
+async fn mode_requires_stop_confirmation() {
+    let srv = spawn_server("unconfirmed-stop", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(false);
+    srv.state.telemetry.write().safety.zero_output = false;
+
+    for (path, body) in [
+        ("/api/v1/mode/switch", Some(json!({"mode": "map"}))),
+        ("/api/v1/mode/stop", None),
+    ] {
+        let (status, payload) = http_json(srv.addr, Method::POST, path, &[], body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(payload["code"], "stop_confirmation_failed");
+        assert_eq!(payload["fallback_applied"], false);
+        assert_eq!(payload["mode"]["mode"], "teleop_avoid");
+    }
+
+    assert_eq!(srv.mock.recorded_nav_commands().len(), 2);
+    assert!(srv.mock.recorded_map_activations().is_empty());
+    assert!(srv.mock.recorded_slam_actions().is_empty());
+    assert!(!srv.state.telemetry.read().safety.zero_output);
+}
+
+#[tokio::test]
+async fn mode_fallback_reports_failure() {
+    let srv = spawn_server("incomplete-fallback", |_, _| {}).await;
+    let path = "/api/v1/mode/switch";
+    let (status, _) =
+        http_json(srv.addr, Method::POST, path, &[], Some(json!({"mode": "map"}))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    srv.mock.set_fail_slam_action(Some("start-odometry".to_owned()));
+    let (status, payload) =
+        http_json(srv.addr, Method::POST, path, &[], Some(json!({"mode": "teleop"}))).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(payload["code"], "mode_switch_failed");
+    assert_eq!(payload["fallback_applied"], false);
+    assert_eq!(payload["mode"]["mode"], "map");
+    assert_eq!(payload["mode"]["switching"], false);
+    assert!(payload["detail"]
+        .as_str()
+        .unwrap()
+        .contains("standby fallback incomplete"));
+}
+
+#[tokio::test]
+async fn estop_latch_blocks_motion_and_teleop_until_released() {
+    let srv = spawn_server("estop", |_, _| {}).await;
+
+    // Latch E-stop.
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "obstacle"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["estop_latched"], true);
+
+    // Goal, motion, and mode switch are all blocked while latched.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "estop_latched");
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/motion",
+        &[],
+        Some(json!({"vx": 0.4, "vy": 0.0, "wz": 0.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "estop_latched");
+
+    // WS teleop rejects velocity while E-stop is latched.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/api/v1/teleop/ws", "").await;
+    let ready = ws_r.read_message().await.unwrap().unwrap();
+    assert!(matches!(ready, WsMessage::Text(_)));
+    let cmd = encode_frame(
+        OP_TEXT,
+        br#"{"vx":0.5,"vy":0.0,"wz":0.0,"deadman":true}"#,
+        true,
+        Some([1, 2, 3, 4]),
+    );
+    ws_w.write_all(&cmd).await.unwrap();
+    let reply = ws_r.read_message().await.unwrap().unwrap();
+    let WsMessage::Text(txt) = reply else {
+        panic!("expected text frame");
+    };
+    let parsed: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(parsed["type"], "control_rejected");
+    assert_eq!(parsed["reason"], "estop_latched");
+    drop(ws_w);
+    drop(ws_r);
+
+    // Release E-stop and verify goal & commands now succeed.
+    let (st, res) =
+        http_json(srv.addr, Method::POST, "/api/v1/safety/estop/release", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["estop_latched"], false);
+
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 3.0, "y": -1.5, "yaw": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["accepted"], true);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/posture",
+        &[],
+        Some(json!({"posture": "stand"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/gait",
+        &[],
+        Some(json!({"gait": "trot"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/speed",
+        &[],
+        Some(json!({"max_speed_mps": 0.8, "scale": 0.8})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn teleop_ws_deadman_timeout_and_disconnect_zero_stop() {
+    let srv = spawn_server("teleop", |cfg, _| {
+        cfg.teleop_deadman_ms = 120;
+    })
+    .await;
+
+    // Part 1: deadman timeout triggers automatic zero-speed command.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/api/v1/teleop/ws", "").await;
+    let _ = ws_r.read_message().await.unwrap(); // ready
+    let drive = encode_frame(
+        OP_TEXT,
+        br#"{"vx":0.5,"vy":0.1,"wz":-0.2,"deadman":true}"#,
+        true,
+        Some([7, 8, 9, 10]),
+    );
+    ws_w.write_all(&drive).await.unwrap();
+    let ack = ws_r.read_message().await.unwrap().unwrap();
+    let WsMessage::Text(ack_txt) = ack else {
+        panic!("expected ack text");
+    };
+    let ack_json: Value = serde_json::from_str(&ack_txt).unwrap();
+    assert_eq!(ack_json["accepted"], true);
+    assert!((ack_json["vx"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    // Wait for deadman watchdog notification without sending further frames.
+    let timeout_msg = tokio::time::timeout(Duration::from_secs(2), ws_r.read_message())
+        .await
+        .expect("deadman timeout message arrived")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(t_txt) = timeout_msg else {
+        panic!("expected deadman_timeout text");
+    };
+    let t_json: Value = serde_json::from_str(&t_txt).unwrap();
+    assert_eq!(t_json["type"], "deadman_timeout");
+    assert_eq!(t_json["vx"], 0.0);
+
+    let vels = srv.mock.recorded_velocities();
+    assert!(vels.len() >= 2);
+    let last = vels.last().unwrap();
+    assert_eq!(last.vx, 0.0);
+    assert_eq!(last.vy, 0.0);
+    assert_eq!(last.wz, 0.0);
+    assert!(!last.deadman);
+
+    // Part 2: send non-zero velocity then abruptly close socket -> cleanup must issue zero-speed.
+    let drive2 = encode_frame(
+        OP_TEXT,
+        br#"{"vx":0.4,"vy":0.0,"wz":0.0,"deadman":true}"#,
+        true,
+        Some([1, 3, 5, 7]),
+    );
+    ws_w.write_all(&drive2).await.unwrap();
+    let _ = ws_r.read_message().await.unwrap();
+    let close = encode_frame(OP_CLOSE, &[0x03, 0xE8], true, Some([2, 4, 6, 8]));
+    let _ = ws_w.write_all(&close).await;
+    drop(ws_w);
+    drop(ws_r);
+
+    // Wait briefly for server task drop cleanup.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let vels_after = srv.mock.recorded_velocities();
+    let final_vel = vels_after.last().unwrap();
+    assert_eq!(final_vel.vx, 0.0);
+    assert_eq!(final_vel.vy, 0.0);
+    assert_eq!(final_vel.wz, 0.0);
+    assert!(!final_vel.deadman);
+}
+
+#[tokio::test]
+async fn sse_delivers_initial_snapshot_and_live_events() {
+    let srv = spawn_server("sse", |_, _| {}).await;
+
+    let mut stream = TcpStream::connect(srv.addr).await.unwrap();
+    let req = format!(
+        "GET /api/v1/realtime/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+        srv.addr
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut headers_text = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        headers_text.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(headers_text.contains("200 OK"));
+    assert!(headers_text.to_ascii_lowercase().contains("text/event-stream"));
+
+    // Read until we observe the initial unnamed SSE snapshot envelope (matches EventSource.onmessage).
+    let mut snapshot_block = String::new();
+    let read_init = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            snapshot_block.push_str(&line);
+            if snapshot_block.contains("\"type\":\"snapshot\"") && line == "\n" {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(read_init.is_ok(), "timed out waiting for SSE snapshot: {snapshot_block}");
+    assert!(!snapshot_block.contains("event:"), "SSE must be unnamed for browser EventSource.onmessage");
+    assert!(snapshot_block.contains("lingtu_gateway_rs"));
+
+    // Emit a live event and verify SSE client receives it as an unnamed envelope.
+    srv.state.emit_event("custom_ping", json!({"marker": 12345}));
+    let mut live_block = String::new();
+    let read_live = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            live_block.push_str(&line);
+            if live_block.contains("12345") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(read_live.is_ok(), "timed out waiting for live SSE event: {live_block}");
+    assert!(!live_block.contains("event:"));
+    assert!(live_block.contains("\"type\":\"custom_ping\""));
+
+    // Ongoing telemetry broadcast ("state") must be delivered as "type":"snapshot".
+    srv.state.telemetry.write().odom.x = 7.25;
+    srv.state.emit_event("state", srv.state.snapshot_json());
+    let mut second_snap = String::new();
+    let read_second = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            second_snap.push_str(&line);
+            if second_snap.contains("7.25") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(read_second.is_ok(), "timed out waiting for second SSE snapshot: {second_snap}");
+    assert!(second_snap.contains("\"type\":\"snapshot\""));
+    assert!(!second_snap.contains("\"type\":\"state\""));
+}
+
+#[tokio::test]
+async fn cloud_ws_streams_valid_pcld_v2_binary_frame() {
+    let srv = spawn_server("cloud", |_, _| {}).await;
+
+    let sample_pts = [[1.0f32, 2.0, 0.5], [-3.0, 4.5, 1.25], [0.0, 0.0, 2.0]];
+    let encoded = srv
+        .state
+        .ingest_points_pcld_v2(1, "map", &sample_pts, true)
+        .expect("PCLD v2 encode");
+    assert!(encoded.starts_with(b"PCLD"));
+
+    let (mut ws_r, _ws_w) = ws_connect(srv.addr, "/api/v1/cloud/ws", "").await;
+    let first = tokio::time::timeout(Duration::from_secs(2), ws_r.read_message())
+        .await
+        .expect("cloud binary frame arrived")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Binary(frame) = first else {
+        panic!("expected binary PCLD frame");
+    };
+
+    let layout = parse_and_validate_frame(&frame).expect("valid PCLD v2 frame");
+    assert_eq!(layout.header.version, 2);
+    assert_eq!(layout.header.stream_code, 1);
+    assert_eq!(layout.header.count, 3);
+    let mut out_xyz = vec![0.0f32; 9];
+    decode_payload(&frame, &layout, &mut out_xyz, None);
+    for (&actual, &expected) in out_xyz.iter().zip(sample_pts.as_flattened()) {
+        assert!((actual - expected).abs() < 0.01);
+    }
+
+    let scan = &sample_pts[1..];
+    let encoded = srv
+        .state
+        .ingest_points_pcld_v2(2, "body", scan, true)
+        .expect("PCLD v2 scan encode");
+    let layout = parse_and_validate_frame(&encoded).expect("valid PCLD v2 scan");
+    assert_eq!(layout.header.stream_code, 2);
+    assert_eq!(layout.header.count, 2);
+    let mut out_xyz = [0.0f32; 6];
+    decode_payload(&encoded, &layout, &mut out_xyz, None);
+    for (&actual, &expected) in out_xyz.iter().zip(scan.as_flattened()) {
+        assert!((actual - expected).abs() < 0.01);
+    }
+}
+
+#[tokio::test]
+async fn maps_and_pois_crud_and_localization_rpc() {
+    let srv = spawn_server("maps", |_, _| {}).await;
+
+    // Seed cloud so saved map has a real binary PCD.
+    let _ = srv
+        .state
+        .ingest_points_pcld_v2(1, "map", &[[0.5, 1.0, 0.2], [2.0, 3.0, 0.4]], true);
+
+    // Save map.
+    let (st, saved) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/save",
+        &[],
+        Some(json!({"name": "floor1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["name"], "floor1");
+    assert_eq!(saved["point_count"], 2);
+
+    // List & active.
+    let (st, listed) = http_json(srv.addr, Method::GET, "/api/v1/maps", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["active_map"], "floor1");
+
+    let (st, active) = http_json(srv.addr, Method::GET, "/api/v1/maps/active", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(active["active_map"], "floor1");
+
+    // POI create, list, delete.
+    let (st, poi) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/floor1/pois",
+        &[],
+        Some(json!({"id": "dock-1", "name": "dock", "x": 1.5, "y": -0.5, "yaw": 1.57})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(poi["poi"]["name"], "dock");
+
+    let (st, pois) =
+        http_json(srv.addr, Method::GET, "/api/v1/maps/floor1/pois", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pois["count"], 1);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/maps/floor1/pois/dock-1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Rename & load.
+    let (st, renamed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/floor1/rename",
+        &[],
+        Some(json!({"new_name": "floor1_v2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(renamed["name"], "floor1_v2");
+
+    let (st, loaded) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "floor1_v2", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(loaded["active_map"], "floor1_v2");
+
+    // Localization direct RPC routes.
+    let (st, loc) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/initial-pose",
+        &[],
+        Some(json!({"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.5, "map_name": "floor1_v2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(loc["state"], "LOCALIZED");
+
+    let (st, status) =
+        http_json(srv.addr, Method::GET, "/api/v1/localization/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["state"], "LOCALIZED");
+
+    let (st, reset) =
+        http_json(srv.addr, Method::POST, "/api/v1/localization/reset", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reset["state"], "ODOMETRY");
+
+    // Delete map.
+    let (st, del) = http_json(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/maps/floor1_v2",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["deleted"], "floor1_v2");
+}
+
+#[tokio::test]
+async fn exploration_nav_cancel_stop_and_teleop_input_handshake() {
+    let srv = spawn_server("explore_nav", |_, _| {}).await;
+
+    // Exploration start -> status -> stop.
+    let (st, exp) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/start",
+        &[],
+        Some(json!({"route": "live"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp["active"], true);
+
+    let (st, exp_st) =
+        http_json(srv.addr, Method::GET, "/api/v1/exploration/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp_st["active"], true);
+    assert_eq!(exp_st["state"], "running");
+
+    let (st, exp_stop) =
+        http_json(srv.addr, Method::POST, "/api/v1/exploration/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp_stop["active"], false);
+
+    // Navigation goal -> status -> cancel -> global stop.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 1.2, "y": 3.4})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, nav_st) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(nav_st["state"], "EXECUTING");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/cancel",
+        &[],
+        Some(json!({"reason": "test cancel"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, stop_res) = http_json(srv.addr, Method::POST, "/api/v1/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop_res["ok"], true);
+
+    // Web client teleop protocol: input_request -> input_ack + vx_mps/yaw_rps.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/ws/teleop", "").await;
+    let _ = ws_r.read_message().await.unwrap(); // ready
+    let req_frame = encode_frame(
+        OP_TEXT,
+        br#"{"type":"input_request"}"#,
+        true,
+        Some([4, 3, 2, 1]),
+    );
+    ws_w.write_all(&req_frame).await.unwrap();
+    let WsMessage::Text(ack_txt) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let ack_val: Value = serde_json::from_str(&ack_txt).unwrap();
+    assert_eq!(ack_val["type"], "input_ack");
+    assert_eq!(ack_val["accepted"], true);
+}
+
+#[tokio::test]
+async fn whep_agent_proxy_and_camera_snapshot() {
+    // Spawn a lightweight mock upstream for both WHEP and semantic sidecar.
+    let upstream_app = Router::new()
+        .route(
+            "/whep/endpoint",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    [
+                        (header::CONTENT_TYPE, "application/sdp"),
+                        (header::LOCATION, "/whep/session/sess-99"),
+                    ],
+                    "v=0\r\ns=mock-answer\r\n",
+                )
+            }),
+        )
+        .route(
+            "/whep/session/sess-99",
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/api/v1/agent/chat",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"reply":"hello from sidecar"}"#,
+                )
+            }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, upstream_app).await;
+    });
+
+    // Server without agent upstream returns 503 on /api/v1/agent/*.
+    let srv_no_agent = spawn_server("no_agent", |cfg, _| {
+        cfg.whep_url = format!("http://{up_addr}");
+        cfg.agent_upstream = None;
+    })
+    .await;
+    let (st, err) = http_json(
+        srv_no_agent.addr,
+        Method::POST,
+        "/api/v1/agent/chat",
+        &[],
+        Some(json!({"prompt": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["error"], "semantic_sidecar_unavailable");
+
+    // WHEP offer + Location rewrite + DELETE session through gateway.
+    let (st, hdrs, body) = http_req(
+        srv_no_agent.addr,
+        Method::POST,
+        "/api/v1/video/whep",
+        &[("content-type", "application/sdp")],
+        Bytes::from_static(b"v=0\r\ns=offer\r\n"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(hdrs[header::LOCATION], "/api/v1/video/whep/sess-99");
+    assert!(String::from_utf8_lossy(&body).contains("mock-answer"));
+
+    let (st, _, _) = http_req(
+        srv_no_agent.addr,
+        Method::DELETE,
+        "/api/v1/video/whep/sess-99",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Camera snapshot returns 503 until a frame is present, then 200 image/jpeg.
+    let (st, _) =
+        http_json(srv_no_agent.addr, Method::GET, "/api/v1/camera/snapshot", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    srv_no_agent
+        .mock
+        .set_camera_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9], 640, 480);
+    let (st, hdrs, jpg) =
+        http_req(srv_no_agent.addr, Method::GET, "/api/v1/camera/snapshot", &[], Bytes::new())
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(jpg.as_ref(), &[0xFF, 0xD8, 0xFF, 0xD9]);
+
+    // Server with agent upstream proxies cleanly.
+    let srv_with_agent = spawn_server("with_agent", |cfg, _| {
+        cfg.agent_upstream = Some(format!("http://{up_addr}"));
+    })
+    .await;
+    let (st, reply) = http_json(
+        srv_with_agent.addr,
+        Method::POST,
+        "/api/v1/agent/chat",
+        &[],
+        Some(json!({"prompt": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reply["reply"], "hello from sidecar");
+}
+
+#[test]
+fn cli_argument_parsing_covers_all_flags() {
+    let args: Vec<String> = [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "5055",
+        "--web-dist",
+        "web/dist",
+        "--maps-dir",
+        "/tmp/maps",
+        "--modes-dir",
+        "config/system/modes",
+        "--recording-root",
+        "/tmp/recordings",
+        "--inspection-dir",
+        "/tmp/inspection",
+        "--whep-url",
+        "http://127.0.0.1:9090",
+        "--agent-upstream",
+        "http://127.0.0.1:5051",
+        "--brainstem-admin-url",
+        "http://127.0.0.1:5054",
+        "--robot-model",
+        "thunder_v4",
+        "--no-zenoh",
+        "--domain-id",
+        "42",
+        "--deadman-ms",
+        "250",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+
+    let cfg = parse_cli_args(&args).expect("valid cli args");
+    assert_eq!(cfg.host, "127.0.0.1");
+    assert_eq!(cfg.port, 5055);
+    assert_eq!(cfg.web_dist, Some(PathBuf::from("web/dist")));
+    assert_eq!(cfg.maps_dir, PathBuf::from("/tmp/maps"));
+    assert_eq!(cfg.modes_dir, PathBuf::from("config/system/modes"));
+    assert_eq!(cfg.recording_root, PathBuf::from("/tmp/recordings"));
+    assert_eq!(cfg.inspection_dir, PathBuf::from("/tmp/inspection"));
+    assert_eq!(cfg.whep_url, "http://127.0.0.1:9090");
+    assert_eq!(cfg.agent_upstream.as_deref(), Some("http://127.0.0.1:5051"));
+    assert_eq!(
+        cfg.brainstem_admin_url.as_deref(),
+        Some("http://127.0.0.1:5054")
+    );
+    assert_eq!(cfg.robot_model, "thunder_v4");
+    assert!(cfg.no_zenoh);
+    assert_eq!(cfg.domain_id, 42);
+    assert_eq!(cfg.teleop_deadman_ms, 250);
+
+    let help = parse_cli_args(&["--help".to_owned()]);
+    assert!(matches!(help, Err(CliParseError::Help(_))));
+
+    let bad = parse_cli_args(&["--port".to_owned(), "not-a-port".to_owned()]);
+    assert!(matches!(bad, Err(CliParseError::Invalid(_))));
+}
+
+// Verifies P0/P1 security & motion-safety regressions flagged during verification review:
+// - DELETE /api/v1/maps/. and %2e cannot wipe maps_dir
+// - Activate-only E-stop rejects active=false / enabled=false with 409
+// - External navd hold_reason=="estop_latched" syncs E-stop gate
+// - SaveMap `state` field & recording catalog fail-closed gates
+// - Proxy rejects percent-encoded traversal and resolves WHEP DELETE against origin
+// - mode/stop propagates STOP rejection even when already in teleop_avoid
+#[tokio::test]
+async fn security_and_motion_safety_regressions() {
+    let upstream_app = Router::new()
+        .route(
+            "/whep/endpoint",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    [
+                        (header::CONTENT_TYPE, "application/sdp"),
+                        (header::LOCATION, "/whep/session/sess-origin-1"),
+                    ],
+                    "v=0\r\ns=origin-ok\r\n",
+                )
+            }),
+        )
+        .route(
+            "/whep/session/sess-origin-1",
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route("/secret", get(|| async { (StatusCode::OK, "LEAKED") }));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, upstream_app).await;
+    });
+
+    let srv = spawn_server("sec_reg", |cfg, ws| {
+        // Explicit /whep/endpoint suffix in LINGTU_WHEP_URL must not double-prefix DELETE.
+        cfg.whep_url = format!("http://{up_addr}/whep/endpoint");
+        cfg.agent_upstream = Some(format!("http://{up_addr}"));
+        let map_dir = ws.maps_dir.join("keep_me");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+    })
+    .await;
+
+    // 1. P0 map name safety: "." and hidden names rejected; DELETE /api/v1/maps/. & %2e preserve maps_dir.
+    assert!(!is_safe_map_name("."));
+    assert!(!is_safe_map_name(".."));
+    assert!(!is_safe_map_name(".save_jobs"));
+    assert!(is_safe_map_name("office_1.v2"));
+
+    for bad_path in ["/api/v1/maps/.", "/api/v1/maps/%2e", "/api/v1/maps/.save_jobs"] {
+        let (st, _) = http_json(srv.addr, Method::DELETE, bad_path, &[], None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 on DELETE {bad_path}");
+    }
+    assert!(
+        srv._workspace.maps_dir.join("keep_me").is_dir(),
+        "existing map directory must survive DELETE /api/v1/maps/."
+    );
+
+    // 2a. SaveMap job parser reads mapd's `state` and `operation_id` fields.
+    assert_eq!(
+        extract_active_save_map_job(&json!({
+            "jobs": [
+                {"operation_id": "save-done", "state": "COMPLETED"},
+                {"operation_id": "save-live-9", "state": "RUNNING"}
+            ]
+        })),
+        Some("save-live-9".to_owned())
+    );
+    assert_eq!(
+        extract_active_save_map_job(&json!({
+            "jobs": [{"job_id": "save-wait", "state": "WAITING_SNAPSHOT"}]
+        })),
+        Some("save-wait".to_owned())
+    );
+    assert_eq!(
+        extract_active_save_map_job(&json!({
+            "jobs": [{"operation_id": "save-ok", "state": "COMPLETED"}]
+        })),
+        None
+    );
+
+    // 2b. Recording catalog inspection blocks on active session and fails closed on multiple active.
+    let rec_root = srv._workspace.root.join("recordings");
+    assert_eq!(check_recording_catalog_active(&rec_root), None);
+
+    let s1 = rec_root.join("rec-1");
+    fs::create_dir_all(&s1).unwrap();
+    let s1_manifest = json!({
+        "version": 1,
+        "session_id": "rec-1",
+        "state": "recording",
+        "manager_pid": 1234,
+        "session_directory": s1.to_string_lossy(),
+    });
+    fs::write(s1.join("session.json"), serde_json::to_vec(&s1_manifest).unwrap()).unwrap();
+    assert_eq!(
+        check_recording_catalog_active(&rec_root),
+        Some("recording".to_owned())
+    );
+
+    let s2 = rec_root.join("rec-2");
+    fs::create_dir_all(&s2).unwrap();
+    let s2_manifest = json!({
+        "version": 1,
+        "session_id": "rec-2",
+        "state": "preparing",
+        "manager_pid": 1235,
+        "session_directory": s2.to_string_lossy(),
+    });
+    fs::write(s2.join("session.json"), serde_json::to_vec(&s2_manifest).unwrap()).unwrap();
+    assert_eq!(
+        check_recording_catalog_active(&rec_root),
+        Some("multiple_recordings_active".to_owned())
+    );
+
+    // 2c. External navd NavigationState hold_reason=="estop_latched" latches and clears gateway E-stop.
+    {
+        let mut tel = srv.state.telemetry.write();
+        let mut nav = msg::NavigationState::default();
+        nav.hold_reason = "estop_latched".to_owned();
+        apply_nav_state_to_telemetry(&mut tel, nav);
+    }
+    assert!(srv.state.is_estop_latched());
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 1.0, "y": 1.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "estop_latched");
+
+    // 2d. Activate-only E-stop routes reject active=false and enabled=false with 409.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"active": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "estop_release_not_allowed");
+    assert!(srv.state.is_estop_latched());
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/modes/estop",
+        &[],
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "estop_release_not_allowed");
+    assert!(srv.state.is_estop_latched());
+
+    // Clear external navd estop.
+    {
+        let mut tel = srv.state.telemetry.write();
+        let mut nav = msg::NavigationState::default();
+        nav.hold_reason = String::new();
+        apply_nav_state_to_telemetry(&mut tel, nav);
+    }
+    assert!(!srv.state.is_estop_latched());
+
+    // 4. Proxy rejects percent-encoded traversal and resolves WHEP DELETE against origin.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/agent/%2e%2e/secret",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], "path_forbidden");
+
+    let (st, hdrs, _) = http_req(
+        srv.addr,
+        Method::POST,
+        "/api/v1/video/whep",
+        &[("content-type", "application/sdp")],
+        Bytes::from_static(b"v=0\r\n"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(hdrs[header::LOCATION], "/api/v1/video/whep/sess-origin-1");
+
+    let (st, _, _) = http_req(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/video/whep/sess-origin-1",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // 5. mode/stop propagates navd STOP failure even when already in teleop_avoid.
+    srv.mock.set_fail_stop(true);
+    let (st, err) = http_json(srv.addr, Method::POST, "/api/v1/mode/stop", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["code"], "stop_confirmation_failed");
+    srv.mock.set_fail_stop(false);
+}
+
+#[derive(Default)]
+struct MockBrainstemState {
+    delegated: bool,
+    refuse_delegation: bool,
+    active_profile: String,
+    handstand_cmd: bool,
+    remote_active: bool,
+    stick_active: bool,
+    vx_mps: f64,
+    vy_mps: f64,
+    yaw_rps: f64,
+    motor_output_enabled: bool,
+    cms_state: String,
+    delegation_calls: Vec<(bool, u32)>,
+}
+
+impl MockBrainstemState {
+    fn snapshot(&self) -> Value {
+        json!({
+            "delegated": self.delegated,
+            "control_owner": if self.delegated { "external" } else { "remote" },
+            "cms_state": self.cms_state,
+            "motor_output_enabled": self.motor_output_enabled,
+            "handstand_cmd": self.handstand_cmd,
+            "remote": {
+                "active": self.remote_active,
+                "stick_active": self.stick_active,
+                "vx_mps": self.vx_mps,
+                "vy_mps": self.vy_mps,
+                "yaw_rps": self.yaw_rps,
+            }
+        })
+    }
+}
+
+async fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cond()
+}
+
+// Verifies Wave 6 native Rust Yunzhuo obstacle-avoidance bridge end-to-end against a
+// local mock Brainstem HTTP server:
+// - Non-Brainstem robot models (Go2/B2/Unitree/Paxini/Tora) auto-skip
+// - Delegation enabled in teleop_avoid & nav, disabled immediately in teleop and on shutdown
+// - 30 Hz typed OperatorMotion forwarding (manual_mode=false, source_id="yunzhuo:rc")
+// - Stick centering release after center_release_s
+// - Refused delegation detection (policy_disables_delegation), retry backoff, and recovery
+// - Bridge & control_state exposed in /api/v1/safety, /api/v1/status, and /api/v1/mode
+#[tokio::test]
+async fn yunzhuo_bridge_delegation_forwarding_refusal_and_shutdown() {
+    use axum::extract::State as AxumState;
+    use lingtu_gateway::http_util::{json_response, JsonBody};
+    use lingtu_gateway::yunzhuo_bridge::{
+        is_non_brainstem_model, resolve_bridge_decision, BridgeStartDecision, DEFAULT_ADMIN_URL,
+        SOURCE_ID,
+    };
+    use lingtu_zenoh_bus::generated::enums;
+    use parking_lot::Mutex;
+
+    // 1. Non-Brainstem auto-skip & no_zenoh gating unit assertions.
+    for model in ["go2", "unitree_go2", "B2-W", "paxini_gen3", "tora_one"] {
+        assert!(is_non_brainstem_model(model), "expected non-brainstem for {model}");
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = false;
+        cfg.robot_model = model.to_owned();
+        cfg.brainstem_admin_url = Some(DEFAULT_ADMIN_URL.to_owned());
+        assert_eq!(
+            resolve_bridge_decision(&cfg),
+            BridgeStartDecision::Disabled("non_brainstem_model")
+        );
+    }
+    {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.robot_model = "thunder_v4".to_owned();
+        cfg.brainstem_admin_url = Some(DEFAULT_ADMIN_URL.to_owned());
+        assert_eq!(
+            resolve_bridge_decision(&cfg),
+            BridgeStartDecision::Disabled("no_zenoh")
+        );
+    }
+
+    // 2. Start local mock Brainstem HTTP server.
+    let bs = Arc::new(Mutex::new(MockBrainstemState {
+        motor_output_enabled: true,
+        cms_state: "standing".to_owned(),
+        active_profile: "trot".to_owned(),
+        ..Default::default()
+    }));
+    let bs_app = Router::new()
+        .route(
+            "/v1/remote/state",
+            get(|AxumState(s): AxumState<Arc<Mutex<MockBrainstemState>>>| async move {
+                json_response(StatusCode::OK, s.lock().snapshot())
+            }),
+        )
+        .route(
+            "/v1/remote/delegation",
+            post(
+                |AxumState(s): AxumState<Arc<Mutex<MockBrainstemState>>>,
+                 JsonBody(body): JsonBody<Value>| async move {
+                    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let ttl_ms = body.get("ttl_ms").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let mut guard = s.lock();
+                    guard.delegation_calls.push((enabled, ttl_ms));
+                    if enabled && !guard.refuse_delegation {
+                        guard.delegated = true;
+                    } else {
+                        guard.delegated = false;
+                    }
+                    json_response(StatusCode::OK, guard.snapshot())
+                },
+            ),
+        )
+        .route(
+            "/health",
+            get(|AxumState(s): AxumState<Arc<Mutex<MockBrainstemState>>>| async move {
+                let guard = s.lock();
+                json_response(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "active_profile": guard.active_profile,
+                    }),
+                )
+            }),
+        )
+        .with_state(Arc::clone(&bs));
+
+    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(bs_listener, bs_app).await;
+    });
+
+    // 3. Boot gateway pointing at mock Brainstem URL (non-default port activates in --no-zenoh).
+    let mut srv = spawn_server("yunzhuo", |cfg, ws| {
+        cfg.robot_model = "thunder_v4".to_owned();
+        cfg.brainstem_admin_url = Some(format!("http://{bs_addr}"));
+        let map_dir = ws.maps_dir.join("office_y");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+    })
+    .await;
+
+    // Wait for initial delegation in default teleop_avoid mode.
+    assert!(
+        wait_until(2000, || bs.lock().delegated).await,
+        "bridge did not enable delegation in teleop_avoid"
+    );
+    assert!(
+        bs.lock()
+            .delegation_calls
+            .iter()
+            .any(|&(en, ttl)| en && ttl == 1500),
+        "expected delegation enable with 1500ms TTL"
+    );
+
+    // Status exposed across /api/v1/safety, /api/v1/status, and /api/v1/mode.
+    for path in ["/api/v1/safety", "/api/v1/status", "/api/v1/mode"] {
+        let (st, body) = http_json(srv.addr, Method::GET, path, &[], None).await;
+        assert_eq!(st, StatusCode::OK, "GET {path}");
+        assert_eq!(body["yunzhuo"]["enabled"], true, "yunzhuo.enabled on {path}");
+        assert_eq!(body["yunzhuo"]["delegated"], true, "yunzhuo.delegated on {path}");
+        assert_eq!(body["control_state"]["delegated"], true, "control_state on {path}");
+    }
+
+    // 4. Deflect stick -> typed OperatorMotionSample (manual_mode=false, source_id="yunzhuo:rc").
+    {
+        let mut guard = bs.lock();
+        guard.remote_active = true;
+        guard.stick_active = true;
+        guard.vx_mps = 0.6;
+        guard.vy_mps = 0.0;
+        guard.yaw_rps = -0.35;
+    }
+    assert!(
+        wait_until(1500, || {
+            srv.mock.recorded_velocities().iter().any(|v| {
+                v.source_id == SOURCE_ID
+                    && !v.manual_mode
+                    && v.deadman
+                    && (v.vx - 0.6).abs() < 1e-6
+                    && (v.wz + 0.35).abs() < 1e-6
+            })
+        })
+        .await,
+        "expected 30 Hz typed OperatorMotionSample from yunzhuo:rc"
+    );
+    assert!(
+        srv.mock
+            .recorded_operator_controls()
+            .iter()
+            .any(|(src, act, _)| src == SOURCE_ID && *act == enums::OperatorMotionAction::CLAIM),
+        "expected CLAIM control before forwarding stick intent"
+    );
+
+    // 5. Center stick -> wait past center_release_s (150ms) -> RELEASE control emitted.
+    {
+        let mut guard = bs.lock();
+        guard.stick_active = false;
+        guard.vx_mps = 0.0;
+        guard.yaw_rps = 0.0;
+    }
+    assert!(
+        wait_until(1500, || {
+            srv.mock.recorded_operator_controls().iter().any(|(src, act, _)| {
+                src == SOURCE_ID && *act == enums::OperatorMotionAction::RELEASE
+            })
+        })
+        .await,
+        "expected RELEASE after stick centered past center_release_s"
+    );
+
+    // 5b. E-stop release while holding a deflected RC stick must enforce await_center_unlock
+    // and withhold velocity until the stick returns to center.
+    {
+        let mut guard = bs.lock();
+        guard.remote_active = true;
+        guard.stick_active = true;
+        guard.vx_mps = 0.45;
+        guard.yaw_rps = 0.0;
+    }
+    assert!(
+        wait_until(1500, || srv.state.yunzhuo.snapshot().claimed).await,
+        "bridge should re-claim on fresh stick deflection"
+    );
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "yunzhuo_center_unlock_test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        wait_until(1500, || !srv.state.yunzhuo.snapshot().claimed).await,
+        "E-stop must release navd claim"
+    );
+    let samples_before_release = srv.mock.recorded_velocities().len();
+    let (st, _) =
+        http_json(srv.addr, Method::POST, "/api/v1/safety/estop/release", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        wait_until(1500, || srv.state.yunzhuo.snapshot().await_center_unlock).await,
+        "releasing E-stop with deflected stick must engage await_center_unlock"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        srv.mock
+            .recorded_velocities()
+            .iter()
+            .skip(samples_before_release)
+            .filter(|v| v.source_id == SOURCE_ID && v.vx.abs() > 1e-6)
+            .count(),
+        0,
+        "no nonzero velocity may be forwarded before stick centers"
+    );
+    // Center stick to unlock, then verify fresh deflection resumes forwarding.
+    {
+        let mut guard = bs.lock();
+        guard.stick_active = false;
+        guard.vx_mps = 0.0;
+    }
+    assert!(
+        wait_until(1500, || !srv.state.yunzhuo.snapshot().await_center_unlock).await,
+        "centering stick must clear await_center_unlock"
+    );
+
+    // 6. Switch to nav mode -> delegation remains active.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "nav", "map_name": "office_y"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(bs.lock().delegated, "delegation must stay enabled in nav mode");
+
+    // 7. Switch to raw teleop -> delegation disabled immediately.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        wait_until(1500, || !bs.lock().delegated).await,
+        "delegation must disable immediately on switch to teleop"
+    );
+
+    // 8. Refused delegation + retry backoff + recovery.
+    {
+        let mut guard = bs.lock();
+        guard.refuse_delegation = true;
+        guard.active_profile = "handstand".to_owned();
+        guard.handstand_cmd = true;
+        guard.delegation_calls.clear();
+    }
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop_avoid"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        wait_until(1500, || {
+            let snap = srv.state.yunzhuo.snapshot();
+            snap.delegation_degraded && snap.delegation_reason == "policy_disables_delegation"
+        })
+        .await,
+        "expected policy_disables_delegation refusal detection"
+    );
+    let calls_after_refusal = bs.lock().delegation_calls.len();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let calls_during_backoff = bs.lock().delegation_calls.len();
+    assert_eq!(
+        calls_after_refusal, calls_during_backoff,
+        "bridge must back off POST delegation retries while refused"
+    );
+
+    // Clear refusal -> bridge recovers delegation after retry backoff (~1.0s).
+    {
+        let mut guard = bs.lock();
+        guard.refuse_delegation = false;
+        guard.handstand_cmd = false;
+        guard.active_profile = "trot".to_owned();
+    }
+    assert!(
+        wait_until(2500, || {
+            bs.lock().delegated && !srv.state.yunzhuo.snapshot().delegation_degraded
+        })
+        .await,
+        "bridge did not recover delegation after refusal cleared"
+    );
+
+    // 9. Graceful gateway shutdown -> bridge disables Brainstem delegation.
+    if let Some(tx) = srv.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+    assert!(
+        wait_until(2000, || !bs.lock().delegated).await,
+        "gateway shutdown must disable Brainstem delegation"
+    );
+}
+
+// Verifies Wave 6 recordings CRUD, blackbox lifecycle, mode-switch active recording gate,
+// and strict leading-alphanumeric safe-ID rejection.
+#[tokio::test]
+async fn recordings_crud_blackbox_mode_gate_and_safe_ids() {
+    let srv = spawn_server("recordings", |_, _| {}).await;
+
+    let (st, cat) = http_json(srv.addr, Method::GET, "/api/v1/recordings/catalog", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cat["ok"], true);
+    assert!(cat["topics"].as_array().unwrap().len() >= 5);
+
+    let (st, streams) = http_json(srv.addr, Method::GET, "/api/v1/recordings/streams", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(streams["ok"], true);
+
+    let (st, status) = http_json(srv.addr, Method::GET, "/api/v1/recordings/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["recording"], false);
+
+    // Argv hygiene: reject flag-like or unsafe task_id and topics before recorder invocation.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/start",
+        &[],
+        Some(json!({"prefix": "fieldrun", "task_id": "--evil"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["code"], "invalid_recording_task_id");
+
+    for bad_topic in ["--evil-flag", "/slam/odom bad", "/slam/odom\nfoo"] {
+        let (st, err) = http_json(
+            srv.addr,
+            Method::POST,
+            "/api/v1/recordings/start",
+            &[],
+            Some(json!({"prefix": "fieldrun", "topics": [bad_topic]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "bad topic {bad_topic:?}");
+        assert_eq!(err["code"], "invalid_recording_topic");
+    }
+
+    // Start recording.
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/start",
+        &[],
+        Some(json!({"prefix": "fieldrun", "capture_profile": "debug"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = started["session_id"].as_str().unwrap().to_owned();
+    assert!(sid.starts_with("fieldrun_"));
+
+    // Active recording blocks mode switch and DELETE with 409.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_in_progress");
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::DELETE,
+        &format!("/api/v1/recordings/{sid}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_in_progress");
+
+    // Stop recording.
+    let (st, stopped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/stop",
+        &[],
+        Some(json!({"expected_session_id": sid})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stopped["state"], "completed");
+
+    // Detail returns sanitized manifest (no internal session_directory).
+    let (st, detail) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/recordings/{sid}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["session"]["session_id"], sid);
+    assert!(detail["session"].get("session_directory").is_none());
+
+    // List includes session.
+    let (st, list) = http_json(srv.addr, Method::GET, "/api/v1/recordings", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["session_id"] == sid));
+
+    // Safe-ID rejection on GET & DELETE.
+    for bad in ["-bad", ".hidden", "%2e%2e"] {
+        let (st, _) = http_json(
+            srv.addr,
+            Method::GET,
+            &format!("/api/v1/recordings/{bad}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "GET bad id {bad}");
+
+        let (st, _) = http_json(
+            srv.addr,
+            Method::DELETE,
+            &format!("/api/v1/recordings/{bad}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "DELETE bad id {bad}");
+    }
+
+    // Delete completed session succeeds.
+    let (st, del) = http_json(
+        srv.addr,
+        Method::DELETE,
+        &format!("/api/v1/recordings/{sid}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["deleted"], true);
+
+    // Stale local recording flag must not deadlock mode switches once disk catalog is idle.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.recording.active = true;
+        tel.recording.state = "recording".to_owned();
+    }
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !srv.state.telemetry.read().recording.active,
+        "stale local recording.active flag should clear when catalog is idle"
+    );
+
+    // Blackbox start -> save exports incident recording.
+    let (st, bb_err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/blackbox/save",
+        &[],
+        Some(json!({"note": "too early"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(bb_err["code"], "blackbox_inactive");
+
+    let (st, bb_started) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/blackbox/start", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bb_started["state"], "recording");
+
+    let (st, bb_saved) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/blackbox/save",
+        &[],
+        Some(json!({"before_s": 30, "after_s": 10, "note": "bump"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bb_saved["ok"], true);
+    let incident_sid = bb_saved["session_id"].as_str().unwrap();
+    assert!(incident_sid.starts_with("incident_"));
+}
+
+// Verifies Wave 6 inspection routes, tasks lifecycle, schedules CRUD, evidence listing,
+// and strict safe-ID rejection using `lingtu_inspection_core_rs`.
+#[tokio::test]
+async fn inspection_routes_tasks_schedules_evidence_and_safe_ids() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("inspection", |_, ws| {
+        let map_dir = ws.maps_dir.join("campus_a");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "campus_a\n").unwrap();
+
+        let ev_dir = ws.root.join("inspection").join("evidence").join("requests").join("ev-001");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "request": {"task_id": "t-1", "point_id": "p1"},
+                "analysis": {"status": "ok"},
+                "persistence": {"artifacts": ["frame.jpg"]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 1. Status + Route CRUD.
+    let (st, status) = http_json(srv.addr, Method::GET, "/api/v1/inspection/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["ok"], true);
+
+    let route_body = json!({
+        "id": "patrol_1",
+        "name": "Morning Patrol",
+        "map_id": "campus_a",
+        "loop_count": 2,
+        "failure_policy": "retry_then_skip",
+        "points": [
+            {"id": "p1", "x": 1.0, "y": 2.0, "z": 0.0, "dwell_s": 2.0, "action": "photo"},
+            {"id": "p2", "x": 4.0, "y": 5.0, "z": 0.0, "dwell_s": 1.0, "action": "none"}
+        ]
+    });
+    let (st, created) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/routes",
+        &[],
+        Some(route_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created["route"]["id"], "patrol_1");
+    assert_eq!(created["route"]["revision"], 1);
+
+    let (st, list) = http_json(srv.addr, Method::GET, "/api/v1/inspection/routes", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["count"], 1);
+
+    let (st, updated) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/inspection/routes/patrol_1",
+        &[],
+        Some(route_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated["route"]["revision"], 2);
+
+    // 2. Inspection tasks lifecycle: start -> pause -> resume -> cancel -> report.
+    let (st, task_start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "patrol_1", "map_id": "campus_a", "task_id": "insp_run_1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(task_start["task_id"], "insp_run_1");
+
+    let (st, task_get) =
+        http_json(srv.addr, Method::GET, "/api/v1/inspection/tasks/insp_run_1", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(task_get["state"], "validating");
+
+    let (st, paused) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks/insp_run_1/pause",
+        &[],
+        Some(json!({"reason": "operator_check"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(paused["state"], "paused");
+
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks/insp_run_1/resume",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(resumed["state"], "navigating");
+
+    let (st, cancelled) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks/insp_run_1/cancel",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(cancelled["state"], "cancelled");
+
+    let (st, report) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/tasks/insp_run_1/report",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(report["summary"]["total_points"], 2);
+    assert_eq!(report["timeline"].as_array().unwrap().len(), 4);
+
+    let cmds = srv.mock.recorded_inspection_commands();
+    assert_eq!(cmds.len(), 4);
+    assert_eq!(cmds[0].0, enums::InspectionCommandKind::START);
+    assert_eq!(cmds[1].0, enums::InspectionCommandKind::PAUSE);
+    assert_eq!(cmds[2].0, enums::InspectionCommandKind::RESUME);
+    assert_eq!(cmds[3].0, enums::InspectionCommandKind::CANCEL);
+
+    // 3. Schedules CRUD.
+    let sched_body = json!({
+        "name": "Daily 9AM",
+        "route_id": "patrol_1",
+        "map_id": "campus_a",
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-31",
+        "local_time": "09:00",
+        "frequency": "daily",
+        "enabled": true
+    });
+    let (st, sched_created) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/schedules",
+        &[],
+        Some(sched_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sched_id = sched_created["id"].as_str().unwrap().to_owned();
+
+    let (st, sched_list) =
+        http_json(srv.addr, Method::GET, "/api/v1/inspection/schedules", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sched_list["count"], 1);
+
+    let (st, sched_upd) = http_json(
+        srv.addr,
+        Method::PUT,
+        &format!("/api/v1/inspection/schedules/{sched_id}"),
+        &[],
+        Some(sched_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sched_upd["version"], 2);
+
+    let (st, sched_del) = http_json(
+        srv.addr,
+        Method::DELETE,
+        &format!("/api/v1/inspection/schedules/{sched_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sched_del["deleted"], true);
+
+    // 4. Evidence & safe-ID rejection.
+    let (st, ev_list) =
+        http_json(srv.addr, Method::GET, "/api/v1/inspection/evidence", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ev_list["count"], 1);
+    assert_eq!(ev_list["evidence"][0]["evidence_id"], "ev-001");
+
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/inspection/routes/-bad", &[], None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/inspection/tasks/%2e%2e", &[], None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. Delete route.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/inspection/routes/patrol_1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+// Verifies Wave 6 navigation tasks, plan preview, goal_candidate, directed exploration,
+// and map operations (global/points json+binary, operations CRUD, import_pcd traversal guard,
+// crop, mark_zone, edit_preview, save_as, validate_plan, build_octomap).
+#[tokio::test]
+async fn navigation_tasks_plan_directed_and_map_operations() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+
+    let srv = spawn_server("nav_maps", |_, ws| {
+        let src_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 0.2 },
+            LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
+        ];
+        write_binary_xyz_pcd_file(&ws.maps_dir.join("source_cloud.pcd"), &src_pts).unwrap();
+        write_binary_xyz_pcd_file(&ws.root.join("outside.pcd"), &src_pts).unwrap();
+    })
+    .await;
+
+    // 1. Navigation SHM path contracts, dds_snapshot, plan preview, goal_candidate (read-only).
+    assert!(
+        lingtu_gateway::zenoh_bridge::nav_status_file()
+            .to_string_lossy()
+            .ends_with("nav_endpoint_status.json")
+            || std::env::var("LINGTU_NAV_STATUS_FILE").is_ok()
+    );
+    assert!(
+        lingtu_gateway::zenoh_bridge::traversability_status_file()
+            .to_string_lossy()
+            .ends_with("traversability_status.json")
+            || std::env::var("LINGTU_TRAVERSABILITY_STATUS_FILE").is_ok()
+    );
+    let (st, snap) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/dds_snapshot", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap["schema_version"], "lingtu.navigation.dds_snapshot.v1");
+
+    let (st, plan) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/plan",
+        &[],
+        Some(json!({"x": 3.0, "y": 4.0, "z": 0.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plan["feasible"], true);
+    assert_eq!(plan["motion_published"], false);
+
+    let (st, cand) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal_candidate",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0, "preview": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cand["status"], "preview_feasible");
+    assert_eq!(cand["motion_published"], false);
+
+    // 2. Navigation tasks lifecycle.
+    let (st, created) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks",
+        &[],
+        Some(json!({"x": 2.5, "y": -1.0, "task_id": "navtask_1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created["task_id"], "navtask_1");
+
+    let (st, list) = http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["count"], 1);
+
+    let (st, detail) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/navtask_1", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["state"], "EXECUTING");
+
+    let (st, paused) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/navtask_1/pause",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(paused["state"], "PAUSED");
+
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/navtask_1/resume",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(resumed["state"], "EXECUTING");
+
+    let (st, cancelled) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/navtask_1/cancel",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancelled["state"], "CANCELLED");
+
+    // 3. Directed exploration.
+    let (st, dir_resp) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed",
+        &[],
+        Some(json!({"x": 5.0, "y": -2.0, "ttl_s": 20.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dir_resp["accepted"], true);
+
+    let (st, clr_resp) =
+        http_json(srv.addr, Method::POST, "/api/v1/explore/directed/clear", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clr_resp["cleared"], true);
+    let directed = srv.mock.recorded_directed_targets();
+    assert_eq!(directed.len(), 2);
+    assert_eq!(directed[0], Some((5.0, -2.0, 20.0)));
+    assert_eq!(directed[1], None);
+
+    // 4. Global map points (JSON + PCLD v2 binary).
+    srv.state
+        .ingest_points_pcld_v2(1, "map", &[[0.0, 0.0, 0.0], [1.0, 2.0, 0.3]], true);
+    let (st, gp_json) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/map/global/points?max_points=100&format=json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gp_json["count"], 2);
+
+    let (st, hdrs, bin_body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/map/global/points?format=binary",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs.contains_key("x-lingtu-global-mapping"));
+    let parsed_frame = parse_and_validate_frame(&bin_body).expect("valid PCLD v2 global frame");
+    assert_eq!(parsed_frame.header.count, 2);
+
+    // 5. Save map -> map operations GET & POST action.
+    let (st, saved) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/save",
+        &[],
+        Some(json!({"name": "floor1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_id = saved["operation_id"].as_str().unwrap().to_owned();
+
+    let (st, op_get) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/maps/operations/{op_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(op_get["operation_id"], op_id);
+
+    let (st, op_act) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/maps/operations/{op_id}/cancel"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(op_act["operation"]["state"], "CANCELLED");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/maps/operations/{op_id}/badaction"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. import_pcd (valid inside root vs traversal outside root).
+    let (st, imp_bad) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/import_pcd",
+        &[],
+        Some(json!({"name": "escaped", "source_path": "../outside.pcd"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(imp_bad["code"], "path_forbidden");
+
+    let (st, imp_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/import_pcd",
+        &[],
+        Some(json!({"name": "imported_1", "source_path": "source_cloud.pcd"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imp_ok["point_count"], 3);
+
+    // 7. crop, mark_zone, edit_preview, save_as, build_octomap, validate_plan.
+    let (st, cropped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_1/crop",
+        &[],
+        Some(json!({"bounds": {"min_x": -5.0, "max_x": 5.0, "min_y": -5.0, "max_y": 5.0, "min_z": -1.0, "max_z": 2.0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cropped["point_count"], 2);
+    assert_eq!(cropped["removed_points"], 1);
+
+    let (st, zone) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_1/mark_zone",
+        &[],
+        Some(json!({"center": [1.0, 1.0, 0.0], "radius": 0.8, "mode": "occupied"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(zone["edit_count"], 1);
+
+    let (st, preview) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_1/edit_preview",
+        &[],
+        Some(json!({"expected_source_content_epoch": 1, "operations": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview["point_count"], 2);
+
+    let (st, save_as) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_1/save_as",
+        &[],
+        Some(json!({"name": "imported_copy", "expected_source_content_epoch": 1, "operations": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(save_as["map_id"], "imported_copy");
+
+    let (st, octo) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_copy/build_octomap",
+        &[],
+        Some(json!({"resolution": 0.1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(octo["octomap_ok"], true);
+
+    // validate_plan rejects inactive map with 409, succeeds on active map (`floor1`).
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/imported_copy/validate_plan",
+        &[],
+        Some(json!({"x": 1.0, "y": 1.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, vp) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/floor1/validate_plan",
+        &[],
+        Some(json!({"x": 1.0, "y": 1.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vp["feasible"], true);
+    assert_eq!(vp["motion_published"], false);
+}
+
+// Verifies Wave 6 diagnostics, robot capabilities/IMU/sensors, logs CRUD + JSONL export,
+// runtime dataflow, geography, measurements, valid gzip diagnostic_pack, and semantic AI proxy.
+#[tokio::test]
+async fn diagnostics_robot_logs_dataflow_geo_measurements_and_ai_proxy() {
+    use lingtu_gateway::state::ImuSample;
+    use lingtu_recording_core_rs::crc32::crc32_bytes;
+
+    // 1. Gateway without agent_upstream -> semantic AI routes return clean 503 JSON.
+    let srv_no_agent = spawn_server("diag_no_agent", |_, _| {}).await;
+    for (method, path) in [
+        (Method::POST, "/api/v1/instruction"),
+        (Method::POST, "/api/v1/follow"),
+        (Method::GET, "/api/v1/follow/status"),
+        (Method::POST, "/api/v1/visual_servo"),
+        (Method::GET, "/api/v1/visual_servo/target"),
+    ] {
+        let (st, err) = http_json(srv_no_agent.addr, method, path, &[], None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "expected 503 on {path}");
+        assert_eq!(err["code"], "semantic_sidecar_unavailable");
+    }
+
+    // 2. Local mock semantic AI sidecar (`lt-agent`) for forwarding test.
+    let agent_app = Router::new()
+        .route(
+            "/api/v1/instruction",
+            post(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","kind":"instruction"}"#) }),
+        )
+        .route(
+            "/api/v1/follow/status",
+            get(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","following":false}"#) }),
+        )
+        .route(
+            "/api/v1/visual_servo/status",
+            get(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","servo":"idle"}"#) }),
+        );
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, agent_app).await;
+    });
+
+    let srv = spawn_server("diag_full", |cfg, _| {
+        cfg.agent_upstream = Some(format!("http://{agent_addr}"));
+        cfg.robot_model = "thunder_v4".to_owned();
+    })
+    .await;
+
+    // Populate live IMU & joints telemetry.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.imu.push(ImuSample {
+            seq: 0,
+            stamp_s: 1_700_000_000.0,
+            frame_id: "imu_link".to_owned(),
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            angular_velocity: [0.01, -0.02, 0.03],
+            linear_acceleration: [0.0, 0.0, 9.81],
+        });
+        tel.joints.robot_model = "thunder_v4".to_owned();
+        tel.joints.names = vec!["FL_hip".to_owned(), "FR_hip".to_owned()];
+        tel.joints.position = vec![0.1, -0.1];
+        tel.joints.velocity = vec![0.0, 0.0];
+        tel.joints.effort = vec![1.2, 1.3];
+        tel.joints.stamp_s = 1_700_000_000.0;
+        tel.joints.updated_at = Some(std::time::Instant::now());
+    }
+
+    // Robot capabilities, IMU, sensors.
+    let (st, caps) = http_json(srv.addr, Method::GET, "/api/v1/robot/capabilities", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(caps["success"], true);
+    assert_eq!(caps["robot"], "thunder_v4");
+    assert_eq!(caps["sensors"]["imu"]["configured"], true);
+    assert_eq!(caps["sensors"]["joints"]["joint_count"], 2);
+
+    let (st, imu) = http_json(srv.addr, Method::GET, "/api/v1/robot/imu", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imu["available"], true);
+    assert_eq!(imu["count"], 1);
+
+    let (st, imu_s) =
+        http_json(srv.addr, Method::GET, "/api/v1/robot/sensors/imu", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imu_s["sensor"], "imu");
+
+    let (st, j_s) = http_json(srv.addr, Method::GET, "/api/v1/sensors/joints", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j_s["values"]["joints"].as_array().unwrap().len(), 2);
+
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/robot/sensors/nonexistent", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Diagnostics endpoints + valid gzip ustar diagnostic_pack.
+    let (st, fc) =
+        http_json(srv.addr, Method::GET, "/api/v1/diagnostics/field-check", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fc["read_only"], true);
+    assert_eq!(fc["motion_published"], false);
+
+    let (st, rc) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/diagnostics/routecheck/latest",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rc.get("schema_version").is_some());
+
+    let (st, ev) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/diagnostics/real-runtime-evidence/latest",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ev.get("schema_version").is_some());
+
+    let (st, hdrs, gz) = http_req(srv.addr, Method::GET, "/api/v1/diagnostic_pack", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs[header::CONTENT_TYPE], "application/gzip");
+    assert!(gz.len() > 20);
+    assert_eq!(&gz[..3], &[0x1f, 0x8b, 0x08]);
+    // Reconstruct raw tar bytes from RFC 1951 stored blocks and verify CRC32 + ISIZE + ustar entries.
+    let mut pos = 10usize;
+    let mut tar_out = Vec::new();
+    loop {
+        let bfinal = gz[pos];
+        let len = u16::from_le_bytes([gz[pos + 1], gz[pos + 2]]) as usize;
+        let nlen = u16::from_le_bytes([gz[pos + 3], gz[pos + 4]]);
+        assert_eq!(len as u16, !nlen, "invalid stored-block NLEN");
+        pos += 5;
+        tar_out.extend_from_slice(&gz[pos..pos + len]);
+        pos += len;
+        if bfinal == 1 {
+            break;
+        }
+    }
+    let crc = u32::from_le_bytes([gz[pos], gz[pos + 1], gz[pos + 2], gz[pos + 3]]);
+    let isize_v = u32::from_le_bytes([gz[pos + 4], gz[pos + 5], gz[pos + 6], gz[pos + 7]]);
+    assert_eq!(crc, crc32_bytes(&tar_out));
+    assert_eq!(isize_v, tar_out.len() as u32);
+    let tar_str = String::from_utf8_lossy(&tar_out);
+    assert!(tar_str.contains("diag/health.json"));
+    assert!(tar_str.contains("diag/status.json"));
+    assert!(tar_str.contains("diag/logs.jsonl"));
+
+    // Runtime logs CRUD + JSONL export.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/logs",
+        &[],
+        Some(json!({"message": "wheel slip detected", "level": "warn", "category": "safety"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, logs) =
+        http_json(srv.addr, Method::GET, "/api/v1/logs?level=warn", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(logs["count"], 1);
+    assert_eq!(logs["entries"][0]["message"], "wheel slip detected");
+
+    let (st, hdrs, ndjson) =
+        http_req(srv.addr, Method::GET, "/api/v1/logs/export", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs[header::CONTENT_TYPE].to_str().unwrap().contains("x-ndjson"));
+    assert!(String::from_utf8_lossy(&ndjson).contains("wheel slip detected"));
+
+    let (st, _) = http_json(srv.addr, Method::DELETE, "/api/v1/logs", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Runtime dataflow observability.
+    let (st, df) = http_json(srv.addr, Method::GET, "/api/v1/runtime/dataflow", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(df["topic_count"].as_u64().unwrap() > 10);
+
+    let (st, topic) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/runtime/dataflow/topic?topic=/slam/odometry",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(topic["topic"], "/slam/odometry");
+
+    let (st, sub) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/runtime/dataflow/subscribe",
+        &[],
+        Some(json!({"topics": ["/slam/odometry", "/nav/state"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["stream_path"], "/api/v1/realtime/events");
+
+    // Geography & measurements.
+    let (st, geo) = http_json(srv.addr, Method::GET, "/api/v1/geography/location", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(geo["datum"], "WGS84");
+
+    let (st, map_cfg) =
+        http_json(srv.addr, Method::GET, "/api/v1/geography/map-config", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(map_cfg["service_host"], "/_AMapService");
+
+    let (st, meas) = http_json(srv.addr, Method::GET, "/api/v1/measurements", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meas["count"], 3);
+
+    let (st, meas_imu) =
+        http_json(srv.addr, Method::GET, "/api/v1/measurements/imu", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meas_imu["sensor_id"], "imu");
+    assert_eq!(meas_imu["fresh"], true);
+
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/measurements/unknown_id", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Semantic AI proxy forwarding when agent_upstream is configured.
+    let (st, instr) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/instruction",
+        &[],
+        Some(json!({"text": "go to kitchen"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(instr["via"], "lt-agent");
+    assert_eq!(instr["kind"], "instruction");
+
+    let (st, follow) = http_json(srv.addr, Method::GET, "/api/v1/follow/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(follow["via"], "lt-agent");
+
+    let (st, vs) =
+        http_json(srv.addr, Method::GET, "/api/v1/visual_servo/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vs["via"], "lt-agent");
+}
+
+struct ConfigurableTestBackend {
+    inner: Arc<OfflineMockBackend>,
+    live_zenoh: bool,
+    nav_simple_err: std::sync::Mutex<Option<String>>,
+    reject_estop: std::sync::Mutex<bool>,
+    mapd_result: std::sync::Mutex<Result<Option<Value>, String>>,
+    mapd_queries: std::sync::Mutex<Vec<Value>>,
+}
+
+impl ConfigurableTestBackend {
+    fn new(live_zenoh: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: OfflineMockBackend::new(),
+            live_zenoh,
+            nav_simple_err: std::sync::Mutex::new(None),
+            reject_estop: std::sync::Mutex::new(false),
+            mapd_result: std::sync::Mutex::new(Ok(None)),
+            mapd_queries: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl RuntimeBackend for ConfigurableTestBackend {
+    fn is_live_zenoh(&self) -> bool {
+        self.live_zenoh
+    }
+    fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
+        self.inner.send_nav_goal(req)
+    }
+    fn send_nav_simple(
+        &self,
+        kind: i32,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        if let Some(err) = self.nav_simple_err.lock().unwrap().clone() {
+            return Err(err);
+        }
+        if kind == lingtu_zenoh_bus::generated::enums::NavigationCommandKind::ESTOP
+            && *self.reject_estop.lock().unwrap()
+        {
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: "rej-estop".to_owned(),
+                task_id: task_id.to_owned(),
+                reason: "injected estop rejection".to_owned(),
+            });
+        }
+        self.inner.send_nav_simple(kind, task_id, reason)
+    }
+    fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
+        self.inner.wait_for_stop(request_id)
+    }
+    fn configure_nav_mode(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner
+            .configure_nav_mode(control_mode, teleop_local_planner, map_id, map_path, reason)
+    }
+    fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.set_speed_limit(max_speed_mps, reason)
+    }
+    fn set_task_speed_limit(
+        &self,
+        task_id: &str,
+        max_speed_mps: f64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.set_task_speed_limit(task_id, max_speed_mps, reason)
+    }
+    fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.switch_profile(profile, reason)
+    }
+    fn send_operator_control(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        action: i32,
+        ttl_ms: u32,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .send_operator_control(source_id, epoch, seq, action, ttl_ms, reason)
+    }
+    fn send_operator_sample(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        deadman: bool,
+        manual_mode: bool,
+        freshness_ms: u32,
+    ) -> Result<(), String> {
+        self.inner.send_operator_sample(
+            source_id,
+            epoch,
+            seq,
+            vx,
+            vy,
+            wz,
+            deadman,
+            manual_mode,
+            freshness_ms,
+        )
+    }
+    fn send_explore_command(
+        &self,
+        kind: i32,
+        route: &str,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.send_explore_command(kind, route, map_id, reason)
+    }
+    fn send_slam_relocalization(
+        &self,
+        action: &str,
+        map_path: &str,
+        initial_pose: Option<[f64; 4]>,
+        timeout_s: f64,
+    ) -> Result<SlamRelocOutcome, String> {
+        self.inner
+            .send_slam_relocalization(action, map_path, initial_pose, timeout_s)
+    }
+    fn mapd_query(&self, request: Value) -> Result<Option<Value>, String> {
+        self.mapd_queries.lock().unwrap().push(request);
+        self.mapd_result.lock().unwrap().clone()
+    }
+    fn map_activation(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.map_activation(op, map_id, reason)
+    }
+    fn clear_cloud(&self) -> Result<(), String> {
+        self.inner.clear_cloud()
+    }
+    fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.inner.read_camera_jpeg()
+    }
+}
+
+async fn spawn_custom_server(
+    tag: &str,
+    backend: Arc<dyn RuntimeBackend>,
+) -> (SocketAddr, Arc<GatewayState>, TempWorkspace, oneshot::Sender<()>) {
+    let ws = TempWorkspace::new(tag);
+    let cfg = GatewayConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        web_dist: Some(ws.web_dist.clone()),
+        maps_dir: ws.maps_dir.clone(),
+        modes_dir: PathBuf::from("config/system/modes"),
+        recording_root: ws.root.join("recordings"),
+        inspection_dir: ws.root.join("inspection"),
+        whep_url: "http://127.0.0.1:1".to_owned(),
+        agent_upstream: None,
+        brainstem_admin_url: None,
+        robot_model: String::new(),
+        no_zenoh: true,
+        domain_id: 0,
+        api_key: None,
+        camera_shm_name: "/lingtu_test_unused".to_owned(),
+        teleop_deadman_ms: 150,
+        teleop_max_linear_mps: 0.5,
+        teleop_max_lateral_mps: 0.5,
+        teleop_max_yaw_rps: 1.0,
+        profile: "standard".to_owned(),
+        robot_name: "testbot".to_owned(),
+    };
+    let state = GatewayState::new(cfg, backend);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    let state_clone = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, state_clone, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    (addr, state, ws, tx)
+}
+
+#[tokio::test]
+async fn safety_endpoints_fail_closed_on_dispatch_error() {
+    let backend = ConfigurableTestBackend::new(false);
+    let (addr, state, _ws, tx) = spawn_custom_server("safety_fail", backend.clone()).await;
+
+    // Establish active non-zero motion first so `zero_output` is false before stop/estop.
+    let (st, _) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/commands/motion",
+        &[],
+        Some(json!({"vx": 0.5, "vy": 0.0, "wz": 0.0, "deadman": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state.safety_json()["zero_output"], false);
+
+    *backend.nav_simple_err.lock().unwrap() = Some("zenoh transport offline".to_owned());
+    let (st, stop_err) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stop_err["code"], "stop_failed");
+    assert_eq!(state.safety_json()["zero_output"], false);
+
+    let (st, estop_err) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(estop_err["ok"], false);
+    assert_eq!(estop_err["accepted"], false);
+    assert_eq!(estop_err["estop_latched"], true);
+    assert_eq!(estop_err["code"], "estop_dispatch_failed");
+    assert_eq!(state.safety_json()["zero_output"], false);
+    assert!(state.is_estop_latched());
+
+    *backend.nav_simple_err.lock().unwrap() = None;
+    *backend.reject_estop.lock().unwrap() = true;
+    let (st, estop_rej) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(estop_rej["code"], "estop_rejected");
+    assert_eq!(state.safety_json()["zero_output"], false);
+
+    *backend.reject_estop.lock().unwrap() = false;
+    backend.inner.set_fail_stop(true);
+    let (st, stop_rej) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stop_rej["code"], "stop_rejected");
+    assert_eq!(state.safety_json()["zero_output"], false);
+
+    // Once backend accepts ESTOP, zero_output flips to true cleanly.
+    let (st, estop_ok) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(estop_ok["accepted"], true);
+    assert_eq!(state.safety_json()["zero_output"], true);
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn live_zenoh_maps_fail_closed_and_forward_auto_process() {
+    let backend = ConfigurableTestBackend::new(true);
+    let (addr, _state, ws, tx) = spawn_custom_server("live_maps", backend.clone()).await;
+
+    let site_dir = ws.maps_dir.join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::write(site_dir.join("map.pcd"), b"PCD").unwrap();
+
+    // 1. Live Zenoh mapd error/None must never fall through to local writes or placeholder octomap.
+    *backend.mapd_result.lock().unwrap() = Err("mapd query timeout".to_owned());
+    let (st, _) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/save",
+        &[],
+        Some(json!({"name": "no_fallback", "auto_process": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!ws.maps_dir.join("no_fallback").exists());
+    let q_save = backend.mapd_queries.lock().unwrap().pop().unwrap();
+    assert_eq!(q_save["action"], "save_map");
+    assert_eq!(q_save["auto_process"], false);
+
+    let (st, _) = http_json(addr, Method::GET, "/api/v1/maps/operations/op-123", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let q_op = backend.mapd_queries.lock().unwrap().pop().unwrap();
+    assert_eq!(q_op["action"], "get_save_map_status");
+    assert_eq!(q_op["job_id"], "op-123");
+
+    *backend.mapd_result.lock().unwrap() = Ok(None);
+    let (st, _) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/site/build_octomap",
+        &[],
+        Some(json!({"resolution": 0.1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!site_dir.join("octomap.ot").exists());
+
+    // 2. Accepted async SaveMap from mapd returns 202 with sanitized operation contract,
+    //    GET status/list sanitize paths & project processing, and actions follow status semantics.
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "action": "save_map",
+        "accepted": true,
+        "success": true,
+        "status": {
+            "job_id": "job-42",
+            "operation_id": "job-42",
+            "map_id": "live_site",
+            "state": "WAITING_SNAPSHOT",
+            "phase": "CAPTURE",
+            "progress": 0.08,
+            "source_saved": false,
+            "capture_dir": "/home/sunrise/data/lingtu/maps/.save_jobs/job-42/capture",
+        }
+    })));
+    let (st, accepted) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/save",
+        &[],
+        Some(json!({"name": "live_site", "auto_process": false, "request_id": "req-gw-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(accepted["accepted"], true);
+    assert_eq!(accepted["operation_id"], "job-42");
+    assert!(accepted["success"].is_null());
+    assert!(accepted.get("status").is_none());
+    assert_eq!(accepted["operation"]["state"], "WAITING_SNAPSHOT");
+    assert_eq!(accepted["operation"]["source_saved"], false);
+    let accepted_raw = accepted.to_string();
+    assert!(!accepted_raw.contains("capture_dir"));
+    assert!(!accepted_raw.contains("/home/sunrise"));
+    let q_save2 = backend.mapd_queries.lock().unwrap().pop().unwrap();
+    assert_eq!(q_save2["request_id"], "req-gw-1");
+
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "action": "get_save_map_status",
+        "success": true,
+        "status": {
+            "job_id": "job-42",
+            "operation_id": "job-42",
+            "map_id": "live_site",
+            "state": "SUCCEEDED",
+            "phase": "DONE",
+            "progress": 1.0,
+            "source_saved": true,
+            "capture_dir": "/home/sunrise/data/lingtu/maps/.save_jobs/job-42/capture",
+            "source_report": {
+                "source": "/home/sunrise/raw.pcd",
+                "optimization": {"performed": true, "code": "optimized"},
+                "dynamic_filter": {"performed": true, "success": true, "reason_code": "cleaned"},
+            }
+        }
+    })));
+    let (st, polled) = http_json(
+        addr,
+        Method::GET,
+        "/api/v1/maps/operations/job-42",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(polled["operation_id"], "job-42");
+    assert_eq!(polled["operation"]["state"], "SUCCEEDED");
+    assert_eq!(
+        polled["operation"]["processing"],
+        json!({
+            "optimization": {"performed": true, "reason_code": "optimized"},
+            "cleanup": {"performed": true, "success": true, "reason_code": "cleaned"},
+        })
+    );
+    let polled_raw = polled.to_string();
+    assert!(!polled_raw.contains("capture_dir"));
+    assert!(!polled_raw.contains("/home/sunrise"));
+
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "action": "list_save_map_jobs",
+        "success": true,
+        "jobs": [{
+            "job_id": "job-42",
+            "map_id": "live_site",
+            "state": "SUCCEEDED",
+            "capture_dir": "/home/sunrise/data/lingtu/maps/.save_jobs/job-42/capture",
+        }],
+    })));
+    let (st, listed) = http_json(addr, Method::GET, "/api/v1/maps/operations", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["operations"][0]["operation_id"], "job-42");
+    assert!(!listed.to_string().contains("capture_dir"));
+
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "action": "reoptimize_save_map",
+        "accepted": true,
+        "success": true,
+        "status": {
+            "job_id": "opt-1",
+            "source_job_id": "job-42",
+            "map_id": "live_site",
+            "state": "QUEUED",
+        }
+    })));
+    let (st, reopt) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/operations/job-42/reoptimize",
+        &[],
+        Some(json!({"request_id": "opt-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(reopt["success"].is_null());
+    assert_eq!(reopt["operation_id"], "opt-1");
+    assert_eq!(reopt["operation"]["source_operation_id"], "job-42");
+
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "action": "cancel_save_map",
+        "accepted": true,
+        "success": true,
+        "status": {
+            "job_id": "job-42",
+            "map_id": "live_site",
+            "state": "CANCELLED",
+            "reason_code": "cancelled",
+        }
+    })));
+    let (st, cancelled) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/operations/job-42/cancel",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancelled["success"], true);
+    assert_eq!(cancelled["operation"]["state"], "CANCELLED");
+
+    // Live Zenoh rename/delete/crop/save_as/edit_preview must fail closed on mapd timeout/error.
+    *backend.mapd_result.lock().unwrap() = Err("mapd offline".to_owned());
+    let (st, _) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/site/rename",
+        &[],
+        Some(json!({"new_name": "site_renamed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ws.maps_dir.join("site").is_dir());
+
+    let (st, _) = http_json(addr, Method::DELETE, "/api/v1/maps/site", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ws.maps_dir.join("site").is_dir());
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
+    let srv = spawn_server("batch6c", |_, ws| {
+        let map_dir = ws.maps_dir.join("hall");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD-BYTES").unwrap();
+        let rec_dir = ws.root.join("recordings").join("rec_01");
+        fs::create_dir_all(rec_dir.join("camera")).unwrap();
+        fs::write(rec_dir.join("camera/clip.mkv"), b"MKV").unwrap();
+        {
+            use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
+            use lingtu_recording_core_rs::recording_core::RecordedMessage;
+            let mut writer = McapSessionWriter::open(
+                rec_dir.join("dds/sensors.mcap"),
+                "module lingtu {};".to_owned(),
+                vec![ChannelDefinition {
+                    canonical_topic: "/slam/odometry".to_owned(),
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    idl_type: "lingtu::Odometry".to_owned(),
+                    qos_profile: "Reliable".to_owned(),
+                }],
+                64 * 1024,
+            )
+            .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 1_000_000_000,
+                    publish_time_ns: 1_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 1, 2, 3, 4],
+                })
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        fs::write(
+            rec_dir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_01",
+                "state": "completed",
+                "children": [
+                    {"name": "cam", "artifacts": ["camera/clip.mkv"]},
+                    {"name": "dds", "artifacts": ["dds/sensors.mcap"], "selected_topics": ["/slam/odometry"]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ev_dir = ws.root.join("inspection").join("evidence").join("requests").join("ev_9");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(ev_dir.join("frame.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "lingtu.inspection.evidence.v1",
+                "evidence_id": "ev_9",
+                "request": {"request_id": "ev_9", "action": "capture:overview"},
+                "analysis": {"support": "none", "verdict": "inconclusive"},
+                "persistence": {
+                    "persisted": true,
+                    "artifacts": [{
+                        "kind": "rgb",
+                        "path": "frame.jpg",
+                        "media_type": "image/jpeg",
+                        "bytes": 4
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 1. Canonical bootstrap, state, path, mode, and nameless save + request_id echo.
+    let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot["media"]["teleop_ws"], "/ws/teleop");
+    assert_eq!(boot["media"]["map_minimap"], "/api/v1/maps/{name}/minimap");
+    assert_eq!(boot["links"]["map_minimap"], "/api/v1/maps/{name}/minimap");
+    assert!(boot["control"]["teleop"]["limits"]["max_vx_mps"].is_number());
+    assert!(boot["robot"].is_object());
+
+    let (st, state_v) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(state_v["ts"].is_number());
+    assert!(state_v["localization"]["odometry"]["frame_id"].is_string());
+    assert!(state_v["navigation"]["control"]["authority"].is_string());
+    assert!(state_v["navigation"]["motion"]["permission"].is_string());
+    assert!(state_v["navigation"]["goal_admission"]["state"].is_string());
+    assert_eq!(state_v["lease"]["active"], false);
+
+    let (st, mode_v) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mode_v.get("active_map").is_some());
+
+    let (st, path_v) = http_json(srv.addr, Method::GET, "/api/v1/path", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(path_v["path"].is_array());
+
+    let (st, save_v) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/map/save",
+        &[],
+        Some(json!({"request_id": "req-auto-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(save_v["request_id"], "req-auto-1");
+    assert!(save_v["name"].as_str().unwrap().starts_with("map_"));
+
+    // 2. Localization seeded mode validation + map-tracking default enabled=true.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/relocalizations",
+        &[],
+        Some(json!({"map_name": "hall", "mode": "seeded"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "initial_pose_required");
+
+    let (st, reloc) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/relocalizations",
+        &[],
+        Some(json!({"map_name": "hall", "mode": "seeded", "initial_pose": {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.3}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reloc["action"], "seeded_relocalize");
+
+    let (st, track) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/localization/map-tracking",
+        &[],
+        Some(json!({"map_name": "hall"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(track["action"], "track_against_map");
+
+    // 3. Control lease enforcement (403 on non-holder, E-stop/Stop unblocked).
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "op-a", "ttl": 30})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[("x-client-id", "op-b")],
+        Some(json!({"x": 1.0, "y": 2.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], "control_lease");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/stop",
+        &[("x-client-id", "op-b")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, goal_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[("x-client-id", "op-a")],
+        Some(json!({"x": 1.0, "y": 2.0, "task_id": "t-lease-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let req_id = goal_ok["request_id"].as_str().unwrap();
+
+    let (st, t_det) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/t-lease-1", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(t_det["status"]["lifecycle_state_name"], "EXECUTING");
+
+    let (st, g_det) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/navigation/goals/{req_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_det["found"], true);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/t-lease-1/speed-limit",
+        &[("x-client-id", "op-a")],
+        Some(json!({"max_speed_mps": 0.7})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Release lease before teleop WS check.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "release", "client_id": "op-a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Teleop WS: string input_window, request_id echo, ingress_ack/control_ack, single-operator + takeover.
+    let (mut ws1_r, mut ws1_w) = ws_connect(srv.addr, "/ws/teleop?client_id=c1", "").await;
+    let _ = ws1_r.read_message().await.unwrap(); // ready
+    ws1_w
+        .write_all(&encode_frame(
+            OP_TEXT,
+            br#"{"type":"input_request","request_id":"r-in-1"}"#,
+            true,
+            Some([1, 2, 3, 4]),
+        ))
+        .await
+        .unwrap();
+    let WsMessage::Text(in_ack_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let in_ack: Value = serde_json::from_str(&in_ack_s).unwrap();
+    assert_eq!(in_ack["type"], "input_ack");
+    assert_eq!(in_ack["request_id"], "r-in-1");
+    let win = in_ack["input_window"].as_str().expect("string input_window");
+
+    let vel_msg = json!({
+        "type": "velocity", "request_id": "r-vel-1", "input_window": win,
+        "deadman": true, "vx_mps": 0.3, "vy_mps": 0.0, "yaw_rps": 0.0
+    })
+    .to_string();
+    ws1_w
+        .write_all(&encode_frame(OP_TEXT, vel_msg.as_bytes(), true, Some([5, 6, 7, 8])))
+        .await
+        .unwrap();
+    let WsMessage::Text(v_ack_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ingress_ack");
+    };
+    let v_ack: Value = serde_json::from_str(&v_ack_s).unwrap();
+    assert_eq!(v_ack["type"], "ingress_ack");
+    assert_eq!(v_ack["request_id"], "r-vel-1");
+
+    // Second client without takeover is rejected with control_in_use.
+    let (mut ws2_r, _ws2_w) = ws_connect(srv.addr, "/ws/teleop?client_id=c2", "").await;
+    let WsMessage::Text(rej_s) = ws2_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected control_rejected");
+    };
+    let rej: Value = serde_json::from_str(&rej_s).unwrap();
+    assert_eq!(rej["type"], "control_rejected");
+    assert_eq!(rej["error"], "control_in_use");
+
+    // Takeover succeeds and displaces ws1.
+    let (mut ws3_r, _ws3_w) =
+        ws_connect(srv.addr, "/ws/teleop?client_id=c3&takeover=true", "").await;
+    let WsMessage::Text(r3_s) = ws3_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ready for takeover");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&r3_s).unwrap()["type"], "ready");
+    let WsMessage::Text(disp_s) = ws1_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected displacement notice");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&disp_s).unwrap()["error"],
+        "control_taken_over"
+    );
+
+    // 5. Missing routes: maps PCD, no_go, locations PUT, recording files/validate, evidence artifact/review.
+    let (st, _, pcd) = http_req(srv.addr, Method::GET, "/api/v1/maps/hall/pcd", &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pcd.as_ref(), b"PCD-BYTES");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/no_go",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/charger",
+        &[],
+        Some(json!({"x": 0.5, "y": -0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, mkv) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_01/files/camera/clip.mkv",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mkv.as_ref(), b"MKV");
+
+    let (st, val_r) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recordings/rec_01/validate",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val_r["valid"], true);
+
+    let (st, _, jpg) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_9/artifacts/rgb",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(jpg.as_ref(), b"\xff\xd8\xff\xd9");
+
+    let (st, rev) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_9/review",
+        &[],
+        Some(json!({"verdict": "anomaly", "note": "cable loose"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev["review"]["verdict"], "anomaly");
+
+    // 6. Cloud cache reset clears latest_scan_frame and resets scan_sequence cleanly.
+    let _ = srv.state.ingest_points_pcld_v2(2, "body", &[[1.0, 2.0, 0.5]], true);
+    let reset_frame = srv.state.reset_cloud_cache();
+    let reset_layout = parse_and_validate_frame(&reset_frame).unwrap();
+    assert_eq!(reset_layout.header.stream_code, 3);
+    assert_eq!(reset_layout.header.sequence, 1);
+    let next_scan = srv
+        .state
+        .ingest_points_pcld_v2(2, "body", &[[2.0, 3.0, 0.5]], true)
+        .unwrap();
+    let next_layout = parse_and_validate_frame(&next_scan).unwrap();
+    assert_eq!(next_layout.header.epoch, reset_layout.header.epoch);
+    assert!(next_layout.header.sequence > reset_layout.header.sequence);
+}
+
+// Verify Step 2 Codex findings: teleop input window expiry, configured limits clamp,
+// task-bound speed limits, terminal NavigationGoalStatus updates, navigation status
+// projection (authority/motion/goal_admission), activation timeout fallback, and
+// load_map rollback preserving prior active maps.
+#[tokio::test]
+async fn step2_control_safety_nav_contracts() {
+    use lingtu_gateway::zenoh_bridge::{apply_nav_goal_status, apply_nav_state_to_telemetry};
+    use lingtu_zenoh_bus::generated::{enums, messages as msg};
+
+    let srv = spawn_server("step2_contracts", |cfg, ws| {
+        cfg.teleop_deadman_ms = 80;
+        cfg.teleop_max_linear_mps = 0.6;
+        cfg.teleop_max_lateral_mps = 0.4;
+        cfg.teleop_max_yaw_rps = 0.9;
+        for name in ["map_a", "map_b"] {
+            let dir = ws.maps_dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("map.pcd"), b"PCD").unwrap();
+        }
+    })
+    .await;
+
+    // 1. Bootstrap publishes configured limits with yaw_rad_s (not hardcoded 1.2 / angular_rps).
+    let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let limits = &boot["control"]["teleop"]["limits"];
+    assert_eq!(limits["linear_mps"], 0.6);
+    assert_eq!(limits["lateral_mps"], 0.4);
+    assert_eq!(limits["yaw_rad_s"], 0.9);
+    assert!(limits.get("angular_rps").is_none());
+
+    // 2. Navigation status projection before fresh navd sample reports UNKNOWN.
+    let (st, st_init) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_init["navigation"]["goal_admission"]["state"], "UNKNOWN");
+    assert_eq!(st_init["navigation"]["motion"]["permission"], "UNKNOWN");
+    assert_eq!(st_init["navigation"]["control"]["authority"], "UNKNOWN");
+
+    // 3. Fresh teleop navd state blocks goals; autonomy clears motion and accepts goals;
+    // operator_takeover maps to OPERATOR authority and HELD motion permission.
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::TELEOP;
+        nav.authority = "teleop".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_teleop) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_teleop["navigation"]["goal_admission"]["state"], "BLOCKED");
+    assert_eq!(st_teleop["navigation"]["motion"]["permission"], "CLEAR");
+    assert_eq!(st_teleop["navigation"]["control"]["authority"], "OPERATOR");
+
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+        nav.authority = "autonomy".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_auto) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_auto["navigation"]["goal_admission"]["state"], "ACCEPTING");
+    assert_eq!(st_auto["navigation"]["motion"]["permission"], "CLEAR");
+    assert_eq!(st_auto["navigation"]["control"]["authority"], "AUTONOMY");
+
+    {
+        let mut nav = msg::NavigationState::default();
+        nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+        nav.authority = "operator_takeover".to_owned();
+        apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+    }
+    let (_, st_takeover) = http_json(srv.addr, Method::GET, "/api/v1/state", &[], None).await;
+    assert_eq!(st_takeover["navigation"]["control"]["authority"], "OPERATOR");
+    assert_eq!(st_takeover["navigation"]["control"]["resume_required"], true);
+    assert_eq!(st_takeover["navigation"]["motion"]["permission"], "HELD");
+    assert_eq!(st_takeover["navigation"]["goal_admission"]["state"], "BLOCKED");
+
+    // 4. Teleop ingress clamps to configured platform limits and expires delayed input_window tokens.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/ws/teleop?client_id=t1", "").await;
+    let _ = ws_r.read_message().await.unwrap();
+    ws_w.write_all(&encode_frame(
+        OP_TEXT,
+        br#"{"type":"input_request","request_id":"req-clamp"}"#,
+        true,
+        Some([1, 2, 3, 4]),
+    ))
+    .await
+    .unwrap();
+    let WsMessage::Text(ack1) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let tok1 = serde_json::from_str::<Value>(&ack1).unwrap()["input_window"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let vel_hi = json!({
+        "type": "velocity", "request_id": "req-hi", "input_window": tok1,
+        "deadman": true, "vx_mps": 2.5, "vy_mps": -2.0, "yaw_rps": 3.0
+    })
+    .to_string();
+    ws_w.write_all(&encode_frame(OP_TEXT, vel_hi.as_bytes(), true, Some([2, 3, 4, 5])))
+        .await
+        .unwrap();
+    let WsMessage::Text(v_ack) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected ingress_ack");
+    };
+    let v_val: Value = serde_json::from_str(&v_ack).unwrap();
+    assert_eq!(v_val["vx"], 0.6);
+    assert_eq!(v_val["vy"], -0.4);
+    assert_eq!(v_val["wz"], 0.9);
+
+    ws_w.write_all(&encode_frame(
+        OP_TEXT,
+        br#"{"type":"input_request","request_id":"req-exp"}"#,
+        true,
+        Some([3, 4, 5, 6]),
+    ))
+    .await
+    .unwrap();
+    let WsMessage::Text(ack2) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected input_ack");
+    };
+    let tok2 = serde_json::from_str::<Value>(&ack2).unwrap()["input_window"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let vel_late = json!({
+        "type": "velocity", "request_id": "req-late", "input_window": tok2,
+        "deadman": true, "vx_mps": 0.2, "vy_mps": 0.0, "yaw_rps": 0.0
+    })
+    .to_string();
+    ws_w.write_all(&encode_frame(OP_TEXT, vel_late.as_bytes(), true, Some([4, 5, 6, 7])))
+        .await
+        .unwrap();
+    let rej_v: Value = loop {
+        let WsMessage::Text(msg_s) = ws_r.read_message().await.unwrap().unwrap() else {
+            panic!("expected control_rejected");
+        };
+        let v: Value = serde_json::from_str(&msg_s).unwrap();
+        if v["type"] == "deadman_timeout" {
+            continue;
+        }
+        break v;
+    };
+    assert_eq!(rej_v["type"], "control_rejected");
+    assert_eq!(rej_v["error"], "input_expired");
+
+    // 5. Task speed limit rejects mismatched/nonexistent task IDs; NavigationGoalStatus REACHED transitions goal history.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/ghost-task/speed-limit",
+        &[],
+        Some(json!({"max_speed_mps": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, goal_v) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0, "task_id": "task-fin-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let req_id = goal_v["request_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/wrong-task/speed-limit",
+        &[],
+        Some(json!({"max_speed_mps": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    apply_nav_goal_status(
+        &srv.state,
+        &msg::NavigationGoalStatus {
+            task_id: "task-fin-1".to_owned(),
+            request_id: req_id.clone(),
+            state: enums::NavigationGoalState::REACHED,
+            reason: "goal_reached".to_owned(),
+            ..Default::default()
+        },
+    );
+    let (st, g_after) = http_json(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/navigation/goals/{req_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_after["state"], "SUCCESS");
+
+    // 6. load_map relocalization failure restores previous active map (not Clear),
+    // and reloading the already-active map never clears it on SLAM failure.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_a", "relocalize": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    srv.mock.set_fail_slam_action(Some("start-localization".to_owned()));
+    let before_ops = srv.mock.recorded_map_activations().len();
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_b", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let ops = srv.mock.recorded_map_activations();
+    assert_eq!(ops.last(), Some(&(lingtu_gateway::state::MapActivationOp::Restore, "map_a".to_owned())));
+    assert!(ops.len() >= before_ops + 2);
+
+    let before_reload = srv.mock.recorded_map_activations().len();
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_a", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let ops_reload = srv.mock.recorded_map_activations();
+    assert_eq!(ops_reload.len(), before_reload + 1, "reloading already-active map must not rollback/clear it");
+}
+
+// Verify Step 3 Codex findings: live mapd wire actions for no_go, stairs, surface,
+// build_occupancy, voxel edits, saved-points XYZ rows; PCD identity headers + preview LOD;
+// chunks 404 fallback; location pose gating and LocationOperationResponse collection shape.
+#[tokio::test]
+async fn step3_maps_annotations_and_locations_parity() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+
+    // A. Live Zenoh native mapd dispatcher contract checks.
+    let live_backend = ConfigurableTestBackend::new(true);
+    let (live_addr, _live_state, _live_ws, _live_tx) =
+        spawn_custom_server("step3_live_mapd", live_backend.clone()).await;
+
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "map_id": "hall",
+        "content_epoch": 3,
+        "regions": [],
+        "stairs": [],
+        "edits": [{"op": "clear"}],
+    })));
+
+    // 1. no_go GET / PUT / DELETE -> get_no_go_regions / set_no_go_region / delete_no_go_region.
+    let (st, _) = http_json(live_addr, Method::GET, "/api/v1/maps/hall/no_go", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::PUT,
+        "/api/v1/maps/hall/no_go",
+        &[],
+        Some(json!({
+            "expected_content_epoch": 3,
+            "region": {
+                "id": "ng-drop",
+                "label": "Drop",
+                "kind": "no_go",
+                "min": [0.0, 1.0, -0.5],
+                "max": [2.0, 3.0, 1.5]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::DELETE,
+        "/api/v1/maps/hall/no_go/ng-drop?expected_content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. stairs GET / PUT {stair_id} / DELETE {stair_id} -> list_stairs / set_stair / delete_stair.
+    let (st, _) = http_json(live_addr, Method::GET, "/api/v1/maps/hall/stairs", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::PUT,
+        "/api/v1/maps/hall/stairs/north_1",
+        &[],
+        Some(json!({"name": "North", "content_epoch": 3, "frame_id": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::DELETE,
+        "/api/v1/maps/hall/stairs/north_1?content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. surface GET forwards options; build_occupancy empty POST sends build_occupancy_snapshot.
+    let (st, _) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/surface?headroom_m=0.8&radius_m=0.25&max_hole_area_m2=0.3&max_slope=0.5",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        live_addr,
+        Method::POST,
+        "/api/v1/maps/hall/build_occupancy",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. voxel edits uses get_voxel_edits and maps map_not_found to HTTP 404 (not 200).
+    let (st, vox_ok) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/voxels/edits", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vox_ok["count"], 1);
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": false,
+        "reason_code": "map_not_found",
+        "message": "missing map"
+    })));
+    let (st, _) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/voxels/edits", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let queries = live_backend.mapd_queries.lock().unwrap().clone();
+    assert_eq!(queries[0]["action"], "get_no_go_regions");
+    assert_eq!(queries[1]["action"], "set_no_go_region");
+    assert_eq!(queries[1]["region_id"], "ng-drop");
+    assert_eq!(queries[1]["min_x"], 0.0);
+    assert_eq!(queries[1]["max_z"], 1.5);
+    assert_eq!(queries[1]["region_label"], "Drop");
+    assert_eq!(queries[1]["expected_content_epoch"], 3);
+    assert_eq!(queries[2]["action"], "delete_no_go_region");
+    assert_eq!(queries[2]["region_id"], "ng-drop");
+    assert_eq!(queries[3]["action"], "list_stairs");
+    assert_eq!(queries[4]["action"], "set_stair");
+    assert_eq!(queries[4]["stair_id"], "north_1");
+    assert!(queries[4]["annotation_json"].as_str().unwrap().contains("North"));
+    assert_eq!(queries[5]["action"], "delete_stair");
+    assert_eq!(queries[5]["stair_id"], "north_1");
+    assert_eq!(queries[5]["content_epoch"], 3);
+    assert_eq!(queries[6]["action"], "get_surface_map");
+    assert_eq!(queries[6]["headroom_m"], 0.8);
+    assert_eq!(queries[6]["radius_m"], 0.25);
+    assert_eq!(queries[6]["max_hole_area_m2"], 0.3);
+    assert_eq!(queries[6]["max_slope"], 0.5);
+    assert_eq!(queries[7]["action"], "build_occupancy_snapshot");
+    assert_eq!(queries[7]["map_id"], "hall");
+    assert_eq!(queries[8]["action"], "get_voxel_edits");
+
+    // 4b. Live saved map points returns XYZ rows with mapd content_epoch/frame_id when active.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "active": {"present": true, "map_id": "hall"},
+        "map_id": "hall",
+        "frame_id": "map",
+        "content_epoch": 4,
+        "point_count": 2,
+        "points": [[0.0, 0.0, 0.0], [1.0, 2.0, 0.5]],
+    })));
+    let (st, pts_v) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pts_v["layout"], "xyz_rows");
+    assert_eq!(pts_v["content_epoch"], 4);
+    assert_eq!(pts_v["count"], 2);
+    assert_eq!(pts_v["points"][1].as_array().unwrap().len(), 3);
+
+    // Inactive map rejects /points with 409.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "active": {"present": true, "map_id": "other_map"},
+    })));
+    let (st, _) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 4c. Live minimap renders mapd points as PNG/JSON and rejects stale epochs.
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "map_id": "hall",
+        "frame_id": "map",
+        "content_epoch": 4,
+        "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.8]],
+    })));
+    let (st, hdrs, png_bytes) = http_req(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?content_epoch=4",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
+    assert!(hdrs.get("x-lingtu-minimap-meta").is_some());
+    let (st, mm) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?format=json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mm["image_png_b64"].as_str().unwrap().len() > 16);
+    assert_eq!(mm["rendered_points"], 3);
+    let (st, _) = http_json(
+        live_addr,
+        Method::GET,
+        "/api/v1/maps/hall/minimap?content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // B. Artifact headers, chunks 404 fallback, offline fail-closed, and locations.
+    let srv = spawn_server("step3_artifacts", |_, ws| {
+        let hall = ws.maps_dir.join("hall");
+        fs::create_dir_all(&hall).unwrap();
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+        ];
+        write_binary_xyz_pcd_file(&hall.join("map.pcd"), &pts).unwrap();
+        fs::write(hall.join("preview.pcd"), b"PREVIEW-PCD").unwrap();
+        fs::write(
+            hall.join("metadata.json"),
+            serde_json::to_vec(&json!({"content_epoch": 4, "frame_id": "map"})).unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 5. PCD headers + lod=preview serves preview.pcd with immutable cache when epoch matches.
+    let (st, hdrs, body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/pcd?lod=preview&epoch=4",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"PREVIEW-PCD");
+    assert_eq!(hdrs.get("x-lingtu-map-id").unwrap(), "hall");
+    assert_eq!(hdrs.get("x-lingtu-content-epoch").unwrap(), "4");
+    assert_eq!(hdrs.get("x-lingtu-frame-id").unwrap(), "map");
+    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("immutable"));
+
+    // 6. Chunks returns 404 chunks_not_available so Web falls back to /pcd.
+    let (st, ch_404) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/chunks?format=binary&x=0&y=0&radius=10",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(ch_404["detail"]["reason_code"], "chunks_not_available");
+
+    let chunk_pts = vec![
+        LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 2.0, y: 1.0, z: 0.5 },
+        LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
+    ];
+    let plan = lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan(
+        &chunk_pts, 20.0, 1, 100, 1,
+    );
+    assert!(plan.should_write);
+    let chunks_dir = srv._workspace.maps_dir.join("hall").join(".chunks");
+    fs::create_dir_all(&chunks_dir).unwrap();
+    fs::write(chunks_dir.join("manifest.bin"), &plan.manifest_bytes).unwrap();
+    for tile in &plan.tiles {
+        fs::write(
+            chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy)),
+            &tile.payload_bytes,
+        )
+        .unwrap();
+    }
+    let (st, hdrs, ch_bin) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/maps/hall/chunks?format=binary&x=1&y=1&radius=5",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_meta: Value =
+        serde_json::from_str(hdrs.get("x-lingtu-map-chunks").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(ch_meta["count"], 2);
+    assert_eq!(ch_bin.len(), 2 * 16);
+
+    // 7. Offline mapd-owned routes fail closed (503) instead of competing with mapd.
+    let (st, _) =
+        http_json(srv.addr, Method::POST, "/api/v1/maps/hall/build_occupancy", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/maps/hall/surface", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) =
+        http_json(srv.addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 10. PUT /locations/{name} requires coords unless use_current_pose=true with fresh map-frame odom,
+    // and returns LocationOperationResponse including locations.locations.
+    let (st, _) =
+        http_json(srv.addr, Method::PUT, "/api/v1/locations/dock", &[], Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.x = 3.5;
+        tel.odom.y = -1.25;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.updated_at = Some(std::time::Instant::now());
+    }
+    let (st, _) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    srv.state.telemetry.write().odom.frame_id = "map".to_owned();
+    let (st, loc_v) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/dock",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(loc_v["location"]["x"], 3.5);
+    assert_eq!(loc_v["locations"]["count"], 1);
+    assert_eq!(loc_v["locations"]["locations"][0]["name"], "dock");
+}
+
+// Verify Step 4 Codex findings: streaming recording downloads/archives with
+// terminal+declared manifest boundary, real MCAP summary/validation, and
+// manifest-resolved inspection artifacts/measurements + append-only reviews.json.
+#[tokio::test]
+async fn step4_recordings_streaming_mcap_and_inspection_parity() {
+    use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
+    use lingtu_recording_core_rs::recording_core::RecordedMessage;
+
+    let large_payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_payload_setup = large_payload.clone();
+    let measurement_bytes = b"PK\x03\x04thermal-npz-frame".to_vec();
+    let measurement_bytes_setup = measurement_bytes.clone();
+
+    let srv = spawn_server("step4", move |_, ws| {
+        // 1. Completed recording with real MCAP, large declared clip, undeclared file, and raw host fields.
+        let rec_ok = ws.root.join("recordings").join("rec_done");
+        fs::create_dir_all(rec_ok.join("camera")).unwrap();
+        fs::write(rec_ok.join("camera/clip.mkv"), &large_payload_setup).unwrap();
+        fs::write(rec_ok.join("undeclared.secret"), b"DO-NOT-EXPORT").unwrap();
+        {
+            let mut writer = McapSessionWriter::open(
+                rec_ok.join("dds/sensors.mcap"),
+                "module lingtu {};".to_owned(),
+                vec![
+                    ChannelDefinition {
+                        canonical_topic: "/slam/odometry".to_owned(),
+                        wire_topic: "rt/slam/odometry".to_owned(),
+                        idl_type: "lingtu::Odometry".to_owned(),
+                        qos_profile: "Reliable".to_owned(),
+                    },
+                    ChannelDefinition {
+                        canonical_topic: "/nav/state".to_owned(),
+                        wire_topic: "rt/nav/state".to_owned(),
+                        idl_type: "lingtu::NavigationState".to_owned(),
+                        qos_profile: "Reliable".to_owned(),
+                    },
+                ],
+                64 * 1024,
+            )
+            .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 1_000_000_000,
+                    publish_time_ns: 1_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 10, 20],
+                })
+                .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/slam/odometry".to_owned(),
+                    log_time_ns: 2_000_000_000,
+                    publish_time_ns: 2_000_000_000,
+                    sequence: 2,
+                    payload: vec![0, 1, 0, 0, 30, 40],
+                })
+                .unwrap();
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: "rt/nav/state".to_owned(),
+                    log_time_ns: 3_000_000_000,
+                    publish_time_ns: 3_000_000_000,
+                    sequence: 1,
+                    payload: vec![0, 1, 0, 0, 50, 60],
+                })
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        fs::write(
+            rec_ok.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_done",
+                "state": "completed",
+                "session_directory": "/secret/host/path/rec_done",
+                "children": [
+                    {
+                        "name": "dds",
+                        "argv": ["/opt/lingtu/bin/lingtu_dds_recorder", "--secret"],
+                        "artifacts": ["dds/sensors.mcap"],
+                        "selected_topics": ["/slam/odometry", "/nav/state", "/imu/raw"]
+                    },
+                    {
+                        "name": "camera",
+                        "argv": ["/opt/lingtu/bin/lingtu_camera_recorder"],
+                        "artifacts": ["camera/clip.mkv"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Active (non-terminal) recording must reject downloads/archives/validation with 409.
+        let rec_active = ws.root.join("recordings").join("rec_live");
+        fs::create_dir_all(rec_active.join("camera")).unwrap();
+        fs::write(rec_active.join("camera/clip.mkv"), b"PARTIAL").unwrap();
+        fs::write(
+            rec_active.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_live",
+                "state": "recording",
+                "children": [{"name": "camera", "artifacts": ["camera/clip.mkv"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Completed recording with NO declared DDS MCAP artifact.
+        let rec_no_dds = ws.root.join("recordings").join("rec_nodds");
+        fs::create_dir_all(&rec_no_dds).unwrap();
+        fs::write(
+            rec_no_dds.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_nodds",
+                "state": "completed",
+                "children": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Completed recording with truncated/corrupt MCAP.
+        let rec_bad = ws.root.join("recordings").join("rec_corrupt");
+        fs::create_dir_all(rec_bad.join("dds")).unwrap();
+        fs::write(rec_bad.join("dds/sensors.mcap"), b"\x89MCAP0\r\ntruncated").unwrap();
+        fs::write(
+            rec_bad.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_corrupt",
+                "state": "completed",
+                "children": [{"name": "dds", "artifacts": ["dds/sensors.mcap"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 5. Inspection evidence with committed manifest, rgb artifact, and measurement-<sensor>.npz.
+        let ev_dir = ws
+            .root
+            .join("inspection")
+            .join("evidence")
+            .join("requests")
+            .join("ev_step4");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(ev_dir.join("capture.jpg"), b"\xff\xd8\xff\xe0jpg").unwrap();
+        fs::write(ev_dir.join("measurement-thermal-0.npz"), &measurement_bytes_setup).unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "lingtu.inspection.evidence.v1",
+                "evidence_id": "ev_step4",
+                "request": {"request_id": "ev_step4", "action": "capture:thermal"},
+                "analysis": {"support": "supported", "verdict": "normal"},
+                "persistence": {
+                    "persisted": true,
+                    "artifacts": [
+                        {
+                            "kind": "rgb",
+                            "path": "capture.jpg",
+                            "media_type": "image/jpeg",
+                            "bytes": 7
+                        },
+                        {
+                            "kind": "measurement",
+                            "sensor_id": "thermal-0",
+                            "modality": "thermal",
+                            "path": "measurement-thermal-0.npz",
+                            "media_type": "application/x-npz",
+                            "bytes": measurement_bytes_setup.len(),
+                            "metadata": {"unit": "celsius"}
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // Non-terminal session is blocked from file download and archive export.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_live/files/camera/clip.mkv",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_not_terminal");
+
+    let (st, err) =
+        http_json(srv.addr, Method::GET, "/api/v1/recordings/rec_live/archive", &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "recording_not_terminal");
+
+    // Undeclared files (including raw session.json) are rejected with 404.
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/undeclared.secret",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "recording_artifact_not_found");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/session.json",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Declared large file streams intact with exact Content-Length.
+    let (st, hdrs, body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_done/files/camera/clip.mkv",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-length").and_then(|v| v.to_str().ok()),
+        Some(large_payload.len().to_string().as_str())
+    );
+    assert_eq!(body.as_ref(), large_payload.as_slice());
+
+    // Archive tar stream contains sanitized public manifest + declared files, never undeclared files or host paths.
+    let (st, hdrs, tar_bytes) =
+        http_req(srv.addr, Method::GET, "/api/v1/recordings/rec_done/archive", &[], Bytes::new())
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/x-tar")
+    );
+    let mut tar_entries: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut off = 0usize;
+    while off + 512 <= tar_bytes.len() {
+        let block = &tar_bytes[off..off + 512];
+        if block.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = block[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&block[..name_end]).into_owned();
+        let size_s = String::from_utf8_lossy(&block[124..136])
+            .trim_matches(|c| c == '\0' || c == ' ')
+            .to_owned();
+        let size = usize::from_str_radix(&size_s, 8).unwrap();
+        off += 512;
+        tar_entries.insert(name, tar_bytes[off..off + size].to_vec());
+        off += ((size + 511) / 512) * 512;
+    }
+    assert!(tar_entries.contains_key("rec_done/session.json"));
+    assert!(tar_entries.contains_key("rec_done/dds/sensors.mcap"));
+    assert_eq!(
+        tar_entries.get("rec_done/camera/clip.mkv").unwrap().as_slice(),
+        large_payload.as_slice()
+    );
+    assert!(!tar_entries.contains_key("rec_done/undeclared.secret"));
+    let exported_manifest: Value =
+        serde_json::from_slice(&tar_entries["rec_done/session.json"]).unwrap();
+    assert!(exported_manifest.get("session_directory").is_none());
+    assert!(exported_manifest["children"][0].get("argv").is_none());
+
+    // Real MCAP summary matches RecordingSummaryResponse contract.
+    let (st, sum) =
+        http_json(srv.addr, Method::GET, "/api/v1/recordings/rec_done/summary", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sum["ok"], true);
+    assert_eq!(sum["summary"]["message_count"], 3);
+    assert_eq!(sum["summary"]["start_time_ns"], 1_000_000_000u64);
+    assert_eq!(sum["summary"]["end_time_ns"], 3_000_000_000u64);
+    assert_eq!(sum["summary"]["duration_ns"], 2_000_000_000u64);
+    assert_eq!(sum["summary"]["missing_topics"], json!(["/imu/raw"]));
+    let topics = sum["summary"]["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 2);
+    assert_eq!(topics[0]["topic"], "/nav/state");
+    assert_eq!(topics[0]["replayable"], false);
+    assert_eq!(topics[1]["topic"], "/slam/odometry");
+    assert_eq!(topics[1]["message_count"], 2);
+    assert_eq!(topics[1]["replayable"], true);
+
+    // Real MCAP validation matches RecordingValidationResponse contract.
+    let (st, val) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_done/validate", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["validation"]["ok"], true);
+    assert_eq!(val["validation"]["mode"], "validate");
+    assert_eq!(val["validation"]["validated_messages"], 3);
+    assert_eq!(val["validation"]["skipped_record_only"], 1);
+
+    // Missing DDS artifact returns 404 (never valid: true); corrupt MCAP returns 422.
+    let (st, err) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_nodds/validate", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "recording_dds_artifact_missing");
+
+    let (st, err) =
+        http_json(srv.addr, Method::POST, "/api/v1/recordings/rec_corrupt/validate", &[], None)
+            .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["code"], "recording_validation_failed");
+
+    // Inspection manifest-based artifact & measurement downloads + integrity check.
+    let (st, hdrs, rgb) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/artifacts/rgb",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
+    assert_eq!(rgb.as_ref(), b"\xff\xd8\xff\xe0jpg");
+
+    let (st, hdrs, npz) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/measurements/thermal-0",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/x-npz")
+    );
+    assert_eq!(npz.as_ref(), measurement_bytes.as_slice());
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/artifacts/invalid_kind",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Append-only reviews.json history with verdict validation and dedup, visible on reload.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "not_valid", "note": "bad"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, r1) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "normal", "note": "baseline"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r1["evidence"]["review"]["verdict"], "normal");
+    assert!(r1["evidence"]["review"]["reviewed_at"].is_string());
+
+    // Duplicate consecutive review does not add a duplicate entry.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "normal", "note": "baseline"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Second distinct review appends without losing the first.
+    let (st, r2) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/evidence/ev_step4/review",
+        &[],
+        Some(json!({"verdict": "anomaly", "note": "hot cable"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r2["evidence"]["review"]["verdict"], "anomaly");
+    assert_eq!(r2["evidence"]["review"]["note"], "hot cable");
+
+    let ev_dir = srv
+        ._workspace
+        .root
+        .join("inspection")
+        .join("evidence")
+        .join("requests")
+        .join("ev_step4");
+    assert!(!ev_dir.join("review.json").exists());
+    let history: Vec<Value> =
+        serde_json::from_slice(&fs::read(ev_dir.join("reviews.json")).unwrap()).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["verdict"], "normal");
+    assert_eq!(history[1]["verdict"], "anomaly");
+
+    // Reloading evidence detail reflects the latest persisted review.
+    let (st, detail) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["evidence"]["review"]["verdict"], "anomaly");
+
+    // Byte-size tampering on a manifest-declared measurement triggers 409 integrity failure.
+    fs::write(ev_dir.join("measurement-thermal-0.npz"), b"SHORT").unwrap();
+    let (st, err) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/evidence/ev_step4/measurements/thermal-0",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "inspection_evidence_integrity_failed");
+}

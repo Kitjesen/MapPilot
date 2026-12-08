@@ -329,16 +329,14 @@ def test_manual_takeover_while_model_pending_prevents_next_motion(agent, motion_
 
 def test_motion_aliases_use_the_same_owned_navigation(agent):
     from decision.modules.visual_servo import VisualServoModule
-    from decision.modules.vla import VLAModule
     from memory.modules.locations import TaggedLocationsModule
     from nav.skills.skills_module import NavSkills
 
     agent.module.on_system_modules({"SemanticPlannerModule": agent.h.module,
                                    "nav.skills": NavSkills(), "VisualServoModule": VisualServoModule(),
-                                   "VLAModule": VLAModule(), "TaggedLocationsModule": TaggedLocationsModule()})
-    for name in ("navigate_to_deg", "find_object", "follow_person", "stop_servo", "start_follow", "cancel_follow_task", "vla_navigate", "go_to_tag"):
+                                   "TaggedLocationsModule": TaggedLocationsModule()})
+    for name in ("navigate_to_deg", "find_object", "follow_person", "stop_servo", "start_follow", "cancel_follow_task", "go_to_tag"):
         assert name not in agent.module._agent_tool_registry
-    assert "get_vla_status" in agent.module._agent_tool_registry
     script(agent, tool("navigate_to_deg", x=1, y=2, z=0.3, yaw_deg=90))
     agent.h.goal_sent.clear()
     agent.module.run_agent_task("visit coordinate")

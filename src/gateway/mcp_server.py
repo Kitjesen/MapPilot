@@ -27,14 +27,14 @@ import threading
 import uuid
 from typing import Any
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from gateway.maps.locations import upsert_location
 from gateway.navigation.commands import CommandBoundaryError
 from gateway.navigation.status import build_navigation_status
 from gateway.schemas import InstructionRequest, LocationUpsertRequest
 from gateway.services.control_commands import ControlCommandService
-from gateway.services.instructions import instruction_control, submit_instruction
+from gateway.services.instructions import is_safe_instruction_control, submit_instruction
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_control import estop as native_estop
 from gateway.services.robot_tools import camera_snapshot
@@ -588,7 +588,7 @@ class MCPServerModule(Module, layer=6):
                 payload["status"] = "submitted"
             return payload
 
-        if control_only or instruction_control(gateway, instruction):
+        if control_only or is_safe_instruction_control(gateway, instruction):
             result = gateway._run_control_command("instruction", body, _submit)
         else:
             result = command_service.run_motion_guarded_command("instruction", body, _submit)
@@ -670,7 +670,7 @@ class MCPServerModule(Module, layer=6):
             import uvicorn
             from fastapi import FastAPI
             from fastapi.middleware.cors import CORSMiddleware
-            from fastapi.responses import JSONResponse
+            from fastapi.responses import JSONResponse, Response
         except ImportError:
             self._server_error = "FastAPI or uvicorn is not installed"
             with self._lifecycle_lock:
@@ -702,7 +702,7 @@ class MCPServerModule(Module, layer=6):
             req_id = request.get("id")
 
             if req_id is None:
-                return JSONResponse(status_code=204, content=None)
+                return Response(status_code=204)
 
             if method == "initialize":
                 return JSONResponse(
@@ -717,7 +717,7 @@ class MCPServerModule(Module, layer=6):
                 )
 
             if method == "notifications/initialized":
-                return JSONResponse(status_code=204, content=None)
+                return Response(status_code=204)
 
             if method == "tools/list":
                 return JSONResponse(_ok(req_id, {"tools": mcp._tool_list}))
@@ -789,11 +789,14 @@ class MCPServerModule(Module, layer=6):
             return mcp._capabilities_payload()
 
         try:
+            ws_protocols = getattr(getattr(uvicorn, "config", None), "WS_PROTOCOLS", ())
+            ws_impl = "websockets-sansio" if "websockets-sansio" in ws_protocols else "auto"
             config = uvicorn.Config(
                 app,
                 host=self._host,
                 port=self._port,
                 log_level="warning",
+                ws=ws_impl,
             )
             server = uvicorn.Server(config)
             with self._lifecycle_lock:

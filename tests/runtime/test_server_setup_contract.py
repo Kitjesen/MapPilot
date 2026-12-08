@@ -252,9 +252,9 @@ PY
             ("GET", "/api/v1/explore/status"),
         ]
         assert calls[1]["args"] == (
-            ["switch", "explore", "--map", "fixture-map"] if outcome == "ready" else ["switch", "explore"]
+            ["mode", "explore", "--map", "fixture-map"] if outcome == "ready" else ["mode", "explore"]
         )
-        assert calls[-1] == {"method": "ProductControl", "args": ["stop"]}
+        assert calls[-1] == {"method": "ProductControl", "args": ["mode", "teleop_avoid"]}
         if outcome == "ready":
             assert requests[3] == ("POST", "/api/v1/explore/start")
             assert requests[4:-1] and set(requests[4:-1]) == {("GET", "/api/v1/explore/status")}
@@ -345,7 +345,7 @@ def test_p0_scripts_use_current_gateway_contracts():
 
     assert "curl -sf -X POST http://localhost:5050/api/v1/explore/start" not in explore
     assert "curl -sf -X POST http://localhost:5050/api/v1/explore/stop" not in explore
-    assert "explore Product" in explore
+    assert "Activating explore mode" in explore
     assert "tare_explore" not in explore
     assert "exploring=true" in explore
 

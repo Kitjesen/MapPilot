@@ -4,9 +4,9 @@
   "name": "mujoco_tracking_native",
   "description": "Attach-only dynamic person-follow acceptance through the public Gateway and native navigation boundaries.",
   "product_contract": {
-    "product": "tracking",
-    "route": "standard",
-    "source": "config/system/products/tracking.yaml",
+    "product": "nav",
+    "route": "semantic",
+    "source": "config/system/products/nav.yaml",
     "native_control_mode": "autonomy",
     "slam_mode": "localization",
     "requires_map": true

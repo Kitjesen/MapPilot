@@ -18,12 +18,10 @@ from .navigation import (
     navigation_support_specs,
 )
 from .semantic import (
-    recorder_specs,
     semantic_camera_specs,
     semantic_command_specs,
     semantic_scene_specs,
     visual_servo_specs,
-    vla_specs,
 )
 
 
@@ -75,11 +73,9 @@ def full_stack_wire_specs(
     specs.extend(semantic_command_specs(ctx))
     specs.extend(odometry_fanout_specs(ctx))
     specs.extend(semantic_scene_specs())
-    specs.extend(recorder_specs(ctx))
     specs.extend(gateway_status_specs(ctx))
     specs.extend(navigation_support_specs())
     specs.extend(visual_servo_specs(ctx))
-    specs.extend(vla_specs(ctx))
     specs.extend(teleop_media_specs(ctx))
 
     return tuple(spec for spec in specs if spec.out_module in names and spec.in_module in names)

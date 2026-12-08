@@ -13,7 +13,7 @@ from lingtu.control import ProductControl
 from lingtu.run_plan import RunPlan
 
 
-@pytest.mark.parametrize("product", ["map", "nav", "tracking"])
+@pytest.mark.parametrize("product", ["map", "nav"])
 def test_preview_plan_owns_video_without_weakening_camera_or_navigation(product, tmp_path):
     plan = compile_run_plan(product, "real", robot="unitree/go2", product_variant="camera")
     video = plan.process("video")
@@ -30,10 +30,10 @@ def test_preview_plan_owns_video_without_weakening_camera_or_navigation(product,
     assert "scripts/build/build_camera_video.sh" in product_native_build_scripts(product, product_variant="camera")
 
 
-@pytest.mark.parametrize("product", ["nav", "tracking"])
+@pytest.mark.parametrize("product", ["nav", "map"])
 def test_standard_plan_does_not_start_or_advertise_native_video(product):
     plan = compile_run_plan(product, "real", robot="unitree/go2", product_variant="standard")
-    assert plan.has_process("camera") is (product == "tracking")
+    assert not plan.has_process("camera")
     assert not plan.has_process("video")
     assert plan.process_environment["LINGTU_WEBRTC_URL"] == ""
     assert all(process.required for process in plan.processes)
@@ -43,8 +43,8 @@ def test_standard_plan_does_not_start_or_advertise_native_video(product):
     )
 
 
-def test_tracking_preview_declares_camera_observation_and_preview_capability():
-    plan = compile_run_plan("tracking", "real", robot="unitree/go2", product_variant="camera")
+def test_semantic_nav_preview_declares_camera_observation_and_preview_capability():
+    plan = compile_run_plan("nav", "real", robot="unitree/go2", product_variant="semantic")
     assert {
         "/camera/color/image_raw",
         "/camera/depth/image_raw",
@@ -54,9 +54,9 @@ def test_tracking_preview_declares_camera_observation_and_preview_capability():
     assert {"PerceptionModule", "VisualServoModule"} <= set(plan.critical_modules)
 
 
-def test_sim_tracking_keeps_standard_observation_chain_without_native_preview():
+def test_sim_nav_keeps_standard_observation_chain_without_native_preview():
     standard = resolve_product_host_runtime(
-        "tracking",
+        "nav",
         "sim",
         robot="doso/thunder_v4",
         env_config={"backend": "mujoco"},
@@ -65,9 +65,9 @@ def test_sim_tracking_keeps_standard_observation_chain_without_native_preview():
     assert "video" not in standard.product_spec["processes"]
     assert "camera_preview" not in standard.product_spec["capabilities"]
 
-    with pytest.raises(ValueError, match="does not support Product 'tracking' variant 'camera'"):
+    with pytest.raises(ValueError, match="does not support Product 'nav' variant 'camera'"):
         resolve_product_host_runtime(
-            "tracking",
+            "nav",
             "sim",
             robot="doso/thunder_v4",
             product_variant="camera",

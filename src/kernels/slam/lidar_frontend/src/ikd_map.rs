@@ -1,12 +1,6 @@
-//! Safe 3-level adaptive probability-plane octree (`IkdMap`) owning an arena-indexed
-//! `IkdTree` directly in Rust (`#![forbid(unsafe_code)]`, `std`-only).
-//!
-//! Ported from `src/localization/ltlio/detail/IkdMap.hpp`:
-//! - Owns `IkdTree`, per-point 3x3 covariance map, and 1 m root-cell 3-level adaptive
-//!   probability-plane octree cache with lazy GenZ-LIO hybrid point buckets.
-//! - Runs KNN insertion filtering, voxel/local-cube/point-budget pruning, and
-//!   deterministic parallel root plane refreshes (`std::thread::scope`) directly
-//!   against the owned `IkdTree` with zero per-point FFI crossings.
+//! Safe 3-level adaptive probability-plane octree (`IkdMap`) backed by either our
+//! GenZ-style probabilistic `VoxelMap` (production default) or clean-room `SpatialPointGrid`
+//! directly in Rust (`#![forbid(unsafe_code)]`, `std`-only).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::deskew::LtSlamPoint;
 use crate::icp_core::{fit_probability_plane, LtSlamProbabilityPlane};
-use crate::ikd_tree::{IkdTree, LtSlamIkdBox, LtSlamIkdTreeConfig};
+use crate::spatial_point_grid::{LtSlamIkdBox, SpatialPointGrid};
 use crate::voxel_map::{VoxelMap, VoxelMapConfig};
 
 const MAX_PLANE_SUPPORT: usize = 100;
@@ -27,45 +21,68 @@ const PARALLEL_ADD_KNN_THRESHOLD: usize = 512;
 const MATURE_PLANE_SUPPORT: usize = 40;
 const MATURE_ON_PLANE_TOL_M: f64 = 0.02;
 
-/// Deterministic non-cryptographic 64-bit mixer for 3-word integer/bit keys (`std`-only).
+/// Deterministic non-cryptographic 64-bit FxHash mixer for integer keys (`std`-only).
 #[derive(Default)]
 pub(crate) struct FastKeyHasher {
     state: u64,
 }
 
+impl FastKeyHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline(always)]
+    fn mix_word(&mut self, w: u64) {
+        self.state = (self.state.rotate_left(5) ^ w).wrapping_mul(Self::K);
+    }
+}
+
 impl Hasher for FastKeyHasher {
     #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.state;
-        for chunk in bytes.chunks(8) {
-            let mut v = 0u64;
-            for (i, &b) in chunk.iter().enumerate() {
-                v |= (b as u64) << (i * 8);
-            }
-            h = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            h ^= h >> 30;
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.mix_word(w);
+            bytes = &bytes[8..];
         }
-        self.state = h;
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.mix_word(w as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.mix_word(b as u64);
+        }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.mix_word(i as u32 as u64);
+    }
+
+    #[inline(always)]
     fn write_u32(&mut self, i: u32) {
-        let h = (self.state ^ (i as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.state = h ^ (h >> 30);
+        self.mix_word(i as u64);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_i64(&mut self, i: i64) {
-        let h = (self.state ^ (i as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.state = h ^ (h >> 30);
+        self.mix_word(i as u64);
     }
 
-    #[inline]
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
+    }
+
+    #[inline(always)]
     fn finish(&self) -> u64 {
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        let h = self.state ^ (self.state >> 27);
+        h.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (h >> 31)
     }
 }
 
@@ -571,11 +588,11 @@ fn refresh_plane_node(
     );
 }
 
-/// Incremental 3D map owning `IkdTree`, per-point covariances, and the 3-level
-/// adaptive probability-plane octree cache.
+/// Incremental 3D map owning a clean-room `SpatialPointGrid` fallback, per-point
+/// covariances, 3-level adaptive probability-plane octree cache, and primary `VoxelMap`.
 pub struct IkdMap {
     config: LtSlamIkdMapConfig,
-    tree: IkdTree,
+    tree: SpatialPointGrid,
     initialized: bool,
     map_resolution: f64,
     localmap_initialized: bool,
@@ -604,8 +621,7 @@ impl IkdMap {
         {
             return None;
         }
-        let tree_cfg = LtSlamIkdTreeConfig::default();
-        let tree = IkdTree::new(tree_cfg)?;
+        let tree = SpatialPointGrid::new(0.2)?;
         Some(Self {
             map_resolution: config.default_map_resolution,
             config,
@@ -632,7 +648,7 @@ impl IkdMap {
         }
         if map_resolution > 0.0 {
             self.map_resolution = map_resolution;
-            let _ = self.tree.set_downsample_param(map_resolution as f32);
+            let _ = self.tree.set_downsample_size(map_resolution as f32);
         }
         self.initialized = true;
         true
@@ -674,7 +690,7 @@ impl IkdMap {
     }
 
     #[inline]
-    pub fn tree(&self) -> &IkdTree {
+    pub fn tree(&self) -> &SpatialPointGrid {
         &self.tree
     }
 

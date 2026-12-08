@@ -18,7 +18,7 @@ def test_explicit_unreal_session_is_not_silently_changed_to_headless(monkeypatch
         return original(self, source)
 
     monkeypatch.setattr(CatalogResolver, "resolve", resolve)
-    plan = compile_run_plan("inspection", "sim", robot="doso/thunder_v4", env_config={
+    plan = compile_run_plan("nav", "sim", robot="doso/thunder_v4", product_variant="semantic", env_config={
         "backend": "mujoco", "session": "sim/sessions/examples/thunderv4_unreal/session.yaml",
     })
     assert plan.simulation["session"]["runtime"]["mode"] == "unreal"
@@ -31,7 +31,7 @@ def test_explicit_unreal_session_is_not_silently_changed_to_headless(monkeypatch
 
 def test_unreal_session_does_not_open_a_second_mujoco_viewer():
     with pytest.raises(ValueError, match=r"Unreal.*viewer"):
-        compile_run_plan("inspection", "sim", robot="doso/thunder_v4", env_config={
+        compile_run_plan("nav", "sim", robot="doso/thunder_v4", product_variant="semantic", env_config={
             "backend": "mujoco", "viewer": True,
             "session": "sim/sessions/examples/thunderv4_unreal/session.yaml",
         })

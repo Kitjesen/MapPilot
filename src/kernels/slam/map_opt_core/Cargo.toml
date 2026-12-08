@@ -7,7 +7,7 @@ license = "Apache-2.0"
 
 [lib]
 name = "lingtu_map_opt_core"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "lt_pgo"

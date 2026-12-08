@@ -556,7 +556,8 @@ impl PersistentBlockGrid {
             if !(length > 0.0) {
                 continue;
             }
-            if max_range_m > 0.0 && length > max_range_m {
+            let clamped = max_range_m > 0.0 && length > max_range_m;
+            if clamped {
                 let scale = max_range_m / length;
                 hx = ox + dx * scale;
                 hy = oy + dy * scale;
@@ -599,12 +600,22 @@ impl PersistentBlockGrid {
                         true
                     },
                 );
-                if !fast_ok || !self.apply_hit_cached(hit_key, &mut cache) {
+                let endpoint_ok = if clamped {
+                    // Range-clamped rays observe free space up to max_range_m, not a surface hit.
+                    self.apply_miss_cached(hit_key, &mut cache)
+                } else {
+                    self.apply_hit_cached(hit_key, &mut cache)
+                };
+                if !fast_ok || !endpoint_ok {
                     return Err(MapError::capacity(
                         "block grid ray fast-path capacity invariant failed",
                     ));
                 }
-                stats.hit_updates += 1;
+                if clamped {
+                    stats.free_updates += 1;
+                } else {
+                    stats.hit_updates += 1;
+                }
                 stats.rays += 1;
                 continue;
             }
@@ -667,12 +678,21 @@ impl PersistentBlockGrid {
             }
             self.scratch_free_keys = free_keys;
             self.scratch_new_blocks = new_blocks;
-            if !self.apply_hit_cached(hit_key, &mut cache) {
+            let endpoint_ok = if clamped {
+                self.apply_miss_cached(hit_key, &mut cache)
+            } else {
+                self.apply_hit_cached(hit_key, &mut cache)
+            };
+            if !endpoint_ok {
                 return Err(MapError::capacity(
                     "block grid ray hit capacity preflight invariant failed",
                 ));
             }
-            stats.hit_updates += 1;
+            if clamped {
+                stats.free_updates += 1;
+            } else {
+                stats.hit_updates += 1;
+            }
             stats.rays += 1;
         }
 

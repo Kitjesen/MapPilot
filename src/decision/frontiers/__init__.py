@@ -1,1 +1,1 @@
-"""Frontier scoring and semantic exploration strategies."""
+"""Frontier extraction and scoring helpers."""

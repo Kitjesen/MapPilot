@@ -446,9 +446,9 @@ impl ActivationCoordinator {
             self.staged_identity = MapIdentity::default();
             return MapIdentity::default();
         }
-        if !self.staged_identity.present || self.staged_identity.map_id != map_id {
-            self.staged_identity = self.identity_for(&map_id);
-        }
+        // Always refresh from the store so online edits (no-go/stairs/metadata)
+        // immediately advance `content_epoch` instead of returning a stale cached identity.
+        self.staged_identity = self.identity_for(&map_id);
         self.staged_identity.clone()
     }
 

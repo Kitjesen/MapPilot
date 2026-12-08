@@ -3,7 +3,7 @@
 //! Provides:
 //! - Native Rust API (`BusSession`, `BusPublisher`, `BusSubscriber`, `TypedPublisher<T>`, `TypedSubscriber<T>`)
 //! - Generated OMG XCDR1 message codecs (`generated::messages`, `generated::topics`, `generated::enums`)
-//! - Zero-external-dependency C ABI (`ffi`, header `include/lingtu_zenoh_bus.h`) for C++ services.
+//! - Zero-external-dependency C ABI (`ffi`, `cdylib`) for Python `src/transport/zenoh_client.py`.
 
 pub mod cdr;
 pub mod ffi;

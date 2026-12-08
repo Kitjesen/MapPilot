@@ -230,12 +230,14 @@ class VectorMemoryModule(Module, layer=3):
         self._navigation_context = context
         self._navigation_sequence = int(state.sequence)
 
+    # Called on scene receipt, so freshness is implicit. Stamps are sensor time
+    # and are only compared with each other, never with host wall time.
     def _observation_binding(self, scene: SceneGraph) -> dict[str, Any]:
         pose, context = self._observation_pose, self._navigation_context
         if (
             pose is None or context is None or not context[1] or context[2] <= 0
             or scene.frame_id != "map" or pose.frame_id != "map"
-            or pose.ts != scene.ts or not 0.0 <= time.time() - scene.ts <= 2.0
+            or pose.ts != scene.ts or not math.isfinite(scene.ts) or scene.ts <= 0.0
             or not all(math.isfinite(v) for v in (pose.x, pose.y, pose.z))
         ):
             return {}

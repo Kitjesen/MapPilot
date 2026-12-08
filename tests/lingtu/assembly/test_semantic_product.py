@@ -103,7 +103,7 @@ def test_semantic_variant_keeps_robot_selection_and_calibration_boundary() -> No
     assert any("Camera calibration is marked verified" in info for info in preflight.info)
 
 
-def test_existing_nav_variants_and_sim_support_remain_unchanged() -> None:
+def test_existing_nav_variants_and_sim_support_remain_unchanged(allow_unbuilt_process_artifacts) -> None:
     default = compile_run_plan("nav", "real", robot="unitree/go2")
     standard = compile_run_plan(
         "nav",
@@ -124,11 +124,22 @@ def test_existing_nav_variants_and_sim_support_remain_unchanged() -> None:
     assert camera.host_config["detector"] == "bpu"
     assert "SemanticPlannerModule" not in default.modules
     assert "SemanticPlannerModule" not in camera.modules
-    with pytest.raises(ValueError, match="does not support Product 'nav' variant 'semantic'"):
+    with pytest.raises(ValueError, match="does not support Product 'nav' variant 'camera'"):
         compile_run_plan(
             "nav",
             "sim",
             robot="doso/thunder_v4",
-            product_variant="semantic",
+            product_variant="camera",
             env_config={"backend": "mujoco"},
         )
+    sim_semantic = compile_run_plan(
+        "nav",
+        "sim",
+        robot="doso/thunder_v4",
+        product_variant="semantic",
+        env_config={"backend": "mujoco"},
+    )
+    assert sim_semantic.product_variant == "semantic"
+    assert sim_semantic.has_process("camera")
+    assert not sim_semantic.has_process("video")
+    assert {"PerceptionModule", "VisualServoModule", "InspectionEvidenceModule"} <= set(sim_semantic.modules)

@@ -38,8 +38,6 @@ export type {
   GnssFusionEvent,
   SlamDiagnosticEvent,
   SlamDriftEvent,
-  TareStatsEvent,
-  ExplorationSupervisorEvent,
   ExploringEvent,
   SlamStatusEvent,
   RobotStatusEvent,
@@ -82,8 +80,6 @@ const INITIAL_STATE: SSEState = {
   gnssFusion: null,
   slamDiag: null,
   slamDrift: null,
-  tareStats: null,
-  explorationSupervisor: null,
   exploring: null,
   evalEvent: null,
   dialogue: null,
@@ -105,7 +101,7 @@ const INITIAL_STATE: SSEState = {
 const TRAFFIC_REFRESH_MS = 5000
 const AUTHORITATIVE_TRUTH_REFRESH_MS = 3000
 const PERIODIC_MOVING_SYNC_MS = 1000
-const PERIODIC_IDLE_SYNC_MS = 2000
+const PERIODIC_IDLE_SYNC_MS = 1000
 const PERIODIC_COALESCE_WINDOW_MS = 50
 type SnapshotRefreshMode = 'full' | 'auxiliary' | 'truth'
 
@@ -140,9 +136,18 @@ function isNewerOdometry(prev: OdometryEvent | null, next: OdometryEvent | null)
   if (!next) return true
   if (!prev) return true
   if (typeof prev.ts === 'number' && typeof next.ts === 'number' && prev.frame_id === next.frame_id) {
+    // Tolerate backward clock jumps (> 2s from NTP step or sim/SLAM restart) so poses never freeze.
+    if (prev.ts - next.ts > 2.0) return true
     return next.ts >= prev.ts
   }
   return true
+}
+
+function isStaleSnapshotTs(prevTs: number | null, nextTs: number): boolean {
+  if (prevTs === null) return false
+  // Backward jump > 2s indicates NTP correction or server restart, not an out-of-order stale frame.
+  if (prevTs - nextTs > 2.0) return false
+  return nextTs < prevTs
 }
 
 function navStatusMateriallyChanged(
@@ -160,6 +165,61 @@ function navStatusMateriallyChanged(
     || prev.motion?.observation !== next.motion?.observation
     || prev.motion?.stop_confirmation !== next.motion?.stop_confirmation
     || prev.motion?.reason !== next.motion?.reason
+}
+
+const TERMINAL_OR_IDLE_NAV_STATES = new Set(['IDLE', 'SUCCESS', 'FAILED', 'CANCELLED'])
+
+function navTaskState(nav: SSEState['navigationStatus']): string {
+  return typeof nav?.task?.state === 'string' ? nav.task.state.trim().toUpperCase() : ''
+}
+
+function navClearsGlobalPath(
+  prev: SSEState['navigationStatus'],
+  next: SSEState['navigationStatus'],
+): boolean {
+  if (!next) return false
+  const nextState = navTaskState(next)
+  if (TERMINAL_OR_IDLE_NAV_STATES.has(nextState)) return true
+  const prevTaskId = prev?.task?.task_id ?? null
+  const nextTaskId = next.task?.task_id ?? null
+  if (prevTaskId && nextTaskId && prevTaskId !== nextTaskId) return true
+  if (nextState === 'PLANNING' && prevTaskId !== nextTaskId) return true
+  return false
+}
+
+function modeKeyFrom(
+  mode: SSEState['mode'] | null | undefined,
+  session?: { active_map?: unknown; runtime_mode?: unknown; product?: unknown } | null,
+): { mode: string; activeMap: string | null } | null {
+  if (mode && typeof mode.mode === 'string') {
+    return { mode: mode.mode, activeMap: mode.active_map ?? null }
+  }
+  if (!session) return null
+  const m = typeof session.runtime_mode === 'string' && session.runtime_mode
+    ? session.runtime_mode
+    : typeof session.product === 'string' && session.product
+      ? session.product
+      : null
+  const activeMap = typeof session.active_map === 'string' && session.active_map ? session.active_map : null
+  if (m === null && activeMap === null) return null
+  return { mode: m ?? '', activeMap }
+}
+
+function modeOrMapChanged(
+  prev: { mode: string; activeMap: string | null } | null,
+  next: { mode: string; activeMap: string | null } | null,
+): boolean {
+  if (!prev || !next) return false
+  const modeDiff = prev.mode !== '' && next.mode !== '' && prev.mode !== next.mode
+  return modeDiff || prev.activeMap !== next.activeMap
+}
+
+function slamDiagChangeKey(data: Record<string, unknown> | undefined): string {
+  const rp = isRecord(data?.relocalization_progress) ? data.relocalization_progress : null
+  const rpPct = typeof rp?.progress === 'number' && Number.isFinite(rp.progress)
+    ? Math.round(Math.max(0, Math.min(1, rp.progress)) * 100)
+    : ''
+  return `${String(data?.state ?? '')}|${String(data?.localizer_health ?? '')}|${String(rp?.active ?? '')}|${String(rp?.phase ?? '')}|${String(rp?.attempt ?? '')}|${rpPct}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -320,6 +380,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const lastSlamDiagKeyRef = useRef<string>('')
   const lastNavStatusRef = useRef<SSEState['navigationStatus']>(null)
   const lastModeRef = useRef<{ mode: string; activeMap: string | null } | null>(null)
+  const lastSnapshotTsRef = useRef<number | null>(null)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -404,8 +465,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       events.push(pending.slamDiag)
     }
     if (pending.navigationStatus) {
-      const nextNav = latestNavigationStatus(base.navigationStatus, pending.navigationStatus)
+      const prevNav = base.navigationStatus
+      const nextNav = latestNavigationStatus(prevNav, pending.navigationStatus)
       patch.navigationStatus = nextNav
+      if (navClearsGlobalPath(prevNav, nextNav)) {
+        patch.globalPath = null
+      }
       const nextSafety = syncSafetyFromNavigation(base.safetyState, nextNav)
       if (nextSafety !== base.safetyState) patch.safetyState = nextSafety
       lastNavStatusRef.current = nextNav
@@ -497,11 +562,48 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           : null
 
         const refreshedAt = Date.now()
-        if (statePayload && isNewerOdometry(poseRef.current, odometry)) {
-          emitPose(odometry, performance.now())
+        const isStaleSnapshot = Boolean(
+          statePayload && isStaleSnapshotTs(lastSnapshotTsRef.current, statePayload.ts),
+        )
+        const nextSnapMode = snapshotModeFrom(statePayload)
+        const nextSnapSession = statePayload?.session as SSEState['session'] | undefined
+        const nextSnapModeKey = modeKeyFrom(nextSnapMode, nextSnapSession)
+        const snapModeChanged = !isStaleSnapshot && modeOrMapChanged(lastModeRef.current, nextSnapModeKey)
+        const nextNavCandidate = !isStaleSnapshot && statePayload?.navigation
+          ? latestNavigationStatus(lastNavStatusRef.current, statePayload.navigation)
+          : null
+        const navTerminalOrIdle = Boolean(
+          nextNavCandidate && TERMINAL_OR_IDLE_NAV_STATES.has(navTaskState(nextNavCandidate)),
+        )
+        const navTaskChanged = Boolean(
+          nextNavCandidate && navClearsGlobalPath(lastNavStatusRef.current, nextNavCandidate),
+        )
+        if (!isStaleSnapshot) {
+          if (snapModeChanged) {
+            lastSlamDiagKeyRef.current = ''
+            emitPose(null, performance.now())
+            motionTelemetry.ingestGlobalPath(null)
+            motionTelemetry.ingestLocalPath(null)
+          } else {
+            if (statePayload && isNewerOdometry(poseRef.current, odometry)) {
+              emitPose(odometry, performance.now())
+            }
+            if (navTerminalOrIdle) {
+              motionTelemetry.ingestGlobalPath(null)
+            } else if (snapshotGlobalPath) {
+              motionTelemetry.ingestGlobalPath(snapshotGlobalPath)
+            } else if (navTaskChanged) {
+              motionTelemetry.ingestGlobalPath(null)
+            }
+          }
         }
-        if (snapshotGlobalPath) motionTelemetry.ingestGlobalPath(snapshotGlobalPath)
         const periodic = takePendingPeriodic()
+        if (snapModeChanged && periodic) {
+          periodic.hasOdometry = false
+          periodic.odometry = null
+          periodic.odometryEvent = undefined
+          periodic.slamDiag = undefined
+        }
         lastPeriodicSyncRef.current = performance.now()
         setState(prev => {
           const folded = periodic ? applyPeriodicPatch(prev, periodic) : null
@@ -513,7 +615,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               events: appendBoundedEvents(prev.events, folded.events),
             }
             : prev
-          if (statePayload && base.stateSnapshot && statePayload.ts < base.stateSnapshot.ts) return base
+          if (statePayload && base.stateSnapshot && isStaleSnapshotTs(base.stateSnapshot.ts, statePayload.ts)) return base
+          if (statePayload) lastSnapshotTsRef.current = statePayload.ts
           const truth = !includeState
             ? {
               authoritativeStateSeen: base.authoritativeStateSeen,
@@ -532,20 +635,35 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 },
               refreshedAt,
             )
-          const nextNav = latestNavigationStatus(base.navigationStatus, statePayload?.navigation)
+          const prevNav = base.navigationStatus
+          const nextNav = latestNavigationStatus(prevNav, statePayload?.navigation)
           lastNavStatusRef.current = nextNav
-          const nextMode = latestModeSnapshot(base.mode, snapshotModeFrom(statePayload))
-          if (nextMode) {
-            lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
+          const prevModeKey = modeKeyFrom(base.mode, base.session)
+          const nextMode = latestModeSnapshot(base.mode, nextSnapMode)
+          const nextSession = nextSnapSession ?? base.session
+          const nextModeKey = modeKeyFrom(nextMode, nextSession)
+          const modeChanged = modeOrMapChanged(prevModeKey, nextModeKey)
+          if (nextModeKey) {
+            lastModeRef.current = nextModeKey
           }
-          const nextOdom = statePayload && isNewerOdometry(base.odometry, odometry) ? odometry : base.odometry
+          if (modeChanged) {
+            lastSlamDiagKeyRef.current = ''
+          }
+          const clearPathForNav = Boolean(
+            statePayload?.navigation
+            && (TERMINAL_OR_IDLE_NAV_STATES.has(navTaskState(nextNav))
+              || (!snapshotGlobalPath && navClearsGlobalPath(prevNav, nextNav))),
+          )
+          const nextOdom = modeChanged
+            ? null
+            : statePayload && isNewerOdometry(base.odometry, odometry) ? odometry : base.odometry
           lastSyncedOdomRef.current = nextOdom
           return {
             ...base,
             ...truth,
             odometry: nextOdom,
             safetyState: safety ?? base.safetyState,
-            session: (statePayload?.session as SSEState['session'] | undefined) ?? base.session,
+            session: nextSession,
             mode: nextMode,
             navigationStatus: nextNav,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
@@ -553,7 +671,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             lease: statePayload?.lease ?? base.lease,
             stateSnapshot: statePayload ?? base.stateSnapshot,
             stateSnapshotReceivedAt: statePayload ? stateReceivedAt : base.stateSnapshotReceivedAt,
-            globalPath: snapshotGlobalPath ?? base.globalPath,
+            globalPath: modeChanged || clearPathForNav ? null : snapshotGlobalPath ?? base.globalPath,
+            localPath: modeChanged ? null : base.localPath,
+            slamDiag: modeChanged ? null : base.slamDiag,
             sceneGraph: scenePayload ? snapshotSceneGraph(scenePayload) : base.sceneGraph,
             locations: locationsPayload ?? base.locations,
             lastRefreshAt: refreshedAt,
@@ -679,9 +799,11 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     es.onopen = () => {
       if (!mountedRef.current || esRef.current !== es) return
       lastReliableSeqRef.current = null
+      lastSlamDiagKeyRef.current = ''
       jointTelemetry.setConnected(true)
+      motionTelemetry.ingestLocalPath(null)
       motionTelemetry.setConnected(true)
-      setState(prev => ({ ...prev, connected: true, lastError: null }))
+      setState(prev => ({ ...prev, connected: true, localPath: null, slamDiag: null, lastError: null }))
       if (everConnectedRef.current) {
         queueRefresh('event_stream_reconnected')
       } else {
@@ -718,7 +840,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           const missedByEvent = reliableSeq !== null && prevReliableSeq !== null && reliableSeq > prevReliableSeq + 1
             ? reliableSeq - prevReliableSeq - 1
             : 0
-          if (reliableSeq !== null) lastReliableSeqRef.current = reliableSeq
+          if (reliableSeq !== null) {
+            lastReliableSeqRef.current = prevReliableSeq === null ? reliableSeq : Math.max(prevReliableSeq, reliableSeq)
+          }
           if (eventId !== null) lastEventIdRef.current = eventId
           if (missedByEvent > 0) queueRefresh('event_id_gap')
           if (event.type === 'joint_state') {
@@ -772,14 +896,16 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             const nextMap = typeof raw.active_map === 'string' && raw.active_map ? raw.active_map : null
             const prevMode = lastModeRef.current
             if (nextMode !== null) {
-              const changed = prevMode !== null && (prevMode.mode !== nextMode || prevMode.activeMap !== nextMap)
+              const changed = modeOrMapChanged(prevMode, { mode: nextMode, activeMap: nextMap })
               lastModeRef.current = { mode: nextMode, activeMap: nextMap }
               if (changed) {
                 if (pendingPeriodicRef.current) {
                   pendingPeriodicRef.current.hasOdometry = false
                   pendingPeriodicRef.current.odometry = null
                   pendingPeriodicRef.current.odometryEvent = undefined
+                  pendingPeriodicRef.current.slamDiag = undefined
                 }
+                lastSlamDiagKeyRef.current = ''
                 emitPose(null, receivedAtMs)
                 motionTelemetry.ingestGlobalPath(null)
                 motionTelemetry.ingestLocalPath(null)
@@ -802,7 +928,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           }
           if (event.type === 'slam_diag') {
             const d = (event as { data?: Record<string, unknown> }).data
-            const key = `${String(d?.state ?? '')}|${String(d?.localizer_health ?? '')}`
+            const key = slamDiagChangeKey(d)
             const changed = key !== lastSlamDiagKeyRef.current
             lastSlamDiagKeyRef.current = key
             if (missedByEvent === 0 && !changed) {
@@ -817,8 +943,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
           }
           if (event.type === 'navigation_status') {
             const rawNav = ((event as { data?: unknown }).data ?? event) as SSEState['navigationStatus']
-            const candidate = latestNavigationStatus(lastNavStatusRef.current, rawNav)
-            const changed = navStatusMateriallyChanged(lastNavStatusRef.current, candidate)
+            const prevNav = lastNavStatusRef.current
+            const candidate = latestNavigationStatus(prevNav, rawNav)
+            const changed = navStatusMateriallyChanged(prevNav, candidate)
+            if (navClearsGlobalPath(prevNav, candidate)) {
+              motionTelemetry.ingestGlobalPath(null)
+            }
             lastNavStatusRef.current = candidate
             if (missedByEvent === 0 && !changed) {
               const pending = pendingPeriodicRef.current ?? (pendingPeriodicRef.current = {
@@ -867,14 +997,39 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         return
       }
 
-      // Push snapshot odometry to the direct pose channel outside React's state updater.
+      // Push snapshot odometry and mode/nav resets to the direct channel outside React's state updater.
       let sawInitialSnap = initialSnapshotSeenRef.current
       for (const { event, receivedAtMs } of pendingEvents) {
         if (event.type !== 'snapshot') continue
         const snapshot = ((event as { data?: Record<string, unknown> }).data || {}) as unknown as StateResponse
-        const snapOdom = snapshotOdometry(snapshot)
-        if (!sawInitialSnap || isNewerOdometry(poseRef.current, snapOdom)) {
-          emitPose(snapOdom, receivedAtMs)
+        if (sawInitialSnap && lastSnapshotTsRef.current !== null && snapshot.ts < lastSnapshotTsRef.current) continue
+        const snapMode = snapshotModeFrom(snapshot)
+        const nextModeKey = modeKeyFrom(snapMode, snapshot.session as SSEState['session'] | undefined)
+        const modeChanged = sawInitialSnap && modeOrMapChanged(lastModeRef.current, nextModeKey)
+        if (modeChanged) {
+          if (pendingPeriodicRef.current) {
+            pendingPeriodicRef.current.hasOdometry = false
+            pendingPeriodicRef.current.odometry = null
+            pendingPeriodicRef.current.odometryEvent = undefined
+            pendingPeriodicRef.current.slamDiag = undefined
+          }
+          lastSlamDiagKeyRef.current = ''
+          emitPose(null, receivedAtMs)
+          motionTelemetry.ingestGlobalPath(null)
+          motionTelemetry.ingestLocalPath(null)
+        } else {
+          const snapOdom = snapshotOdometry(snapshot)
+          if (!sawInitialSnap || isNewerOdometry(poseRef.current, snapOdom)) {
+            emitPose(snapOdom, receivedAtMs)
+          }
+          if (snapshot.navigation) {
+            const candidate = !sawInitialSnap
+              ? snapshot.navigation
+              : latestNavigationStatus(lastNavStatusRef.current, snapshot.navigation)
+            if (navClearsGlobalPath(lastNavStatusRef.current, candidate)) {
+              motionTelemetry.ingestGlobalPath(null)
+            }
+          }
         }
         sawInitialSnap = true
       }
@@ -914,30 +1069,48 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               }
               const d = evt.data || {}
               const snapshot = d as unknown as StateResponse
-              if (!isInitialSnapshot && curState.stateSnapshot && snapshot.ts < curState.stateSnapshot.ts) break
+              if (!isInitialSnapshot && curState.stateSnapshot && isStaleSnapshotTs(curState.stateSnapshot.ts, snapshot.ts)) break
+              lastSnapshotTsRef.current = snapshot.ts
               patch.stateSnapshot = snapshot
               patch.stateSnapshotReceivedAt = Date.now()
-              const snapOdom = snapshotOdometry(snapshot)
-              if (isInitialSnapshot || isNewerOdometry(curState.odometry, snapOdom)) {
-                patch.odometry = snapOdom
-                lastSyncedOdomRef.current = snapOdom
+              const prevModeKey = modeKeyFrom(curState.mode, curState.session)
+              const nextSession = (d.session as SSEState['session'] | undefined) ?? curState.session
+              if (d.session) patch.session = d.session as never
+              const snapMode = snapshotModeFrom(d)
+              const nextMode = snapMode
+                ? (isInitialSnapshot ? snapMode : latestModeSnapshot(curState.mode, snapMode))
+                : curState.mode
+              if (snapMode) patch.mode = nextMode
+              const nextModeKey = modeKeyFrom(nextMode, nextSession)
+              const modeChanged = !isInitialSnapshot && modeOrMapChanged(prevModeKey, nextModeKey)
+              if (nextModeKey) {
+                lastModeRef.current = nextModeKey
+              }
+              if (modeChanged) {
+                patch.odometry = null
+                lastSyncedOdomRef.current = null
+                patch.globalPath = null
+                patch.localPath = null
+                patch.slamDiag = null
+                lastSlamDiagKeyRef.current = ''
+              } else {
+                const snapOdom = snapshotOdometry(snapshot)
+                if (isInitialSnapshot || isNewerOdometry(curState.odometry, snapOdom)) {
+                  patch.odometry = snapOdom
+                  lastSyncedOdomRef.current = snapOdom
+                }
               }
               const safety = snapshotSafety(snapshot)
               if (safety) patch.safetyState = safety
-              if (d.session) patch.session = d.session as never
-              const snapMode = snapshotModeFrom(d)
-              if (snapMode) {
-                const nextMode = isInitialSnapshot ? snapMode : latestModeSnapshot(curState.mode, snapMode)
-                patch.mode = nextMode
-                if (nextMode) {
-                  lastModeRef.current = { mode: nextMode.mode, activeMap: nextMode.active_map ?? null }
-                }
-              }
               if (snapshot.navigation) {
+                const prevNav = curState.navigationStatus
                 const nextNav = isInitialSnapshot
                   ? snapshot.navigation
-                  : latestNavigationStatus(curState.navigationStatus, snapshot.navigation)
+                  : latestNavigationStatus(prevNav, snapshot.navigation)
                 patch.navigationStatus = nextNav
+                if (navClearsGlobalPath(prevNav, nextNav)) {
+                  patch.globalPath = null
+                }
                 lastNavStatusRef.current = nextNav
               }
               if (d.visual_servo) patch.visualServoStatus = d.visual_servo as never
@@ -961,8 +1134,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               patch.safetyState = { type: 'safety_state', ...(evt.data as object || evt) } as never
               break
             case 'navigation_status': {
-              const nextNav = latestNavigationStatus(curState.navigationStatus, (evt.data ?? evt) as never)
+              const prevNav = curState.navigationStatus
+              const nextNav = latestNavigationStatus(prevNav, (evt.data ?? evt) as never)
               patch.navigationStatus = nextNav
+              if (navClearsGlobalPath(prevNav, nextNav)) {
+                patch.globalPath = null
+              }
               const nextSafety = syncSafetyFromNavigation(curState.safetyState, nextNav)
               if (nextSafety !== curState.safetyState) patch.safetyState = nextSafety
               lastNavStatusRef.current = nextNav
@@ -1000,12 +1177,6 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             case 'slam_drift':
               patch.slamDrift = event as never
               break
-            case 'tare_stats':
-              patch.tareStats = event as never
-              break
-            case 'exploration_supervisor':
-              patch.explorationSupervisor = event as never
-              break
             case 'exploring':
               patch.exploring = event as never
               break
@@ -1040,8 +1211,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               patch.session = (evt.data ?? evt) as never
               break
             case 'mode': {
-              const nextMode = (evt.data ?? evt) as unknown as SSEState['mode']
+              const rawMode = (evt.data ?? evt) as unknown as SSEState['mode']
               const prevMode = curState.mode
+              const nextMode = latestModeSnapshot(prevMode, rawMode) ?? rawMode
               if (
                 prevMode
                 && nextMode
@@ -1051,6 +1223,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastSyncedOdomRef.current = null
                 patch.globalPath = null
                 patch.localPath = null
+                patch.slamDiag = null
+                lastSlamDiagKeyRef.current = ''
               }
               patch.mode = nextMode
               break
@@ -1083,7 +1257,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     es.onerror = () => {
       if (!mountedRef.current || esRef.current !== es) return
       clearPeriodicFlush()
+      lastSlamDiagKeyRef.current = ''
       jointTelemetry.setConnected(false)
+      motionTelemetry.ingestLocalPath(null)
       motionTelemetry.setConnected(false)
       clearInitialSnapshotFallback()
       es.close()
@@ -1091,6 +1267,8 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       setState(prev => ({
         ...prev,
         connected: false,
+        localPath: null,
+        slamDiag: null,
         reconnects: prev.reconnects + 1,
         lastError: 'event_stream_disconnected',
       }))
@@ -1132,7 +1310,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       lastSlamDiagKeyRef.current = ''
       lastNavStatusRef.current = null
       lastModeRef.current = null
+      lastSnapshotTsRef.current = null
       jointTelemetry.setConnected(false)
+      motionTelemetry.ingestLocalPath(null)
       motionTelemetry.setConnected(false)
       if (refreshTimer.current) clearTimeout(refreshTimer.current)
       refreshTimer.current = null

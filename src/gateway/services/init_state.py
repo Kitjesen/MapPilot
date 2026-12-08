@@ -152,8 +152,6 @@ def init_exploration_state(gw: Any) -> None:
     gw._exploring = False
     gw._explore_runs = None
     gw._explore_projection_stop_requests = set()
-    gw._last_tare_stats = None
-    gw._exploration_supervisor_state = None
     gw._tagged_loc_module = None
 
 

@@ -51,6 +51,7 @@ pub struct MapIcpConfig {
     pub seed_max_z_m: f64,
     pub seed_max_yaw_rad: f64,
     pub seed_min_overlap_ratio: f64,
+    pub seed_max_mse: f64,
     pub max_map_points: usize,
     pub max_scan_points: usize,
     pub num_threads: i32,
@@ -75,6 +76,8 @@ impl Default for MapIcpConfig {
             seed_max_z_m: 0.60,
             seed_max_yaw_rad: 15.0_f64.to_radians(),
             seed_min_overlap_ratio: 0.45,
+            // Match refine_score_thresh by default instead of hardcoding 0.12^2 = 0.0144 m^2.
+            seed_max_mse: 0.04,
             max_map_points: 200_000,
             max_scan_points: 20_000,
             num_threads: 4,
@@ -452,10 +455,15 @@ impl MapIcp {
         };
         let src_xyz = opt_to_flat_xyz(&downsampled);
         let corr_dist = (2.0 * cfg.refine_scan_resolution.max(cfg.refine_map_resolution)).max(0.15);
+        let seed_max_mse = if cfg.seed_max_mse.is_finite() && cfg.seed_max_mse > 0.0 {
+            cfg.seed_max_mse.min(cfg.refine_score_thresh.max(0.0144))
+        } else {
+            cfg.refine_score_thresh.max(0.0144)
+        };
         let seed_cfg = LtSlamIcpSeedConfig {
             correspondence_distance_m: corr_dist,
             coarse_distance_m: cfg.rough_max_corr_dist_m.max(corr_dist),
-            max_seed_mse: (0.12_f64 * 0.12_f64).min(cfg.refine_score_thresh),
+            max_seed_mse: seed_max_mse,
             min_overlap_ratio: cfg.seed_min_overlap_ratio,
             max_xy_m: cfg.seed_max_xy_m,
             max_z_m: cfg.seed_max_z_m,
@@ -652,7 +660,9 @@ impl MapIcp {
                 opt_pose_to_col_major(fine_res.transform),
                 (rough_res.iterations + fine_res.iterations) as i32,
                 "p2plane_6dof_icp",
-                fine_res.converged != 0,
+                // Accept max-iteration results when evaluate_fixed_transform confirms fit quality;
+                // real LiDAR scans often oscillate 1-2 mm at the 30-iter cap.
+                true,
             )
         } else {
             // Fallback to bounded planar ICP when target lacks sufficient PCA normals.

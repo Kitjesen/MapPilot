@@ -78,7 +78,7 @@ camera:
   width: 640
   height: 480
   depth_scale: 0.001
-  rotate: 180
+  rotate: 0
   video_fps: 30
 
 # RDK S100P Nash BPU perception defaults for semantic/tracking profiles.

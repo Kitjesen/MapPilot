@@ -142,14 +142,12 @@ def test_windows_native_library_path_uses_only_pinned_binary_directories(
 
 
 def test_nav_runtime_links_static_zenoh_bus() -> None:
-    root_cmake = (acceptance.ROOT / "src/nav/cpp/CMakeLists.txt").read_text(encoding="utf-8")
     nav_rt_cargo = (acceptance.ROOT / "src/kernels/nav/nav_rt/Cargo.toml").read_text(
         encoding="utf-8"
     )
 
-    assert not (acceptance.ROOT / "src/nav/cpp/endpoint").exists()
+    assert not (acceptance.ROOT / "src/nav/cpp").exists()
     assert "lingtu_zenoh_bus" in nav_rt_cargo
-    assert "CycloneDDS::ddsc" not in root_cmake
     assert "CycloneDDS::ddsc" not in nav_rt_cargo
 
 

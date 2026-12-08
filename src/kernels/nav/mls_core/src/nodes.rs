@@ -211,6 +211,7 @@ pub(crate) fn patch_wall_distances(
     columns: &ColumnGrid<(i32, u32)>,
     prev_columns: &ColumnGrid<(i32, u32)>,
     prev_wall: &[f32],
+    prev_overlay: &FastHashMap<SurfaceCell, f32>,
     dirty_regions: &[RegionBounds],
     config: GraphConfig,
     occupied_sorted: &[SurfaceCell],
@@ -219,19 +220,27 @@ pub(crate) fn patch_wall_distances(
     if cells.is_empty() || dirty_regions.is_empty() || dirty_regions.len() > 8 {
         return None;
     }
+    let step_cells = config.max_link_cells.max(1);
     let max_band = (config.wall_clearance_cells.max(0) + config.wall_buffer_cells.max(0))
         .max(2)
         .saturating_add(2);
     let collar_pad = max_band.saturating_add(config.horizontal_hop_cells.max(2) + 1);
+    let outer_xy_pad = max_band.saturating_add(collar_pad);
+    // Expand Z by worst-case slope/step reach so stairs and ramps stay connected across updates.
+    let inner_z_pad = max_band.saturating_mul(step_cells);
+    let outer_z_pad = outer_xy_pad.saturating_mul(step_cells);
     let inners: Vec<RegionBounds> = dirty_regions
         .iter()
-        .map(|r| r.expand(max_band, 0))
+        .map(|r| r.expand(max_band, inner_z_pad))
         .collect();
     let outers: Vec<RegionBounds> = dirty_regions
         .iter()
-        .map(|r| r.expand(max_band.saturating_add(collar_pad), 0))
+        .map(|r| r.expand(outer_xy_pad, outer_z_pad))
         .collect();
-    let occ_windows: Vec<RegionBounds> = outers.iter().map(|r| r.expand(1, 0)).collect();
+    let occ_windows: Vec<RegionBounds> = outers
+        .iter()
+        .map(|r| r.expand(1, clearance_cells.max(0)))
+        .collect();
 
     let mut x_spans: Vec<(i32, i32)> = outers.iter().map(|r| (r.min_x, r.max_x)).collect();
     x_spans.sort_unstable();
@@ -262,11 +271,20 @@ pub(crate) fn patch_wall_distances(
         return None;
     }
 
+    let has_overlay = !prev_overlay.is_empty();
     let mut wall = vec![f32::INFINITY; cells.len()];
     for (i, &cell) in cells.iter().enumerate() {
         if !inners.iter().any(|r| r.contains(cell)) {
             if let Some(prev_idx) = prev_columns.find_index(cell) {
                 wall[i] = prev_wall[prev_idx];
+            } else if has_overlay {
+                if let Some(&w) = prev_overlay.get(&cell) {
+                    wall[i] = w;
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
             }
         }
     }
@@ -294,7 +312,6 @@ pub(crate) fn patch_wall_distances(
         .as_ref()
         .map(|grid| (grid, clearance_cells));
 
-    let step_cells = config.max_link_cells.max(1);
     let outer_columns = ColumnGrid::from_sorted_indexed(&outer_cells);
     let outer_adj = adjacency::build_adjacency_with_columns(&outer_cells, &outer_columns, config);
 

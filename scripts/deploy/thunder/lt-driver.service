@@ -4,6 +4,9 @@ After=network-online.target
 Wants=network-online.target
 PartOf=lt-stack.target
 Conflicts=lingtu-driver.service lingtu-thunder-dds-endpoint.service thunder-dds-endpoint.service dds-endpoint.service driver.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+OnFailure=lt-safe-lockout.service
 
 [Service]
 Type=notify
@@ -13,6 +16,7 @@ WatchdogSignal=SIGTERM
 KillMode=control-group
 User=lingtu
 Group=lingtu
+UMask=0002
 # Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
 LimitMEMLOCK=256M
 WorkingDirectory=/opt/lingtu/current

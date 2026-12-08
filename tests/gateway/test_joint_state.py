@@ -39,7 +39,7 @@ def payload(stamp=100.25):
 def test_joint_message_preserves_source_timestamp_names_and_all_vectors():
     data = payload()
     message = joint_state_from_dds(data)
-    decoded = JointState.decode(message.encode())
+    decoded = JointState.from_dict(message.to_dict())
     assert decoded.to_dict() == message.to_dict()
     assert decoded.ts == 100.25
     assert decoded.names == data["names"]

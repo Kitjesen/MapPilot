@@ -109,12 +109,10 @@ fn pack_fast_voxel_key(x: i64, y: i64, z: i64) -> Option<u64> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn hash_packed_u64(k: u64) -> u64 {
-    let mut h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^ (h >> 31)
+    let h = k.wrapping_mul(0x517cc1b727220a95);
+    h ^ (h >> 32)
 }
 
 /// Reusable zero-allocation open-addressing voxel set using compact 8-byte `u64` keys
@@ -123,6 +121,7 @@ fn hash_packed_u64(k: u64) -> u64 {
 struct FlatVoxelSet {
     slots: Vec<u64>,
     mask: usize,
+    shift: u32,
     overflow_keys: Vec<[i64; 3]>,
 }
 
@@ -131,6 +130,7 @@ impl FlatVoxelSet {
         Self {
             slots: Vec::new(),
             mask: 0,
+            shift: 63,
             overflow_keys: Vec::new(),
         }
     }
@@ -163,7 +163,7 @@ impl FlatVoxelSet {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert(&mut self, key: [i64; 3]) -> bool {
         if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
             return self.insert_packed(pk);
@@ -203,6 +203,7 @@ pub struct ScaleAwareVoxelizer {
     voxel_set: FlatVoxelSet,
     finite_indices: Vec<u32>,
     probe_ranges: Vec<f64>,
+    mapping_pairs: Vec<(f32, u32)>,
     mapping_scratch: Vec<u32>,
     sort_keys: Vec<(u64, u64)>,
     estimation_scratch: Vec<u32>,
@@ -232,6 +233,7 @@ impl ScaleAwareVoxelizer {
             voxel_set: FlatVoxelSet::new(),
             finite_indices: Vec::new(),
             probe_ranges: Vec::new(),
+            mapping_pairs: Vec::new(),
             mapping_scratch: Vec::new(),
             sort_keys: Vec::new(),
             estimation_scratch: Vec::new(),
@@ -322,7 +324,7 @@ impl ScaleAwareVoxelizer {
         (scale_indicator, setpoint, tracking_error)
     }
 
-    pub fn process_strided_indices(
+    fn process_strided_core(
         &mut self,
         buf: &[f32],
         point_count: usize,
@@ -331,8 +333,6 @@ impl ScaleAwareVoxelizer {
         curvature_offset: usize,
         scan_end_time: f64,
         blind_distance: f64,
-        mapping_out: &mut [u32],
-        estimation_out: &mut [u32],
     ) -> Result<LtSlamScaleVoxelStats, &'static str> {
         if stride_floats < 4 || xyz_offset + 3 > stride_floats || curvature_offset >= stride_floats {
             return Err("invalid strided point layout");
@@ -381,6 +381,8 @@ impl ScaleAwareVoxelizer {
             }
         }
         if self.finite_indices.is_empty() {
+            self.mapping_scratch.clear();
+            self.estimation_scratch.clear();
             return Ok(stats);
         }
 
@@ -437,14 +439,6 @@ impl ScaleAwareVoxelizer {
             }
         }
 
-        if mapping_out.len() < self.mapping_scratch.len()
-            || estimation_out.len() < self.estimation_scratch.len()
-        {
-            return Err("output index capacity too small");
-        }
-        mapping_out[..self.mapping_scratch.len()].copy_from_slice(&self.mapping_scratch);
-        estimation_out[..self.estimation_scratch.len()].copy_from_slice(&self.estimation_scratch);
-
         stats.leaf_size = self.leaf_size;
         stats.median_range = median_range;
         stats.scale_indicator = scale_indicator;
@@ -452,6 +446,35 @@ impl ScaleAwareVoxelizer {
         stats.tracking_error = tracking_error;
         stats.mapping_count = self.mapping_scratch.len();
         stats.estimation_count = self.estimation_scratch.len();
+        Ok(stats)
+    }
+
+    pub fn process_strided_indices(
+        &mut self,
+        buf: &[f32],
+        point_count: usize,
+        stride_floats: usize,
+        xyz_offset: usize,
+        curvature_offset: usize,
+        scan_end_time: f64,
+        blind_distance: f64,
+        mapping_out: &mut [u32],
+        estimation_out: &mut [u32],
+    ) -> Result<LtSlamScaleVoxelStats, &'static str> {
+        let stats = self.process_strided_core(
+            buf,
+            point_count,
+            stride_floats,
+            xyz_offset,
+            curvature_offset,
+            scan_end_time,
+            blind_distance,
+        )?;
+        if mapping_out.len() < stats.mapping_count || estimation_out.len() < stats.estimation_count {
+            return Err("output index capacity too small");
+        }
+        mapping_out[..stats.mapping_count].copy_from_slice(&self.mapping_scratch);
+        estimation_out[..stats.estimation_count].copy_from_slice(&self.estimation_scratch);
         Ok(stats)
     }
 

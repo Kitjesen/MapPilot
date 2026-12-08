@@ -36,7 +36,6 @@ layers:
       - src/diagnostics/field/field_check.py
       - src/diagnostics/field/gateway_acceptance.py
       - src/diagnostics/field/inspection.py
-      - config/devices.yaml
       - config/robots/
 
   - id: L2_product_composition
@@ -71,7 +70,6 @@ layers:
       - src/decision/
       - src/memory/
       - src/localization/
-      - src/explore/
       - src/maps/
       - src/lingtu/__init__.py
       - src/lingtu/README.md
@@ -83,8 +81,6 @@ layers:
     owns:
       - src/kernels/
       - src/native/
-      - src/explore/cpp/
-      - src/nav/cpp/
 
   - id: L6_cli_deploy
     title: Product Control And Deploy
@@ -97,7 +93,6 @@ layers:
       - src/lingtu/control.py
       - src/lingtu/mode_controller.py
       - src/lingtu/operator_drive.py
-      - src/lingtu/operator_keyboard.py
       - src/lingtu/product_lock.py
       - src/lingtu/real/
       - src/lingtu/switch_contracts.py

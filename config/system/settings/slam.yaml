@@ -30,7 +30,9 @@ slam:
   max_sensor_time_jump_s: 5.0
   max_imu_buffer: 4000
   max_lidar_buffer: 64
-  lidar_filter_num: 2
+  # Local difference from upstream FAST-LIO2 default (stride 2): keep every raw point
+  # for downstream navd/mapd density while IESKF estimation still voxelizes via scan_resolution.
+  lidar_filter_num: 1
   lidar_min_range: 0.5
   lidar_max_range: 20.0
   scan_resolution: 0.25
@@ -55,8 +57,8 @@ slam:
   ieskf_max_iter: 5
   esti_il: false  # Use calibrated extrinsics rather than estimating them online.
   lidar_cov_inv: 1000.0
-  max_update_translation_m: 0.0
-  max_update_rotation_rad: 0.0
+  max_update_translation_m: 0.40
+  max_update_rotation_rad: 0.35
   max_update_velocity_mps: 3.0
   max_update_velocity_delta_mps: 1.0
   ltlio_max_pos_cov_trace: 100.0
@@ -69,10 +71,22 @@ slam:
   relocalization_min_evaluated_points: 100
   relocalization_max_pos_cov_trace: 1.0
   relocalization_map_bounds_margin_m: 2.0
-  track_against_map_max_translation_m: 0.15
-  track_against_map_max_yaw_deg: 2.0
+  track_against_map_max_translation_m: 0.60
+  track_against_map_max_yaw_deg: 8.0
   track_against_map_max_tilt_deg: 5.0
   track_against_map_require_degeneracy_metrics: true
+  global_relocalization_max_fitness: 0.0144
+  global_relocalization_min_overlap: 0.80
+  bbs3d:
+    min_level_res: 0.2
+    max_level: 5
+    trans_search_margin: 1.0
+    roll_pitch_margin_rad: 0.02
+    score_threshold: 0.75
+    source_voxel_size: 0.5
+    source_max_range: 8.0
+    timeout_ms: 30000
+    num_threads: 2
 
   elevator_mode: "off"
   elevator_entry:

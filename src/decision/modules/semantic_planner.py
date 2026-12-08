@@ -430,7 +430,7 @@ class SemanticPlannerModule(Module, layer=4):
         decomposition = self._decompose(text)
         if decomposition and decomposition.get("status") == "needs_llm":
             self.task_plan.publish(decomposition)
-            self.planner_status.publish("TASK_DECOMPOSITION_REQUIRED")
+            self._fail_instruction("TASK_DECOMPOSITION_REQUIRED")
             self._chat(
                 "assistant",
                 "This is a multi-step task. I need its symbolic task plan before grounding a target.",
@@ -450,7 +450,7 @@ class SemanticPlannerModule(Module, layer=4):
         if plan:
             self.task_plan.publish(plan)
             if plan.get("status") == "needs_llm":
-                self.planner_status.publish("TASK_DECOMPOSITION_REQUIRED")
+                self._fail_instruction("TASK_DECOMPOSITION_REQUIRED")
                 return
             subtasks = plan.get("subtasks") or []
             if len(subtasks) > 1:
@@ -2472,8 +2472,11 @@ class SemanticPlannerModule(Module, layer=4):
                     result["reason"] = verification.reason
             elif task is not None:
                 result.update(state=task.state, task_id=task.task_id, request_id=task.request_id)
-                if task.state in {"rejected", "unconfirmed"} or (task.terminal and task.purpose == "place"):
-                    result.update(terminal=True, success=task.state == "reached")
+                if task.state in {"rejected", "unconfirmed"} or task.terminal:
+                    result.update(
+                        terminal=True,
+                        success=task.state == "reached" and task.purpose == "place",
+                    )
             return result
 
     def send_instruction(self, text: str) -> str:

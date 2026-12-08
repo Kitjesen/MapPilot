@@ -30,19 +30,35 @@ PYTHON_BIN="$(resolve_lingtu_python)"
 export LINGTU_PYTHON="${PYTHON_BIN}"
 
 cd "${REPO}"
-read -r configured_backend configured_camera_driver < <(
+# Update before resolving RobotConfig / build scripts so real deployments build
+# from the same revision they activate; plan-only remains strictly read-only.
+if [ "${LINGTU_DEPLOY_PLAN_ONLY:-0}" != "1" ]; then
+    if [ "${LINGTU_DEPLOY_UPDATE:-0}" = "1" ]; then
+        echo "[1/5] Updating repository with git pull --ff-only..."
+        git fetch origin
+        git pull --ff-only
+        echo "  revision: $(git log --oneline -1)"
+    else
+        echo "[1/5] Repository update skipped (set LINGTU_DEPLOY_UPDATE=1 to enable)."
+        echo "  revision: $(git log --oneline -1 2>/dev/null || echo unknown)"
+    fi
+fi
+
+read -r ROBOT configured_backend configured_camera_driver < <(
     PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from runtime.config import load_config
-config = load_config()
-print(config.driver.backend, config.camera.capture_driver)
+import os, sys
+from lingtu.assembly.config.product import resolve_env_spec
+
+robot_arg = (os.environ.get("LINGTU_DEPLOY_ROBOT") or os.environ.get("LINGTU_ROBOT") or "").strip()
+if not robot_arg:
+    sys.stderr.write("ERROR: specify LINGTU_DEPLOY_ROBOT (or LINGTU_ROBOT), e.g. unitree/go2.\n")
+    sys.exit(64)
+spec = resolve_env_spec("real", robot=robot_arg)
+cfg = spec.robot_config
+print(spec.robot, cfg.driver.backend, cfg.camera.capture_driver)
 PY
 )
 export LINGTU_CAMERA_DRIVER="${configured_camera_driver}"
-ROBOT="${LINGTU_DEPLOY_ROBOT:-$(PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from lingtu.assembly.config.product import resolve_env_spec
-print(resolve_env_spec("real").robot)
-PY
-)}"
 BACKEND="${LINGTU_DRIVER_BACKEND:-${configured_backend}}"
 if [ "${BACKEND}" != "${configured_backend}" ]; then
     echo "ERROR: LINGTU_DRIVER_BACKEND=${BACKEND} disagrees with RobotConfig (${configured_backend})." >&2
@@ -60,8 +76,9 @@ from lingtu.assembly.build_scripts import product_native_build_scripts
 product = sys.argv[1]
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--variant")
+parser.add_argument("--profile")
 args, _ = parser.parse_known_args(sys.argv[3:])
-scripts = product_native_build_scripts(product, product_variant=args.variant, camera_driver=sys.argv[2])
+scripts = product_native_build_scripts(product, product_variant=(args.profile or args.variant), camera_driver=sys.argv[2])
 sys.stdout.write("\n".join(scripts))
 if scripts:
     sys.stdout.write("\n")
@@ -87,23 +104,14 @@ if [ "${LINGTU_DEPLOY_PLAN_ONLY:-0}" = "1" ]; then
     exit 0
 fi
 
-if [ "${LINGTU_DEPLOY_UPDATE:-0}" = "1" ]; then
-    echo "[1/5] Updating repository with git pull --ff-only..."
-    git fetch origin
-    git pull --ff-only
-    echo "  revision: $(git log --oneline -1)"
-else
-    echo "[1/5] Repository update skipped (set LINGTU_DEPLOY_UPDATE=1 to enable)."
-    echo "  revision: $(git log --oneline -1 2>/dev/null || echo unknown)"
-fi
-
 echo "[2/5] Provisioning the robot-facing network..."
 if [ "${BACKEND}" = "go2" ]; then
     read -r GO2_INTERFACE GO2_ADDRESS GO2_PROBE_IP < <(
-        PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - <<'PY'
-from runtime.config import load_config
+        PYTHONPATH="${REPO}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - "${ROBOT}" <<'PY'
+import sys
+from lingtu.assembly.config.product import resolve_env_spec
 
-driver = load_config().driver
+driver = resolve_env_spec("real", robot=sys.argv[1]).robot_config.driver
 print(driver.network_interface, driver.network_address, driver.probe_ip)
 PY
     )
@@ -118,10 +126,12 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     export LINGTU_PURE_RUST="${LINGTU_PURE_RUST:-1}"
     export LINGTU_SKIP_TESTS="${LINGTU_SKIP_TESTS:-1}"
     export LINGTU_ENABLE_IPO="${LINGTU_ENABLE_IPO:-OFF}"
+    if [ -f "${REPO}/scripts/build/rust_env.sh" ]; then
+        # shellcheck source=scripts/build/rust_env.sh
+        source "${REPO}/scripts/build/rust_env.sh"
+    fi
     echo "  mode: pure-rust=${LINGTU_PURE_RUST} (set LINGTU_PURE_RUST=0 for legacy CMake)"
 
-    # Pre-build all Rust targets needed by this Product in one unified Cargo invocation
-    # to avoid repeated fingerprint scans and cross-package feature-unification rebuilds.
     unified_rust_ok=0
     unified_profile="release"
     unified_profile_args=(--release)
@@ -134,6 +144,7 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
         ROOT="${REPO}" source "${REPO}/scripts/build/cargo_fast.sh"
         lingtu_cargo_fast_env
     fi
+    export LINGTU_ZENOH_BUS_TARGET_DIR="${LINGTU_ZENOH_BUS_TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO}/build/cargo-target}}"
     if command -v cargo >/dev/null 2>&1 && [ -f "${REPO}/Cargo.toml" ]; then
         rust_pkgs=()
         rust_bins=()
@@ -141,7 +152,7 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
             case "${build_script}" in
                 scripts/build/build_slam_core.sh)
                     rust_pkgs+=(-p lingtu_slam_rt)
-                    rust_bins+=(--bin slamd)
+                    rust_bins+=(--bin slamd --bin slamctl)
                     ;;
                 scripts/build/build_mapd.sh)
                     rust_pkgs+=(-p lingtu_map_core_rs -p lingtu_maps_rt)
@@ -152,7 +163,7 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                     rust_bins+=(--bin lt_pgo --bin lt_loop_verify)
                     ;;
                 scripts/build/build_nav_endpoint.sh)
-                    rust_pkgs+=(-p lingtu_nav_rt -p lingtu_inspection_core_rs)
+                    rust_pkgs+=(-p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs)
                     rust_bins+=(--bin navd)
                     ;;
                 scripts/build/build_dds_probe.sh)
@@ -161,17 +172,27 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                     ;;
                 scripts/build/build_driver.sh)
                     rust_pkgs+=(-p lingtu_motion_core_rs -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin lingtu_driver)
                     ;;
-                scripts/build/build_livox_sdk2_stream.sh|scripts/build/build_camera_dds.sh)
-                    rust_pkgs+=(-p lingtu_zenoh_bus)
+                scripts/build/build_livox_sdk2_stream.sh)
+                    rust_pkgs+=(-p lingtu_livox_lidar -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin livox_sdk2_stream)
+                    ;;
+                scripts/build/build_camera_dds.sh)
+                    rust_pkgs+=(-p lingtu_camera_rt -p lingtu_zenoh_bus)
+                    rust_bins+=(--bin lingtu_camera_dds)
+                    ;;
+                scripts/build/build_gateway_rt.sh)
+                    rust_pkgs+=(-p lingtu_gateway)
+                    rust_bins+=(--bin lingtu_gateway)
                     ;;
                 scripts/build/build_native_recording.sh)
                     rust_pkgs+=(-p lingtu_recording_cli)
                     rust_bins+=(--bin lingtu_recorder)
                     ;;
                 scripts/build/build_camera_video.sh)
-                    rust_pkgs+=(-p lingtu_whep)
-                    rust_bins+=(--bin lingtu_whep)
+                    rust_pkgs+=(-p lingtu_whep -p lingtu_camera_rt)
+                    rust_bins+=(--bin lingtu_whep --bin lingtu_video_enc --bin lingtu_camera_webrtc)
                     ;;
                 scripts/build/build_gnss_dds.sh)
                     rust_pkgs+=(-p lingtu_gnss_dds)
@@ -226,11 +247,36 @@ else
 fi
 
 echo "[5/5] Activation through ProductControl..."
-args=()
+profile="standard"
+mode_args=()
 if [ -n "${LINGTU_DEPLOY_MAP:-}" ]; then
-    args+=(--map "${LINGTU_DEPLOY_MAP}")
+    mode_args+=(--map "${LINGTU_DEPLOY_MAP}")
 fi
-args+=("$@")
-bash "${REPO}/scripts/lingtu" --robot "${ROBOT}" --env real switch "${PRODUCT}" "${args[@]}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --variant|--profile)
+            profile="${2:-standard}"
+            shift 2
+            ;;
+        --variant=*|--profile=*)
+            profile="${1#*=}"
+            shift
+            ;;
+        *)
+            mode_args+=("$1")
+            shift
+            ;;
+    esac
+done
+target_mode="${PRODUCT}"
+case "${target_mode}" in
+    tracking|inspection)
+        target_mode="nav"
+        ;;
+esac
+bash "${REPO}/scripts/lingtu" --robot "${ROBOT}" --env real up --profile "${profile}"
+if [ "${target_mode}" != "teleop_avoid" ] || [ "${#mode_args[@]}" -gt 0 ]; then
+    bash "${REPO}/scripts/lingtu" mode "${target_mode}" "${mode_args[@]}"
+fi
 
 echo "Deployment complete."

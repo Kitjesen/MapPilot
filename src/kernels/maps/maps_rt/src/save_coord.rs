@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::common::LtMapPointXyz;
@@ -37,6 +38,7 @@ use crate::store::{
 };
 
 pub const PREVIEW_MAX_POINTS: usize = 150_000;
+pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 300_000;
 
 static SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -52,6 +54,7 @@ pub struct SaveCoordinatorConfig {
     pub product: String,
     pub product_session_id: String,
     pub save_patches: bool,
+    pub snapshot_timeout_ms: u64,
 }
 
 impl Default for SaveCoordinatorConfig {
@@ -60,6 +63,7 @@ impl Default for SaveCoordinatorConfig {
             product: "persistent".into(),
             product_session_id: "persistent".into(),
             save_patches: true,
+            snapshot_timeout_ms: DEFAULT_SNAPSHOT_TIMEOUT_MS,
         }
     }
 }
@@ -137,6 +141,7 @@ pub struct SaveCommitWork {
     pub frame_id: String,
     pub force_reoptimize: bool,
     pub clone_from_dir: Option<PathBuf>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,20 +162,28 @@ pub fn run_commit_work_with_progress<F>(
 where
     F: FnMut(&str, f64, &str),
 {
+    if work.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
     if let Some(ref source_dir) = work.clone_from_dir {
         on_phase("OPTIMIZE_SOURCE", 0.12, "cloning archived scan capture");
         if let Err(e) = copy_dir_recursive(source_dir, &work.capture_dir) {
             let _ = fs::remove_dir_all(&work.capture_dir);
             return Err(format!("failed to clone capture dir: {e}"));
         }
+        if work.cancel.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&work.capture_dir);
+            return Err("cancelled".into());
+        }
     }
-    commit_captured_map_inner(
+    commit_captured_map_with_cancel(
         &work.store,
         &work.map_id,
         &work.capture_dir,
         &work.src_pcd,
         &work.frame_id,
         work.force_reoptimize,
+        Some(work.cancel.as_ref()),
         on_phase,
     )
 }
@@ -179,6 +192,7 @@ struct PendingCapture {
     job_id: String,
     map_id: String,
     output_path: PathBuf,
+    requested_at_ms: u64,
 }
 
 pub struct SaveCoordinator {
@@ -190,6 +204,7 @@ pub struct SaveCoordinator {
     pending_captures: HashMap<String, PendingCapture>,
     outbound_requests: Vec<msg::SlamMapSnapshotRequest>,
     pending_commits: Vec<SaveCommitWork>,
+    job_cancels: HashMap<String, Arc<AtomicBool>>,
     next_capture_attempt: u64,
 }
 
@@ -204,8 +219,69 @@ impl SaveCoordinator {
             pending_captures: HashMap::new(),
             outbound_requests: Vec::new(),
             pending_commits: Vec::new(),
+            job_cancels: HashMap::new(),
             next_capture_attempt: 0,
         }
+    }
+
+    pub fn fail_outbound_request(&mut self, request_id: &str, message: &str) {
+        let Some(pending) = self.pending_captures.remove(request_id) else {
+            return;
+        };
+        let now = now_unix_ms();
+        if let Some(job) = self.jobs.get_mut(&pending.job_id) {
+            if job.state == "WAITING_SNAPSHOT" {
+                job.state = "FAILED".into();
+                job.reason_code = "snapshot_dispatch_failed".into();
+                job.message = if message.trim().is_empty() {
+                    "failed to publish SLAM snapshot request".into()
+                } else {
+                    message.to_owned()
+                };
+                job.updated_at_ms = now;
+                job.completed_at_ms = now;
+            }
+        }
+    }
+
+    pub fn expire_timed_out_snapshots(&mut self) -> usize {
+        self.expire_timed_out_snapshots_at(now_unix_ms())
+    }
+
+    pub fn expire_timed_out_snapshots_at(&mut self, now_ms: u64) -> usize {
+        let timeout_ms = self.config.snapshot_timeout_ms;
+        if timeout_ms == 0 {
+            return 0;
+        }
+        let expired_ids: Vec<String> = self
+            .pending_captures
+            .iter()
+            .filter_map(|(req_id, pending)| {
+                (now_ms.saturating_sub(pending.requested_at_ms) >= timeout_ms)
+                    .then(|| req_id.clone())
+            })
+            .collect();
+        if expired_ids.is_empty() {
+            return 0;
+        }
+        let timeout_s = (timeout_ms / 1000).max(1);
+        let mut transitioned = 0usize;
+        for req_id in expired_ids {
+            let Some(pending) = self.pending_captures.remove(&req_id) else {
+                continue;
+            };
+            if let Some(job) = self.jobs.get_mut(&pending.job_id) {
+                if job.state == "WAITING_SNAPSHOT" {
+                    job.state = "FAILED".into();
+                    job.reason_code = "snapshot_timeout".into();
+                    job.message = format!("SLAM snapshot timed out after {timeout_s}s");
+                    job.updated_at_ms = now_ms;
+                    job.completed_at_ms = now_ms;
+                    transitioned += 1;
+                }
+            }
+        }
+        transitioned
     }
 
     pub fn drain_outbound_requests(&mut self) -> Vec<msg::SlamMapSnapshotRequest> {
@@ -305,7 +381,7 @@ impl SaveCoordinator {
         self.job_order.push(job_id.clone());
         self.request_to_job
             .insert(request_id.to_owned(), job_id.clone());
-        self.enqueue_snapshot_request(&job_id, &clean_map_id, &output_path);
+        self.enqueue_snapshot_request(&job_id, &clean_map_id, &output_path, now);
 
         json!({
             "action": "save_map",
@@ -316,7 +392,15 @@ impl SaveCoordinator {
         .to_string()
     }
 
-    fn enqueue_snapshot_request(&mut self, job_id: &str, map_id: &str, output_path: &Path) {
+    fn enqueue_snapshot_request(
+        &mut self,
+        job_id: &str,
+        map_id: &str,
+        output_path: &Path,
+        requested_at_ms: u64,
+    ) {
+        self.pending_captures
+            .retain(|_, pending| pending.job_id != job_id);
         self.next_capture_attempt += 1;
         let capture_req_id = format!("{job_id}-capture-{}", self.next_capture_attempt);
         let req = msg::SlamMapSnapshotRequest {
@@ -332,6 +416,7 @@ impl SaveCoordinator {
                 job_id: job_id.to_owned(),
                 map_id: map_id.to_owned(),
                 output_path: output_path.to_path_buf(),
+                requested_at_ms,
             },
         );
         self.outbound_requests.push(req);
@@ -642,6 +727,8 @@ impl SaveCoordinator {
         job.source_report = None;
         job.message = "validating captured point cloud".into();
         job.updated_at_ms = now_unix_ms();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancels.insert(job_id.to_owned(), Arc::clone(&cancel));
         Ok(Some(SaveCommitWork {
             job_id: job_id.to_owned(),
             store: self.store.clone(),
@@ -651,6 +738,7 @@ impl SaveCoordinator {
             frame_id: job.frame_id.clone(),
             force_reoptimize: !job.source_job_id.is_empty(),
             clone_from_dir: None,
+            cancel,
         }))
     }
 
@@ -675,13 +763,22 @@ impl SaveCoordinator {
         commit_res: Result<SaveCommitSummary, String>,
     ) -> Result<Value, (String, String)> {
         let now = now_unix_ms();
+        let cancelled_flag = self
+            .job_cancels
+            .remove(job_id)
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
         let Some(job) = self.jobs.get_mut(job_id) else {
             return Err(("job_not_found".into(), format!("save job not found: {job_id}")));
         };
-        if job.state == "CANCELLED" {
+        if job.state == "CANCELLED" || (cancelled_flag && commit_res.is_err()) {
+            job.state = "CANCELLED".into();
+            job.reason_code = "cancelled".into();
+            job.message = "cancelled".into();
+            job.updated_at_ms = now;
+            job.completed_at_ms = now;
             return Err(("cancelled".into(), "cancelled".into()));
         }
-        match commit_res {
+        let result = match commit_res {
             Ok(summary) => {
                 job.state = "SUCCEEDED".into();
                 job.phase = "DONE".into();
@@ -703,6 +800,77 @@ impl SaveCoordinator {
                 job.completed_at_ms = now;
                 Err(("save_commit_failed".into(), err))
             }
+        };
+        self.prune_old_save_job_captures(2);
+        result
+    }
+
+    fn prune_old_save_job_captures(&mut self, keep_terminal: usize) {
+        // Never delete a source job's capture directory while an active reoptimize job clones it.
+        let pinned_sources: std::collections::HashSet<String> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                matches!(j.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING")
+                    && !j.source_job_id.is_empty()
+            })
+            .map(|j| j.source_job_id.clone())
+            .collect();
+
+        // Keep retryable FAILED captures (source_saved == true) intact until they exceed
+        // a dedicated retry cap, and clear `source_saved` whenever a capture directory is pruned.
+        let mut non_retryable: Vec<(u64, String, PathBuf)> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                !pinned_sources.contains(&j.job_id)
+                    && (matches!(j.state.as_str(), "SUCCEEDED" | "CANCELLED")
+                        || (j.state == "FAILED" && !j.source_saved))
+            })
+            .map(|j| {
+                (
+                    j.completed_at_ms.max(j.updated_at_ms),
+                    j.job_id.clone(),
+                    j.capture_dir.clone(),
+                )
+            })
+            .collect();
+        non_retryable.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut retryable_failed: Vec<(u64, String, PathBuf)> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                !pinned_sources.contains(&j.job_id) && j.state == "FAILED" && j.source_saved
+            })
+            .map(|j| {
+                (
+                    j.completed_at_ms.max(j.updated_at_ms),
+                    j.job_id.clone(),
+                    j.capture_dir.clone(),
+                )
+            })
+            .collect();
+        retryable_failed.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let to_prune = non_retryable
+            .into_iter()
+            .skip(keep_terminal)
+            .chain(retryable_failed.into_iter().skip(keep_terminal.max(2)));
+        for (_, job_id, capture_dir) in to_prune {
+            if let Some(job_dir) = capture_dir.parent() {
+                if job_dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(".save_jobs")
+                {
+                    let _ = fs::remove_dir_all(job_dir);
+                }
+            }
+            if let Some(job) = self.jobs.get_mut(&job_id) {
+                job.source_saved = false;
+            }
         }
     }
 
@@ -717,6 +885,9 @@ impl SaveCoordinator {
     pub fn cancel_save_map_json(&mut self, job_id: &str) -> String {
         self.pending_captures
             .retain(|_, pending| pending.job_id != job_id);
+        if let Some(flag) = self.job_cancels.get(job_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
         let Some(job) = self.jobs.get_mut(job_id) else {
             return save_failure(
                 "cancel_save_map",
@@ -724,12 +895,18 @@ impl SaveCoordinator {
                 &format!("save job not found: {job_id}"),
             );
         };
-        if matches!(job.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED" | "RUNNING") {
-            let now = now_unix_ms();
+        let now = now_unix_ms();
+        if matches!(job.state.as_str(), "WAITING_SNAPSHOT" | "QUEUED") {
+            self.job_cancels.remove(job_id);
             job.state = "CANCELLED".into();
+            job.reason_code = "cancelled".into();
             job.message = "cancelled".into();
             job.updated_at_ms = now;
             job.completed_at_ms = now;
+        } else if job.state == "RUNNING" {
+            job.phase = "CANCEL".into();
+            job.message = "cancelling".into();
+            job.updated_at_ms = now;
         }
         json!({
             "action": "cancel_save_map",
@@ -772,6 +949,7 @@ impl SaveCoordinator {
                 "Capturing a new snapshot requires a mapping-capable session",
             );
         }
+        let now = now_unix_ms();
         if let Some(j) = self.jobs.get_mut(job_id) {
             j.state = "WAITING_SNAPSHOT".into();
             j.phase = "CAPTURE".into();
@@ -780,9 +958,9 @@ impl SaveCoordinator {
             j.reason_code.clear();
             j.completed_at_ms = 0;
             j.message = "retrying SLAM snapshot".into();
-            j.updated_at_ms = now_unix_ms();
+            j.updated_at_ms = now;
         }
-        self.enqueue_snapshot_request(job_id, &map_id, &output_path);
+        self.enqueue_snapshot_request(job_id, &map_id, &output_path, now);
         let status = self.jobs.get(job_id).unwrap().to_status_json();
         json!({
             "action": "retry_save_map",
@@ -858,6 +1036,7 @@ impl SaveCoordinator {
                 None,
             );
         }
+        let now = now_unix_ms();
         if let Some(j) = self.jobs.get_mut(job_id) {
             j.state = "WAITING_SNAPSHOT".into();
             j.phase = "CAPTURE".into();
@@ -866,9 +1045,9 @@ impl SaveCoordinator {
             j.reason_code.clear();
             j.completed_at_ms = 0;
             j.message = "retrying SLAM snapshot".into();
-            j.updated_at_ms = now_unix_ms();
+            j.updated_at_ms = now;
         }
-        self.enqueue_snapshot_request(job_id, &map_id, &output_path);
+        self.enqueue_snapshot_request(job_id, &map_id, &output_path, now);
         let status = self.jobs.get(job_id).unwrap().to_status_json();
         (
             json!({
@@ -1351,11 +1530,40 @@ fn commit_captured_map_inner<F>(
     src_pcd: &Path,
     frame_id: &str,
     force_reoptimize: bool,
+    on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    commit_captured_map_with_cancel(
+        store,
+        map_id,
+        capture_dir,
+        src_pcd,
+        frame_id,
+        force_reoptimize,
+        None,
+        on_phase,
+    )
+}
+
+fn commit_captured_map_with_cancel<F>(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+    force_reoptimize: bool,
+    cancel: Option<&AtomicBool>,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
 where
     F: FnMut(&str, f64, &str),
 {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     on_phase("VALIDATE", 0.22, "validating captured point cloud");
     let id = MapStore::normalize_map_id(map_id)?;
     let frame = if frame_id.trim().is_empty() {
@@ -1394,10 +1602,16 @@ where
             .map_err(|e| format!("failed to copy captured map.pcd to work dir: {e}"))?;
     }
 
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     // 1. Auto/explicit PGO loop-closure optimization BEFORE DUFO dynamic pruning.
     on_phase("OPTIMIZE_SOURCE", 0.35, "optimizing pose graph");
     let pgo_outcome = run_pgo_stage(&source_work, &optimized_work, force_reoptimize)?;
     let processed_dir = pgo_outcome.source_dir.as_path();
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
 
     // 2. DUFOMap dynamic-point pruning against PGO-corrected poses and patches.
     on_phase("PROCESS_SOURCE", 0.55, "cleaning dynamic points");
@@ -1445,6 +1659,9 @@ where
         }
     }
 
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     on_phase("BUILD_ARTIFACTS", 0.72, "building navigation maps");
     let processed_pcd = processed_dir.join("map.pcd");
     let pts = load_pcd_file(&processed_pcd)
@@ -1525,6 +1742,9 @@ where
     // 4. Verify required artifacts exist & are non-empty, then atomically swap into place.
     on_phase("VERIFY", 0.92, "verifying map artifacts");
     verify_staged_map_artifacts(&staging_dir)?;
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     on_phase("COMMIT", 0.96, "committing map");
     atomic_commit_dir(store.root_dir(), &id, staging, &target_dir, true)?;
 
@@ -1585,17 +1805,178 @@ pub fn build_2d_artifacts(
     let cols = (((max_x + pad - origin_x) / resolution).ceil() as i32).clamp(1, 4096);
     let rows = (((max_y + pad - origin_y) / resolution).ceil() as i32).clamp(1, 4096);
     let n = (rows as usize) * (cols as usize);
-    let mut grid = vec![-1i8; n];
+    // Estimate local ground elevation per 1.0 m tile (10x10 cells) so ramps,
+    // slopes, and non-zero/multi-floor ground levels classify obstacles relative
+    // to local floor height instead of a hardcoded z = 0 plane.
+    const TILE_CELLS: i32 = 10;
+    let tile_cols = ((cols + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
+    let tile_rows = ((rows + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
+    let mut tile_min_z = vec![f32::INFINITY; tile_rows * tile_cols];
+    let mut cell_min_z = vec![f32::INFINITY; n];
+    let mut global_min_z = f32::INFINITY;
     for p in pts {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            continue;
+        }
         let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
         let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
         if col < 0 || col >= cols || row < 0 || row >= rows {
             continue;
         }
         let idx = (row as usize) * (cols as usize) + (col as usize);
-        if p.z > 0.25 && p.z < 1.8 {
+        if p.z < cell_min_z[idx] {
+            cell_min_z[idx] = p.z;
+        }
+        let tc = (col / TILE_CELLS) as usize;
+        let tr = (row / TILE_CELLS) as usize;
+        let tidx = tr * tile_cols + tc;
+        if p.z < tile_min_z[tidx] {
+            tile_min_z[tidx] = p.z;
+        }
+        if p.z < global_min_z {
+            global_min_z = p.z;
+        }
+    }
+
+    // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): check
+    // 4-connected neighbors for a sharp vertical step (0.55..1.80 m) WITHOUT
+    // intermediate surface cells bridging the height gap, so continuous stairs and
+    // diagonal ramps stay traversable ground while suspended tabletops stay occupied.
+    let tile_has_bridge = |nr: usize, nc: usize, z_lo: f32, z_hi: f32| -> bool {
+        let r0 = nr * (TILE_CELLS as usize);
+        let r1 = (r0 + (TILE_CELLS as usize)).min(rows as usize);
+        let c0 = nc * (TILE_CELLS as usize);
+        let c1 = (c0 + (TILE_CELLS as usize)).min(cols as usize);
+        for r in r0..r1 {
+            let base = r * (cols as usize);
+            for c in c0..c1 {
+                let cz = cell_min_z[base + c];
+                if cz.is_finite() && cz > z_lo && cz < z_hi {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let mut tile_ground_z = tile_min_z.clone();
+    let mut tile_has_ground = vec![false; tile_rows * tile_cols];
+    for tr in 0..tile_rows {
+        for tc in 0..tile_cols {
+            let tidx = tr * tile_cols + tc;
+            let local_min = tile_min_z[tidx];
+            if !local_min.is_finite() {
+                continue;
+            }
+            let mut has_neighbor = false;
+            let mut sharp_lower_floor = f32::INFINITY;
+            for (dr, dc) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                let nr = tr as i32 + dr;
+                let nc = tc as i32 + dc;
+                if nr < 0 || nr >= tile_rows as i32 || nc < 0 || nc >= tile_cols as i32 {
+                    continue;
+                }
+                let nz = tile_min_z[(nr as usize) * tile_cols + (nc as usize)];
+                if !nz.is_finite() {
+                    continue;
+                }
+                has_neighbor = true;
+                let step = local_min - nz;
+                if step > 0.55
+                    && step < 1.8
+                    && !tile_has_bridge(nr as usize, nc as usize, nz + 0.15, local_min - 0.15)
+                    && nz < sharp_lower_floor
+                {
+                    sharp_lower_floor = nz;
+                }
+            }
+            if sharp_lower_floor.is_finite() {
+                tile_ground_z[tidx] = sharp_lower_floor;
+                tile_has_ground[tidx] = false;
+            } else if has_neighbor {
+                tile_has_ground[tidx] = true;
+            } else {
+                // Isolated tile: preserve upper floors (>= 1.8 m) and map-level terrain,
+                // only suppressing floating obstacle returns 0.55..1.8 m above the map floor.
+                let above_map_floor = local_min - global_min_z;
+                tile_has_ground[tidx] = !(above_map_floor > 0.55 && above_map_floor < 1.8);
+            }
+        }
+    }
+
+    // Grow connected ground cells via 4-connected BFS (<= 0.25 m step, matching the
+    // 0.25 m occupancy threshold) from floor-level cells in ground-supported tiles.
+    // Continuous stairs and ramps propagate smoothly as ground, while sharp obstacle
+    // tops (including mid-tile tabletops with floor visible at tile edges) cannot be
+    // reached across > 0.25 m vertical drops and fall back to tile_ground_z as occupied.
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let mut cell_is_ground = vec![false; n];
+    let mut bfs = std::collections::VecDeque::new();
+    for r in 0..rows_u {
+        let tr = r / (TILE_CELLS as usize);
+        let rbase = r * cols_u;
+        for c in 0..cols_u {
+            let idx = rbase + c;
+            let cz = cell_min_z[idx];
+            if !cz.is_finite() {
+                continue;
+            }
+            let tidx = tr * tile_cols + (c / (TILE_CELLS as usize));
+            if tile_has_ground[tidx] && cz <= tile_min_z[tidx] + 0.25 {
+                cell_is_ground[idx] = true;
+                bfs.push_back((r, c));
+            }
+        }
+    }
+    while let Some((r, c)) = bfs.pop_front() {
+        let z_cur = cell_min_z[r * cols_u + c];
+        for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nr = r as isize + dr;
+            let nc = c as isize + dc;
+            if nr < 0 || nr >= rows_u as isize || nc < 0 || nc >= cols_u as isize {
+                continue;
+            }
+            let nr_u = nr as usize;
+            let nc_u = nc as usize;
+            let nidx = nr_u * cols_u + nc_u;
+            if cell_is_ground[nidx] {
+                continue;
+            }
+            let nz = cell_min_z[nidx];
+            if nz.is_finite() && (nz - z_cur).abs() <= 0.25 {
+                cell_is_ground[nidx] = true;
+                bfs.push_back((nr_u, nc_u));
+            }
+        }
+    }
+
+    let mut grid = vec![-1i8; n];
+    for p in pts {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            continue;
+        }
+        let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+        let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+        if col < 0 || col >= cols || row < 0 || row >= rows {
+            continue;
+        }
+        let tc = (col / TILE_CELLS) as usize;
+        let tr = (row / TILE_CELLS) as usize;
+        let tidx = tr * tile_cols + tc;
+        let idx = (row as usize) * cols_u + (col as usize);
+        let ground_z = if cell_is_ground[idx] {
+            cell_min_z[idx]
+        } else {
+            tile_ground_z[tidx]
+        };
+        if !ground_z.is_finite() {
+            continue;
+        }
+        let dz = p.z - ground_z;
+        if dz > 0.25 && dz < 1.8 {
             grid[idx] = 100;
-        } else if grid[idx] < 0 {
+        } else if cell_is_ground[idx] && dz <= 0.25 && grid[idx] < 0 {
             grid[idx] = 0;
         }
     }
@@ -2577,6 +2958,188 @@ mod tests {
         assert!(preview_count > 0 && preview_count <= PREVIEW_MAX_POINTS && preview_count < count);
         // Second call sees fresh preview.pcd and skips work.
         assert_eq!(ensure_preview_pcd(&tmp).unwrap(), false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Cancelling a running SaveMap commit keeps state RUNNING until finish_commit_job and
+    // preserves any existing map on disk; dispatch failure fails WAITING_SNAPSHOT immediately.
+    #[test]
+    fn cancel_running_preserves_target_and_dispatch_fail_marks_failed() {
+        let tmp = temp_root("cancel_and_dispatch_fail");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let existing_dir = tmp.join("store").join("site");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let sentinel = [LtMapPointXyz { x: 9.0, y: 8.0, z: 7.0 }];
+        write_binary_xyz_pcd_file(&existing_dir.join("map.pcd"), &sentinel).unwrap();
+
+        let mut coord = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
+
+        // 1. Outbound snapshot publish failure fails the WAITING_SNAPSHOT job cleanly.
+        let r1: Value =
+            serde_json::from_str(&coord.save_map_json("req-fail", "site", true)).unwrap();
+        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
+        let outbound = coord.drain_outbound_requests();
+        assert_eq!(outbound.len(), 1);
+        coord.fail_outbound_request(&outbound[0].request_id, "zenoh publish down");
+        let s1: Value = serde_json::from_str(&coord.get_status_json(&j1)).unwrap();
+        assert_eq!(s1["status"]["state"], "FAILED");
+        assert_eq!(s1["status"]["reason_code"], "snapshot_dispatch_failed");
+
+        // 2. Cancelling while RUNNING keeps job RUNNING until finish_commit_job, then transitions
+        //    to CANCELLED without overwriting existing map on disk.
+        let r2: Value =
+            serde_json::from_str(&coord.save_map_json("req-cancel", "site", true)).unwrap();
+        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
+        let outbound2 = coord.drain_outbound_requests();
+        let capture_pcd = PathBuf::from(r2["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
+        write_binary_xyz_pcd_file(
+            &capture_pcd,
+            &[LtMapPointXyz { x: 1.0, y: 2.0, z: 0.5 }],
+        )
+        .unwrap();
+        let work = coord
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: outbound2[0].request_id.clone(),
+                map_id: "site".into(),
+                product_session_id: "persistent".into(),
+                output_path: capture_pcd.to_string_lossy().into_owned(),
+                success: true,
+                frame_id: "map".into(),
+                point_count: 1,
+                ..Default::default()
+            })
+            .expect("SaveCommitWork");
+
+        let cancel_resp: Value = serde_json::from_str(&coord.cancel_save_map_json(&j2)).unwrap();
+        assert_eq!(cancel_resp["accepted"], true);
+        assert_eq!(cancel_resp["status"]["state"], "RUNNING");
+        assert_eq!(cancel_resp["status"]["message"], "cancelling");
+        assert!(work.cancel.load(Ordering::SeqCst));
+
+        let res = run_commit_work(&work);
+        assert!(res.is_err());
+        let fin = coord.finish_commit_job(&j2, res);
+        assert!(fin.is_err());
+        let s2: Value = serde_json::from_str(&coord.get_status_json(&j2)).unwrap();
+        assert_eq!(s2["status"]["state"], "CANCELLED");
+
+        let loaded = load_pcd_file(&existing_dir.join("map.pcd")).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!((loaded[0].x - 9.0).abs() < 1e-5);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Expired WAITING_SNAPSHOT jobs fail with snapshot_timeout and ignore late ACKs.
+    #[test]
+    fn snapshot_timeout_fails_orphaned_job_and_ignores_late_ack() {
+        let tmp = temp_root("snapshot_timeout");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(
+            store,
+            SaveCoordinatorConfig {
+                snapshot_timeout_ms: 5_000,
+                ..SaveCoordinatorConfig::default()
+            },
+        );
+
+        let resp: Value =
+            serde_json::from_str(&coord.save_map_json("req-timeout", "site", true)).unwrap();
+        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+        let outbound = coord.drain_outbound_requests();
+        assert_eq!(outbound.len(), 1);
+
+        let initial: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
+        let created_at_ms = initial["status"]["created_at_ms"].as_u64().unwrap();
+        assert_eq!(initial["status"]["state"], "WAITING_SNAPSHOT");
+
+        assert_eq!(coord.expire_timed_out_snapshots_at(created_at_ms + 4_999), 0);
+        let before: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
+        assert_eq!(before["status"]["state"], "WAITING_SNAPSHOT");
+
+        assert_eq!(coord.expire_timed_out_snapshots_at(created_at_ms + 5_000), 1);
+        let timed_out: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
+        assert_eq!(timed_out["status"]["state"], "FAILED");
+        assert_eq!(timed_out["status"]["reason_code"], "snapshot_timeout");
+
+        let capture_pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
+        write_binary_xyz_pcd_file(
+            &capture_pcd,
+            &[LtMapPointXyz { x: 1.0, y: 2.0, z: 0.5 }],
+        )
+        .unwrap();
+        let late = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+            request_id: outbound[0].request_id.clone(),
+            map_id: "site".into(),
+            product_session_id: "persistent".into(),
+            output_path: capture_pcd.to_string_lossy().into_owned(),
+            success: true,
+            frame_id: "map".into(),
+            point_count: 1,
+            ..Default::default()
+        });
+        assert!(late.is_none());
+        let after: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
+        assert_eq!(after["status"]["state"], "FAILED");
+        assert_eq!(after["status"]["reason_code"], "snapshot_timeout");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies 2D grid builder keeps stairs/ramps free while marking sharp tabletops occupied.
+    #[test]
+    fn build_2d_stairs_free_and_tabletop_occupied() {
+        let tmp = temp_root("stairs_and_table");
+        let mut pts = Vec::new();
+        // Flat floor across x in [0, 4], y in [0, 2] with both:
+        // - a tile-aligned tabletop at x in [2.0, 3.0), y in [0.0, 1.0)
+        // - a mid-tile tabletop at x in [0.2, 0.8), y in [0.2, 0.8) surrounded by floor in tile (0,0)
+        for ix in 0..40 {
+            for iy in 0..20 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                let on_aligned_table = (2.0..3.0).contains(&x) && (0.0..1.0).contains(&y);
+                let on_mid_tile_table = (0.2..0.8).contains(&x) && (0.2..0.8).contains(&y);
+                if on_aligned_table || on_mid_tile_table {
+                    pts.push(LtMapPointXyz { x, y, z: 0.8 });
+                } else {
+                    pts.push(LtMapPointXyz { x, y, z: 0.0 });
+                }
+            }
+        }
+        // Continuous 35-deg staircase along x in [4.0, 7.0], y in [0.0, 1.0].
+        for ix in 40..70 {
+            for iy in 0..10 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                let z = (x - 4.0) * 0.70;
+                pts.push(LtMapPointXyz { x, y, z });
+            }
+        }
+        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d artifacts");
+        let pgm = fs::read(tmp.join("map.pgm")).unwrap();
+        // Skip P5 header ("P5\n<cols> <rows>\n255\n").
+        let mut nl = 0;
+        let mut hdr_end = 0;
+        for (i, &b) in pgm.iter().enumerate() {
+            if b == b'\n' {
+                nl += 1;
+                if nl == 3 {
+                    hdr_end = i + 1;
+                    break;
+                }
+            }
+        }
+        let pixels = &pgm[hdr_end..];
+        let pixel_at = |x: f64, y: f64| -> u8 {
+            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
+            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
+            let pgm_row = (meta.rows as usize - 1) - row;
+            pixels[pgm_row * (meta.cols as usize) + col]
+        };
+        // PGM: 0 = occupied (100), 254 = free (0), 205 = unknown (-1).
+        assert_eq!(pixel_at(2.5, 0.5), 0, "tile-aligned tabletop must be occupied");
+        assert_eq!(pixel_at(0.5, 0.5), 0, "mid-tile tabletop interior must be occupied");
+        assert_eq!(pixel_at(0.05, 0.05), 254, "floor bordering mid-tile tabletop stays free");
+        assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

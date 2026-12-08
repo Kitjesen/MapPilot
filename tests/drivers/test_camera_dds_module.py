@@ -5,8 +5,8 @@ from importlib import reload
 from pathlib import Path
 
 from drivers.real.camera.dds_module import DdsCameraModule
-from runtime.contracts import CAMERA_BACKEND_DDS, CAMERA_BACKEND_ORBBEC, CAMERA_ROLE
-from runtime.registry import clear, get, register, restore, snapshot
+from runtime.contracts import CAMERA_BACKEND_DDS, CAMERA_ROLE
+from runtime.registry import clear, get, restore, snapshot
 from runtime.transport.camera_shm import FrameSnapshot, ShmFrameWriter, StreamKind
 from tests.drivers.test_camera_shm import write_committed_frame
 
@@ -215,7 +215,11 @@ def test_camera_module_startup_readiness_requires_three_fresh_streams(tmp_path):
 
 
 def test_camera_module_startup_readiness_rejects_stale_stream(tmp_path):
-    paths = _write_rgbd_set(tmp_path)
+    paths = {
+        "color": tmp_path / "camera_color.shm",
+        "depth": tmp_path / "camera_depth.shm",
+        "info": tmp_path / "camera_info.shm",
+    }
     module = DdsCameraModule(
         color_shm_path=str(paths["color"]),
         depth_shm_path=str(paths["depth"]),
@@ -224,9 +228,13 @@ def test_camera_module_startup_readiness_rejects_stale_stream(tmp_path):
         poll_interval_s=0.001,
     )
     module.setup()
-    module.start()
     try:
-        _wait_until(lambda: module.health()["ready"] is True)
+        # Ingest one fresh RGB-D set synchronously before starting the poll
+        # thread so CPU load cannot expire stale_timeout_s before first read.
+        _write_rgbd_set(tmp_path)
+        assert module.poll_once() == 3
+        module.start()
+        assert module.health()["ready"] is True
         time.sleep(1.05)
         assert module.startup_readiness() == "camera_streams_stale:color,depth"
     finally:
@@ -450,8 +458,8 @@ def test_camera_module_applies_mounting_rotation_to_frames_and_intrinsics(tmp_pa
 
 # NV12 frames preserve paired chroma on rotation and respect the upright SHM flag.
 def test_nv12_decode_rotation_and_upright_flag():
-    from runtime.transport.camera_shm import FLAG_UPRIGHT, FrameSnapshot
     from runtime.msgs.sensor import ImageFormat
+    from runtime.transport.camera_shm import FLAG_UPRIGHT, FrameSnapshot
 
     nv12_bytes = bytes([
         1, 2, 3, 4,
@@ -500,3 +508,41 @@ def test_nv12_decode_rotation_and_upright_flag():
     assert len(published) == 1
     assert published[0].upright is True
     assert published[0].data.tobytes() == nv12_bytes
+
+
+# Camera stream freshness uses monotonic time so wall-clock NTP steps cannot trip stale checks.
+def test_camera_clock_step_resilience(monkeypatch):
+    mono = [500.0]
+    wall = [1000.0]
+    monkeypatch.setattr("drivers.real.camera.dds_module.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr("drivers.real.camera.dds_module.time.time", lambda: wall[0])
+
+    module = DdsCameraModule(stale_timeout_s=2.0)
+    module._running = True
+    snap_color = FrameSnapshot(
+        schema_version=1, source_generation=1, sequence=1, timestamp_ns=1_000_000_000,
+        stream_kind=StreamKind.COLOR, width=2, height=2, stride=6,
+        encoding="bgr8", frame_id="camera_link", payload=bytes(12), flags=0,
+    )
+    snap_depth = FrameSnapshot(
+        schema_version=1, source_generation=1, sequence=1, timestamp_ns=1_000_000_000,
+        stream_kind=StreamKind.DEPTH, width=2, height=2, stride=4,
+        encoding="16UC1", frame_id="camera_link", payload=bytes(8), flags=0,
+    )
+    snap_info = FrameSnapshot(
+        schema_version=1, source_generation=1, sequence=1, timestamp_ns=1_000_000_000,
+        stream_kind=StreamKind.INFO, width=2, height=2, stride=0,
+        encoding="camera_info", frame_id="camera_link", payload=b"", flags=0,
+    )
+    module._publish_frame("color", snap_color)
+    module._publish_frame("depth", snap_depth)
+    module._publish_frame("info", snap_info)
+
+    wall[0] += 919.0
+    assert module.startup_readiness() is None
+    assert module.health()["ready"] is True
+    assert module.health()["stale_ms"]["color"] == 0
+
+    mono[0] += 2.5
+    assert module.startup_readiness() == "camera_streams_stale:color,depth"
+    assert module.health()["ready"] is False

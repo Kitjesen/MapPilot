@@ -3,11 +3,15 @@ Description=LingTu native navigation DDS endpoint
 After=network-online.target
 Wants=network-online.target
 PartOf=lt-stack.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+OnFailure=lt-safe-lockout.service
 
 [Service]
 Type=simple
 User=lingtu
 Group=lingtu
+UMask=0002
 # Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
 LimitMEMLOCK=256M
 StateDirectory=lingtu

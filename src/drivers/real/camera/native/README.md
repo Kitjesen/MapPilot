@@ -20,9 +20,9 @@ physical camera / existing camera owner
 | Boundary | Contract and owner |
 | --- | --- |
 | Hardware to adapter | The adapter alone opens the device, or subscribes to an already owned source. It owns its vendor SDK, source timestamps, calibration, alignment and source frame deduplication. |
-| Adapter to publisher | [camera_record.hpp](camera_record.hpp): little-endian v2, fixed 116-byte header, followed by exactly `payload_size` bytes. Intrinsics must precede images. Only RGB8/BGR8 packed color and depth-u16 in millimeters are accepted. |
+| Adapter to publisher | [record_writer.hpp](record_writer.hpp) / [camera_rt/src/record.rs](../../../../kernels/media/camera_rt/src/record.rs): little-endian v2, fixed 116-byte header, followed by exactly `payload_size` bytes. Intrinsics must precede images. Only RGB8/BGR8 packed color and depth-u16 in millimeters are accepted. |
 | Shared writer | [record_writer.hpp](record_writer.hpp): validates each header and payload pointer before output, writes bytes synchronously, and reports output/flush failures. The caller retains valid payload storage through `write()` and chooses the flush boundary. It does not infer calibration, resample, decode compressed data or synchronize streams. |
-| Publisher to consumers | [shm_frame_ring.hpp](shm_frame_ring.hpp): same-Linux-host latest-frame rings. Publisher owns one generation and per-stream sequences; readers validate and observe freshness. The publisher exits on an invalid/ended/stalled capture stream. |
+| Publisher to consumers | [camera_rt/src/shm.rs](../../../../kernels/media/camera_rt/src/shm.rs): same-Linux-host latest-frame rings. Publisher owns one generation and per-stream sequences; readers validate and observe freshness. The publisher exits on an invalid/ended/stalled capture stream. |
 | Video and network | [Video delivery guide](video/DELIVERY.md): video reads color SHM, selects a target-supported encoder, and owns WHEP sessions. Gateway owns signalling/access policy; App owns reception, decoded-frame freshness and teardown. These layers never acquire the physical camera. |
 
 The `Service` in [sdk.hpp](sdk.hpp) remains an optional in-process interface used

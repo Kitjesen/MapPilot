@@ -31,15 +31,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ccache \
     cmake \
     curl \
-    libeigen3-dev \
-    libgrpc++-dev \
     libgtest-dev \
-    libprotobuf-dev \
+    libopencv-dev \
+    libtbb-dev \
     lld \
     ninja-build \
     pkg-config \
     protobuf-compiler \
-    protobuf-compiler-grpc \
     python3 \
     python3-dev \
     python3-pip \
@@ -85,8 +83,6 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    libgrpc++-dev \
-    libprotobuf-dev \
     python3 \
     python3-pip \
     && rm -rf /var/lib/apt/lists/*

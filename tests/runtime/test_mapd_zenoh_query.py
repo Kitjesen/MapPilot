@@ -226,3 +226,6 @@ def test_map_client_live_rust_mapd_binary(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2.0)
+        finally:
+            if proc.stderr is not None:
+                proc.stderr.close()

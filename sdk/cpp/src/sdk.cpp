@@ -554,7 +554,14 @@ std::string System::switch_product(const std::string& product, const std::string
   return client_.command("POST", "/api/v1/product-control/switch",
                          merge(options, {{"product", quote(product)}, {"expected_product_session_id", quote(session)}}));
 }
-std::string System::set_mode(const std::string& mode) const { return client_.command("POST", "/api/v1/mode", object({{"mode", quote(mode)}})); }
+std::string System::mode_status() const { return client_.request("GET", "/api/v1/mode"); }
+std::string System::switch_mode(const std::string& mode, const std::string& options) const {
+  return client_.command("POST", "/api/v1/mode/switch", merge(options, {{"mode", quote(mode)}}));
+}
+std::string System::stop_mode(const std::string& options) const {
+  return client_.command("POST", "/api/v1/mode/stop", options);
+}
+std::string System::set_mode(const std::string& mode) const { return switch_mode(mode); }
 std::string System::capabilities() const { return client_.request("GET", "/api/v1/app/capabilities"); }
 std::string System::bootstrap() const { return client_.request("GET", "/api/v1/app/bootstrap"); }
 std::string System::readiness() const { return client_.request("GET", "/api/v1/readiness"); }

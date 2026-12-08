@@ -53,7 +53,8 @@ class Out(Generic[T]):
 
     __slots__ = (
         "_callbacks",
-        "_last_error_log_ts",
+        "_last_error_log_mono",
+        "_last_mono",
         "_last_ts",
         "_lock",
         "_msg_count",
@@ -79,40 +80,50 @@ class Out(Generic[T]):
         self._transport_bindings: list[tuple[Transport, str]] = []
         self._msg_count: int = 0
         self._last_ts: float = 0.0
+        self._last_mono: float | None = None
         self._lock = threading.Lock()
         # Rate estimation (2-second sliding window)
-        self._rate_window_start: float = 0.0
+        self._rate_window_start: float | None = None
         self._rate_window_count: int = 0
         self._rate_hz: float = 0.0
         # Error counting + rate-limited logging (at most once per 5 seconds)
         self._publish_errors: int = 0
-        self._last_error_log_ts: float = 0.0
+        self._last_error_log_mono: float | None = None
 
     # -- core API ------------------------------------------------------------------
 
     def publish(self, msg: T) -> None:
         """Publish a message to all local subscribers and external transport."""
-        now = time.time()
+        wall = time.time()
+        mono = time.monotonic()
         with self._lock:
             self._msg_count += 1
-            self._last_ts = now
+            self._last_ts = wall
+            self._last_mono = mono
             # Rate estimation: reset window every 2 seconds
-            self._rate_window_count += 1
-            elapsed = now - self._rate_window_start
-            if elapsed >= 2.0:
-                self._rate_hz = self._rate_window_count / elapsed if elapsed > 0 else 0.0
-                self._rate_window_start = now
-                self._rate_window_count = 0
+            if self._rate_window_start is None:
+                self._rate_window_start = mono
+            else:
+                self._rate_window_count += 1
+                elapsed = mono - self._rate_window_start
+                if elapsed >= 2.0:
+                    self._rate_hz = self._rate_window_count / elapsed
+                    self._rate_window_start = mono
+                    self._rate_window_count = 0
             cbs = list(self._callbacks)
             transport_bindings = list(self._transport_bindings)
         for cb in cbs:
             try:
                 cb(msg)
             except Exception:
+                err_mono = time.monotonic()
                 with self._lock:
                     self._publish_errors += 1
-                    if now - self._last_error_log_ts >= 5.0:
-                        self._last_error_log_ts = now
+                    if (
+                        self._last_error_log_mono is None
+                        or err_mono - self._last_error_log_mono >= 5.0
+                    ):
+                        self._last_error_log_mono = err_mono
                         logger.exception(
                             "Out[%s] callback error (total errors: %d)",
                             self._name, self._publish_errors,
@@ -122,10 +133,14 @@ class Out(Generic[T]):
             try:
                 transport.publish(topic, msg)
             except Exception:
+                err_mono = time.monotonic()
                 with self._lock:
                     self._publish_errors += 1
-                    if now - self._last_error_log_ts >= 5.0:
-                        self._last_error_log_ts = now
+                    if (
+                        self._last_error_log_mono is None
+                        or err_mono - self._last_error_log_mono >= 5.0
+                    ):
+                        self._last_error_log_mono = err_mono
                         logger.exception(
                             "Out[%s] transport publish error (total errors: %d)",
                             self._name, self._publish_errors,
@@ -218,9 +233,9 @@ class Out(Generic[T]):
     @property
     def stale_ms(self) -> float:
         """Milliseconds since last publish. -1 if never published."""
-        if self._last_ts == 0.0:
+        if self._last_mono is None:
             return -1.0
-        return (time.time() - self._last_ts) * 1000.0
+        return max(0.0, (time.monotonic() - self._last_mono) * 1000.0)
 
     def __repr__(self) -> str:
         if not self._transport_bindings:
@@ -265,7 +280,8 @@ class In(Generic[T]):
         "_drop_count",
         "_executor",
         "_in_callback",
-        "_last_deliver_ts",
+        "_last_deliver_mono",
+        "_last_mono",
         "_last_ts",
         "_latency_idx",
         "_latency_ring",
@@ -295,6 +311,7 @@ class In(Generic[T]):
         self._callback: Callable[[T], None] | None = None
         self._msg_count: int = 0
         self._last_ts: float = 0.0
+        self._last_mono: float | None = None
         self._latest: T | None = None
         self._lock = threading.Lock()
         self._policy: str = "all"
@@ -306,7 +323,7 @@ class In(Generic[T]):
         self._drop_count: int = 0
         # Throttle state
         self._throttle_interval: float = 0.0
-        self._last_deliver_ts: float = 0.0
+        self._last_deliver_mono: float | None = None
         # Sample state
         self._sample_n: int = 1
         self._sample_counter: int = 0
@@ -314,7 +331,7 @@ class In(Generic[T]):
         self._buffer_size: int = 1
         self._buffer: list = []
         # Rate + latency stats
-        self._rate_window_start: float = 0.0
+        self._rate_window_start: float | None = None
         self._rate_window_count: int = 0
         self._rate_hz: float = 0.0
         self._deliver_count: int = 0  # messages actually delivered to callback
@@ -393,7 +410,7 @@ class In(Generic[T]):
                 self._deliver_count += 1
         if track_in_callback:
             self._in_callback = True
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             callback(payload)
         except Exception:
@@ -401,7 +418,7 @@ class In(Generic[T]):
                 self._callback_errors += 1
             logger.exception("In[%s] %s", self._name, error_label)
         finally:
-            dt_ms = (time.time() - t0) * 1000.0
+            dt_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
             with self._lock:
                 self._total_callback_ms += dt_ms
                 if dt_ms > self._max_callback_ms:
@@ -412,19 +429,24 @@ class In(Generic[T]):
 
     def _deliver(self, msg: T) -> None:
         """Deliver a message (called by Out callback or Transport)."""
-        now = time.time()
+        wall = time.time()
+        mono = time.monotonic()
         with self._lock:
             self._msg_count += 1
-            self._last_ts = now
+            self._last_ts = wall
+            self._last_mono = mono
             self._latest = msg
 
             # Rate estimation (2-second sliding window)
-            self._rate_window_count += 1
-            elapsed = now - self._rate_window_start
-            if elapsed >= 2.0:
-                self._rate_hz = self._rate_window_count / elapsed if elapsed > 0 else 0.0
-                self._rate_window_start = now
-                self._rate_window_count = 0
+            if self._rate_window_start is None:
+                self._rate_window_start = mono
+            else:
+                self._rate_window_count += 1
+                elapsed = mono - self._rate_window_start
+                if elapsed >= 2.0:
+                    self._rate_hz = self._rate_window_count / elapsed
+                    self._rate_window_start = mono
+                    self._rate_window_count = 0
 
         if not self._callback:
             return
@@ -484,10 +506,13 @@ class In(Generic[T]):
         # -- Policy: throttle (rate limit) --
         if self._policy == "throttle":
             with self._lock:
-                if now - self._last_deliver_ts < self._throttle_interval:
+                if (
+                    self._last_deliver_mono is not None
+                    and mono - self._last_deliver_mono < self._throttle_interval
+                ):
                     self._drop_count += 1
                     return
-                self._last_deliver_ts = now
+                self._last_deliver_mono = mono
 
         # -- Policy: sample (every Nth) --
         if self._policy == "sample":
@@ -590,9 +615,9 @@ class In(Generic[T]):
     @property
     def stale_ms(self) -> float:
         """Milliseconds since last message. -1 if never received."""
-        if self._last_ts == 0.0:
+        if self._last_mono is None:
             return -1.0
-        return (time.time() - self._last_ts) * 1000.0
+        return max(0.0, (time.monotonic() - self._last_mono) * 1000.0)
 
     # -- latency percentile tracking -------------------------------------------
 

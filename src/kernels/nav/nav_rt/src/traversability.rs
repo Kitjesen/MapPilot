@@ -136,6 +136,68 @@ impl RigidTransform {
         }
     }
 
+    /// Short-horizon constant-velocity LERP + SLERP extrapolation ahead of `other`.
+    /// Returns `None` if implied linear (>5 m/s) or angular (>4 rad/s) speed is implausible.
+    pub fn extrapolate_from(&self, other: &Self, span_s: f64, ahead_s: f64, stamp_s: f64) -> Option<Self> {
+        if !(span_s >= 2e-3 && span_s <= 0.15 && ahead_s > 0.0 && ahead_s <= 0.15) {
+            return None;
+        }
+        let dx = other.tx - self.tx;
+        let dy = other.ty - self.ty;
+        let dz = other.tz - self.tz;
+        let lin_speed = (dx * dx + dy * dy + dz * dz).sqrt() / span_s;
+        if !lin_speed.is_finite() || lin_speed > 5.0 {
+            return None;
+        }
+        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
+        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
+        if dot < 0.0 {
+            dot = -dot;
+            bx = -bx;
+            by = -by;
+            bz = -bz;
+            bw = -bw;
+        }
+        let half_theta = dot.clamp(-1.0, 1.0).acos();
+        let omega = (2.0 * half_theta) / span_s;
+        if !omega.is_finite() || omega > 4.0 {
+            return None;
+        }
+        let t = 1.0 + ahead_s / span_s;
+        let (qx, qy, qz, qw) = if dot > 0.999_999 {
+            (
+                self.qx + t * (bx - self.qx),
+                self.qy + t * (by - self.qy),
+                self.qz + t * (bz - self.qz),
+                self.qw + t * (bw - self.qw),
+            )
+        } else {
+            let sin_t = half_theta.sin().max(1e-12);
+            let w0 = ((1.0 - t) * half_theta).sin() / sin_t;
+            let w1 = (t * half_theta).sin() / sin_t;
+            (
+                w0 * self.qx + w1 * bx,
+                w0 * self.qy + w1 * by,
+                w0 * self.qz + w1 * bz,
+                w0 * self.qw + w1 * bw,
+            )
+        };
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return None;
+        }
+        Some(Self {
+            tx: self.tx + t * dx,
+            ty: self.ty + t * dy,
+            tz: self.tz + t * dz,
+            qx: qx / norm,
+            qy: qy / norm,
+            qz: qz / norm,
+            qw: qw / norm,
+            stamp_s,
+        })
+    }
+
     pub fn rot_matrix(&self) -> [[f64; 3]; 3] {
         let (x, y, z, w) = (self.qx, self.qy, self.qz, self.qw);
         [
@@ -220,6 +282,12 @@ impl RigidTransform {
             yaw,
         }
     }
+
+    /// Forward-nose elevation angle (`> 0` when body `+X` tilts upward in world `+Z`).
+    /// Standard REP-103 `to_pose6d().pitch` is a right-handed `+Y` rotation (`< 0` nose-up).
+    pub fn nose_up_pitch(&self) -> f64 {
+        self.rot_matrix()[2][0].clamp(-1.0, 1.0).asin()
+    }
 }
 
 pub struct TransformBuffer {
@@ -240,12 +308,21 @@ impl TransformBuffer {
     }
 
     pub fn push(&mut self, stamp_s: f64, tf: RigidTransform) {
+        const MAX_ENTRIES: usize = 512;
         if !stamp_s.is_finite() || stamp_s <= 0.0 {
             return;
         }
+        if let Some(last) = self.entries.back_mut() {
+            if (stamp_s - last.0).abs() <= 1e-9 {
+                *last = (stamp_s, tf);
+                return;
+            }
+        }
         self.entries.push_back((stamp_s, tf));
         while let Some(&(front_s, _)) = self.entries.front() {
-            if stamp_s - front_s > self.window_s && self.entries.len() > 2 {
+            if (stamp_s - front_s > self.window_s && self.entries.len() > 2)
+                || self.entries.len() > MAX_ENTRIES
+            {
                 self.entries.pop_front();
             } else {
                 break;
@@ -297,10 +374,28 @@ impl TransformBuffer {
                 }
             }
         }
+        // When a body-frame cloud slightly leads the latest pose (e.g. during brisk turns),
+        // extrapolate over a bounded short window instead of clamping to stale yaw.
+        if let (Some((t1, tf1)), None) = (before, after) {
+            let ahead = stamp_s - t1;
+            if ahead > 1e-6 && ahead <= 0.15 && (max_gap_s <= 0.0 || ahead <= max_gap_s) {
+                let mut prev: Option<(f64, RigidTransform)> = None;
+                for &(ts, tf) in &self.entries {
+                    if ts < t1 - 1e-6 && prev.is_none_or(|(p_ts, _)| ts > p_ts) {
+                        prev = Some((ts, tf));
+                    }
+                }
+                if let Some((t0, tf0)) = prev {
+                    if let Some(ext) = tf0.extrapolate_from(&tf1, t1 - t0, ahead, stamp_s) {
+                        return Some((ext, ahead));
+                    }
+                }
+            }
+        }
         let mut best: Option<(RigidTransform, f64)> = None;
         for &(ts, tf) in &self.entries {
             let gap = (ts - stamp_s).abs();
-            if best.map_or(true, |(_, g)| gap < g) {
+            if best.is_none_or(|(_, g)| gap < g) {
                 best = Some((tf, gap));
             }
         }
@@ -591,7 +686,7 @@ pub fn build_surface_risk_grid(
 
     for c in terrain_xyzi.chunks_exact(4) {
         let (x, y, z, h) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3]);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || !(z > z_floor && z < z_ceil) {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || z <= z_floor || z >= z_ceil {
             continue;
         }
         if let Some((r, col)) = grid.world_to_cell(x, y) {
@@ -696,6 +791,10 @@ impl ObservedFreeCache {
 
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
     }
 
     pub fn observe_cloud(&mut self, ox: f64, oy: f64, xyz: &[f32], stamp_s: f64, max_range_m: f64) {
@@ -1125,5 +1224,54 @@ mod tests {
         assert!((mid.tx - 1.0).abs() < 1e-6);
         assert!((mid.tz - 0.5).abs() < 1e-6);
         assert!((mid.to_pose6d().yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
+    }
+
+    // REP-103 uphill nose-up tilt yields negative Euler pitch but positive nose_up_pitch.
+    #[test]
+    fn nose_up_pitch_sign_matches_body_forward_z() {
+        let slope_rad = 0.5_f64.atan();
+        // Right-handed rotation about +Y by -slope_rad tilts body +X upward (+Z).
+        let half = -0.5 * slope_rad;
+        let tf = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.5,
+            qx: 0.0,
+            qy: half.sin(),
+            qz: 0.0,
+            qw: half.cos(),
+            stamp_s: 1.0,
+        };
+        assert!(tf.rotate([1.0, 0.0, 0.0])[2] > 0.44);
+        assert!((tf.to_pose6d().pitch + slope_rad).abs() < 1e-9);
+        assert!((tf.nose_up_pitch() - slope_rad).abs() < 1e-9);
+    }
+
+    // Short-horizon extrapolation predicts turn yaw lead and caps duplicate pushes.
+    #[test]
+    fn transform_buffer_extrapolates_turn_and_caps() {
+        let mut buf = TransformBuffer::new(2.0);
+        let mk = |t: f64, yaw: f64| RigidTransform {
+            tx: t,
+            ty: 0.0,
+            tz: 0.4,
+            qx: 0.0,
+            qy: 0.0,
+            qz: (0.5 * yaw).sin(),
+            qw: (0.5 * yaw).cos(),
+            stamp_s: t,
+        };
+        buf.push(1.00, mk(1.00, 0.0));
+        buf.push(1.05, mk(1.05, 0.06)); // 1.2 rad/s yaw rate
+        let (ext, gap) = buf.sample(1.15, 0.35).expect("extrapolated");
+        assert!((gap - 0.10).abs() < 1e-9);
+        assert!((ext.tx - 1.15).abs() < 1e-6);
+        assert!((ext.to_pose6d().yaw - 0.18).abs() < 1e-4);
+
+        // Frozen duplicate timestamps must not grow the buffer unboundedly.
+        for _ in 0..600 {
+            buf.push(1.05, mk(1.05, 0.06));
+        }
+        assert!(buf.entries.len() <= 512);
     }
 }

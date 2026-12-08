@@ -1,6 +1,5 @@
 pub mod camera_recording;
 pub mod crc32;
-pub mod ffi;
 pub mod inspection_timeline;
 pub mod mcap;
 pub mod mcap_session;

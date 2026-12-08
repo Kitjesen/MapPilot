@@ -14,14 +14,11 @@ from perception.pipeline import PerceptionSettings
 from runtime.config import get_config
 from runtime.contracts import (
     CAMERA_BACKEND_DDS,
-    CAMERA_BACKEND_ORBBEC,
-    CAMERA_BACKEND_SIM,
     CAMERA_CONFIG_FORCE,
     CAMERA_ROLE,
 )
 from runtime.host import HostBuilder
 from runtime.plugin_resolution import (
-    optional_fallback_module,
     optional_stack_module,
     stack_module,
 )
@@ -30,37 +27,26 @@ from runtime.plugin_resolution import (
 def _camera(config: dict, *, robot_config=None) -> HostBuilder:
     """Build only the canonical camera source for non-semantic products."""
     bp = HostBuilder()
-    drv_name = config.get("_driver_cls_name", "")
     camera_enabled = bool(config.get("enable_camera", True))
     force_camera = bool(config.get(CAMERA_CONFIG_FORCE))
     use_driver_camera = bool(config.get("use_driver_camera", False))
     needs_camera = camera_enabled and (force_camera or not use_driver_camera)
 
     if needs_camera:
-        default_backend = (
-            CAMERA_BACKEND_SIM
-            if drv_name == "MujocoDriverModule"
-            else CAMERA_BACKEND_ORBBEC
-        )
-        backend = str(config.get("camera_backend", default_backend))
-        fallback = {
-            CAMERA_BACKEND_SIM: "drivers.sim.camera.module.MujocoCameraModule",
-            CAMERA_BACKEND_ORBBEC: "drivers.real.camera.module.OrbbecNativeCameraModule",
-            CAMERA_BACKEND_DDS: "drivers.real.camera.dds_module.DdsCameraModule",
-        }.get(backend)
-        if fallback is None:
+        backend = str(config.get("camera_backend", CAMERA_BACKEND_DDS))
+        if backend != CAMERA_BACKEND_DDS:
             raise ValueError(f"unsupported camera backend: {backend}")
         CameraModule = stack_module(
             CAMERA_ROLE,
             backend,
-            seed_group="camera_sim" if backend == CAMERA_BACKEND_SIM else "camera",
-            fallback=fallback,
+            seed_group="camera",
+            fallback="drivers.real.camera.dds_module.DdsCameraModule",
         )
-        cam_rotate = config.get("camera_rotate")
-        if cam_rotate is None:
-            if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {"1", "true", "yes", "on"}:
-                cam_rotate = 0
-            else:
+        if os.environ.get("LINGTU_CAMERA_PRE_ROTATED", "").strip().lower() in {"1", "true", "yes", "on"}:
+            cam_rotate = 0
+        else:
+            cam_rotate = config.get("camera_rotate")
+            if cam_rotate is None:
                 if robot_config is None:
                     robot_config = get_config()
                 cam_rotate = robot_config.camera.rotate
@@ -186,7 +172,7 @@ def _perception_runtime_config(robot_config, detector_name: str, config: dict):
 
 
 def perception(detector: str = "yoloe", **config) -> HostBuilder:
-    """RGB-D scene perception plus optional reconstruction and standalone tools."""
+    """RGB-D scene perception plus optional inspection evidence."""
     if "encoder" in config:
         raise ValueError("PerceptionModule no longer owns an encoder")
     robot_config = get_config()
@@ -247,58 +233,5 @@ def perception(detector: str = "yoloe", **config) -> HostBuilder:
             )
         else:
             raise ImportError("inspection evidence module not available")
-
-    recon_save_dir = config.get("recon_save_dir", "")
-    recon_server_url = config.get("recon_server_url", "")
-    if recon_save_dir or recon_server_url:
-        ReconstructionModule = optional_fallback_module(
-            "reconstruction",
-            "default",
-            fallback="perception.reconstruction.reconstruction_module.ReconstructionModule",
-        )
-        if ReconstructionModule is not None:
-            bp.add(ReconstructionModule, alias="ReconstructionModule")
-
-    # Optional: record keyframes to disk for offline reconstruction
-    # Enabled when recon_save_dir is provided in config
-    if recon_save_dir:
-        DatasetRecorderModule = optional_stack_module(
-            "reconstruction",
-            "dataset_recorder",
-            seed_group="reconstruction",
-            fallback=("perception.reconstruction.dataset_recorder_module.DatasetRecorderModule"),
-        )
-        if DatasetRecorderModule is not None:
-            bp.add(
-                DatasetRecorderModule,
-                alias="DatasetRecorderModule",
-                save_dir=recon_save_dir,
-                keyframe_dist_m=float(config.get("recon_kf_dist_m", 0.15)),
-                keyframe_rot_rad=float(config.get("recon_kf_rot_rad", 0.17)),
-                keyframe_time_s=float(config.get("recon_kf_time_s", 1.0)),
-                max_depth_m=float(config.get("recon_max_depth_m", 6.0)),
-                jpeg_quality=int(config.get("recon_jpeg_quality", 90)),
-                session_name=str(config.get("recon_session", "")),
-            )
-
-    # Optional: stream keyframes to a remote reconstruction server
-    # Enabled when recon_server_url is provided in config
-    if recon_server_url:
-        ReconKeyframeExporterModule = optional_stack_module(
-            "reconstruction",
-            "keyframe_exporter",
-            seed_group="reconstruction",
-            fallback=("perception.reconstruction.keyframe_exporter_module.ReconKeyframeExporterModule"),
-        )
-        if ReconKeyframeExporterModule is not None:
-            bp.add(
-                ReconKeyframeExporterModule,
-                alias="ReconKeyframeExporterModule",
-                server_url=recon_server_url,
-                keyframe_dist_m=float(config.get("recon_kf_dist_m", 0.3)),
-                keyframe_rot_rad=float(config.get("recon_kf_rot_rad", 0.26)),
-                keyframe_time_s=float(config.get("recon_kf_time_s", 2.0)),
-                jpeg_quality=int(config.get("recon_jpeg_quality", 85)),
-            )
 
     return bp

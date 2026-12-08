@@ -10,6 +10,7 @@ import {
   navigationRuntimeReady,
   navigationSessionReady,
   productReady,
+  productTransitionDetail,
   resolveNavigationTargetMapName,
   waitForProductReady,
 } from '../src/services/mapReadiness.ts'
@@ -45,13 +46,13 @@ test('map status separates viewable geometry, loadable data and an already-loade
   const ready = { name: 'demo', has_pcd: true, has_octomap: false, can_activate: true, is_active: false }
   const blocked = { ...ready, can_activate: false, activation_blockers: ['保存尚未完成'] }
   assert.equal(mapUseStatus(undefined).label, '读取中')
-  assert.equal(mapUseStatus({ ...ready, has_pcd: false, can_activate: false }).label, '数据不完整')
-  assert.equal(mapUseStatus(ready).label, '导航数据齐全')
-  assert.match(mapUseStatus(ready).detail, /仍需完成定位与路线预览/)
-  assert.deepEqual(mapUseStatus(blocked), { label: '仅可查看', detail: '保存尚未完成' })
-  assert.match(mapUseStatus({ ...blocked, activation_blockers: [] }).detail, /尚未允许/)
+  assert.equal(mapUseStatus({ ...ready, has_pcd: false, can_activate: false }).label, '地图未就绪')
+  assert.equal(mapUseStatus(ready).label, '地图就绪')
+  assert.equal(mapUseStatus(ready).detail, '导航数据齐全')
+  assert.deepEqual(mapUseStatus(blocked), { label: '地图未就绪', detail: '保存尚未完成' })
+  assert.equal(mapUseStatus({ ...blocked, activation_blockers: [] }).detail, '地图未就绪')
   assert.equal(mapUseStatus(ready, true).label, '已加载到导航')
-  assert.match(mapUseStatus(ready, true).detail, /定位与路线预览请在导航页查看/)
+  assert.equal(mapUseStatus(ready, true).detail, '当前导航地图')
   assert.match(source, /mapUseStatus\(selectedInfo, selectedNavigationMap\)/)
   assert.match(source, /地图状态：\$\{selectedIcon.label\}/)
   assert.doesNotMatch(source, /点云预览·仅定位/)
@@ -65,7 +66,7 @@ test('map saving is offered only for the active mapping or live-explore mode', (
   assert.equal(mapSaveBlockedReason(null), '等待连接')
   assert.equal(mapSaveBlockedReason({ ...mapping, product: 'teleop_avoid' } as never), '请先启动建图模式')
   assert.equal(mapSaveBlockedReason({ ...mapping, product: 'nav' } as never), '请先启动建图模式')
-  assert.equal(mapSaveBlockedReason({ ...mapping, map_save_supported: false } as never), '当前建图服务不支持保存')
+  assert.equal(mapSaveBlockedReason({ ...mapping, map_save_supported: false } as never), '不支持保存')
 })
 test('scene map-list failures retain prior maps and never claim an empty library', () => {
   const loaderStart = sceneSource.indexOf('const loadMaps = useCallback(')
@@ -121,7 +122,12 @@ test('map page uses the map-list can_activate gate and requires saved PCD', () =
   assert.match(source, /if \(target\.action === 'map'\) onResumeMap\?\.\(target\.name, pose\)/)
   assert.match(source, /else if \(target\.action === 'explore'\) onExploreMap\?\.\(target\.name, pose\)/)
   assert.match(source, /else onUseMap\(target\.name, pose\)/)
-  assert.match(source, /随后在导航页选择目标并预览路线/)
+  assert.match(source, /加载此图进入导航/)
+  assert.doesNotMatch(productTransitionDetail({ product: 'teleop_avoid' } as never, 'nav', 'demo'), /Product|unknown/)
+  assert.equal(productTransitionDetail({ product: 'nav', active_map: 'demo', map_has_pcd: false } as never, 'nav', 'demo'), '地图未就绪')
+  assert.equal(productTransitionDetail({ product: 'nav', active_map: 'demo', map_has_pcd: true, localizer_ready: false } as never, 'nav', 'demo'), '定位未就绪')
+  assert.match(drawerSource, /saveStatus\.state === 'saved' && !observe && onNavigateMap/)
+  assert.match(drawerSource, /立即导航/)
 })
 
 test('navigation session must match the map and have live localization', () => {

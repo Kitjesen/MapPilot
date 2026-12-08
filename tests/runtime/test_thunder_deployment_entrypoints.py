@@ -32,7 +32,7 @@ def test_traversability_service_uses_product_session_body_to_lidar_translation()
     assert "EnvironmentFile=-/run/lingtu/session.env" in text
     for axis in ("X", "Y", "Z"):
         assert f"Environment=LINGTU_TRAVERSABILITY_SENSOR_OFFSET_{axis}_M=" not in text
-        assert f'--sensor-offset-{axis.lower()}-m "${{LINGTU_NAV_SENSOR_OFFSET_{axis}_M}}"' in text
+        assert f'--sensor-offset-{axis.lower()}-m "$${{LINGTU_NAV_SENSOR_OFFSET_{axis}_M}}"' in text
 
 
 def test_thunder_nav_motion_geometry_comes_only_from_the_product_session() -> None:
@@ -72,7 +72,9 @@ def test_generic_deploy_script_owns_flow() -> None:
     assert "product_native_build_scripts" in text
     assert "LINGTU_DEPLOY_PLAN_ONLY" in text
     assert "tare_explore" not in text
-    assert 'scripts/lingtu" --robot "${ROBOT}" --env real switch' in text
+    assert 'scripts/lingtu" --robot "${ROBOT}" --env real up --profile "${profile}"' in text
+    assert 'scripts/lingtu" mode "${target_mode}"' in text
+    assert "--env real switch" not in text
     assert "LINGTU_DEPLOY_ROBOT" in text
     assert "LINGTU_DEPLOY_MAP" in text
     assert "LINGTU_DEPLOY_INSTALL_SERVICES" in text
@@ -110,7 +112,8 @@ def test_thunder_service_installer_defaults_to_native_field_cpp_stack() -> None:
     assert "lingtu.real.service_catalog install-modes" in text
     assert 'catalog_services_for_mode "${MODE}"' in text
     assert 'run_catalog_services "${service_text}"' in text
-    assert 'bash "${SCRIPT_DIR}/install_catalog_service.sh" "${service}"' in text
+    assert "from lingtu.real.service_catalog import service_install_unit, service_spec" in text
+    assert 'sudo cp "${SCRIPT_DIR}/${unit}" "${systemd_dir}/${unit}"' in text
     assert 'bash "${SCRIPT_DIR}/install_driver_service.sh"' in text
     assert "PYTHONPATH=" in text
     assert "camera-dds|native-camera|camera" not in text
@@ -251,14 +254,15 @@ def test_retired_python_dds_field_deployment_files_are_absent(rel_path: str) -> 
 def test_field_driver_service_is_native_product_entrypoint() -> None:
     unit = _read("scripts/deploy/thunder/lt-driver.service")
     runner = _read("scripts/deploy/thunder/run_driver.sh")
-    cmake = _read("src/drivers/real/motion/CMakeLists.txt")
-    source = _read("src/drivers/real/motion/main.cpp")
-    dds = _read("src/drivers/real/motion/dds.cpp")
-    status = _read("src/drivers/real/motion/status.cpp")
-    writer_gate = _read("src/drivers/real/motion/cmd_vel_writer_gate.cpp")
-    doso = _read("src/drivers/real/motion/robots/doso/doso.cpp")
+    cargo = _read("src/kernels/drivers/motion_core/Cargo.toml")
+    loop_rs = _read("src/kernels/drivers/motion_core/src/runtime/runner.rs")
+    bus_rs = _read("src/kernels/drivers/motion_core/src/runtime/bus.rs")
+    status = _read("src/kernels/drivers/motion_core/src/status.rs")
+    writer_gate = _read("src/kernels/drivers/motion_core/src/writer_gate.rs")
+    doso = _read("src/kernels/drivers/motion_core/src/runtime/doso.rs")
     core = _read("src/kernels/drivers/motion_core/src/core.rs")
 
+    assert not (ROOT / "src/drivers/real/motion").exists()
     assert "Description=LingTu native field driver" in unit
     assert "lt-nav.service" not in unit
     assert "lingtu-thunder-lite.service" not in unit
@@ -272,26 +276,20 @@ def test_field_driver_service_is_native_product_entrypoint() -> None:
     assert "build_driver.sh" in runner
     assert "${LINGTU_REPO}/bin/lingtu_driver" in runner
     assert 'exec "${BIN}"' in runner
-    assert "LingTuZenoh.cmake" in cmake
-    assert "lingtu_zenoh_contracts" in cmake
-    assert "find_package(BrainstemClient CONFIG REQUIRED)" in cmake
-    assert "brainstem::client" in cmake
-    assert "test_driver_core" in cmake
-    assert "test_driver_io" in cmake
-    assert "refresh_control(now)" in source
-    assert "brainstem::Client" in doso
-    assert "grpc::" not in doso
-    assert "best_effort_stop(ActionReason::Fault)" in source
-    assert "best_effort_stop(ActionReason::Shutdown)" in source
-    assert "backend_errors" in source
-    assert "stop_output(stats.control.reason, \"refresh\"" in source
-    assert "core.take(send_time)" in source
-    assert "cmd_vel_writer_gate.update(dds.matchedCommandWriters())" in source
-    assert "if (!writer_decision.ready)" in source
-    assert "body->stop()" in source
-    assert "impl_->reader.matched_publishers()" in dds
-    assert 'return "missing_cmd_vel_writer"' in writer_gate
-    assert 'return "ambiguous_cmd_vel_writers"' in writer_gate
+    assert 'name = "lingtu_driver"' in cargo
+    assert "lingtu_zenoh_bus" in cargo
+    assert "tonic" in cargo
+    assert "refresh_control(" in loop_rs
+    assert "RobotControlClient" in doso
+    assert "best_effort_stop(body, bus, ActionReason::Shutdown)" in loop_rs
+    assert "backend_errors" in status
+    assert "state.core.take(send_time_ns)" in loop_rs
+    assert "let writer_decision = state.update_writer_gate(bus);" in loop_rs
+    assert "if !writer_decision.ready" in loop_rs
+    assert "body.stop()" in loop_rs
+    assert "self.cmd_sub.matched_publishers()" in bus_rs
+    assert '"missing_cmd_vel_writer"' in writer_gate
+    assert '"ambiguous_cmd_vel_writers"' in writer_gate
     assert "matched_cmd_vel_writers" in status
     assert "cmd_vel_writer_ready" in status
     assert 'frame == "body" || frame == "base_link"' in core
@@ -384,17 +382,18 @@ def test_thunder_slam_dds_service_runs_cpp_runtime() -> None:
 def test_slam_runtime_uses_persisted_track_seed_before_fallback_seed() -> None:
     text = _read("src/kernels/slam/slam_rt/src/slamd_runtime.rs")
 
-    assert "load_track_seed(&cli.track_against_map_seed_file, &cli.map_path)" in text
+    assert "explicit_pose.or_else(|| load_track_seed(seed_file, &map_path))" in text
     assert "save_track_seed(" in text
     assert "track_against_map_initial_pose" in text
-    assert "let mut track_against_map_seed = startup_track_seed;" in text
+    assert "let mut tracking = MapTrackingState::new(" in text
     track_request = text.split('if action == "track_against_map" {', 1)[1].split(
         'if action != "load_map"', 1
     )[0]
-    assert "track_against_map_seed = track_seed_for_request(" in track_request
-    assert "&track_against_map_path," in track_request
+    assert "tracking.reset_for_track_request(" in track_request
+    assert "&request.map_path," in track_request
     assert ".has_initial_pose" in track_request
-    assert "track_against_map_path == cli.map_path" in text
+    assert "load_track_seed(seed_file, target_map)" in text
+    assert "target_map == self.path && self.seed.is_some()" in text
 
 
 def test_slam_track_against_map_waits_for_inputs_without_disabling() -> None:
@@ -424,7 +423,7 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     package_release = _read("scripts/deploy/package_native_release.sh")
     manifest = _read("src/kernels/maps/maps_rt/Cargo.toml")
     main = _read("src/kernels/maps/maps_rt/src/bin/mapd.rs")
-    topics = _read("src/message/generated/topics.hpp")
+    topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
 
     assert "Description=Native live maps and map service runtime" in unit
     assert "After=network-online.target" in unit
@@ -434,12 +433,12 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert "LINGTU_MAP_ARTIFACT_CONVERTER" not in unit
     assert "LINGTU_MAPD_STATUS_FILE=/dev/shm/lingtu/mapd_status.json" in unit
     assert "LINGTU_MAPD_QUERY_SOCKET=/run/lingtu-mapd/mapd.sock" in unit
-    assert ' --query-socket "${LINGTU_MAPD_QUERY_SOCKET}"' in unit
+    assert ' --query-socket "$${LINGTU_MAPD_QUERY_SOCKET}"' in unit
     assert "Group=lingtu" in unit
     assert "User=" not in unit
     assert "\nRuntimeDirectory=lingtu-mapd\n" in unit
     assert "RuntimeDirectoryMode=0770" in unit
-    assert "UMask=0007" in unit
+    assert "UMask=0002" in unit
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "LINGTU_MAPD_STATE_HZ=" not in unit
     assert "LINGTU_MAPD_STATUS_FILE" in main
@@ -471,15 +470,15 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert 'name = "mapd"' in manifest
     assert 'name = "lingtu-mapctl"' in manifest
     for topic in (
-        "kMapsState",
-        "kMapsLiveCloud",
-        "kMapsVoxelCloud",
-        "kMapsLocalCollision",
-        "kMapsAccumulatedCloud",
-        "kMapsOccupancy",
-        "kMapsElevation",
-        "kMapsEsdf",
-        "kMapsScene",
+        "MAPS_STATE",
+        "MAPS_LIVE_CLOUD",
+        "MAPS_VOXEL_CLOUD",
+        "MAPS_LOCAL_COLLISION",
+        "MAPS_ACCUMULATED_CLOUD",
+        "MAPS_OCCUPANCY",
+        "MAPS_ELEVATION",
+        "MAPS_ESDF",
+        "MAPS_SCENE",
     ):
         assert topic in topics
 
@@ -488,7 +487,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     text = _read("scripts/deploy/thunder/lt-terrain.service")
     source = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
     cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    topics = _read("src/message/generated/topics.hpp")
+    topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     idl = _read("src/message/idl/common.idl")
 
     assert "Description=LingTu native traversability DDS producer" in text
@@ -497,7 +496,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_DDS_BIN=/opt/lingtu/current/bin/lingtu_traversability_dds" in text
     assert "LINGTU_TRAVERSABILITY_PUBLISH_HZ=10" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ=5" in text
-    assert '--slow-hz "${LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ}"' in text
+    assert '--slow-hz "$${LINGTU_TRAVERSABILITY_TERRAIN_MAP_HZ}"' in text
     assert "LINGTU_TRAVERSABILITY_TICK_HZ=50" in text
     assert "LINGTU_TRAVERSABILITY_STATUS_FILE=/dev/shm/lingtu/traversability_status.json" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_DECAY_S=2.0" in text
@@ -506,25 +505,24 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_MAX_POINTS=5000" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_CACHE_MAX_POINTS=20000" in text
     assert "LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M=0.45" in text
-    assert '--robot-radius "${LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M}"' in text
+    assert '--robot-radius "$${LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M}"' in text
     assert "LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S=0.60" in text
-    assert '--observed-free-ttl-s "${LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S}"' in text
+    assert '--observed-free-ttl-s "$${LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S}"' in text
     assert "LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S=0.10" in text
-    assert '--cloud-pose-max-gap-s "${LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S}"' in text
+    assert '--cloud-pose-max-gap-s "$${LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M=0.08" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M=0.20" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG=12" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=28" in text
-    assert '--terrain-soft-height-m "${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
-    assert '--terrain-hard-height-m "${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
-    assert '--terrain-soft-slope-deg "${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
-    assert '--terrain-hard-slope-deg "${LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG}"' in text
-    assert '--sensor-offset-x-m "${LINGTU_NAV_SENSOR_OFFSET_X_M}"' in text
-    assert '--sensor-offset-y-m "${LINGTU_NAV_SENSOR_OFFSET_Y_M}"' in text
-    assert '--sensor-offset-z-m "${LINGTU_NAV_SENSOR_OFFSET_Z_M}"' in text
+    assert '--terrain-soft-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
+    assert '--terrain-hard-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
+    assert '--terrain-soft-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
+    assert '--terrain-hard-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG}"' in text
+    assert '--sensor-offset-x-m "$${LINGTU_NAV_SENSOR_OFFSET_X_M}"' in text
+    assert '--sensor-offset-y-m "$${LINGTU_NAV_SENSOR_OFFSET_Y_M}"' in text
+    assert '--sensor-offset-z-m "$${LINGTU_NAV_SENSOR_OFFSET_Z_M}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS=1" in text
-    assert '--terrain-clear-dy-obs "${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}"' in text
-    assert "$${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}" not in text
+    assert '--terrain-clear-dy-obs "$${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_DIS=0.30" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_ANGLE=0.0" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_REL_Z=-0.5" in text
@@ -610,8 +608,8 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert '"dynamic_clear_points":' in source
     assert '"dynamic_clear_ray_points":' in source
     assert "terrain.stored_point_count()" in source
-    assert '"/nav/map_clearing", "rt/nav/map_clearing"' in topics
-    assert '"/nav/cloud_clearing", "rt/nav/cloud_clearing"' in topics
+    assert 'topic: "/nav/map_clearing",\n    wire_key: "rt/nav/map_clearing"' in topics
+    assert 'topic: "/nav/cloud_clearing",\n    wire_key: "rt/nav/cloud_clearing"' in topics
     assert "struct Bool" in idl
 
 
@@ -704,10 +702,11 @@ def test_thunder_camera_dds_service_is_optional_and_fails_without_native_publish
     text = _read("scripts/deploy/thunder/lt-camera.service")
     runner = _read("scripts/deploy/thunder/run_camera_dds.sh")
     build = _read("scripts/build/build_camera_dds.sh")
-    cmake = _read("src/drivers/real/camera/native/CMakeLists.txt")
+    camera_cargo = _read("src/kernels/media/camera_rt/Cargo.toml")
     nav_rt_cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    source = _read("src/drivers/real/camera/native/camera_dds.cpp")
-    topics = _read("src/message/generated/topics.hpp")
+    source_bin = _read("src/kernels/media/camera_rt/src/bin/lingtu_camera_dds.rs")
+    source_lib = _read("src/kernels/media/camera_rt/src/camera_dds.rs")
+    topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     idl = _read("src/message/idl/sensors.idl")
 
     assert "Description=LingTu native camera DDS publisher" in text
@@ -748,29 +747,27 @@ def test_thunder_camera_dds_service_is_optional_and_fails_without_native_publish
     assert "ros2-env.sh" not in text
     helper = _read("scripts/deploy/thunder/install_catalog_service.sh")
     assert 'systemctl disable "${SERVICE_NAME}"' in helper
-    assert "--target lingtu_camera_dds" in build
-    assert "--parallel" in build
+    assert "-p lingtu_camera_rt --bin lingtu_camera_dds" in build
     assert "native camera DDS publisher is missing" in build
-    assert "add_executable(lingtu_camera_dds" in cmake
-    assert "camera_dds.cpp" in cmake
+    assert 'name = "lingtu_camera_dds"' in camera_cargo
+    assert 'path = "src/bin/lingtu_camera_dds.rs"' in camera_cargo
     assert "src/drivers/real/camera/native" not in nav_rt_cargo
     assert not (ROOT / "src/nav/cpp/endpoint").exists()
-    assert "lingtu::msg::Image" in source
-    assert "lingtu::msg::CameraInfo" in source
-    assert "execv(cfg.capture_bin.c_str()" in source
-    assert "RecordHeader" in source
-    assert "header.dist_k1" in source
-    assert "header.dist_k2" in source
-    assert "header.dist_p1" in source
-    assert "header.dist_p2" in source
-    assert "header.dist_k3" in source
-    assert "d.assign(5, 0.0)" not in source
-    assert "zenoh_publish(camera_color)" in source
-    assert "zenoh_publish(camera_depth)" in source
-    assert "zenoh_publish(camera_info)" in source
-    assert '"/camera/color/image_raw", "rt/camera/color"' in topics
-    assert '"/camera/depth/image_raw", "rt/camera/depth"' in topics
-    assert '"/camera/color/camera_info", "rt/camera/info"' in topics
+    assert "msg::Image" in source_bin
+    assert "msg::CameraInfo" in source_bin
+    assert "Command::new(&cfg.capture_bin)" in source_bin
+    assert "RecordHeader" in source_bin
+    assert "header.dist_k1" in source_lib
+    assert "header.dist_k2" in source_lib
+    assert "header.dist_p1" in source_lib
+    assert "header.dist_p2" in source_lib
+    assert "header.dist_k3" in source_lib
+    assert "zenoh_publish(camera_color)" in source_bin
+    assert "zenoh_publish(camera_depth)" in source_bin
+    assert "zenoh_publish(camera_info)" in source_bin
+    assert 'topic: "/camera/color/image_raw",\n    wire_key: "rt/camera/color"' in topics
+    assert 'topic: "/camera/depth/image_raw",\n    wire_key: "rt/camera/depth"' in topics
+    assert 'topic: "/camera/color/camera_info",\n    wire_key: "rt/camera/info"' in topics
     assert "struct Image" in idl
     assert "struct CameraInfo" in idl
 
@@ -778,6 +775,7 @@ def test_thunder_camera_dds_service_is_optional_and_fails_without_native_publish
 def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
     config = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    navd_scene = _read("src/kernels/nav/nav_rt/src/navd/scene.rs")
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
 
     assert "LINGTU_INSPECTION_DIR=/var/lib/lingtu/inspection" in text
@@ -787,7 +785,8 @@ def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> 
     assert "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS=" not in text
     assert 'env_f64("LINGTU_NAV_STATUS_S")' in config
     assert '"--local-map-debug-points"' in config
-    assert "sample_debug_obstacle_points(self.last_sensor_origin, self.cfg.local_map_debug_points)" in navd_bin
+    assert "worker_scene.sample_debug_obstacle_points(" in navd_scene
+    assert "self.scene.debug_obstacle_points()" in navd_bin
 
 
 def test_nav_session_rejects_a_removed_path_library() -> None:
@@ -1004,10 +1003,10 @@ def test_native_endpoint_accepts_only_typed_command_and_operator_motion_inputs()
 
 def test_nav_endpoint_uses_relative_height_when_cloud_has_no_height_field() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
-    navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    navd_scene = _read("src/kernels/nav/nav_rt/src/navd/scene.rs")
 
-    assert "let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;" in navd_lib
-    assert "(wz - ground_z).max(0.0)" in navd_lib
+    assert "let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;" in navd_scene
+    assert "(wz - ground_z).max(0.0)" in navd_scene
     assert "topics::MAP_CLEARING.wire_key" in navd_bin
     assert "topics::CLOUD_CLEARING.wire_key" in navd_bin
     assert "rt.scene.clear();" in navd_bin
@@ -1082,6 +1081,7 @@ def test_retired_localization_units_are_stop_only_field_tombstones() -> None:
 
 def test_native_nav_endpoint_has_a_release_install_manifest() -> None:
     nav_rt_cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
+    nav_client_cargo = _read("src/kernels/nav/nav_client/Cargo.toml")
     inspection_cargo = _read("src/kernels/nav/inspection_core/Cargo.toml")
     builder = _read("scripts/build/build_nav_endpoint.sh")
     packager = _read("scripts/deploy/package_native_release.sh")
@@ -1094,7 +1094,8 @@ def test_native_nav_endpoint_has_a_release_install_manifest() -> None:
         "lingtu_nav_control",
     ):
         assert f'name = "{target}"' in nav_rt_cargo
-    assert 'crate-type = ["rlib", "cdylib"]' in nav_rt_cargo
+    assert 'crate-type = ["rlib"]' in nav_rt_cargo
+    assert 'crate-type = ["rlib", "cdylib"]' in nav_client_cargo
     assert "cdylib" in inspection_cargo
     assert "liblingtu_nav_client.so" in builder
     assert "liblingtu_inspection_evidence_bridge.so" in builder
@@ -1117,7 +1118,8 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
     assert "native SLAM DDS runtime is missing" in slam
     assert "LINGTU_SLAM_BUILD_ROS2_DDS_RUNTIME" not in slam
 
-    assert "LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS:-ON" in livox
+    assert "cargo build" in livox
+    assert "lingtu_livox_lidar" in livox
     assert "livox_sdk2_stream" in livox
 
     assert "navd" in nav
@@ -1129,15 +1131,14 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
     assert "pure-Rust navigation binary missing" in nav
     assert "LINGTU_NAV_CPP_BUILD_TESTS:-ON" in nav
     assert "LINGTU_NAV_ENDPOINT_RUN_TESTS:-" in nav
-    assert "cargo build -p lingtu_nav_rt -p lingtu_inspection_core_rs" in nav
-    assert "cargo test -p lingtu_nav_rt -p lingtu_inspection_core_rs" in nav
+    assert "cargo build -p lingtu_nav_rt --bin navd" in nav
+    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in nav
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in nav
     assert "libddsc|libpcl_|libvtk" in nav
-    assert not (ROOT / "src/nav/cpp/endpoint").exists()
-    assert not (ROOT / "src/nav/cpp/client").exists()
-    assert not (ROOT / "tests/nav/cpp/endpoint").exists()
-    nav_cmake = _read("tests/nav/cpp/CMakeLists.txt")
-    assert "test_path_follower_core" in nav_cmake
-    assert "test_local_planner_core" in nav_cmake
+    assert not (ROOT / "src/nav/cpp").exists()
+    assert not (ROOT / "tests/nav/cpp").exists()
+    assert (ROOT / "src/kernels/nav/nav_core/Cargo.toml").is_file()
+    assert (ROOT / "src/kernels/nav/mls_core/Cargo.toml").is_file()
 
 
 def test_motion_mock_dds_closes_cmd_vel_to_odom_loop_without_hardware() -> None:
@@ -1161,7 +1162,7 @@ def test_motion_mock_dds_closes_cmd_vel_to_odom_loop_without_hardware() -> None:
 
 def test_nav_control_external_path_is_explicit_legacy_smoke_only() -> None:
     text = _read("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs")
-    client = _read("src/kernels/nav/nav_rt/src/client.rs")
+    client = _read("src/kernels/nav/nav_client/src/client.rs")
 
     assert "clear <map|cloud|all>" in text
     assert "instruction TEXT" in text
@@ -1177,7 +1178,7 @@ def test_nav_control_external_path_is_explicit_legacy_smoke_only() -> None:
 
 def test_nav_control_exposes_typed_exploration_lifecycle() -> None:
     text = _read("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs")
-    client = _read("src/kernels/nav/nav_rt/src/client.rs")
+    client = _read("src/kernels/nav/nav_client/src/client.rs")
 
     assert "explore <start|pause|resume|stop> RUN_ID SESSION_ID [REASON]" in text
     assert '"--request-id"' in text
@@ -1192,8 +1193,8 @@ def test_nav_control_exposes_typed_exploration_lifecycle() -> None:
 
 
 def test_typed_navigation_client_uses_application_ack_as_authority() -> None:
-    c_api = _read("src/kernels/nav/nav_rt/src/nav_client_c_api.rs")
-    client = _read("src/kernels/nav/nav_rt/src/client.rs")
+    c_api = _read("src/kernels/nav/nav_client/src/nav_client_c_api.rs")
+    client = _read("src/kernels/nav/nav_client/src/client.rs")
 
     assert "if ack.request_id == req.request_id" in c_api
     assert "topics::NAV_COMMAND_ACK.wire_key" in c_api
@@ -1220,11 +1221,13 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
 
 def test_native_motion_publishers_use_canonical_body_frame() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_goal_flow = _read("src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs")
     mock_bin = _read("src/kernels/nav/nav_rt/src/bin/lingtu_motion_mock_dds.rs")
 
     assert 'now_header("base_link")' not in navd_bin
+    assert 'now_header("base_link")' not in navd_goal_flow
     assert 'make_header(now, "base_link")' not in mock_bin
-    assert 'build_path_msg(&waypoints, &self.map_frame)' in navd_bin
+    assert 'build_path_msg(&waypoints, &self.map_frame)' in navd_goal_flow
     assert 'make_header(now, "body")' in mock_bin
     assert 'child_frame_id: "body".into()' in mock_bin
 
@@ -1253,9 +1256,9 @@ def test_retired_ota_tree_is_absent_and_native_release_is_canonical() -> None:
     assert "local_planner terrain_analysis terrain_analysis_ext" not in combined
     if build_guide:
         assert "(../scripts/build/README.md)" in build_guide
-    assert "bash scripts/build/build_octoplanner3d.sh" in component_build_guide
-    assert "Product default: native planner kernels, no ROS2" in component_build_guide
-    assert "ROS 2 Humble Desktop is optional" in component_build_guide
+    assert not (ROOT / "scripts/build/build_octoplanner3d.sh").exists()
+    assert "build directly via Cargo" in component_build_guide
+    assert "the native camera does not use a ROS2" in component_build_guide
     if build_guide:
         assert "make build           # source ROS Humble" not in build_guide
 
@@ -1338,36 +1341,15 @@ def test_product_switch_uses_gateway_availability_before_runtime_readiness() -> 
     assert "status_file_stale:" in runner
 
 
-def test_motion_smoke_gate_delegates_runtime_setup_to_mode_control() -> None:
-    gate = _read("src/diagnostics/field/motion_smoke.py")
-
-    assert '"mode",\n            "nav",' in gate
-    assert 'stop_args = ["mode", "teleop_avoid", "--gateway", args.gateway_url]' in gate
-    assert "/api/v1/session/start" not in gate
-    assert "nav_relocalize_saved_map" not in gate
-
-
-def test_system_acceptance_gate_matches_that_nav_parity_plan() -> None:
-    gate = _read("src/diagnostics/field/system_acceptance.py")
-    motion_gate = _read("src/diagnostics/field/motion_smoke.py")
-
-    assert '"mode",\n            "nav",' in gate
-    assert 'stop_args = ["mode", "teleop_avoid", "--gateway", args.gateway_url]' in gate
-    assert '"diagnostics.field.doctor"' in gate
-    assert '"diagnostics.field.soak"' in gate
-    assert '"diagnostics.field.map_artifacts"' in gate
-    assert '"--require-occupancy"' in gate
-    assert '"--expected-data-source", "thunder"' in gate
-    assert "validate_saved_map_plan" in gate
-    assert "requested_map_validate_plan.json" in gate
-    assert 'root / "relocalization"' in gate
-    assert '"saved_map_relocalization"' in gate
-    assert "--with-relocalization" in gate
-    assert "--initial-pose" in gate
-    assert '"diagnostics.field.motion_smoke"' in gate
-    assert "--allow-motion" in gate
-    assert "motion-smoke requires --allow-motion" in motion_gate
-    assert '"diagnostics.field.runtime_evidence"' in motion_gate
+def test_retired_field_gate_wrappers_stay_absent() -> None:
+    for retired in (
+        "motion_smoke.py",
+        "gate_support.py",
+        "system_acceptance.py",
+        "map_acceptance.py",
+        "ble.py",
+    ):
+        assert not (ROOT / "src" / "diagnostics" / "field" / retired).exists()
 
 
 def test_rerun_gateway_live_is_ros_free_gateway_viewer() -> None:

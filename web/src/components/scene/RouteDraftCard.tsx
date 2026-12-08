@@ -70,13 +70,21 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
   const progressPct = progressKnown && routeTaskStatus
     ? Math.min(100, Math.round((routeTaskStatus.progress.completed_points / routeTaskStatus.progress.point_count) * 100))
     : 0
-  const taskTone = routeTaskError
+  const curTaskState = routeTaskStatus?.current_state
+  const taskTone = routeTaskError || curTaskState === 'FAILED'
     ? 'error'
-    : routeTaskStatus?.current_state === 'RUNNING'
+    : curTaskState === 'RUNNING'
+      || curTaskState === 'PLANNING'
+      || curTaskState === 'EXECUTING'
+      || curTaskState === 'SETTLING'
+      || curTaskState === 'DWELLING'
+      || curTaskState === 'ACTION_PENDING'
+      || curTaskState === 'WAITING_NEXT_LOOP'
+      || curTaskState === 'RECOVERING'
       ? 'running'
-      : routeTaskStatus?.current_state === 'PAUSED'
+      : curTaskState === 'PAUSED'
         ? 'paused'
-        : routeTaskStatus?.current_state === 'SUCCEEDED' || routeTaskStatus?.current_state === 'COMPLETED'
+        : curTaskState === 'SUCCESS' || curTaskState === 'SUCCEEDED' || curTaskState === 'COMPLETED'
           ? 'done'
           : 'idle'
   const showFooterHint = !routeTaskOpen

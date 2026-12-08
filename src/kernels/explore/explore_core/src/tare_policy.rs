@@ -1155,11 +1155,23 @@ impl TarePolicy {
                 if decision.route.len() < 2 {
                     return finish_without_commit(decision, "return_route_unavailable");
                 }
+                let skip_r = 0.35_f64.max(
+                    self.config
+                        .return_home_distance_m
+                        .min(self.config.min_goal_distance_m),
+                );
+                let target_wp = decision
+                    .route
+                    .iter()
+                    .skip(1)
+                    .find(|wp| pose_distance(input.robot_pose, **wp) > skip_r)
+                    .copied()
+                    .unwrap_or(*decision.route.last().unwrap());
                 decision.has_goal = true;
-                decision.goal_x = decision.route[1].x;
-                decision.goal_y = decision.route[1].y;
+                decision.goal_x = target_wp.x;
+                decision.goal_y = target_wp.y;
                 decision.goal_z = 0.0;
-                decision.goal_yaw = decision.route[1].yaw;
+                decision.goal_yaw = target_wp.yaw;
                 decision.reason = "returning_home";
                 decision.diagnostics.phase = "return_home";
             }

@@ -271,23 +271,46 @@ fn main() -> ExitCode {
             endpoint_path: cli.endpoint_path,
             session_prefix: "/whep/session".to_owned(),
         };
-        let http_task = tokio::spawn(serve_whep_http(
+        let mut http_task = tokio::spawn(serve_whep_http(
             listener,
             hub.clone(),
             http_cfg,
             shutdown_rx,
         ));
+        let mut hub_task = hub_task;
 
-        while !stop_flag().load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut exit_code = ExitCode::SUCCESS;
+        let stop_wait = async {
+            while !stop_flag().load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::pin!(stop_wait);
+
+        tokio::select! {
+            _ = &mut stop_wait => {
+                let _ = shutdown_tx.send(true);
+                hub.shutdown().await;
+                let _ = http_task.await;
+                let _ = hub_task.await;
+            }
+            res = &mut http_task => {
+                eprintln!("lingtu_whep: HTTP server task exited unexpectedly: {res:?}");
+                stop_flag().store(true, Ordering::SeqCst);
+                hub.shutdown().await;
+                let _ = hub_task.await;
+                exit_code = ExitCode::FAILURE;
+            }
+            res = &mut hub_task => {
+                eprintln!("lingtu_whep: WHEP hub task exited unexpectedly: {res:?}");
+                stop_flag().store(true, Ordering::SeqCst);
+                let _ = shutdown_tx.send(true);
+                let _ = http_task.await;
+                exit_code = ExitCode::FAILURE;
+            }
         }
-
-        let _ = shutdown_tx.send(true);
-        hub.shutdown().await;
-        let _ = http_task.await;
-        let _ = hub_task.await;
         zenoh_handles.join();
-        ExitCode::SUCCESS
+        exit_code
     });
 
     exit

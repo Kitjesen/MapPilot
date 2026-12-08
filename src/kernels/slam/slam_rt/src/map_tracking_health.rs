@@ -57,23 +57,28 @@ pub fn project_map_tracking_health(
     backend_reason: &str,
     tracking: &MapTrackingHealthInput,
 ) -> MapTrackingHealthProjection {
+    let failure_limit = tracking.degraded_failure_count.max(1);
     let mut out = MapTrackingHealthProjection {
         state: backend_state,
         confidence: backend_confidence,
         reason: backend_reason.to_owned(),
         degraded: false,
-        stale_after_s: 10.0_f64.max(3.0 * 1.0_f64.max(tracking.period_s)),
+        stale_after_s: 10.0_f64.max((failure_limit as f64) * 1.0_f64.max(tracking.period_s)),
     };
     if !tracking.enabled {
         return out;
     }
 
-    let backend_terminal = matches!(backend_state, SlamState::Lost | SlamState::Failed);
-    if backend_terminal {
+    // Never overwrite a backend LIO fault with periodic map-ICP lag reasons so navd can
+    // still distinguish LIO frontend degradation from static-map ICP misses.
+    let backend_unhealthy = matches!(
+        backend_state,
+        SlamState::Degraded | SlamState::Lost | SlamState::Failed
+    );
+    if backend_unhealthy {
         return out;
     }
 
-    let failure_limit = tracking.degraded_failure_count.max(1);
     if tracking.successes == 0 {
         out.confidence = 0.0;
         if tracking.consecutive_failures >= failure_limit {
@@ -212,5 +217,37 @@ mod tests {
         let lost = project_map_tracking_health(SlamState::Lost, 0.0, "backend_lost", &stale);
         assert_eq!(lost.state, SlamState::Lost);
         assert_eq!(lost.reason, "backend_lost");
+
+        // Backend LIO Degraded must not be masked as map_tracking_stale or repeated_failures.
+        let lio_degraded = project_map_tracking_health(
+            SlamState::Degraded,
+            0.0,
+            "translation_jump_rejected",
+            &stale,
+        );
+        assert_eq!(lio_degraded.state, SlamState::Degraded);
+        assert_eq!(lio_degraded.reason, "translation_jump_rejected");
+
+        // Ongoing failure count scales stale_after_s proportionally (6 * 5s = 30s).
+        let relaxed = MapTrackingHealthInput {
+            degraded_failure_count: 6,
+            last_success_age_s: 21.0,
+            ..recent
+        };
+        let relaxed_ok =
+            project_map_tracking_health(SlamState::Tracking, 0.9, "tracking", &relaxed);
+        assert_eq!(relaxed_ok.state, SlamState::Tracking);
+        assert!((relaxed_ok.stale_after_s - 30.0).abs() < 1e-9);
+        let relaxed_stale = project_map_tracking_health(
+            SlamState::Tracking,
+            0.9,
+            "tracking",
+            &MapTrackingHealthInput {
+                last_success_age_s: 31.0,
+                ..relaxed
+            },
+        );
+        assert_eq!(relaxed_stale.state, SlamState::Degraded);
+        assert_eq!(relaxed_stale.reason, "map_tracking_stale");
     }
 }

@@ -14,10 +14,11 @@ from gateway.services.app_bootstrap import (
 )
 
 
-def register_app_routes(app, gw) -> None:
-    from gateway.routes.amap import register_amap_routes
+def register_app_routes(app, gw, *, profile: str = "full") -> None:
+    if profile != "compact":
+        from gateway.routes.amap import register_amap_routes
 
-    register_amap_routes(app)
+        register_amap_routes(app)
 
     @app.get("/api/v1/geography/location", summary="Fresh WGS84 position from the robot GNSS owner")
     def geographic_location_snapshot():

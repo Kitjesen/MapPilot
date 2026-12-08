@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
 use lingtu_recording_core_rs::recording_core::RecordedMessage;
@@ -15,8 +16,9 @@ pub struct SegmentWriter {
     channels: Vec<ChannelDefinition>,
     chunk_bytes: u64,
     span_ns: u64,
+    span: Duration,
     retain_bytes: u64,
-    current: Option<(McapSessionWriter, u64)>,
+    current: Option<(McapSessionWriter, u64, Instant)>,
 }
 
 impl SegmentWriter {
@@ -30,30 +32,56 @@ impl SegmentWriter {
     ) -> Result<Self, String> {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create segment directory {}: {e}", dir.display()))?;
+        // Remove orphaned temporary segments left behind by a prior crash or power loss.
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".mcap.tmp") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let clamped_span_s = if span_s.is_finite() && span_s > 0.0 {
+            span_s
+        } else {
+            60.0
+        };
         Ok(Self {
             dir,
             idl,
             channels,
             chunk_bytes,
-            span_ns: (span_s * 1e9) as u64,
+            span_ns: (clamped_span_s * 1e9) as u64,
+            span: Duration::from_secs_f64(clamped_span_s),
             retain_bytes,
             current: None,
         })
     }
 
     pub fn write(&mut self, msg: &RecordedMessage) -> Result<(), String> {
-        if let Some((_, start)) = &self.current {
-            if msg.log_time_ns >= start.saturating_add(self.span_ns) {
+        if let Some((_, start, opened_at)) = &self.current {
+            if msg.log_time_ns >= start.saturating_add(self.span_ns)
+                || opened_at.elapsed() >= self.span
+            {
                 self.rotate()?;
             }
         }
         if self.current.is_none() {
-            let path = segment_path(&self.dir, msg.log_time_ns);
+            let mut path = segment_path(&self.dir, msg.log_time_ns);
+            // Avoid overwriting an existing segment if wall clock stepped backward.
+            if path.exists() {
+                let mut candidate_ns = msg.log_time_ns.saturating_add(1);
+                while segment_path(&self.dir, candidate_ns).exists() {
+                    candidate_ns = candidate_ns.saturating_add(1);
+                }
+                path = segment_path(&self.dir, candidate_ns);
+            }
             let writer = McapSessionWriter::open(path, self.idl.clone(), self.channels.clone(), self.chunk_bytes)
                 .map_err(|e| e.message().to_owned())?;
-            self.current = Some((writer, msg.log_time_ns));
+            self.current = Some((writer, msg.log_time_ns, Instant::now()));
         }
-        let (writer, _) = self.current.as_mut().expect("segment opened above");
+        let (writer, _, _) = self.current.as_mut().expect("segment opened above");
         writer.write(msg).map_err(|e| e.message().to_owned())
     }
 
@@ -63,7 +91,7 @@ impl SegmentWriter {
 
     /// Commits the open segment so readers can use it, then applies retention.
     pub fn rotate(&mut self) -> Result<(), String> {
-        if let Some((mut writer, _)) = self.current.take() {
+        if let Some((mut writer, _, _)) = self.current.take() {
             writer.commit().map_err(|e| e.message().to_owned())?;
             self.prune();
         }

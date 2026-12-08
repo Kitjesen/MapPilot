@@ -11,8 +11,8 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { createSupportLayer } from './scene3d/layers/supportLayer.ts'
 import type { SurfaceMap } from '../services/surfaceMap.ts'
-import { projectScenePath, projectScenePose, scanCanStandAlone } from '../services/sceneTelemetry.ts'
-import { mapProjectionDisplayZ, nominalFootOffsetM, riskProjectionDisplayZ } from '../services/mapProjectionHeight.ts'
+import { estimateSceneTime, freshSource, projectScenePath, projectScenePose, scanCanStandAlone } from '../services/sceneTelemetry.ts'
+import { mapProjectionDisplayZ, riskProjectionDisplayZ, trajectoryZShift } from '../services/mapProjectionHeight.ts'
 import type { MappingObservationState } from '../services/mappingObservation.ts'
 import { createMappingObservationLayer } from './scene3d/layers/mappingObservationLayer.ts'
 import { setHeightColorRange } from './scene3d/layers/heightColor.ts'
@@ -69,21 +69,6 @@ import { createSafetyEnvelope, type SafetyEnvelope } from './scene3d/layers/safe
 import { PoseInterpolation } from './scene3d/robot/poseInterpolation.ts'
 import { PATH_COLORS } from './scene3d/layers/pathDisplay.ts'
 import { resolveRobotCorridorWidth, TrajectoryRibbonPool } from './scene3d/layers/trajectoryRibbon.ts'
-
-function trajectoryZShift(
-  points: readonly PathPoint[],
-  robotModel: 'go2' | 'thunder_v4' | undefined,
-  robotValid: boolean,
-  robotZ: number,
-): number {
-  const footOffset = nominalFootOffsetM(robotModel)
-  if (footOffset === null || !robotValid || !Number.isFinite(robotZ) || points.length === 0) return 0
-  const z0 = points[0].z
-  if (typeof z0 === 'number' && Number.isFinite(z0) && Math.abs(z0 - robotZ) < 0.25) {
-    return -footOffset
-  }
-  return 0
-}
 import {
   createLocalPlannerDiagnosticLayer,
   disposeLocalPlannerDiagnosticLayer,
@@ -159,6 +144,7 @@ export interface Scene3DLayers {
   elevation: boolean
   nativeTraversability: boolean
   localPlanner: boolean
+  semanticObjects?: boolean
 }
 
 export interface Scene3DProps {
@@ -189,6 +175,8 @@ export interface Scene3DProps {
   robotModel?: 'go2' | 'thunder_v4'
   jointTelemetry?: JointTelemetryStream
   motionTelemetry?: MotionTelemetryStream
+  snapshotStampS?: number | null
+  snapshotReceivedAtMs?: number | null
   nativeLocalPathActive?: boolean
   showLocalPath?: boolean
   followRobot?: boolean
@@ -245,7 +233,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     noGoRegions, supportMap, cloudColorRange, mappingObservation, mappingObservationVisible = false,
     scanVisible = true, elevationState, nativeTraversabilityState, sceneGraph,
     robotX, robotY, robotZ = 0, orientation, poseStampS, poseEpoch, robotModel,
-    jointTelemetry, motionTelemetry, nativeLocalPathActive = false, showLocalPath = false,
+    jointTelemetry, motionTelemetry, snapshotStampS = null, snapshotReceivedAtMs = null, nativeLocalPathActive = false, showLocalPath = false,
     followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot,
     safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height',
     cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, goalPickMode = 'plane',
@@ -308,6 +296,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   const articulatedRobotRef = useRef<Go2Model | ThunderV4Model | null>(null)
   const jointTelemetryRef = useRef(jointTelemetry)
   const motionTelemetryRef = useRef(motionTelemetry)
+  const snapshotClockRef = useRef({ stampS: snapshotStampS, receivedAtMs: snapshotReceivedAtMs })
+  snapshotClockRef.current = { stampS: snapshotStampS, receivedAtMs: snapshotReceivedAtMs }
   const lastMotionOdomSeqRef = useRef(-1)
   const lastMotionLocalPathSeqRef = useRef(-1)
   const lastPoseStampRef = useRef<{ epoch: string | number | null | undefined; stampS: number | null }>({ epoch: undefined, stampS: null })
@@ -633,13 +623,28 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
             }
           }
         }
+        const sceneNowS = estimateSceneTime(
+          Date.now() / 1000,
+          snapshotClockRef.current.stampS,
+          snapshotClockRef.current.receivedAtMs,
+        )
+        const motionLocalFresh = Boolean(
+          motion.localPath && freshSource(motion.localPath.stamp_s, sceneNowS),
+        )
         if (motion.localPathSeq !== lastMotionLocalPathSeqRef.current) {
           lastMotionLocalPathSeqRef.current = motion.localPathSeq
           if (!nativeLocalPathActiveRef.current) {
             let changed = false
-            if (layersPathRef.current && showLocalPathRef.current && motion.localPath) {
-              const pts = projectScenePath(motion.localPath.points ?? [], motion.localPath.frame_id)
-              const shift = trajectoryZShift(pts, robotModelRef.current, robotValidRef.current, robotPosRef.current.z)
+            if (layersPathRef.current && showLocalPathRef.current && motionLocalFresh) {
+              const pts = projectScenePath(motion.localPath!.points ?? [], motion.localPath!.frame_id)
+              const shift = trajectoryZShift(
+                pts,
+                robotModelRef.current,
+                robotValidRef.current,
+                robotPosRef.current.x,
+                robotPosRef.current.y,
+                robotPosRef.current.z,
+              )
               changed = localPathPoolRef.current?.update(pts, true, shift, robotCorridorWidthRef.current) ?? false
             } else {
               changed = localPathPoolRef.current?.update([], false) ?? false
@@ -647,6 +652,14 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
             if (changed) lastActivityAtRef.current = frameNowMs
             globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
           }
+        } else if (
+          !nativeLocalPathActiveRef.current
+          && localPathPoolRef.current?.group.visible
+          && motion.localPath
+          && !motionLocalFresh
+        ) {
+          if (localPathPoolRef.current.update([], false)) lastActivityAtRef.current = frameNowMs
+          globalPathPoolRef.current?.setOpacityScale(1)
         }
       }
 
@@ -992,10 +1005,10 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
 
   // Pooled GPU frameless volumetric trajectory ribbons (fingerprint skips unchanged paths).
   useEffect(() => {
-    const shift = trajectoryZShift(path, robotModel, robotValid, robotZ)
+    const shift = trajectoryZShift(path, robotModel, robotValid, robotX, robotY, robotZ)
     if (globalPathPoolRef.current?.update(path, layers.path, shift, robotCorridorWidth)) markActivity()
     globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
-  }, [path, layers.path, robotModel, robotValid, robotZ, robotCorridorWidth])
+  }, [path, layers.path, robotModel, robotValid, robotX, robotY, robotZ, robotCorridorWidth])
 
   useEffect(() => {
     if (!layers.path || !showLocalPath) {
@@ -1005,13 +1018,27 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     }
     // Prefer latest high-rate motionTelemetry local path so 500ms-old React props never snap the ribbon back.
     const motion = motionTelemetryRef.current?.getSnapshot()
-    const sourcePts = !nativeLocalPathActive && motion?.connected && motion.localPathSeq > 0
-      ? projectScenePath(motion.localPath?.points ?? [], motion.localPath?.frame_id)
+    const nowS = estimateSceneTime(Date.now() / 1000, snapshotStampS, snapshotReceivedAtMs)
+    const motionLocalFresh = Boolean(
+      motion?.connected
+      && motion.localPathSeq > 0
+      && motion.localPath
+      && freshSource(motion.localPath.stamp_s, nowS),
+    )
+    const sourcePts = !nativeLocalPathActive && motionLocalFresh
+      ? projectScenePath(motion!.localPath!.points ?? [], motion!.localPath!.frame_id)
       : localPath
-    const shift = trajectoryZShift(sourcePts, robotModel, robotValid, robotPosRef.current.z)
+    const shift = trajectoryZShift(
+      sourcePts,
+      robotModel,
+      robotValid,
+      robotPosRef.current.x,
+      robotPosRef.current.y,
+      robotPosRef.current.z,
+    )
     if (localPathPoolRef.current?.update(sourcePts, true, shift, robotCorridorWidth)) markActivity()
     globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
-  }, [localPath, layers.path, showLocalPath, nativeLocalPathActive, robotModel, robotValid, robotCorridorWidth])
+  }, [localPath, layers.path, showLocalPath, nativeLocalPathActive, robotModel, robotValid, robotCorridorWidth, snapshotStampS, snapshotReceivedAtMs])
 
   // Robot model selection
   useEffect(() => {
@@ -1053,6 +1080,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     return () => {
       disposed = true
       go2?.cancelLoading()
+      thunder?.cancelLoading()
       if (status) status.textContent = ''
       removeFrom(scene, robot)
       if (robotRef.current === robot) robotRef.current = null
@@ -1133,7 +1161,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       return
     }
     const last = path[path.length - 1]
-    const nextZ = (last.z ?? 0) + 0.05
+    const shift = trajectoryZShift(path, robotModel, robotValid, robotX, robotY, robotZ)
+    const nextZ = (last.z ?? 0) + shift + 0.05
     const prev = activeGoalSpecRef.current
     if (goalRef.current && prev && prev.radius === pendingGoalRadius) {
       if (Math.abs(prev.x - last.x) > 1e-4 || Math.abs(prev.y - last.y) > 1e-4 || Math.abs(prev.z - nextZ) > 1e-4) {
@@ -1155,7 +1184,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     activeGoalVisualRef.current = visual
     activeGoalSpecRef.current = { x: last.x, y: last.y, z: nextZ, radius: pendingGoalRadius }
     markActivity()
-  }, [path, layers.goal, pendingGoalRadius])
+  }, [path, layers.goal, pendingGoalRadius, robotModel, robotValid, robotX, robotY, robotZ])
 
   // Pending goal marker
   useEffect(() => {
@@ -1235,9 +1264,9 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       if (ribbon.update([], false)) markActivity()
       return
     }
-    const shift = trajectoryZShift(previewPath, robotModel, robotValid, robotZ)
+    const shift = trajectoryZShift(previewPath, robotModel, robotValid, robotX, robotY, robotZ)
     if (ribbon.update(previewPath, true, shift, robotCorridorWidth)) markActivity()
-  }, [previewPath, pendingGoalStatus, robotModel, robotValid, robotZ, robotCorridorWidth])
+  }, [previewPath, pendingGoalStatus, robotModel, robotValid, robotX, robotY, robotZ, robotCorridorWidth])
 
   // Bot-proposed navigation target beacon, multi-step Recipe markers, and frameless preview ribbon
   useEffect(() => {
@@ -1347,7 +1376,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
 
     scene.add(group)
     if (agentRibbon && agentPreviewPath && agentPreviewPath.length >= 2) {
-      const shift = trajectoryZShift(agentPreviewPath, robotModel, robotValid, robotZ)
+      const shift = trajectoryZShift(agentPreviewPath, robotModel, robotValid, robotX, robotY, robotZ)
       agentRibbon.update(agentPreviewPath, true, shift, robotCorridorWidth)
     } else {
       agentRibbon?.update([], false)
@@ -1359,7 +1388,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       textures.forEach(texture => texture.dispose())
       markActivity()
     }
-  }, [agentGoal, agentRecipePoints, agentPreviewPath, robotModel, robotValid, robotZ, robotCorridorWidth])
+  }, [agentGoal, agentRecipePoints, agentPreviewPath, robotModel, robotValid, robotX, robotY, robotZ, robotCorridorWidth])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1725,13 +1754,13 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       sgTexturesRef.current = []
       markActivity()
     }
-    if (!sceneGraph?.objects?.length) return
+    if (!layers.semanticObjects || !sceneGraph?.objects?.length) return
     const { group, textures } = createSemanticSceneGraphLayer(sceneGraph)
     scene.add(group)
     sgGroupRef.current = group
     sgTexturesRef.current = textures
     markActivity()
-  }, [sceneGraph])
+  }, [sceneGraph, layers.semanticObjects])
 
   useEffect(() => {
     const scene = sceneRef.current

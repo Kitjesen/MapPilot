@@ -4,11 +4,13 @@ use std::sync::Arc;
 use crate::fast_grid::{fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet};
 use crate::ground_query::{self, GroundQueryFailure};
 use crate::pcd::{self, MetricBounds, PcdError};
+#[cfg(test)]
+use crate::SurfaceGraph;
 use crate::stable_graph::{LocalWallUpdate, SurfaceGraphSlotOps, WallSeedSource};
 use crate::{
     edges, query, route_check, surfaces, GraphConfig, IncrementalGraph, LtMlsGroundConfig,
     LtMlsMetricRegion, LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell,
-    SurfaceConfig, SurfaceGraph, SurfaceMap,
+    SurfaceConfig, SurfaceMap,
 };
 
 const DEDUP_HASH_THRESHOLD: usize = 4096;
@@ -231,9 +233,9 @@ impl PlannerState {
     ) -> Self {
         let (surface, occupied_grid) =
             surfaces::extract_surfaces_from_sorted(&occupied, &[], surface_config);
-        let all_cells = graph_cells(&surface);
+        let all_cells = sorted_graph_cells(&surface);
         let (graph, cache) = edges::build_graph_with_cache_occupied(
-            &all_cells,
+            all_cells,
             graph_config,
             &[],
             Some((&occupied_grid, surface_config.clearance_cells)),
@@ -365,6 +367,7 @@ impl PlannerState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_graph(
         observed: Vec<SurfaceCell>,
         inferred: Vec<SurfaceCell>,

@@ -1,1 +1,1 @@
-"""memory.knowledge.belief -- GCN belief network and propagation."""
+"""memory.knowledge.belief -- spatial lateral belief propagation."""

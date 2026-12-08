@@ -186,6 +186,28 @@ class TestTrackedObjectUpdate(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.norm(obj.features)), 1.0)
         self.assertEqual(obj.detection_count, 4)
 
+    # Dynamic update keeps det.position (foreground person_depth_sample) instead of
+    # overwriting it with the background-contaminated mask point-cloud mean.
+    def test_dynamic_keeps_det_position(self):
+        obj = TrackedObject(
+            object_id=1,
+            label="person",
+            position=np.array([1.0, 0.0, 0.8], dtype=np.float32),
+            best_score=0.9,
+            features=np.array([], dtype=np.float32),
+        )
+        det = _make_det(label="person", pos=(2.0, 0.0, 0.8), features=np.array([], dtype=np.float32))
+        det.points = np.array(
+            [[2.0, 0.0, 0.8], [5.5, 0.0, 0.8], [6.0, 0.0, 0.8], [6.5, 0.0, 0.8]],
+            dtype=np.float32,
+        )
+
+        obj.update(det, dynamic=True)
+
+        expected_pos = 0.3 * np.array([1.0, 0.0, 0.8]) + 0.7 * np.array([2.0, 0.0, 0.8])
+        np.testing.assert_allclose(obj.position, expected_pos, atol=1e-5)
+        np.testing.assert_allclose(obj.points, det.points)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  InstanceTracker
@@ -510,6 +532,44 @@ class TestInstanceTrackerPersistence(unittest.TestCase):
         self.assertEqual(continued.object_id, original.object_id)
         self.assertNotEqual(added.object_id, original.object_id)
         self.assertEqual(set(restored.objects), {original.object_id, added.object_id})
+
+    # Moving person stays one following track and expires quickly without leaving map ghosts.
+    def test_dynamic_person_tracks_motion_and_expires(self):
+        tracker = InstanceTracker(
+            merge_distance=0.5,
+            stale_timeout=300.0,
+            dynamic_stale_timeout=3.0,
+            dynamic_merge_distance=1.5,
+        )
+        empty_feat = np.array([], dtype=np.float32)
+        p0 = tracker.update([_make_det(label="person", pos=(0.0, 0.0, 0.8), features=empty_feat)])[0]
+        chair = tracker.update([_make_det(label="chair", pos=(3.0, 0.0, 0.5), features=empty_feat)])[0]
+        for step in range(1, 6):
+            matched = tracker.update(
+                [_make_det(label="person", pos=(0.9 * step, 0.0, 0.8), features=empty_feat)]
+            )[0]
+            self.assertEqual(matched.object_id, p0.object_id)
+        self.assertEqual(len(tracker.objects), 2)
+        self.assertGreater(float(tracker.objects[p0.object_id].position[0]), 4.0)
+
+        tracker._objects[p0.object_id].last_seen -= 4.0
+        tracker._objects[chair.object_id].last_seen -= 4.0
+        tracker.update([])
+        self.assertNotIn(p0.object_id, tracker.objects)
+        self.assertIn(chair.object_id, tracker.objects)
+
+    # Repeatedly missed phantom inside camera FOV is pruned instead of lingering 5 min.
+    def test_fov_miss_streak_prunes_phantom(self):
+        tracker = InstanceTracker(max_fov_miss_streak=3)
+        empty_feat = np.array([], dtype=np.float32)
+        obj = tracker.update([_make_det(label="bottle", pos=(2.0, 0.0, 0.5), features=empty_feat)])[0]
+        tracker.update([_make_det(label="bottle", pos=(2.0, 0.0, 0.5), features=empty_feat)])
+        tracker._objects[obj.object_id].last_seen -= 10.0
+        cam_pos = np.array([0.0, 0.0, 0.5])
+        cam_fwd = np.array([1.0, 0.0, 0.0])
+        for _ in range(3):
+            tracker.update([], camera_pos=cam_pos, camera_forward=cam_fwd)
+        self.assertNotIn(obj.object_id, tracker.objects)
 
 
 if __name__ == "__main__":

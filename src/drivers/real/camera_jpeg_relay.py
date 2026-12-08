@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import logging
 import threading
+import time
 from typing import Any
 
 from runtime.module import Module
@@ -46,6 +47,7 @@ class CameraJpegRelayModule(Module, layer=6):
         self._latest_image: Image | None = None
         self._raw_lock = threading.Lock()
         self._new_frame = threading.Event()
+        self._stop_event = threading.Event()
         self._latest_detections: list[Any] = []
         self._det_lock = threading.Lock()
         try:
@@ -70,6 +72,7 @@ class CameraJpegRelayModule(Module, layer=6):
 
     def start(self) -> None:
         super().start()
+        self._stop_event.clear()
         self._running = True
         self._encode_thread = threading.Thread(
             target=self._encode_loop,
@@ -81,6 +84,7 @@ class CameraJpegRelayModule(Module, layer=6):
 
     def stop(self) -> None:
         self._running = False
+        self._stop_event.set()
         self._new_frame.set()
         if self._encode_thread:
             self._encode_thread.join(timeout=3.0)
@@ -231,11 +235,19 @@ class CameraJpegRelayModule(Module, layer=6):
         except ImportError:
             logger.warning("CameraJpegRelayModule: cv2 unavailable; JPEG fallback disabled")
             cv2 = None
+        next_encode_mono = 0.0
         while self._running:
             triggered = self._new_frame.wait(timeout=self._stream_interval)
-            self._new_frame.clear()
             if not triggered or not self._running or cv2 is None:
+                self._new_frame.clear()
                 continue
+            wait_s = next_encode_mono - time.monotonic()
+            if wait_s > 0.0 and self._stop_event.wait(timeout=wait_s):
+                break
+            if not self._running:
+                break
+            self._new_frame.clear()
+            next_encode_mono = time.monotonic() + self._stream_interval
             gateway = self._gateway
             if gateway is None:
                 continue

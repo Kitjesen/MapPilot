@@ -14,7 +14,7 @@ pub const K_DRIVER_MOTION_PRINCIPAL: &str = "lingtu-driver@robot";
 pub const K_LEASE_REFRESH_PERIOD_MS: i64 = 100;
 pub const K_MINIMUM_POLL_HZ: f64 = 1000.0 / (K_LEASE_REFRESH_PERIOD_MS as f64);
 
-/* Matches lingtu::message::NavigationCommandKind in src/message/generated/enums.hpp. */
+/* Matches NavigationCommandKind in src/kernels/transport/zenoh_bus/src/generated/enums.rs. */
 pub const CMD_STAND: i32 = 11;
 pub const CMD_SIT: i32 = 12;
 pub const CMD_ENABLE_MOTORS: i32 = 13;
@@ -119,6 +119,7 @@ pub struct Capabilities {
     pub damp: bool,
     pub motor_power: bool,
     pub external_control: bool,
+    pub control_lease: bool,
 }
 
 impl Capabilities {
@@ -133,6 +134,18 @@ impl Capabilities {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HardwareTelemetry {
+    pub roll_deg: Option<f64>,
+    pub pitch_deg: Option<f64>,
+    pub battery_soc_pct: Option<f64>,
+    pub battery_voltage_v: Option<f64>,
+    pub battery_current_a: Option<f64>,
+    pub max_motor_temp_c: Option<f64>,
+    pub hw_estop_active: Option<bool>,
+    pub fault_recoverable: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyState {
     pub fresh: bool,
     pub observed_at_ns: i64,
@@ -143,6 +156,7 @@ pub struct BodyState {
     pub odometry_position_available: bool,
     pub height_m: f64,
     pub height_available: bool,
+    pub telemetry: HardwareTelemetry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -64,8 +64,8 @@ The public control path is request -> ProductControl -> execution:
 2. Environment YAML maps roles to implementations, process control, and transport.
 3. ProductControl resolves the selected declarations into one private immutable
    execution snapshot without starting processes.
-4. `lingtu.control` exposes `switch`, `status`, and `stop`; the selected runner
-   executes that snapshot.
+4. `lingtu.control` exposes `up`, `mode`, `status`, and `down`; the selected runner
+   executes the compiled `RunPlan` and `RuntimeModeController` owns online mode switches.
 
 ProductControl owns the mutation lock, staged state, readiness, rollback, and
 current-run record. `scripts/lingtu` is a thin adapter to
@@ -230,7 +230,7 @@ LocalPlanner's private failures, and local planning does not rewrite the saved m
 explicit alternative. The execution layer depends on the module interface.
 
 See [runtime conditions and parameters](runtime.md#route-trajectory-and-motion-conditions)
-and the [native navigation interfaces](../src/nav/cpp/README.md).
+and the [native compute kernels](../src/kernels/README.md).
 
 ## Motion authority
 

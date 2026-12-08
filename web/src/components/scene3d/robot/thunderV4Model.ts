@@ -49,6 +49,7 @@ const JOINT_INTERP_MAX_MS = 120
 const JOINT_INTERP_DEFAULT_MS = 67
 
 export type ThunderV4Model = THREE.Group & {
+  cancelLoading: () => void
   ingestJointState: (sample: RobotJointSample, nowMs: number) => boolean
   updateJointPose: (nowMs: number) => boolean
   jointStateStatus: (nowMs: number) => Go2JointSampleStatus
@@ -72,11 +73,16 @@ function loadMesh(
   parent: THREE.Object3D,
   filename: string,
   material: THREE.Material,
+  isCancelled: () => boolean,
   onLoaded?: () => void,
 ): void {
   loader.load(
     `/robot/meshes/${encodeURIComponent(filename)}`,
     geometry => {
+      if (isCancelled()) {
+        geometry.dispose()
+        return
+      }
       geometry.computeVertexNormals()
       const mesh = new THREE.Mesh(geometry, material)
       mesh.name = `thunder-v4:${filename}`
@@ -84,7 +90,9 @@ function loadMesh(
       onLoaded?.()
     },
     undefined,
-    error => console.warn(`Thunder V4 mesh unavailable: ${filename}`, error),
+    error => {
+      if (!isCancelled()) console.warn(`Thunder V4 mesh unavailable: ${filename}`, error)
+    },
   )
 }
 
@@ -114,15 +122,23 @@ export function createThunderV4Model(
   const wheelMaterial = new THREE.MeshStandardMaterial({ color: 0x202735, roughness: 0.9 })
   const sensorMaterial = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x082f49, roughness: 0.5 })
 
+  let cancelled = false
+  const isCancelled = () => cancelled
+  displayRoot.cancelLoading = () => {
+    cancelled = true
+  }
+
+  const fallbackBox = new THREE.BoxGeometry(0.86, 0.17, 0.27)
   const fallback = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(0.86, 0.17, 0.27)),
+    new THREE.EdgesGeometry(fallbackBox),
     new THREE.LineBasicMaterial({ color: 0xf472b6 }),
   )
+  fallbackBox.dispose()
   fallback.rotation.x = Math.PI / 2
   fallback.position.z = 0.08
   base.add(fallback)
   if (loader) {
-    loadMesh(loader, base, 'base_link.STL', bodyMaterial, () => {
+    loadMesh(loader, base, 'base_link.STL', bodyMaterial, isCancelled, () => {
       fallback.visible = false
     })
   }
@@ -142,26 +158,26 @@ export function createThunderV4Model(
     const prefix = leg.prefix.toUpperCase() as 'FR' | 'FL' | 'RR' | 'RL'
     const hip = joint(base, leg.hipPosition, leg.hipAxis, leg.hipAngle)
     registerJoint(`${prefix}_hip_joint`, hip, leg.hipAxis, leg.hipAngle)
-    if (loader) loadMesh(loader, hip, leg.hipFile, bodyMaterial)
+    if (loader) loadMesh(loader, hip, leg.hipFile, bodyMaterial, isCancelled)
 
     const thigh = joint(hip, leg.thighPosition, leg.thighAxis, leg.thighAngle)
     registerJoint(`${prefix}_thigh_joint`, thigh, leg.thighAxis, leg.thighAngle)
-    if (loader) loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial)
+    if (loader) loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial, isCancelled)
 
     const calf = joint(thigh, leg.calfPosition, leg.calfAxis, leg.calfAngle)
     registerJoint(`${prefix}_calf_joint`, calf, leg.calfAxis, leg.calfAngle)
-    if (loader) loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial)
+    if (loader) loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial, isCancelled)
 
     const foot = joint(calf, leg.footPosition, leg.footAxis, 0)
     registerJoint(`${prefix}_foot_joint`, foot, leg.footAxis, 0)
-    if (loader) loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial)
+    if (loader) loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial, isCancelled)
   }
 
   for (const sensor of SENSOR_LINKS) {
     const link = joint(base, sensor.position)
     const [w, x, y, z] = sensor.quaternion
     link.quaternion.set(x, y, z, w)
-    if (loader) loadMesh(loader, link, sensor.file, sensorMaterial)
+    if (loader) loadMesh(loader, link, sensor.file, sensorMaterial, isCancelled)
   }
 
   const heading = new THREE.ArrowHelper(

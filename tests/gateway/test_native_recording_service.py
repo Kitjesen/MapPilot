@@ -39,16 +39,17 @@ def _inspection_plan() -> RunPlan:
         process_env={},
     )._resolve("map")
     runtime = resolve_product_variant_spec(
-        "inspection",
-        load_runtime_graph().products["inspection"],
+        "nav",
+        load_runtime_graph().products["nav"],
+        product_variant="semantic",
     )
     # The lifecycle is borrowed from the map plan, so its variant identity must
     # be rewritten along with the product or RunPlan rejects the mismatch.
     lifecycle = base.lifecycle
-    lifecycle["product"] = "inspection"
+    lifecycle["product"] = "nav"
     lifecycle["product_variant"] = runtime.get("product_variant")
     return RunPlan.create(
-        product="inspection",
+        product="nav",
         product_variant=runtime.get("product_variant"),
         env=base.env,
         robot=base.robot,
@@ -186,7 +187,7 @@ class _NativeHarness:
                     if "--inspection-task-id" in argv
                     else "",
                 }
-                if expected["product"] == "inspection" and context == expected:
+                if expected["product"] == "nav" and context == expected:
                     return subprocess.CompletedProcess(
                         argv,
                         0,
@@ -305,7 +306,7 @@ def test_native_start_status_recovery_and_stop_use_root_control(
     assert argv[argv.index("--inspection-task-id") + 1] == "inspection-task-001"
     assert argv[argv.index("--camera") + 1] == "on"
     assert argv[argv.index("--min-free-gib") + 1] == "12"
-    assert argv[argv.index("--product") + 1] == "inspection"
+    assert argv[argv.index("--product") + 1] == "nav"
     assert argv[argv.index("--product-session-id") + 1] == PRODUCT_SESSION_ID
     assert "bash" not in argv
     assert "record_bag.sh" not in " ".join(argv)
@@ -804,7 +805,7 @@ def test_custom_recording_topics_reach_native_and_bind_current_product(tmp_path:
     selected = [argv[index + 1] for index, value in enumerate(argv) if value == "--dds-topic"]
     assert selected == ["/imu/raw", "/robot/joint_states"]
     assert argv[argv.index("--product-session-id") + 1] == PRODUCT_SESSION_ID
-    assert argv[argv.index("--product") + 1] == "inspection"
+    assert argv[argv.index("--product") + 1] == "nav"
     assert "--robot-id" not in argv
 
 

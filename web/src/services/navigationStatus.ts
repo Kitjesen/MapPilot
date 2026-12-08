@@ -125,22 +125,22 @@ function localizationRecoveryMessage(
   if (!reason.startsWith('localization_')) return ''
   if (stopConfirmation === 'CONFIRMED') {
     return locale === 'zh'
-      ? '定位恢复中，停止命令已确认'
-      : 'Localization recovery in progress; stop command confirmed'
+      ? '定位恢复中，停止已确认'
+      : 'Recovering; stop confirmed'
   }
   if (stopConfirmation === 'PENDING') {
     return locale === 'zh'
-      ? '定位恢复中，正在等待停止确认'
-      : 'Localization recovery in progress; awaiting stop confirmation'
+      ? '定位恢复中，等待停止'
+      : 'Recovering; stop pending'
   }
   if (stopConfirmation === 'FAILED') {
     return locale === 'zh'
       ? '定位恢复中，停止确认失败'
-      : 'Localization recovery in progress; stop confirmation failed'
+      : 'Recovering; stop failed'
   }
   return locale === 'zh'
-    ? '定位恢复中，运动指令已保持'
-    : 'Localization recovery in progress; motion commands are held'
+    ? '定位恢复中'
+    : 'Recovering localization'
 }
 
 export function navigationTaskLabel(
@@ -179,119 +179,119 @@ export function operatorReasonMessage(reason: string, locale: Locale, debug = is
   if (!value) return ''
 
   const messages: Array<[string, string, string]> = [
-    ['navigation_session_inactive', '机器人导航服务未启动', 'Robot navigation service is not active'],
-    ['preview_result_invalid', '预览未返回与所选位置对应的有效终点，请重试。', 'The preview did not return a valid endpoint for the selected target. Try again.'],
-    ['goal_outside_static_map', '目标超出当前地图范围，请在地图内重新选点。', 'The goal is outside the current map. Select a point inside it.'],
-    ['goal_snap_exhausted', '目标附近没有满足地面支撑与通行条件的位置，请重新选点。', 'No nearby goal meets ground support and passage requirements. Select another point.'],
-    ['start_occupied', '机器人当前位置与地图障碍相交，请检查定位和周围环境。', 'The robot position intersects a mapped obstacle. Check localization and the surroundings.'],
-    ['start_unsupported', '机器人当前位置缺少有效地面支撑，请检查定位和地图。', 'The robot position lacks valid ground support. Check localization and the map.'],
-    ['start_temporary_obstacle', '导航起点被当前障碍占用，请先检查周围环境。', 'The navigation start is occupied by a current obstacle. Check the surroundings.'],
-    ['start_outside_static_map', '机器人当前位置超出地图范围，请检查定位或加载的地图。', 'The robot position is outside the map. Check localization or the loaded map.'],
-    ['start_snap_exhausted', '无法确定可执行的导航起点，请检查定位与地面支撑。', 'No executable start was found. Check localization and ground support.'],
-    ['goal_not_reached', '规划终点未满足目标容差，请调整目标位置。', 'The planned endpoint does not meet the goal tolerance. Adjust the target.'],
-    ['search_iteration_limit', '路径搜索达到计算上限，尚未找到可用路线。', 'The search budget was exhausted before a usable route was found.'],
-    ['preview_timeout', '路线预览超时，请稍后重试。', 'The route preview timed out. Try again.'],
-    ['preview_cancelled', '路线预览已取消。', 'The route preview was cancelled.'],
-    ['planner_error', '规划服务发生错误，请查看详细原因。', 'The planner reported an error. See the details.'],
-    ['planner_busy', '规划器正在处理其他请求，请稍后重试。', 'The planner is busy. Try again shortly.'],
-    ['navigation_busy', '导航正在处理其他任务，请先查看当前任务。', 'Navigation is busy. Check the current task first.'],
-    ['odometry_not_ready', '机器人定位尚未就绪，请等待有效位置。', 'Robot localization is not ready. Wait for a valid pose.'],
-    ['map_odom_tf_not_ready', '地图与定位坐标尚未对齐，请等待定位就绪。', 'Map and localization frames are not aligned yet.'],
-    ['active_octomap_not_configured', '当前导航地图尚未加载，请先选择可用于导航的地图。', 'No navigation map is configured. Load a navigation-ready map.'],
-    ['planner_map_identity_missing', '无法核实规划使用的地图，请重新加载导航地图。', 'The planner map identity is missing. Reload the navigation map.'],
-    ['active_map_changed_during_planning', '规划期间地图已改变，请重新预览路线。', 'The map changed during planning. Preview the route again.'],
-    ['frame_epoch_changed', '规划期间坐标基准已改变，请重新预览路线。', 'The coordinate frame changed during planning. Preview the route again.'],
-    ['operator_pause', '任务已由操作者暂停。', 'The task was paused by the operator.'],
-    ['support_disconnected', '起点与目标之间的地面支撑尚未连通。', 'The observed ground support does not yet connect the start and goal.'],
-    ['start_body_occupied', '起点机身与地图障碍物相交。', 'The robot body intersects a mapped obstacle at the start.'],
-    ['goal_body_occupied', '目标位置的机身与地图障碍物相交。', 'The robot body intersects a mapped obstacle at the goal.'],
-    ['collision_stale', '等待实时雷达地图更新。', 'Waiting for the live LiDAR map to update.'],
-    ['local_collision_missing', '等待实时雷达地图。', 'Waiting for the live LiDAR map.'],
-    ['odom_missing', '等待有效位置数据。', 'Waiting for valid position data.'],
-    ['odom_stale', '等待位置数据更新。', 'Waiting for position data to update.'],
-    ['tf_missing', '等待地图与定位坐标对齐。', 'Waiting for the map and localization frames to align.'],
-    ['tf_stale', '等待坐标变换更新。', 'Waiting for the coordinate transform to update.'],
-    ['driver_control_missing', '等待驱动连接。', 'Waiting for the driver connection.'],
-    ['driver_control_stale', '等待驱动连接恢复。', 'Waiting for the driver connection to recover.'],
-    ['driver_control_not_ready', '等待驱动就绪。', 'Waiting for the driver to become ready.'],
-    ['driver_control_rejected', '驱动尚未允许接收运动指令。', 'The driver is not ready to accept motion commands.'],
-    ['takeover_active', '人工接管尚未退出，请恢复自主导航。', 'Manual takeover is still active; resume autonomous navigation.'],
+    ['navigation_session_inactive', '导航未启动', 'Navigation inactive'],
+    ['preview_result_invalid', '预览无效', 'Invalid preview'],
+    ['goal_outside_static_map', '目标超界', 'Goal out of map'],
+    ['goal_snap_exhausted', '重新选点', 'Pick another goal'],
+    ['start_occupied', '起点受阻', 'Start blocked'],
+    ['start_unsupported', '起点无支撑', 'No start support'],
+    ['start_temporary_obstacle', '起点受阻', 'Start blocked'],
+    ['start_outside_static_map', '起点超界', 'Start out of map'],
+    ['start_snap_exhausted', '起点无效', 'Invalid start'],
+    ['goal_not_reached', '终点超差', 'Goal out of tolerance'],
+    ['search_iteration_limit', '规划超限', 'Route search limit'],
+    ['preview_timeout', '预览超时', 'Preview timed out'],
+    ['preview_cancelled', '预览已取消', 'Preview cancelled'],
+    ['planner_error', '规划异常', 'Planner error'],
+    ['planner_busy', '规划忙碌', 'Planner busy'],
+    ['navigation_busy', '导航忙碌', 'Navigation busy'],
+    ['odometry_not_ready', '定位未就绪', 'Pose not ready'],
+    ['map_odom_tf_not_ready', '坐标未对齐', 'Frames unaligned'],
+    ['active_octomap_not_configured', '地图未就绪', 'Map not ready'],
+    ['planner_map_identity_missing', '地图未核实', 'Map unverified'],
+    ['active_map_changed_during_planning', '地图已变更', 'Map changed'],
+    ['frame_epoch_changed', '坐标已变更', 'Frame changed'],
+    ['operator_pause', '已暂停', 'Paused'],
+    ['support_disconnected', '地形不连通', 'Ground disconnected'],
+    ['start_body_occupied', '起点受阻', 'Start blocked'],
+    ['goal_body_occupied', '目标受阻', 'Goal blocked'],
+    ['collision_stale', '雷达图过期', 'LiDAR map stale'],
+    ['local_collision_missing', '无实时雷达图', 'No live LiDAR map'],
+    ['odom_missing', '无位姿数据', 'No pose data'],
+    ['odom_stale', '位姿已过期', 'Pose stale'],
+    ['tf_missing', '坐标未对齐', 'Frames unaligned'],
+    ['tf_stale', '坐标已过期', 'Transform stale'],
+    ['driver_control_missing', '驱动未连接', 'Driver offline'],
+    ['driver_control_stale', '驱动连接超时', 'Driver stale'],
+    ['driver_control_not_ready', '驱动未就绪', 'Driver not ready'],
+    ['driver_control_rejected', '驱动拒收指令', 'Driver rejected'],
+    ['takeover_active', '人工接管中', 'Manual takeover'],
     // Recorded status retains the earlier takeover reason.
-    ['operator_takeover_resume_required', '人工接管尚未退出，请恢复自主导航。', 'Manual takeover is still active; resume autonomous navigation.'],
-    ['loop_hold', '控制循环暂停运动，等待恢复。', 'Motion is held while the control loop recovers.'],
-    ['control_hold', '运动暂时保持，等待控制恢复。', 'Motion is held while control recovers.'],
-    ['brake_blocked', '制动空间受阻，已请求停车。', 'Braking space is blocked. A stop was requested.'],
-    ['cmd_blocked', '速度指令没有可用制动空间，已请求停车。', 'The command has no braking space. A stop was requested.'],
-    ['cmd_limited', '速度指令已按制动空间降低。', 'Command speed was reduced to fit braking space.'],
-    ['estop_latched', '急停仍处于锁定状态。', 'The emergency stop remains latched.'],
-    ['zero_barrier_pending', '等待前一个控制来源结束运动。', 'Waiting for the previous control source to finish motion.'],
-    ['authority_busy', '另一个操作端正在控制机器人。', 'Another operator is controlling the robot.'],
-    ['authority_lease_expired', '遥控连接已过期，请重新接管。', 'The manual control connection expired; take control again.'],
-    ['sample_stamp_stale', '遥控输入已过期，等待新输入。', 'The manual input expired; waiting for fresh input.'],
-    ['no_active_authority', '尚未取得人工控制权。', 'Manual control has not been claimed.'],
-    ['stair_approach', '正在接近楼梯入口。', 'Approaching the stair entrance.'],
-    ['stair_aligning', '正在对齐楼梯入口朝向。', 'Aligning with the stair entrance.'],
-    ['stair_switching', '正在切换楼梯模式。', 'Switching to the stair motion profile.'],
-    ['stair_ascending', '正在上楼。', 'Ascending the stairs.'],
-    ['stair_descending', '正在下楼。', 'Descending the stairs.'],
-    ['stair_settling', '等待机器人停稳后恢复行走模式。', 'Waiting for the robot to settle before restoring the walking profile.'],
-    ['stair_restoring', '正在恢复进入楼梯前的行走模式。', 'Restoring the motion profile used before the stairs.'],
-    ['stair_profile_wait', '等待楼梯模式切换确认。', 'Waiting for confirmation of the stair motion profile.'],
-    ['stair_profile_unsupported', '当前机器人不支持所需楼梯模式。', 'The robot does not support the required stair motion profile.'],
-    ['stair_landing_space', '楼梯入口平台空间不足，无法容纳整机。', 'The stair entrance landing has insufficient space for the whole robot.'],
-    ['stair_entry_required', '需要先到楼梯入口平台。', 'The robot must first reach the stair entrance landing.'],
-    ['stair_hold_on_flight', '仍处于楼梯段，保留当前楼梯模式。', 'The robot is still on the stair flight; the current stair motion profile is retained.'],
-    ['stair_route_wait', '等待满足楼梯约束的安全路线。', 'Waiting for a safe route that meets the stair constraints.'],
-    ['stair_exit_target', '等待出口平台满足整机退出条件。', 'Waiting for the exit landing to allow the whole robot to leave the stairs.'],
-    ['profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
-    ['driver_control_profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
-    ['input_gate_driver_control_profile_transition', '正在切换行走模式，运动指令暂时保持。', 'The motion profile is changing; motion commands are temporarily held.'],
-    ['planning_waiting', '等待通路，自动重试规划', 'Waiting for a clear route; planning will retry automatically'],
-    ['replan_waiting', '等待通路，自动继续', 'Waiting for a clear route; navigation will continue automatically'],
-    ['replan_budget_consumed', '自动重试机会已用完。', 'Automatic retry attempts have been exhausted.'],
-    ['replan_failed_budget_consumed', '重规划失败，自动重试机会已用完。', 'Replanning failed; automatic retry attempts have been exhausted.'],
-    ['local_no_path', '暂未生成局部路线。', 'No local route is available yet.'],
-    ['local_blocked', '局部路线受阻。', 'The local route is blocked.'],
-    ['local_near_field_stop', '检测到近场障碍，已请求停车。', 'A near-field obstacle was detected; a stop was requested.'],
-    ['execution_stalled', '运动进展不足，请查看当前任务状态。', 'Motion progress is insufficient. Check the current task state.'],
-    ['empty_path', '暂未生成可执行路线。', 'No executable route is available yet.'],
-    ['localization_not_tracking', '定位尚未进入跟踪状态，运动指令已保持。', 'Localization is not tracking; motion commands are held.'],
-    ['collision_at_trajectory_start', '轨迹起点存在碰撞，运动指令未获放行。', 'A collision exists at the trajectory start; motion was not authorized.'],
-    ['visual_servo_target_lost', '目标人员已丢失，已请求取消跟随导航。', 'The target person was lost; cancellation of follow navigation was requested.'],
-    ['visual_servo_perception_stale', '相机感知已过期，已请求取消视觉导航。', 'Camera perception is stale; cancellation of visual navigation was requested.'],
-    ['follow_blocked_in_teleop_mode', '纯遥控模式不支持跟人', 'Follow is unavailable in pure teleop mode'],
-    ['follow_blocked_in_map_mode', '建图模式不支持跟人', 'Follow is unavailable while mapping'],
-    ['follow_blocked_in_explore_mode', '探索模式不支持跟人', 'Follow is unavailable while exploring'],
-    ['waiting_for_odometry', '等待定位数据', 'Waiting for odometry'],
-    ['odometry_unavailable', '暂无定位数据', 'Odometry unavailable'],
-    ['odometry_stale', '定位数据过期', 'Odometry stale'],
-    ['goal_reached', '已到达目标', 'Goal reached'],
-    ['reached', '已到达目标', 'Goal reached'],
-    ['native_control_mode_mismatch', '控制模式同步中', 'Syncing control mode'],
-    ['native_endpoint_status_missing_or_stale', '导航状态同步中', 'Navigation status unavailable'],
-    ['native_input_gate_not_ready', '等待定位与感知就绪', 'Waiting for navigation inputs'],
-    ['native_planner_map_missing', '尚未加载导航地图', 'Navigation map not loaded'],
-    ['native_resume_required', '请先恢复自主导航', 'Resume autonomous navigation'],
+    ['operator_takeover_resume_required', '人工接管中', 'Manual takeover'],
+    ['loop_hold', '控制暂挂', 'Control held'],
+    ['control_hold', '运动暂挂', 'Motion held'],
+    ['brake_blocked', '制动受阻', 'Brake blocked'],
+    ['cmd_blocked', '无制动空间', 'No brake space'],
+    ['cmd_limited', '已限速', 'Speed limited'],
+    ['estop_latched', '急停锁定', 'E-stop latched'],
+    ['zero_barrier_pending', '等待控制切换', 'Awaiting handoff'],
+    ['authority_busy', '控制被占用', 'Control busy'],
+    ['authority_lease_expired', '遥控已过期', 'Teleop expired'],
+    ['sample_stamp_stale', '遥控超时', 'Teleop stale'],
+    ['no_active_authority', '无控制权', 'No control'],
+    ['stair_approach', '接近楼梯入口', 'Approaching stairs'],
+    ['stair_aligning', '对齐楼梯朝向', 'Aligning to stairs'],
+    ['stair_switching', '切换楼梯模式', 'Switching stair mode'],
+    ['stair_ascending', '正在上楼', 'Ascending stairs'],
+    ['stair_descending', '正在下楼', 'Descending stairs'],
+    ['stair_settling', '等待恢复行走', 'Settling before walk'],
+    ['stair_restoring', '恢复行走模式', 'Restoring walk mode'],
+    ['stair_profile_wait', '等待楼梯模式', 'Awaiting stair mode'],
+    ['stair_profile_unsupported', '不支持楼梯模式', 'Stair mode unsupported'],
+    ['stair_landing_space', '入口空间不足', 'Landing too small'],
+    ['stair_entry_required', '需先到楼梯口', 'Reach stair entry'],
+    ['stair_hold_on_flight', '保持楼梯模式', 'Holding stair mode'],
+    ['stair_route_wait', '等待楼梯路线', 'Waiting stair route'],
+    ['stair_exit_target', '等待出口空间', 'Waiting exit space'],
+    ['profile_transition', '切换行走模式', 'Switching walk mode'],
+    ['driver_control_profile_transition', '切换行走模式', 'Switching walk mode'],
+    ['input_gate_driver_control_profile_transition', '切换行走模式', 'Switching walk mode'],
+    ['planning_waiting', '等待通路', 'Waiting for route'],
+    ['replan_waiting', '等待绕行', 'Waiting to resume'],
+    ['replan_budget_consumed', '重试次数已满', 'Retries exhausted'],
+    ['replan_failed_budget_consumed', '重规划失败', 'Replan failed'],
+    ['local_no_path', '无局部路线', 'No local path'],
+    ['local_blocked', '局部受阻', 'Local path blocked'],
+    ['local_near_field_stop', '近场遇障', 'Obstacle ahead'],
+    ['execution_stalled', '行进停滞', 'Motion stalled'],
+    ['empty_path', '无可用路线', 'No route found'],
+    ['localization_not_tracking', '定位未跟踪', 'Not tracking'],
+    ['collision_at_trajectory_start', '起点碰撞', 'Start collision'],
+    ['visual_servo_target_lost', '跟人目标丢失', 'Target lost'],
+    ['visual_servo_perception_stale', '视觉数据过期', 'Vision stale'],
+    ['follow_blocked_in_teleop_mode', '纯遥控不支持跟人', 'No follow in teleop'],
+    ['follow_blocked_in_map_mode', '建图不支持跟人', 'No follow in mapping'],
+    ['follow_blocked_in_explore_mode', '探索不支持跟人', 'No follow in explore'],
+    ['waiting_for_odometry', '等待定位', 'Waiting for pose'],
+    ['odometry_unavailable', '无定位数据', 'No pose data'],
+    ['odometry_stale', '定位过期', 'Pose stale'],
+    ['goal_reached', '已到达', 'Goal reached'],
+    ['reached', '已到达', 'Goal reached'],
+    ['native_control_mode_mismatch', '模式同步中', 'Syncing mode'],
+    ['native_endpoint_status_missing_or_stale', '状态同步中', 'Status unavailable'],
+    ['native_input_gate_not_ready', '等待定位就绪', 'Waiting for inputs'],
+    ['native_planner_map_missing', '未加载地图', 'Map not loaded'],
+    ['native_resume_required', '需恢复导航', 'Resume navigation'],
     ['native_estop_latched', '急停生效中', 'E-stop active'],
-    ['native_navigation_not_ready', '导航尚未就绪', 'Navigation not ready'],
-    ['native_navigation_ready_unavailable', '导航状态同步中', 'Navigation readiness unavailable'],
-    ['turn_blocked', '原地转向受阻', 'In-place turn blocked'],
-    ['local_planning_blocked', '前方受阻，正在绕行', 'Path blocked, replanning'],
-    ['local_stuck', '局部受阻，尝试脱困', 'Stuck locally, recovering'],
-    ['inside_geofence', '处于禁行区内', 'Inside restricted area'],
-    ['geofence', '处于禁行区内', 'Inside restricted area'],
-    ['localization_unhealthy', '定位异常', 'Localization unhealthy'],
-    ['localization_recovery_active', '定位恢复中', 'Localization recovering'],
+    ['native_navigation_not_ready', '导航未就绪', 'Navigation not ready'],
+    ['native_navigation_ready_unavailable', '状态同步中', 'Status unavailable'],
+    ['turn_blocked', '原地转向受阻', 'Turn blocked'],
+    ['local_planning_blocked', '前方受阻', 'Path blocked'],
+    ['local_stuck', '尝试脱困', 'Recovering'],
+    ['inside_geofence', '处于禁行区', 'In restricted area'],
+    ['geofence', '处于禁行区', 'In restricted area'],
+    ['localization_unhealthy', '定位异常', 'Localization fault'],
+    ['localization_recovery_active', '定位恢复中', 'Recovering'],
     ['stop_confirmed', '已确认停稳', 'Stop confirmed'],
-    ['no_control_authority', '当前无控制权', 'No control authority'],
-    ['control_state_unknown', '控制状态同步中', 'Control state unknown'],
+    ['no_control_authority', '无控制权', 'No control'],
+    ['control_state_unknown', '状态同步中', 'State unknown'],
   ]
   const nativeReason = value.startsWith('input_gate_') ? value.slice('input_gate_'.length) : value
   if (nativeReason.startsWith('stop_confirmation_timeout_')) {
-    return locale === 'zh' ? '停车确认超时，运动指令已保持，请检查机器人状态。' : 'Stop confirmation timed out; motion commands are held. Check the robot state.'
+    return locale === 'zh' ? '停车确认超时' : 'Stop confirmation timed out'
   }
   if (nativeReason.includes('stop_timeout:') || nativeReason.includes('rpc_timeout:')) {
-    return locale === 'zh' ? '机器人运动接口响应超时，运动指令已保持。' : 'The robot motion API timed out; motion commands are held.'
+    return locale === 'zh' ? '运动响应超时' : 'Motion API timed out'
   }
   const match = messages.find(([code]) => nativeReason === code || nativeReason.startsWith(`${code}:`))
   if (match) return locale === 'zh' ? match[1] : match[2]
@@ -323,8 +323,8 @@ export function presentNavigationStatus(
       reason: goalAdmissionReason,
       message: goalAdmissionReason.startsWith('localization_')
         ? locale === 'zh'
-          ? '定位恢复中，新目标会排队等待输入恢复'
-          : 'Localization recovery in progress; new goals stay queued until inputs recover'
+          ? '定位恢复中，目标排队'
+          : 'Recovering; goal queued'
         : '',
     },
     control: {

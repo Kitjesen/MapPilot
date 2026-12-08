@@ -1,4 +1,4 @@
-"""Explicit legacy topic aliases used only by compatibility adapters."""
+"""Explicit native endpoint topic aliases normalized into the LingTu runtime contract."""
 
 from dataclasses import dataclass
 
@@ -7,7 +7,7 @@ from message.topics import TOPICS
 
 @dataclass(frozen=True)
 class AdapterTopicAlias:
-    """Legacy/native endpoint topic mapped into the LingTu runtime contract."""
+    """Native endpoint topic mapped into the LingTu runtime contract."""
 
     source: str
     target: str
@@ -27,7 +27,7 @@ ADAPTER_TOPIC_ALIASES = {
         AdapterTopicAlias(
             source="/livox/imu",
             target=TOPICS.imu,
-            msg_format="sensor_msgs/msg/Imu",
+            msg_format="imu",
             note="Livox IMU output normalized for LingTu SLAM input.",
         ),
     ),
@@ -53,7 +53,7 @@ ADAPTER_TOPIC_ALIASES = {
         AdapterTopicAlias(
             source="/imu/data",
             target=TOPICS.imu,
-            msg_format="sensor_msgs/msg/Imu",
+            msg_format="imu",
             note="Canonical IMU input for LTLIO launch/service paths.",
         ),
         AdapterTopicAlias(
@@ -63,80 +63,14 @@ ADAPTER_TOPIC_ALIASES = {
             note="Canonical LiDAR input for LTLIO launch/service paths.",
         ),
     ),
-    "tare": (
-        AdapterTopicAlias(
-            source="/registered_scan",
-            target=TOPICS.map_cloud,
-            msg_format="map_cloud",
-            note="TARE/CMU registered scan is a world/map cloud, not body scan.",
-        ),
-        AdapterTopicAlias(
-            source="/state_estimation",
-            target=TOPICS.odometry,
-            msg_format="odometry",
-        ),
-        AdapterTopicAlias(
-            source="/state_estimation_at_scan",
-            target=TOPICS.odometry,
-            msg_format="odometry",
-        ),
-        AdapterTopicAlias(
-            source="/way_point",
-            target=TOPICS.exploration_way_point,
-            msg_format="geometry_msgs/msg/PointStamped",
-        ),
-    ),
-    "terrain_analysis": (
-        AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
-        AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
-        AdapterTopicAlias(source="/map_clearing", target=TOPICS.map_clearing, msg_format="std_msgs/msg/Bool"),
-    ),
-    "terrain_analysis_ext": (
-        AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
-        AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
-        AdapterTopicAlias(source="/cloud_clearing", target=TOPICS.cloud_clearing, msg_format="std_msgs/msg/Bool"),
-    ),
-    "local_planner": (
-        AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
-        AdapterTopicAlias(source="/cloud_map", target=TOPICS.map_cloud, msg_format="map_cloud"),
-        AdapterTopicAlias(
-            source="/way_point",
-            target=TOPICS.nav_way_point,
-            msg_format="geometry_msgs/msg/PointStamped",
-        ),
-        AdapterTopicAlias(source="/path", target=TOPICS.local_path, msg_format="nav_msgs/msg/Path"),
-        AdapterTopicAlias(
-            source="/navigation_boundary",
-            target=TOPICS.navigation_boundary,
-            msg_format="geometry_msgs/msg/PolygonStamped",
-        ),
-        AdapterTopicAlias(
-            source="/added_obstacles",
-            target=TOPICS.added_obstacles,
-            msg_format="sensor_msgs/msg/PointCloud2",
-        ),
-        AdapterTopicAlias(source="/check_obstacle", target=TOPICS.check_obstacle, msg_format="std_msgs/msg/Bool"),
-    ),
-    "path_follower": (
-        AdapterTopicAlias(source="/Odometry", target=TOPICS.odometry, msg_format="odometry"),
-        AdapterTopicAlias(source="/path", target=TOPICS.local_path, msg_format="nav_msgs/msg/Path"),
-        AdapterTopicAlias(source="/cmd_vel", target=TOPICS.cmd_vel, msg_format="cmd_vel"),
-        AdapterTopicAlias(source="/planner_status", target=TOPICS.planner_status, msg_format="std_msgs/msg/String"),
-    ),
 }
 
 
 def adapter_aliases(surface: str) -> tuple[AdapterTopicAlias, ...]:
-    """Return adapter-only legacy/native aliases for one endpoint surface."""
+    """Return adapter-only native aliases for one endpoint surface."""
 
     try:
         return ADAPTER_TOPIC_ALIASES[surface]
     except KeyError as exc:
         available = ", ".join(sorted(ADAPTER_TOPIC_ALIASES))
         raise ValueError(f"unknown adapter alias surface {surface!r}; available: {available}") from exc
-
-
-def adapter_remappings(surface: str) -> dict[str, str]:
-    """Return source->target remappings for a native launch/service surface."""
-
-    return {alias.source: alias.target for alias in adapter_aliases(surface)}

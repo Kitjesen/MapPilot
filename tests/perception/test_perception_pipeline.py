@@ -246,6 +246,39 @@ def test_valid_zero_observation_is_negative_not_a_processing_failure() -> None:
     assert outcome.scene_graph.objects == []
 
 
+# Zero-detection frames keep active tracker objects in the emitted SceneGraph
+# without fabricating 2D detections or wiping semantic memory on single-frame misses.
+def test_zero_det_preserves_tracks() -> None:
+    source = _ObservationSource([_detection()])
+    pipeline = PerceptionPipeline(_settings(), source)
+    pipeline.setup()
+    try:
+        first = pipeline.process(replace(_frame(), timestamp=10.0, map_id="m1", content_epoch=2))
+        assert first.status == "positive"
+        assert first.scene_graph is not None and len(first.scene_graph.objects) == 1
+        tracked_id = first.scene_graph.objects[0].id
+        assert first.scene_graph.objects[0].bbox_2d
+
+        source.detections = []
+        second = pipeline.process(replace(_frame(), timestamp=10.5, map_id="m1", content_epoch=2))
+        assert second.status == "negative"
+        assert second.detections == ()
+        assert second.scene_graph is not None
+        assert [obj.id for obj in second.scene_graph.objects] == [tracked_id]
+        assert second.scene_graph.objects[0].bbox_2d == []
+        assert second.scene_graph.objects[0].ts == 10.0
+        assert second.scene_graph.map_id == "m1"
+        assert second.scene_graph.content_epoch == 2
+
+        pipeline.reset_spatial_context()
+        third = pipeline.process(replace(_frame(), timestamp=11.0, map_id="m2", content_epoch=3))
+        assert third.status == "negative"
+        assert third.scene_graph is not None
+        assert third.scene_graph.objects == []
+    finally:
+        pipeline.close()
+
+
 def test_failed_projection_drops_frame_without_fabricating_empty_observation() -> None:
     source = _ObservationSource(ObservationBatch((), observed_count=1))
     pipeline = PerceptionPipeline(_settings(), source)

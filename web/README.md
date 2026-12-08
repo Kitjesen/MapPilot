@@ -176,7 +176,7 @@ a map there, then select and preview destinations in Scene.
 ### Point-cloud viewing height
 
 The saved-map library is the canonical product preview: `/?tab=map&map=MAP_ID`.
-The old `/map/viewer` entry redirects there. It reads the native PCD via Gateway,
+It reads the native PCD via Gateway,
 including `map_id`, positive `content_epoch`, and `frame_id` in response headers;
 there is no manual `view.json` in this product path. A selection change aborts
 the previous request. Map content-version changes, Product-session changes,

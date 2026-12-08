@@ -87,7 +87,7 @@ import type {
 } from '../types'
 import { currentNavigationTaskStore } from './currentNavigationTask.ts'
 
-const WEB_CLIENT_ID = 'web-dashboard'
+export const WEB_CLIENT_ID = 'web-dashboard'
 
 export function fetchMapStairs(map: string): Promise<StairListResponse> {
   return fetchJson(`/api/v1/maps/${encodeURIComponent(map)}/stairs`)
@@ -266,23 +266,22 @@ export function formatCommandAck(response: CommandResponse, label = '命令'): s
 export function formatCommandError(error: unknown, label = '命令失败'): string {
   if (isGatewayApiError(error)) {
     if (!error.body && [502, 503, 504].includes(error.statusCode)) {
-      return `${label}: 未收到机器人服务的确认（HTTP ${error.statusCode}），请核对执行结果。`
+      return `${label}：未确认（HTTP ${error.statusCode}）`
     }
     const message = error.body?.message || error.body?.error || error.message || `HTTP ${error.statusCode}`
     const blockers = detailStrings(error.detail, 'blockers')
     const advisories = detailStrings(error.detail, 'advisories')
-    const reasonParts = [...blockers, ...advisories].slice(0, 3)
-    const reason = reasonParts.length ? `；原因：${reasonParts.join('，')}` : ''
-    const rejected = error.command?.accepted === false ? '（未接受）' : ''
-    return `${label}${rejected}: ${message}${reason}${commandSuffix(error.command)}`
+    const reasonParts = [...blockers, ...advisories].slice(0, 2)
+    const reason = reasonParts.length ? `（${reasonParts.join('、')}）` : ''
+    return message === label ? `${label}${reason}` : `${label}：${message}${reason}`
   }
   if (error instanceof TypeError && /failed to fetch|networkerror|network request failed|load failed/i.test(error.message)) {
-    return `${label}: 网络请求未完成，请核对执行结果。`
+    return `${label}：网络中断`
   }
   if (error instanceof Error) {
-    return `${label}: ${error.message}`
+    return `${label}：${error.message}`
   }
-  return `${label}: ${String(error)}`
+  return `${label}：${String(error)}`
 }
 
 async function readJsonResponse<T>(res: Response): Promise<T> {
@@ -1700,8 +1699,8 @@ export async function fetchSavedMapPoints(name: string): Promise<Float32Array> {
   return (await fetchSavedMapPointCloud(name)).points
 }
 
-const RELOCALIZE_TIMEOUT_MS = 30_000
-const GLOBAL_RELOCALIZE_TIMEOUT_MS = 50_000
+const RELOCALIZE_TIMEOUT_MS = 45_000
+const GLOBAL_RELOCALIZE_TIMEOUT_MS = 95_000
 
 export async function relocalize(
   mapName: string,

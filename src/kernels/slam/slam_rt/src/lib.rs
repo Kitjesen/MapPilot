@@ -24,7 +24,6 @@ pub mod online_loop;
 pub mod profile;
 pub mod relocalization_gate;
 pub mod semantic_map_client;
-pub mod slam_session;
 pub mod slamctl_cli;
 pub mod slamd_runtime;
 pub mod types;

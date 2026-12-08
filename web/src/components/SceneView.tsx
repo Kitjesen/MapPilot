@@ -25,6 +25,7 @@ import {
   estimateSceneTime,
   freshScenePose,
   freshSource,
+  hasRequestedTeleopMotion,
   projectScenePath,
   projectScenePose,
   scanCanStandAlone,
@@ -55,7 +56,7 @@ import { useMapSaves } from '../hooks/useMapSaves.ts'
 import { useGoalPreview } from '../hooks/useGoalPreview.ts'
 import { supportsWebTeleop } from '../services/teleopControl.ts'
 import { deriveModeCapabilities } from '../services/modeCapabilities.ts'
-import { mapLocalizationLabel, mapLocalizationState } from '../services/mapLabel.ts'
+import { formatRelocalizationShortLabel, mapLocalizationLabel, mapLocalizationState, readRelocalizationProgress } from '../services/mapLabel.ts'
 import { LOCAL_PLANNER_DIAGNOSTICS_POLL_MS, localPlannerSampleWarning } from '../services/localPlannerDiagnostics'
 import { resolveElevationLayer, type ElevationLayerState } from './scene3d/layers/elevationLayer.ts'
 import { resolveNativeTraversabilityLayer, type NativeTraversabilityLayerState } from './scene3d/layers/traversabilityLayer.ts'
@@ -170,6 +171,7 @@ interface SceneViewProps {
   initialRoute?: InspectionRoute | null
   onRouteSaved?: (route: InspectionRoute) => void
   onStartMapping: () => void
+  onNavigateMap?: (name: string) => void
   productSwitchAllowed: boolean
   productSwitchReason: string
   onMapEditorExitGuardChange?: (guard: ((proceed: () => void) => void) | null) => void
@@ -188,7 +190,7 @@ function SceneViewComponent(props: SceneViewProps) {
     workspace = 'navigation', instructionStatus,
     onTaskPanelMount, onMissionPanelMount, sseState, showToast, locale, motionStartAllowed,
     motionStartBlockedReason, instructionActive, onElevationSubscriptionChange,
-    onOpenSavedMap, initialRoute, onRouteSaved, onStartMapping, productSwitchAllowed,
+    onOpenSavedMap, initialRoute, onRouteSaved, onStartMapping, onNavigateMap, productSwitchAllowed,
     productSwitchReason, agentGoalPreview = null, agentRecipePoints, focusRequest = null, notificationBell = null,
     canFollow = false, followActive = false, followBusy = false, onToggleFollow,
   } = props
@@ -244,7 +246,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [mappingProbe, setMappingProbe] = useState<{ x: number; y: number; epoch: string | null } | null>(null)
   const [layers, setLayers] = useState<SceneLayers>({
     grid: true, cloud: true, structuralMesh: false, splatScene: false, trail: false, path: true, goal: true, robot: true,
-    elevation: false, nativeTraversability: false, localPlanner: false,
+    elevation: false, nativeTraversability: false, localPlanner: false, semanticObjects: false,
   })
   const [sceneAssets, setSceneAssets] = useState<MapSceneAssets | null>(null)
   const sceneAssetsInitMapRef = useRef<string | null>(null)
@@ -436,7 +438,10 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const localization = sseState.stateSnapshot?.localization
   const poseEpoch = scenePoseEpoch(sseState.session?.product_session_id, sseState.slamDiag?.data ?? localization)
-  const odom = sseState.odometry
+  const streamOdom = sseState.motionTelemetry?.getSnapshot().odometry ?? null
+  const odom = streamOdom && (!sseState.odometry || (streamOdom.ts ?? 0) >= (sseState.odometry.ts ?? 0))
+    ? streamOdom
+    : sseState.odometry
   const telemetryFresh = sseState.connected && freshScenePose(odom?.ts, rasterNowS, sseState.session?.env, localization)
   const mapOdom = telemetryFresh ? projectScenePose(odom) : null
   const poseAvailable = mapOdom !== null
@@ -490,10 +495,11 @@ function SceneViewComponent(props: SceneViewProps) {
   const localPathPts = nativeLocalPathActive ? nativeLocalPath : sseLocalPath
   const mapSceneGraph = sseState.sceneGraph?.frame_id === 'map' ? sseState.sceneGraph : null
 
-  const teleop = nativeStatus?.teleop as Record<string, unknown> | undefined
-  const request = teleop?.request as Record<string, unknown> | undefined
-  const requestedMotion = Boolean(request && [request.vx, request.vy, request.wz].some(v => typeof v === 'number' && Math.abs(v) > 0.001))
-  const poseLabel = mapLocalizationLabel(mapLocalizationState(sseState, localNowS), locale)
+  const locState = mapLocalizationState(sseState, localNowS)
+  const relocProgress = readRelocalizationProgress(sseState, localNowS)
+  const poseLabel = locState === 'relocalizing' || Boolean(relocProgress?.active)
+    ? formatRelocalizationShortLabel(relocProgress, locale)
+    : mapLocalizationLabel(locState, locale)
 
   const navigationStatus = liveNavigationStatus(sseState, localNowS)
   const navigationView = presentNavigationStatus(navigationStatus, locale)
@@ -505,6 +511,18 @@ function SceneViewComponent(props: SceneViewProps) {
   const session = sseState.session
   const saveBlockedReason = mapSaveBlockedReason(session)
   const currentProduct = sseState.mode?.mode ?? session?.runtime_mode ?? session?.product
+  const avoidModeActive = currentProduct === 'teleop_avoid'
+    || (currentProduct === 'map' && (sseState.mode?.teleop_avoid ?? session?.teleop_avoid) !== false)
+  const latestLocalPath = sseState.motionTelemetry?.getSnapshot().localPath ?? sseState.localPath
+  const requestedMotion = hasRequestedTeleopMotion({
+    connected: sseState.connected,
+    nativeFresh,
+    nativeStatus,
+    cmdVel: localPlannerSnapshot?.cmd_vel,
+    avoidModeActive,
+    localPath: latestLocalPath,
+    nowS: rasterNowS,
+  })
   const capacityNotice = mappingCapacityNotice(currentProduct, slamDiag)
   const mappingNotice = (sseState.connected ? mappingFailureNotice(currentProduct, slamDiag) : null) ?? capacityNotice
   const activeMap = currentProduct === 'map'
@@ -605,6 +623,7 @@ function SceneViewComponent(props: SceneViewProps) {
     connectionResetKey: `${activeMapName ?? ''}:${showSavedMapInScene}:${session?.product_session_id ?? ''}:${sseState.connected}`,
     locale, showToast, onSelectFollowOff: disableFollowRobot,
   })
+  const { clearPendingGoal, setGoalHeadingEditing } = goal
 
   // Auto-open teleop on manual-control modes (teleop/teleop_avoid/map) and collapse on autonomy modes.
   const lastSyncedModeRef = useRef<string | null>(null)
@@ -623,14 +642,14 @@ function SceneViewComponent(props: SceneViewProps) {
       setNavigationSelectionMode('single')
     }
     if (!modeCaps.canPickSingleGoal && !modeCaps.canDirectExplore) {
-      goal.clearPendingGoal()
+      clearPendingGoal()
     }
     if (!modeCaps.canRelocalize && quickRelocPick) {
       setQuickRelocPick(false)
     }
   }, [
+    clearPendingGoal,
     currentProduct,
-    goal.clearPendingGoal,
     modeCaps.canDirectExplore,
     modeCaps.canPickSingleGoal,
     modeCaps.canRelocalize,
@@ -1059,11 +1078,11 @@ function SceneViewComponent(props: SceneViewProps) {
   const handleToggleRouteMode = useCallback(() => {
     setNavigationSelectionMode(current => {
       if (current === 'route') return 'single'
-      goal.clearPendingGoal()
+      clearPendingGoal()
       setQuickRelocPick(false)
       return 'route'
     })
-  }, [goal.clearPendingGoal])
+  }, [clearPendingGoal])
 
   const handleLoadSavedRoute = useCallback((route: InspectionRoute) => {
     const loaded = routeDraftFromSaved(route)
@@ -1263,7 +1282,7 @@ function SceneViewComponent(props: SceneViewProps) {
     cloud: layers.cloud && !showSavedMapInScene && !showMappingObservation,
   }), [layers, showSavedMapInScene, showMappingObservation])
 
-  const handleGoalHeadingComplete = useCallback(() => goal.setGoalHeadingEditing(false), [goal.setGoalHeadingEditing])
+  const handleGoalHeadingComplete = useCallback(() => setGoalHeadingEditing(false), [setGoalHeadingEditing])
   const handleFocusPendingGoal = useCallback(() => {
     if (!goal.pendingGoal) return
     setFollowRobot(false)
@@ -1417,6 +1436,9 @@ function SceneViewComponent(props: SceneViewProps) {
               onLoadMaps={loadMaps}
               onContinueSave={(name, existing) => void confirmSaveMap(name, existing)}
               onDismissSaveStatus={() => setSaveStatus(null)}
+              onNavigateMap={onNavigateMap}
+              productSwitchAllowed={productSwitchAllowed}
+              productSwitchReason={productSwitchReason}
               onOpenSavedMap={onOpenSavedMap}
               onRenameMap={setRenameTarget}
               onDeleteMap={setDeleteTarget}
@@ -1576,6 +1598,8 @@ function SceneViewComponent(props: SceneViewProps) {
               robotModel={robotModel}
               jointTelemetry={sseState.jointTelemetry}
               motionTelemetry={sseState.motionTelemetry}
+              snapshotStampS={sseState.stateSnapshot?.ts ?? null}
+              snapshotReceivedAtMs={sseState.stateSnapshotReceivedAt ?? null}
               nativeLocalPathActive={nativeLocalPathActive}
               showLocalPath={hasGoal || requestedMotion}
               poseStampS={odom?.ts ?? null}
@@ -1881,7 +1905,7 @@ function SceneViewComponent(props: SceneViewProps) {
         icon={<Save size={18} />}
         validate={v => {
           if (!/^[a-zA-Z0-9_-]+$/.test(v)) return '仅支持字母、数字、下划线和横线'
-          if (v.length > 32) return '名称过长 (最多 32 字符)'
+          if (v.length > 32) return '最多 32 字符'
           return null
         }}
         onConfirm={name => void confirmSaveMap(name)}

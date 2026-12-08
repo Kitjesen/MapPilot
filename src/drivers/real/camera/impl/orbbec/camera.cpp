@@ -65,7 +65,50 @@ void apply_power_tuning(const std::shared_ptr<ob::Device> &device) {
   }
 }
 
-std::shared_ptr<ob::Config> make_streams(const CameraConfig &options, bool use_mjpg) {
+bool supports_hw_d2c(
+    ob::Pipeline &pipeline,
+    const CameraConfig &options,
+    bool use_mjpg) {
+  try {
+    const auto color_profiles = pipeline.getStreamProfileList(OB_SENSOR_COLOR);
+    if (!color_profiles) {
+      return false;
+    }
+    const auto color_profile = color_profiles->getVideoStreamProfile(
+        static_cast<int>(options.color.width),
+        static_cast<int>(options.color.height),
+        use_mjpg ? OB_FORMAT_MJPG : OB_FORMAT_RGB,
+        static_cast<int>(options.color.fps));
+    if (!color_profile) {
+      return false;
+    }
+    const auto d2c_profiles =
+        pipeline.getD2CDepthProfileList(color_profile, ALIGN_D2C_HW_MODE);
+    if (!d2c_profiles) {
+      return false;
+    }
+    const uint32_t count = d2c_profiles->getCount();
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto sp = d2c_profiles->getProfile(i);
+      const auto vsp = sp ? sp->as<ob::VideoStreamProfile>() : nullptr;
+      if (vsp &&
+          vsp->getWidth() == options.depth.width &&
+          vsp->getHeight() == options.depth.height &&
+          vsp->getFormat() == OB_FORMAT_Y16 &&
+          vsp->getFps() == options.depth.fps) {
+        return true;
+      }
+    }
+  } catch (const std::exception &) {
+    return false;
+  }
+  return false;
+}
+
+std::shared_ptr<ob::Config> make_streams(
+    const CameraConfig &options,
+    bool use_mjpg,
+    OBAlignMode align_mode) {
   auto config = std::make_shared<ob::Config>();
   config->enableVideoStream(
       OB_STREAM_COLOR,
@@ -80,6 +123,9 @@ std::shared_ptr<ob::Config> make_streams(const CameraConfig &options, bool use_m
         options.depth.height,
         options.depth.fps,
         OB_FORMAT_Y16);
+    config->setAlignMode(align_mode);
+    config->setFrameAggregateOutputMode(
+        OB_FRAME_AGGREGATE_OUTPUT_ALL_TYPE_FRAME_REQUIRE);
   }
   return config;
 }
@@ -222,6 +268,7 @@ struct Camera::Impl {
   std::shared_ptr<ob::Device> device;
   std::unique_ptr<ob::Pipeline> pipeline;
   std::unique_ptr<ob::FormatConvertFilter> mjpg_to_rgb;
+  std::unique_ptr<ob::Align> sw_align;
   OBCameraParam camera_param{};
   CameraConfig config;
   DeviceInfo device_info;
@@ -260,7 +307,26 @@ void Camera::connect(const CameraConfig &config) {
   }
   const bool depth_enabled =
       config.depth.width > 0 && config.depth.height > 0 && config.depth.fps > 0;
-  impl_->pipeline->start(make_streams(config, impl_->use_mjpg));
+  if (depth_enabled) {
+    bool hw_started = false;
+    if (supports_hw_d2c(*impl_->pipeline, config, impl_->use_mjpg)) {
+      try {
+        impl_->pipeline->start(make_streams(config, impl_->use_mjpg, ALIGN_D2C_HW_MODE));
+        hw_started = true;
+      } catch (const std::exception &e) {
+        std::cerr << "orbbec hardware D2C align start failed, falling back to software align: "
+                  << e.what() << std::endl;
+      }
+    }
+    if (!hw_started) {
+      std::cerr << "orbbec hardware D2C align unsupported; using software ob::Align(OB_STREAM_COLOR)"
+                << std::endl;
+      impl_->pipeline->start(make_streams(config, impl_->use_mjpg, ALIGN_DISABLE));
+      impl_->sw_align = std::make_unique<ob::Align>(OB_STREAM_COLOR);
+    }
+  } else {
+    impl_->pipeline->start(make_streams(config, impl_->use_mjpg, ALIGN_DISABLE));
+  }
   apply_power_tuning(impl_->device);
   impl_->camera_param = {};
   try {
@@ -285,6 +351,7 @@ void Camera::disconnect() noexcept {
     } catch (...) {
     }
   }
+  impl_->sw_align.reset();
   impl_->mjpg_to_rgb.reset();
   impl_->pipeline.reset();
   impl_->device.reset();
@@ -337,11 +404,16 @@ Frames Camera::read(uint32_t timeout_ms) {
   }
 
   auto color = frameset->colorFrame();
+  auto depth = frameset->depthFrame();
+  if (impl_->sw_align && depth) {
+    auto aligned = impl_->sw_align->process(frameset);
+    auto aligned_set = aligned ? aligned->as<ob::FrameSet>() : nullptr;
+    depth = aligned_set ? aligned_set->depthFrame() : nullptr;
+  }
   if (color && color->getFormat() == OB_FORMAT_MJPG && impl_->mjpg_to_rgb) {
     auto converted = impl_->mjpg_to_rgb->process(color);
     color = converted ? converted->as<ob::ColorFrame>() : nullptr;
   }
-  auto depth = frameset->depthFrame();
 
   Frames out;
   out.color = color_frame(color);

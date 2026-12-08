@@ -128,101 +128,6 @@ def _command_snapshot(gw: Any) -> dict[str, Any]:
     }
 
 
-def build_plugin_catalog() -> dict[str, Any]:
-    """Read-only view of registered plugin categories and provider metadata."""
-    return _cached("build_plugin_catalog", _build_plugin_catalog_impl)
-
-
-def _build_plugin_catalog_impl() -> dict[str, Any]:
-    from runtime.registry import get_metadata, list_categories, list_plugins
-
-    categories: dict[str, list[dict[str, Any]]] = {}
-    for category in list_categories():
-        entries: list[dict[str, Any]] = []
-        for name in list_plugins(category):
-            entries.append(
-                {
-                    "name": name,
-                    "metadata": _json_ready(get_metadata(category, name)),
-                }
-            )
-        categories[category] = entries
-    return {
-        "schema_version": 1,
-        "categories": categories,
-        "category_count": len(categories),
-        "ts": time.time(),
-    }
-
-
-_BACKEND_STATUS_KEYS = {
-    "configured_backend",
-    "backend",
-    "degraded",
-    "degraded_reason",
-}
-
-
-def _is_backend_status_payload(value: Mapping[str, Any]) -> bool:
-    return _BACKEND_STATUS_KEYS <= set(value.keys())
-
-
-def _backend_status_payload(value: Mapping[str, Any]) -> dict[str, Any]:
-    payload = {str(key): _json_ready(raw_value) for key, raw_value in value.items()}
-    payload.update(
-        {
-            "configured_backend": _json_ready(value.get("configured_backend")),
-            "backend": _json_ready(value.get("backend")),
-            "degraded": bool(value.get("degraded")),
-            "degraded_reason": str(value.get("degraded_reason") or ""),
-        }
-    )
-    return payload
-
-
-def _collect_backend_statuses(
-    value: Any,
-    *,
-    prefix: str = "",
-) -> dict[str, dict[str, Any]]:
-    if not isinstance(value, Mapping):
-        return {}
-    backends: dict[str, dict[str, Any]] = {}
-    if _is_backend_status_payload(value):
-        backends[prefix or "backend"] = _backend_status_payload(value)
-    for key, child in value.items():
-        if not isinstance(child, Mapping):
-            continue
-        child_prefix = f"{prefix}.{key}" if prefix else str(key)
-        backends.update(_collect_backend_statuses(child, prefix=child_prefix))
-    return backends
-
-
-def build_active_backend_status(gw: Any) -> dict[str, Any]:
-    """Read-only view of configured/effective backends from live module health."""
-    return _cached("build_active_backend_status", lambda: _build_active_backend_status_impl(gw))
-
-
-def _build_active_backend_status_impl(gw: Any) -> dict[str, Any]:
-    modules: dict[str, Any] = {}
-    for name, module in (getattr(gw, "_all_modules", None) or {}).items():
-        try:
-            if not hasattr(module, "health"):
-                continue
-            health = module.health()
-            backends = _collect_backend_statuses(health)
-            if backends:
-                modules[str(name)] = {"backends": backends}
-        except Exception as exc:
-            modules[str(name)] = {"error": str(exc)}
-    return {
-        "schema_version": 1,
-        "modules": modules,
-        "module_count": len(modules),
-        "ts": time.time(),
-    }
-
-
 def _routecheck_artifacts_root(explicit: str | os.PathLike[str] | None = None) -> pathlib.Path:
     if explicit:
         return pathlib.Path(explicit).expanduser()
@@ -827,66 +732,58 @@ def inspection_check(gw: Any, body: Any) -> dict[str, Any]:
     )
 
 
-def register_diagnostic_routes(app, gw) -> None:
+def register_diagnostic_routes(app, gw, *, profile: str = "full") -> None:
     from fastapi import Body
     from fastapi.responses import FileResponse
     from starlette.background import BackgroundTask
 
-    @app.get(
-        "/api/v1/diagnostics/routecheck/latest",
-        response_model=RoutecheckLatestResponse,
-        summary="Read latest non-motion routecheck summary",
-    )
-    async def routecheck_latest():
-        return build_routecheck_latest_summary()
-
-    @app.get(
-        "/api/v1/diagnostics/real-runtime-evidence/latest",
-        response_model=RealRuntimeEvidenceLatestResponse,
-        summary="Read latest Thunder field runtime evidence gate summary",
-    )
-    async def real_runtime_evidence_latest():
-        return build_real_runtime_evidence_latest_summary()
-
-    @app.get(
-        "/api/v1/diagnostics/runtime-contract",
-        response_model=RuntimeContractResponse,
-        summary="Read canonical runtime interface contract",
-    )
-    async def runtime_contract():
-        return _runtime_contract_snapshot()
-
-    @app.get(
-        "/api/v1/diagnostics/plugins",
-        summary="Read registered plugin categories and providers",
-    )
-    async def plugin_catalog():
-        payload = build_plugin_catalog()
-        payload["active"] = build_active_backend_status(gw)
-        return payload
-
-    @app.post(
-        "/api/v1/diagnostics/field-check",
-        response_model=ProductFieldCheckResponse,
-        summary="Run read-only product field readiness check",
-    )
-    async def product_field_check(
-        body: ProductFieldCheckRequest = Body(default_factory=ProductFieldCheckRequest),
-    ):
-        return field_check(gw, body)
-
-    @app.post(
-        "/api/v1/inspection/acceptance",
-        response_model=InspectionAcceptanceResponse,
-        summary="Run read-only inspection acceptance without publishing motion commands",
-    )
-    async def inspection_acceptance(
-        body: InspectionAcceptanceRequest = Body(default_factory=InspectionAcceptanceRequest),
-    ):
-        return inspection_check(
-            gw,
-            body,
+    if profile != "compact":
+        @app.get(
+            "/api/v1/diagnostics/routecheck/latest",
+            response_model=RoutecheckLatestResponse,
+            summary="Read latest non-motion routecheck summary",
         )
+        async def routecheck_latest():
+            return build_routecheck_latest_summary()
+
+        @app.get(
+            "/api/v1/diagnostics/real-runtime-evidence/latest",
+            response_model=RealRuntimeEvidenceLatestResponse,
+            summary="Read latest Thunder field runtime evidence gate summary",
+        )
+        async def real_runtime_evidence_latest():
+            return build_real_runtime_evidence_latest_summary()
+
+        @app.get(
+            "/api/v1/diagnostics/runtime-contract",
+            response_model=RuntimeContractResponse,
+            summary="Read canonical runtime interface contract",
+        )
+        async def runtime_contract():
+            return _runtime_contract_snapshot()
+
+        @app.post(
+            "/api/v1/diagnostics/field-check",
+            response_model=ProductFieldCheckResponse,
+            summary="Run read-only product field readiness check",
+        )
+        async def product_field_check(
+            body: ProductFieldCheckRequest = Body(default_factory=ProductFieldCheckRequest),
+        ):
+            return field_check(gw, body)
+
+        @app.post(
+            "/api/v1/inspection/acceptance",
+            response_model=InspectionAcceptanceResponse,
+            summary="Run read-only inspection acceptance without publishing motion commands",
+        )
+        async def inspection_acceptance(
+            body: InspectionAcceptanceRequest = Body(default_factory=InspectionAcceptanceRequest),
+        ):
+            return inspection_check(
+                gw,
+                body,
+            )
 
     @app.get(
         "/api/v1/diagnostic_pack",
@@ -1027,39 +924,40 @@ def register_diagnostic_routes(app, gw) -> None:
             background=BackgroundTask(tmp_path.unlink, missing_ok=True),
         )
 
-    @app.get(
-        "/api/v1/runtime/dataflow",
-        summary="Read-only Product motion and Gateway observability",
-        response_model=RuntimeDataflowResponse,
-    )
-    async def get_runtime_dataflow():
-        from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
+    if profile != "compact":
+        @app.get(
+            "/api/v1/runtime/dataflow",
+            summary="Read-only Product motion and Gateway observability",
+            response_model=RuntimeDataflowResponse,
+        )
+        async def get_runtime_dataflow():
+            from gateway.services.runtime_dataflow import build_runtime_dataflow_snapshot
 
-        return build_runtime_dataflow_snapshot(gw)
+            return build_runtime_dataflow_snapshot(gw)
 
-    @app.get(
-        "/api/v1/runtime/dataflow/topic",
-        summary="Inspect one Gateway-observable Product topic",
-        response_model=RuntimeDataflowTopicDetailResponse,
-    )
-    async def get_runtime_dataflow_topic(
-        topic: Annotated[str, Query(description="Canonical topic or short alias")],
-    ):
-        from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
+        @app.get(
+            "/api/v1/runtime/dataflow/topic",
+            summary="Inspect one Gateway-observable Product topic",
+            response_model=RuntimeDataflowTopicDetailResponse,
+        )
+        async def get_runtime_dataflow_topic(
+            topic: Annotated[str, Query(description="Canonical topic or short alias")],
+        ):
+            from gateway.services.runtime_dataflow import build_runtime_dataflow_topic_detail
 
-        return build_runtime_dataflow_topic_detail(gw, topic)
+            return build_runtime_dataflow_topic_detail(gw, topic)
 
-    @app.post(
-        "/api/v1/runtime/dataflow/subscribe",
-        summary="Create a read-only Gateway SSE subscription plan",
-        response_model=RuntimeDataflowSubscribeResponse,
-    )
-    async def post_runtime_dataflow_subscribe(
-        request: RuntimeDataflowSubscribeRequest,
-    ):
-        from gateway.services.runtime_dataflow import build_runtime_dataflow_subscription
+        @app.post(
+            "/api/v1/runtime/dataflow/subscribe",
+            summary="Create a read-only Gateway SSE subscription plan",
+            response_model=RuntimeDataflowSubscribeResponse,
+        )
+        async def post_runtime_dataflow_subscribe(
+            request: RuntimeDataflowSubscribeRequest,
+        ):
+            from gateway.services.runtime_dataflow import build_runtime_dataflow_subscription
 
-        return build_runtime_dataflow_subscription(gw, request)
+            return build_runtime_dataflow_subscription(gw, request)
 
     @app.get("/api/v1/logs", summary="Query structured backend runtime logs")
     async def get_runtime_logs(
@@ -1088,6 +986,7 @@ def register_diagnostic_routes(app, gw) -> None:
     @app.get("/api/v1/logs/export", summary="Download runtime logs as JSONL")
     async def export_runtime_logs():
         from fastapi.responses import Response
+
         from gateway.services.runtime_log import get_runtime_log_store
 
         data = get_runtime_log_store().export_jsonl()

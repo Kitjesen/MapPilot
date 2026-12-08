@@ -42,7 +42,7 @@ pub fn to_status_msg(
         header: make_header(stamp_s, &cfg.frame_id),
         device: device.to_owned(),
         fix_type: fix.fix_type,
-        link_ok: true,
+        link_ok: error != "nmea_timeout" && !error.starts_with("serial"),
         rtk: is_rtk_fix(fix.fix_type),
         num_sat: fix.num_sat.max(0) as u32,
         num_sat_used: fix.num_sat_used.max(0) as u32,
@@ -183,7 +183,7 @@ mod tests {
 
         let mut parser = NmeaParser::new();
         assert!(parser.parse_line(
-            "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,0.8,0000*47"
+            "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,0.8,0000*7F"
         ));
         let mut cfg = Config::default();
         cfg.origin = Some(Origin {
@@ -263,7 +263,7 @@ mod tests {
 
         let mut parser = NmeaParser::new();
         assert!(parser.parse_line(
-            "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,0.5,0000*47"
+            "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,0.5,0000*72"
         ));
         let mut status = Status::default();
         let stamp_s = 1_794_110_400.25;

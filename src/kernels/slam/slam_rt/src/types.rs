@@ -446,6 +446,15 @@ impl Default for ElevatorStatus {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelocalizationProgressSnapshot {
+    pub active: bool,
+    pub phase: String,
+    pub progress: f64,
+    pub attempt: u32,
+    pub elapsed_s: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlamOutputs {
     pub state: SlamState,
@@ -478,6 +487,7 @@ pub struct SlamOutputs {
 
     pub saved_map_points: i32,
     pub alive: bool,
+    pub mode: String,
     pub map_loaded: bool,
     pub map_frame_jump: bool,
     pub map_frame_jump_sequence: u64,
@@ -485,6 +495,7 @@ pub struct SlamOutputs {
     pub global_relocalization_supported: bool,
     pub saved_map_relocalization_supported: bool,
     pub relocalization_state: String,
+    pub relocalization_progress: RelocalizationProgressSnapshot,
     pub last_relocalization_message: String,
     pub relocalization_engine: String,
     pub relocalization_quality: f64,
@@ -579,6 +590,7 @@ impl Default for SlamOutputs {
             source_epoch: 0,
             saved_map_points: 0,
             alive: false,
+            mode: String::new(),
             map_loaded: false,
             map_frame_jump: false,
             map_frame_jump_sequence: 0,
@@ -586,6 +598,7 @@ impl Default for SlamOutputs {
             global_relocalization_supported: false,
             saved_map_relocalization_supported: false,
             relocalization_state: "unsupported".to_owned(),
+            relocalization_progress: RelocalizationProgressSnapshot::default(),
             last_relocalization_message: String::new(),
             relocalization_engine: String::new(),
             relocalization_quality: -1.0,
@@ -701,6 +714,17 @@ pub fn new_source_epoch() -> u64 {
 pub trait SlamBackend {
     fn configure(&mut self, config: &SlamConfig) -> Status;
     fn set_mode(&mut self, mode: SlamMode, map_path: &str) -> Status;
+    fn start_odometry(&mut self) -> Status {
+        let st = self.reset();
+        if !st.ok {
+            return st;
+        }
+        let st = self.set_mode(SlamMode::Mapping, "");
+        if !st.ok {
+            return st;
+        }
+        self.pause_mapping(true)
+    }
     fn pause_mapping(&mut self, _paused: bool) -> Status {
         Status::error("mapping_pause_unsupported")
     }

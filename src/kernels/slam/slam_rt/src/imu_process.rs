@@ -17,6 +17,7 @@ use lingtu_slam_core::math::{
 
 pub const DEFAULT_IMU_BUFFER_LEN: usize = 1000;
 pub const DEFAULT_GRAVITY_NORM: f64 = 9.80665;
+pub const DEFAULT_MAX_IMU_GAP_S: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RawImu {
@@ -32,6 +33,8 @@ pub struct ImuConfig {
     pub static_acc_thresh: f64,
     pub static_gyro_thresh: f64,
     pub gyro_spike_thresh_rad_s: f64,
+    /// Reject IMU propagation steps larger than this gap (seconds) to prevent ESKF blowup.
+    pub max_imu_gap_s: f64,
     pub buffer_capacity: usize,
     pub noise: LtSlamEskfNoise,
 }
@@ -44,15 +47,11 @@ impl Default for ImuConfig {
             static_acc_thresh: 0.0,
             static_gyro_thresh: 0.0,
             gyro_spike_thresh_rad_s: 10.0,
+            max_imu_gap_s: DEFAULT_MAX_IMU_GAP_S,
             buffer_capacity: DEFAULT_IMU_BUFFER_LEN,
-            noise: LtSlamEskfNoise {
-                acc_noise_var: 1.0e-4,
-                gyro_noise_var: 1.0e-5,
-                acc_bias_rw_var: 1.0e-6,
-                gyro_bias_rw_var: 1.0e-6,
-                gravity_noise_var: 1.0e-9,
-                elevator_acc_noise_var: 1.0e-1,
-            },
+            // Match upstream FAST-LIO2 / LtSlamEskfNoise defaults (acc=1e-2, gyro=1e-4, ba_rw=1e-4)
+            // instead of 100x-tighter hardcoded variances that collapse covariance on revisits.
+            noise: LtSlamEskfNoise::default(),
         }
     }
 }
@@ -320,7 +319,10 @@ impl ImuProcess {
             return false;
         };
         let dt = scaled_imu.stamp_s - prev.imu.stamp_s;
-        if !dt.is_finite() || dt <= 0.0 {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || (self.cfg.max_imu_gap_s > 0.0 && dt > self.cfg.max_imu_gap_s)
+        {
             return false;
         }
 
@@ -379,11 +381,22 @@ impl ImuProcess {
                 && acc_var >= self.cfg.static_acc_thresh * self.cfg.static_acc_thresh;
             let gyr_fail = self.cfg.static_gyro_thresh > 0.0
                 && gyr_var >= self.cfg.static_gyro_thresh * self.cfg.static_gyro_thresh;
-            if acc_fail || gyr_fail {
+            // Reject constant-rate turning during re-init so yaw rate is never baked into gyro bias.
+            let max_static_mean_gyr = if self.cfg.static_gyro_thresh > 0.0 {
+                (self.cfg.static_gyro_thresh * 5.0).max(0.15)
+            } else {
+                0.5
+            };
+            let mean_gyr_fail = norm3(mean_gyr) >= max_static_mean_gyr;
+            if acc_fail || gyr_fail || mean_gyr_fail {
                 self.init_acc.clear();
                 self.init_gyr.clear();
                 return false;
             }
+        } else if norm3(mean_gyr) >= 0.5 {
+            self.init_acc.clear();
+            self.init_gyr.clear();
+            return false;
         }
 
         let scaled_mean_acc = scale3(mean_acc, self.cfg.acc_scale);

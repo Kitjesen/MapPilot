@@ -34,7 +34,16 @@ pub struct LiveEngineConfig {
     pub occ_size_z: i32,
     pub occ_max_ray_range_m: f64,
     pub occ_inflation_radius_m: f64,
+    pub occ_inflation_z_up_m: f64,
+    pub occ_inflation_z_down_m: f64,
+    pub occ_p_hit: f64,
+    pub occ_p_miss: f64,
+    pub occ_p_min: f64,
+    pub occ_p_max: f64,
+    pub occ_p_occ: f64,
+    pub occ_decay_after_s: f64,
     pub max_accumulated_cells: u64,
+    pub max_accumulated_blocks: u64,
     pub accumulated_snapshot_radius_m: f32,
     pub max_accumulated_snapshot_cells: usize,
 }
@@ -52,7 +61,16 @@ impl Default for LiveEngineConfig {
             occ_size_z: 32,
             occ_max_ray_range_m: 12.0,
             occ_inflation_radius_m: 0.30,
+            occ_inflation_z_up_m: 0.35,
+            occ_inflation_z_down_m: 0.15,
+            occ_p_hit: 0.70,
+            occ_p_miss: 0.40,
+            occ_p_min: 0.12,
+            occ_p_max: 0.97,
+            occ_p_occ: 0.65,
+            occ_decay_after_s: 0.0,
             max_accumulated_cells: 600_000,
+            max_accumulated_blocks: 37_500,
             accumulated_snapshot_radius_m: 30.0,
             max_accumulated_snapshot_cells: 200_000,
         }
@@ -108,10 +126,16 @@ impl LiveMapEngine {
         })
         .map_err(|e| e.message)?;
 
-        let p_hit = 0.70_f64;
-        let p_miss = 0.40_f64;
-        let p_min = 0.12_f64;
-        let p_max = 0.97_f64;
+        let p_hit = cfg.occ_p_hit.clamp(0.51, 0.99);
+        let p_miss = cfg.occ_p_miss.clamp(0.01, 0.49);
+        let p_min = cfg.occ_p_min.clamp(0.01, 0.49);
+        let p_max = cfg.occ_p_max.clamp(0.51, 0.999);
+        let p_occ = cfg.occ_p_occ.clamp(0.05, 0.99);
+        let decay_after_ns = if cfg.occ_decay_after_s.is_finite() && cfg.occ_decay_after_s > 0.0 {
+            (cfg.occ_decay_after_s * 1e9) as i64
+        } else {
+            0
+        };
         let log_odds = |p: f64| (p / (1.0 - p)).ln();
         let roll_margin = |size: i32| ((size / 4).max(1)).min((size - 1) / 2);
 
@@ -128,22 +152,27 @@ impl LiveMapEngine {
             miss_log_odds: -log_odds(p_miss),
             min_log_odds: log_odds(p_min),
             max_log_odds: log_odds(p_max),
-            occupied_probability: 0.65,
+            occupied_probability: p_occ,
             inflation_radius_m: cfg.occ_inflation_radius_m,
-            inflation_z_up_m: 0.35,
-            inflation_z_down_m: 0.15,
+            inflation_z_up_m: cfg.occ_inflation_z_up_m,
+            inflation_z_down_m: cfg.occ_inflation_z_down_m,
             ground_height_m: 0.0,
             local_update_range_x_m: 0.5 * (cfg.occ_size_x as f64) * cfg.occ_resolution_m,
             local_update_range_y_m: 0.5 * (cfg.occ_size_y as f64) * cfg.occ_resolution_m,
             local_update_range_z_m: 0.5 * (cfg.occ_size_z as f64) * cfg.occ_resolution_m,
-            decay_after_ns: 0,
-            decay_factor: 1.0,
+            decay_after_ns,
+            decay_factor: if decay_after_ns > 0 { 0.9 } else { 1.0 },
             auto_roll: 1,
             reject_out_of_order: 0,
             _pad: [0; 6],
         })
         .map_err(|e| e.message)?;
 
+        let max_blocks = if cfg.max_accumulated_blocks > 0 {
+            cfg.max_accumulated_blocks
+        } else {
+            (cfg.max_accumulated_cells / 16).max(256)
+        };
         let accumulated = PersistentBlockGrid::new(LtMapBlockGridConfig {
             cell_size_m: cfg.voxel_size_m.max(0.10),
             block_size: 16,
@@ -154,7 +183,7 @@ impl LiveMapEngine {
             occupied_threshold: 0.55,
             prune_abs_log_odds_below: 0.05,
             max_runtime_cells: cfg.max_accumulated_cells,
-            max_runtime_blocks: (cfg.max_accumulated_cells / 16).max(256),
+            max_runtime_blocks: max_blocks,
             max_persisted_cells: cfg.max_accumulated_cells,
         })
         .map_err(|e| e.message)?;

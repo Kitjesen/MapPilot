@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE.parent))
 from generate import dae, mass_properties, ry, vector
 from preview import simplify_for_preview
 
-ASSETS = ROOT / "web/public/assets/robots/go2"
+ASSETS = ROOT / "tools/assets/robots/go2"
 
 
 def fixed(robot, parent, child, xyz, rpy=(0, 0, 0)):

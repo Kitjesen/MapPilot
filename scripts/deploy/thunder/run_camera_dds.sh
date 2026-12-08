@@ -17,6 +17,11 @@ fi
 : "${LINGTU_ORBBEC_CAPTURE_BIN:=${LINGTU_REPO}/bin/orbbec_capture}"
 : "${LINGTU_REALSENSE_CAPTURE_BIN:=${LINGTU_REPO}/bin/realsense_capture}"
 : "${LINGTU_REALSENSE_SERIAL_NUMBER:=}"
+: "${LINGTU_CAMERA_DRIVER:=}"
+if [ -z "${LINGTU_CAMERA_DRIVER}" ]; then
+    echo "ERROR: LINGTU_CAMERA_DRIVER is unset; launch lt-camera.service via ProductControl (session.env)" >&2
+    exit 2
+fi
 case "${LINGTU_CAMERA_DRIVER}" in
     orbbec_native) capture_bin="${LINGTU_ORBBEC_CAPTURE_BIN}" ;;
     realsense_native) capture_bin="${LINGTU_REALSENSE_CAPTURE_BIN}" ;;
@@ -26,7 +31,7 @@ esac
 : "${LINGTU_ORBBEC_SERIAL_NUMBER:=}"
 : "${LINGTU_ORBBEC_UID:=}"
 : "${LINGTU_CAMERA_CAPTURE_MAX_FRAMES:=}"
-: "${LINGTU_CAMERA_OUTPUT_FORMAT:=rgb8}"
+: "${LINGTU_CAMERA_OUTPUT_FORMAT:=native}"
 : "${LINGTU_CAMERA_ROTATE:=0}"
 : "${LINGTU_CAMERA_UPRIGHT:=0}"
 
@@ -47,6 +52,40 @@ if [ ! -x "${capture_bin}" ]; then
 fi
 
 mkdir -p "$(dirname "${LINGTU_CAMERA_STATUS_FILE}")"
+
+# Wait for the USB camera instead of exiting: a missing/unplugged camera made
+# systemd restart this unit every ~13 s (850 restarts in 3 h on THUNDER-DEV-003)
+# while the status file only said "capture ended". Keep the status precise.
+case "${LINGTU_CAMERA_DRIVER}" in
+    orbbec_native) usb_vendor=2bc5 ;;
+    realsense_native) usb_vendor=8086 ;;
+esac
+: "${LINGTU_USB_SYSFS_DIR:=/sys/bus/usb/devices}"
+camera_present() {
+    grep -qsx "${usb_vendor}" "${LINGTU_USB_SYSFS_DIR}"/*/idVendor
+}
+monotonic_seconds() {
+    local up _rest
+    if [ -r /proc/uptime ] && read -r up _rest < /proc/uptime; then
+        printf '%s\n' "${up%%.*}"
+        return
+    fi
+    printf '%s\n' "${SECONDS}"
+}
+if ! camera_present; then
+    last_log=""
+    while ! camera_present; do
+        now="$(monotonic_seconds)"
+        printf '{"schema":"lingtu.camera_dds_status.v1","status":"error","color_frames":0,"depth_frames":0,"info_frames":0,"last_ts":0,"data_plane":"posix_shm","image_dds_enabled":false,"color_shm_sequence":0,"depth_shm_sequence":0,"info_shm_sequence":0,"last_error":"camera device not detected"}\n' \
+            > "${LINGTU_CAMERA_STATUS_FILE}.tmp" && mv -f "${LINGTU_CAMERA_STATUS_FILE}.tmp" "${LINGTU_CAMERA_STATUS_FILE}"
+        if [ -z "${last_log}" ] || [ $((now - last_log)) -ge 60 ]; then
+            echo "lt-camera: ${LINGTU_CAMERA_DRIVER} USB device (vendor ${usb_vendor}) not detected; waiting" >&2
+            last_log=${now}
+        fi
+        sleep 5
+    done
+    echo "lt-camera: ${LINGTU_CAMERA_DRIVER} USB device detected" >&2
+fi
 
 capture_args=(
     --color-width "${LINGTU_CAMERA_COLOR_WIDTH}"

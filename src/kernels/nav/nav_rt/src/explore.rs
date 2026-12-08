@@ -256,11 +256,14 @@ pub fn extract_map_odom_tf(tf: &msg::TFMessage) -> Option<Rigid2D> {
     None
 }
 
+// Freshness uses local monotonic receipt time (matching navd) so NTP wall-clock steps
+// against LiDAR FallbackTimestampClock do not permanently reject live odometry or TF.
 pub fn map_pose_from_odometry(
     odom: &msg::Odometry,
+    odom_recv_s: f64,
     map_odom: Option<Rigid2D>,
     map_odom_recv_s: f64,
-    now_s: f64,
+    now_mono_s: f64,
     cfg: &InputGateConfig,
 ) -> Result<(LtExplorePose2D, f64), &'static str> {
     let frame = odom.header.frame_id.as_str();
@@ -273,15 +276,19 @@ pub fn map_pose_from_odometry(
     }
     let yaw = quat_yaw(&odom.pose.pose.orientation).ok_or("odometry_pose_invalid")?;
     let stamp_s = stamp_seconds(&odom.header.stamp);
-    if !stamp_fresh(stamp_s, now_s, cfg.odometry_max_age_s, cfg.future_tolerance_s) {
+    if !stamp_s.is_finite() || stamp_s <= 0.0 {
+        return Err("odometry_stale");
+    }
+    if !stamp_fresh(odom_recv_s, now_mono_s, cfg.odometry_max_age_s, cfg.future_tolerance_s) {
         return Err("odometry_stale");
     }
     if frame == "map" {
-        return Ok((LtExplorePose2D { x: pos.x, y: pos.y, yaw }, stamp_s));
+        return Ok((LtExplorePose2D { x: pos.x, y: pos.y, yaw }, odom_recv_s));
     }
     let tf = map_odom.ok_or("map_odom_transform_missing")?;
-    if !stamp_fresh(map_odom_recv_s, now_s, cfg.transform_max_age_s, cfg.future_tolerance_s)
-        || !stamp_fresh(tf.stamp_s, now_s, cfg.transform_max_age_s, cfg.future_tolerance_s)
+    if !tf.stamp_s.is_finite()
+        || tf.stamp_s <= 0.0
+        || !stamp_fresh(map_odom_recv_s, now_mono_s, cfg.transform_max_age_s, cfg.future_tolerance_s)
     {
         return Err("map_odom_transform_stale");
     }
@@ -294,7 +301,7 @@ pub fn map_pose_from_odometry(
             y: my,
             yaw: tf.yaw + yaw,
         },
-        stamp_s,
+        odom_recv_s,
     ))
 }
 
@@ -1649,7 +1656,7 @@ impl GoalCommandLane {
         }
         if self.cancel_req_id.is_empty() {
             let start_due = !self.start_acked
-                && self.last_start_write_s.map_or(true, |t| now_s - t >= self.retry_s);
+                && self.last_start_write_s.is_none_or(|t| now_s - t >= self.retry_s);
             if start_due {
                 writes.push(GoalCommandWrite {
                     task_id: self.task_id.clone(),
@@ -1662,7 +1669,7 @@ impl GoalCommandLane {
             }
         } else {
             let cancel_due = !self.cancel_acked
-                && self.last_cancel_write_s.map_or(true, |t| now_s - t >= self.retry_s);
+                && self.last_cancel_write_s.is_none_or(|t| now_s - t >= self.retry_s);
             if cancel_due {
                 writes.push(GoalCommandWrite {
                     task_id: self.task_id.clone(),
@@ -1739,5 +1746,63 @@ impl SegmentReplanBarrier {
             && snap.live
             && same_map_epoch(&self.map, snap)
             && snap.generation > self.terminal_generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_odom(frame: &str, stamp_sec: i32, x: f64, y: f64) -> msg::Odometry {
+        msg::Odometry {
+            header: msg::Header {
+                stamp: msg::Time { sec: stamp_sec, nanosec: 0 },
+                frame_id: frame.into(),
+            },
+            child_frame_id: "body".into(),
+            pose: msg::PoseWithCovariance {
+                pose: msg::Pose {
+                    position: msg::Point { x, y, z: 0.0 },
+                    orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                },
+                covariance: [0.0; 36],
+            },
+            twist: msg::TwistWithCovariance::default(),
+        }
+    }
+
+    // Live odometry and TF with NTP-skewed header stamps stay accepted via monotonic receipt time.
+    #[test]
+    fn odom_freshness_tolerates_ntp_header_skew() {
+        let cfg = InputGateConfig {
+            odometry_max_age_s: 0.5,
+            transform_max_age_s: 1.0,
+            ..InputGateConfig::default()
+        };
+        let odom = sample_odom("odom", 1_700_000_000, 1.5, -0.5);
+        let tf = Rigid2D { x: 2.0, y: 1.0, yaw: 0.0, stamp_s: 1_700_000_000.0 };
+
+        let (pose, recv_s) = map_pose_from_odometry(&odom, 10.0, Some(tf), 9.8, 10.1, &cfg)
+            .expect("fresh monotonic receipt must pass despite wall-clock offset");
+        assert!((pose.x - 3.5).abs() < 1e-9);
+        assert!((pose.y - 0.5).abs() < 1e-9);
+        assert!((recv_s - 10.0).abs() < 1e-9);
+
+        // Stale monotonic odometry receipt fails closed.
+        assert_eq!(
+            map_pose_from_odometry(&odom, 9.0, Some(tf), 10.0, 10.1, &cfg),
+            Err("odometry_stale")
+        );
+        // Stale monotonic TF receipt fails closed.
+        assert_eq!(
+            map_pose_from_odometry(&odom, 10.0, Some(tf), 8.5, 10.1, &cfg),
+            Err("map_odom_transform_stale")
+        );
+        // Non-positive header stamp is still rejected.
+        let zero_odom = sample_odom("map", 0, 1.0, 2.0);
+        assert_eq!(
+            map_pose_from_odometry(&zero_odom, 10.0, None, 0.0, 10.1, &cfg),
+            Err("odometry_stale")
+        );
     }
 }

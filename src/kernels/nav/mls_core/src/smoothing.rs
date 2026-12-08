@@ -1,27 +1,10 @@
 //! Route validation, shortcutting, densification, elastic smoothing, and
 //! collinear pruning migrated from `octoplanner/route_smoothing.cpp`.
 
-use crate::route_check::{LtMlsCancelCheck, LtMlsPoint, LtMlsPose};
+use crate::route_check::{LtMlsPoint, LtMlsPose};
 
 const LEVEL_TOLERANCE: f64 = 1e-6;
 const MAX_SURFACE_STEP_JUMP: f64 = 0.45;
-
-pub type LtMlsEdgeCheckFn =
-    unsafe extern "C" fn(LtMlsPose, LtMlsPose, *mut std::ffi::c_void) -> i32;
-pub type LtMlsBodyHeightFn =
-    unsafe extern "C" fn(LtMlsPose, *mut f64, *mut std::ffi::c_void) -> i32;
-pub type LtMlsEdgeCostFn =
-    unsafe extern "C" fn(LtMlsPose, LtMlsPose, *mut std::ffi::c_void) -> f64;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LtMlsSmoothCallbacks {
-    pub valid: Option<LtMlsEdgeCheckFn>,
-    pub height: Option<LtMlsBodyHeightFn>,
-    pub cost: Option<LtMlsEdgeCostFn>,
-    pub cancel: Option<LtMlsCancelCheck>,
-    pub context: *mut std::ffi::c_void,
-}
 
 #[inline]
 fn distance(a: LtMlsPoint, b: LtMlsPoint) -> f64 {
@@ -639,10 +622,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        lt_mls_check_route, lt_mls_free_pose_buffer, lt_mls_smooth_callbacks_size,
-        lt_mls_smooth_route, LtMlsPoseBuffer,
-    };
 
     fn pt(x: f64, y: f64, z: f64) -> LtMlsPose {
         pose_no_yaw(x, y, z)
@@ -749,47 +728,5 @@ mod tests {
         );
         assert_eq!(t_res.len(), transition.len());
         assert_eq!(samples, 8);
-    }
-
-    #[test]
-    fn ffi_smoothing_and_null_guards() {
-        unsafe extern "C" fn always_ok(_: LtMlsPose, _: LtMlsPose, _: *mut std::ffi::c_void) -> i32 {
-            1
-        }
-        unsafe extern "C" fn flat_height(
-            p: LtMlsPose,
-            out_z: *mut f64,
-            _: *mut std::ffi::c_void,
-        ) -> i32 {
-            *out_z = p.point.z;
-            1
-        }
-        let mut out = LtMlsPoseBuffer::default();
-        assert_eq!(
-            unsafe { lt_mls_check_route(std::ptr::null(), 1, Some(always_ok), None, std::ptr::null_mut(), &mut out) },
-            -1
-        );
-        assert_eq!(
-            unsafe { lt_mls_smooth_route(std::ptr::null(), 0, std::ptr::null(), &mut out) },
-            -1
-        );
-        let route = [pt(0.0, 0.0, 0.35), pt(0.5, 0.0, 0.35), pt(1.0, 0.0, 0.35)];
-        let cb = LtMlsSmoothCallbacks {
-            valid: Some(always_ok),
-            height: Some(flat_height),
-            cost: None,
-            cancel: None,
-            context: std::ptr::null_mut(),
-        };
-        assert_eq!(
-            unsafe { lt_mls_smooth_route(route.as_ptr(), route.len() as u64, &cb, &mut out) },
-            0
-        );
-        assert_eq!(out.len, 2);
-        unsafe { lt_mls_free_pose_buffer(&mut out) };
-        assert_eq!(
-            lt_mls_smooth_callbacks_size(),
-            std::mem::size_of::<LtMlsSmoothCallbacks>() as u64
-        );
     }
 }

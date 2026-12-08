@@ -113,7 +113,7 @@ matching physical path when they link to one of these libraries.
 | Path | Category | Role |
 | --- | --- | --- |
 | `service.py` | public API | Backend-neutral relocalization result, protocol, and stable `Localization` capability. |
-| `adapters/relocalization.py` | native adapter | Calls the C++ CycloneDDS SLAM control tool; no ROS dependency. |
+| `adapters/relocalization.py` | native adapter | Dispatches SLAM relocalization commands over `liblingtu_nav_client` (`lingtu_nav_client_slam_command`), with explicit `LINGTU_SLAM_CONTROL` override fallback for tests; no ROS dependency. |
 | `adapters/status.py` | native adapter | Converts the native SLAM endpoint status stream into localization-domain messages. |
 | `adapters/resolver.py` | composition adapter | Resolves the explicit localization adapter selected by Product/env resolution; it never guesses a transport. |
 | `slam/cpp/` | realtime | ROS-free C++ `ISlamBackend`, DDS runtime, SLAM control, native relocalization hooks. |

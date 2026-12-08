@@ -110,9 +110,9 @@ def camera_environment(
     for field in ("color", "depth", "info"):
         environment[f"LINGTU_CAMERA_{field.upper()}_SHM"] = _text(shm[field], f"camera.shm.{field}")
     environment["LINGTU_CAMERA_SHM_SLOT_COUNT"] = str(_integer(shm["slots"], "camera.shm.slots"))
-    output_format = shm.get("output_format", "rgb8")
-    if not isinstance(output_format, str) or output_format not in {"rgb8", "bgr8", "nv12"}:
-        raise ValueError("camera.shm.output_format must be one of: rgb8, bgr8, nv12")
+    output_format = shm.get("output_format", "native")
+    if not isinstance(output_format, str) or output_format not in {"native", "nv12", "rgb8", "bgr8"}:
+        raise ValueError("camera.shm.output_format must be one of: native, nv12, rgb8, bgr8")
     upright = shm.get("upright", False)
     if not isinstance(upright, bool):
         raise ValueError("camera.shm.upright must be a boolean")

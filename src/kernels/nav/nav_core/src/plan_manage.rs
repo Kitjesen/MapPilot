@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Pure-Rust SCAN plan-management, seeding, exact-boundary retiming, closed-loop
 //! reference tracking, and deceleration/rebound helpers.
 //!
@@ -15,7 +14,6 @@ use crate::bspline_opt::{
 };
 use crate::poly_traj::{self, QuinticPolyTraj};
 use crate::scan_grid::ScanGridView;
-use crate::LtScanGridHandle;
 
 pub const LT_SCAN_RETIME_STAGE_NONE: i32 = 0;
 pub const LT_SCAN_RETIME_STAGE_REFINE_OPT: i32 = 1;
@@ -192,7 +190,6 @@ pub struct LtScanRefSeedInput {
     pub start_vel: [f64; 3],
     pub target: [f64; 3],
     pub spacing: f64,
-    pub grid_handle: *const LtScanGridHandle,
     pub has_planar_ref: u8,
     pub random_retry: u8,
 }
@@ -220,7 +217,6 @@ pub struct LtScanRetimeInput {
     pub opt_lambda3: f64,
     pub opt_lambda4: f64,
     pub opt_heading_preview_time_s: f64,
-    pub grid_handle: *const LtScanGridHandle,
 }
 
 #[repr(C)]
@@ -345,7 +341,6 @@ pub struct LtScanDecelerateInput {
     pub max_body_vy: f64,
     pub body_yaw: f64,
     pub has_body_yaw: u8,
-    pub grid_handle: *const LtScanGridHandle,
 }
 
 #[repr(C)]
@@ -726,7 +721,7 @@ pub fn apply_reference_seed(
                 let chord_yaw = chy.atan2(chx);
                 if rejoin_cos < 0.8660254
                     && rejoin_cos + 0.05 < chord_cos
-                    && grid.map_or(true, |g| {
+                    && grid.is_none_or(|g| {
                         g.inflate_occupancy_segment(start, chord_yaw, target, chord_yaw) == 0
                     })
                 {

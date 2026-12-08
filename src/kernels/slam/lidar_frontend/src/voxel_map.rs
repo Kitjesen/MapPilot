@@ -450,28 +450,16 @@ impl VoxelOctoNode {
         }
 
         if self.layer < cfg.max_layer - 1 {
-            if !self.points.is_empty() {
-                self.points = Vec::new();
-            }
             if cfg.hybrid_enabled && self.init_grids {
                 self.clear_candidate_points();
             }
-            let c = self.center;
-            let lx = usize::from(pt.pos[0] > c[0]);
-            let ly = usize::from(pt.pos[1] > c[1]);
-            let lz = usize::from(pt.pos[2] > c[2]);
-            let idx = lx * 4 + ly * 2 + lz;
-            let child = self.children[idx].get_or_insert_with(|| {
-                let cx = c[0] + (if lx == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
-                let cy = c[1] + (if ly == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
-                let cz = c[2] + (if lz == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
-                Box::new(VoxelOctoNode::new(
-                    self.layer + 1,
-                    [cx, cy, cz],
-                    0.5 * self.quarter_length,
-                ))
-            });
-            child.update(pt, cfg);
+            // Redistribute accumulated points into children when a coarse plane breaks on revisit
+            // instead of wiping up to max_points_per_cell historical surface samples.
+            let carried = std::mem::take(&mut self.points);
+            for old_pt in carried {
+                self.insert_into_child(old_pt, cfg);
+            }
+            self.insert_into_child(pt, cfg);
         } else {
             if self.update_enable {
                 self.points.push(pt);
@@ -496,6 +484,25 @@ impl VoxelOctoNode {
                 self.points = Vec::new();
             }
         }
+    }
+
+    fn insert_into_child(&mut self, pt: StoredPoint, cfg: &VoxelMapConfig) {
+        let c = self.center;
+        let lx = usize::from(pt.pos[0] > c[0]);
+        let ly = usize::from(pt.pos[1] > c[1]);
+        let lz = usize::from(pt.pos[2] > c[2]);
+        let idx = lx * 4 + ly * 2 + lz;
+        let child = self.children[idx].get_or_insert_with(|| {
+            let cx = c[0] + (if lx == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
+            let cy = c[1] + (if ly == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
+            let cz = c[2] + (if lz == 1 { 1.0 } else { -1.0 }) * self.quarter_length;
+            Box::new(VoxelOctoNode::new(
+                self.layer + 1,
+                [cx, cy, cz],
+                0.5 * self.quarter_length,
+            ))
+        });
+        child.update(pt, cfg);
     }
 
     fn count_snapshot_points(&self, hybrid_enabled: bool) -> usize {

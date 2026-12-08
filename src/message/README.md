@@ -4,14 +4,15 @@ This package describes LingTu's native DDS wire contract:
 
 - `idl/messages.idl` is the umbrella schema; the domain IDL files beside it
   define messages in the same style as ROS message packages.
-- `topics.py` and `generated/topics.hpp` are generated from
-  `src/message/topics/*.yaml`.
+- `topics.py` and `src/kernels/transport/zenoh_bus/src/generated/topics.rs` are
+  generated from `src/message/topics/*.yaml`.
 - `idl/constants.idl` owns wire integer values. `generated/enums.py` and
-  `generated/enums.hpp` expose the same values in Python and C++.
+  `src/kernels/transport/zenoh_bus/src/generated/enums.rs` expose the same
+  values in Python and Rust.
 - `generated/schema.py` describes IDL fields for diagnostics; it is not a
-  second payload implementation. `protocol/*.hpp` contains C++ semantic helpers.
-- `transport/dds/profile.hpp` and `src/kernels/transport/zenoh_bus/src/qos.rs`
-  define the named QoS profiles used on the Zenoh wire bus.
+  second payload implementation.
+- `src/kernels/transport/zenoh_bus/src/qos.rs` defines the named QoS profiles
+  used on the Zenoh wire bus.
 
 The IDL covers sensors, localization, maps, navigation, teleop, inspection,
 and driver status.
@@ -26,7 +27,7 @@ and driver status.
 3. Bind the logical Topic, DDS wire name, message type, and QoS once in the
    matching `src/message/topics/<domain>.yaml` file.
 4. Run `python tools/generate_topic_contracts.py` and commit its generated
-   Python, C++, and umbrella IDL outputs with the source change.
+   Python, Rust, and umbrella IDL outputs with the source change.
 
 For a new command or state, declare its integer in `idl/constants.idl` and
 document the corresponding field in its domain IDL. Do not renumber existing
@@ -35,9 +36,8 @@ layout or introduce a new wire enum type.
 
 Run `python tools/generate_topic_contracts.py --check` to detect stale generated
 files. `tests/runtime/test_message_enum_generation.py` preserves frozen wire
-values while allowing additions, checks all current IDL constants against the
-generated Python enums, and compiles the C++ protocol consumers when a compiler
-is present.
+values while allowing additions and checks all current IDL constants against the
+generated Python and Rust enums.
 
 Do not add a second language-owned Topic table. Product and Env files may
 reference Topic names to declare wiring, but they do not redefine type or QoS.
@@ -78,9 +78,8 @@ on explicitly declared adapter aliases.
 
 In-process Python messages belong in `runtime.msgs`. Native robot and
 simulation processes exchange generated OMG XCDR1 payloads over
-`lingtu_zenoh_bus` (`transport/zenoh/bus.hpp` for C++, native Rust codecs in
-`src/kernels/transport/zenoh_bus/`). Python diagnostics/control helpers use
-`transport.zenoh_client`.
+`lingtu_zenoh_bus` (native Rust codecs in `src/kernels/transport/zenoh_bus/`).
+Python diagnostics/control helpers use `transport.zenoh_client`.
 
 ## Python boundary
 

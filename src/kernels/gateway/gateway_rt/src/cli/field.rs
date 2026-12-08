@@ -1,0 +1,617 @@
+use super::{args::Args, gateway::Gateway};
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fs, time::Duration};
+
+const TARGET: &str = "lt-stack.target";
+pub trait Runner {
+    fn stop_motion(&self) -> Result<()>;
+    fn active(&self, unit: &str) -> Result<bool>;
+    fn change(&self, verb: &str, units: &[String]) -> Result<()>;
+}
+pub struct Systemctl;
+impl Systemctl {
+    fn run(&self, verb: &str, units: &[String]) -> Result<std::process::Output> {
+        ensure!(
+            cfg!(target_os = "linux"),
+            "systemctl field operations require Linux"
+        );
+        Ok(std::process::Command::new("systemctl")
+            .arg(verb)
+            .args(units)
+            .output()
+            .context("running systemctl")?)
+    }
+}
+impl Runner for Systemctl {
+    fn stop_motion(&self) -> Result<()> {
+        super::stop::stop_motion()
+    }
+    fn active(&self, unit: &str) -> Result<bool> {
+        let out = self.run("is-active", &[unit.into()])?;
+        match (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+        ) {
+            (Some(0), "active") => Ok(true),
+            (Some(3 | 4), "inactive" | "failed" | "unknown") => Ok(false),
+            _ => bail!(
+                "cannot determine {unit} state: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    }
+    fn change(&self, verb: &str, units: &[String]) -> Result<()> {
+        let out = self.run(verb, units)?;
+        ensure!(
+            out.status.success(),
+            "systemctl {verb} {}: {}",
+            units.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    extends: Option<String>,
+    default_mode: String,
+    #[serde(default)]
+    processes: Vec<String>,
+    #[serde(default)]
+    processes_add: Vec<String>,
+    #[serde(default)]
+    optional_processes_add: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Service {
+    target: String,
+    order: u32,
+    #[serde(default)]
+    provides: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Deployment {
+    processes: BTreeMap<String, Service>,
+    stop_before_start: Vec<String>,
+    #[serde(default)]
+    conflicts: Vec<String>,
+}
+
+pub struct Field<'a, R> {
+    pub args: &'a Args,
+    pub runner: &'a R,
+    pub gw: Gateway,
+}
+
+impl<R: Runner> Field<'_, R> {
+    fn units(&self, deploy: &Deployment) -> Result<(Vec<String>, Vec<String>)> {
+        let mut roles = Vec::new();
+        let mut optional = Vec::new();
+        let mut parent = Some(self.args.profile.clone());
+        let mut seen = Vec::new();
+        while let Some(name) = parent {
+            ensure!(
+                matches!(name.as_str(), "standard" | "camera" | "semantic")
+                    && !seen.contains(&name),
+                "invalid profile inheritance: {name}"
+            );
+            let p: Profile = serde_json::from_value(self.args.config("profiles", &name)?)?;
+            ensure!(
+                p.default_mode == "teleop_avoid",
+                "unsupported boot mode {}",
+                p.default_mode
+            );
+            roles.extend(p.processes);
+            roles.extend(p.processes_add);
+            optional.extend(p.optional_processes_add);
+            seen.push(name);
+            parent = p.extends;
+        }
+        let mut services = Vec::new();
+        for role in roles {
+            let (owner, s) = deploy
+                .processes
+                .get_key_value(&role)
+                .or_else(|| {
+                    deploy
+                        .processes
+                        .iter()
+                        .find(|(_, s)| s.provides.contains(&role))
+                })
+                .with_context(|| format!("no real process for {role}"))?;
+            services.push((s.order, s.target.clone(), optional.contains(owner)));
+        }
+        services.sort();
+        services.dedup();
+        let (mut required, mut extras) = (Vec::new(), Vec::new());
+        for (_, unit, opt) in services {
+            if opt {
+                extras.push(unit)
+            } else {
+                required.push(unit)
+            }
+        }
+        let effective_impl = self
+            .args
+            .implementation
+            .clone()
+            .or_else(|| std::env::var("LINGTU_GATEWAY_IMPL").ok())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/lingtu/stack.env")
+                    .ok()
+                    .and_then(|txt| {
+                        txt.lines().find_map(|line| {
+                            let trimmed = line.trim();
+                            trimmed
+                                .strip_prefix("LINGTU_GATEWAY_IMPL=")
+                                .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_owned())
+                        })
+                    })
+            });
+        if self.args.profile == "semantic" && effective_impl.as_deref() == Some("rust") {
+            required.push("lt-agent.service".into());
+        }
+        Ok((required, extras))
+    }
+
+    fn write_session(&self) -> Result<Option<Value>> {
+        let a = self.args;
+        let mut record = None;
+        let mut values = BTreeMap::<String, String>::new();
+        let mut vars = vec![
+            ("LINGTU_PROFILE", a.profile.as_str()),
+            ("LINGTU_MODE", "teleop_avoid"),
+            ("LINGTU_ENV", "real"),
+        ];
+        if let Some(robot) = &a.robot {
+            ensure!(
+                robot.split('/').all(|p| !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+                    && a.root
+                        .join("config/robots")
+                        .join(robot)
+                        .join("robot.yaml")
+                        .is_file(),
+                "unknown robot {robot}"
+            );
+            let path = a.plans.join(robot).join(&a.profile).join("profile.json");
+            // A field installation may already supply the complete robot environment to its units.
+            if !path.exists()
+                && super::args::env_file(
+                    std::path::Path::new("/etc/lingtu/stack.env"),
+                    "LINGTU_ROBOT",
+                )?
+                .as_ref()
+                    == Some(robot)
+            {
+                vars.push(("LINGTU_ROBOT", robot));
+            } else {
+                let bundle: Value =
+                    serde_json::from_slice(&fs::read(&path).with_context(|| {
+                        format!(
+                            "missing prepared profile {}; see FIELD_CLI.md",
+                            path.display()
+                        )
+                    })?)?;
+                let plan = &bundle["plan"];
+                let identity = &plan["identity"];
+                ensure!(
+                    identity["schema"] == "lingtu.run_plan.v11"
+                        && identity["env"] == "real"
+                        && identity["product"] == "teleop_avoid"
+                        && identity["robot"] == robot.as_str()
+                        && identity["product_variant"] == a.profile
+                        && plan["launch"]["controller"] == "systemd",
+                    "prepared RunPlan identity mismatch"
+                );
+                values = serde_json::from_value(bundle["environment"].clone())?;
+                let id = format!("product-{}", uuid::Uuid::new_v4().simple());
+                let path = a.state.canonicalize()?.join(format!("plan-{id}.json"));
+                fs::write(&path, serde_json::to_vec(plan)?)?;
+                values.insert("LINGTU_PRODUCT_SESSION_ID".into(), id.clone());
+                values.insert(
+                    "LINGTU_SESSION_ROOT".into(),
+                    a.state.canonicalize()?.display().to_string(),
+                );
+                values.insert("LINGTU_RUN_PLAN".into(), path.display().to_string());
+                record = Some(
+                    json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
+                );
+                vars.push(("LINGTU_ROBOT", robot));
+            }
+        }
+        if let Some(imp) = &a.implementation {
+            vars.push(("LINGTU_GATEWAY_IMPL", imp));
+            if imp == "rust" {
+                vars.push((
+                    "LINGTU_ENABLE_AGENT_SIDECAR",
+                    if a.profile == "semantic" { "1" } else { "0" },
+                ));
+                if a.profile == "semantic" {
+                    vars.push(("LINGTU_AGENT_UPSTREAM_URL", "http://127.0.0.1:5051"));
+                }
+            }
+        }
+        fs::create_dir_all(&a.session)?;
+        let temp = a
+            .session
+            .join(format!(".session-{}.tmp", uuid::Uuid::new_v4()));
+        values.extend(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())));
+        let mut content = String::new();
+        for (k, v) in values {
+            ensure!(
+                k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && !v.contains(['\r', '\n', '\0']),
+                "invalid session setting {k}"
+            );
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            content.push_str(&format!("{k}=\"{escaped}\"\n"));
+        }
+        fs::write(&temp, content)?;
+        fs::rename(temp, a.session.join("session.env"))?;
+        Ok(record)
+    }
+
+    async fn shutdown(&self, deploy: &Deployment) -> Result<()> {
+        if self.runner.active("lt-nav.service")? {
+            self.runner.stop_motion()?;
+        }
+        self.runner.change("stop", &[TARGET.into()])?;
+        // PartOf handles an active target. Also clean up independently started units.
+        for unit in deploy
+            .stop_before_start
+            .iter()
+            .map(String::as_str)
+            .chain(["lt-agent.service"])
+        {
+            if self.runner.active(unit)? {
+                self.runner.change("stop", &[unit.into()])?;
+            }
+        }
+        for path in [
+            self.args.session.join("session.env"),
+            self.args.current.clone(),
+        ] {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn apply(&self) -> Result<Value> {
+        let a = self.args;
+        let deploy: Deployment = serde_json::from_value(a.config("envs", "real")?)?;
+        let up = a.action == "up";
+        let (required, optional) = if up {
+            self.units(&deploy)?
+        } else {
+            (vec![], vec![])
+        };
+        let mut report = json!({"ok":true,"action":a.action,"env":"real","status":"planned"});
+        if up {
+            report["profile"] = json!(a.profile);
+            report["mode"] = json!("teleop_avoid");
+            report["planned"] = json!(required);
+            report["optional"] = json!(optional);
+            report["product"] = json!("teleop_avoid");
+            report["product_variant"] = json!(a.profile);
+            report["robot"] = json!(a.robot);
+            if let Some(imp) = &a.implementation {
+                report["gateway_impl"] = json!(imp);
+            }
+        }
+        if a.dry {
+            return Ok(report);
+        }
+        ensure!(
+            cfg!(target_os = "linux") || cfg!(test),
+            "systemctl field operations require Linux"
+        );
+        fs::create_dir_all(&a.state)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(a.state.join(".product-control.lock"))?;
+        lock.try_lock()
+            .context("could not acquire ProductControl lock")?;
+        if a.current.try_exists()? {
+            let record: Value = serde_json::from_slice(&fs::read(&a.current)?)?;
+            ensure!(
+                record["env"] == "real" && record["schema_version"] == "lingtu.current.v1",
+                "state directory does not contain a real field session"
+            );
+            if let Some(robot) = &a.robot {
+                let path = record["run_plan_path"]
+                    .as_str()
+                    .context("current session has no RunPlan")?;
+                let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+                ensure!(
+                    plan["identity"]["robot"] == robot.as_str(),
+                    "current session belongs to another robot"
+                );
+            }
+        } else if !up {
+            if let Some(robot) = &a.robot {
+                if let Some(owner) =
+                    super::args::env_file(&a.session.join("session.env"), "LINGTU_ROBOT")?
+                {
+                    ensure!(owner == *robot, "current session belongs to another robot");
+                }
+            }
+        }
+        if up {
+            // Do not replace calibration or an already running stack's session parameters.
+            ensure!(
+                !self.runner.active(TARGET)? && !self.runner.active("lt-nav.service")?,
+                "stack already running; use mode, or down before changing profile"
+            );
+            ensure!(
+                !a.session.join("session.env").exists() && !a.current.try_exists()?,
+                "existing session.env; run down before replacing the session"
+            );
+            for unit in deploy.conflicts.iter().chain(&required).chain(&optional) {
+                ensure!(
+                    !self.runner.active(unit)?,
+                    "service already active outside stack: {unit}"
+                );
+            }
+            let record = self.write_session()?;
+            let result: Result<()> = async {
+                self.runner.change("start", &required)?;
+                self.runner.change("start", &[TARGET.into()])?;
+                for unit in &optional {
+                    if let Err(err) = self
+                        .runner
+                        .change("start", std::slice::from_ref(unit))
+                        .and_then(|()| {
+                            ensure!(self.runner.active(unit)?, "service inactive");
+                            Ok(())
+                        })
+                    {
+                        report["degraded"][unit] = json!(err.to_string());
+                    }
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                loop {
+                    match self.gw.call("health", None, 3).await {
+                        Ok(_) => break,
+                        Err(e) if tokio::time::Instant::now() >= deadline => {
+                            return Err(
+                                e.context("stack started but Gateway did not become healthy")
+                            )
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                    }
+                }
+                let status = self.gw.call("status", None, 3).await?;
+                if let Some(profile) = status["profile"].as_str() {
+                    ensure!(profile == a.profile, "Gateway profile mismatch");
+                }
+                let mode = self.gw.call("mode", None, 3).await?;
+                ensure!(
+                    mode["mode"] == "teleop_avoid",
+                    "Gateway is not in boot mode"
+                );
+                for unit in &required {
+                    ensure!(
+                        self.runner.active(unit)?,
+                        "required service inactive: {unit}"
+                    );
+                }
+                if let Some(record) = record {
+                    let temp = a.current.with_extension("json.tmp");
+                    fs::write(&temp, serde_json::to_vec_pretty(&record)?)?;
+                    fs::rename(temp, &a.current)?;
+                    report["product_session_id"] = record["product_session_id"].clone();
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = result {
+                if let Err(cleanup) = self.shutdown(&deploy).await {
+                    bail!("{err:#}; shutdown incomplete: {cleanup:#}");
+                }
+                return Err(err);
+            }
+            report["status"] = json!("active");
+        } else {
+            self.shutdown(&deploy).await?;
+            report["status"] = json!("stopped");
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct Mock {
+        calls: RefCell<Vec<String>>,
+        confirmed: bool,
+    }
+    impl Runner for Mock {
+        fn active(&self, unit: &str) -> Result<bool> {
+            Ok(unit == "lt-nav.service")
+        }
+        fn stop_motion(&self) -> Result<()> {
+            self.calls.borrow_mut().push("confirm".into());
+            ensure!(self.confirmed, "stop unconfirmed");
+            Ok(())
+        }
+        fn change(&self, verb: &str, units: &[String]) -> Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("{verb} {}", units.join(" ")));
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn shutdown_order() {
+        for confirmed in [false, true] {
+            let runner = Mock {
+                confirmed,
+                ..Mock::default()
+            };
+            let mut a = Args::parse(vec!["down".into()]).unwrap();
+            a.session = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            a.state = a.session.clone();
+            a.current = a.state.join("current.json");
+            let f = Field {
+                args: &a,
+                runner: &runner,
+                gw: Gateway::new("http://localhost").unwrap(),
+            };
+            let d = Deployment {
+                processes: BTreeMap::new(),
+                stop_before_start: vec!["lt-nav.service".into()],
+                conflicts: vec![],
+            };
+            assert_eq!(f.shutdown(&d).await.is_ok(), confirmed);
+            let calls = runner.calls.borrow();
+            if confirmed {
+                assert_eq!(
+                    calls.as_slice(),
+                    ["confirm", "stop lt-stack.target", "stop lt-nav.service"]
+                );
+            } else {
+                assert_eq!(calls.as_slice(), ["confirm"]);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn prepared_start() {
+        use std::io::{BufRead, BufReader, Write};
+        struct Units(RefCell<Vec<String>>);
+        impl Runner for Units {
+            fn active(&self, unit: &str) -> Result<bool> {
+                Ok(self.0.borrow().iter().any(|v| v == unit))
+            }
+            fn change(&self, verb: &str, units: &[String]) -> Result<()> {
+                assert_eq!(verb, "start");
+                self.0.borrow_mut().extend_from_slice(units);
+                Ok(())
+            }
+            fn stop_motion(&self) -> Result<()> {
+                bail!("unexpected stop")
+            }
+        }
+        let mut args = Args::parse(
+            [
+                "up",
+                "--profile",
+                "camera",
+                "--robot",
+                "unitree/go2",
+                "--gateway-impl",
+                "rust",
+            ]
+            .map(String::from)
+            .to_vec(),
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        args.state = tmp.clone();
+        args.session = tmp.clone();
+        args.current = tmp.join("current.json");
+        args.plans = tmp.join("plans");
+        let dir = args.plans.join("unitree/go2/camera");
+        fs::create_dir_all(&dir).unwrap();
+        let plan = json!({"identity":{"schema":"lingtu.run_plan.v11","env":"real","product":"teleop_avoid","product_variant":"camera","robot":"unitree/go2"},"launch":{"controller":"systemd"}});
+        fs::write(
+            dir.join("profile.json"),
+            json!({"plan":plan,"environment":{"LINGTU_NAV_VEHICLE_WIDTH_M":"0.31"}}).to_string(),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (route, reply) in [
+                ("health", json!({"ok":true})),
+                ("status", json!({"profile":"camera"})),
+                ("mode", json!({"mode":"teleop_avoid"})),
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&conn);
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, format!("GET /api/v1/{route} HTTP/1.1\r\n"));
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                }
+                let data = reply.to_string();
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .unwrap();
+            }
+        });
+        let runner = Units(RefCell::new(vec![]));
+        let result = Field {
+            args: &args,
+            runner: &runner,
+            gw: Gateway::new(&url).unwrap(),
+        }
+        .apply()
+        .await
+        .unwrap();
+        server.join().unwrap();
+        let record: Value = serde_json::from_slice(&fs::read(&args.current).unwrap()).unwrap();
+        assert_eq!(record["product_session_id"], result["product_session_id"]);
+        let snapshot: Value =
+            serde_json::from_slice(&fs::read(record["run_plan_path"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(snapshot, plan);
+        let env = fs::read_to_string(tmp.join("session.env")).unwrap();
+        assert!(
+            env.contains("LINGTU_NAV_VEHICLE_WIDTH_M=\"0.31\"")
+                && env.contains("LINGTU_GATEWAY_IMPL=\"rust\"")
+        );
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn profile_units() {
+        let a = Args::parse(
+            ["up", "--profile", "semantic", "--gateway-impl", "rust"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .unwrap();
+        let runner = Mock::default();
+        let f = Field {
+            args: &a,
+            runner: &runner,
+            gw: Gateway::new("http://localhost").unwrap(),
+        };
+        let d = serde_json::from_value(a.config("envs", "real").unwrap()).unwrap();
+        let (required, optional) = f.units(&d).unwrap();
+        assert_eq!(optional, ["lt-video.service"]);
+        assert!(
+            required.contains(&"lt-camera.service".into())
+                && required.contains(&"lt-agent.service".into())
+        );
+        assert_eq!(
+            required
+                .iter()
+                .filter(|s| s.as_str() == "lt-lidar.service")
+                .count(),
+            1
+        );
+    }
+}

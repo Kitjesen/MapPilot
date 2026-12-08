@@ -10,12 +10,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from lingtu.control import ProductControl
 from lingtu.product_lock import ProductControlLock
+from lingtu.run_plan import RunPlan
 
 _TRANSLATION_SPEED_MPS = 0.20
 _TURN_RATE_RAD_S = 0.35
@@ -23,6 +26,7 @@ _DURATION_S = 2.0
 _PUBLISH_RATE_HZ = 50.0
 _MAX_DURATION_S = 5.0
 _ADMISSION_TIMEOUT_S = 5.0
+_MODE_QUERY_TIMEOUT_S = 1.0
 _DIRECTIONS: Mapping[str, tuple[float, float, float, bool]] = {
     "forward": (1.0, 0.0, 0.0, True),
     "backward": (-1.0, 0.0, 0.0, True),
@@ -62,6 +66,10 @@ def _parser() -> argparse.ArgumentParser:
         choices=("real", "sim"),
         default=os.environ.get("LINGTU_ENV") or "real",
         help="Environment owning the active Product",
+    )
+    parser.add_argument(
+        "--gateway",
+        help="Persistent Gateway URL for online mode check (default: http://127.0.0.1:<port>)",
     )
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--dry-run", action="store_true")
@@ -116,6 +124,67 @@ def _wait_for_admission(
         time.sleep(0.02)
 
 
+def _gateway_mode_url(
+    plan: RunPlan,
+    *,
+    gateway_url: str | None,
+    environment: Mapping[str, str],
+) -> str:
+    raw = str(gateway_url or environment.get("GW") or "").strip().rstrip("/")
+    if not raw:
+        port = plan.host_config.get("gateway_port")
+        resolved_port = (
+            int(port)
+            if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+            else 5050
+        )
+        raw = f"http://127.0.0.1:{resolved_port}"
+    if not raw.startswith(("http://", "https://")):
+        raise ValueError(f"Gateway URL must start with http:// or https://, got {raw!r}")
+    return f"{raw}/api/v1/mode"
+
+
+def _query_gateway_mode(
+    url: str,
+    *,
+    environment: Mapping[str, str],
+    timeout_s: float = _MODE_QUERY_TIMEOUT_S,
+) -> Mapping[str, Any] | None:
+    headers: dict[str, str] = {}
+    api_key = str(environment.get("LINGTU_API_KEY") or "").strip()
+    if api_key:
+        headers["X-API-Key"] = api_key
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout_s) as response:
+            payload = json.loads(response.read().decode("utf-8") or "{}")
+            return payload if isinstance(payload, Mapping) else None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise RuntimeError(f"Gateway mode check failed with HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _resolve_active_mode(
+    plan: RunPlan,
+    *,
+    gateway_url: str | None,
+    environment: Mapping[str, str],
+) -> tuple[str, str]:
+    url = _gateway_mode_url(plan, gateway_url=gateway_url, environment=environment)
+    payload = _query_gateway_mode(url, environment=environment)
+    if payload is not None:
+        if payload.get("switching") is True:
+            raise RuntimeError("lingtu-drive blocked while a mode switch is in progress")
+        mode = str(payload.get("mode") or "").strip().lower()
+        if mode:
+            return mode, "gateway"
+    return plan.product, "current_run"
+
+
 def _drive(
     *,
     direction: str,
@@ -126,6 +195,7 @@ def _drive(
     state_dir: Path | None,
     dry_run: bool,
     environment: Mapping[str, str],
+    gateway_url: str | None = None,
 ) -> dict[str, Any]:
     control = ProductControl(robot=robot, env=env, process_env=environment)
     lock = ProductControlLock(state_dir, environment=environment)
@@ -133,9 +203,15 @@ def _drive(
     ready_path: Path | None = None
     with lock:
         plan, _plan_path, _product_session_id = control._current_plan_and_path(lock.state_dir)
-        if plan.product not in {"teleop", "teleop_avoid"}:
+        active_mode, mode_source = _resolve_active_mode(
+            plan,
+            gateway_url=gateway_url,
+            environment=environment,
+        )
+        if active_mode not in {"teleop", "teleop_avoid"}:
             raise RuntimeError(
-                "lingtu-drive requires the active Product to be teleop or teleop_avoid"
+                "lingtu-drive requires the active mode to be teleop or teleop_avoid "
+                f"(active: {active_mode})"
             )
 
         axis_x, axis_y, axis_yaw, translation = _DIRECTIONS[direction]
@@ -252,6 +328,8 @@ def _drive(
         "seconds": selected_seconds,
         "robot": control.robot,
         "env": plan.env,
+        "mode": active_mode,
+        "mode_source": mode_source,
         "product": plan.product,
     }
     if translation:
@@ -297,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir=args.state_dir,
             dry_run=args.dry_run,
             environment=os.environ,
+            gateway_url=args.gateway,
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)

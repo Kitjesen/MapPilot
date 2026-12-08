@@ -12,6 +12,14 @@ import {
 import { isObservationMode } from '../services/observationMode.ts'
 import type { LocalizationInitialPose } from '../services/localizationInitialPose.ts'
 
+const MODE_LABELS_ZH: Record<RuntimeMode, string> = {
+  teleop: '纯遥控',
+  teleop_avoid: '避障遥控',
+  map: '建图',
+  nav: '导航',
+  explore: '探索',
+}
+
 export interface SwitchModeOptions {
   mapName?: string | null
   initialPose?: LocalizationInitialPose
@@ -30,6 +38,7 @@ export function useModeControl(
   const [snapshot, setSnapshot] = useState<ModeSnapshot | null>(null)
   const [available, setAvailable] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [pendingTarget, setPendingTarget] = useState<RuntimeMode | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const availableRef = useRef(false)
@@ -105,11 +114,14 @@ export function useModeControl(
   }, [applySnapshot, sseMode])
 
   const busy = submitting || snapshot?.switching === true
+  const targetMode = pendingTarget ?? (snapshot?.switching ? snapshot.target_mode : null)
+  const relocalizationPending = Boolean(snapshot?.relocalization_pending)
 
   const switchMode = useCallback(async (mode: RuntimeMode, options: SwitchModeOptions = {}) => {
     if (observe || submittingRef.current || busy) return null
     submittingRef.current = true
     setSubmitting(true)
+    setPendingTarget(mode)
     localErrorRef.current = false
     setError('')
     setNotice('')
@@ -136,6 +148,7 @@ export function useModeControl(
     } finally {
       submittingRef.current = false
       setSubmitting(false)
+      setPendingTarget(null)
     }
   }, [applySnapshot, busy, observe])
 
@@ -143,6 +156,7 @@ export function useModeControl(
     if (observe || submittingRef.current || busy) return null
     submittingRef.current = true
     setSubmitting(true)
+    setPendingTarget('teleop_avoid')
     localErrorRef.current = false
     setError('')
     setNotice('')
@@ -160,6 +174,7 @@ export function useModeControl(
     } finally {
       submittingRef.current = false
       setSubmitting(false)
+      setPendingTarget(null)
     }
   }, [applySnapshot, busy, observe])
 
@@ -172,9 +187,13 @@ export function useModeControl(
     })
   }, [snapshot, switchMode])
 
+  const busyLabel = targetMode ? `切到${MODE_LABELS_ZH[targetMode]}…` : '切换中…'
+
   return {
     snapshot,
     mode: snapshot?.mode ?? 'teleop_avoid',
+    targetMode,
+    relocalizationPending,
     teleopAvoid: snapshot?.teleop_avoid ?? true,
     activeMap: snapshot?.active_map ?? null,
     exploreRoute: snapshot?.explore_route ?? null,
@@ -182,17 +201,17 @@ export function useModeControl(
     busy,
     error,
     notice,
-    message: error || notice || (busy ? '正在切换模式…' : ''),
+    message: error || notice || (busy ? busyLabel : relocalizationPending ? '定位中…' : ''),
     allowed: available && !busy && !observe,
     reason: observe
       ? '只读监控'
       : busy
-        ? '模式正在切换'
+        ? busyLabel
         : available
           ? ''
           : snapshot?.available === false
             ? '控制未连接'
-            : error || '正在连接模式服务',
+            : error || '连接中',
     switchMode,
     stopToStandby,
     toggleMapTeleopAvoid,

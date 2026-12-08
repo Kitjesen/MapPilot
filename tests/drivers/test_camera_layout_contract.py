@@ -9,9 +9,14 @@ def test_real_and_sim_camera_share_layout() -> None:
     real = ROOT / "src" / "drivers" / "real" / "camera"
     sim = ROOT / "src" / "drivers" / "sim" / "camera"
 
+    assert (real / "__init__.py").is_file()
+    assert (real / "dds_module.py").is_file()
+    assert (real / "_rotation.py").is_file()
+    assert not (real / "module.py").exists()
+    assert not (sim / "module.py").exists()
+    assert not (sim / "__init__.py").exists()
+
     for base in (real, sim):
-        assert (base / "__init__.py").is_file()
-        assert (base / "module.py").is_file()
         assert (base / "native").is_dir()
         assert (base / "impl").is_dir()
         assert (base / "deps").is_dir()

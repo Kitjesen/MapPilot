@@ -18,7 +18,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[2]
-GO2_URDF = ROOT / "web/public/assets/robots/go2/urdf/go2_description.urdf"
+GO2_URDF = ROOT / "tools/assets/robots/go2/urdf/go2_description.urdf"
 SDK_LEGS = ("FR", "FL", "RR", "RL")
 SDK_NAMES = tuple(f"{leg}_{joint}_joint" for leg in SDK_LEGS for joint in ("hip", "thigh", "calf"))
 DEFAULT_PROBE = ROOT / "build/leg-kinematics-windows/Release/leg_kinematics_probe.exe"

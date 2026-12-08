@@ -390,9 +390,44 @@
   color: var(--hud-danger);
 }
 
+.controlBadge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+}
+
+.controlBadge[data-owner='estop'] {
+  background: color-mix(in srgb, var(--hud-danger) 18%, transparent);
+  color: var(--hud-danger);
+}
+
+.controlBadge[data-owner='yunzhuo_direct'] {
+  background: color-mix(in srgb, var(--hud-warn) 20%, transparent);
+  color: var(--hud-warn);
+}
+
+.controlBadge[data-owner='yunzhuo_avoid'],
+.controlBadge[data-owner='web_teleop'] {
+  background: color-mix(in srgb, var(--accent, #38bdf8) 16%, transparent);
+  color: var(--accent, #38bdf8);
+}
+
+.controlBadge[data-owner='autonomy'] {
+  background: color-mix(in srgb, var(--hud-ok) 16%, transparent);
+  color: var(--hud-ok);
+}
+
 .collapsed {
   width: max-content;
-  max-width: min(360px, calc(100vw - 16px));
+  max-width: min(420px, calc(100vw - 16px));
   height: 46px;
   padding: 3px;
   border: 0;

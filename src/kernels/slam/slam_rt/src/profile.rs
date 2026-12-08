@@ -564,6 +564,20 @@ elevator_entry:
                 .and_then(YamlValue::as_f64),
             Some(1.345)
         );
+        assert_eq!(
+            go2_cfg
+                .get("bbs3d")
+                .and_then(|m| m.get("source_max_range"))
+                .and_then(YamlValue::as_f64),
+            Some(8.0)
+        );
+        assert_eq!(
+            go2_cfg
+                .get("bbs3d")
+                .and_then(|m| m.get("timeout_ms"))
+                .and_then(YamlValue::as_i64),
+            Some(30_000)
+        );
 
         let thunder = repo_root.join("config/robots/doso/thunder_v4/sensors/mid360_ltlio.yaml");
         let thunder_cfg = read_profile(&thunder).expect("read thunder profile");

@@ -337,23 +337,26 @@ def test_only_compiled_inspection_product_mounts_inspection_service() -> None:
     from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
     from lingtu.assembly.config.product import resolve_product_host_runtime
 
-    products = {}
-    for name in ("nav", "inspection"):
-        resolved = resolve_product_host_runtime(name, "real", robot="unitree/go2")
-        products[name] = compile_run_plan(
+    plans = {}
+    for variant in ("standard", "semantic"):
+        resolved = resolve_product_host_runtime(
+            "nav", "real", robot="unitree/go2", product_variant=variant
+        )
+        plans[variant] = compile_run_plan(
             resolved.product,
             resolved.env,
             robot="unitree/go2",
+            product_variant=variant,
         )
 
-    assert "nav.inspection" not in products["nav"].modules
-    assert "nav.inspection" in products["inspection"].modules
-    nav_entries = {entry.name: entry.config for entry in host_builder_from_run_plan(products["nav"])._entries}
-    inspection_entries = {
-        entry.name: entry.config for entry in host_builder_from_run_plan(products["inspection"])._entries
+    assert "nav.inspection" not in plans["standard"].modules
+    assert "nav.inspection" in plans["semantic"].modules
+    nav_entries = {entry.name: entry.config for entry in host_builder_from_run_plan(plans["standard"])._entries}
+    semantic_entries = {
+        entry.name: entry.config for entry in host_builder_from_run_plan(plans["semantic"])._entries
     }
     assert nav_entries["nav.commands"]["require_inspection_task_commands"] is False
-    assert inspection_entries["nav.commands"]["require_inspection_task_commands"] is True
+    assert semantic_entries["nav.commands"]["require_inspection_task_commands"] is True
 
 
 @pytest.mark.parametrize("getter", ["get_navigation_status", "get_navigation_progress", "is_navigating"])

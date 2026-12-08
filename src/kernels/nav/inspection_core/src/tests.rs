@@ -7,7 +7,6 @@ use crate::executor::{
     reconcile_task_event_after_restart, Executor, TaskEventOutbox, ACTION_TIMEOUT_S,
     OUTBOX_DEFAULT_CAPACITY, SETTLING_TIMEOUT_S,
 };
-use crate::ffi;
 use crate::store::{
     route_list_to_json, route_to_json, run_status_to_json, task_event_to_json, CheckpointLoadState,
     Store,
@@ -463,37 +462,20 @@ fn reconcile_terminal_and_cancelling() {
     assert_eq!(term.event, ev);
 }
 
+// Synchronous leg failure during Planning transitions cleanly to Failed with the failure timestamp.
 #[test]
-fn ffi_probes_and_null_guards() {
-    assert_eq!(
-        ffi::lt_inspection_core_abi_version(),
-        ffi::LT_INSPECTION_CORE_ABI_VERSION
-    );
-    assert!(ffi::lt_inspection_point_view_size() > 0);
-    assert!(ffi::lt_inspection_route_view_size() > 0);
-    assert!(ffi::lt_inspection_run_status_view_size() > 0);
-    assert!(ffi::lt_inspection_task_event_view_size() > 0);
-    assert_eq!(ffi::lt_inspection_is_known_command_kind(1), 1);
-    assert_eq!(ffi::lt_inspection_is_known_command_kind(99), 0);
-    assert_eq!(
-        ffi::lt_inspection_is_active_run_state(RunState::Planning as i32),
-        1
-    );
-    assert_eq!(
-        ffi::lt_inspection_is_terminal_run_state(RunState::Succeeded as i32),
-        1
-    );
-    unsafe {
-        assert_eq!(
-            ffi::lt_inspection_validate_route(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
-            ffi::LT_INSPECTION_ERR_NULL_PTR
-        );
-        let ex = ffi::lt_inspection_executor_create();
-        assert!(!ex.is_null());
-        assert_eq!(ffi::lt_inspection_executor_active(ex), 0);
-        let cloned = ffi::lt_inspection_executor_clone(ex);
-        assert!(!cloned.is_null());
-        ffi::lt_inspection_executor_destroy(cloned);
-        ffi::lt_inspection_executor_destroy(ex);
-    }
+fn planning_leg_failure_records_timestamp() {
+    let mut route = make_route();
+    route.failure_policy = FailurePolicy::Stop as i32;
+    let mut exec = Executor::new();
+    exec.start(route, b"t-leg".to_vec(), b"r-leg".to_vec(), b"factory", 7, 100.0)
+        .unwrap();
+    assert!(exec.on_planning_started(101.0));
+    exec.on_leg_failed(b"goal_in_geofence", 123.5);
+    assert_eq!(exec.status().state, RunState::Failed as i32);
+    assert_eq!(exec.status().reason, b"goal_in_geofence");
+    let events = exec.take_task_events();
+    let fail_ev = events.last().expect("failure event");
+    assert_eq!(fail_ev.status.state, RunState::Failed as i32);
+    assert_eq!(fail_ev.timestamp_s, 123.5);
 }

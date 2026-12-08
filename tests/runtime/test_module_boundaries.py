@@ -80,7 +80,8 @@ def test_architecture_layer_manifest_is_valid_and_drives_boundary_rules() -> Non
     assert "src/nav/adapters/" in manifest["layers"][3]["owns"]
     assert "src/localization/adapters/" in manifest["layers"][3]["owns"]
     assert "src/nav/" in manifest["layers"][4]["owns"]
-    assert "src/nav/cpp/" in manifest["layers"][5]["owns"]
+    assert "src/kernels/" in manifest["layers"][5]["owns"]
+    assert "src/nav/cpp/" not in manifest["layers"][5]["owns"]
     assert "src/lingtu/control.py" in manifest["layers"][6]["owns"]
     assert "localization" in BOUNDARY_RULES["decision"]
 
@@ -89,11 +90,11 @@ def test_architecture_layer_lookup_uses_most_specific_path_owner() -> None:
     assert architecture_layer_for_path("src/nav/commands/module.py")["id"] == "L4_capability_modules"
     assert architecture_layer_for_path("src/nav/services/goals.py")["id"] == "L4_capability_modules"
     assert architecture_layer_for_path("src/nav/skills/skills_module.py")["id"] == "L4_capability_modules"
-    assert architecture_layer_for_path("src/nav/cpp/CMakeLists.txt")["id"] == ("L5_algorithm_kernels")
+    assert architecture_layer_for_path("src/kernels/nav/nav_rt/Cargo.toml")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path(
-        "src/nav/cpp/planning/local/planner.hpp"
+        "src/kernels/nav/nav_core/src/mppi_3d/mod.rs"
     )["id"] == "L5_algorithm_kernels"
-    assert architecture_layer_for_path("src/nav/cpp/planning/local/scan/backend.cpp")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/nav/mls_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/runtime/adapters/dds/reader.py")["id"] == "L3_adapter_layer"
     assert architecture_layer_for_path("src/nav/adapters/dds/nav/map_out.py")["id"] == ("L3_adapter_layer")
 
@@ -248,11 +249,8 @@ def test_livox_ros2_driver_factory_is_removed() -> None:
 
 
 def test_lidar_module_source_does_not_import_ros_compat_directly() -> None:
-    path = SRC / "drivers" / "real" / "lidar" / "module.py"
-    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-    imports = set(_all_absolute_imports(tree))
-
-    assert "runtime.adapters.ros2.native_module" not in imports
+    assert not (SRC / "drivers" / "real" / "lidar" / "module.py").exists()
+    assert not (SRC / "drivers" / "sim" / "lidar").exists()
 
 
 def test_runtime_top_level_api_does_not_export_native_module() -> None:
@@ -468,15 +466,17 @@ def test_domain_adapters_do_not_live_under_runtime() -> None:
 
 
 def test_native_navigation_has_one_canonical_runtime_location() -> None:
-    cpp = ROOT / "src/nav/cpp"
-    assert (cpp / "planning/local/planner.hpp").is_file()
-    assert (cpp / "planning/local/planner.cpp").is_file()
-    assert (cpp / "planning/local/scan/backend.cpp").is_file()
-    assert (cpp / "tracking/follower.hpp").is_file()
-    assert (cpp / "tracking/follower.cpp").is_file()
-    assert (cpp / "tracking/smoother.cpp").is_file()
-    assert (cpp / "navigation/executor.hpp").is_file()
-    assert (cpp / "navigation/executor.cpp").is_file()
+    assert not (ROOT / "src/nav/cpp").exists()
+    nav_core = ROOT / "src/kernels/nav/nav_core/src"
+    assert (nav_core / "local_map.rs").is_file()
+    assert (nav_core / "mppi_3d/mod.rs").is_file()
+    assert (nav_core / "control.rs").is_file()
+    assert (nav_core / "recovery.rs").is_file()
+    assert (nav_core / "nav_fsm.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_rt/src/bin/navd.rs").is_file()
+    assert (ROOT / "src/kernels/nav/mls_core/src/bin/headless.rs").is_file()
+
+
 def test_thunder_hardware_package_does_not_import_ros_compat_modules() -> None:
     from tools.validate.validate_architecture_boundaries import (
         _is_forbidden_hardware_compat_import,
@@ -491,10 +491,8 @@ def test_thunder_hardware_package_does_not_import_ros_compat_modules() -> None:
 
 
 def test_exploration_tare_package_has_no_ros2_bridge_shim() -> None:
+    assert not (ROOT / "src/explore").exists()
     assert not (ROOT / "src/explore/tare/ros2_bridge.py").exists()
-
-    text = (ROOT / "src/explore/tare/__init__.py").read_text(encoding="utf-8-sig")
-    assert "TAREROS2BridgeModule" not in text
 
 
 def test_legacy_gateway_rerun_bridge_file_is_removed() -> None:

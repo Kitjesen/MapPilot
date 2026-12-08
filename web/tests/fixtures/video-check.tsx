@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { CameraFeed } from '../../src/components/CameraFeed'
-import type { SSEState } from '../../src/types'
+import { RecordingLiveCamera } from '../../src/components/RecordingLiveCamera'
 import '../../src/index.css'
 
 const peers: RTCPeerConnection[] = []
@@ -111,9 +110,7 @@ export function Check() {
     <button onClick={() => setEnabled(value => !value)} style={{ padding: '10px 20px', marginBottom: 16 }}>
       {enabled ? 'Stop video' : 'Start video'}
     </button>
-    {enabled && <div style={{ height: 360, background: '#14191c' }}><CameraFeed
-      onResetEstop={() => undefined} estop={false} resetBusy={false}
-      resetAllowed={false} resetBlockedReason="" sseState={{} as SSEState} locale="zh" /></div>}
+    {enabled && <div style={{ height: 360, background: '#14191c' }}><RecordingLiveCamera locale="zh" /></div>}
     <pre style={{ padding: 20, background: '#fff', borderRadius: 8 }}>{evidence}</pre>
   </main>
 }

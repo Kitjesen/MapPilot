@@ -198,7 +198,7 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         """Return data-plane readiness and per-stream diagnostics."""
 
         info = cast(dict[str, object], super().port_summary())
-        now = time.time()
+        now = time.monotonic()
         stale_ms = {
             "color": self._age_ms(now, self._last_color_ts),
             "depth": self._age_ms(now, self._last_depth_ts),
@@ -247,7 +247,7 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         missing = [name for name, count in self._frames.items() if count <= 0]
         if missing:
             return f"camera_streams_missing:{','.join(missing)}"
-        now = time.time()
+        now = time.monotonic()
         timestamps = {
             "color": self._last_color_ts,
             "depth": self._last_depth_ts,
@@ -287,7 +287,7 @@ class DdsCameraModule(Module, layer=1):  # type: ignore[call-arg]
         }[name]
         if frame.stream_kind is not expected_kind:
             raise ValueError(f"{name} SHM carries {frame.stream_kind.name.lower()} frames")
-        received_s = time.time()
+        received_s = time.monotonic()
         effective_rotate = 0 if frame.upright else self._rotate
         if name == "color":
             self.color_image.publish(

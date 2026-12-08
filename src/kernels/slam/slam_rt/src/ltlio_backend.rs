@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_map_opt_core::se3::{quat_from_rot, LtMapOptPoint};
 use lingtu_slam_core::esekf::LtSlamEskfState;
@@ -30,7 +30,7 @@ use crate::map_chunks::{ChunkPoint, SpatialChunkStore};
 use crate::map_icp::{MapIcp, MapIcpConfig};
 use crate::native_relocalizer::{
     Bbs3dGlobalLocalizer, GlobalLocalizer, NativeRelocalizer, NativeRelocalizerConfig,
-    RelocalizeOutcome, UnavailableGlobalLocalizer,
+    RelocalizationProgress, RelocalizeOutcome, UnavailableGlobalLocalizer,
 };
 use crate::online_loop::{OnlineLoopBackend, OnlineMappingConfig};
 use crate::profile::{read_profile, YamlValue};
@@ -39,12 +39,16 @@ use crate::relocalization_gate::{
 };
 use crate::types::{
     new_source_epoch, BodyTwist, Cloud, GnssSample, ImuSample, LidarFrame, LoadedMapMetadata,
-    MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d, RelocalizationSearch, SlamBackend,
-    SlamConfig, SlamMode, SlamOutputs, SlamState, Status, Transform3d,
+    MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d, RelocalizationProgressSnapshot,
+    RelocalizationSearch, SlamBackend, SlamConfig, SlamMode, SlamOutputs, SlamState, Status,
+    Transform3d,
 };
 
 const DEFAULT_MAP_BOUNDS_MARGIN_M: f64 = 2.0;
 const DEFAULT_MAX_LIDAR_BUFFER: usize = 64;
+const DEFAULT_MAX_SENSOR_TIME_JUMP_S: f64 = 5.0;
+const SUSTAINED_IMU_ROLLBACK_RESET: u32 = 10;
+const SUSTAINED_LIDAR_ROLLBACK_RESET: u32 = 3;
 
 #[derive(Clone, Debug)]
 struct BackendRuntimeParams {
@@ -52,6 +56,7 @@ struct BackendRuntimeParams {
     t_bi: [f64; 3],
     map_bounds_margin_m: f64,
     max_lidar_buffer: usize,
+    max_sensor_time_jump_s: f64,
 }
 
 impl Default for BackendRuntimeParams {
@@ -61,6 +66,7 @@ impl Default for BackendRuntimeParams {
             t_bi: [0.0; 3],
             map_bounds_margin_m: DEFAULT_MAP_BOUNDS_MARGIN_M,
             max_lidar_buffer: DEFAULT_MAX_LIDAR_BUFFER,
+            max_sensor_time_jump_s: DEFAULT_MAX_SENSOR_TIME_JUMP_S,
         }
     }
 }
@@ -92,6 +98,8 @@ struct AsyncRelocalizeJob {
     global_cancel: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
     alignment_update: bool,
+    odom_body: Pose3d,
+    started_at: Instant,
 }
 
 struct AsyncSaveJob {
@@ -104,6 +112,7 @@ struct AsyncLoadMapJob {
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<NativeRelocalizer, String>>>>,
     handle: Option<JoinHandle<()>>,
+    started_at: Instant,
 }
 
 pub struct LtlioBackend {
@@ -113,6 +122,9 @@ pub struct LtlioBackend {
     relocalizer: Arc<Mutex<NativeRelocalizer>>,
     map_icp: Arc<MapIcp>,
     global_cancel: Option<Arc<AtomicBool>>,
+    reloc_progress: Arc<RelocalizationProgress>,
+    reloc_attempt: u32,
+    localizing_since: Option<Instant>,
     reloc_gate_cfg: RelocalizationGateConfig,
     track_gate_cfg: RelocalizationGateConfig,
     chunk_size_m: f32,
@@ -124,6 +136,8 @@ pub struct LtlioBackend {
     pending_relocalized_link: bool,
     last_imu_stamp_s: f64,
     last_lidar_stamp_s: f64,
+    consecutive_imu_rollbacks: u32,
+    consecutive_lidar_rollbacks: u32,
     imu_samples_since_lidar: i32,
     latest_registered_body: Vec<ChunkPoint>,
     last_map_geometry_revision: u64,
@@ -136,6 +150,7 @@ pub struct LtlioBackend {
     frontend_anchored: bool,
     map_bounds_margin_m: f64,
     max_lidar_buffer: usize,
+    max_sensor_time_jump_s: f64,
     pending_lidar: VecDeque<LidarFrame>,
     outputs: SlamOutputs,
     async_relocalize: Option<AsyncRelocalizeJob>,
@@ -255,8 +270,8 @@ fn parse_profile_configs(
         min_inliers: 30,
         min_evaluated_points: 100,
         max_pos_cov_trace: 1.0,
-        max_alignment_translation_m: 0.15,
-        max_alignment_yaw_rad: 2.0_f64.to_radians(),
+        max_alignment_translation_m: 0.60,
+        max_alignment_yaw_rad: 8.0_f64.to_radians(),
         max_alignment_tilt_rad: 5.0_f64.to_radians(),
         require_alignment_degeneracy_metrics: true,
     };
@@ -269,6 +284,16 @@ fn parse_profile_configs(
     }
     if let Some(v) = yaml_i64(doc, "max_lidar_buffer") {
         rt.max_lidar_buffer = v.max(1) as usize;
+    }
+    if let Some(v) = yaml_f64(doc, "max_imu_gap_s") {
+        if v > 0.0 && v.is_finite() {
+            fe.imu.max_imu_gap_s = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "max_sensor_time_jump_s") {
+        if v > 0.0 && v.is_finite() {
+            rt.max_sensor_time_jump_s = v;
+        }
     }
     if let Some(v) = yaml_f64(doc, "acc_scale") {
         if v > 0.0 && v.is_finite() {
@@ -343,6 +368,21 @@ fn parse_profile_configs(
         if v > 0.0 {
             fe.det_range_m = v;
             fe.ikd_map.local_map_detect_range = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "cube_len") {
+        if v > 0.0 && v.is_finite() {
+            fe.ikd_map.local_map_cube_len = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "move_thresh") {
+        if v > 0.0 && v.is_finite() {
+            fe.ikd_map.local_map_move_threshold = v;
+        }
+    }
+    if let Some(v) = yaml_i64(doc, "max_map_points") {
+        if v > 0 {
+            fe.ikd_map.max_map_points = v as usize;
         }
     }
     if let Some(v) = yaml_i64(doc, "max_iteration").or_else(|| yaml_i64(doc, "ieskf_max_iter")) {
@@ -484,6 +524,9 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "relocalization_max_fitness") {
         gate.max_fitness = v;
         track_gate.max_fitness = v;
+        if v.is_finite() && v > 0.0 {
+            reloc.map_icp.seed_max_mse = v;
+        }
     }
     if let Some(v) = yaml_i64(doc, "relocalization_min_inliers") {
         gate.min_inliers = v.max(0) as i32;
@@ -521,6 +564,65 @@ fn parse_profile_configs(
     }
     if let Some(v) = yaml_f64(doc, "refine_score_thresh") {
         reloc.map_icp.refine_score_thresh = v;
+    }
+    if let Some(v) = yaml_f64(doc, "global_relocalization_max_fitness") {
+        if v > 0.0 && v.is_finite() {
+            reloc.global_max_fitness = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "global_relocalization_min_overlap") {
+        if (0.0..=1.0).contains(&v) {
+            reloc.global_min_overlap = v;
+        }
+    }
+    if let Some(sec) = doc.get("bbs3d") {
+        if let Some(v) = yaml_f64(sec, "min_level_res") {
+            if v > 0.0 && v.is_finite() {
+                reloc.bbs3d.min_level_res = v;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "max_level") {
+            if v >= 0 {
+                reloc.bbs3d.max_level = (v as usize).min(10);
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "trans_search_margin") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.trans_search_margin = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "roll_pitch_margin_rad")
+            .or_else(|| yaml_f64(sec, "roll_pitch_margin"))
+        {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.roll_pitch_margin = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "score_threshold") {
+            if (0.0..=1.0).contains(&v) {
+                reloc.bbs3d.score_threshold = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "source_voxel_size") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.source_voxel_size = v;
+            }
+        }
+        if let Some(v) = yaml_f64(sec, "source_max_range") {
+            if v >= 0.0 && v.is_finite() {
+                reloc.bbs3d.source_max_range = v;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "timeout_ms") {
+            if v >= 0 {
+                reloc.bbs3d.timeout_ms = v as u64;
+            }
+        }
+        if let Some(v) = yaml_i64(sec, "num_threads") {
+            if v >= 1 {
+                reloc.bbs3d.num_threads = (v as usize).min(16);
+            }
+        }
     }
 
     if let Some(v) = yaml_f64(doc, "relocalization_map_bounds_margin_m") {
@@ -668,6 +770,7 @@ impl LtlioBackend {
         let relocalizer = NativeRelocalizer::with_global_localizer(reloc_cfg, global_localizer);
         let map_icp = Arc::clone(relocalizer.map_icp());
         let global_cancel = relocalizer.global_cancel_flag();
+        let reloc_progress = relocalizer.progress_handle();
         let online_loop = OnlineLoopBackend::new(OnlineMappingConfig::default())
             .expect("default online loop backend");
         let mut outputs = SlamOutputs::default();
@@ -683,10 +786,13 @@ impl LtlioBackend {
             relocalizer: Arc::new(Mutex::new(relocalizer)),
             map_icp,
             global_cancel,
+            reloc_progress,
+            reloc_attempt: 0,
+            localizing_since: None,
             reloc_gate_cfg: RelocalizationGateConfig::default(),
             track_gate_cfg: RelocalizationGateConfig {
-                max_alignment_translation_m: 0.15,
-                max_alignment_yaw_rad: 2.0_f64.to_radians(),
+                max_alignment_translation_m: 0.60,
+                max_alignment_yaw_rad: 8.0_f64.to_radians(),
                 max_alignment_tilt_rad: 5.0_f64.to_radians(),
                 ..RelocalizationGateConfig::default()
             },
@@ -699,6 +805,8 @@ impl LtlioBackend {
             pending_relocalized_link: false,
             last_imu_stamp_s: f64::NEG_INFINITY,
             last_lidar_stamp_s: f64::NEG_INFINITY,
+            consecutive_imu_rollbacks: 0,
+            consecutive_lidar_rollbacks: 0,
             imu_samples_since_lidar: 0,
             latest_registered_body: Vec::new(),
             last_map_geometry_revision: 0,
@@ -711,6 +819,7 @@ impl LtlioBackend {
             frontend_anchored: false,
             map_bounds_margin_m: DEFAULT_MAP_BOUNDS_MARGIN_M,
             max_lidar_buffer: DEFAULT_MAX_LIDAR_BUFFER,
+            max_sensor_time_jump_s: DEFAULT_MAX_SENSOR_TIME_JUMP_S,
             pending_lidar: VecDeque::new(),
             outputs,
             async_relocalize: None,
@@ -856,7 +965,7 @@ impl LtlioBackend {
 
     pub fn set_map_icp_config(&mut self, cfg: MapIcpConfig) {
         if let Ok(mut guard) = self.relocalizer.lock() {
-            let mut rcfg = NativeRelocalizerConfig::default();
+            let mut rcfg = guard.config();
             rcfg.map_icp = cfg;
             rcfg.chunk_size_m = self.chunk_size_m;
             rcfg.min_points_for_chunking = self.min_points_for_chunking;
@@ -876,7 +985,7 @@ impl LtlioBackend {
         self.chunk_size_m = chunk_size_m;
         self.min_points_for_chunking = min_points_for_chunking;
         if let Ok(mut guard) = self.relocalizer.lock() {
-            let mut rcfg = NativeRelocalizerConfig::default();
+            let mut rcfg = guard.config();
             rcfg.map_icp = self.map_icp.config();
             rcfg.chunk_size_m = chunk_size_m;
             rcfg.min_points_for_chunking = min_points_for_chunking;
@@ -924,20 +1033,7 @@ impl LtlioBackend {
     }
 
     pub fn start_odometry(&mut self) -> Status {
-        let st = self.reset();
-        if !st.ok {
-            return st;
-        }
-        let st = self.set_mode(SlamMode::Mapping, "");
-        if !st.ok {
-            return st;
-        }
-        let st = self.pause_mapping(true);
-        if st.ok {
-            self.odometry_only = true;
-            self.outputs.global_map_state = "odometry_only".to_owned();
-        }
-        st
+        <Self as SlamBackend>::start_odometry(self)
     }
 
     pub fn start_mapping(&mut self) -> Status {
@@ -993,13 +1089,14 @@ impl LtlioBackend {
                 true,
             )
         };
-        self.apply_relocalize_outcome(outcome, true)
+        self.apply_relocalize_outcome(outcome, true, Some(odom_body))
     }
 
     fn apply_relocalize_outcome(
         &mut self,
         outcome: RelocalizeOutcome,
         alignment_update: bool,
+        odom_body: Option<Pose3d>,
     ) -> Status {
         let icp = &outcome.icp;
         self.outputs.relocalization_engine = outcome.engine.clone();
@@ -1065,6 +1162,11 @@ impl LtlioBackend {
         } else {
             &self.reloc_gate_cfg
         };
+        let current_map_body = if alignment_update {
+            odom_body.map(|ob| compose_poses(&current_map_odom, &ob))
+        } else {
+            None
+        };
         let gate_in = RelocalizationGateInput {
             converged: icp.converged,
             fitness: icp.fitness,
@@ -1074,6 +1176,8 @@ impl LtlioBackend {
             alignment_update,
             current_map_odom,
             candidate_map_odom: outcome.map_odom,
+            current_map_body,
+            candidate_map_body: current_map_body.map(|_| outcome.map_body),
         };
         let decision = evaluate_relocalization_gate(gate_cfg, &gate_in);
         if !decision.accepted {
@@ -1117,10 +1221,18 @@ impl LtlioBackend {
             self.outputs.confidence = self.outputs.localization_quality;
             self.outputs.reason = "tracking".to_owned();
         }
+        if !alignment_update {
+            self.reloc_attempt = 0;
+            self.localizing_since = None;
+            self.reloc_progress.reset();
+        }
         Status::ok(outcome.message)
     }
 
     fn sync_online_loop_outputs(&mut self, stamp_s: f64) {
+        let prev_loops = self.outputs.global_map_loops;
+        let prev_optimizations = self.outputs.global_map_optimizations;
+        let prev_map_odom = self.outputs.map_odom_tf.as_ref().map(|t| t.pose);
         let sum = self.online_loop.summary();
         self.outputs.global_map_revision = sum.revision;
         self.outputs.global_map_keyframes = sum.keyframes;
@@ -1145,11 +1257,47 @@ impl LtlioBackend {
             self.outputs.global_map_cloud = Some(Arc::new(preview));
             if let Some(map_odom) = sum.latest_map_odom {
                 if self.mode == SlamMode::Mapping && !self.pending_relocalized_link {
+                    let tf_shifted = prev_map_odom.is_some_and(|prev| {
+                        let d_trans = ((map_odom.x - prev.x).powi(2)
+                            + (map_odom.y - prev.y).powi(2)
+                            + (map_odom.z - prev.z).powi(2))
+                        .sqrt();
+                        let q_dot = (map_odom.qx * prev.qx
+                            + map_odom.qy * prev.qy
+                            + map_odom.qz * prev.qz
+                            + map_odom.qw * prev.qw)
+                            .abs();
+                        d_trans > 1e-3 || q_dot < 0.999_999
+                    });
                     self.outputs.map_odom_tf = Some(Transform3d {
                         frame_id: self.slam_config.map_frame.clone(),
                         child_frame_id: self.slam_config.odom_frame.clone(),
                         pose: map_odom,
                     });
+                    // Online loop closure shifted map->odom: bump source_epoch & map_frame_jump
+                    // so mapd resets live grids and navd observes the frame jump cleanly, and
+                    // recompute map_cloud_map in the post-loop frame for this tick.
+                    if tf_shifted
+                        && (sum.loops > prev_loops
+                            || sum.optimizations > prev_optimizations
+                            || prev_map_odom.is_some())
+                    {
+                        self.outputs.source_epoch = new_source_epoch();
+                        self.outputs.map_frame_jump = true;
+                        self.outputs.map_frame_jump_sequence += 1;
+                        if !self.latest_registered_body.is_empty() {
+                            if let Some(odom_pose) = self.outputs.odometry_odom_body.as_ref() {
+                                let map_body = compose_poses(&map_odom, odom_pose);
+                                self.outputs.map_cloud_map =
+                                    Some(Arc::new(Self::transform_body_to_map(
+                                        &self.latest_registered_body,
+                                        &map_body,
+                                        stamp_s,
+                                        &self.slam_config.map_frame,
+                                    )));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1170,6 +1318,15 @@ impl LtlioBackend {
         } else {
             "unloaded".to_owned()
         };
+        if self.mode == SlamMode::Localization {
+            // Switching saved maps invalidates any previous map->odom transform.
+            self.outputs.map_odom_tf = None;
+            self.outputs.state = SlamState::Localizing;
+            self.outputs.confidence = 0.0;
+            self.outputs.reason = "awaiting_relocalization".to_owned();
+            self.outputs.source_epoch = new_source_epoch();
+            self.localizing_since = Some(Instant::now());
+        }
         let cloud_pts: Vec<PointXyzit> = reloc
             .saved_map_cloud()
             .iter()
@@ -1317,13 +1474,23 @@ impl LtlioBackend {
         self.frontend.reset();
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
+        self.consecutive_imu_rollbacks = 0;
+        self.consecutive_lidar_rollbacks = 0;
         self.imu_samples_since_lidar = 0;
         self.latest_registered_body.clear();
         self.pending_relocalized_link = false;
         self.frontend_anchor = Pose3d::default();
         self.frontend_anchored = false;
         self.pending_lidar.clear();
-        self.outputs.map_odom_tf = None;
+        self.outputs.map_odom_tf = if self.odometry_only {
+            Some(Transform3d {
+                frame_id: self.slam_config.map_frame.clone(),
+                child_frame_id: self.slam_config.odom_frame.clone(),
+                pose: Pose3d::default(),
+            })
+        } else {
+            None
+        };
         self.outputs.odometry_odom_body = None;
         self.outputs.odometry_twist_body = None;
         self.outputs.state_estimation_at_scan = None;
@@ -1342,6 +1509,17 @@ impl LtlioBackend {
         self.outputs.state = SlamState::Initializing;
         self.outputs.confidence = 0.0;
         self.outputs.reason = "frontend_runaway_reset".to_owned();
+    }
+
+    fn handle_sensor_time_jump(&mut self, detail: &str) {
+        eprintln!("ltlio_backend: sensor time discontinuity ({detail}); resetting frontend");
+        if self.mode == SlamMode::Localization || self.odometry_only {
+            self.reset_frontend_keeping_map();
+            self.outputs.reason = "sensor_time_jump_relocalization_required".to_owned();
+        } else {
+            let _ = self.reset();
+            self.outputs.reason = "sensor_time_jump_reset_mapping".to_owned();
+        }
     }
 
     fn process_ready_lidar(&mut self, frame: &LidarFrame) -> Status {
@@ -1460,13 +1638,18 @@ impl LtlioBackend {
                 self.reset_frontend_keeping_map();
                 return Status::ok("frontend_runaway_reset");
             }
-            self.outputs.state = if scan_out.lidar_update_diag.consecutive_rejections >= 5 {
-                SlamState::Lost
+            let next_state = rejected_scan_state(
+                self.outputs.state,
+                scan_out.lidar_update_diag.consecutive_rejections,
+            );
+            self.outputs.state = next_state;
+            if next_state == SlamState::Tracking {
+                self.outputs.confidence = (self.outputs.confidence * 0.75).max(0.3);
+                self.outputs.reason = "tracking_imu_bridge".to_owned();
             } else {
-                SlamState::Degraded
-            };
-            self.outputs.confidence = 0.0;
-            self.outputs.reason = scan_out.lidar_update_diag.rejection_reason.clone();
+                self.outputs.confidence = 0.0;
+                self.outputs.reason = scan_out.lidar_update_diag.rejection_reason.clone();
+            }
         } else {
             let speed = norm3(scan_out.state.v);
             let _ = speed;
@@ -1569,6 +1752,7 @@ impl SlamBackend for LtlioBackend {
             self.t_bi = rt_params.t_bi;
             self.map_bounds_margin_m = rt_params.map_bounds_margin_m;
             self.max_lidar_buffer = rt_params.max_lidar_buffer;
+            self.max_sensor_time_jump_s = rt_params.max_sensor_time_jump_s;
         }
         self.recompute_extrinsics();
         self.frontend_anchor = Pose3d::default();
@@ -1588,9 +1772,13 @@ impl SlamBackend for LtlioBackend {
 
     fn set_mode(&mut self, mode: SlamMode, map_path: &str) -> Status {
         self.cancel_relocalize_async();
+        self.reloc_attempt = 0;
+        self.reloc_progress.reset();
         self.mode = mode;
         match mode {
             SlamMode::Mapping => {
+                self.odometry_only = false;
+                self.localizing_since = None;
                 self.mapping_paused = false;
                 self.outputs.state = if self.frontend.is_map_ready() {
                     SlamState::Tracking
@@ -1620,13 +1808,35 @@ impl SlamBackend for LtlioBackend {
                 }
                 self.odometry_only = false;
                 self.mapping_paused = true;
+                self.localizing_since = Some(Instant::now());
                 self.outputs.map_odom_tf = None;
                 self.outputs.state = SlamState::Localizing;
                 self.outputs.confidence = 0.0;
                 self.outputs.reason = "awaiting_relocalization".to_owned();
+                self.outputs.source_epoch = new_source_epoch();
+                if self.outputs.map_loaded {
+                    self.outputs.relocalization_state = "ready".to_owned();
+                }
                 Status::ok("mode_localization")
             }
         }
+    }
+
+    fn start_odometry(&mut self) -> Status {
+        let st = self.reset();
+        if !st.ok {
+            return st;
+        }
+        let st = self.set_mode(SlamMode::Mapping, "");
+        if !st.ok {
+            return st;
+        }
+        let st = self.pause_mapping(true);
+        if st.ok {
+            self.odometry_only = true;
+            self.outputs.global_map_state = "odometry_only".to_owned();
+        }
+        st
     }
 
     fn pause_mapping(&mut self, paused: bool) -> Status {
@@ -1682,6 +1892,7 @@ impl SlamBackend for LtlioBackend {
         self.mode = SlamMode::Localization;
         self.odometry_only = false;
         self.mapping_paused = true;
+        self.localizing_since = Some(Instant::now());
         self.outputs.map_odom_tf = None;
         self.outputs.state = SlamState::Localizing;
         self.outputs.reason = "mapping_restored_relocalization_required".to_owned();
@@ -1700,15 +1911,41 @@ impl SlamBackend for LtlioBackend {
             self.outputs.dropped_imu_frames += 1;
             return Status::error("nonfinite_imu_timestamp");
         }
-        if self.last_imu_stamp_s.is_finite() && sample.stamp_s < self.last_imu_stamp_s {
-            self.outputs.imu_rollback_count += 1;
-            return Status::error("imu_timestamp_rollback");
+        if self.last_imu_stamp_s.is_finite() {
+            let dt = sample.stamp_s - self.last_imu_stamp_s;
+            if dt < 0.0 {
+                self.outputs.imu_rollback_count += 1;
+                self.consecutive_imu_rollbacks = self.consecutive_imu_rollbacks.saturating_add(1);
+                if -dt > self.max_sensor_time_jump_s
+                    || self.consecutive_imu_rollbacks >= SUSTAINED_IMU_ROLLBACK_RESET
+                {
+                    self.handle_sensor_time_jump("imu_backward_jump");
+                } else {
+                    return Status::error("imu_timestamp_rollback");
+                }
+            } else if dt > self.max_sensor_time_jump_s {
+                self.handle_sensor_time_jump("imu_forward_jump");
+            } else if self.frontend.is_imu_initialized()
+                && self.frontend.config().imu.max_imu_gap_s > 0.0
+                && dt > self.frontend.config().imu.max_imu_gap_s
+            {
+                self.handle_sensor_time_jump("imu_gap_exceeded");
+            }
+        }
+        self.consecutive_imu_rollbacks = 0;
+
+        let was_initialized = self.frontend.is_imu_initialized();
+        let fed_state = self.frontend.feed_imu(sample);
+        if was_initialized && fed_state.is_none() {
+            // Do not advance last_imu_stamp_s when the frontend rejected this IMU sample.
+            self.outputs.dropped_imu_frames += 1;
+            return Status::error("imu_sample_rejected");
         }
         self.last_imu_stamp_s = sample.stamp_s;
         self.outputs.last_imu_s = sample.stamp_s;
         self.imu_samples_since_lidar += 1;
 
-        if let Some(state) = self.frontend.feed_imu(sample) {
+        if let Some(state) = fed_state {
             self.anchor_frontend_output();
             let pose = self.body_pose_from_imu_state(&state);
             let twist = state_to_body_twist(
@@ -1754,21 +1991,33 @@ impl SlamBackend for LtlioBackend {
             self.outputs.dropped_lidar_frames += 1;
             return Status::error("nonfinite_lidar_timestamp");
         }
-        if self.last_lidar_stamp_s.is_finite() && frame.stamp_s < self.last_lidar_stamp_s {
-            self.outputs.lidar_rollback_count += 1;
-            return Status::error("lidar_timestamp_rollback");
+        if self.last_lidar_stamp_s.is_finite() {
+            let dt = frame.stamp_s - self.last_lidar_stamp_s;
+            if dt < 0.0 {
+                self.outputs.lidar_rollback_count += 1;
+                self.consecutive_lidar_rollbacks =
+                    self.consecutive_lidar_rollbacks.saturating_add(1);
+                if -dt > self.max_sensor_time_jump_s
+                    || self.consecutive_lidar_rollbacks >= SUSTAINED_LIDAR_ROLLBACK_RESET
+                {
+                    self.handle_sensor_time_jump("lidar_backward_jump");
+                } else {
+                    return Status::error("lidar_timestamp_rollback");
+                }
+            } else if dt > self.max_sensor_time_jump_s {
+                self.handle_sensor_time_jump("lidar_forward_jump");
+            } else if dt > 3.0
+                && self.frontend.is_imu_initialized()
+                && (self.mode == SlamMode::Localization || self.odometry_only)
+            {
+                eprintln!(
+                    "ltlio_backend: LiDAR gap {:.2}s exceeded 3.0s; resetting frontend",
+                    dt
+                );
+                self.reset_frontend_keeping_map();
+            }
         }
-        if self.last_lidar_stamp_s.is_finite()
-            && frame.stamp_s - self.last_lidar_stamp_s > 3.0
-            && self.frontend.is_imu_initialized()
-            && (self.mode == SlamMode::Localization || self.odometry_only)
-        {
-            eprintln!(
-                "ltlio_backend: LiDAR gap {:.2}s exceeded 3.0s; resetting frontend",
-                frame.stamp_s - self.last_lidar_stamp_s
-            );
-            self.reset_frontend_keeping_map();
-        }
+        self.consecutive_lidar_rollbacks = 0;
         self.last_lidar_stamp_s = frame.stamp_s;
 
         if !self.frontend.is_imu_initialized() {
@@ -1859,7 +2108,7 @@ impl SlamBackend for LtlioBackend {
                 _ => reloc.global_relocalize(&self.latest_registered_body, &odom_body),
             }
         };
-        self.apply_relocalize_outcome(outcome, alignment_update)
+        self.apply_relocalize_outcome(outcome, alignment_update, Some(odom_body))
     }
 
     fn start_relocalize_async(
@@ -1900,12 +2149,21 @@ impl SlamBackend for LtlioBackend {
         if let Ok(reloc) = self.relocalizer.lock() {
             reloc.clear_cancel();
         }
+        // Reset progress state before spawning so the worker's first phase write is never clobbered.
+        if !alignment_update {
+            self.reloc_attempt = self.reloc_attempt.saturating_add(1);
+            self.reloc_progress.reset();
+            if self.localizing_since.is_none() {
+                self.localizing_since = Some(Instant::now());
+            }
+        }
         let scan_clone = self.latest_registered_body.clone();
         let reloc_arc = Arc::clone(&self.relocalizer);
         let done = Arc::new(AtomicBool::new(false));
         let outcome_slot = Arc::new(Mutex::new(None));
         let done_worker = Arc::clone(&done);
         let outcome_worker = Arc::clone(&outcome_slot);
+        let started_at = Instant::now();
 
         let handle = thread::spawn(move || {
             let outcome = match reloc_arc.lock() {
@@ -1932,6 +2190,8 @@ impl SlamBackend for LtlioBackend {
             global_cancel: self.global_cancel.clone(),
             handle: Some(handle),
             alignment_update,
+            odom_body,
+            started_at,
         });
         Status::ok("async_relocalization_started")
     }
@@ -1948,6 +2208,11 @@ impl SlamBackend for LtlioBackend {
         if let Some(handle) = job.handle.take() {
             let _ = handle.join();
         }
+        if self.outputs.elevator.active {
+            self.outputs.last_relocalization_message =
+                "async_relocalization_transport_changed".to_owned();
+            return Some(Status::error("async_relocalization_transport_changed"));
+        }
         let outcome = job
             .outcome
             .lock()
@@ -1957,7 +2222,7 @@ impl SlamBackend for LtlioBackend {
                 message: "async_relocalization_empty_result".to_owned(),
                 ..RelocalizeOutcome::default()
             });
-        Some(self.apply_relocalize_outcome(outcome, job.alignment_update))
+        Some(self.apply_relocalize_outcome(outcome, job.alignment_update, Some(job.odom_body)))
     }
 
     fn relocalize_async_in_flight(&self) -> bool {
@@ -1992,6 +2257,17 @@ impl SlamBackend for LtlioBackend {
         // Clear one-shot jump flag at the start of the next tick so downstream
         // consumers observe each discrete relocalization jump exactly once.
         self.outputs.map_frame_jump = false;
+        // Detect dead LiDAR while IMU keeps advancing stamp_s.
+        if self.frontend.is_imu_initialized()
+            && self.outputs.state == SlamState::Tracking
+            && self.last_lidar_stamp_s.is_finite()
+            && self.last_imu_stamp_s.is_finite()
+            && self.last_imu_stamp_s - self.last_lidar_stamp_s > 3.0
+        {
+            self.outputs.state = SlamState::Lost;
+            self.outputs.reason = "lidar_stream_stale".to_owned();
+            self.outputs.localization_quality = 0.0;
+        }
         Status::ok_default()
     }
 
@@ -2151,6 +2427,7 @@ impl SlamBackend for LtlioBackend {
             done,
             result,
             handle: Some(handle),
+            started_at: Instant::now(),
         });
         Status::ok("async_load_map_started")
     }
@@ -2185,6 +2462,7 @@ impl SlamBackend for LtlioBackend {
                 *guard = fresh;
                 self.map_icp = Arc::clone(guard.map_icp());
                 self.global_cancel = guard.global_cancel_flag();
+                self.reloc_progress = guard.progress_handle();
                 drop(guard);
                 self.update_saved_map_outputs();
                 Some(Status::ok("map_loaded"))
@@ -2194,7 +2472,51 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn outputs(&self) -> SlamOutputs {
-        self.outputs.clone()
+        let mut out = self.outputs.clone();
+        out.mode = if self.odometry_only {
+            "odometry".to_owned()
+        } else {
+            self.mode.as_str().to_owned()
+        };
+        out.relocalization_progress = if let Some(job) = self.async_load_map.as_ref() {
+            RelocalizationProgressSnapshot {
+                active: true,
+                phase: "loading_map".to_owned(),
+                progress: 0.05,
+                attempt: 1,
+                elapsed_s: job.started_at.elapsed().as_secs_f64(),
+            }
+        } else if let Some(job) = self.async_relocalize.as_ref().filter(|j| !j.alignment_update) {
+            let (phase, progress) = self.reloc_progress.snapshot();
+            RelocalizationProgressSnapshot {
+                active: true,
+                phase: phase.to_owned(),
+                progress: progress.max(0.08),
+                attempt: self.reloc_attempt.max(1),
+                elapsed_s: job.started_at.elapsed().as_secs_f64(),
+            }
+        } else if self.mode == SlamMode::Localization && self.outputs.state == SlamState::Localizing {
+            let elapsed_s = self
+                .localizing_since
+                .map_or(0.0, |t| t.elapsed().as_secs_f64());
+            let (phase, progress, attempt) = if self.outputs.map_odom_tf.is_some() {
+                ("aligning", 0.98, self.reloc_attempt.max(1))
+            } else if self.reloc_attempt > 0 {
+                ("retrying", 0.10, self.reloc_attempt.saturating_add(1))
+            } else {
+                ("waiting_scan", 0.08, 1)
+            };
+            RelocalizationProgressSnapshot {
+                active: true,
+                phase: phase.to_owned(),
+                progress,
+                attempt,
+                elapsed_s,
+            }
+        } else {
+            RelocalizationProgressSnapshot::default()
+        };
+        out
     }
 
     fn map_geometry_snapshot(&mut self) -> Option<MapGeometrySnapshot> {
@@ -2242,10 +2564,15 @@ impl SlamBackend for LtlioBackend {
     fn reset(&mut self) -> Status {
         self.wait_load_map_async();
         self.cancel_relocalize_async();
+        self.reloc_attempt = 0;
+        self.reloc_progress.reset();
+        self.localizing_since = None;
         self.frontend.reset();
         self.online_loop.reset();
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
+        self.consecutive_imu_rollbacks = 0;
+        self.consecutive_lidar_rollbacks = 0;
         self.imu_samples_since_lidar = 0;
         self.latest_registered_body.clear();
         self.pending_relocalized_link = false;
@@ -2286,5 +2613,386 @@ impl SlamBackend for LtlioBackend {
             self.reloc_gate_cfg.min_evaluated_points;
         self.outputs.elevator = self.frontend.elevator_status().clone();
         Status::ok("reset")
+    }
+}
+
+// Schmitt-trigger hysteresis: 1-2 transient rejections while already tracking bridge on IMU;
+// >=3 sustained rejections degrade and >=5 mark tracking lost.
+fn rejected_scan_state(prev_state: SlamState, consecutive_rejections: u64) -> SlamState {
+    if consecutive_rejections >= 5 {
+        SlamState::Lost
+    } else if consecutive_rejections >= 3 || prev_state != SlamState::Tracking {
+        SlamState::Degraded
+    } else {
+        SlamState::Tracking
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    // Verify 1-2 transient rejections while tracking hold Tracking; >=3 degrade and >=5 lose tracking.
+    #[test]
+    fn rejection_hysteresis_filters_single_frame_spikes() {
+        assert_eq!(rejected_scan_state(SlamState::Tracking, 1), SlamState::Tracking);
+        assert_eq!(rejected_scan_state(SlamState::Tracking, 2), SlamState::Tracking);
+        assert_eq!(rejected_scan_state(SlamState::Tracking, 3), SlamState::Degraded);
+        assert_eq!(rejected_scan_state(SlamState::Tracking, 4), SlamState::Degraded);
+        assert_eq!(rejected_scan_state(SlamState::Tracking, 5), SlamState::Lost);
+        // Non-tracking states (e.g. recovering from Degraded/Lost) cannot mask rejections as Tracking.
+        assert_eq!(rejected_scan_state(SlamState::Degraded, 1), SlamState::Degraded);
+        assert_eq!(rejected_scan_state(SlamState::Lost, 1), SlamState::Degraded);
+        assert_eq!(rejected_scan_state(SlamState::Localizing, 1), SlamState::Degraded);
+    }
+
+    // Verify odometry_only frontend reset restores identity map_odom_tf instead of clearing TF.
+    #[test]
+    fn odometry_reset_restores_identity_tf() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        let dyn_backend: &mut dyn SlamBackend = &mut backend;
+        assert!(dyn_backend.start_odometry().ok);
+        assert!(backend.odometry_only);
+        assert_eq!(backend.outputs().mode, "odometry");
+
+        backend.reset_frontend_keeping_map();
+        let after = backend.outputs();
+        assert_eq!(after.mode, "odometry");
+        let tf = after.map_odom_tf.expect("odometry reset must keep identity TF");
+        assert_eq!(tf.pose, Pose3d::default());
+
+        // Localization reset must still clear map_odom_tf until relocalized.
+        backend.odometry_only = false;
+        backend.mode = SlamMode::Localization;
+        backend.reset_frontend_keeping_map();
+        assert!(backend.outputs().map_odom_tf.is_none());
+    }
+
+    // Verify reset clears relocalization progress state and restore_mapping_loaded starts elapsed timer.
+    #[test]
+    fn reloc_progress_reset_and_restore() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+
+        backend.reloc_attempt = 4;
+        backend
+            .reloc_progress
+            .set(crate::native_relocalizer::RELOC_PHASE_GLOBAL_SEARCH, 500);
+        backend.localizing_since = Some(Instant::now() - std::time::Duration::from_secs(5));
+        assert!(backend.reset().ok);
+        assert_eq!(backend.reloc_attempt, 0);
+        assert!(backend.localizing_since.is_none());
+        assert_eq!(backend.reloc_progress.snapshot().0, "waiting_scan");
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-restore-progress-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let mut ol = OnlineLoopBackend::new(OnlineMappingConfig::default()).expect("online loop");
+        let sparse = vec![PointXyzit {
+            x: 1.0,
+            y: 0.5,
+            z: 0.2,
+            intensity: 1.0,
+            offset_time_ns: 0,
+            line: 0,
+            tag: 0,
+        }];
+        ol.append_keyframe(1.0, &Pose3d::default(), None, &sparse, false)
+            .expect("append keyframe");
+        ol.write_archive(&dir, &[], [0.0; 3])
+            .expect("write archive");
+        let map_pcd = dir.join("map.pcd");
+        let restore_st = backend.restore_mapping_loaded(map_pcd.to_str().unwrap());
+        assert!(restore_st.ok, "restore_mapping_loaded failed: {}", restore_st.message);
+        assert!(backend.localizing_since.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let progress = backend.outputs().relocalization_progress;
+        assert!(progress.active);
+        assert_eq!(progress.phase, "waiting_scan");
+        assert_eq!(progress.attempt, 1);
+        assert!(progress.elapsed_s > 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Verify worker phase written during async global relocalization is not clobbered by spawn-time reset.
+    #[test]
+    fn async_reloc_keeps_worker_phase() {
+        use crate::native_relocalizer::GlobalLocalizationResult;
+
+        struct BarrierLocalizer {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl GlobalLocalizer for BarrierLocalizer {
+            fn available(&self) -> bool {
+                true
+            }
+            fn set_map(&mut self, _: &[ChunkPoint]) -> Result<(), String> {
+                Ok(())
+            }
+            fn has_map(&self) -> bool {
+                true
+            }
+            fn localize(&self, _: &[ChunkPoint], _: &[f64; 9]) -> GlobalLocalizationResult {
+                self.entered.wait();
+                self.release.wait();
+                GlobalLocalizationResult {
+                    success: false,
+                    message: "mock_done".to_owned(),
+                    ..GlobalLocalizationResult::default()
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-async-progress-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut backend = LtlioBackend::with_global_localizer(Box::new(BarrierLocalizer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.load_map(map_pcd.to_str().unwrap()).ok);
+        backend.outputs.odometry_odom_body = Some(Pose3d::default());
+        backend.latest_registered_body = vec![ChunkPoint {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+        }];
+
+        let st = backend.start_relocalize_async(None, RelocalizationSearch::Global);
+        assert!(st.ok, "start_relocalize_async failed: {}", st.message);
+        entered.wait();
+        let snap = backend.outputs().relocalization_progress;
+        assert!(snap.active);
+        assert_eq!(snap.phase, "global_search");
+        assert_eq!(snap.attempt, 1);
+        release.wait();
+        backend.cancel_relocalize_async();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Async relocalization completing after elevator entry must be discarded without updating map->odom.
+    #[test]
+    fn async_reloc_discards_result_on_elevator_entry() {
+        use crate::native_relocalizer::GlobalLocalizationResult;
+
+        struct SucceedingBarrierLocalizer {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl GlobalLocalizer for SucceedingBarrierLocalizer {
+            fn available(&self) -> bool {
+                true
+            }
+            fn set_map(&mut self, _: &[ChunkPoint]) -> Result<(), String> {
+                Ok(())
+            }
+            fn has_map(&self) -> bool {
+                true
+            }
+            fn localize(&self, _: &[ChunkPoint], _: &[f64; 9]) -> GlobalLocalizationResult {
+                self.entered.wait();
+                self.release.wait();
+                GlobalLocalizationResult {
+                    success: true,
+                    pose_col_major: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 0.0,
+                        1.0,
+                    ],
+                    score_percentage: 0.95,
+                    message: "mock_ok".to_owned(),
+                    ..GlobalLocalizationResult::default()
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-elev-discard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut backend = LtlioBackend::with_global_localizer(Box::new(SucceedingBarrierLocalizer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.load_map(map_pcd.to_str().unwrap()).ok);
+        backend.outputs.odometry_odom_body = Some(Pose3d::default());
+        backend.latest_registered_body = vec![ChunkPoint {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+        }];
+
+        assert!(backend.start_relocalize_async(None, RelocalizationSearch::Global).ok);
+        entered.wait();
+        backend.outputs.elevator.active = true;
+        release.wait();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let completed = loop {
+            if let Some(st) = backend.poll_relocalize_async() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "async relocalize timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!completed.ok);
+        assert_eq!(completed.message, "async_relocalization_transport_changed");
+        assert!(backend.outputs().map_odom_tf.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // YAML bbs3d overrides merge over defaults and survive async map loads.
+    #[test]
+    fn profile_bbs3d_config_survives_async_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-bbs3d-cfg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(
+            dir.join("common.yaml"),
+            "slam:\n  global_relocalization_max_fitness: 0.0144\n  global_relocalization_min_overlap: 0.80\n  bbs3d:\n    min_level_res: 0.2\n    max_level: 5\n    trans_search_margin: 1.0\n    roll_pitch_margin_rad: 0.02\n    score_threshold: 0.75\n    source_voxel_size: 0.5\n    source_max_range: 8.0\n    timeout_ms: 30000\n    num_threads: 2\n",
+        )
+        .expect("write common yaml");
+        let cfg_path = dir.join("slam_outdoor.yaml");
+        fs::write(
+            &cfg_path,
+            "defaults: common.yaml\nglobal_relocalization_max_fitness: 0.04\nglobal_relocalization_min_overlap: 0.65\nbbs3d:\n  min_level_res: 0.5\n  max_level: 6\n  source_max_range: 20.0\n  roll_pitch_margin_rad: 0.05\n  score_threshold: 0.65\n  timeout_ms: 15000\n  num_threads: 4\n",
+        )
+        .expect("write yaml");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let mut backend = LtlioBackend::new();
+        let mut slam_cfg = SlamConfig::default();
+        slam_cfg.config_path = cfg_path.to_string_lossy().into_owned();
+        assert!(backend.configure(&slam_cfg).ok);
+
+        {
+            let reloc = backend.relocalizer.lock().unwrap();
+            let bbs = reloc.bbs3d_config().expect("bbs3d config");
+            assert!((bbs.source_max_range - 20.0).abs() < 1e-9);
+            assert!((bbs.min_level_res - 0.5).abs() < 1e-9);
+            assert_eq!(bbs.max_level, 6);
+            assert!((bbs.trans_search_margin - 1.0).abs() < 1e-9);
+            assert!((bbs.source_voxel_size - 0.5).abs() < 1e-9);
+            assert!((bbs.roll_pitch_margin - 0.05).abs() < 1e-9);
+            assert!((bbs.score_threshold - 0.65).abs() < 1e-9);
+            assert_eq!(bbs.timeout_ms, 15_000);
+            assert_eq!(bbs.num_threads, 4);
+            assert!((reloc.config().global_max_fitness - 0.04).abs() < 1e-9);
+            assert!((reloc.config().global_min_overlap - 0.65).abs() < 1e-9);
+        }
+
+        assert!(backend.start_load_map_async(map_pcd.to_str().unwrap()).ok);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(st) = backend.poll_load_map_async() {
+                assert!(st.ok, "async map load failed: {}", st.message);
+                break;
+            }
+            assert!(Instant::now() < deadline, "async map load timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let reloc = backend.relocalizer.lock().unwrap();
+        let bbs = reloc.bbs3d_config().expect("bbs3d config after async load");
+        assert!((bbs.source_max_range - 20.0).abs() < 1e-9);
+        assert_eq!(bbs.timeout_ms, 15_000);
+        assert_eq!(bbs.num_threads, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // IMU gap / backward clock jump triggers recovery reset; mid-turn init is rejected.
+    #[test]
+    fn imu_gap_jump_recovery_and_turn_init_guard() {
+        let mut backend = LtlioBackend::new();
+        let mut fe = LtlioFrontendConfig::default();
+        fe.imu.imu_init_samples = 5;
+        fe.imu.static_acc_thresh = 0.3;
+        fe.imu.static_gyro_thresh = 0.02;
+        fe.imu.max_imu_gap_s = 0.25;
+        backend.configure_frontend(fe);
+        assert!(backend.configure(&SlamConfig::default()).ok);
+
+        let mk_imu = |stamp_s: f64, gz: f64| ImuSample {
+            stamp_s,
+            ax: 0.0,
+            ay: 0.0,
+            az: 9.81,
+            gx: 0.0,
+            gy: 0.0,
+            gz,
+            ..ImuSample::default()
+        };
+
+        // Constant turning (0.5 rad/s) must NOT pass static IMU initialization.
+        for i in 0..8 {
+            let _ = backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01, 0.5));
+        }
+        assert!(!backend.frontend().is_imu_initialized());
+
+        // Stationary samples flush any leftover turning samples and initialize cleanly.
+        for i in 0..10 {
+            assert!(backend.feed_imu(&mk_imu(2.0 + i as f64 * 0.01, 0.005)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+
+        // Forward IMU gap > 0.25 s triggers clean reset instead of ESKF blowup.
+        let _ = backend.feed_imu(&mk_imu(2.60, 0.0));
+        assert!(!backend.frontend().is_imu_initialized());
+        assert_eq!(backend.outputs().reason, "sensor_time_jump_reset_mapping");
+
+        // Re-initialize at t = 2.6..2.65, then backward jump > 5 s recovers instead of wedging.
+        for i in 1..=6 {
+            assert!(backend.feed_imu(&mk_imu(2.60 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+        for i in 0..6 {
+            assert!(backend.feed_imu(&mk_imu(100.0 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+        for i in 0..6 {
+            assert!(backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01, 0.0)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
     }
 }

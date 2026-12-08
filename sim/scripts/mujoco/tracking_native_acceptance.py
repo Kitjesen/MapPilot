@@ -19,15 +19,15 @@ for path in (ROOT, SRC):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from sim.scripts.mujoco.product_acceptance import (  # noqa: E402
+from sim.scripts.mujoco.product_acceptance import (
     AcceptanceTarget,
     classify_evidence,
     validate_product_contract,
 )
 
-from lingtu.sdk.client import LingTuClient  # noqa: E402
-from lingtu.sim.acceptance import validate_runner_plan  # noqa: E402
-from lingtu.sim.switch import _load_committed_plan  # noqa: E402
+from lingtu.sdk.client import LingTuClient
+from lingtu.sim.acceptance import validate_runner_plan
+from lingtu.sim.switch import _load_committed_plan
 
 DEFAULT_MANIFEST = ROOT / "config" / "acceptance" / "mujoco" / "tracking.json"
 REPORT_SCHEMA = "lingtu.mujoco.tracking_native_acceptance.report.v1"
@@ -70,8 +70,10 @@ def _current_identity(plan: Any, run_plan_path: Path) -> tuple[Path, str]:
         raise ValueError("strict tracking acceptance requires a committed current RunPlan")
     if committed.path != exact:
         raise ValueError("strict tracking acceptance RunPlan is not current")
-    if (committed.plan, committed.plan.product, committed.plan.env) != (plan, "tracking", "sim"):
+    if (committed.plan, committed.plan.product, committed.plan.env) != (plan, "nav", "sim"):
         raise ValueError("strict tracking acceptance current identity does not match the RunPlan")
+    if committed.plan.product_variant != "semantic":
+        raise ValueError("strict tracking acceptance requires the semantic nav variant")
     return root, committed.product_session_id
 
 
@@ -88,7 +90,7 @@ def _gateway_identity(client: LingTuClient, product_session_id: str) -> dict[str
     if not isinstance(contract, Mapping) or (
         contract.get("product"),
         contract.get("product_session_id"),
-    ) != ("tracking", product_session_id):
+    ) != ("nav", product_session_id):
         raise RuntimeError("Gateway readiness identity does not match the tracking RunPlan")
     dataflow = client._get("/api/v1/runtime/dataflow")
     run_plan = dataflow.get("run_plan")
@@ -97,7 +99,7 @@ def _gateway_identity(client: LingTuClient, product_session_id: str) -> dict[str
         dataflow.get("authoritative") is not True
         or dataflow.get("available") is not True
         or not isinstance(identity, Mapping)
-        or (identity.get("product"), identity.get("env")) != ("tracking", "sim")
+        or (identity.get("product"), identity.get("env")) != ("nav", "sim")
     ):
         raise RuntimeError("Gateway dataflow identity does not match the tracking RunPlan")
     return {"readiness": dict(contract), "dataflow_identity": dict(identity)}
@@ -392,13 +394,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ROOT,
                 args.run_plan,
                 manifest_path,
-                expected_products=("tracking",),
+                expected_products=("nav",),
             )
             if args.run_plan is not None
             else None
         )
         validate_product_contract(
-            AcceptanceTarget("tracking", Path(__file__).resolve(), manifest_path),
+            AcceptanceTarget("nav", Path(__file__).resolve(), manifest_path),
             plan=plan,
         )
         manifest = _load_json(manifest_path)

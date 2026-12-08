@@ -1,5 +1,5 @@
 {
-  "urdf": "web/public/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf",
+  "urdf": "tools/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf",
   "model_name": "go2_raised_nominal",
   "primitive_count": 17,
   "representation": "source primitive with conservative per-part OBB broad phase",
@@ -24,7 +24,7 @@
     "RL_calf_joint": -1.3934737048264099
   },
   "model_report": {
-    "urdf": "web/public/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf",
+    "urdf": "tools/assets/robots/go2/urdf/go2_mid360_raised_frame.urdf",
     "source_collision_count": 32,
     "imported_collision_count": 32,
     "collision_links": [

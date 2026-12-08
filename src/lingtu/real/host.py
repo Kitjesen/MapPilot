@@ -28,6 +28,11 @@ def run(stop_event: threading.Event | None = None) -> int:
 
         system.start()
 
+        if gateway is not None and os.environ.get("LINGTU_MODE_RECONCILER_ENABLED", "1") != "0":
+            start_reconciler = getattr(gateway, "start_mode_reconciler", None)
+            if callable(start_reconciler):
+                start_reconciler()
+
         if gateway is None or not callable(getattr(gateway, "_run_server", None)):
             event.wait()
             return 0
@@ -67,8 +72,9 @@ def _load_plan(environment: Mapping[str, str]) -> RunPlan:
         from lingtu.assembly.profiles import load_profile
 
         robot = str(environment.get("LINGTU_ROBOT") or "").strip() or None
-        raw_profile = str(environment.get("LINGTU_PROFILE") or "standard").strip().lower()
-        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else "standard")
+        default_profile = "semantic" if environment.get("LINGTU_AGENT_SIDECAR") == "1" else "standard"
+        raw_profile = str(environment.get("LINGTU_PROFILE") or default_profile).strip().lower()
+        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else default_profile)
         plan = compile_profile_run_plan(
             profile_spec.name,
             "real",

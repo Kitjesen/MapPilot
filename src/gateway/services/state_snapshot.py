@@ -9,6 +9,7 @@ from gateway.services.app_bootstrap import (
     CLIENT_LINKS,
     _map_summary,
     _media_summary,
+    client_links,
 )
 from gateway.services.runtime_facts import capture_runtime_facts
 from gateway.services.runtime_status import build_localization_status_from_parts, safe_lease, safe_session
@@ -19,9 +20,14 @@ STATE_SNAPSHOT_SCHEMA_VERSION = 4
 
 def build_state_snapshot(gw: Any) -> dict[str, Any]:
     """Return the current session, localization, and navigation snapshot."""
+    from gateway.navigation.commands import navigation_commands
     from gateway.routes.mode import mode_status_payload
 
-    mode = mode_status_payload(gw)
+    mode = (
+        mode_status_payload(gw)
+        if getattr(gw, "_mode_controller", None) is not None or navigation_commands(gw) is not None
+        else None
+    )
     facts = capture_runtime_facts(gw)
     now = facts["ts"]
     teleop_clients = gw._teleop_client_count()
@@ -72,5 +78,5 @@ def build_state_snapshot(gw: Any) -> dict[str, Any]:
             "endpoint": CLIENT_LINKS["path"],
         },
         "media": _media_summary(gw),
-        "links": dict(CLIENT_LINKS),
+        "links": client_links(gw),
     }

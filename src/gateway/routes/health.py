@@ -5,21 +5,46 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import shutil
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Query
 from fastapi.responses import JSONResponse
 
 from gateway.schemas import HealthResponse, LivenessResponse, ReadinessResponse
-from gateway.services.health_issues import navigation_health_advisories, navigation_health_issues
+from gateway.services.health_issues import (
+    driver_health_issues,
+    navigation_health_advisories,
+    navigation_health_issues,
+    reconcile_health_issues,
+    storage_health_issues,
+)
 from gateway.services.media_status import build_camera_status
 from gateway.services.native_status import read_json_snapshot, read_navigation_status
 from gateway.services.readiness import build_readiness_snapshot
 from gateway.services.traffic import snapshot as traffic_snapshot
 from runtime.contracts import CAMERA_ROLE, LIDAR_ROLE
+
+
+def _probe_storage_issues() -> list[dict[str, Any]]:
+    """Inspect available disk space on the recording/data partition."""
+
+    raw = os.environ.get("LINGTU_RECORDING_ROOT", "").strip() or "~/data/lingtu/recordings"
+    try:
+        candidate = Path(raw).expanduser()
+        while not candidate.exists():
+            parent = candidate.parent
+            if parent == candidate:
+                return []
+            candidate = parent
+        usage = shutil.disk_usage(candidate)
+    except OSError:
+        return []
+    return storage_health_issues(usage.free, usage.total, path=str(candidate))
 
 
 def _probe_brainstem() -> dict[str, Any]:
@@ -42,26 +67,43 @@ def _probe_brainstem() -> dict[str, Any]:
     control = payload.get("control")
     control = dict(control) if isinstance(control, Mapping) else {}
     try:
-        stamp_s = float(payload.get("stamp_s"))
         max_age_s = float(os.environ.get("LINGTU_DRIVER_STATUS_MAX_AGE_S", "1.5") or "1.5")
-        age_s = time.time() - stamp_s
     except (TypeError, ValueError):
-        age_s = math.inf
         max_age_s = 1.5
+    raw_bt = payload.get("boottime_ns")
+    if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0:
+        from lingtu.mode_controller import monotonic_boottime_ns
+
+        age_s = (monotonic_boottime_ns() - raw_bt) / 1e9
+    else:
+        try:
+            stamp_s = float(payload.get("stamp_s"))
+            age_s = time.time() - stamp_s
+        except (TypeError, ValueError):
+            age_s = math.inf
     stale = not math.isfinite(age_s) or age_s < -0.05 or age_s > max_age_s
     connected = payload.get("connected") is True
-    owner = str(adapter.get("control_owner") or "").strip()
+    owner = str(adapter.get("control_owner") or "").strip().lower()
+    owner_id = str(adapter.get("control_owner_id") or "").strip()
+    lease_valid = control.get("lease_valid") is True
+    external_owner = (
+        owner == "yunzhuo"
+        or (owner == "grpc" and bool(owner_id) and owner_id != "lingtu-driver")
+    )
     lease_held_externally = (
-        not connected
-        and bool(owner)
-        and (payload.get("last_error") == "lease_missing" or control.get("decision") == "lease_missing")
+        (
+            not connected
+            and bool(owner)
+            and (payload.get("last_error") == "lease_missing" or control.get("decision") == "lease_missing")
+        )
+        or (external_owner and not lease_valid)
     )
     if stale:
         status = "stale"
-    elif connected:
-        status = "connected"
     elif lease_held_externally:
         status = "standby"
+    elif connected:
+        status = "connected"
     else:
         status = "unreachable"
 
@@ -82,6 +124,8 @@ def _probe_brainstem() -> dict[str, Any]:
             "last_error": payload.get("last_error"),
             "status_age_s": round(age_s, 3) if math.isfinite(age_s) else None,
             "stale": stale,
+            "telemetry": dict(payload["telemetry"]) if isinstance(payload.get("telemetry"), Mapping) else None,
+            "health": dict(payload["health"]) if isinstance(payload.get("health"), Mapping) else None,
         }
     )
     return info
@@ -170,6 +214,14 @@ async def _brainstem_health(gw, *, force_live: bool = False) -> dict[str, Any]:
             info = dict(cached)
             info["cached"] = True
             info["cache_age_s"] = round(max(0.0, age), 3)
+            max_age = float(info.get("max_age_s") or 5.0)
+            status_age = info.get("status_age_s")
+            if isinstance(status_age, (int, float)) and (float(status_age) + age) > max_age:
+                scheduled = _start_brainstem_refresh(gw)
+                info["stale"] = True
+                info["status"] = "stale"
+                info["reason"] = "driver_status_stale"
+                info["refreshing"] = bool(scheduled or refreshing)
             return info
         if not force_live:
             scheduled = _start_brainstem_refresh(gw)
@@ -184,12 +236,7 @@ async def _brainstem_health(gw, *, force_live: bool = False) -> dict[str, Any]:
                 "status": "unknown",
                 "source": "lingtu-driver-status",
                 "reason": "driver_status_probe_pending",
-                "driver_status_file": (
-                    os.environ.get("LINGTU_DRIVER_STATUS_FILE", "").strip()
-                    or "/dev/shm/lingtu/driver_status.json"
-                ),
                 "cached": False,
-                "stale": True,
                 "refreshing": bool(scheduled or refreshing),
             }
 
@@ -367,6 +414,12 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
     brainstem_info = await _brainstem_health(gw, force_live=details)
     navigation_status = read_navigation_status() or {}
     issues = navigation_health_issues(navigation_status)
+    if isinstance(brainstem_info, Mapping):
+        issues.extend(driver_health_issues(brainstem_info))
+    mode_ctrl = getattr(gw, "_mode_controller", None)
+    if mode_ctrl is not None and callable(getattr(mode_ctrl, "reconcile_status", None)):
+        issues.extend(reconcile_health_issues(mode_ctrl.reconcile_status()))
+    issues.extend(_probe_storage_issues())
     advisories = navigation_health_advisories(navigation_status)
 
     return {

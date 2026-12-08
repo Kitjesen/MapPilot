@@ -336,11 +336,11 @@ impl RecordingProcessFactory for StdProcessFactory {
 }
 
 // ---------------------------------------------------------------------------
-// Root control lock (directory-based atomic lock)
+// Root control lock (OS advisory lock; auto-released on crash/SIGKILL)
 // ---------------------------------------------------------------------------
 
 struct RootControlLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl RootControlLock {
@@ -364,24 +364,26 @@ impl RootControlLock {
             ));
         }
         let lock_path = root.join(".control.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| {
-                (
-                    "recording_control_busy".into(),
-                    "recording control lock cannot be acquired".into(),
-                )
-            })?;
-        drop(file);
-        Ok(Self { path: lock_path })
-    }
-}
-
-impl Drop for RootControlLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
+            (
+                "recording_catalog_unreadable".into(),
+                format!("recording control lock cannot be opened: {e}"),
+            )
+        })?;
+        file.try_lock().map_err(|_| {
+            (
+                "recording_control_busy".into(),
+                "recording control lock cannot be acquired".into(),
+            )
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -818,6 +820,7 @@ fn cmd_record(args: &[String], self_exe: &Path) -> Result<ExitCode, String> {
         before_ns: opts.incident_before_s * 1_000_000_000,
         after_ns: opts.incident_after_s * 1_000_000_000,
         offset: 0,
+        events_inode: None,
         covered_until: 0,
         pending: Vec::new(),
         workers: Vec::new(),
@@ -831,6 +834,9 @@ fn cmd_record(args: &[String], self_exe: &Path) -> Result<ExitCode, String> {
         }
         let cur = manager.status().map_err(|e| e.message().to_owned())?;
         if cur.state == RecordingState::Failed {
+            if let Some(watch) = incidents {
+                watch.finish();
+            }
             eprintln!("lingtu_recorder: {}", cur.error);
             return Ok(ExitCode::from(4));
         }
@@ -874,6 +880,7 @@ struct IncidentWatch {
     before_ns: u64,
     after_ns: u64,
     offset: u64,
+    events_inode: Option<u64>,
     covered_until: u64,
     pending: Vec<RecordingEvent>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -888,7 +895,20 @@ impl IncidentWatch {
         )
     }
 
+    fn reap_finished_workers(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.workers.len() {
+            if self.workers[idx].is_finished() {
+                let handle = self.workers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     fn poll(&mut self) {
+        self.reap_finished_workers();
         for event in self.read_new_events() {
             if event.level != EventLevel::Incident || event.t_ns <= self.covered_until {
                 continue;
@@ -908,6 +928,13 @@ impl IncidentWatch {
 
     /// The worker has stopped and committed its last segment; save what is left.
     fn finish(mut self) {
+        for event in self.read_new_events() {
+            if event.level != EventLevel::Incident || event.t_ns <= self.covered_until {
+                continue;
+            }
+            self.covered_until = self.window(&event).1;
+            self.pending.push(event);
+        }
         for event in std::mem::take(&mut self.pending) {
             self.job(event).run(false);
         }
@@ -931,15 +958,56 @@ impl IncidentWatch {
 
     fn read_new_events(&mut self) -> Vec<RecordingEvent> {
         use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut file) = File::open(self.session_dir.join("events.jsonl")) else { return Vec::new() };
+        let events_path = self.session_dir.join("events.jsonl");
+        let Ok(mut file) = File::open(&events_path) else {
+            return Vec::new();
+        };
+        let meta = file.metadata().ok();
+        let file_len = meta.as_ref().map_or(0, |m| m.len());
+        #[cfg(unix)]
+        let cur_inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.as_ref().map(|m| m.ino())
+        };
+        #[cfg(not(unix))]
+        let cur_inode: Option<u64> = None;
+
+        let rotated = file_len < self.offset
+            || (cur_inode.is_some()
+                && self.events_inode.is_some()
+                && cur_inode != self.events_inode);
+        let mut out = Vec::new();
+        if rotated {
+            // Drain any unread tail from `events.jsonl.prev` before resetting offset to the new file.
+            let prev_path = self.session_dir.join("events.jsonl.prev");
+            if let Ok(mut prev) = File::open(&prev_path) {
+                let prev_len = prev.metadata().ok().map_or(0, |m| m.len());
+                if prev_len > self.offset && prev.seek(SeekFrom::Start(self.offset)).is_ok() {
+                    let mut prev_text = String::new();
+                    if prev.read_to_string(&mut prev_text).is_ok() {
+                        if let Some(end) = prev_text.rfind('\n') {
+                            out.extend(
+                                prev_text[..end]
+                                    .lines()
+                                    .filter_map(RecordingEvent::parse_line),
+                            );
+                        }
+                    }
+                }
+            }
+            self.offset = 0;
+        }
+        self.events_inode = cur_inode;
+
         let mut text = String::new();
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_string(&mut text).is_err() {
-            return Vec::new();
+            return out;
         }
         // Consume complete lines only; a partially appended line is read next poll.
-        let Some(end) = text.rfind('\n') else { return Vec::new() };
+        let Some(end) = text.rfind('\n') else { return out };
         self.offset += end as u64 + 1;
-        text[..end].lines().filter_map(RecordingEvent::parse_line).collect()
+        out.extend(text[..end].lines().filter_map(RecordingEvent::parse_line));
+        out
     }
 }
 
@@ -1302,6 +1370,31 @@ fn cmd_start(args: &[String], self_exe: &Path) -> Result<ExitCode, (String, Stri
     ))
 }
 
+#[cfg(unix)]
+fn pid_is_lingtu_recorder(pid: i64, manifest_boot_id: &str) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if !manifest_boot_id.is_empty() {
+        let cur = lingtu_recording_core_rs::recording_catalog::host_boot_id();
+        if !cur.is_empty() && cur != manifest_boot_id {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let cmdline = String::from_utf8_lossy(&raw);
+        cmdline.contains("lingtu_recorder")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn cmd_stop_session(session_dir: &Path, timeout_ms: u64, print_manifest: bool) -> Result<ExitCode, String> {
     let mut snap = read_recording_manifest(session_dir).map_err(|e| e.message().to_owned())?;
     if snap.state == "completed" {
@@ -1323,7 +1416,7 @@ fn cmd_stop_session(session_dir: &Path, timeout_ms: u64, print_manifest: bool) -
 
     let _ = fs::write(session_dir.join(MANAGER_STOP_SENTINEL), b"stop\n");
     #[cfg(unix)]
-    if snap.manager_process_id > 0 {
+    if snap.manager_process_id > 0 && pid_is_lingtu_recorder(snap.manager_process_id, &snap.manager_boot_id) {
         unsafe {
             let _ = libc::kill(snap.manager_process_id as libc::pid_t, libc::SIGTERM);
         }
@@ -1705,5 +1798,57 @@ fn main() -> ExitCode {
             eprintln!("lingtu_recorder: unknown command: {other}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Stale .control.lock left by crash/power loss must not deadlock; active lock still blocks peers.
+    #[test]
+    fn root_lock_recovers_stale_file_and_blocks_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "lt-rec-lock-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".control.lock"), b"stale").unwrap();
+
+        let lock1 = RootControlLock::acquire(&dir).expect("stale lock file must be acquirable");
+        let err = RootControlLock::acquire(&dir)
+            .err()
+            .expect("concurrent lock must fail");
+        assert_eq!(err.0, "recording_control_busy");
+        drop(lock1);
+
+        let lock2 = RootControlLock::acquire(&dir).expect("lock must be acquirable after release");
+        drop(lock2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Completed incident export worker handles are reaped during polling to prevent handle leaks.
+    #[test]
+    fn incident_watch_reaps_finished_workers() {
+        let mut watch = IncidentWatch {
+            root: PathBuf::new(),
+            session_dir: PathBuf::new(),
+            session_id: String::new(),
+            context: RecordingContext::default(),
+            before_ns: 0,
+            after_ns: 0,
+            offset: 0,
+            events_inode: None,
+            covered_until: 0,
+            pending: Vec::new(),
+            workers: vec![thread::spawn(|| {}), thread::spawn(|| {})],
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !watch.workers.is_empty() && Instant::now() < deadline {
+            watch.reap_finished_workers();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(watch.workers.is_empty());
     }
 }

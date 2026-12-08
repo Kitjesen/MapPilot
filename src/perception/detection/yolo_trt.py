@@ -6,7 +6,6 @@ import ctypes
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from perception.detection.detector_base import Detection2D
@@ -144,28 +143,7 @@ class YoloTensorRTDetector:
 
     @classmethod
     def _letterbox(cls, bgr: np.ndarray) -> tuple[np.ndarray, float, int, int]:
-        height, width = bgr.shape[:2]
-        scale = min(cls.INPUT_SIZE / height, cls.INPUT_SIZE / width)
-        resized_width = int(round(width * scale))
-        resized_height = int(round(height * scale))
-        resized = cv2.resize(bgr, (resized_width, resized_height), interpolation=cv2.INTER_LINEAR)
-        horizontal = (cls.INPUT_SIZE - resized_width) / 2.0
-        vertical = (cls.INPUT_SIZE - resized_height) / 2.0
-        left = int(round(horizontal - 0.1))
-        right = int(round(horizontal + 0.1))
-        top = int(round(vertical - 0.1))
-        bottom = int(round(vertical + 0.1))
-        padded = cv2.copyMakeBorder(
-            resized,
-            top,
-            bottom,
-            left,
-            right,
-            cv2.BORDER_CONSTANT,
-            value=(114, 114, 114),
-        )
-        rgb = padded[:, :, ::-1].astype(np.float32) / 255.0
-        return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None]), scale, left, top
+        return _letterbox_bgr_to_nchw_f32(bgr, cls.INPUT_SIZE, 114)
 
     def _postprocess(
         self,
@@ -272,6 +250,42 @@ def _py_nms_by_class(
     return keep
 
 
+def _py_letterbox_bgr_to_nchw_f32(
+    bgr: np.ndarray,
+    target_size: int,
+    pad_value: int = 114,
+) -> tuple[np.ndarray, float, int, int]:
+    """Pure-Python/OpenCV reference for BGR letterbox + RGB / 255.0 + NCHW float32."""
+    import cv2
+
+    height, width = bgr.shape[:2]
+    sz = int(target_size)
+    scale = min(sz / height, sz / width)
+    resized_width = int(round(width * scale))
+    resized_height = int(round(height * scale))
+    resized = cv2.resize(bgr, (resized_width, resized_height), interpolation=cv2.INTER_LINEAR)
+    horizontal = (sz - resized_width) / 2.0
+    vertical = (sz - resized_height) / 2.0
+    left = int(round(horizontal - 0.1))
+    right = int(round(horizontal + 0.1))
+    top = int(round(vertical - 0.1))
+    bottom = int(round(vertical + 0.1))
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=(int(pad_value), int(pad_value), int(pad_value)),
+    )
+    rgb = padded[:, :, ::-1].astype(np.float32) / 255.0
+    return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None]), scale, left, top
+
+
 from kernels.perception.vision_core.loader import load_vision_fn
 
 _nms_by_class = load_vision_fn("nms_by_class", _py_nms_by_class)
+_letterbox_bgr_to_nchw_f32 = load_vision_fn(
+    "letterbox_bgr_to_nchw_f32", _py_letterbox_bgr_to_nchw_f32
+)

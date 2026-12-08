@@ -497,12 +497,14 @@ def test_host_bus_map_readiness_accepts_fresh_async_scene_but_rejects_capacity(s
     assert bus.map_readiness() == "map_scene_capacity_rejected"
 
 
+# Sensor-time MapScene stamps may differ from host wall time by an NTP step (no RTC);
+# freshness comes from monotonic receipt, so only invalid stamps are rejected.
 @pytest.mark.parametrize(("env", "scene_offset", "expected"), [
-    ("real", -30.0, "map_scene_timestamp_stale"),
-    ("real", 30.0, "map_scene_timestamp_stale"),
+    ("real", -919.6, None),
+    ("real", 30.0, None),
     ("sim", -30.0, None),
     ("sim", 30.0, None),
-    ("sim", float("nan"), "map_scene_timestamp_stale"),
+    ("real", float("nan"), "map_scene_timestamp_stale"),
     ("sim", float("inf"), "map_scene_timestamp_stale"),
 ])
 def test_host_bus_map_scene_uses_its_environment_clock(env, scene_offset, expected) -> None:
@@ -521,7 +523,9 @@ def test_host_bus_map_scene_uses_its_environment_clock(env, scene_offset, expect
     bus._poll_map_scene()
 
     assert bus.map_readiness() == expected
-    bus._map_health["state_timestamp_s"] -= 30.0
+    bus._map_health["state_timestamp_s"] -= 919.6
+    assert bus.map_readiness() == expected
+    bus._map_health["state_timestamp_s"] = 0.0
     assert bus.map_readiness() == "mapd_state_timestamp_stale"
 
 

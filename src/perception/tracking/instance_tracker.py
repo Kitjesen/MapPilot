@@ -32,9 +32,10 @@ import numpy as np
 
 from memory.spatial.room_inferencer import RoomInferencer
 from runtime.config import get_config
+from runtime.msgs.scene import BELIEF_SIGMA_BASE, BELIEF_SIGMA_DEPTH_COEFF
 from runtime.tf.frames import map_frame_id
 
-from .projection import Detection3D
+from .projection import Detection3D, box_half_extent
 from .scene_graph_builder import SceneGraphBuilder
 from .tracker_knowledge import TrackerKnowledgeEnrichment
 from .tracker_queries import InstanceTrackerQueries
@@ -122,6 +123,9 @@ class InstanceTracker(BeliefPropagationMixin):
         clip_threshold: float | None = None,
         max_objects: int | None = None,
         stale_timeout: float | None = None,
+        dynamic_stale_timeout: float | None = None,
+        dynamic_merge_distance: float | None = None,
+        max_fov_miss_streak: int | None = None,
         max_views: int | None = None,
         knowledge_graph=None,
         use_hungarian_matching: bool | None = None,
@@ -131,12 +135,31 @@ class InstanceTracker(BeliefPropagationMixin):
         dedup_time_window: float | None = None,
     ):
         # Resolve tunable defaults from robot_config.yaml; explicit kwargs win.
-        cfg = get_config().perception.tracking
+        perception_cfg = get_config().perception
+        cfg = perception_cfg.tracking
         self.merge_distance = merge_distance if merge_distance is not None else cfg.merge_distance
         self.iou_threshold = iou_threshold if iou_threshold is not None else cfg.iou_threshold
         self.clip_threshold = clip_threshold if clip_threshold is not None else cfg.clip_threshold
         self.max_objects = max_objects if max_objects is not None else cfg.max_objects
         self.stale_timeout = stale_timeout if stale_timeout is not None else cfg.stale_timeout
+        self.dynamic_stale_timeout = (
+            dynamic_stale_timeout
+            if dynamic_stale_timeout is not None
+            else getattr(cfg, "dynamic_stale_timeout", 3.0)
+        )
+        self.dynamic_merge_distance = (
+            dynamic_merge_distance
+            if dynamic_merge_distance is not None
+            else getattr(cfg, "dynamic_merge_distance", 1.5)
+        )
+        self.max_fov_miss_streak = (
+            max_fov_miss_streak
+            if max_fov_miss_streak is not None
+            else getattr(cfg, "max_fov_miss_streak", 5)
+        )
+        self._dynamic_labels = frozenset(
+            lbl.strip().lower() for lbl in getattr(perception_cfg, "dynamic_labels", ())
+        )
         self.max_views = max_views if max_views is not None else cfg.max_views
 
         # Stage 1a matching improvements (gated; default OFF -> legacy behavior).
@@ -315,7 +338,7 @@ class InstanceTracker(BeliefPropagationMixin):
                         excluded_object_ids=claimed_object_ids,
                     )
                 if best_obj is not None:
-                    best_obj.update(det)
+                    best_obj.update(det, dynamic=self._is_dynamic(best_obj.label))
                     best_obj.last_observed_time = observed_at
                     matched.append(best_obj)
                     claimed_object_ids.add(best_obj.object_id)
@@ -334,6 +357,9 @@ class InstanceTracker(BeliefPropagationMixin):
                         features=det.features.copy() if det.features.size > 0 else np.array([]),
                         points=init_points,
                     )
+                    extent = box_half_extent(det, intrinsics_fx)
+                    if extent is not None:
+                        obj.extent = extent
                     self._knowledge.enrich_from_kg(obj)
                     self._objects[self._next_id] = obj
                     claimed_object_ids.add(obj.object_id)
@@ -343,17 +369,19 @@ class InstanceTracker(BeliefPropagationMixin):
             # BA-HSG: 负面证据 — 仅对视锥体内的已知物体记录 miss (OneMap 理念)
             detected_ids = {m.object_id for m in matched}
             has_fov = camera_pos is not None and camera_forward is not None
+            now_wall = time.time()
             for obj in self._objects.values():
-                if obj.object_id not in detected_ids and obj.detection_count >= 2:
-                    dt = time.time() - obj.last_seen
-                    if dt > 5.0:
-                        # FOV 检查: 只对确实在视野内但没检测到的物体记录 miss
-                        if has_fov:
-                            if self._is_in_fov(obj.position, camera_pos, camera_forward):
-                                obj.record_miss()
-                        else:
-                            # 无 FOV 信息时保持原行为 (兼容)
+                if obj.object_id in detected_ids:
+                    continue
+                is_dyn = self._is_dynamic(obj.label)
+                min_count = 1 if is_dyn else 2
+                miss_delay = 1.0 if is_dyn else 5.0
+                if obj.detection_count >= min_count and (now_wall - obj.last_seen) > miss_delay:
+                    if has_fov:
+                        if self._is_in_fov(obj.position, camera_pos, camera_forward):
                             obj.record_miss()
+                    else:
+                        obj.record_miss()
 
             # 清理过期实例
             self._prune_stale()
@@ -383,11 +411,11 @@ class InstanceTracker(BeliefPropagationMixin):
                     matched = deduped
 
         # BA-HSG: 图扩散传播 (节流: 最多 1Hz, 避免 O(n²) 每帧开销)
-        now = time.time()
-        if now - self._last_bp_time >= 1.0:
+        now_bp = time.time()
+        if now_bp - self._last_bp_time >= 1.0:
             regions = self._scene_graph_builder.compute_regions(self._room_inferencer.room_name_cache)
             self.propagate_beliefs(regions=regions)
-            self._last_bp_time = now
+            self._last_bp_time = now_bp
 
         return matched
 
@@ -464,6 +492,9 @@ class InstanceTracker(BeliefPropagationMixin):
                 break
         return labels
 
+    def _is_dynamic(self, label: str) -> bool:
+        return label.strip().lower() in self._dynamic_labels
+
     def _find_match(
         self,
         det: Detection3D,
@@ -481,6 +512,14 @@ class InstanceTracker(BeliefPropagationMixin):
         """
         det_has_points = hasattr(det, "points") and det.points is not None and len(det.points) > 0
         excluded_object_ids = excluded_object_ids or set()
+        is_dyn = self._is_dynamic(det.label)
+        eff_merge_dist = (
+            max(self.merge_distance, self.dynamic_merge_distance) if is_dyn else self.merge_distance
+        )
+        cand_radius = max(self.CANDIDATE_RADIUS, eff_merge_dist)
+
+        if not det_has_points and not det.features.size:
+            return self._match_label_box(det, self._objects.values(), excluded_object_ids, eff_merge_dist)
 
         # 空间预过滤: 只考虑 CANDIDATE_RADIUS 内的候选 (USS-Nav 用 ikd-tree 2m 半径)
         candidates = []
@@ -488,7 +527,7 @@ class InstanceTracker(BeliefPropagationMixin):
             if obj.object_id in excluded_object_ids:
                 continue
             dist = float(np.linalg.norm(obj.position - det.position))
-            if dist < self.CANDIDATE_RADIUS:
+            if dist < cand_radius:
                 candidates.append((obj, dist))
 
         if not candidates:
@@ -543,17 +582,41 @@ class InstanceTracker(BeliefPropagationMixin):
                 return best_geo_match
 
         # ── Fallback: 同类别 + 空间距离 (无点云时的降级路径) ──
-        best_fallback: TrackedObject | None = None
-        best_dist = self.merge_distance
+        return self._match_label_box(det, (obj for obj, _ in candidates), excluded_object_ids, eff_merge_dist)
 
-        for obj, dist in candidates:
-            if obj.label.lower() != det.label.lower():
-                continue
-            if dist < best_dist:
-                best_dist = dist
-                best_fallback = obj
-
-        return best_fallback
+    def _match_label_box(self, det, tracks, excluded, radius):
+        label = det.label.lower()
+        half = box_half_extent(det, getattr(det, "_intrinsics_fx", 0.0))
+        if _match_box_objects is not None:
+            obs_var = (BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * det.depth) ** 2
+            return _match_box_objects(
+                det.position,
+                half,
+                obs_var,
+                tracks,
+                label,
+                excluded,
+                radius,
+                self.iou_threshold,
+            )
+        eligible = [obj for obj in tracks if obj.object_id not in excluded and obj.label.lower() == label]
+        if not eligible:
+            return None
+        if half is None:
+            best = None
+            for obj in eligible:
+                dist = float(np.linalg.norm(obj.position - det.position))
+                if dist < radius:
+                    best, radius = obj, dist
+            return best
+        rows = np.column_stack((
+            [obj.position for obj in eligible],
+            [obj.extent for obj in eligible],
+            [obj.position_variance for obj in eligible],
+        ))
+        obs_var = (BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * det.depth) ** 2
+        index = _match_box_3d(det.position, half, obs_var, rows, radius, self.iou_threshold)
+        return None if index is None else eligible[index]
 
     # ════════════════════════════════════════════════════════════
     #  Stage 1a: Hungarian global-optimal matching (gated)
@@ -758,9 +821,15 @@ class InstanceTracker(BeliefPropagationMixin):
         return float(_geometric_similarity_kernel(cloud_a, cloud_b, float(tau)))
 
     def _prune_stale(self) -> None:
-        """清除长时间未见的实例。"""
+        """Remove expired tracks (short TTL for dynamic actors) and FOV-missed phantoms."""
         now = time.time()
-        stale_ids = [oid for oid, obj in self._objects.items() if now - obj.last_seen > self.stale_timeout]
+        stale_ids = []
+        for oid, obj in self._objects.items():
+            ttl = self.dynamic_stale_timeout if self._is_dynamic(obj.label) else self.stale_timeout
+            if (now - obj.last_seen) > ttl or (
+                self.max_fov_miss_streak > 0 and obj.miss_streak >= self.max_fov_miss_streak
+            ):
+                stale_ids.append(oid)
         for oid in stale_ids:
             del self._objects[oid]
 
@@ -1203,7 +1272,29 @@ def _match_detections_3d(
     return [(int(i), int(j)) for i, j in zip(row_ind, col_ind) if cost[i, j] < INVALID]
 
 
+def _py_match_box_3d(center, half, obs_var, tracks, radius, min_iou):
+    """Rank overlapping same-label candidates using the tracker's isotropic variance."""
+    half = np.asarray(half)
+    delta = np.abs(tracks[:, :3] - center)
+    d2 = np.sum(delta * delta, axis=1)
+    valid = np.sqrt(d2) < radius
+    if not np.any(valid):
+        return None
+    extent = tracks[:, 3:6]
+    sides = np.maximum(0, np.minimum(half + extent - delta, 2 * np.minimum(half, extent)))
+    intersection = sides.prod(axis=1)
+    union = 8 * (half.prod() + extent.prod(axis=1)) - intersection
+    overlaps = valid & (intersection > 0) & (intersection >= min_iou * union)
+    if np.any(overlaps):
+        error = d2 / (obs_var + tracks[:, 6])
+        return int(np.argmin(np.where(overlaps, error, np.inf)))
+    return int(np.argmin(np.where(valid, d2, np.inf)))
+
+
 from kernels.perception.vision_core.loader import load_vision_fn
+
+_match_box_3d = load_vision_fn("match_box_3d", _py_match_box_3d)
+_match_box_objects = load_vision_fn("match_box_objects", None)
 
 _py_geometric_similarity = _geometric_similarity_kernel
 _py_match_detections_3d = _match_detections_3d

@@ -23,9 +23,35 @@ class NavigationErrorCode(IntEnum):
     ESTOP_LATCHED = 21401
 
 
+class SystemErrorCode(IntEnum):
+    """Stable numeric codes for power, thermal, driver, and runtime-sync health."""
+
+    BATTERY_LOW = 22001
+    BATTERY_CRITICAL = 22002
+    MOTOR_TEMP_HIGH = 22101
+    MOTOR_TEMP_CRITICAL = 22102
+    DISK_SPACE_LOW = 23001
+    DISK_SPACE_CRITICAL = 23002
+    DRIVER_HW_ESTOP = 24001
+    DRIVER_TILT_FAULT = 24002
+    DRIVER_CRITICAL_FAULT = 24003
+    RUNTIME_DRIFT_DETECTED = 25001
+    RUNTIME_RECONCILE_FAILED = 25002
+
+
+BATTERY_LOW_SOC_PCT = 25.0
+BATTERY_CRITICAL_SOC_PCT = 12.0
+MOTOR_TEMP_HIGH_C = 70.0
+MOTOR_TEMP_CRITICAL_C = 85.0
+DISK_LOW_FREE_BYTES = 10 * 1024 * 1024 * 1024
+DISK_CRITICAL_FREE_BYTES = 6 * 1024 * 1024 * 1024
+DISK_LOW_FREE_RATIO = 0.20
+DISK_CRITICAL_FREE_RATIO = 0.15
+
+
 @dataclass(frozen=True)
 class ErrorDefinition:
-    code: NavigationErrorCode
+    code: NavigationErrorCode | SystemErrorCode
     name: str
     category: str
     impact: str
@@ -117,6 +143,105 @@ ERROR_DEFINITIONS = {
             "error",
             "The software emergency stop is latched.",
             "Complete the estop release transaction before sending motion.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.BATTERY_LOW,
+            "battery_low",
+            "power.battery",
+            "mission_preempt",
+            "warning",
+            "Battery state of charge is below the return-to-dock threshold.",
+            "Finish or pause the active task and return to the charging dock.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.BATTERY_CRITICAL,
+            "battery_critical",
+            "power.battery",
+            "motion_blocking",
+            "error",
+            "Battery state of charge is critically low.",
+            "Stop motion safely and charge immediately.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.MOTOR_TEMP_HIGH,
+            "motor_temp_high",
+            "thermal.motors",
+            "motion_degrading",
+            "warning",
+            "Maximum motor temperature exceeded the thermal warning threshold.",
+            "Reduce workload or pause for thermal recovery.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.MOTOR_TEMP_CRITICAL,
+            "motor_temp_critical",
+            "thermal.motors",
+            "motion_blocking",
+            "error",
+            "Maximum motor temperature exceeded the critical thermal limit.",
+            "Stop and ground the robot for thermal cooldown.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DISK_SPACE_LOW,
+            "disk_space_low",
+            "storage.disk",
+            "diagnostic_only",
+            "warning",
+            "Available storage on the recording/data volume dropped below the warning floor.",
+            "Archive or prune old recordings before long unattended operation.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DISK_SPACE_CRITICAL,
+            "disk_space_critical",
+            "storage.disk",
+            "motion_degrading",
+            "error",
+            "Available storage on the recording/data volume dropped below the critical floor.",
+            "Free disk space immediately so recording, blackbox, and task journals do not fail.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DRIVER_HW_ESTOP,
+            "driver_hw_estop",
+            "driver.safety",
+            "motion_blocking",
+            "error",
+            "Hardware emergency stop is active on the chassis.",
+            "Release the physical E-STOP and verify robot posture before resuming.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DRIVER_TILT_FAULT,
+            "driver_tilt_fault",
+            "driver.posture",
+            "motion_blocking",
+            "error",
+            "Robot roll/pitch exceeded the configured tilt safety limit.",
+            "Verify surrounding clearance before executing posture recovery.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.DRIVER_CRITICAL_FAULT,
+            "driver_critical_fault",
+            "driver.safety",
+            "motion_blocking",
+            "error",
+            "The chassis driver reported a critical hardware fault.",
+            "Inspect driver diagnostics and clear chassis faults before motion.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.RUNTIME_DRIFT_DETECTED,
+            "runtime_drift_detected",
+            "runtime.reconciler",
+            "motion_hold",
+            "warning",
+            "Observed daemon state drifted from the desired mode or restarted.",
+            "Wait for automatic reconciliation or trigger /api/v1/mode/reconcile.",
+        ),
+        ErrorDefinition(
+            SystemErrorCode.RUNTIME_RECONCILE_FAILED,
+            "runtime_reconcile_failed",
+            "runtime.reconciler",
+            "motion_degrading",
+            "error",
+            "Automatic convergence after daemon drift failed.",
+            "Inspect mode reconciler error and daemon logs before resuming autonomy.",
         ),
     )
 }
@@ -255,4 +380,182 @@ def navigation_health_advisories(snapshot: Mapping[str, Any] | None) -> list[dic
         period_ms=period_ms,
         worker_result="last_completed_snapshot",
     )]
+
+
+def driver_health_issues(driver_snapshot: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Classify power, thermal, posture, and hardware faults from driver_status.json."""
+
+    if not isinstance(driver_snapshot, Mapping):
+        return []
+    issues: list[dict[str, Any]] = []
+    telemetry = driver_snapshot.get("telemetry")
+    telemetry = telemetry if isinstance(telemetry, Mapping) else {}
+    health = driver_snapshot.get("health")
+    health = health if isinstance(health, Mapping) else {}
+    control = driver_snapshot.get("control")
+    control = control if isinstance(control, Mapping) else {}
+
+    soc = _number(telemetry.get("battery_soc_pct"))
+    if soc is not None:
+        if soc <= BATTERY_CRITICAL_SOC_PCT:
+            issues.append(_issue(
+                ERROR_DEFINITIONS[SystemErrorCode.BATTERY_CRITICAL],
+                "",
+                "battery_critical",
+                "",
+                "",
+                "电量过低，禁止继续自主任务。",
+                battery_soc_pct=soc,
+            ))
+        elif soc <= BATTERY_LOW_SOC_PCT:
+            issues.append(_issue(
+                ERROR_DEFINITIONS[SystemErrorCode.BATTERY_LOW],
+                "",
+                "battery_low",
+                "",
+                "",
+                "电量偏低，建议返航充电。",
+                battery_soc_pct=soc,
+            ))
+
+    temp_c = _number(telemetry.get("max_motor_temp_c"))
+    if temp_c is not None:
+        if temp_c >= MOTOR_TEMP_CRITICAL_C:
+            issues.append(_issue(
+                ERROR_DEFINITIONS[SystemErrorCode.MOTOR_TEMP_CRITICAL],
+                "",
+                "motor_temp_critical",
+                "",
+                "",
+                "电机温度过高，需停机冷却。",
+                max_motor_temp_c=temp_c,
+            ))
+        elif temp_c >= MOTOR_TEMP_HIGH_C:
+            issues.append(_issue(
+                ERROR_DEFINITIONS[SystemErrorCode.MOTOR_TEMP_HIGH],
+                "",
+                "motor_temp_high",
+                "",
+                "",
+                "电机温度偏高，建议降载或暂停。",
+                max_motor_temp_c=temp_c,
+            ))
+
+    if telemetry.get("hw_estop_active") is True:
+        issues.append(_issue(
+            ERROR_DEFINITIONS[SystemErrorCode.DRIVER_HW_ESTOP],
+            "",
+            "hw_estop_active",
+            "",
+            "",
+            "底盘物理急停已触发。",
+        ))
+
+    health_reason = str(health.get("reason") or "").strip().lower()
+    if health_reason == "tilt_limit_exceeded":
+        issues.append(_issue(
+            ERROR_DEFINITIONS[SystemErrorCode.DRIVER_TILT_FAULT],
+            "",
+            "tilt_limit_exceeded",
+            "",
+            "",
+            "机身倾角超限。",
+            roll_deg=_number(telemetry.get("roll_deg")),
+            pitch_deg=_number(telemetry.get("pitch_deg")),
+            fault_recoverable=telemetry.get("fault_recoverable"),
+        ))
+    elif control.get("critical_fault") is True or driver_snapshot.get("critical_fault") is True:
+        issues.append(_issue(
+            ERROR_DEFINITIONS[SystemErrorCode.DRIVER_CRITICAL_FAULT],
+            "",
+            health_reason or "critical_fault",
+            "",
+            "",
+            "底盘上报严重故障。",
+            fault_recoverable=telemetry.get("fault_recoverable"),
+        ))
+
+    return issues
+
+
+def reconcile_health_issues(reconcile_snapshot: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Classify desired-vs-observed daemon drift and reconciliation failures."""
+
+    if not isinstance(reconcile_snapshot, Mapping):
+        return []
+    issues: list[dict[str, Any]] = []
+    drifts = reconcile_snapshot.get("drifts")
+    if isinstance(drifts, list) and drifts:
+        issues.append(_issue(
+            ERROR_DEFINITIONS[SystemErrorCode.RUNTIME_DRIFT_DETECTED],
+            "",
+            ",".join(str(d) for d in drifts),
+            "",
+            "",
+            "运行进程状态与期望模式不一致。",
+            drifts=list(drifts),
+        ))
+    err = str(reconcile_snapshot.get("last_reconcile_error") or "").strip()
+    if err:
+        issues.append(_issue(
+            ERROR_DEFINITIONS[SystemErrorCode.RUNTIME_RECONCILE_FAILED],
+            "",
+            err,
+            "",
+            "",
+            "自动状态收敛失败。",
+            detail=err,
+        ))
+    return issues
+
+
+def storage_health_issues(
+    free_bytes: int | float | None,
+    total_bytes: int | float | None,
+    *,
+    path: str = "",
+) -> list[dict[str, Any]]:
+    """Classify storage pressure using bounded absolute+ratio thresholds."""
+
+    free = _number(free_bytes)
+    total = _number(total_bytes)
+    if free is None or total is None or total <= 0.0 or free < 0.0:
+        return []
+    # Cap fixed byte floors by disk ratio so small eMMC and large NVMe both get sensible alerts.
+    crit_floor = min(float(DISK_CRITICAL_FREE_BYTES), total * DISK_CRITICAL_FREE_RATIO)
+    low_floor = min(float(DISK_LOW_FREE_BYTES), total * DISK_LOW_FREE_RATIO)
+    free_gib = round(free / (1024.0 ** 3), 2)
+    total_gib = round(total / (1024.0 ** 3), 2)
+    free_pct = round((free / total) * 100.0, 1)
+    if free < crit_floor:
+        return [
+            _issue(
+                ERROR_DEFINITIONS[SystemErrorCode.DISK_SPACE_CRITICAL],
+                "",
+                "disk_space_critical",
+                "",
+                "",
+                "存储空间严重不足。",
+                free_gib=free_gib,
+                total_gib=total_gib,
+                free_pct=free_pct,
+                path=path,
+            )
+        ]
+    if free < low_floor:
+        return [
+            _issue(
+                ERROR_DEFINITIONS[SystemErrorCode.DISK_SPACE_LOW],
+                "",
+                "disk_space_low",
+                "",
+                "",
+                "存储空间偏低。",
+                free_gib=free_gib,
+                total_gib=total_gib,
+                free_pct=free_pct,
+                path=path,
+            )
+        ]
+    return []
 

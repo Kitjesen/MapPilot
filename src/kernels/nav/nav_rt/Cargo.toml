@@ -8,11 +8,15 @@ license = "Apache-2.0"
 [lib]
 name = "lingtu_nav_rt"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "lingtu_nav_control"
 path = "src/bin/lingtu_nav_control.rs"
+
+[[bin]]
+name = "lingtu_operator_keyboard"
+path = "src/bin/lingtu_operator_keyboard.rs"
 
 [[bin]]
 name = "lingtu_motion_mock_dds"
@@ -35,6 +39,7 @@ lingtu_explore_core_rs = { path = "../../explore/explore_core" }
 lingtu_inspection_core_rs = { path = "../inspection_core" }
 lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_mls_core = { path = "../mls_core" }
+lingtu_nav_client = { path = "../nav_client" }
 lingtu_nav_core = { path = "../nav_core" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
 serde = { version = "1.0", features = ["derive"] }
@@ -42,3 +47,9 @@ serde_json = "1.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

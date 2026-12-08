@@ -248,6 +248,7 @@ def push_event(gw: Any, event: dict) -> None:
         gw._sse_event_seq += 1
         event_id = gw._sse_event_seq
         event_type = str(event.get("type") or "event")
+        payload = normalize_sse_event(event, event_id=event_id)
         subscribers = [
             (
                 q,
@@ -259,20 +260,29 @@ def push_event(gw: Any, event: dict) -> None:
             if _subscriber_accepts_locked(gw, q, event_type)
         ]
         gw._sse_published_events += 1
-    payload = normalize_sse_event(event, event_id=event_id)
-    for q, loop, include_elevation_payload, reliable_seq in subscribers:
-        subscriber_payload = _event_for_subscriber(
-            dict(payload),
-            include_elevation_payload=include_elevation_payload,
-        )
-        if reliable_seq is not None:
-            subscriber_payload["reliable_seq"] = reliable_seq
-        call_queue_put_latest(
-            q,
-            subscriber_payload,
-            loop,
-            lambda dropped, depth: record_delivery(gw, dropped, depth),
-        )
+        # Enqueue under _sse_lock so concurrent publisher threads cannot invert reliable_seq order.
+        # Record inline deliveries directly under the held lock and deferred loop flushes via lock.
+        in_lock = True
+
+        def _record(dropped: bool, depth: int) -> None:
+            if in_lock:
+                if dropped:
+                    gw._sse_dropped_events += 1
+                gw._sse_max_depth_seen = max(gw._sse_max_depth_seen, depth)
+            else:
+                record_delivery(gw, dropped, depth)
+
+        try:
+            for q, loop, include_elevation_payload, reliable_seq in subscribers:
+                subscriber_payload = _event_for_subscriber(
+                    dict(payload),
+                    include_elevation_payload=include_elevation_payload,
+                )
+                if reliable_seq is not None:
+                    subscriber_payload["reliable_seq"] = reliable_seq
+                call_queue_put_latest(q, subscriber_payload, loop, _record)
+        finally:
+            in_lock = False
 
 
 def subscribe_with_event_id(
@@ -339,6 +349,17 @@ def subscribe(
             lambda dropped, depth: record_delivery(gw, dropped, depth),
         )
     return q
+
+
+def update_subscription_event_types(
+    gw: Any,
+    q: asyncio.Queue,
+    event_types: set[str] | None,
+) -> None:
+    """Update the live event-type filter for an active SSE/WebSocket subscriber."""
+    with gw._sse_lock:
+        if q in gw._sse_queues:
+            gw._sse_queue_event_types[q] = set(event_types) if event_types is not None else None
 
 
 def unsubscribe(gw: Any, q: asyncio.Queue) -> None:

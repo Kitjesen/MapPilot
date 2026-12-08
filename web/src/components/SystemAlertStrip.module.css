@@ -8,7 +8,7 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(680px, calc(100vw - 32px));
   pointer-events: none;
   transition: top 160ms var(--ease-out), left 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
@@ -81,6 +81,12 @@
   animation: alert-pulse 1.6s ease-in-out infinite;
 }
 
+.item[data-severity='info'] .dot {
+  background: var(--accent, #38bdf8);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--accent, #38bdf8) 65%, transparent);
+  animation: alert-pulse 1.8s ease-in-out infinite;
+}
+
 .severityIcon {
   flex-shrink: 0;
   color: var(--hud-warn);
@@ -92,6 +98,26 @@
 
 .label {
   color: var(--hud-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.progressTrack {
+  position: relative;
+  display: inline-block;
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hud-fg) 16%, transparent);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.progressFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #38bdf8);
+  transition: width 220ms ease-out;
 }
 
 .actionBtn {
@@ -148,7 +174,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .item,
-  .item[data-severity='danger'] .dot {
+  .item[data-severity='danger'] .dot,
+  .item[data-severity='info'] .dot {
     animation: none;
   }
 }

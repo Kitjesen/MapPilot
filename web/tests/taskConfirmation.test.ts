@@ -161,9 +161,9 @@ test('abnormal task reasons are visible before details while normal execution st
     const ui = card(state)
     ui.feedback.snapshot.status.reason = 'local_blocked'
     ui.render({ resumeAllowed: false, resumeBlockedReason: state === 'PAUSED' ? '定位尚未恢复' : '' })
-    assert.match(ui.visibleText(), state === 'PAUSED' ? /定位尚未恢复/ : /局部路线受阻。/)
+    assert.match(ui.visibleText(), state === 'PAUSED' ? /定位尚未恢复/ : /局部受阻/)
     ui.feedback.stale = true; ui.render({ resumeAllowed: false })
-    assert.doesNotMatch(ui.visibleText(), /局部路线受阻。|定位尚未恢复/)
+    assert.doesNotMatch(ui.visibleText(), /局部受阻|定位尚未恢复/)
   }
   for (const [state, reason] of [['EXECUTING', 'path_active'], ['RECOVERING', 'replan_waiting'], ['PAUSED', 'operator_pause']]) {
     const ui = card(state)

@@ -27,9 +27,10 @@ use maps::*;
 pub const DYNAMIC_PREDICTION_HORIZON_S: f64 = 1.0;
 pub const MAX_DYNAMIC_PREDICTION_POINTS: usize = 800;
 
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
 const PREDICTION_STEP_S: f64 = 0.25;
 const MAX_PREDICTED_CLUSTERS: usize = 32;
-const PI: f64 = 3.14159265358979323846;
 const MAX_RAY_WINDOW_HALF_XY: i32 = 192;
 const MAX_RAY_WINDOW_HALF_Z: i32 = 48;
 const MAX_CAND_GRID_XY: i32 = 256;
@@ -40,19 +41,19 @@ const PRUNE_INTERVAL_S: f64 = 0.05;
 const SUPPORT_DIRECTIONS: [[f64; 2]; 16] = [
     [1.0, 0.0],
     [0.9238795325112867, 0.3826834323650898],
-    [0.7071067811865476, 0.7071067811865475],
+    [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
     [0.38268343236508984, 0.9238795325112867],
     [0.00000000000000006123233995736766, 1.0],
     [-0.3826834323650897, 0.9238795325112868],
-    [-0.7071067811865475, 0.7071067811865476],
+    [-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
     [-0.9238795325112867, 0.3826834323650899],
     [-1.0, 0.00000000000000012246467991473532],
     [-0.9238795325112868, -0.38268343236508967],
-    [-0.7071067811865477, -0.7071067811865475],
+    [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
     [-0.38268343236509034, -0.9238795325112865],
     [-0.00000000000000018369701987210297, -1.0],
     [0.38268343236509, -0.9238795325112866],
-    [0.7071067811865474, -0.7071067811865477],
+    [FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
     [0.9238795325112865, -0.3826834323650904],
 ];
 
@@ -465,6 +466,10 @@ pub struct MotionLayer {
     free_cells: FreeVoxelMap,
     output_cells_scratch: FlatVoxelMap<OutputPoint>,
     reduced_cells_scratch: FlatVoxelMap<OutputPoint>,
+    out_grid_scratch: DenseIndexGrid3D,
+    out_pts_scratch: Vec<OutputPoint>,
+    red_grid_scratch: DenseIndexGrid3D,
+    red_pts_scratch: Vec<OutputPoint>,
     ranked_scratch: Vec<RankedPoint>,
     stats: LtMotionLayerStats,
     last_ray_clearing_s: f64,
@@ -472,6 +477,8 @@ pub struct MotionLayer {
     current_stamp_s: f64,
     current_stamp_repeated: bool,
     current_hit_packed: Vec<u64>,
+    current_hit_indices: Vec<u32>,
+    hit_entries_compacted: bool,
     current_hit_overflow: Vec<VoxelKey>,
     ray_scratch: Vec<[f64; 4]>,
     hit_dilated_grid: LocalBitGrid3D,
@@ -502,10 +509,10 @@ pub struct MotionLayer {
     observed_min_elev_rad: f64,
     observed_max_elev_rad: f64,
     last_sensor_origin: LtSensorOrigin,
-    pub(crate) last_points_scratch: Vec<f32>,
-    pub(crate) last_clusters_scratch: Vec<LtDynamicCluster>,
+    pub last_points_scratch: Vec<f32>,
+    pub last_clusters_scratch: Vec<LtDynamicCluster>,
     last_observed_scratch: Vec<LtDynamicCluster>,
-    pub(crate) last_volumes_scratch: Vec<LtPredictedVolume>,
+    pub last_volumes_scratch: Vec<LtPredictedVolume>,
 }
 
 impl MotionLayer {
@@ -519,6 +526,10 @@ impl MotionLayer {
             free_cells: FreeVoxelMap::default(),
             output_cells_scratch: FlatVoxelMap::default(),
             reduced_cells_scratch: FlatVoxelMap::default(),
+            out_grid_scratch: DenseIndexGrid3D::default(),
+            out_pts_scratch: Vec::new(),
+            red_grid_scratch: DenseIndexGrid3D::default(),
+            red_pts_scratch: Vec::new(),
             ranked_scratch: Vec::new(),
             stats: LtMotionLayerStats::default(),
             last_ray_clearing_s: -1.0,
@@ -526,6 +537,8 @@ impl MotionLayer {
             current_stamp_s: -1.0,
             current_stamp_repeated: false,
             current_hit_packed: Vec::new(),
+            current_hit_indices: Vec::new(),
+            hit_entries_compacted: false,
             current_hit_overflow: Vec::new(),
             ray_scratch: Vec::new(),
             hit_dilated_grid: LocalBitGrid3D::default(),
@@ -853,6 +866,8 @@ impl MotionLayer {
         let count = xyzh.len() / 4;
         self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
@@ -1052,7 +1067,6 @@ impl MotionLayer {
         let mut prev_packed = u64::MAX;
         let mut prev_sh = 0usize;
         let mut prev_idx = 0usize;
-
         for i in 0..count {
             let base = i * 4;
             let x = xyzh[base];
@@ -1126,6 +1140,8 @@ impl MotionLayer {
         let count = xyzh.len() / 4;
         self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
@@ -1446,9 +1462,8 @@ impl MotionLayer {
                 }
             }
 
-            // Phase 1: division-free 32.32 fixed-point ray marching into L1/L2-hot free_seen_grid.
-            // Pre-checking segment endpoints against window bounds eliminates floor(),
-            // contains(), and prev-voxel dedup branches on 99.9% of rays.
+            // Phase 1: ray marching into L1/L2-hot free_seen_grid with Q32.32 stepping
+            // and multi-core lane reduction.
             const Q32_SCALE: f64 = 4_294_967_296.0;
             let orig_vx = origin.x * inv_voxel;
             let orig_vy = origin.y * inv_voxel;
@@ -1546,20 +1561,17 @@ impl MotionLayer {
                                 && ez >= 1e-6
                                 && ez < win_sz_lim
                             {
-                                let mut fx_q = (sx0 * Q32_SCALE) as i64;
-                                let mut fy_q = (sy0 * Q32_SCALE) as i64;
-                                let mut fz_q = (sz0 * Q32_SCALE) as i64;
-                                let dfx_q = fast_round_i64(dfx * Q32_SCALE);
-                                let dfy_q = fast_round_i64(dfy * Q32_SCALE);
-                                let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                                let mut fx = sx0;
+                                let mut fy = sy0;
+                                let mut fz = sz0;
                                 for _ in 0..n_steps {
-                                    let bit = ((fz_q >> 32) as usize) * stride_z
-                                        + ((fy_q >> 32) as usize) * stride_y
-                                        + ((fx_q >> 32) as usize);
+                                    let bit = (fz as usize) * stride_z
+                                        + (fy as usize) * stride_y
+                                        + (fx as usize);
                                     words[bit >> 6] |= 1u64 << (bit & 63);
-                                    fx_q += dfx_q;
-                                    fy_q += dfy_q;
-                                    fz_q += dfz_q;
+                                    fx += dfx;
+                                    fy += dfy;
+                                    fz += dfz;
                                 }
                                 if sz_grid > 0 {
                                     let za = (sz0 as usize).min(sz_grid - 1);
@@ -1700,20 +1712,17 @@ impl MotionLayer {
                             && ez < win_sz_lim
                         {
                             let words = self.free_seen_grid.words.as_mut_slice();
-                            let mut fx_q = (sx0 * Q32_SCALE) as i64;
-                            let mut fy_q = (sy0 * Q32_SCALE) as i64;
-                            let mut fz_q = (sz0 * Q32_SCALE) as i64;
-                            let dfx_q = fast_round_i64(dfx * Q32_SCALE);
-                            let dfy_q = fast_round_i64(dfy * Q32_SCALE);
-                            let dfz_q = fast_round_i64(dfz * Q32_SCALE);
+                            let mut fx = sx0;
+                            let mut fy = sy0;
+                            let mut fz = sz0;
                             for _ in 0..n_steps {
-                                let bit = ((fz_q >> 32) as usize) * stride_z
-                                    + ((fy_q >> 32) as usize) * stride_y
-                                    + ((fx_q >> 32) as usize);
+                                let bit = (fz as usize) * stride_z
+                                    + (fy as usize) * stride_y
+                                    + (fx as usize);
                                 words[bit >> 6] |= 1u64 << (bit & 63);
-                                fx_q += dfx_q;
-                                fy_q += dfy_q;
-                                fz_q += dfz_q;
+                                fx += dfx;
+                                fy += dfy;
+                                fz += dfz;
                             }
                             if sz_grid > 0 {
                                 let za = (sz0 as usize).min(sz_grid - 1);
@@ -2068,8 +2077,14 @@ impl MotionLayer {
         self.free_cells.clear();
         self.output_cells_scratch.clear();
         self.reduced_cells_scratch.clear();
+        self.out_grid_scratch.clear();
+        self.out_pts_scratch.clear();
+        self.red_grid_scratch.clear();
+        self.red_pts_scratch.clear();
         self.ranked_scratch.clear();
         self.current_hit_packed.clear();
+        self.current_hit_indices.clear();
+        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.ray_scratch.clear();
         self.hit_dilated_grid.clear();

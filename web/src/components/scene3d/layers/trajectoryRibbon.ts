@@ -52,14 +52,14 @@ interface SmoothedVertex {
 
 const DARK_PALETTES: Record<TrajectoryRibbonKind, RibbonPalette> = {
   global: { outer: 0x2563eb, core: 0x60a5fa, pulse: 0xdbeafe, opacity: 0.58 },
-  local: { outer: 0x059669, core: 0x10b981, pulse: 0xd1fae5, opacity: 0.86 },
+  local: { outer: 0x065f46, core: 0x047857, pulse: 0x10b981, opacity: 1.15 },
   preview: { outer: 0x2563eb, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.74 },
   agent: { outer: 0x0ea5e9, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.72 },
 }
 
 const LIGHT_PALETTES: Record<TrajectoryRibbonKind, RibbonPalette> = {
   global: { outer: 0x2563eb, core: 0x3b82f6, pulse: 0xeff6ff, opacity: 0.48 },
-  local: { outer: 0x047857, core: 0x059669, pulse: 0xecfdf5, opacity: 0.80 },
+  local: { outer: 0x064e3b, core: 0x047857, pulse: 0x059669, opacity: 1.10 },
   preview: { outer: 0x2563eb, core: 0x0284c7, pulse: 0xf0f9ff, opacity: 0.64 },
   agent: { outer: 0x0284c7, core: 0x38bdf8, pulse: 0xf0f9ff, opacity: 0.62 },
 }
@@ -86,7 +86,7 @@ const RIBBON_CONFIG: Record<TrajectoryRibbonKind, {
   waveSpatialFreq: number
 }> = {
   global: { widthScale: 1.0, zBias: 0.052, renderOrder: 44, baseFlowRate: 0.85, waveSpatialFreq: 1.0 },
-  local: { widthScale: 1.0, zBias: 0.072, renderOrder: 49, baseFlowRate: 1.25, waveSpatialFreq: 1.35 },
+  local: { widthScale: 0.42, zBias: 0.072, renderOrder: 49, baseFlowRate: 1.25, waveSpatialFreq: 1.35 },
   preview: { widthScale: 1.0, zBias: 0.060, renderOrder: 46, baseFlowRate: 0.95, waveSpatialFreq: 1.1 },
   agent: { widthScale: 1.0, zBias: 0.064, renderOrder: 47, baseFlowRate: 0.9, waveSpatialFreq: 1.05 },
 }
@@ -155,7 +155,7 @@ void main() {
     * startFade * endFade * uOpacity;
 
   if (alpha < 0.004) discard;
-  gl_FragColor = vec4(finalColor, clamp(alpha, 0.0, 0.88));
+  gl_FragColor = vec4(finalColor, clamp(alpha, 0.0, 0.92));
 }
 `
 
@@ -528,7 +528,7 @@ export class TrajectoryRibbonPool {
         if (bLen > 1e-5) {
           sx = bx / bLen
           sz = bz / bLen
-          miterScale = Math.min(1.33, 1 / Math.max(0.75, sx * n1x + sz * n1z))
+          miterScale = Math.min(this.kind === 'local' ? 1.15 : 1.33, 1 / Math.max(0.75, sx * n1x + sz * n1z))
         } else {
           sx = n2x
           sz = n2z
@@ -549,7 +549,7 @@ export class TrajectoryRibbonPool {
 
       // Stay full robot width on straights, subtly widening on turns to show true swept body envelope.
       const endTaper = cur.progress > 0.93 ? 1 - 0.10 * ((cur.progress - 0.93) / 0.07) : 1
-      const sweptGain = 1 + cur.turn * 0.22
+      const sweptGain = this.kind === 'local' ? 1 : 1 + cur.turn * 0.22
       const hw = meshHalfWidth * endTaper * miterScale * sweptGain
 
       let lx = cur.x - sx * hw
@@ -557,17 +557,31 @@ export class TrajectoryRibbonPool {
       let rx = cur.x + sx * hw
       let rz = cur.z + sz * hw
 
-      // Hinge inner edge on tight turns so a wide robot-footprint ribbon never self-folds.
+      // Hinge inner edge on tight turns so a wide corridor ribbon never self-folds,
+      // but never pin to a distant vertex (which stretches sharp bends into a solid fan).
       if (i > 0 && l1 > 1e-5) {
         const ux = dx1 / l1
         const uz = dz1 / l1
+        const maxHingeSq = (hw * 1.45) * (hw * 1.45)
         if ((lx - prevLeftX) * ux + (lz - prevLeftZ) * uz < 0) {
-          lx = prevLeftX
-          lz = prevLeftZ
+          const dSq = (prevLeftX - cur.x) ** 2 + (prevLeftZ - cur.z) ** 2
+          if (dSq <= maxHingeSq) {
+            lx = prevLeftX
+            lz = prevLeftZ
+          } else {
+            lx = cur.x
+            lz = cur.z
+          }
         }
         if ((rx - prevRightX) * ux + (rz - prevRightZ) * uz < 0) {
-          rx = prevRightX
-          rz = prevRightZ
+          const dSq = (prevRightX - cur.x) ** 2 + (prevRightZ - cur.z) ** 2
+          if (dSq <= maxHingeSq) {
+            rx = prevRightX
+            rz = prevRightZ
+          } else {
+            rx = cur.x
+            rz = cur.z
+          }
         }
       }
       prevLeftX = lx

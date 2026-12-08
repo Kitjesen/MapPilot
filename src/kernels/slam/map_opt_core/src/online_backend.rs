@@ -605,7 +605,7 @@ impl OnlineBackend {
         let max_lambda = 1e12_f64;
         let mut candidate = states.clone();
 
-        for _iter in 0..50 {
+        for iter_idx in 0..50usize {
             sys.clear();
             for edge in &self.edges {
                 let (from_r, from_t) = states[edge.from];
@@ -693,6 +693,9 @@ impl OnlineBackend {
                 }
             }
 
+            if sys.grad_inf_norm() <= 1e-10 {
+                break;
+            }
             let prev_cost = current_cost;
             let mut accepted = false;
             let mut max_step_sq = 0.0_f64;
@@ -734,6 +737,9 @@ impl OnlineBackend {
             }
 
             if !accepted {
+                if iter_idx == 0 {
+                    return Err("online PGO LM failed to accept initial step");
+                }
                 break;
             }
             let decrease = (prev_cost - current_cost).abs();
@@ -745,13 +751,15 @@ impl OnlineBackend {
             }
         }
 
-        for (dst, (r, t)) in self.poses.iter_mut().zip(states.iter()) {
+        let mut next_poses = Vec::with_capacity(states.len());
+        for (r, t) in &states {
             let p = pose_from_rt(r, *t);
             if !is_valid_pose(p) {
                 return Err("nonfinite iSAM2 estimate");
             }
-            *dst = p;
+            next_poses.push(p);
         }
+        self.poses = next_poses;
         Ok(())
     }
 
@@ -808,6 +816,13 @@ impl OnlineBackend {
             }
         }
 
+        let prev_poses_len = self.poses.len();
+        let prev_edges_len = self.edges.len();
+        let prev_frames_len = self.frames.len();
+        let prev_records_len = self.records.len();
+        let prev_session_id = self.current_session_id;
+        let prev_loops = self.loops;
+
         if index == 0 {
             self.poses.push(initial_map_norm.unwrap_or(odom_norm));
         } else {
@@ -821,6 +836,7 @@ impl OnlineBackend {
                 (delta, init_pose)
             };
             if !is_valid_pose(init_pose) {
+                self.current_session_id = prev_session_id;
                 return Err("nonfinite iSAM2 estimate");
             }
             let mut variance = self.config.odom_variance;
@@ -854,7 +870,7 @@ impl OnlineBackend {
         });
 
         let started = Instant::now();
-        let (mut result, target_frames) = if let Some((rec, tf_slice)) = recorded {
+        let outcome = if let Some((rec, tf_slice)) = recorded {
             let mut r = *rec;
             r.target_frame_count = tf_slice.len();
             if r.accepted != 0 {
@@ -871,15 +887,32 @@ impl OnlineBackend {
                     inv_var,
                     kernel: RobustKernel::Huber(self.config.huber_k),
                 });
-                self.optimize_graph()?;
-                self.loops += 1;
+                self.optimize_graph().map(|()| {
+                    self.loops += 1;
+                    (r, tf_slice.to_vec())
+                })
+            } else {
+                Ok((r, tf_slice.to_vec()))
             }
-            (r, tf_slice.to_vec())
         } else {
-            let (mut r, tfs) = self.close_loop()?;
-            r.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            r.target_frame_count = tfs.len();
-            (r, tfs)
+            self.close_loop().map(|(mut r, tfs)| {
+                r.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                r.target_frame_count = tfs.len();
+                (r, tfs)
+            })
+        };
+        let (mut result, target_frames) = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                // Keep graph arrays aligned when optimization fails.
+                self.poses.truncate(prev_poses_len);
+                self.edges.truncate(prev_edges_len);
+                self.frames.truncate(prev_frames_len);
+                self.records.truncate(prev_records_len);
+                self.current_session_id = prev_session_id;
+                self.loops = prev_loops;
+                return Err(err);
+            }
         };
         result.target_frame_count = target_frames.len();
         self.records.push(StoredRecord { target_frames });
@@ -1232,7 +1265,10 @@ impl OnlineBackend {
             inv_var,
             kernel: RobustKernel::Huber(self.config.huber_k),
         });
-        self.optimize_graph()?;
+        if self.optimize_graph().is_err() {
+            self.edges.pop();
+            return Ok((best, best_tfs));
+        }
         self.loops += 1;
         best.accepted = 1;
         best.reason_code = LT_MAP_OPT_ONLINE_REASON_ACCEPTED;
@@ -1392,7 +1428,6 @@ fn run_point_to_point_svd_icp(
         if matched_xs.len() < 3 {
             return (false, cur_r, cur_t);
         }
-        any_valid_step = true;
 
         let inv_n = 1.0 / (matched_xs.len() as f64);
         mx = [mx[0] * inv_n, mx[1] * inv_n, mx[2] * inv_n];
@@ -1411,6 +1446,7 @@ fn run_point_to_point_svd_icp(
         let Some((dr, dt)) = kabsch_step(&cross, mx, my, 1e-10) else {
             return (any_valid_step, cur_r, cur_t);
         };
+        any_valid_step = true;
         cur_r = mat3_mul(&dr, &cur_r);
         cur_t = add3(mat3_vec(&dr, cur_t), dt);
 

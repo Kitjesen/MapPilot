@@ -53,63 +53,6 @@ fn scene_pattern(body_x: f64, amplitude: f32, phase: f32) -> Vec<LtMapOptPoint> 
 }
 
 #[test]
-fn test_abi_probes_and_null_guards() {
-    assert_eq!(lt_map_opt_core_abi_version(), LT_MAP_OPT_CORE_ABI_VERSION);
-    assert_eq!(lt_map_opt_pose_size(), 56);
-    assert_eq!(lt_map_opt_point_size(), 16);
-    assert_eq!(lt_map_opt_edge_size(), 256);
-    assert_eq!(lt_map_opt_gravity_prior_size(), 40);
-    assert_eq!(lt_map_opt_pgo_config_size(), 80);
-    assert_eq!(lt_map_opt_pgo_report_size(), 32);
-    assert_eq!(lt_map_opt_loop_options_size(), 392);
-    assert_eq!(lt_map_opt_plane_sample_size(), 72);
-    assert_eq!(lt_map_opt_plane_info_size(), 240);
-    assert_eq!(lt_map_opt_candidate_diag_size(), 248);
-    assert_eq!(lt_map_opt_icp6_config_size(), 64);
-    assert_eq!(lt_map_opt_icp6_result_size(), 264);
-    assert_eq!(lt_map_opt_assembly_config_size(), 40);
-    assert_eq!(lt_map_opt_assembly_stats_size(), 48);
-
-    unsafe {
-        assert_eq!(
-            lt_map_opt_se3_exp(std::ptr::null(), std::ptr::null_mut()),
-            LT_MAP_OPT_ERR_NULL_PTR
-        );
-        assert_eq!(
-            lt_map_opt_connected_pose_indices(
-                4,
-                std::ptr::null(),
-                usize::MAX,
-                0,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut()
-            ),
-            LT_MAP_OPT_ERR_NULL_PTR
-        );
-        let mut out_cnt = 0usize;
-        assert_eq!(
-            lt_map_opt_connected_pose_indices(
-                4,
-                [0usize, 1].as_ptr(),
-                usize::MAX,
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut out_cnt
-            ),
-            LT_MAP_OPT_ERR_INVALID_ARG
-        );
-        let h = lt_map_opt_pgo_solver_create(std::ptr::null());
-        assert!(!h.is_null());
-        assert_eq!(lt_map_opt_pgo_solver_reset(h), LT_MAP_OPT_OK);
-        let cfg = LtMapOptPgoConfig::default();
-        assert_eq!(lt_map_opt_pgo_solver_configure(h, &cfg), LT_MAP_OPT_OK);
-        lt_map_opt_pgo_solver_destroy(h);
-    }
-}
-
-#[test]
 fn test_se3_exp_log_roundtrip_and_jacobians_vs_numeric() {
     let test_xis: [[f64; 6]; 4] = [
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -859,98 +802,6 @@ fn test_gravity_graph_slope_reversed_and_inconsistent() {
     assert!((huber_solved[m - 1].x - (m - 1) as f64).abs() < 0.2);
 }
 
-#[test]
-fn test_c_abi_end_to_end_pgo_kdtree_and_assembly() {
-    let poses = [
-        LtMapOptPose { x: 0.0, ..Default::default() },
-        LtMapOptPose { x: 1.0, ..Default::default() },
-        LtMapOptPose { x: 2.4, ..Default::default() },
-    ];
-    let edges = [
-        make_edge(0, 1, LtMapOptPose { x: 1.0, ..Default::default() }, 1000.0),
-        make_edge(1, 2, LtMapOptPose { x: 1.0, ..Default::default() }, 1000.0),
-        make_edge(0, 2, LtMapOptPose { x: 2.0, ..Default::default() }, 1000.0),
-    ];
-    let mut out_poses = [LtMapOptPose::identity(); 3];
-    let mut report = LtMapOptPgoReport::default();
-    let cfg = LtMapOptPgoConfig::default();
-    unsafe {
-        assert_eq!(
-            lt_map_opt_solve_gravity_pgo(
-                poses.as_ptr(),
-                poses.len(),
-                poses.as_ptr(),
-                poses.len(),
-                edges.as_ptr(),
-                edges.len(),
-                &cfg,
-                out_poses.as_mut_ptr(),
-                &mut report
-            ),
-            LT_MAP_OPT_OK
-        );
-        assert_eq!(report.status, LT_MAP_OPT_PGO_OK);
-        assert!((out_poses[2].x - 2.0).abs() < 1e-6);
-
-        let solver = lt_map_opt_pgo_solver_create(&cfg);
-        assert!(!solver.is_null());
-        let mut se3_out = [LtMapOptPose::identity(); 3];
-        let mut se3_rep = LtMapOptPgoReport::default();
-        assert_eq!(
-            lt_map_opt_pgo_solver_step_se3(
-                solver,
-                poses.as_ptr(),
-                poses.len(),
-                edges.as_ptr(),
-                edges.len(),
-                std::ptr::null(),
-                0,
-                se3_out.as_mut_ptr(),
-                &mut se3_rep
-            ),
-            LT_MAP_OPT_OK
-        );
-        assert_eq!(se3_rep.status, LT_MAP_OPT_PGO_OK);
-        assert!((se3_out[2].x - 2.0).abs() < 1e-6);
-        lt_map_opt_pgo_solver_destroy(solver);
-
-        let pts = [
-            LtMapOptPoint { x: 0.0, y: 0.0, z: 0.0, intensity: 1.0 },
-            LtMapOptPoint { x: 1.0, y: 0.0, z: 0.0, intensity: 2.0 },
-        ];
-        let kd = lt_map_opt_kdtree_create(pts.as_ptr(), pts.len());
-        assert!(!kd.is_null());
-        assert_eq!(lt_map_opt_kdtree_size(kd), 2);
-        let mut idx = 0usize;
-        let mut d2 = 0.0f64;
-        assert_eq!(
-            lt_map_opt_kdtree_nearest_within_strict(kd, pts[1], 0.1, &mut idx, &mut d2),
-            1
-        );
-        assert_eq!(idx, 1);
-        lt_map_opt_kdtree_destroy(kd);
-
-        let mut bridges = [0usize; 4];
-        let mut bcnt = 0usize;
-        let edge_pairs = [0usize, 1, 2, 3];
-        assert_eq!(
-            lt_map_opt_select_sequential_bridges(
-                4,
-                edge_pairs.as_ptr(),
-                2,
-                3,
-                1,
-                4,
-                bridges.as_mut_ptr(),
-                4,
-                &mut bcnt
-            ),
-            LT_MAP_OPT_OK
-        );
-        assert_eq!(&bridges[..bcnt], &[1, 0]);
-    }
-}
-
 fn make_room_cloud(pose: LtMapOptPose) -> Vec<LtMapOptPoint> {
     let inv = se3::RigidTransform::from_pose(se3::inverse_pose(pose));
     let mut cloud = Vec::with_capacity(37 * 37 * 3);
@@ -973,11 +824,7 @@ fn make_room_cloud(pose: LtMapOptPose) -> Vec<LtMapOptPoint> {
 }
 
 #[test]
-fn test_online_svd_3x3_and_abi_v2_probes() {
-    assert_eq!(lt_map_opt_core_abi_version(), 2);
-    assert_eq!(lt_map_opt_online_config_size(), 160);
-    assert_eq!(lt_map_opt_online_loop_result_size(), 248);
-
+fn test_online_svd_3x3() {
     let m = [
         [3.0, -1.0, 2.0],
         [0.5, 4.0, -2.5],
@@ -997,32 +844,6 @@ fn test_online_svd_3x3_and_abi_v2_probes() {
         for c in 0..3 {
             assert!((recon[r][c] - m[r][c]).abs() < 1e-12);
         }
-    }
-
-    unsafe {
-        let h = lt_map_opt_online_backend_create(std::ptr::null());
-        assert!(!h.is_null());
-        assert_eq!(lt_map_opt_online_backend_pose_count(h), 0);
-        assert_eq!(lt_map_opt_online_backend_loop_count(h), 0);
-        assert_eq!(
-            lt_map_opt_online_backend_append(
-                h,
-                1.0,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                0,
-                std::ptr::null_mut(),
-            ),
-            LT_MAP_OPT_ERR_NULL_PTR
-        );
-        assert_eq!(lt_map_opt_online_backend_reset(h), LT_MAP_OPT_OK);
-        lt_map_opt_online_backend_destroy(h);
-
-        let p = lt_map_opt_preview_create(0.12, 16);
-        assert!(!p.is_null());
-        assert_eq!(lt_map_opt_preview_point_count(p), 0);
-        lt_map_opt_preview_destroy(p);
     }
 }
 

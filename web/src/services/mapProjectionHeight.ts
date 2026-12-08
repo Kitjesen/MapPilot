@@ -45,6 +45,44 @@ export function mapProjectionDisplayZ(
   )
 }
 
+/**
+ * Shift body-height paths down to floor display height by comparing the path point
+ * nearest to (robotX, robotY) against robotZ, so climbing ramps/stairs keeps the shift stable.
+ */
+export function trajectoryZShift(
+  points: ReadonlyArray<{ x: number; y: number; z?: number | null }>,
+  robotModel: 'go2' | 'thunder_v4' | undefined,
+  robotValid: boolean,
+  robotX: number,
+  robotY: number,
+  robotZ: number,
+): number {
+  const footOffset = nominalFootOffsetM(robotModel)
+  if (footOffset === null || !robotValid || !Number.isFinite(robotZ) || points.length === 0) return 0
+  let refZ: number | null | undefined = points[0].z
+  if (Number.isFinite(robotX) && Number.isFinite(robotY)) {
+    let bestDistSq = Infinity
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i]
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || typeof p.z !== 'number' || !Number.isFinite(p.z)) continue
+      const dx = p.x - robotX
+      const dy = p.y - robotY
+      const distSq = dx * dx + dy * dy
+      if (
+        distSq < bestDistSq - 1e-4
+        || (Math.abs(distSq - bestDistSq) <= 1e-4 && Math.abs(p.z - robotZ) < Math.abs((refZ ?? Infinity) - robotZ))
+      ) {
+        bestDistSq = distSq
+        refZ = p.z
+      }
+    }
+  }
+  if (typeof refZ === 'number' && Number.isFinite(refZ) && Math.abs(refZ - robotZ) < 0.25) {
+    return -footOffset
+  }
+  return 0
+}
+
 /** A risk overlay shares the displayed base plane; its query height is unchanged. */
 export function riskProjectionDisplayZ(
   originZ: number, robotZ: number, robotModel: 'go2' | 'thunder_v4' | undefined,

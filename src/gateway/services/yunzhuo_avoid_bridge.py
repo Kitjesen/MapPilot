@@ -30,10 +30,12 @@ DEFAULT_ADMIN_URL = "http://127.0.0.1:5054"
 DEFAULT_POLL_HZ = 30.0
 DEFAULT_DELEGATION_TTL_MS = 1500
 DEFAULT_HEARTBEAT_INTERVAL_S = 0.4
+DEFAULT_REFUSED_RETRY_S = 1.0
 DEFAULT_CLAIM_RENEW_S = 0.5
 DEFAULT_CENTER_RELEASE_S = 0.15
 DEFAULT_MAX_LINEAR_MPS = 1.0
 DEFAULT_MAX_ANGULAR_RPS = 1.0
+_DELEGATION_DEGRADE_FAILURES = 3
 
 
 def _current_mode_state(gw: Any) -> Any:
@@ -73,17 +75,16 @@ def _clamp_finite(value: Any, limit: float) -> float:
     return max(-bound, min(bound, num))
 
 
-def _resolve_admin_url(gw: Any) -> str | None:
-    if os.environ.get("LINGTU_YUNZHUO_AVOID_BRIDGE", "1").strip().lower() in {
-        "0",
-        "false",
-        "off",
-        "no",
-    }:
-        return None
-    explicit = os.environ.get("LINGTU_BRAINSTEM_ADMIN_URL", "").strip()
-    if explicit:
-        return explicit.rstrip("/")
+_NON_BRAINSTEM_MODEL_TOKENS = ("go2", "b2", "unitree", "paxini", "tora")
+_COLD_BOOT_PROBE_INTERVAL_S = 1.0
+_COLD_BOOT_PROBE_MAX_ATTEMPTS = 30
+
+
+def _is_non_brainstem_model(model: str) -> bool:
+    return any(tok in model for tok in _NON_BRAINSTEM_MODEL_TOKENS)
+
+
+def _gateway_real_env(gw: Any) -> bool:
     state = _current_mode_state(gw)
     env = (
         str(
@@ -95,7 +96,21 @@ def _resolve_admin_url(gw: Any) -> str | None:
         .strip()
         .lower()
     )
-    if env != "real":
+    return env == "real"
+
+
+def _resolve_admin_url(gw: Any) -> str | None:
+    if os.environ.get("LINGTU_YUNZHUO_AVOID_BRIDGE", "1").strip().lower() in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }:
+        return None
+    explicit = os.environ.get("LINGTU_BRAINSTEM_ADMIN_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    if not _gateway_real_env(gw):
         return None
     source = getattr(gw, "_observations", None)
     if source is not None:
@@ -106,24 +121,62 @@ def _resolve_admin_url(gw: Any) -> str | None:
         if isinstance(caps, Mapping) and caps.get("provider") == "brainstem":
             return DEFAULT_ADMIN_URL
     model = str(gateway_robot_model(gw) or "").strip().lower()
+    if _is_non_brainstem_model(model):
+        return None
     if "thunder" in model or "doso" in model:
         return DEFAULT_ADMIN_URL
+    return None
+
+
+def _can_cold_boot_probe(gw: Any) -> bool:
+    """True only in env=real when platform identity is not yet known to be non-DOSO."""
+    if os.environ.get("LINGTU_YUNZHUO_AVOID_BRIDGE", "1").strip().lower() in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }:
+        return False
+    if not _gateway_real_env(gw):
+        return False
+    model = str(gateway_robot_model(gw) or "").strip().lower()
+    return not _is_non_brainstem_model(model)
+
+
+def _resolve_admin_token() -> str | None:
+    for key in ("LINGTU_BRAINSTEM_ADMIN_TOKEN", "DOSO_POLICY_ADMIN_TOKEN"):
+        token = os.environ.get(key, "").strip()
+        if token:
+            return token
     return None
 
 
 class BrainstemRemoteClient:
     """Keep-alive loopback HTTP client for Brainstem's /v1/remote/* endpoints."""
 
-    def __init__(self, base_url: str, *, timeout_s: float = 0.25) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_s: float = 0.25,
+        admin_token: str | None = None,
+        quiet: bool = False,
+    ) -> None:
         parsed = urlparse(base_url)
         self._host = parsed.hostname or "127.0.0.1"
         self._port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
         self._timeout_s = max(0.05, float(timeout_s))
+        resolved_token = _resolve_admin_token() if admin_token is None else str(admin_token).strip()
+        self._admin_token: str | None = resolved_token or None
+        self._quiet = bool(quiet)
         self._conn: http.client.HTTPConnection | None = None
         self._last_warn_mono = 0.0
         self._last_warn_key: tuple[str, str, str] | None = None
 
     def _warn_failure(self, method: str, path: str, detail: str) -> None:
+        if self._quiet:
+            logger.debug("YunzhuoAvoidBridge probe %s %s failed (%s)", method, path, detail)
+            return
         now = time.monotonic()
         key = (method, path, detail)
         if key != self._last_warn_key or (now - self._last_warn_mono) >= 30.0:
@@ -152,7 +205,11 @@ class BrainstemRemoteClient:
         payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers: dict[str, str] = {}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if self._admin_token:
+            headers["Authorization"] = f"Bearer {self._admin_token}"
         for attempt in range(2):
             try:
                 if self._conn is None:
@@ -187,6 +244,9 @@ class BrainstemRemoteClient:
     def get_state(self) -> dict[str, Any] | None:
         return self._request_json("GET", "/v1/remote/state")
 
+    def get_health(self) -> dict[str, Any] | None:
+        return self._request_json("GET", "/health")
+
 
 class YunzhuoAvoidBridge:
     """Syncs Brainstem stick delegation with mode and routes sticks into navd."""
@@ -199,6 +259,7 @@ class YunzhuoAvoidBridge:
         poll_hz: float = DEFAULT_POLL_HZ,
         delegation_ttl_ms: int = DEFAULT_DELEGATION_TTL_MS,
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+        refused_retry_s: float = DEFAULT_REFUSED_RETRY_S,
         claim_renew_s: float = DEFAULT_CLAIM_RENEW_S,
         center_release_s: float = DEFAULT_CENTER_RELEASE_S,
         max_linear_mps: float = DEFAULT_MAX_LINEAR_MPS,
@@ -209,6 +270,7 @@ class YunzhuoAvoidBridge:
         self._poll_period_s = 1.0 / max(5.0, float(poll_hz))
         self._delegation_ttl_ms = max(200, int(delegation_ttl_ms))
         self._heartbeat_interval_s = max(0.1, float(heartbeat_interval_s))
+        self._refused_retry_s = max(self._heartbeat_interval_s, float(refused_retry_s))
         self._claim_renew_s = max(0.1, float(claim_renew_s))
         self._center_release_s = max(0.0, float(center_release_s))
         self._max_linear_mps = max(0.1, float(max_linear_mps))
@@ -217,6 +279,11 @@ class YunzhuoAvoidBridge:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._delegated = False
+        self._delegation_refused = False
+        self._delegation_reason = ""
+        self._active_profile = ""
+        self._delegation_failures = 0
+        self._delegation_degraded = False
         self._last_heartbeat_mono = 0.0
         self._claimed = False
         self._last_claim_mono = 0.0
@@ -229,6 +296,10 @@ class YunzhuoAvoidBridge:
         self._snapshot: dict[str, Any] = {
             "available": False,
             "delegated": False,
+            "delegation_degraded": False,
+            "delegation_reason": "",
+            "active_profile": "",
+            "handstand_cmd": False,
             "claimed": False,
             "await_center_unlock": False,
             "remote_active": False,
@@ -254,6 +325,10 @@ class YunzhuoAvoidBridge:
         data = {
             "available": state is not None,
             "delegated": bool(delegated),
+            "delegation_degraded": bool(self._delegation_degraded),
+            "delegation_reason": self._delegation_reason,
+            "active_profile": self._active_profile,
+            "handstand_cmd": bool(state.get("handstand_cmd")) if isinstance(state, Mapping) else False,
             "claimed": bool(self._claimed),
             "await_center_unlock": bool(self._await_center_unlock),
             "remote_active": bool(remote.get("active")),
@@ -297,9 +372,28 @@ class YunzhuoAvoidBridge:
             except Exception:
                 pass
             self._delegated = False
+        self._delegation_refused = False
+        self._delegation_reason = ""
+        self._active_profile = ""
+        self._delegation_failures = 0
+        self._delegation_degraded = False
         close = getattr(self._client, "close", None)
         if callable(close):
             close()
+
+    def _inspect_refusal(self, state: Mapping[str, Any]) -> tuple[str, str]:
+        profile = ""
+        get_health = getattr(self._client, "get_health", None)
+        if callable(get_health):
+            try:
+                health = get_health()
+                if isinstance(health, Mapping):
+                    profile = str(health.get("active_profile") or "").strip()
+            except Exception:
+                logger.debug("YunzhuoAvoidBridge health lookup failed", exc_info=True)
+        if state.get("handstand_cmd") is True or "handstand" in profile.lower():
+            return "policy_disables_delegation", profile
+        return "delegation_refused", profile
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -343,6 +437,12 @@ class YunzhuoAvoidBridge:
                 self._release_navd("mode_teleop")
             self._await_center_unlock = False
             self._last_motion_allowed = False
+            self._delegation_refused = False
+            self._delegation_reason = ""
+            self._active_profile = ""
+            self._delegation_failures = 0
+            was_degraded = self._delegation_degraded
+            self._set_delegation_degraded(False)
             state: dict[str, Any] | None = None
             if self._delegated:
                 resp = self._client.set_delegation(False, ttl_ms=self._delegation_ttl_ms)
@@ -355,37 +455,98 @@ class YunzhuoAvoidBridge:
                 self._last_heartbeat_mono = now
             if state is not None:
                 self._record_snapshot(now=now, state=state, delegated=self._delegated)
+            elif was_degraded:
+                with self._snapshot_lock:
+                    self._snapshot["delegation_degraded"] = False
+                    self._snapshot["delegation_reason"] = ""
+                    self._snapshot["active_profile"] = ""
             return
 
         was_delegated = self._delegated
-        need_heartbeat = (
-            not self._delegated
-            or (now - self._last_heartbeat_mono) >= self._heartbeat_interval_s
-        )
+        was_refused = self._delegation_refused
+        if self._delegated:
+            need_heartbeat = (now - self._last_heartbeat_mono) >= self._heartbeat_interval_s
+        elif self._delegation_refused:
+            # Back off POST retries while Brainstem explicitly refuses delegation
+            # (e.g. active handstand policy), keeping GET polling alive for state.
+            need_heartbeat = (now - self._last_heartbeat_mono) >= self._refused_retry_s
+        else:
+            need_heartbeat = True
         if need_heartbeat:
             state = self._client.set_delegation(True, ttl_ms=self._delegation_ttl_ms)
             if state is None:
                 self._delegated = False
+                self._delegation_refused = False
+                self._active_profile = ""
+                self._delegation_failures += 1
+                if was_delegated or self._delegation_failures >= _DELEGATION_DEGRADE_FAILURES:
+                    self._delegation_reason = "brainstem_unreachable"
+                    self._set_delegation_degraded(True)
                 if self._claimed:
                     self._release_navd("brainstem_unreachable")
                 self._record_snapshot(now=now, state=None, delegated=False)
                 return
             self._delegated = bool(state.get("delegated", True))
             self._last_heartbeat_mono = now
+            if self._delegated:
+                if was_refused:
+                    logger.info("YunzhuoAvoidBridge Brainstem RC delegation recovered")
+                self._delegation_refused = False
+                self._delegation_reason = ""
+                self._active_profile = ""
+                self._delegation_failures = 0
+                self._set_delegation_degraded(False)
+            else:
+                self._delegation_refused = True
+                self._delegation_failures += 1
+                if not was_refused:
+                    reason, profile = self._inspect_refusal(state)
+                    self._delegation_reason = reason
+                    self._active_profile = profile
+                    logger.warning(
+                        "YunzhuoAvoidBridge Brainstem refused RC delegation "
+                        "(reason=%s, profile=%s, handstand_cmd=%s); physical RC bypasses avoidance",
+                        reason,
+                        profile or "unknown",
+                        bool(state.get("handstand_cmd")),
+                    )
+                self._set_delegation_degraded(True)
         else:
             state = self._client.get_state()
             if state is None:
+                self._delegation_refused = False
+                self._active_profile = ""
+                self._delegation_failures += 1
+                if self._delegation_failures >= _DELEGATION_DEGRADE_FAILURES:
+                    self._delegation_reason = "brainstem_unreachable"
+                    self._set_delegation_degraded(True)
                 if self._claimed:
                     self._release_navd("brainstem_unreachable")
                 self._record_snapshot(now=now, state=None, delegated=self._delegated)
                 return
             if state.get("delegated") is False:
+                if self._delegation_refused:
+                    if self._claimed:
+                        self._release_navd("delegation_inactive")
+                    self._record_snapshot(now=now, state=state, delegated=False)
+                    return
                 self._delegated = False
                 self._await_center_unlock = False
+                self._last_heartbeat_mono = 0.0
+                self._delegation_failures += 1
+                self._delegation_reason = "delegation_lost"
+                self._set_delegation_degraded(True)
                 if self._claimed:
                     self._release_navd("delegation_lost")
                 self._record_snapshot(now=now, state=state, delegated=False)
                 return
+            if state.get("delegated") is True:
+                self._delegated = True
+            self._delegation_refused = False
+            self._delegation_reason = ""
+            self._active_profile = ""
+            self._delegation_failures = 0
+            self._set_delegation_degraded(False)
 
         if switching:
             if self._claimed:
@@ -417,6 +578,7 @@ class YunzhuoAvoidBridge:
 
         # Require one centered-stick observation before forwarding velocity when
         # entering delegation or transitioning from grounded/disabled to standing.
+        was_center_locked = self._await_center_unlock
         if (not was_delegated or not self._last_motion_allowed) and active and stick_active:
             self._await_center_unlock = True
         self._last_motion_allowed = True
@@ -424,7 +586,11 @@ class YunzhuoAvoidBridge:
         if self._await_center_unlock:
             if not active or not stick_active:
                 self._await_center_unlock = False
+                if was_center_locked:
+                    self._notify_voice_center_unlock(False)
             else:
+                if not was_center_locked:
+                    self._notify_voice_center_unlock(True)
                 if self._claimed:
                     self._release_navd("await_center_unlock")
                 self._record_snapshot(now=now, state=state, delegated=self._delegated)
@@ -498,6 +664,27 @@ class YunzhuoAvoidBridge:
                 self._release_navd("yunzhuo_centered")
         self._record_snapshot(now=now, state=state, delegated=self._delegated)
 
+    def _set_delegation_degraded(self, degraded: bool) -> None:
+        if degraded == self._delegation_degraded:
+            return
+        self._delegation_degraded = degraded
+        voice_bridge = getattr(self._gw, "_voice_cue_bridge", None)
+        notify = getattr(voice_bridge, "notify_avoid_degraded", None)
+        if callable(notify):
+            try:
+                notify(degraded)
+            except Exception:
+                logger.debug("YunzhuoAvoidBridge voice cue notify failed", exc_info=True)
+
+    def _notify_voice_center_unlock(self, locked: bool) -> None:
+        voice_bridge = getattr(self._gw, "_voice_cue_bridge", None)
+        notify = getattr(voice_bridge, "notify_center_unlock", None)
+        if callable(notify):
+            try:
+                notify(locked)
+            except Exception:
+                logger.debug("YunzhuoAvoidBridge voice cue notify failed", exc_info=True)
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             started = time.monotonic()
@@ -510,14 +697,10 @@ class YunzhuoAvoidBridge:
                 self._stop.wait(remaining)
 
 
-def start_yunzhuo_avoid_bridge(gw: Any) -> YunzhuoAvoidBridge | None:
-    """Start the Yunzhuo RC -> navd avoidance bridge when running on DOSO real robot."""
+def _attach_and_start_bridge(gw: Any, url: str) -> YunzhuoAvoidBridge:
     existing = getattr(gw, "_yunzhuo_avoid_bridge", None)
     if existing is not None:
         return existing
-    url = _resolve_admin_url(gw)
-    if not url:
-        return None
     if getattr(gw, "_mode_controller", None) is None:
         try:
             from gateway.routes.mode import ensure_mode_controller
@@ -542,7 +725,76 @@ def start_yunzhuo_avoid_bridge(gw: Any) -> YunzhuoAvoidBridge | None:
     return bridge
 
 
+def _probe_brainstem_remote_ready(url: str) -> bool:
+    client = BrainstemRemoteClient(url, timeout_s=0.2, quiet=True)
+    try:
+        return client.get_state() is not None
+    finally:
+        client.close()
+
+
+def _cold_boot_probe_loop(
+    gw: Any,
+    stop_event: threading.Event,
+    *,
+    interval_s: float = _COLD_BOOT_PROBE_INTERVAL_S,
+    max_attempts: int = _COLD_BOOT_PROBE_MAX_ATTEMPTS,
+) -> None:
+    for _ in range(max(1, int(max_attempts))):
+        if stop_event.wait(interval_s):
+            return
+        if getattr(gw, "_yunzhuo_avoid_bridge", None) is not None:
+            return
+        if not _can_cold_boot_probe(gw):
+            return
+        url = _resolve_admin_url(gw)
+        if url is None and _probe_brainstem_remote_ready(DEFAULT_ADMIN_URL):
+            url = DEFAULT_ADMIN_URL
+        if url:
+            logger.info("YunzhuoAvoidBridge detected Brainstem after cold boot (%s)", url)
+            _attach_and_start_bridge(gw, url)
+            return
+
+
+def start_yunzhuo_avoid_bridge(
+    gw: Any,
+    *,
+    allow_cold_boot_probe: bool = True,
+) -> YunzhuoAvoidBridge | None:
+    """Start the Yunzhuo RC -> navd avoidance bridge when running on DOSO real robot."""
+    existing = getattr(gw, "_yunzhuo_avoid_bridge", None)
+    if existing is not None:
+        return existing
+    url = _resolve_admin_url(gw)
+    if url:
+        return _attach_and_start_bridge(gw, url)
+    if not allow_cold_boot_probe or not _can_cold_boot_probe(gw):
+        return None
+    existing_probe = getattr(gw, "_yunzhuo_probe_thread", None)
+    if existing_probe is not None and existing_probe.is_alive():
+        return None
+    probe_stop = threading.Event()
+    gw._yunzhuo_probe_stop = probe_stop
+    probe = threading.Thread(
+        target=_cold_boot_probe_loop,
+        args=(gw, probe_stop),
+        name="yunzhuo-cold-boot-probe",
+        daemon=True,
+    )
+    gw._yunzhuo_probe_thread = probe
+    probe.start()
+    return None
+
+
 def stop_yunzhuo_avoid_bridge(gw: Any) -> None:
+    probe_stop = getattr(gw, "_yunzhuo_probe_stop", None)
+    if probe_stop is not None:
+        probe_stop.set()
+    probe = getattr(gw, "_yunzhuo_probe_thread", None)
+    if probe is not None and probe.is_alive() and probe is not threading.current_thread():
+        probe.join(timeout=1.5)
+    gw._yunzhuo_probe_thread = None
+    gw._yunzhuo_probe_stop = None
     bridge = getattr(gw, "_yunzhuo_avoid_bridge", None)
     if bridge is not None:
         bridge.stop()

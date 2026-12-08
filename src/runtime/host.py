@@ -801,57 +801,64 @@ class SystemHandle:
             self._stop_modules([name], timeout_per_module=5.0)
             touched.discard(name)
 
-        for name in self._startup_order:
-            if name in failed:
-                continue
-            touched.add(name)
-            try:
-                self._modules[name].setup()
-            except Exception as exc:
-                logger.exception("Module %s setup() raised", name)
-                _module_failure(name, "setup", exc)
-
-        for name in self._startup_order:
-            if name in failed:
-                continue
-            try:
-                self._modules[name].start()
-            except Exception as exc:
-                logger.exception("Module %s start() raised", name)
-                _module_failure(name, "start", exc)
-
-        deadline = _time.monotonic() + startup_timeout_s
-        while self._critical_modules:
-            pending: dict[str, str] = {}
-            for name in self._critical_modules:
-                try:
-                    reason = self._modules[name].startup_readiness()
-                except Exception as exc:
-                    logger.exception("Module %s startup_readiness() raised", name)
-                    _module_failure(name, "startup_readiness", exc)
+        try:
+            for name in self._startup_order:
+                if name in failed:
                     continue
-                if reason:
-                    pending[name] = str(reason)
+                touched.add(name)
+                try:
+                    self._modules[name].setup()
+                except Exception as exc:
+                    logger.exception("Module %s setup() raised", name)
+                    _module_failure(name, "setup", exc)
 
-            if not pending:
-                break
-            if _time.monotonic() >= deadline:
-                for name, reason in pending.items():
-                    message = f"startup_readiness: timeout ({reason})"
-                    failed[name] = message
-                    self._critical_failures[name] = message
-                self._failed_modules = dict(failed)
+            for name in self._startup_order:
+                if name in failed:
+                    continue
+                try:
+                    self._modules[name].start()
+                except Exception as exc:
+                    logger.exception("Module %s start() raised", name)
+                    _module_failure(name, "start", exc)
+
+            deadline = _time.monotonic() + startup_timeout_s
+            while self._critical_modules:
+                pending: dict[str, str] = {}
+                for name in self._critical_modules:
+                    try:
+                        reason = self._modules[name].startup_readiness()
+                    except Exception as exc:
+                        logger.exception("Module %s startup_readiness() raised", name)
+                        _module_failure(name, "startup_readiness", exc)
+                        continue
+                    if reason:
+                        pending[name] = str(reason)
+
+                if not pending:
+                    break
+                if _time.monotonic() >= deadline:
+                    for name, reason in pending.items():
+                        message = f"startup_readiness: timeout ({reason})"
+                        failed[name] = message
+                        self._critical_failures[name] = message
+                    self._failed_modules = dict(failed)
+                    self._rollback_startup(touched)
+                    self._started = False
+                    self._startup_state = "failed"
+                    detail = ", ".join(
+                        f"{name}={reason}" for name, reason in pending.items()
+                    )
+                    raise SystemStartupError(
+                        f"critical module startup readiness timed out: {detail}"
+                    )
+                remaining = max(0.0, deadline - _time.monotonic())
+                _time.sleep(min(readiness_poll_interval_s, remaining))
+        except BaseException:
+            if self._startup_state == "starting":
                 self._rollback_startup(touched)
                 self._started = False
                 self._startup_state = "failed"
-                detail = ", ".join(
-                    f"{name}={reason}" for name, reason in pending.items()
-                )
-                raise SystemStartupError(
-                    f"critical module startup readiness timed out: {detail}"
-                )
-            remaining = max(0.0, deadline - _time.monotonic())
-            _time.sleep(min(readiness_poll_interval_s, remaining))
+            raise
 
         self._failed_modules = dict(failed)
         self._critical_failures = {}

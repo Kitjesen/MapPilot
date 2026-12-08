@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -55,6 +55,50 @@ impl Default for GlobalLocalizationResult {
     }
 }
 
+pub const RELOC_PHASE_IDLE: u8 = 0;
+pub const RELOC_PHASE_SAVED_POSE: u8 = 1;
+pub const RELOC_PHASE_GLOBAL_SEARCH: u8 = 2;
+pub const RELOC_PHASE_ICP_REFINE: u8 = 3;
+
+/// Lock-free progress handle shared between `NativeRelocalizer` and `LtlioBackend`.
+#[derive(Default)]
+pub struct RelocalizationProgress {
+    phase: AtomicU8,
+    permille: AtomicU32,
+    bbs_permille: AtomicU32,
+}
+
+impl RelocalizationProgress {
+    pub fn reset(&self) {
+        self.phase.store(RELOC_PHASE_IDLE, Ordering::Release);
+        self.permille.store(0, Ordering::Release);
+        self.bbs_permille.store(0, Ordering::Release);
+    }
+
+    pub fn set(&self, phase: u8, permille: u32) {
+        self.phase.store(phase, Ordering::Release);
+        self.permille.fetch_max(permille.min(1000), Ordering::AcqRel);
+    }
+
+    pub fn snapshot(&self) -> (&'static str, f64) {
+        let phase = self.phase.load(Ordering::Acquire);
+        let base = self.permille.load(Ordering::Acquire);
+        let effective = if phase == RELOC_PHASE_GLOBAL_SEARCH {
+            let bbs = self.bbs_permille.load(Ordering::Acquire).min(1000);
+            base.max(200 + (680 * bbs) / 1000)
+        } else {
+            base
+        };
+        let label = match phase {
+            RELOC_PHASE_SAVED_POSE => "saved_pose",
+            RELOC_PHASE_GLOBAL_SEARCH => "global_search",
+            RELOC_PHASE_ICP_REFINE => "icp_refine",
+            _ => "waiting_scan",
+        };
+        (label, (effective.min(1000) as f64) / 1000.0)
+    }
+}
+
 /// Pluggable 3D global localizer interface.
 ///
 /// Phase 2 wraps `lingtu_slam_core::bbs3d::Bbs3dLocalizer` directly behind this
@@ -68,10 +112,26 @@ pub trait GlobalLocalizer: Send + Sync {
         scan_body: &[ChunkPoint],
         body_to_level_row_major: &[f64; 9],
     ) -> GlobalLocalizationResult;
+    fn localize_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        _progress: Option<&AtomicU32>,
+    ) -> GlobalLocalizationResult {
+        self.localize(scan_body, body_to_level_row_major)
+    }
     fn clear_map(&mut self) {}
     fn cancel(&self) {}
     fn clear_cancel(&self) {}
     fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    fn update_bbs3d_config(&mut self, _cfg: &Bbs3dConfig) -> bool {
+        false
+    }
+
+    fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
         None
     }
 }
@@ -122,9 +182,18 @@ impl GlobalLocalizer for Bbs3dLocalizer {
         scan_body: &[ChunkPoint],
         body_to_level_row_major: &[f64; 9],
     ) -> GlobalLocalizationResult {
+        <Self as GlobalLocalizer>::localize_with_progress(self, scan_body, body_to_level_row_major, None)
+    }
+
+    fn localize_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        progress: Option<&AtomicU32>,
+    ) -> GlobalLocalizationResult {
         let scan = chunk_points_to_f32(scan_body);
         let rot = row_major_to_mat3(body_to_level_row_major);
-        let res = Bbs3dLocalizer::localize_f32(self, &scan, rot, None);
+        let res = Bbs3dLocalizer::localize_f32_with_progress(self, &scan, rot, None, progress);
         GlobalLocalizationResult {
             success: res.success,
             pose_col_major: res.pose_to_col_major_f32(),
@@ -187,9 +256,23 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
         scan_body: &[ChunkPoint],
         body_to_level_row_major: &[f64; 9],
     ) -> GlobalLocalizationResult {
+        <Self as GlobalLocalizer>::localize_with_progress(self, scan_body, body_to_level_row_major, None)
+    }
+
+    fn localize_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        progress: Option<&AtomicU32>,
+    ) -> GlobalLocalizationResult {
         let scan = chunk_points_to_f32(scan_body);
         let rot = row_major_to_mat3(body_to_level_row_major);
-        let res = self.inner.localize_f32(&scan, rot, Some(&self.cancel_flag));
+        let res = self.inner.localize_f32_with_progress(
+            &scan,
+            rot,
+            Some(&self.cancel_flag),
+            progress,
+        );
         GlobalLocalizationResult {
             success: res.success,
             pose_col_major: res.pose_to_col_major_f32(),
@@ -213,6 +296,18 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
 
     fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.cancel_flag))
+    }
+
+    fn update_bbs3d_config(&mut self, cfg: &Bbs3dConfig) -> bool {
+        if self.inner.config() == cfg {
+            return false;
+        }
+        self.inner = Bbs3dLocalizer::new(cfg.clone());
+        true
+    }
+
+    fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        Some(self.inner.config().clone())
     }
 }
 
@@ -246,9 +341,10 @@ impl GlobalLocalizer for UnavailableGlobalLocalizer {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeRelocalizerConfig {
     pub map_icp: MapIcpConfig,
+    pub bbs3d: Bbs3dConfig,
     pub chunk_size_m: f32,
     pub chunk_load_radius_m: f64,
     pub min_points_for_chunking: usize,
@@ -261,6 +357,7 @@ impl Default for NativeRelocalizerConfig {
     fn default() -> Self {
         Self {
             map_icp: MapIcpConfig::default(),
+            bbs3d: Bbs3dConfig::indoor_field(),
             chunk_size_m: SpatialChunkStore::DEFAULT_CHUNK_SIZE_M,
             chunk_load_radius_m: SpatialChunkStore::DEFAULT_LOAD_RADIUS_M as f64,
             min_points_for_chunking: SpatialChunkStore::DEFAULT_MIN_POINTS_FOR_CHUNKING,
@@ -328,6 +425,7 @@ fn resolve_map_pcd_path(path: &Path) -> PathBuf {
 pub struct NativeRelocalizer {
     cfg: NativeRelocalizerConfig,
     map_icp: Arc<MapIcp>,
+    progress: Arc<RelocalizationProgress>,
     chunk_store: SpatialChunkStore,
     global_localizer: Box<dyn GlobalLocalizer>,
     saved_pose_candidates: Vec<LtSlamPose3d>,
@@ -344,10 +442,12 @@ pub struct NativeRelocalizer {
 
 impl NativeRelocalizer {
     pub fn new(cfg: NativeRelocalizerConfig) -> Self {
-        Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::default()))
+        let bbs = cfg.bbs3d.clone();
+        Self::with_bbs3d(cfg, bbs)
     }
 
-    pub fn with_bbs3d(cfg: NativeRelocalizerConfig, bbs_cfg: Bbs3dConfig) -> Self {
+    pub fn with_bbs3d(mut cfg: NativeRelocalizerConfig, bbs_cfg: Bbs3dConfig) -> Self {
+        cfg.bbs3d = bbs_cfg.clone();
         Self::with_global_localizer(cfg, Box::new(Bbs3dGlobalLocalizer::new(bbs_cfg)))
     }
 
@@ -357,6 +457,7 @@ impl NativeRelocalizer {
     ) -> Self {
         Self {
             map_icp: Arc::new(MapIcp::new(cfg.map_icp)),
+            progress: Arc::new(RelocalizationProgress::default()),
             chunk_store: SpatialChunkStore::default(),
             global_localizer,
             saved_pose_candidates: Vec::new(),
@@ -371,6 +472,10 @@ impl NativeRelocalizer {
             direct_cloud: Vec::new(),
             cfg,
         }
+    }
+
+    pub fn progress_handle(&self) -> Arc<RelocalizationProgress> {
+        Arc::clone(&self.progress)
     }
 
     pub fn set_global_localizer(&mut self, mut global_localizer: Box<dyn GlobalLocalizer>) {
@@ -393,12 +498,33 @@ impl NativeRelocalizer {
     }
 
     pub fn set_config(&mut self, cfg: NativeRelocalizerConfig) {
+        let map_icp_cfg = cfg.map_icp;
+        let bbs3d_cfg = cfg.bbs3d.clone();
         self.cfg = cfg;
-        self.map_icp.set_config(cfg.map_icp);
+        self.map_icp.set_config(map_icp_cfg);
+        if self.global_localizer.update_bbs3d_config(&bbs3d_cfg) && self.map_loaded {
+            if self.chunked {
+                if let Some(full_pts) = self
+                    .map_path
+                    .as_deref()
+                    .and_then(|p| load_finite_chunk_points(p))
+                {
+                    let _ = self.global_localizer.set_map(&full_pts);
+                } else if !self.direct_cloud.is_empty() {
+                    let _ = self.global_localizer.set_map(&self.direct_cloud);
+                }
+            } else if !self.direct_cloud.is_empty() {
+                let _ = self.global_localizer.set_map(&self.direct_cloud);
+            }
+        }
     }
 
     pub fn config(&self) -> NativeRelocalizerConfig {
-        self.cfg
+        self.cfg.clone()
+    }
+
+    pub fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        self.global_localizer.bbs3d_config()
     }
 
     pub fn map_icp(&self) -> &Arc<MapIcp> {
@@ -694,6 +820,10 @@ impl NativeRelocalizer {
             };
         }
 
+        if !refine_prediction {
+            self.progress.reset();
+            self.progress.set(RELOC_PHASE_ICP_REFINE, 350);
+        }
         let _ = self.ensure_local_map_around(guess_map_body.x, guess_map_body.y);
         let odom_lt = pose_to_lt(odom_body);
         let raw_guess = pose_to_matrix(&pose_to_lt(guess_map_body));
@@ -709,7 +839,10 @@ impl NativeRelocalizer {
         let icp = if refine_prediction {
             self.map_icp.refine(scan_body, &seed_mat, Some(gen))
         } else {
-            self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen))
+            self.progress.set(RELOC_PHASE_ICP_REFINE, 600);
+            let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+            self.progress.set(RELOC_PHASE_ICP_REFINE, 950);
+            res
         };
 
         let engine = if refine_prediction {
@@ -769,20 +902,27 @@ impl NativeRelocalizer {
                 ..RelocalizeOutcome::default()
             };
         }
+        self.progress.reset();
         let odom_lt = pose_to_lt(odom_body);
 
         // Phase 1: Saved-pose endpoint verification (`poses.txt`).
         let mut last_saved_icp = MapIcpResult::default();
         if !self.saved_pose_candidates.is_empty() {
             let candidates = self.saved_pose_candidates.clone();
+            let total_cands = candidates.len().max(1) as u32;
+            self.progress.set(RELOC_PHASE_SAVED_POSE, 100);
             let mut evals = Vec::with_capacity(candidates.len());
             let mut icp_results = Vec::with_capacity(candidates.len());
 
-            for cand in &candidates {
+            for (cand_idx, cand) in candidates.iter().enumerate() {
                 let _ = self.ensure_local_map_around(cand.x, cand.y);
                 let gen = self.map_icp.generation();
                 let seed_mat = with_measured_tilt(&pose_to_matrix(cand), &odom_lt);
                 let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+                self.progress.set(
+                    RELOC_PHASE_SAVED_POSE,
+                    100 + ((cand_idx as u32 + 1) * 100) / total_cands,
+                );
                 // Require the same overlap/fitness bar as Phase 2 so a 180-deg flipped scan
                 // in a symmetric corridor falls through to full 360-deg global search.
                 let status = if res.cancelled {
@@ -858,8 +998,13 @@ impl NativeRelocalizer {
 
         // Phase 2: Pluggable global localizer (e.g. BBS3D) + ICP refinement.
         if self.global_localizer.available() && self.global_localizer.has_map() {
+            self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 200);
             let body_to_level = body_to_gravity_frame(&odom_lt);
-            let gl_res = self.global_localizer.localize(scan_body, &body_to_level);
+            let gl_res = self.global_localizer.localize_with_progress(
+                scan_body,
+                &body_to_level,
+                Some(&self.progress.bbs_permille),
+            );
             if self.map_icp.is_cancelled()
                 || self
                     .global_localizer
@@ -885,6 +1030,7 @@ impl NativeRelocalizer {
                 };
             }
 
+            self.progress.set(RELOC_PHASE_ICP_REFINE, 900);
             let guess_x = gl_res.pose_col_major[12] as f64;
             let guess_y = gl_res.pose_col_major[13] as f64;
             let _ = self.ensure_local_map_around(guess_x, guess_y);
@@ -892,6 +1038,7 @@ impl NativeRelocalizer {
             let refined = self
                 .map_icp
                 .refine(scan_body, &gl_res.pose_col_major, Some(gen));
+            self.progress.set(RELOC_PHASE_ICP_REFINE, 970);
             if refined.cancelled {
                 return RelocalizeOutcome {
                     cancelled: true,

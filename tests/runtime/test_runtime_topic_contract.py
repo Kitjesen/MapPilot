@@ -41,5 +41,14 @@ def test_public_runtime_contract_has_one_explore_product() -> None:
 
 
 def test_retired_slam_backends_have_no_adapter_alias_contract() -> None:
-    for backend in ("pgo", "localizer", "pointlio"):
+    for backend in (
+        "pgo",
+        "localizer",
+        "pointlio",
+        "tare",
+        "terrain_analysis",
+        "terrain_analysis_ext",
+        "local_planner",
+        "path_follower",
+    ):
         assert backend not in ADAPTER_TOPIC_ALIASES

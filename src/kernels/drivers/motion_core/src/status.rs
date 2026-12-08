@@ -160,6 +160,7 @@ pub struct StatusSnapshot<'a> {
     pub stats: &'a RuntimeStats,
     pub adapter: &'a AdapterDiagnostics,
     pub stamp_s: f64,
+    pub boottime_ns: u64,
 }
 
 pub fn json_escape(value: &str) -> String {
@@ -294,6 +295,22 @@ fn bstr(v: bool) -> &'static str {
     }
 }
 
+fn write_opt_f64(out: &mut String, val: Option<f64>) {
+    match val {
+        Some(v) if v.is_finite() => {
+            let _ = write!(out, "{v:.3}");
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+fn write_opt_bool(out: &mut String, val: Option<bool>) {
+    match val {
+        Some(v) => out.push_str(bstr(v)),
+        None => out.push_str("null"),
+    }
+}
+
 fn write_motion_run(out: &mut String, label: &str, run: &MotionRunEvidence) {
     let duration_s = if run.available {
         (run.end_s - run.start_s).max(0.0)
@@ -360,12 +377,13 @@ pub fn format_status_json(snap: &StatusSnapshot<'_>) -> String {
     let mut out = String::with_capacity(2048);
     let _ = write!(
         out,
-        "{{\n  \"schema_version\": \"lingtu.driver.status.v2\",\n  \"role\": \"driver\",\n  \"backend\": \"{}\",\n  \"ready\": {},\n  \"connected\": {},\n  \"active\": {},\n  \"stamp_s\": {:.6},\n  \"dds\": {{\"topic\": \"{}\", \"wire_topic\": \"{}\", \"domain_id\": {}, \"matched_cmd_vel_writers\": {}, \"cmd_vel_writer_ready\": {}, \"cmd_vel_writer_reason\": \"{}\"}},\n",
+        "{{\n  \"schema_version\": \"lingtu.driver.status.v2\",\n  \"role\": \"driver\",\n  \"backend\": \"{}\",\n  \"ready\": {},\n  \"connected\": {},\n  \"active\": {},\n  \"stamp_s\": {:.6},\n  \"boottime_ns\": {},\n  \"dds\": {{\"topic\": \"{}\", \"wire_topic\": \"{}\", \"domain_id\": {}, \"matched_cmd_vel_writers\": {}, \"cmd_vel_writer_ready\": {}, \"cmd_vel_writer_reason\": \"{}\"}},\n",
         json_escape(&adapter.name),
         bstr(stats.ready),
         bstr(stats.connected),
         bstr(snap.core_active),
         snap.stamp_s,
+        snap.boottime_ns,
         snap.dds_topic,
         snap.dds_wire_topic,
         snap.domain_id,
@@ -444,6 +462,22 @@ pub fn format_status_json(snap: &StatusSnapshot<'_>) -> String {
     } else {
         let _ = write!(out, "{:.6}", mean_observed_linear / mean_commanded_linear);
     }
+    out.push_str("},\n  \"telemetry\": {\"roll_deg\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.roll_deg);
+    out.push_str(", \"pitch_deg\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.pitch_deg);
+    out.push_str(", \"battery_soc_pct\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.battery_soc_pct);
+    out.push_str(", \"battery_voltage_v\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.battery_voltage_v);
+    out.push_str(", \"battery_current_a\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.battery_current_a);
+    out.push_str(", \"max_motor_temp_c\": ");
+    write_opt_f64(&mut out, stats.body.telemetry.max_motor_temp_c);
+    out.push_str(", \"hw_estop_active\": ");
+    write_opt_bool(&mut out, stats.body.telemetry.hw_estop_active);
+    out.push_str(", \"fault_recoverable\": ");
+    write_opt_bool(&mut out, stats.body.telemetry.fault_recoverable);
     out.push_str("},\n");
     write_motion_run(&mut out, "active_motion_run", &stats.current_motion_run);
     out.push_str(",\n");

@@ -123,17 +123,9 @@ where
     if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_PUBLISH_ODOM") {
         cfg.publish_odom = parse_bool(&v);
     }
-    if let (Some(lat), Some(lon)) = (
-        env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LAT")?,
-        env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LON")?,
-    ) {
-        let alt = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_ALT")?.unwrap_or(0.0);
-        cfg.origin = Some(Origin {
-            latitude_deg: lat,
-            longitude_deg: lon,
-            altitude_m: alt,
-        });
-    }
+    let mut origin_lat = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LAT")?;
+    let mut origin_lon = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LON")?;
+    let mut origin_alt = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_ALT")?;
 
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
     let mut i = 0;
@@ -177,21 +169,21 @@ where
                 let val = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid value for --origin-lat: {raw}"))?;
-                cfg.origin.get_or_insert_with(Origin::default).latitude_deg = val;
+                origin_lat = Some(val);
             }
             "--origin-lon" => {
                 let raw = next(&mut i, arg)?;
                 let val = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid value for --origin-lon: {raw}"))?;
-                cfg.origin.get_or_insert_with(Origin::default).longitude_deg = val;
+                origin_lon = Some(val);
             }
             "--origin-alt" => {
                 let raw = next(&mut i, arg)?;
                 let val = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid value for --origin-alt: {raw}"))?;
-                cfg.origin.get_or_insert_with(Origin::default).altitude_m = val;
+                origin_alt = Some(val);
             }
             "--publish-odom" => {
                 let raw = next(&mut i, arg)?;
@@ -209,6 +201,16 @@ where
         i += 1;
     }
 
+    if origin_lat.is_some() ^ origin_lon.is_some() {
+        return Err("both --origin-lat and --origin-lon must be provided together".to_owned());
+    }
+    if let (Some(lat), Some(lon)) = (origin_lat, origin_lon) {
+        cfg.origin = Some(Origin {
+            latitude_deg: lat,
+            longitude_deg: lon,
+            altitude_m: origin_alt.unwrap_or(0.0),
+        });
+    }
     if cfg.publish_odom && cfg.origin.is_none() {
         return Err("GNSS odometry requires --origin-lat and --origin-lon".to_owned());
     }

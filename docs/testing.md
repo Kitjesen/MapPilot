@@ -175,8 +175,8 @@ charging or unattended operation.
 
 ```bash
 bash scripts/lingtu status
-PYTHONPATH=src python -m diagnostics.field.doctor --non-motion --json --strict
-PYTHONPATH=src python -m diagnostics.field.soak --duration 120 --interval 2 --json --strict
+PYTHONPATH=src python -m diagnostics.field.dds_readiness --seconds 5 --topics rt/driver/odometry rt/slam/odometry
+PYTHONPATH=src python -m diagnostics.field.runtime_evidence --duration-sec 20 --json
 ```
 
 Executable procedures live under `scripts/gates/field/`; deployment and

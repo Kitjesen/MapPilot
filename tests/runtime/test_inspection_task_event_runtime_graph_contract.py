@@ -71,8 +71,8 @@ def test_inspection_task_event_is_an_honest_native_product_fact_stream() -> None
             "terminal_truth": "native_stop_evidence_before_terminal_state",
         }
 
-    inspection = graph.products["inspection"]
-    assert topic in resolve_product_variant_spec("inspection", inspection)["topics"]
+    nav = graph.products["nav"]
+    assert topic in resolve_product_variant_spec("nav", nav, product_variant="semantic")["topics"]
 
     assert topic_spec(topic).message_type == "lingtu.dds.InspectionTaskEvent"
     assert contract["frame"] == "map"

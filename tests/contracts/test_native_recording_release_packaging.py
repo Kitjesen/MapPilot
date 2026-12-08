@@ -50,7 +50,7 @@ def test_native_release_packager_installs_and_verifies_recording_tools() -> None
 
     assert "LINGTU_NATIVE_RELEASE_INSTALL_SOURCE" in package
     assert "native-recording" in package
-    assert 'install_cmake_tree "${ROOT}/build/${component}"' in package
+    assert 'install_pure_rust_bin_list "${ROOT}/build/driver" lingtu_driver' in package
     assert (
         'install_pure_rust_bin_list "${ROOT}/build/native-recording" '
         '"${RECORDING_EXECUTABLES[@]}"'

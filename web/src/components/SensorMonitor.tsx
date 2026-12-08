@@ -1,19 +1,19 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Check, Plus, Search, X } from 'lucide-react'
 import { SensorFrame } from './sensors/SensorFrame.tsx'
-import { ImuPanel } from './ImuMonitor.tsx'
 import { ImuMonitorContext } from '../hooks/useImuMonitor.ts'
 import { SensorMonitorContext } from '../hooks/useSensorMonitor.ts'
 import { sensorCards, sensorRequest, type SensorId, type SensorView } from '../services/sensors.ts'
 import { listMeasurements } from '../services/measurements.ts'
 import type { SSEState } from '../types'
 import type { Locale } from '../i18n'
-import { NumericCard } from './sensors/NumericCard.tsx'
 import { CameraCard } from './sensors/CameraCard.tsx'
 import { LidarCard } from './sensors/LidarCard.tsx'
 import { SensorMark } from './sensors/SensorMark.tsx'
 import styles from './SensorMonitor.module.css'
 
+const ImuPanel = lazy(() => import('./ImuMonitor.tsx').then(module => ({ default: module.ImuPanel })))
+const NumericCard = lazy(() => import('./sensors/NumericCard.tsx').then(module => ({ default: module.NumericCard })))
 const Measurements = lazy(() => import('./MeasurementInspector.tsx'))
 const Localization = lazy(() => import('./LocalizationCard.tsx').then(module => ({ default: module.LocalizationCard })))
 interface CardState { id: SensorId; collapsed: boolean; expanded: boolean }

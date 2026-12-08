@@ -283,6 +283,9 @@ class System {
   std::string stop_product(const std::string& expected_product_session_id, const std::string& options = "{}") const;
   std::string switch_product(const std::string& product, const std::string& expected_product_session_id,
                               const std::string& options = "{}") const;
+  std::string mode_status() const;
+  std::string switch_mode(const std::string& mode, const std::string& options = "{}") const;
+  std::string stop_mode(const std::string& options = "{}") const;
   std::string set_mode(const std::string& mode) const;
   std::string capabilities() const;
   std::string bootstrap() const;

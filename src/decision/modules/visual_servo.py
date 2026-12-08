@@ -487,8 +487,10 @@ class VisualServoModule(Module, layer=4):
                 self._publish_status(force=True)
                 return
 
+            # Freshness is tracked via monotonic receipt time (_last_perception_time);
+            # source_ts is sensor time and is only compared with prior source_ts.
             source_ts = float(observation.source_ts)
-            if source_ts <= 0.0 or time.time() - source_ts > self._lost_timeout:
+            if not math.isfinite(source_ts) or source_ts <= 0.0:
                 return
             if (
                 self._latest_observation_source_ts > 0.0
@@ -1952,12 +1954,12 @@ class VisualServoModule(Module, layer=4):
 
     def _publish_status(self, *, force: bool = False) -> None:
         """Publish servo status at max 2 Hz."""
-        now = time.time()
-        if not force and now - self._last_status_time < 0.5:
+        now_mono = time.monotonic()
+        if not force and self._last_status_time > 0.0 and now_mono - self._last_status_time < 0.5:
             return
-        self._last_status_time = now
+        self._last_status_time = now_mono
 
-        self.servo_status.publish(self._status(now))
+        self.servo_status.publish(self._status(time.time()))
 
     def _status(self, now: float | None = None) -> dict:
         task = self._follow_tasks.get(self._follow_task_id)

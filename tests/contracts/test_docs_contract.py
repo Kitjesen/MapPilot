@@ -79,7 +79,6 @@ def test_gateway_inventory_preserves_canonical_recording_routes() -> None:
         ("gateway.navigation.diagnostics", "register_navigation_diagnostic_routes"),
         ("gateway.maps.routes", "register_map_routes"),
         ("gateway.maps.locations", "register_location_routes"),
-        ("gateway.maps.places", "register_place_routes"),
         ("gateway.routes.status", "register_status_routes"),
         ("gateway.routes.health", "register_health_routes"),
         ("gateway.routes.diagnostics", "register_diagnostic_routes"),

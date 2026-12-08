@@ -59,6 +59,19 @@ echo "LingTu Livox host IP: ${LINGTU_LIVOX_HOST_IP:-from robot_config.yaml}"
 echo "LingTu Livox scan Hz: ${LINGTU_LIVOX_SCAN_HZ}"
 echo "LingTu Livox IMU Hz: ${LINGTU_LIVOX_IMU_HZ} (0 means SDK rate)"
 
+# Wait briefly for cold-boot Ethernet PHY/static IP bring-up before starting Livox SDK2.
+if command -v ip >/dev/null 2>&1; then
+    net_wait_s="${LINGTU_NET_WAIT_TIMEOUT_S:-15}"
+    net_deadline=$(( SECONDS + net_wait_s ))
+    while [ "${SECONDS}" -lt "${net_deadline}" ]; do
+        if [ -d "/sys/class/net/${LINGTU_LIVOX_NET_IFACE}" ] && \
+           ip -o -4 addr show dev "${LINGTU_LIVOX_NET_IFACE}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "${LINGTU_LIVOX_HOST_IP}"; then
+            break
+        fi
+        sleep 0.5
+    done
+fi
+
 args=(
     --dds \
     --domain-id "${LINGTU_DDS_DOMAIN_ID}" \

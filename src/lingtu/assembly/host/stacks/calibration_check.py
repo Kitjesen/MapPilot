@@ -323,6 +323,8 @@ def _check_camera_extrinsics(config, report: CalibrationReport, required: bool) 
         report.info.append(f"Camera extrinsics: ({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}) m")
 
     # Identity rotation aligns camera Z with body Z (up); a forward-facing camera needs pitch or yaw.
+    # Optical-to-body forward mounts (e.g. roll=-110 deg, yaw=-90 deg -> norm ~142 deg) are normal;
+    # only warn above 180 deg where Euler components indicate corrupted/unnormalized angles.
     rot = (cam.roll, cam.pitch, cam.yaw)
     rot_mag = math.sqrt(sum(r**2 for r in rot))
     if rot_mag < 0.01 and not all(v == 0 for v in pos):
@@ -331,7 +333,7 @@ def _check_camera_extrinsics(config, report: CalibrationReport, required: bool) 
             "not forward. A forward-facing camera needs pitch or yaw rotation. "
             "See tools/calibration/camera_lidar/README.md for the offline workflow."
         )
-    elif math.degrees(rot_mag) > 90:
+    elif math.degrees(rot_mag) > 180:
         report.warnings.append(f"Camera rotation {math.degrees(rot_mag):.1f} deg is very large")
 
 

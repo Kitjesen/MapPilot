@@ -511,7 +511,70 @@ async def execute_conversation_turn(
                         if future is not None:
                             future.cancel()
                         cancelled_pending = True
-            control = owner.handle_instruction_control(text)
+            if operation == "resume":
+                resume_blocked = ""
+                target_run_id = str(_json.loads(owner.get_agent_status()).get("run_id") or "")
+                if permission_mode == "read_only":
+                    resume_blocked = "permission_read_only"
+                elif permission_mode == "default":
+                    if not target_run_id:
+                        resume_blocked = "no_current_task"
+                    else:
+                        approval = store.request_approval(
+                            conversation_id,
+                            turn_id,
+                            f"control-resume-{turn_id}",
+                            "resume_task",
+                            {"text": text, "run_id": target_run_id},
+                        )
+                        owner._publish_conversation_event(
+                            "agent_approval", conversation_id, approval=approval
+                        )
+                        approval = await wait_for_approval(store, conversation_id, turn_id, approval)
+                        if store.turn(conversation_id, turn_id)["state"] != "running":
+                            raise asyncio.CancelledError
+                        if approval["state"] != "approved":
+                            resume_blocked = (
+                                "approval_denied" if approval["state"] == "denied" else "approval_closed"
+                            )
+                if resume_blocked:
+                    control = {
+                        "operation": "resume",
+                        "accepted": False,
+                        "ok": False,
+                        "reason": resume_blocked,
+                        "task_status": _json.loads(owner.get_agent_status()),
+                    }
+                elif motion_guard is None:
+                    control = {
+                        "operation": "resume",
+                        "accepted": False,
+                        "ok": False,
+                        "reason": "motion_guard_unavailable",
+                        "task_status": _json.loads(owner.get_agent_status()),
+                    }
+                else:
+                    receipt = motion_guard(
+                        lambda: owner.handle_instruction_control(text, expected_run_id=target_run_id),
+                        f"control-resume-{turn_id}",
+                    )
+                    if isinstance(receipt, dict) and "task_status" in receipt:
+                        control = receipt
+                    else:
+                        reason = (
+                            str(receipt.get("reason") or receipt.get("error") or "motion_rejected")
+                            if isinstance(receipt, dict)
+                            else "motion_rejected"
+                        )
+                        control = {
+                            "operation": "resume",
+                            "accepted": False,
+                            "ok": False,
+                            "reason": reason,
+                            "task_status": _json.loads(owner.get_agent_status()),
+                        }
+            else:
+                control = owner.handle_instruction_control(text)
             status = control["task_status"]
             if operation == "query":
                 navigation = status.get("navigation") or {}
@@ -800,7 +863,7 @@ async def execute_conversation_turn(
                 refusal = owner._completion_refusal(run) if kind == "task_complete" else None
                 if kind == "task_complete" and refusal:
                     kind, failure, result_text = "failed", refusal, f"任务未完成：{refusal}"
-                if run.persistent_task and not failure and kind != "failed":
+                if run.persistent_task and ((not failure and kind != "failed") or bool(blocked)):
                     run.state = "running"
                     run.summary = result_text
                     run.failure_reason = ""

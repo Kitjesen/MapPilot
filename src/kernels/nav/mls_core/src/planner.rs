@@ -9,11 +9,194 @@ use crate::ground_query::{self, LtMlsGroundConfig};
 use crate::query::{QueryError, QueryStage};
 use crate::route_check::{self, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use crate::{
-    project_slice_cells, surface_height_at, LtMlsCell, LtMlsConfig, LtMlsGraphConfig,
-    LtMlsSliceConfig, PlannerState, SurfaceCell, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED,
-    LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH,
-    LT_MLS_QUERY_NONE, LT_MLS_QUERY_START_ATTACH,
+    LtMlsCell, LtMlsConfig, LtMlsGraphConfig, LtMlsSliceConfig, PlannerState, SurfaceCell,
+    LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH,
+    LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_NONE,
+    LT_MLS_QUERY_START_ATTACH,
 };
+
+fn surface_height_at(
+    index: &route_check::Index,
+    x: i32,
+    y: i32,
+    expected_z: f64,
+    tolerance: f64,
+    resolution: f64,
+) -> Option<f64> {
+    let entries = index.surface_entries(x, y)?;
+    let mut best = None;
+    for &(cz, _) in entries {
+        let bottom = f64::from(cz) * resolution;
+        let value = f64::from(cz + 1) * resolution;
+        let distance = (bottom - expected_z).max(0.0).max(expected_z - value);
+        if distance > tolerance + 1e-7 {
+            continue;
+        }
+        if distance <= 1e-7 {
+            return Some(value);
+        }
+        if best.is_none_or(|(current, _)| distance < current) {
+            best = Some((distance, value));
+        }
+    }
+    best.map(|(_, value)| value)
+}
+
+#[inline]
+fn occupied_in_z_range(levels: &[i32], low_z: i32, high_z: i32) -> bool {
+    if levels.len() <= 8 {
+        levels.iter().any(|&z| z >= low_z && z <= high_z)
+    } else {
+        let pos = levels.partition_point(|&z| z < low_z);
+        pos < levels.len() && levels[pos] <= high_z
+    }
+}
+
+#[inline]
+fn column_has_surface_height(
+    index: &route_check::Index,
+    x: i32,
+    y: i32,
+    expected_z: f64,
+    tolerance: f64,
+    resolution: f64,
+) -> bool {
+    let Some(entries) = index.surface_entries(x, y) else {
+        return false;
+    };
+    for &(cz, _) in entries {
+        let bottom = f64::from(cz) * resolution;
+        let value = f64::from(cz + 1) * resolution;
+        let distance = (bottom - expected_z).max(0.0).max(expected_z - value);
+        if distance <= tolerance + 1e-7 {
+            return true;
+        }
+    }
+    false
+}
+
+fn project_slice_cells(
+    state: &PlannerState,
+    cfg: LtMlsSliceConfig,
+    mut cancel: impl FnMut() -> bool,
+    out: &mut [u8],
+) -> Result<i32, i32> {
+    if state.surface_source
+        || cfg.rows <= 0
+        || cfg.cols <= 0
+        || !cfg.resolution.is_finite()
+        || cfg.resolution <= 0.0
+        || !cfg.robot_radius.is_finite()
+        || cfg.robot_radius < 0.0
+        || !cfg.expected_ground.is_finite()
+        || !cfg.support_tolerance.is_finite()
+        || cfg.support_tolerance < 0.0
+    {
+        return Err(-2);
+    }
+    let rows = cfg.rows as usize;
+    let cols = cfg.cols as usize;
+    let total = rows.checked_mul(cols).ok_or(-3)?;
+    if out.len() < total {
+        return Err(-2);
+    }
+    let out = &mut out[..total];
+    out.fill(0);
+    if cancel() {
+        return Ok(3);
+    }
+
+    let index = state
+        .geometry_index
+        .get_or_init(|| route_check::Index::new(state));
+    let occupied = index.occupied_grid();
+    let r = cfg.resolution;
+
+    if cfg.body_collision != 0 && cfg.low_z <= cfg.high_z {
+        let radius_cells = ((cfg.robot_radius / r - 1e-9).ceil() as i32).max(0);
+        let radius_sq = cfg.robot_radius * cfg.robot_radius;
+        let mut disk_offsets = Vec::new();
+        for dx in -radius_cells..=radius_cells {
+            let fx = dx as f64 * r;
+            for dy in -radius_cells..=radius_cells {
+                let fy = dy as f64 * r;
+                if fx * fx + fy * fy <= radius_sq + 1e-9 {
+                    disk_offsets.push((dx, dy));
+                }
+            }
+        }
+        let mut gx_lo = cfg.min_x.saturating_sub(radius_cells);
+        let mut gx_hi = cfg
+            .min_x
+            .saturating_add(cfg.cols - 1)
+            .saturating_add(radius_cells);
+        let mut gy_lo = cfg.min_y.saturating_sub(radius_cells);
+        let mut gy_hi = cfg
+            .min_y
+            .saturating_add(cfg.rows - 1)
+            .saturating_add(radius_cells);
+        if let Some((bx0, bx1, by0, by1)) = occupied.dense_bounds() {
+            gx_lo = gx_lo.max(bx0);
+            gx_hi = gx_hi.min(bx1);
+            gy_lo = gy_lo.max(by0);
+            gy_hi = gy_hi.min(by1);
+        }
+        for gy in gy_lo..=gy_hi {
+            if cancel() {
+                return Ok(3);
+            }
+            for gx in gx_lo..=gx_hi {
+                let Some(levels) = occupied.get(gx, gy) else {
+                    continue;
+                };
+                if !occupied_in_z_range(levels, cfg.low_z, cfg.high_z) {
+                    continue;
+                }
+                for &(dx, dy) in &disk_offsets {
+                    let col = gx - dx - cfg.min_x;
+                    let row = gy - dy - cfg.min_y;
+                    if col >= 0 && col < cfg.cols && row >= 0 && row < cfg.rows {
+                        out[row as usize * cols + col as usize] = 2;
+                    }
+                }
+            }
+        }
+    }
+
+    let check_ref_z =
+        cfg.body_collision == 0 || cfg.ref_z_cell < cfg.low_z || cfg.ref_z_cell > cfg.high_z;
+    for row in 0..rows {
+        if cancel() {
+            return Ok(3);
+        }
+        let y = cfg.min_y + row as i32;
+        let row_off = row * cols;
+        for col in 0..cols {
+            let idx = row_off + col;
+            if out[idx] == 2 {
+                continue;
+            }
+            let x = cfg.min_x + col as i32;
+            if check_ref_z && index.is_occupied(SurfaceCell::new(x, y, cfg.ref_z_cell)) {
+                out[idx] = 2;
+                continue;
+            }
+            if cfg.ground_support == 0
+                || column_has_surface_height(
+                    index,
+                    x,
+                    y,
+                    cfg.expected_ground,
+                    cfg.support_tolerance,
+                    r,
+                )
+            {
+                out[idx] = 1;
+            }
+        }
+    }
+    Ok(0)
+}
 
 const METRIC_EPS: f64 = 1e-6;
 
@@ -238,7 +421,12 @@ pub(crate) fn derive_surface_and_graph_config(
     } else {
         stride
     };
-    let step_cells = ((cfg.max_step_height / resolution - 1e-9).ceil() as i32).max(0);
+    // Match ground_query::step_limits (.floor()) so graph edges never exceed max_step_height.
+    let step_cells = if cfg.max_step_height > 0.0 {
+        ((cfg.max_step_height / resolution + 1e-9).floor() as i32).max(1)
+    } else {
+        0
+    };
     let wall_clearance_cells = if resolution > 0.0 && cfg.robot_radius > 0.0 {
         ((cfg.robot_radius / resolution + 1e-9).floor() as i32).max(0)
     } else {
@@ -863,12 +1051,7 @@ pub fn project_planning_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        lt_mls_config_size, lt_mls_external_blocked_region_size, lt_mls_graph_config_size,
-        lt_mls_ground_config_size, lt_mls_plan_meta_size, lt_mls_planner_config_size,
-        lt_mls_pose_size, lt_mls_slice_config_size, lt_mls_slice_output_size, GraphConfig,
-        SurfaceConfig,
-    };
+    use crate::{GraphConfig, SurfaceConfig};
 
     fn default_planner_cfg() -> LtMlsPlannerConfig {
         LtMlsPlannerConfig {
@@ -1036,21 +1219,5 @@ mod tests {
         assert_eq!(cells[8 * 11 + 8], 2);
         // Far corner (x=-4, y=-4 => row=1, col=1) stays walkable.
         assert_eq!(cells[1 * 11 + 1], 1);
-    }
-
-    #[test]
-    fn struct_size_probes_match_rust_sizes() {
-        assert_eq!(lt_mls_config_size(), std::mem::size_of::<LtMlsConfig>() as u64);
-        assert_eq!(lt_mls_graph_config_size(), std::mem::size_of::<LtMlsGraphConfig>() as u64);
-        assert_eq!(lt_mls_ground_config_size(), std::mem::size_of::<LtMlsGroundConfig>() as u64);
-        assert_eq!(lt_mls_slice_config_size(), std::mem::size_of::<LtMlsSliceConfig>() as u64);
-        assert_eq!(lt_mls_pose_size(), std::mem::size_of::<LtMlsPose>() as u64);
-        assert_eq!(lt_mls_planner_config_size(), std::mem::size_of::<LtMlsPlannerConfig>() as u64);
-        assert_eq!(
-            lt_mls_external_blocked_region_size(),
-            std::mem::size_of::<LtMlsExternalBlockedRegion>() as u64
-        );
-        assert_eq!(lt_mls_plan_meta_size(), std::mem::size_of::<LtMlsPlanMeta>() as u64);
-        assert_eq!(lt_mls_slice_output_size(), std::mem::size_of::<LtMlsSliceOutput>() as u64);
     }
 }

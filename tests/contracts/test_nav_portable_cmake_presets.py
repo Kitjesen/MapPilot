@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -8,69 +7,29 @@ PRESETS = ROOT / "src" / "nav" / "cpp" / "CMakePresets.json"
 
 
 def test_nav_portable_presets_cover_supported_build_hosts() -> None:
-    document = json.loads(PRESETS.read_text(encoding="utf-8"))
-    configure = {
-        preset["name"]: preset
-        for preset in document["configurePresets"]
-        if not preset.get("hidden", False)
-    }
-
-    assert set(configure) == {
-        "windows-x64-nav-portable",
-        "linux-x64-nav-portable",
-        "linux-aarch64-nav-portable",
-    }
-    assert "windows-x64-nav-endpoint" not in configure
-    assert configure["windows-x64-nav-portable"]["generator"] == (
-        "Visual Studio 17 2022"
-    )
-    assert configure["windows-x64-nav-portable"]["architecture"] == "x64"
-    assert configure["linux-x64-nav-portable"]["generator"] == "Unix Makefiles"
-    assert configure["linux-aarch64-nav-portable"]["generator"] == "Unix Makefiles"
+    assert not (ROOT / "src" / "nav" / "cpp").exists()
+    assert not PRESETS.exists()
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    for member in (
+        "src/kernels/nav/nav_core",
+        "src/kernels/nav/mls_core",
+        "src/kernels/nav/nav_rt",
+        "src/kernels/nav/nav_client",
+        "src/kernels/nav/inspection_core",
+    ):
+        assert member in cargo
 
 
 def test_nav_portable_presets_keep_endpoint_out_of_baseline() -> None:
-    document = json.loads(PRESETS.read_text(encoding="utf-8"))
-    base = next(
-        preset
-        for preset in document["configurePresets"]
-        if preset["name"] == "nav-portable-base"
-    )
-
-    assert base["hidden"] is True
-    assert base["binaryDir"].startswith("${sourceDir}/../../../build/nav-cpp/")
-    assert base["cacheVariables"] == {
-        "LINGTU_NAV_CPP_BUILD_BENCHMARKS": "OFF",
-        "LINGTU_NAV_CPP_BUILD_TESTS": "ON",
-    }
-    assert "LINGTU_NAV_CPP_BUILD_ENDPOINT" not in base["cacheVariables"]
-    configure = {
-        preset["name"]: preset for preset in document["configurePresets"]
-    }
-    assert "CMAKE_BUILD_TYPE" not in configure[
-        "windows-x64-nav-portable"
-    ].get("cacheVariables", {})
-    assert configure["linux-x64-nav-portable"]["cacheVariables"] == {
-        "CMAKE_BUILD_TYPE": "Release"
-    }
-    assert configure["linux-aarch64-nav-portable"]["cacheVariables"] == {
-        "CMAKE_BUILD_TYPE": "Release"
-    }
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    assert "src/kernels/nav/nav_core_ffi" not in cargo
+    assert not (ROOT / "src" / "kernels" / "nav" / "nav_core_ffi").exists()
 
 
 def test_nav_portable_presets_have_matching_build_and_test_entries() -> None:
-    document = json.loads(PRESETS.read_text(encoding="utf-8"))
-    expected = {
-        "windows-x64-nav-portable",
-        "linux-x64-nav-portable",
-        "linux-aarch64-nav-portable",
-    }
-
-    build = {preset["name"]: preset for preset in document["buildPresets"]}
-    test = {preset["name"]: preset for preset in document["testPresets"]}
-    assert set(build) == expected
-    assert set(test) == expected
-    for name in expected:
-        assert build[name]["configurePreset"] == name
-        assert test[name]["configurePreset"] == name
-        assert test[name]["output"]["outputOnFailure"] is True
+    sh_builder = (ROOT / "scripts" / "build" / "build_nav_endpoint.sh").read_text(encoding="utf-8")
+    ps_builder = (ROOT / "scripts" / "build" / "build_nav_endpoint_windows.ps1").read_text(encoding="utf-8")
+    assert "cargo build -p lingtu_nav_rt" in sh_builder
+    assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in sh_builder
+    assert "lingtu_nav_rt" in ps_builder
+    assert "lingtu_inspection_core_rs" in ps_builder

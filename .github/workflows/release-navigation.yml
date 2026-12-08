@@ -20,6 +20,14 @@ on:
         required: false
         default: false
         type: boolean
+      driver_backend:
+        description: 'Motion driver backend (doso or go2)'
+        required: false
+        default: 'doso'
+        type: choice
+        options:
+          - doso
+          - go2
   push:
     tags:
       - 'v[0-9]*'
@@ -35,7 +43,7 @@ jobs:
     env:
       CMAKE_BUILD_TYPE: Release
       LINGTU_BUILD_JOBS: '4'
-      LINGTU_DRIVER_BACKEND: doso
+      LINGTU_DRIVER_BACKEND: ${{ inputs.driver_backend || 'doso' }}
 
     steps:
       - name: Checkout
@@ -45,6 +53,7 @@ jobs:
           submodules: false
 
       - name: Checkout DOSO SDK
+        if: env.LINGTU_DRIVER_BACKEND == 'doso'
         uses: actions/checkout@v4
         with:
           repository: Kitjesen/DOSO-SDK
@@ -82,17 +91,26 @@ jobs:
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             VERSION="${DISPATCH_VERSION}"
-            PRERELEASE="${DISPATCH_PRERELEASE}"
+            if [[ "${DISPATCH_PRERELEASE}" == "true" || "${VERSION}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
             printf '%s\n' "${DISPATCH_NOTES}" > release-notes.md
           else
             VERSION="${GITHUB_REF#refs/tags/}"
-            PRERELEASE="false"
+            if [[ "${VERSION}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
             printf 'LingTu native runtime %s release\n' "${VERSION}" > release-notes.md
           fi
           if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release version: ${VERSION}" >&2
             exit 2
           fi
+          printf '\nDriver backend: %s\n' "${LINGTU_DRIVER_BACKEND}" >> release-notes.md
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "version_clean=${VERSION#v}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
@@ -115,20 +133,19 @@ jobs:
             ccache \
             cmake \
             curl \
-            libgrpc++-dev \
-            libprotobuf-dev \
+            libgtest-dev \
             lld \
             ninja-build \
             pigz \
             pkg-config \
             protobuf-compiler \
-            protobuf-compiler-grpc \
             python3 \
             python3-yaml \
             python3-cryptography \
             rsync
 
       - name: Build and install DOSO SDK
+        if: env.LINGTU_DRIVER_BACKEND == 'doso'
         run: |
           sdk_prefix="${RUNNER_TEMP}/doso-sdk"
           cmake -G Ninja -S build/deps/doso-sdk -B build/deps/doso-sdk-build \
@@ -137,6 +154,15 @@ jobs:
           cmake --build build/deps/doso-sdk-build --parallel "${LINGTU_BUILD_JOBS}"
           cmake --install build/deps/doso-sdk-build --prefix "${sdk_prefix}"
           echo "LINGTU_BRAINSTEM_CLIENT_PREFIX=${sdk_prefix}" >> "${GITHUB_ENV}"
+
+      - name: Verify Unitree SDK2 prefix
+        if: env.LINGTU_DRIVER_BACKEND == 'go2'
+        run: |
+          sdk_prefix="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+          if [[ ! -d "${sdk_prefix}/include" || ! -d "${sdk_prefix}/lib" ]]; then
+            echo "Unitree SDK2 prefix missing include/lib under ${sdk_prefix}" >&2
+            exit 2
+          fi
 
       - name: Test native release packager
         run: bash scripts/deploy/package_native_release.sh --self-test
@@ -184,6 +210,7 @@ jobs:
           python3 -m json.tool "${MANIFEST}" >/dev/null
           SIZE_MB=$(du -m "${TARBALL}" | awk '{print $1}')
           echo "Artifact: ${TARBALL} -- ${SIZE_MB} MB"
+          echo "Driver backend: ${LINGTU_DRIVER_BACKEND}"
           if [[ "${SIZE_MB}" -gt 500 ]]; then
             echo "Native release exceeds the 500 MB limit" >&2
             exit 1
@@ -202,6 +229,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload native release to OTA server
+        if: steps.version.outputs.prerelease != 'true' && env.LINGTU_DRIVER_BACKEND == 'doso'
         env:
           OTA_SERVER_URL: ${{ secrets.OTA_SERVER_URL }}
           OTA_API_KEY: ${{ secrets.OTA_API_KEY }}

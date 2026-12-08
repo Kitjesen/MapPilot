@@ -3,8 +3,8 @@
 The association strategy follows the central idea from ByteTrack: associate
 high-confidence detections first, then use low-confidence detections to recover
 existing tracks without allowing those detections to create new tracks.  This
-is a clean LingTu implementation built on NumPy and the project's existing
-SciPy dependency; it does not require Ultralytics, PyTorch, CUDA, or ROS.
+is a clean LingTu implementation backed by Rust ``lingtu_vision_core`` with a
+NumPy/SciPy fallback; it does not require Ultralytics, PyTorch, CUDA, or ROS.
 
 Reference: Zhang et al., "ByteTrack: Multi-Object Tracking by Associating Every
 Detection Box" (ECCV 2022), https://github.com/FoundationVision/ByteTrack
@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+from kernels.perception.vision_core.loader import load_vision_fn
 
 
 def _iou_matrix(track_boxes: np.ndarray, detection_boxes: np.ndarray) -> np.ndarray:
@@ -130,7 +132,7 @@ class _NativeTrack:
             self._observed_bbox = self.bbox.copy()
 
     def predict(self, dt: float) -> None:
-        self.bbox = self.bbox + self.velocity * dt
+        self.bbox = (self.bbox + self.velocity * np.float32(dt)).astype(np.float32, copy=False)
         self.unobserved_s += dt
         self.is_activated = False
 
@@ -148,8 +150,8 @@ class _NativeTrack:
 
     def update(self, bbox: np.ndarray, score: float, det_idx: int) -> None:
         if self.unobserved_s > 0.0:
-            measured_velocity = (bbox - self._observed_bbox) / self.unobserved_s
-            self.velocity = 0.7 * self.velocity + 0.3 * measured_velocity
+            measured_velocity = (bbox.astype(np.float64) - self._observed_bbox.astype(np.float64)) / self.unobserved_s
+            self.velocity = (0.7 * self.velocity.astype(np.float64) + 0.3 * measured_velocity).astype(np.float32)
         self.bbox = bbox.astype(np.float32, copy=True)
         self._observed_bbox = self.bbox.copy()
         self.score = float(score)
@@ -157,6 +159,160 @@ class _NativeTrack:
         self.unobserved_s = 0.0
         self.hits += 1
         self.is_activated = True
+
+
+def _py_byte_tracker_step(
+    track_bboxes: np.ndarray,
+    track_obs_bboxes: np.ndarray,
+    track_velocities: np.ndarray,
+    track_ids: np.ndarray,
+    track_scores: np.ndarray,
+    track_classes: np.ndarray,
+    track_det_indices: np.ndarray,
+    track_unobserved_s: np.ndarray,
+    track_hits: np.ndarray,
+    det_boxes: np.ndarray,
+    det_scores: np.ndarray,
+    det_classes: np.ndarray,
+    orig_indices: np.ndarray,
+    dt: float,
+    camera_transform: np.ndarray | None,
+    next_track_id: int,
+    track_high_thresh: float,
+    track_low_thresh: float,
+    new_track_thresh: float,
+    match_thresh: float,
+    low_match_thresh: float,
+    max_unobserved_s: float,
+):
+    """Pure-Python reference for a full ByteTrack predict + two-stage match + update step."""
+    if not math.isfinite(dt) or dt < 0.0:
+        raise ValueError("dt must be finite and non-negative")
+
+    t_ids = np.asarray(track_ids, dtype=np.int64).reshape(-1)
+    t_cnt = len(t_ids)
+    tracks: list[_NativeTrack] = []
+    if t_cnt > 0:
+        t_bb = np.asarray(track_bboxes, dtype=np.float32).reshape(t_cnt, 4)
+        t_obs = np.asarray(track_obs_bboxes, dtype=np.float32).reshape(t_cnt, 4)
+        t_vel = np.asarray(track_velocities, dtype=np.float32).reshape(t_cnt, 4)
+        t_sc = np.asarray(track_scores, dtype=np.float32).reshape(t_cnt)
+        t_cls = np.asarray(track_classes, dtype=np.int32).reshape(t_cnt)
+        t_det = np.asarray(track_det_indices, dtype=np.int32).reshape(t_cnt)
+        t_unobs = np.asarray(track_unobserved_s, dtype=np.float64).reshape(t_cnt)
+        t_hits = np.asarray(track_hits, dtype=np.int64).reshape(t_cnt)
+        for i in range(t_cnt):
+            tracks.append(
+                _NativeTrack(
+                    track_id=int(t_ids[i]),
+                    bbox=t_bb[i].copy(),
+                    score=float(t_sc[i]),
+                    class_id=int(t_cls[i]),
+                    det_idx=int(t_det[i]),
+                    velocity=t_vel[i].copy(),
+                    unobserved_s=float(t_unobs[i]),
+                    hits=int(t_hits[i]),
+                    is_activated=False,
+                    _observed_bbox=t_obs[i].copy(),
+                )
+            )
+
+    boxes = np.asarray(det_boxes, dtype=np.float32).reshape(-1, 4)
+    scores = np.asarray(det_scores, dtype=np.float32).reshape(-1)
+    classes = np.asarray(det_classes, dtype=np.int32).reshape(-1)
+    orig = np.asarray(orig_indices, dtype=np.int32).reshape(-1)
+    xf = None if camera_transform is None else np.asarray(camera_transform, dtype=np.float32).reshape(2, 3)
+
+    for track in tracks:
+        track.predict(dt)
+        if xf is not None:
+            track.apply_camera_motion(xf)
+
+    high_indices = np.flatnonzero(scores >= track_high_thresh).tolist()
+    low_indices = np.flatnonzero((scores >= track_low_thresh) & (scores < track_high_thresh)).tolist()
+
+    def _assoc_subset(t_idx: list[int], d_idx: list[int], max_cost: float):
+        if not t_idx or not d_idx:
+            return [], list(t_idx), list(d_idx)
+        tb = np.asarray([tracks[i].bbox for i in t_idx], dtype=np.float32)
+        tc = np.asarray([tracks[i].class_id for i in t_idx], dtype=np.int32)
+        db = np.ascontiguousarray(boxes[d_idx], dtype=np.float32)
+        dc = np.ascontiguousarray(classes[d_idx], dtype=np.int32)
+        lm, lut, lud = _py_associate_boxes(tb, tc, db, dc, float(max_cost))
+        return (
+            [(t_idx[r], d_idx[c]) for r, c in lm],
+            [t_idx[r] for r in lut],
+            [d_idx[c] for c in lud],
+        )
+
+    unmatched_tracks = list(range(len(tracks)))
+    high_matches, unmatched_tracks, unmatched_high = _assoc_subset(unmatched_tracks, high_indices, match_thresh)
+    for ti, di in high_matches:
+        tracks[ti].update(boxes[di], float(scores[di]), int(orig[di]))
+
+    low_matches, _, _ = _assoc_subset(unmatched_tracks, low_indices, low_match_thresh)
+    for ti, di in low_matches:
+        tracks[ti].update(boxes[di], float(scores[di]), int(orig[di]))
+
+    nid = int(next_track_id)
+    for di in unmatched_high:
+        if float(scores[di]) < new_track_thresh:
+            continue
+        tracks.append(
+            _NativeTrack(
+                track_id=nid,
+                bbox=boxes[di].copy(),
+                score=float(scores[di]),
+                class_id=int(classes[di]),
+                det_idx=int(orig[di]),
+            )
+        )
+        nid += 1
+
+    tracks = [t for t in tracks if t.unobserved_s <= max_unobserved_s + 1e-9]
+    active = sorted((t for t in tracks if t.is_activated), key=lambda t: t.track_id)
+    if active:
+        active_rows = np.asarray(
+            [
+                [*t.bbox.tolist(), float(t.track_id), t.score, float(t.class_id), float(t.det_idx)]
+                for t in active
+            ],
+            dtype=np.float32,
+        )
+    else:
+        active_rows = np.empty((0, 8), dtype=np.float32)
+
+    n = len(tracks)
+    if n == 0:
+        return (
+            active_rows,
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.float64),
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=bool),
+            nid,
+        )
+
+    return (
+        active_rows,
+        np.asarray([t.bbox for t in tracks], dtype=np.float32),
+        np.asarray([t._observed_bbox for t in tracks], dtype=np.float32),
+        np.asarray([t.velocity for t in tracks], dtype=np.float32),
+        np.asarray([t.track_id for t in tracks], dtype=np.int64),
+        np.asarray([t.score for t in tracks], dtype=np.float32),
+        np.asarray([t.class_id for t in tracks], dtype=np.int32),
+        np.asarray([t.det_idx for t in tracks], dtype=np.int32),
+        np.asarray([t.unobserved_s for t in tracks], dtype=np.float64),
+        np.asarray([t.hits for t in tracks], dtype=np.int64),
+        np.asarray([t.is_activated for t in tracks], dtype=bool),
+        nid,
+    )
 
 
 class _CameraMotion:
@@ -182,7 +338,7 @@ class _CameraMotion:
         gray = gray.astype(np.float32)
         fill = float(gray.mean())
         for x1, y1, x2, y2 in (np.asarray(boxes, dtype=np.float32) / self.DOWNSCALE).astype(int):
-            gray[max(0, y1):max(0, y2 + 1), max(0, x1):max(0, x2 + 1)] = fill
+            gray[max(0, y1) : max(0, y2 + 1), max(0, x1) : max(0, x2 + 1)] = fill
         transform = np.eye(2, 3, dtype=np.float32)
         if self._previous is not None and self._previous.shape == gray.shape:
             window = cv2.createHanningWindow((gray.shape[1], gray.shape[0]), cv2.CV_32F)
@@ -226,10 +382,41 @@ class NativeByteTracker:
         # ByteTrack keeps a lost track for `track_buffer` frames at 30 FPS.
         self.max_unobserved_s = max(0, int(round(track_buffer * frame_rate / 30.0))) * self.frame_period_s
 
-        self.tracked_stracks: list[_NativeTrack] = []
+        self._camera_motion = _CameraMotion()
+        self._init_empty_state()
+
+    def _init_empty_state(self) -> None:
+        self._track_bboxes = np.empty((0, 4), dtype=np.float32)
+        self._track_obs_bboxes = np.empty((0, 4), dtype=np.float32)
+        self._track_velocities = np.empty((0, 4), dtype=np.float32)
+        self._track_ids = np.empty((0,), dtype=np.int64)
+        self._track_scores = np.empty((0,), dtype=np.float32)
+        self._track_classes = np.empty((0,), dtype=np.int32)
+        self._track_det_indices = np.empty((0,), dtype=np.int32)
+        self._track_unobserved_s = np.empty((0,), dtype=np.float64)
+        self._track_hits = np.empty((0,), dtype=np.int64)
+        self._track_is_activated = np.empty((0,), dtype=bool)
         self._next_track_id = 1
         self._last_timestamp: float | None = None
-        self._camera_motion = _CameraMotion()
+
+    @property
+    def tracked_stracks(self) -> list[_NativeTrack]:
+        """Materialize active/lost track views for BOTSORT-compatible callers."""
+        return [
+            _NativeTrack(
+                track_id=int(self._track_ids[i]),
+                bbox=self._track_bboxes[i].copy(),
+                score=float(self._track_scores[i]),
+                class_id=int(self._track_classes[i]),
+                det_idx=int(self._track_det_indices[i]),
+                velocity=self._track_velocities[i].copy(),
+                unobserved_s=float(self._track_unobserved_s[i]),
+                hits=int(self._track_hits[i]),
+                is_activated=bool(self._track_is_activated[i]),
+                _observed_bbox=self._track_obs_bboxes[i].copy(),
+            )
+            for i in range(len(self._track_ids))
+        ]
 
     def update(self, results, frame=None, *, timestamp: float | None = None) -> np.ndarray:
         """Update tracker and return rows compatible with Ultralytics trackers.
@@ -251,129 +438,51 @@ class NativeByteTracker:
                 dt = max(0.0, float(timestamp) - self._last_timestamp)
             self._last_timestamp = float(timestamp)
         transform = None if frame is None else self._camera_motion.estimate(frame, boxes)
-        for track in self.tracked_stracks:
-            track.predict(dt)
-            if transform is not None:
-                track.apply_camera_motion(transform)
 
-        high_indices = np.flatnonzero(scores >= self.track_high_thresh)
-        low_indices = np.flatnonzero((scores >= self.track_low_thresh) & (scores < self.track_high_thresh))
-
-        unmatched_track_indices = list(range(len(self.tracked_stracks)))
-        high_matches, unmatched_track_indices, unmatched_high = self._associate(
-            unmatched_track_indices,
-            high_indices.tolist(),
+        (
+            active_rows,
+            self._track_bboxes,
+            self._track_obs_bboxes,
+            self._track_velocities,
+            self._track_ids,
+            self._track_scores,
+            self._track_classes,
+            self._track_det_indices,
+            self._track_unobserved_s,
+            self._track_hits,
+            self._track_is_activated,
+            self._next_track_id,
+        ) = _byte_tracker_step(
+            self._track_bboxes,
+            self._track_obs_bboxes,
+            self._track_velocities,
+            self._track_ids,
+            self._track_scores,
+            self._track_classes,
+            self._track_det_indices,
+            self._track_unobserved_s,
+            self._track_hits,
             boxes,
+            scores,
             classes,
-            max_cost=self.match_thresh,
+            original_indices,
+            float(dt),
+            transform,
+            int(self._next_track_id),
+            self.track_high_thresh,
+            self.track_low_thresh,
+            self.new_track_thresh,
+            self.match_thresh,
+            self.low_match_thresh,
+            self.max_unobserved_s,
         )
-        self._apply_matches(high_matches, boxes, scores, original_indices)
-
-        low_matches, unmatched_track_indices, _ = self._associate(
-            unmatched_track_indices,
-            low_indices.tolist(),
-            boxes,
-            classes,
-            max_cost=self.low_match_thresh,
-        )
-        self._apply_matches(low_matches, boxes, scores, original_indices)
-
-        for detection_index in unmatched_high:
-            if scores[detection_index] < self.new_track_thresh:
-                continue
-            self.tracked_stracks.append(
-                _NativeTrack(
-                    track_id=self._next_track_id,
-                    bbox=boxes[detection_index].copy(),
-                    score=float(scores[detection_index]),
-                    class_id=int(classes[detection_index]),
-                    det_idx=int(original_indices[detection_index]),
-                )
-            )
-            self._next_track_id += 1
-
-        self.tracked_stracks = [
-            track for track in self.tracked_stracks if track.unobserved_s <= self.max_unobserved_s + 1e-9
-        ]
-
-        active = sorted(
-            (track for track in self.tracked_stracks if track.is_activated),
-            key=lambda track: track.track_id,
-        )
-        if not active:
-            return np.empty((0, 8), dtype=np.float32)
-        return np.asarray(
-            [
-                [
-                    *track.bbox.tolist(),
-                    float(track.track_id),
-                    track.score,
-                    float(track.class_id),
-                    float(track.det_idx),
-                ]
-                for track in active
-            ],
-            dtype=np.float32,
-        )
-
-    def _associate(
-        self,
-        track_indices: list[int],
-        detection_indices: list[int],
-        boxes: np.ndarray,
-        classes: np.ndarray,
-        *,
-        max_cost: float,
-    ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
-        if not track_indices or not detection_indices:
-            return [], list(track_indices), list(detection_indices)
-
-        track_boxes = np.asarray(
-            [self.tracked_stracks[index].bbox for index in track_indices],
-            dtype=np.float32,
-        )
-        track_classes = np.asarray(
-            [self.tracked_stracks[index].class_id for index in track_indices],
-            dtype=np.int32,
-        )
-        detection_boxes = np.ascontiguousarray(boxes[detection_indices], dtype=np.float32)
-        detection_classes = np.ascontiguousarray(classes[detection_indices], dtype=np.int32)
-
-        local_matches, local_unmatched_tracks, local_unmatched_dets = _associate_boxes(
-            track_boxes,
-            track_classes,
-            detection_boxes,
-            detection_classes,
-            float(max_cost),
-        )
-        return (
-            [(track_indices[r], detection_indices[c]) for r, c in local_matches],
-            [track_indices[r] for r in local_unmatched_tracks],
-            [detection_indices[c] for c in local_unmatched_dets],
-        )
-
-    def _apply_matches(
-        self,
-        matches: list[tuple[int, int]],
-        boxes: np.ndarray,
-        scores: np.ndarray,
-        original_indices: np.ndarray,
-    ) -> None:
-        for track_index, detection_index in matches:
-            self.tracked_stracks[track_index].update(
-                boxes[detection_index],
-                float(scores[detection_index]),
-                int(original_indices[detection_index]),
-            )
+        return active_rows
 
     def reset(self) -> None:
-        self.tracked_stracks.clear()
-        self._next_track_id = 1
-        self._last_timestamp = None
+        self._init_empty_state()
         self._camera_motion.reset()
 
 
-from kernels.perception.vision_core.loader import load_vision_fn
-
 _py_associate_boxes = _associate_boxes
 _associate_boxes = load_vision_fn("associate_boxes", _py_associate_boxes)
+_byte_tracker_step = load_vision_fn("byte_tracker_step", _py_byte_tracker_step)

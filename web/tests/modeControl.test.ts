@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  controlOwnerBadge,
   fetchModeStatus,
+  formatModeControlError,
+  modeDisplayLabel,
+  parseControlState,
+  resolveControlState,
   submitModeStop,
   submitModeSwitch,
   ModeControlError,
@@ -101,4 +106,67 @@ test('modeControl service targets direct /api/v1/mode routes', async () => {
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+// Parses both effective_owner/delegated and owner/yunzhuo control_state schemas.
+test('control state parsing', () => {
+  assert.deepEqual(
+    parseControlState({
+      effective_owner: 'yunzhuo_avoid',
+      delegated: true,
+      await_center_unlock: true,
+      motion_ready: true,
+      mode: 'teleop_avoid',
+    }),
+    {
+      owner: 'yunzhuo_avoid',
+      delegated: true,
+      awaitCenterUnlock: true,
+      delegationDegraded: false,
+      yunzhuoAvailable: null,
+      mode: 'teleop_avoid',
+    },
+  )
+
+  assert.deepEqual(
+    parseControlState({
+      owner: 'yunzhuo_direct',
+      delegation_degraded: true,
+      yunzhuo: { delegated: false, await_center_unlock: true, available: false },
+    }),
+    {
+      owner: 'yunzhuo_direct',
+      delegated: false,
+      awaitCenterUnlock: true,
+      delegationDegraded: true,
+      yunzhuoAvailable: false,
+      mode: null,
+    },
+  )
+
+  const resolved = resolveControlState(
+    {
+      robotStatus: { type: 'robot_status', ts: 20, control_state: { effective_owner: 'web_teleop', delegated: true, mode: 'teleop_avoid' } },
+      mode: { updated_at: 10, control_state: { effective_owner: 'idle', delegated: true, mode: 'teleop_avoid' } } as never,
+      stateSnapshot: null,
+    },
+    null,
+  )
+  assert.equal(resolved?.owner, 'web_teleop')
+
+  assert.equal(controlOwnerBadge('estop', 'zh')?.label, '急停锁定')
+  assert.equal(controlOwnerBadge('yunzhuo_direct', 'zh')?.label, '遥控直控')
+  assert.equal(controlOwnerBadge('yunzhuo_avoid', 'zh')?.label, '遥控避障')
+  assert.equal(controlOwnerBadge('web_teleop', 'zh')?.label, '网页手控')
+  assert.equal(controlOwnerBadge('autonomy', 'zh')?.label, '自主运行')
+  assert.equal(controlOwnerBadge('idle', 'zh'), null)
+})
+
+test('relocalization error formatting and mode labels', () => {
+  assert.equal(formatModeControlError(undefined, 'relocalization_timeout'), '定位超时')
+  assert.equal(formatModeControlError(undefined, 'relocalization_failed: icp_diverged'), '定位失败')
+  assert.equal(formatModeControlError(undefined, 'relocalization_ambiguous'), '定位不唯一')
+  assert.equal(formatModeControlError(undefined, 'relocalization_hold_release_rejected: busy'), '定位待确认')
+  assert.equal(modeDisplayLabel('teleop_avoid', 'zh'), '避障遥控')
+  assert.equal(modeDisplayLabel('nav', 'zh'), '导航')
 })

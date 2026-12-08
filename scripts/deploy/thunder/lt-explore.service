@@ -1,13 +1,16 @@
 [Unit]
 Description=LingTu native hierarchical exploration endpoint
-After=network-online.target
+After=network-online.target lt-nav.service
 Wants=network-online.target
 PartOf=lt-stack.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=lingtu
 Group=lingtu
+UMask=0002
 # Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
 LimitMEMLOCK=256M
 StateDirectory=lingtu
@@ -23,7 +26,7 @@ ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_explore_dds.s
 # An Explore endpoint failure must not leave a previously dispatched navd path
 # moving without its supervisor.  nav_control performs the same native
 # zero/driver-ACK/odometry-still stop transaction used by mode switching.
-ExecStopPost=/opt/lingtu/current/bin/lingtu_nav_control stop explore_endpoint_exit --timeout-ms 7000
+ExecStopPost=/bin/sh -c 'if systemctl is-active --quiet lt-nav.service; then exec /opt/lingtu/current/bin/lingtu_nav_control stop explore_endpoint_exit --timeout-ms 7000; fi'
 Restart=on-failure
 RestartSec=2
 KillSignal=SIGINT

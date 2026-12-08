@@ -37,7 +37,7 @@ pub(crate) fn build_graph_with_wall_context(
     wall_seed: Option<&LocalWallSeed<'_>>,
 ) -> (SurfaceGraph, Vec<f32>) {
     let (graph, cache) = build_graph_core(
-        cells,
+        cells.to_vec(),
         config,
         forced_nodes,
         wall_context_cells,
@@ -53,11 +53,11 @@ pub(crate) fn build_graph_with_cache(
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
 ) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_with_cache_occupied(cells, config, forced_nodes, None)
+    build_graph_with_cache_occupied(cells.to_vec(), config, forced_nodes, None)
 }
 
 pub(crate) fn build_graph_with_cache_occupied(
-    cells: &[SurfaceCell],
+    cells: Vec<SurfaceCell>,
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
@@ -77,7 +77,7 @@ const PARALLEL_BOUNDARY_CELLS: usize = 131_072;
 const MAX_BOUNDARY_THREADS: usize = 8;
 
 fn build_graph_core(
-    cells: &[SurfaceCell],
+    mut sorted: Vec<SurfaceCell>,
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
     wall_context_cells: Option<&[SurfaceCell]>,
@@ -85,7 +85,6 @@ fn build_graph_core(
     adj_spec: Option<&AdjacencySpec>,
     wall_seed: Option<&LocalWallSeed<'_>>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
-    let mut sorted = cells.to_vec();
     if !sorted.windows(2).all(|w| w[0] < w[1]) {
         sorted.sort_unstable();
         sorted.dedup();
@@ -683,6 +682,7 @@ struct PenaltyParams {
 }
 
 impl PenaltyParams {
+    #[inline(always)]
     fn new(config: GraphConfig) -> Self {
         let clearance = config.wall_clearance_cells.max(0) as f32;
         let buffer = config.wall_buffer_cells.max(0) as f32;
@@ -695,7 +695,7 @@ impl PenaltyParams {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn eval(self, za: i32, zb: i32, wall: f32) -> f32 {
         let step = if self.step_weight > 0.0 && za != zb {
             (za - zb).unsigned_abs() as f32 * self.step_weight
@@ -711,6 +711,7 @@ impl PenaltyParams {
     }
 }
 
+#[inline(always)]
 pub(crate) fn edge_penalty(a: SurfaceCell, b: SurfaceCell, wall: f32, config: GraphConfig) -> f32 {
     PenaltyParams::new(config).eval(a.z, b.z, wall)
 }

@@ -306,3 +306,254 @@ def test_heartbeat_failure_clears_delegated():
     assert snap["available"] is False
     assert snap["delegated"] is False
     assert pub.holds == []
+
+
+# Entering and clearing RC center-unlock notifies VoiceCueBridge once per transition.
+def test_center_unlock_voice_cue():
+    gw, state, _ = _make_gw(mode="teleop", teleop_avoid=False)
+    cues: list[bool] = []
+    gw._voice_cue_bridge = SimpleNamespace(notify_center_unlock=lambda locked: cues.append(locked))
+    client = _FakeRemoteClient()
+    bridge = YunzhuoAvoidBridge(gw, client)
+
+    client.remote = {"active": True, "stick_active": True, "vx_mps": 0.6, "vy_mps": 0.0, "yaw_rps": 0.0}
+    bridge.step_once(now_mono=1.0)
+    state.mode = "teleop_avoid"
+    state.teleop_avoid = True
+    bridge.step_once(now_mono=1.05)
+    bridge.step_once(now_mono=1.08)
+    assert cues == [True]
+
+    client.remote = {"active": True, "stick_active": False, "vx_mps": 0.0, "vy_mps": 0.0, "yaw_rps": 0.0}
+    bridge.step_once(now_mono=1.10)
+    bridge.step_once(now_mono=1.12)
+    assert cues == [True, False]
+
+
+# BrainstemRemoteClient attaches Bearer auth from env when configured and omits it otherwise.
+def test_remote_client_bearer_auth(monkeypatch):
+    from gateway.services.yunzhuo_avoid_bridge import BrainstemRemoteClient
+
+    captured: list[dict[str, str]] = []
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true,"delegated":true}'
+
+    class _FakeConn:
+        def __init__(self, _host: str, _port: int, timeout: float = 0.25) -> None:
+            pass
+
+        def request(self, _method: str, _path: str, body=None, headers=None) -> None:
+            captured.append(dict(headers or {}))
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("http.client.HTTPConnection", _FakeConn)
+    monkeypatch.delenv("LINGTU_BRAINSTEM_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("DOSO_POLICY_ADMIN_TOKEN", raising=False)
+
+    cli_open = BrainstemRemoteClient("http://127.0.0.1:5054")
+    assert cli_open.set_delegation(True) == {"ok": True, "delegated": True}
+    assert "Authorization" not in captured[-1]
+
+    monkeypatch.setenv("DOSO_POLICY_ADMIN_TOKEN", "policy-secret")
+    cli_policy = BrainstemRemoteClient("http://127.0.0.1:5054")
+    assert cli_policy.set_delegation(True) == {"ok": True, "delegated": True}
+    assert captured[-1]["Authorization"] == "Bearer policy-secret"
+
+    monkeypatch.setenv("LINGTU_BRAINSTEM_ADMIN_TOKEN", "bridge-secret")
+    cli_bridge = BrainstemRemoteClient("http://127.0.0.1:5054")
+    assert cli_bridge.get_state() == {"ok": True, "delegated": True}
+    assert captured[-1]["Authorization"] == "Bearer bridge-secret"
+
+
+# Delegation degrades after 3 consecutive failures or immediate delegated->false drop, and notifies voice once.
+def test_delegation_degraded_alert():
+    gw, state, _ = _make_gw(mode="teleop_avoid", teleop_avoid=True)
+    alerts: list[bool] = []
+    gw._voice_cue_bridge = SimpleNamespace(notify_avoid_degraded=alerts.append)
+    client = _FakeRemoteClient()
+    fail_mode = {"fail": True}
+    orig_set = client.set_delegation
+
+    def _flaky_set(enabled: bool, *, ttl_ms: int = 1500):
+        if fail_mode["fail"]:
+            return None
+        return orig_set(enabled, ttl_ms=ttl_ms)
+
+    client.set_delegation = _flaky_set
+    bridge = YunzhuoAvoidBridge(gw, client, heartbeat_interval_s=0.4)
+
+    # First two failures stay below threshold; 3rd enters delegation_degraded.
+    bridge.step_once(now_mono=1.0)
+    bridge.step_once(now_mono=1.1)
+    assert bridge.snapshot()["delegation_degraded"] is False
+    assert alerts == []
+
+    bridge.step_once(now_mono=1.2)
+    assert bridge.snapshot()["delegation_degraded"] is True
+    assert alerts == [True]
+
+    # Recovery clears delegation_degraded and notifies once.
+    fail_mode["fail"] = False
+    bridge.step_once(now_mono=1.3)
+    assert bridge.snapshot()["delegation_degraded"] is False
+    assert alerts == [True, False]
+
+    # Drop from delegated -> not delegated degrades immediately.
+    client.delegated = False
+    bridge.step_once(now_mono=1.35)
+    assert bridge.snapshot()["delegation_degraded"] is True
+    assert alerts == [True, False, True]
+
+    # Switching to raw teleop clears degraded even if Brainstem is unreachable.
+    fail_mode["fail"] = True
+    state.mode = "teleop"
+    state.teleop_avoid = False
+    bridge.step_once(now_mono=1.40)
+    assert bridge.snapshot()["delegation_degraded"] is False
+    assert alerts == [True, False, True, False]
+
+
+# Cold-boot probe retries until Brainstem appears, while non-DOSO robots (Go2) skip probing entirely.
+def test_cold_boot_probe_recovers_and_skips_non_brainstem_models(monkeypatch):
+    import threading
+
+    import gateway.services.yunzhuo_avoid_bridge as ymod
+
+    monkeypatch.delenv("LINGTU_BRAINSTEM_ADMIN_URL", raising=False)
+    monkeypatch.delenv("LINGTU_YUNZHUO_AVOID_BRIDGE", raising=False)
+
+    # Go2 in env=real must never start a Brainstem probe thread.
+    go2_gw = SimpleNamespace(_compiled_env="real", _robot_model="unitree/go2")
+    monkeypatch.setattr(ymod, "gateway_robot_model", lambda g: getattr(g, "_robot_model", ""))
+    assert ymod.start_yunzhuo_avoid_bridge(go2_gw) is None
+    assert getattr(go2_gw, "_yunzhuo_probe_thread", None) is None
+
+    # Unknown real board cold-boot race: Brainstem becomes ready on attempt 2.
+    started_urls: list[str] = []
+    probe_calls = {"n": 0}
+
+    def _probe_ready(url: str) -> bool:
+        probe_calls["n"] += 1
+        return probe_calls["n"] >= 2
+
+    def _fake_attach(gw, url: str):
+        started_urls.append(url)
+        gw._yunzhuo_avoid_bridge = SimpleNamespace(stop=lambda: None)
+        return gw._yunzhuo_avoid_bridge
+
+    monkeypatch.setattr(ymod, "_probe_brainstem_remote_ready", _probe_ready)
+    monkeypatch.setattr(ymod, "_attach_and_start_bridge", _fake_attach)
+
+    gw = SimpleNamespace(_compiled_env="real", _robot_model="")
+    stop_evt = threading.Event()
+    ymod._cold_boot_probe_loop(gw, stop_evt, interval_s=0.001, max_attempts=5)
+    assert probe_calls["n"] == 2
+    assert started_urls == [ymod.DEFAULT_ADMIN_URL]
+    ymod.stop_yunzhuo_avoid_bridge(gw)
+
+
+# Cold-boot probe failure stays quiet instead of spamming Brainstem warnings every second.
+def test_cold_boot_probe_quiet_on_error(monkeypatch, caplog):
+    import logging
+
+    import gateway.services.yunzhuo_avoid_bridge as ymod
+
+    class _RefusedConn:
+        def __init__(self, _host: str, _port: int, timeout: float = 0.25) -> None:
+            pass
+
+        def request(self, *_args, **_kwargs) -> None:
+            raise ConnectionRefusedError("refused")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("http.client.HTTPConnection", _RefusedConn)
+    with caplog.at_level(logging.WARNING, logger=ymod.__name__):
+        assert ymod._probe_brainstem_remote_ready("http://127.0.0.1:5054") is False
+    assert caplog.records == []
+
+
+# Handstand policy refusal backs off POST retries, logs once with profile, and recovers cleanly.
+def test_policy_refusal_backoff(caplog):
+    import logging
+
+    import gateway.services.yunzhuo_avoid_bridge as ymod
+
+    gw, _, pub = _make_gw(mode="teleop_avoid", teleop_avoid=True)
+    client = _FakeRemoteClient()
+    refuse = {"active": True}
+    health_calls = {"n": 0}
+    orig_set = client.set_delegation
+
+    def _set_delegation(enabled: bool, *, ttl_ms: int = 1500) -> dict:
+        if enabled and refuse["active"]:
+            client.delegation_calls.append((enabled, ttl_ms))
+            client.delegated = False
+            return {
+                "ok": True,
+                "delegated": False,
+                "cms_state": client.cms_state,
+                "motor_output_enabled": client.motor_output_enabled,
+                "handstand_cmd": False,
+                "remote": dict(client.remote),
+            }
+        return orig_set(enabled, ttl_ms=ttl_ms)
+
+    def _get_health() -> dict:
+        health_calls["n"] += 1
+        return {"ok": True, "active_profile": "thunder_handstand_v2_13_3501_wkd22_rl10"}
+
+    client.set_delegation = _set_delegation
+    client.get_health = _get_health
+
+    bridge = YunzhuoAvoidBridge(gw, client, heartbeat_interval_s=0.4, refused_retry_s=1.0)
+    with caplog.at_level(logging.WARNING, logger=ymod.__name__):
+        bridge.step_once(now_mono=1.0)
+        snap = bridge.snapshot()
+        assert snap["delegated"] is False
+        assert snap["delegation_degraded"] is True
+        assert snap["delegation_reason"] == "policy_disables_delegation"
+        assert snap["active_profile"] == "thunder_handstand_v2_13_3501_wkd22_rl10"
+        assert len(client.delegation_calls) == 1
+        assert health_calls["n"] == 1
+        assert len(caplog.records) == 1
+        assert "thunder_handstand_v2_13_3501_wkd22_rl10" in caplog.records[0].message
+
+        # Intermediate ticks stay on GET state without spamming POST or warnings.
+        client.remote["stick_active"] = True
+        bridge.step_once(now_mono=1.2)
+        bridge.step_once(now_mono=1.5)
+        assert len(client.delegation_calls) == 1
+        assert client.state_calls == 2
+        assert bridge.snapshot()["stick_active"] is True
+        assert pub.claims == []
+        assert len(caplog.records) == 1
+
+        # Next retry fires once refused_retry_s elapses; still refused -> no extra warning/health call.
+        bridge.step_once(now_mono=2.05)
+        assert len(client.delegation_calls) == 2
+        assert health_calls["n"] == 1
+        assert len(caplog.records) == 1
+
+        # Switching Brainstem off handstand allows delegation on the next retry tick.
+        refuse["active"] = False
+        client.remote["stick_active"] = False
+        bridge.step_once(now_mono=3.1)
+        recovered = bridge.snapshot()
+        assert len(client.delegation_calls) == 3
+        assert recovered["delegated"] is True
+        assert recovered["delegation_degraded"] is False
+        assert recovered["delegation_reason"] == ""
+        assert recovered["active_profile"] == ""
+
+

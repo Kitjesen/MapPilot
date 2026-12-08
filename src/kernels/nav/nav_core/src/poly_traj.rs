@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Quintic polynomial trajectory solver & evaluator (`SCAN` `PolynomialTraj`).
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`, `std`-only):

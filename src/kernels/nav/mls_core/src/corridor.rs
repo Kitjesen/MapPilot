@@ -129,6 +129,11 @@ impl RadixAStarHeap {
         self.len == 0
     }
 
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     #[inline(always)]
     fn bucket_of(key: u32, last: u32) -> usize {
         let diff = key ^ last;

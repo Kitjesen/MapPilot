@@ -820,8 +820,21 @@ impl System<'_> {
         self.0.command("POST", "/api/v1/product-control/switch", fields(options,
             json!({"product": product, "expected_product_session_id": expected_product_session_id}))?)
     }
+    pub fn mode_status(&self) -> Result<Value> {
+        self.0.get("/api/v1/mode")
+    }
+    pub fn switch_mode(&self, mode: &str, options: Value) -> Result<Value> {
+        self.0.command(
+            "POST",
+            "/api/v1/mode/switch",
+            fields(options, json!({"mode": mode}))?,
+        )
+    }
+    pub fn stop_mode(&self, options: Value) -> Result<Value> {
+        self.0.command("POST", "/api/v1/mode/stop", options)
+    }
     pub fn set_mode(&self, mode: &str) -> Result<Value> {
-        self.0.command("POST", "/api/v1/mode", json!({"mode":mode}))
+        self.switch_mode(mode, Value::Null)
     }
     pub fn capabilities(&self) -> Result<Value> {
         self.0.get("/api/v1/app/capabilities")

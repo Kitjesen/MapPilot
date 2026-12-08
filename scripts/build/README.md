@@ -25,7 +25,6 @@ runs the same generator. No YAML parser is added to the native hot path.
 | SLAM | `bash scripts/build/build_slam_core.sh` |
 | Map daemon | `bash scripts/build/build_mapd.sh` |
 | Navigation endpoint | `bash scripts/build/build_nav_endpoint.sh` |
-| Exploration Python binding | `bash scripts/build/build_explore_py.sh` |
 | Native DDS/MCAP recording | `bash scripts/build/build_native_recording.sh` |
 | Native map cleaner | `bash scripts/build/build_prune.sh` |
 
@@ -54,140 +53,37 @@ generator, then run `cmake --build src/kernels/gateway/pointcloud_codec/build --
 
 ### Video runtime
 
-Prepare the approved GStreamer/WebRTC versions on the build machine before
-building video or running `make build`:
+Verify native video toolchain prerequisites before building video or running `make build`:
 
 ```bash
 bash scripts/build/prepare_camera_video.sh
 bash scripts/build/build_camera_video.sh
 ```
 
-Versions are fixed in `locks/video.json` and `locks/video-cargo.lock`. Preparation
-uses an isolated prefix; Product startup never downloads or builds dependencies.
-The release carries the video executable and its target-built runtime under
-`lib/lingtu/video`. Configure the exact encoder with `config/video.env.example`;
-software encoding is explicit, and target hardware/BSP qualification remains
-separate. A runtime built in x86/WSL must not be used in an ARM release.
-
-## GTSAM CPU dependency package
-
-The online and saved-map optimizers consume the exact version in
-[`locks/gtsam.json`](locks/gtsam.json), currently **4.3.0**. Upgrading this source
-requires rebuilding the SDK and SLAM/optimizer binaries together; an old 4.0.2
-installation cannot satisfy the new custom-factor interface.
-
-On Linux, prepare Eigen, PCL, TBB and the C++ toolchain using the selected
-platform's packages, then build the dependency without modifying `/usr/local`:
-
-```bash
-export LINGTU_GTSAM_PREFIX="$PWD/build/deps/gtsam-4.3.0"
-LINGTU_BUILD_JOBS=2 bash scripts/build/prepare_gtsam.sh
-export CMAKE_PREFIX_PATH="$LINGTU_GTSAM_PREFIX${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
-bash scripts/build/build_slam_core.sh
-```
-
-The script uses system Eigen, shared libraries, Release mode and portable CPU
-instructions. It disables Python wrappers, CUDA, unstable components and unused
-Boost features/serialization. riSAM is in the main library and needs none of
-those optional components. Upstream Pose3/Rot3 defaults remain unchanged.
-The SDK includes its build settings and upstream license notices. Its archive
-is named `dist/gtsam-<version>-<distribution><version>-<architecture>.tar.gz`.
-The name comes from `/etc/os-release` and `uname -m`; it identifies the build
-environment, not qualification on every machine with that name.
-
-`LINGTU_GTSAM_BUILD_ROOT` can place the source/cache on a Linux filesystem for
-faster WSL builds. The prefix and build root are separate from a running robot's
-installation. Downloaded published SDKs will use the same layout and existing
-`CMAKE_PREFIX_PATH`; this change does not publish a remote SDK download endpoint.
-Keep compiler/runtime and Eigen/TBB compatibility when using an SDK on another
-host. GTSAM and bundled METIS/Cephes runtime libraries are staged by the native CMake
-install rules; PCL, TBB and the platform runtime remain target prerequisites.
-
-For Windows, the existing SLAM vcpkg manifest selects the pinned upstream 4.3.0
-overlay while retaining the other dependency baseline. Prepare that SDK again
-before invoking the existing Windows SLAM build. Linux and Windows libraries
-cannot be mixed. The offline [riSAM comparison](../../src/localization/online_mapping/README.md#offline-risam-comparison-gtsam-430)
-does not switch the production backend from iSAM2 plus Huber.
-
-On 2026-10-15, the CPU SDK was built on WSL Ubuntu 24.04 x86_64 (GCC 13.3,
-Eigen 3.4, PCL 1.14), archived, extracted into another prefix and used to build
-the native SLAM and saved-map optimizer. All eight distinct selected native
-tests passed, including the offline riSAM comparison. Installed `slamd`,
-`slamctl` and `lt_pgo` loaded outside the checkout with `LD_LIBRARY_PATH` unset;
-GTSAM, METIS and Cephes resolved from the installed `lib/` directory. Evidence
-is retained locally in `build/gtsam-upgrade-20261015/summary.md`. This does not
-qualify an ARM/NX or Windows package, a complete container image, live sensors,
-or robot motion.
+Video encoding and WebRTC (`lingtu_camera_rt`, `lingtu_whep`) build via Cargo with zero GStreamer runtime dependencies. Configure the exact encoder with `config/video.env.example`; software encoding is explicit, and target hardware/BSP qualification remains separate. A runtime built in x86/WSL must not be used in an ARM release.
 
 ## Windows native development and simulation
 
 WSL is not required. Use PowerShell 7, Visual Studio 2022 C++ Build Tools
 with the Windows SDK, CMake 3.27+, Rust/Cargo (`cargo` on `PATH`), and Git.
-The native transport (`lingtu_zenoh_bus`) builds via Cargo and links statically
-into `slamd` and `slamctl`, so no CycloneDDS SDK or `ddsc.dll` is required.
+Native SLAM (`slamd`, `slamctl`), map optimization (`lt_pgo`, `lt_loop_verify`),
+maps (`mapd`, `prune`), navigation (`navd`), and transport (`lingtu_zenoh_bus`)
+build directly via Cargo with zero GTSAM, PCL, Eigen, or CycloneDDS SDK
+dependencies.
 
-For a new checkout, prepare the pinned native dependencies, then build SLAM.
-The manifest includes GTSAM for the six-degree-of-freedom LIO-SAM backend. Existing
-dependency prefixes must be refreshed before rebuilding this backend. The
-2026-09-24 adapter was exercised on NX with GTSAM 4.0.2; that result does not
-establish Windows build parity.
-The preparation steps need network access on their first run. Run from the
-repository root in a Visual Studio developer PowerShell 7 session:
-
-```powershell
-$lingtuRoot = (Get-Location).Path
-$vcpkgRoot = Join-Path $lingtuRoot 'third_party/toolchains/vcpkg'
-$slamInstall = Join-Path $lingtuRoot 'third_party/install/slam-windows'
-$slamDeps = Join-Path $slamInstall 'x64-windows'
-$binaryCache = Join-Path $lingtuRoot 'third_party/cache/vcpkg'
-
-& ./scripts/build/prepare_slam_dependencies_windows.ps1 -VcpkgRoot $vcpkgRoot -InstallRoot $slamInstall -BinaryCache $binaryCache
-& ./scripts/build/build_slam_core_windows.ps1 -DependencyPrefix $slamDeps -VcpkgRoot $vcpkgRoot -VcpkgInstallRoot $slamInstall -VcpkgBinaryCache $binaryCache
-```
-
-`build_slam_core_windows.ps1` builds `slamd`, `slamctl`, and tests, runs CTest,
-and verifies the staged executables. Existing configured trees must keep their
-original dependency prefixes; use an explicit absolute `-BuildDir` for a new
-configuration when changing SDK locations. Do not reuse WSL/Linux CMake caches
-or libraries in a Windows build.
-
-After a successful configuration, the focused LTLIO and online-loop checks
-can be rebuilt independently. Keep `$slamDeps` set to the actual prefix used by
-that build so Windows can find its vcpkg DLLs:
-
-```powershell
-cmake --build build/slam-core-windows-x64 --config Release --target test_ltlio_mock_flow online_mapping_worker_test --parallel 4
-$env:PATH = "$(Join-Path $slamDeps 'bin');$env:PATH"
-ctest --test-dir build/slam-core-windows-x64 -C Release --output-on-failure -R '^(messages_ltlio_mock_flow|online_mapping_worker)$'
-```
-
-The earlier versions of these checks passed on Windows for commit `53b2845c` on
-2026-09-17; the online worker target was renamed during the 2026-11-02 cleanup.
-They exercise native SLAM flow and synthetic online loop correction, not
-supervised robot motion or complete saved-map navigation acceptance.
+`build_slam_core_windows.ps1` builds `slamd` and `slamctl` via Cargo, runs
+tests, and stages the executables.
 
 `build_mujoco_native_dds_windows.ps1` (Windows) and `build_mujoco_native_dds.sh`
 (Linux) build all 7 pure-Rust MuJoCo simulation adapter binaries from
-`src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`, static `lingtu_zenoh_bus`)
+`src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`, `lingtu_zenoh_bus`)
 via Cargo with no CMake or C++ compiler required, staging them into
 `build/windows-native-dds-adapter/Release/` and `build/mujoco_native_dds/`
 respectively. Preparing or building SLAM alone does not stage every native role
 required by a Product.
 
-The files under `cmake/`, `locks/`, `vcpkg/`, and `provenance/` are inputs to
-that release build. They are not Product runtime state.
-
-## Native planner builds
-
-Product default: native planner kernels, no ROS2.
-
-| Target | Command |
-| --- | --- |
-| OctoPlanner3D | `bash scripts/build/build_octoplanner3d.sh` |
-| Optional vendored PCL | `bash scripts/build/build_vendored_pcl.sh` |
-
-ROS 2 Humble Desktop is optional and belongs only to an explicit compatibility
-or algorithm-validation path.
+The files under `cmake/` and `provenance/` are inputs to native builds and
+release packaging. They are not Product runtime state.
 
 ## Optional research builds
 

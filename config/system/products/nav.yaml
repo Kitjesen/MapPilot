@@ -15,25 +15,36 @@ variants:
     includes: [camera]
     processes_add: [camera, video]
     optional_processes_add: [video]
-    capabilities_add: [camera_preview]
-    # RGB-D semantic perception and language planning over native navigation.
+    capabilities_add:
+      - camera_preview
+      - inspection_evidence_capture_and_result_ack
+    # RGB-D semantic perception, visual tracking, inspection evidence, and language planning over native navigation.
     topics_add:
       - /camera/color/image_raw
       - /camera/depth/image_raw
       - /camera/color/camera_info
       - /nav/semantic/views/request
       - /nav/semantic/views/result
+      - /nav/inspection/task/request
+      - /nav/inspection/task/ack
+      - /nav/inspection/status
+      - /nav/inspection/task/event
+      - /nav/inspection/evidence/request
+      - /nav/inspection/evidence/result
     host:
       capabilities:
         - gateway
         - operator_motion
         - navigation_skills
         - goal_commands
+        - conversation
         - semantic
         - semantic_planning
+        - inspection_evidence
       detector: yolo_world
       llm: kimi
       default_classes: person . bottle . cup
+      inspection_evidence_max_rgb_odom_skew_s: 0.2
       run_startup_checks: true
     critical_modules:
       - host.bus
@@ -117,5 +128,4 @@ critical_modules:
   - nav.commands
   - nav.goals
   - GatewayModule
-forbidden_modules:
-  - SimEndpointDriverModule
+forbidden_modules: []

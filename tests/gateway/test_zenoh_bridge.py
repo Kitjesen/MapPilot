@@ -36,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 
 
 class _FakeNav:
-    def stop_motion(self, reason: str = "stop") -> bool:
+    def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
         return True
 
     def configure_mode(self, **kwargs: Any) -> dict[str, Any]:
@@ -156,3 +156,97 @@ def test_gateway_zenoh_bridge() -> None:
             assert snap == fake_jpeg
     finally:
         bridge.stop()
+
+
+# Zenoh mode_switch enforces control lease and E-STOP identically to HTTP /api/v1/mode/switch.
+@pytest.mark.usefixtures("mock_nav_stop_confirmation")
+def test_zenoh_mode_switch_guards() -> None:
+    from gateway.services.commands import ControlLease
+    from lingtu.switch_contracts import MAP_ACTIVATION_TOKEN_SCHEMA
+
+    gw = _FakeGateway(b"\xff\xd8\xff\xd9")
+    gw._mode_controller._map_activator = lambda op, _map_name, _t: {
+        "schema_version": MAP_ACTIVATION_TOKEN_SCHEMA,
+        "operation": op,
+        "accepted": True,
+        "message": "ok",
+    }
+    gw._lease = ControlLease()
+    gw._lease.acquire("web-owner", 30.0)
+    gw._navigation_state = {}
+    bridge = GatewayZenohBridge(gw, domain_id=195)
+
+    blocked = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "other-client"})
+    assert blocked["ok"] is False
+    assert blocked["status_code"] == 403
+    assert blocked["error"] == "control_lease"
+
+    gw._navigation_state = {"estop_latched": True, "authority": "estop", "ts": time.time()}
+    estop_res = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "web-owner"})
+    assert estop_res["ok"] is False
+    assert estop_res["status_code"] == 409
+    assert estop_res["error"] == "estop_latched"
+
+    stop_res = bridge._dispatch_action("mode_stop", {"reason": "zenoh_stop"})
+    assert stop_res["ok"] is False
+    assert stop_res["status_code"] == 409
+    assert stop_res["error"] == "estop_latched"
+
+    gw._navigation_state = {}
+    gw._mode = "manual"
+    allowed = bridge._dispatch_action("mode_switch", {"mode": "teleop", "client_id": "web-owner"})
+    assert allowed["ok"] is True
+    assert allowed["status_code"] == 200
+    assert allowed["data"]["mode"] == "teleop"
+
+    mode_get = bridge._dispatch_action("mode_get", {})
+    assert mode_get["ok"] is True
+    assert "control_state" in mode_get["data"]
+
+
+def test_default_domain_id_reads_dds_env(monkeypatch) -> None:
+    """GatewayZenohBridge honors LINGTU_DDS_DOMAIN_ID when DOSO_ZENOH_DOMAIN is unset."""
+    from gateway.services.zenoh_bridge import _default_domain_id
+
+    monkeypatch.delenv("DOSO_ZENOH_DOMAIN", raising=False)
+    monkeypatch.delenv("LINGTU_DDS_DOMAIN", raising=False)
+    monkeypatch.setenv("LINGTU_DDS_DOMAIN_ID", "42")
+    assert _default_domain_id() == 42
+
+
+def test_querier_defers_destroy_while_inflight() -> None:
+    """Closing a ZenohQuerier during an active FFI call defers native destruction until return."""
+    import threading
+
+    from transport import zenoh_client as zc
+
+    entered = threading.Event()
+    release = threading.Event()
+    destroyed: list[int] = []
+
+    class _FakeLib:
+        def lt_zbus_querier_get(self, raw_ptr, _ptr, _len, _out_reply):
+            entered.set()
+            release.wait(2.0)
+            return zc.LT_ZBUS_ERR_TIMEOUT
+
+        def lt_zbus_querier_destroy(self, raw_ptr):
+            destroyed.append(int(raw_ptr.value))
+
+    q = zc.ZenohQuerier(_FakeLib(), 0x1234, None)  # type: ignore[arg-type]
+    done = threading.Event()
+
+    def _caller():
+        assert q.get_bytes(b"ping") is None
+        done.set()
+
+    t = threading.Thread(target=_caller)
+    t.start()
+    assert entered.wait(1.0)
+    q.close()
+    assert destroyed == [], "native querier freed while FFI call still active"
+    release.set()
+    assert done.wait(1.0)
+    t.join(1.0)
+    assert destroyed == [0x1234]
+    assert zc._bucket_querier_timeout(4987) == zc._bucket_querier_timeout(4999) == 5000

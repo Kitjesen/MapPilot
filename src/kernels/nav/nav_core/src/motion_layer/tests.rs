@@ -142,19 +142,36 @@ fn bench_20k_lidar_scan_pipeline() {
         let _ = layer.prepare_predicted_volumes(s);
     }
     let frames = 20usize;
-    let t0 = Instant::now();
+    let (mut t_upd, mut t_clu, mut t_snap, mut t_pred, mut t_vol) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for f in 0..frames {
         let s = 10.0 + (f as f64) * 0.1;
+        let a = Instant::now();
         layer.update_from_scan(origin, &points, s, None);
+        let b = Instant::now();
         let _ = layer.prepare_dynamic_clusters(32, s);
+        let c = Instant::now();
         let _ = layer.prepare_snapshot(20_000, s);
+        let d = Instant::now();
         let _ = layer.prepare_snapshot_predicted_dynamic(MAX_DYNAMIC_PREDICTION_POINTS, s);
+        let e = Instant::now();
         let _ = layer.prepare_predicted_volumes(s);
+        let g = Instant::now();
+        t_upd += (b - a).as_secs_f64() * 1e3;
+        t_clu += (c - b).as_secs_f64() * 1e3;
+        t_snap += (d - c).as_secs_f64() * 1e3;
+        t_pred += (e - d).as_secs_f64() * 1e3;
+        t_vol += (g - e).as_secs_f64() * 1e3;
     }
-    let ms_per_frame = t0.elapsed().as_secs_f64() * 1e3 / (frames as f64);
+    let nf = frames as f64;
+    let ms_per_frame = (t_upd + t_clu + t_snap + t_pred + t_vol) / nf;
     println!(
         "[motion_layer bench] 20k LiDAR frame full pipeline: {ms_per_frame:.3} ms/frame \
-         (cells={}, obstacles={}, rays={})",
+         (upd={:.3}, clu={:.3}, snap={:.3}, pred={:.3}, vol={:.3} | cells={}, obstacles={}, rays={})",
+        t_upd / nf,
+        t_clu / nf,
+        t_snap / nf,
+        t_pred / nf,
+        t_vol / nf,
         layer.stats().cells,
         layer.stats().obstacle_cells,
         layer.stats().raycast_rays
@@ -518,6 +535,63 @@ fn fov_edge_phantom_without_trailing_free_suppressed() {
         1,
         "approaching object inside normal FoV must confirm"
     );
+}
+
+// Codex witness: ray (0,0,0)->(1.5,2.0,0) at voxel_size=0.125 must mark (3,5,0) and (6,7,0) free.
+#[test]
+fn ray_clear_preserves_exact_free_cells() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.125;
+    cfg.ray_clearing_interval_s = 0.0;
+    cfg.free_min_frames = 1;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        valid: 1,
+    };
+    let scan = [1.5_f32, 2.0, 0.0, 1.0];
+    layer.update_from_scan(origin, &scan, 1.0, None);
+
+    let q1 = layer.query(0.4375, 0.6875, 0.0625, 1.0); // cell (3,5,0)
+    assert_eq!(q1.state, CellState::Free as i32, "(3,5,0) must be marked free");
+    assert_eq!(q1.free_frames, 1);
+
+    let q2 = layer.query(0.8125, 0.9375, 0.0625, 1.0); // cell (6,7,0)
+    assert_eq!(q2.state, CellState::Free as i32, "(6,7,0) must be marked free");
+    assert_eq!(q2.free_frames, 1);
+}
+
+// Codex witness: coarsening 8x8x8 block (512 cells) to max_points=64 must keep 64 (cbrt), not 27.
+#[test]
+fn coarsen_cbrt_keeps_full_64_coverage() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.125;
+    cfg.inflation_radius_m = 0.01;
+    cfg.min_hits = 1;
+    cfg.ray_clear_max_range_m = 0.0;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        valid: 0,
+    };
+    let mut pts = Vec::with_capacity(512 * 4);
+    for ix in 0..8 {
+        for iy in 0..8 {
+            for iz in 0..8 {
+                let x = (ix as f32 + 0.5) * 0.125;
+                let y = (iy as f32 + 0.5) * 0.125;
+                let z = (iz as f32 + 0.5) * 0.125;
+                pts.extend_from_slice(&[x, y, z, 0.5]);
+            }
+        }
+    }
+    layer.update_from_scan(origin, &pts, 1.0, None);
+    let kept = layer.prepare_snapshot(64, 1.0);
+    assert_eq!(kept, 64, "cbrt(512/64)=2 coarsening must retain all 64 representatives");
 }
 
 // Direct coarse-inflated snapshot stays <= max_points while preserving nearest

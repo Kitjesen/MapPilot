@@ -85,9 +85,17 @@ class TrackedObject:
         if norm > 0:
             self.features = features / norm
 
-    def update(self, det, alpha: float = 0.3) -> None:
+    def update(self, det, alpha: float = 0.3, *, dynamic: bool = False) -> None:
         """Update with new detection (USS-Nav + BA-HSG)."""
-        if hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
+        if dynamic:
+            # Dynamic actors (e.g. person) move continuously; keep det.position
+            # so foreground person_depth_sample filtering is not diluted by raw
+            # mask point-cloud mean (which can include background bleed-through).
+            if hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
+                self.points = det.points.copy()
+            self.position = 0.3 * self.position + 0.7 * det.position
+            self.position_variance = 0.5
+        elif hasattr(det, 'points') and det.points is not None and len(det.points) > 0:
             self._fuse_pointcloud(det.points)
             self.position = np.mean(self.points, axis=0) if len(self.points) > 0 else det.position.copy()
             self.position_variance = max(0.01, self.position_variance * 0.8)
@@ -156,19 +164,12 @@ class TrackedObject:
 
     def _update_extent(self, det) -> None:
         """Estimate 3D bounding box from 2D bbox + depth."""
-        if det.depth <= 0 or det.bbox_2d.size < 4:
-            return
-        x1, y1, x2, y2 = det.bbox_2d
-        bbox_w = max(float(x2 - x1), 1.0)
-        bbox_h = max(float(y2 - y1), 1.0)
-        fx_approx = getattr(det, '_intrinsics_fx', 0.0)
-        if fx_approx <= 0:
-            fx_approx = 600.0
-        extent_x = (bbox_w / fx_approx) * det.depth * 0.5
-        extent_y = extent_x
-        extent_z = (bbox_h / fx_approx) * det.depth * 0.5
-        new_ext = np.array([max(extent_x, 0.05), max(extent_y, 0.05), max(extent_z, 0.05)])
-        self.extent = 0.3 * new_ext + 0.7 * self.extent
+        from .projection import box_half_extent
+
+        fx = getattr(det, "_intrinsics_fx", 0.0)
+        extent = box_half_extent(det, fx if fx > 0 else 600.0)
+        if extent is not None:
+            self.extent = 0.3 * extent + 0.7 * self.extent
 
     # -- BA-HSG belief methods --
 

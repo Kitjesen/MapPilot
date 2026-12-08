@@ -11,7 +11,6 @@ mod corridor;
 mod edge_repair;
 mod edges;
 mod fast_grid;
-mod ffi;
 mod ground_query;
 mod node_relocation;
 mod nodes;
@@ -31,25 +30,80 @@ mod voronoi_repair;
 mod tests;
 
 pub use cache::CacheMeta;
-pub(crate) use edges::build_graph;
 #[cfg(test)]
-pub(crate) use ffi::query::metric_checker;
-pub(crate) use ffi::query::{project_slice_cells, surface_height_at};
-pub use ffi::*;
+pub(crate) use edges::build_graph;
 pub use ground_query::{GroundQueryFailure, LtMlsGroundConfig};
 pub use pcd::{
     load_pcd_voxels_from_bytes, load_pcd_voxels_from_path, MetricBounds, PcdError, PcdVoxelMap,
 };
 pub use query::{QueryError, QueryStage};
-pub use route_check::{
-    LtMlsCancelCheck, LtMlsMetricConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose,
-};
+pub use route_check::{LtMlsMetricConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 pub use stable_graph::{
     GraphRepairReport, IncrementalGraph, StableEdge, StableEdgeId, StableNode, StableNodeId,
 };
+#[cfg(test)]
 pub(crate) use state::graph_cells;
 pub use state::{build_artifact, update_region, PlannerState};
 pub use surfaces::{extract_surfaces, extract_surfaces_with_free};
+
+pub const LT_MLS_ABI_VERSION: u32 = 14;
+
+pub const LT_MLS_QUERY_NONE: u32 = 0;
+pub const LT_MLS_QUERY_GOAL_ATTACH: u32 = 1;
+pub const LT_MLS_QUERY_START_ATTACH: u32 = 2;
+pub const LT_MLS_QUERY_ENDPOINT_ATTACH: u32 = 3;
+pub const LT_MLS_QUERY_EDGE_SEARCH: u32 = 4;
+pub const LT_MLS_QUERY_ROUTE_GEOMETRY: u32 = 5;
+pub const LT_MLS_QUERY_BUDGET: u32 = 6;
+pub const LT_MLS_QUERY_CANCELLED: u32 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LtMlsCell {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMlsConfig {
+    pub clearance_cells: i32,
+    pub closing_passes: u32,
+    pub closing_radius_cells: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMlsGraphConfig {
+    pub node_spacing_cells: i32,
+    pub max_link_cells: i32,
+    pub wall_clearance_cells: i32,
+    pub wall_buffer_cells: i32,
+    pub wall_buffer_weight: f32,
+    pub step_penalty_weight: f32,
+    pub max_slope: f32,
+    pub max_step_cells: i32,
+    pub horizontal_hop_cells: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LtMlsSliceConfig {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub ref_z_cell: i32,
+    pub low_z: i32,
+    pub high_z: i32,
+    pub rows: i32,
+    pub cols: i32,
+    pub resolution: f64,
+    pub robot_radius: f64,
+    pub expected_ground: f64,
+    pub support_tolerance: f64,
+    pub ground_support: u8,
+    pub body_collision: u8,
+}
 
 /// An occupied or standable voxel expressed in integer map coordinates.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

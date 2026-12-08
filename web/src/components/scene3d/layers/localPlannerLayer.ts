@@ -253,6 +253,7 @@ export function disposeLocalPlannerDiagnosticLayer(
   if (!group) return
   scene.remove(group)
   group.traverse(object => {
+    if (object instanceof THREE.InstancedMesh) object.dispose()
     const renderable = object as THREE.Mesh | THREE.Line | THREE.Points
     renderable.geometry?.dispose()
     const material = renderable.material

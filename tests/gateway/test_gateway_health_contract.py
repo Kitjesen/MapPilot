@@ -599,6 +599,30 @@ def test_brainstem_probe_rc_standby(monkeypatch, tmp_path):
     assert info["status"] == "standby"
     assert info["owner"] == "yunzhuo"
 
+    # External DOSO App holding Brainstem gRPC lease while driver stays connected is standby.
+    status_path.write_text(
+        json.dumps(
+            {
+                "ready": False,
+                "connected": True,
+                "last_error": "",
+                "stamp_s": time.time(),
+                "adapter": {
+                    "target": "127.0.0.1:13145",
+                    "control_owner": "grpc",
+                    "control_owner_id": "doso-mobile-app",
+                },
+                "control": {"fsm": "standing", "lease_valid": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+    app_info = status_routes._probe_brainstem()
+    assert app_info["status"] == "standby"
+    assert app_info["owner"] == "grpc"
+    assert app_info["owner_id"] == "doso-mobile-app"
+    assert app_info["connected"] is True
+
     status_path.write_text(
         json.dumps(
             {
