@@ -538,32 +538,6 @@ impl AltLandmarks {
         })
     }
 
-    fn build_sparse(surface: &Surface, graph: &SurfaceGraph) -> Self {
-        let n = graph.nodes.len();
-        let links = &surface.node_links;
-        Self::build_from_runner(n, true, |_| true, |src, cur_dist, heap| {
-            cur_dist.fill(f64::INFINITY);
-            heap.clear();
-            cur_dist[src] = 0.0;
-            heap.push(0.0, src as u32);
-            while let Some((d, u_u32)) = heap.pop() {
-                let u = u_u32 as usize;
-                if d > cur_dist[u] {
-                    continue;
-                }
-                for &(v_u32, edge_and_rev) in links.neighbors(u) {
-                    let v = v_u32 as usize;
-                    let e = (edge_and_rev & EDGE_MASK) as usize;
-                    let nd = d + f64::from(graph.edges[e].cost);
-                    if nd < cur_dist[v] {
-                        cur_dist[v] = nd;
-                        heap.push(nd, v_u32);
-                    }
-                }
-            }
-        })
-    }
-
     #[inline(always)]
     fn lower_bound_single_f32_raw(&self, u: usize, goal_l: &[f32; ALT_LANDMARKS]) -> f32 {
         let node_l = &self.dist[u];

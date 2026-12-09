@@ -33,7 +33,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::http_util::{
-    error_response, is_safe_id, json_response, parse_query_map, unix_now_s, OptionalJsonBody,
+    error_response, is_safe_id, json_response, parse_query_map, run_blocking_result, unix_now_s,
+    HttpErr, OptionalJsonBody,
 };
 use crate::state::{GatewayState, DEFAULT_FRESHNESS_SECS};
 
@@ -116,7 +117,7 @@ fn blackbox_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn run_recorder_json(bin: &Path, args: &[String]) -> Result<Value, (StatusCode, &'static str, String)> {
+fn run_recorder_json(bin: &Path, args: &[String]) -> Result<Value, HttpErr> {
     let output = Command::new(bin)
         .args(args)
         .output()
@@ -960,7 +961,7 @@ pub async fn get_recording_detail(
     }
     let root = state.config.recording_root.clone();
     let sid = session_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    match run_blocking_result("recording_detail_error", "recording detail", move || {
         let dir = root.join(&sid);
         let Ok(meta) = fs::symlink_metadata(&dir) else {
             return Err((
@@ -992,16 +993,10 @@ pub async fn get_recording_detail(
         })?;
         Ok(public_manifest(&parsed))
     })
-    .await;
-
-    match res {
-        Ok(Ok(session)) => json_response(StatusCode::OK, json!({"ok": true, "session": session})),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "recording_detail_error",
-            format!("recording detail failed: {err}"),
-        ),
+    .await
+    {
+        Ok(session) => json_response(StatusCode::OK, json!({"ok": true, "session": session})),
+        Err(resp) => resp,
     }
 }
 
@@ -1019,7 +1014,7 @@ pub async fn delete_recording(
 
     let root = state.config.recording_root.clone();
     let sid = session_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    if let Err(resp) = run_blocking_result("recording_delete_error", "recording delete", move || {
         let dir = root.join(&sid);
         let Ok(meta) = fs::symlink_metadata(&dir) else {
             return Err((
@@ -1075,23 +1070,15 @@ pub async fn delete_recording(
         })?;
         Ok(())
     })
-    .await;
-
-    match res {
-        Ok(Ok(())) => {
-            state.emit_event("recording_deleted", json!({"session_id": session_id}));
-            json_response(
-                StatusCode::OK,
-                json!({"ok": true, "deleted": true, "session_id": session_id}),
-            )
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "recording_delete_error",
-            format!("recording delete failed: {err}"),
-        ),
+    .await
+    {
+        return resp;
     }
+    state.emit_event("recording_deleted", json!({"session_id": session_id}));
+    json_response(
+        StatusCode::OK,
+        json!({"ok": true, "deleted": true, "session_id": session_id}),
+    )
 }
 
 pub async fn get_blackbox_status(State(state): State<Arc<GatewayState>>) -> Response {
@@ -1185,7 +1172,7 @@ pub async fn post_blackbox_start(State(state): State<Arc<GatewayState>>) -> Resp
     if !no_zenoh {
         let bb_s = bb_root.to_string_lossy().into_owned();
         let inc_s = rec_root.to_string_lossy().into_owned();
-        let res = tokio::task::spawn_blocking(move || {
+        match run_blocking_result("blackbox_start_error", "blackbox start", move || {
             let Some(bin) = find_recorder_binary() else {
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1218,20 +1205,12 @@ pub async fn post_blackbox_start(State(state): State<Arc<GatewayState>>) -> Resp
                 "--incident-root".to_owned(),
                 inc_s,
             ];
-            run_recorder_json(&bin, &args).map(Some)
+            run_recorder_json(&bin, &args)
         })
-        .await;
-        match res {
-            Ok(Ok(Some(_))) => return get_blackbox_status(State(state)).await,
-            Ok(Ok(None)) => {}
-            Ok(Err((st, code, msg))) => return error_response(st, code, msg),
-            Err(err) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "blackbox_start_error",
-                    format!("blackbox start failed: {err}"),
-                );
-            }
+        .await
+        {
+            Ok(_) => return get_blackbox_status(State(state)).await,
+            Err(resp) => return resp,
         }
     }
 
@@ -1268,9 +1247,9 @@ pub async fn post_blackbox_save(
         let note = req.note.clone();
         let before_s = req.before_s;
         let after_s = req.after_s;
-        let res = tokio::task::spawn_blocking(move || {
+        match run_blocking_result("blackbox_save_error", "blackbox save", move || {
             let Some(bin) = find_recorder_binary() else {
-                return Ok::<Option<Value>, (StatusCode, &'static str, String)>(None);
+                return Ok(None);
             };
             let mut args = vec![
                 "mark".to_owned(),
@@ -1293,9 +1272,9 @@ pub async fn post_blackbox_save(
             }
             run_recorder_json(&bin, &args).map(Some)
         })
-        .await;
-        match res {
-            Ok(Ok(Some(mark))) => {
+        .await
+        {
+            Ok(Some(mark)) => {
                 return json_response(
                     StatusCode::OK,
                     json!({
@@ -1305,15 +1284,8 @@ pub async fn post_blackbox_save(
                     }),
                 );
             }
-            Ok(Ok(None)) => {}
-            Ok(Err((st, code, msg))) => return error_response(st, code, msg),
-            Err(err) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "blackbox_save_error",
-                    format!("blackbox save failed: {err}"),
-                );
-            }
+            Ok(None) => {}
+            Err(resp) => return resp,
         }
     }
 
@@ -1394,7 +1366,7 @@ pub async fn post_blackbox_save(
     )
 }
 
-fn validate_session_dir(root: &Path, id: &str) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+fn validate_session_dir(root: &Path, id: &str) -> Result<PathBuf, HttpErr> {
     if !is_safe_id(id) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1416,10 +1388,7 @@ fn validate_session_dir(root: &Path, id: &str) -> Result<PathBuf, (StatusCode, &
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 
-fn load_session_manifest(
-    root: &Path,
-    id: &str,
-) -> Result<(PathBuf, Value), (StatusCode, &'static str, String)> {
+fn load_session_manifest(root: &Path, id: &str) -> Result<(PathBuf, Value), HttpErr> {
     let dir = validate_session_dir(root, id)?;
     let raw_str = fs::read_to_string(dir.join("session.json")).map_err(|_| {
         (
@@ -1438,7 +1407,7 @@ fn load_session_manifest(
     Ok((dir, manifest))
 }
 
-fn ensure_terminal_session(manifest: &Value) -> Result<(), (StatusCode, &'static str, String)> {
+fn ensure_terminal_session(manifest: &Value) -> Result<(), HttpErr> {
     let state = manifest.get("state").and_then(Value::as_str).unwrap_or("");
     if matches!(state, "completed" | "failed") {
         Ok(())
@@ -1451,7 +1420,7 @@ fn ensure_terminal_session(manifest: &Value) -> Result<(), (StatusCode, &'static
     }
 }
 
-fn normalize_declared_rel_path(rel: &str) -> Result<String, (StatusCode, &'static str, String)> {
+fn normalize_declared_rel_path(rel: &str) -> Result<String, HttpErr> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.contains('\\')
@@ -1508,7 +1477,7 @@ fn resolve_declared_session_file(
     session_dir: &Path,
     manifest: &Value,
     artifact_name: &str,
-) -> Result<(PathBuf, String, u64), (StatusCode, &'static str, String)> {
+) -> Result<(PathBuf, String, u64), HttpErr> {
     ensure_terminal_session(manifest)?;
     let normalized = normalize_declared_rel_path(artifact_name)?;
     if !manifest_declares_artifact(manifest, &normalized) {
@@ -1536,10 +1505,7 @@ fn resolve_declared_session_file(
     Ok((target, normalized, meta.len()))
 }
 
-fn resolve_dds_mcap_artifact(
-    root: &Path,
-    id: &str,
-) -> Result<(PathBuf, Value), (StatusCode, &'static str, String)> {
+fn resolve_dds_mcap_artifact(root: &Path, id: &str) -> Result<(PathBuf, Value), HttpErr> {
     let (dir, manifest) = load_session_manifest(root, id)?;
     if let Some(children) = manifest.get("children").and_then(Value::as_array) {
         for child in children {
@@ -1588,10 +1554,7 @@ fn find_topic_contract(name: &str) -> Option<&'static TopicContract> {
     })
 }
 
-fn inspect_mcap_summary(
-    path: &Path,
-    manifest: &Value,
-) -> Result<Value, (StatusCode, &'static str, String)> {
+fn inspect_mcap_summary(path: &Path, manifest: &Value) -> Result<Value, HttpErr> {
     let parsed = read_mcap_file(path).map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1674,7 +1637,7 @@ fn inspect_mcap_summary(
     }))
 }
 
-fn validate_mcap_artifact(path: &Path) -> Result<Value, (StatusCode, &'static str, String)> {
+fn validate_mcap_artifact(path: &Path) -> Result<Value, HttpErr> {
     let parsed = read_mcap_file(path).map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1777,27 +1740,20 @@ pub async fn get_recording_file(
     AxumPath((id, artifact_path)): AxumPath<(String, String)>,
 ) -> Response {
     let root = state.config.recording_root.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (dir, manifest) = load_session_manifest(&root, &id)?;
-        let (file, _normalized, size) =
-            resolve_declared_session_file(&dir, &manifest, &artifact_path)?;
-        Ok::<(PathBuf, &'static str, u64), (StatusCode, &'static str, String)>((
-            file.clone(),
-            guess_artifact_content_type(&file),
-            size,
-        ))
-    })
-    .await;
-    let (file_path, ct, size) = match res {
-        Ok(Ok(info)) => info,
-        Ok(Err((st, code, msg))) => return error_response(st, code, msg),
-        Err(err) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "artifact_error",
-                format!("recording file lookup failed: {err}"),
-            );
-        }
+    let (file_path, ct, size) = match run_blocking_result(
+        "artifact_error",
+        "recording file lookup",
+        move || {
+            let (dir, manifest) = load_session_manifest(&root, &id)?;
+            let (file, _normalized, size) =
+                resolve_declared_session_file(&dir, &manifest, &artifact_path)?;
+            Ok((file.clone(), guess_artifact_content_type(&file), size))
+        },
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(resp) => return resp,
     };
 
     let mut file = match tokio::fs::File::open(&file_path).await {
@@ -1866,25 +1822,19 @@ pub async fn get_recording_summary(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let root = state.config.recording_root.clone();
-    let id_c = id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (mcap_path, manifest) = resolve_dds_mcap_artifact(&root, &id_c)?;
+    match run_blocking_result("recording_summary_error", "recording summary", move || {
+        let (mcap_path, manifest) = resolve_dds_mcap_artifact(&root, &id)?;
         let summary = inspect_mcap_summary(&mcap_path, &manifest)?;
-        Ok::<Value, (StatusCode, &'static str, String)>(json!({
+        Ok(json!({
             "ok": true,
-            "session_id": id_c,
+            "session_id": id,
             "summary": summary,
         }))
     })
-    .await;
-    match res {
-        Ok(Ok(val)) => json_response(StatusCode::OK, val),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "recording_summary_error",
-            format!("recording summary failed: {err}"),
-        ),
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
     }
 }
 
@@ -1893,19 +1843,13 @@ pub async fn get_recording_events(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let root = state.config.recording_root.clone();
-    let id_c = id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let dir = validate_session_dir(&root, &id_c)?;
+    match run_blocking_result("recording_events_error", "recording events", move || {
+        let dir = validate_session_dir(&root, &id)?;
         let mut events = Vec::new();
         for name in ["events.jsonl", "incidents.jsonl"] {
-            let p = dir.join(name);
-            if let Ok(raw) = fs::read_to_string(&p) {
-                for line in raw.lines() {
-                    let t = line.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(t) {
+            if let Ok(raw) = fs::read_to_string(dir.join(name)) {
+                for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Ok(val) = serde_json::from_str::<Value>(line) {
                         events.push(val);
                     }
                 }
@@ -1913,25 +1857,20 @@ pub async fn get_recording_events(
         }
         Ok(json!({
             "ok": true,
-            "session_id": id_c,
+            "session_id": id,
             "count": events.len(),
             "events": events,
             "ts": unix_now_s(),
         }))
     })
-    .await;
-    match res {
-        Ok(Ok(val)) => json_response(StatusCode::OK, val),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "recording_events_error",
-            format!("recording events failed: {err}"),
-        ),
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
     }
 }
 
-fn build_ustar_header(full_path: &str, size: u64, mtime: u64) -> [u8; 512] {
+pub(crate) fn build_ustar_header(full_path: &str, size: u64, mtime: u64) -> [u8; 512] {
     let (prefix, name) = if full_path.len() <= 100 {
         ("", full_path)
     } else {
@@ -1970,54 +1909,47 @@ pub async fn get_recording_archive(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let root = state.config.recording_root.clone();
-    let id_c = id.clone();
-    let prep = tokio::task::spawn_blocking(move || {
-        let (dir, manifest) = load_session_manifest(&root, &id_c)?;
-        ensure_terminal_session(&manifest)?;
+    let (prefix, pub_manifest_bytes, entries) = match run_blocking_result(
+        "recording_archive_error",
+        "recording archive",
+        move || {
+            let (dir, manifest) = load_session_manifest(&root, &id)?;
+            ensure_terminal_session(&manifest)?;
 
-        let mut seen = HashSet::new();
-        let mut entries: Vec<(String, PathBuf, u64)> = Vec::new();
-        if let Some(children) = manifest.get("children").and_then(Value::as_array) {
-            for child in children {
-                let Some(arts) = child.get("artifacts").and_then(Value::as_array) else {
-                    continue;
-                };
-                for raw_name in arts.iter().filter_map(Value::as_str) {
-                    if !seen.insert(raw_name.to_owned()) {
+            let mut seen = HashSet::new();
+            let mut entries: Vec<(String, PathBuf, u64)> = Vec::new();
+            if let Some(children) = manifest.get("children").and_then(Value::as_array) {
+                for child in children {
+                    let Some(arts) = child.get("artifacts").and_then(Value::as_array) else {
                         continue;
+                    };
+                    for raw_name in arts.iter().filter_map(Value::as_str) {
+                        if !seen.insert(raw_name.to_owned()) {
+                            continue;
+                        }
+                        let (file_path, rel_posix, size) =
+                            resolve_declared_session_file(&dir, &manifest, raw_name)?;
+                        entries.push((rel_posix, file_path, size));
                     }
-                    let (file_path, rel_posix, size) =
-                        resolve_declared_session_file(&dir, &manifest, raw_name)?;
-                    entries.push((rel_posix, file_path, size));
                 }
             }
-        }
 
-        let mut pub_bytes =
-            serde_json::to_vec_pretty(&public_manifest(&manifest)).unwrap_or_else(|_| b"{}".to_vec());
-        pub_bytes.push(b'\n');
-        let prefix = manifest
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| is_safe_id(s))
-            .unwrap_or(&id_c)
-            .to_owned();
-        Ok::<(String, Vec<u8>, Vec<(String, PathBuf, u64)>), (StatusCode, &'static str, String)>((
-            prefix, pub_bytes, entries,
-        ))
-    })
-    .await;
-
-    let (prefix, pub_manifest_bytes, entries) = match prep {
-        Ok(Ok(v)) => v,
-        Ok(Err((st, code, msg))) => return error_response(st, code, msg),
-        Err(err) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "recording_archive_error",
-                format!("recording archive failed: {err}"),
-            );
-        }
+            let mut pub_bytes = serde_json::to_vec_pretty(&public_manifest(&manifest))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            pub_bytes.push(b'\n');
+            let prefix = manifest
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_id(s))
+                .unwrap_or(&id)
+                .to_owned();
+            Ok((prefix, pub_bytes, entries))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
@@ -2115,25 +2047,19 @@ pub async fn post_recording_validate(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let root = state.config.recording_root.clone();
-    let id_c = id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (mcap_path, _manifest) = resolve_dds_mcap_artifact(&root, &id_c)?;
+    match run_blocking_result("recording_validate_error", "recording validation", move || {
+        let (mcap_path, _manifest) = resolve_dds_mcap_artifact(&root, &id)?;
         let validation = validate_mcap_artifact(&mcap_path)?;
-        Ok::<Value, (StatusCode, &'static str, String)>(json!({
+        Ok(json!({
             "ok": true,
             "valid": true,
-            "session_id": id_c,
+            "session_id": id,
             "validation": validation,
         }))
     })
-    .await;
-    match res {
-        Ok(Ok(val)) => json_response(StatusCode::OK, val),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "recording_validate_error",
-            format!("recording validation failed: {err}"),
-        ),
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
     }
 }
