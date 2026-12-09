@@ -10,8 +10,6 @@ use lingtu_map_core_rs::rolling_occupancy::{
 };
 use lingtu_zenoh_bus::generated::messages as msg;
 
-const POINT_FIELD_FLOAT32: u8 = 7;
-
 // ============================================================================
 // 6DOF Rigid Transform & Time-Indexed Transform Buffer
 // ============================================================================
@@ -1031,29 +1029,8 @@ pub fn cloud_to_map_xyz(
     self_wid: f64,
     self_pad: f64,
 ) -> Result<(Vec<f32>, usize), &'static str> {
-    if msg.is_bigendian || msg.data.is_empty() || msg.point_step < 12 {
-        return Err("invalid_cloud_layout");
-    }
-    let (mut ox, mut oy, mut oz) = (None, None, None);
-    for f in &msg.fields {
-        if f.datatype != POINT_FIELD_FLOAT32 || f.count != 1 {
-            continue;
-        }
-        match f.name.as_str() {
-            "x" => ox = Some(f.offset as usize),
-            "y" => oy = Some(f.offset as usize),
-            "z" => oz = Some(f.offset as usize),
-            _ => {}
-        }
-    }
-    let (Some(ox), Some(oy), Some(oz)) = (ox, oy, oz) else {
-        return Err("invalid_cloud_layout");
-    };
-    let step = msg.point_step as usize;
-    if ox + 4 > step || oy + 4 > step || oz + 4 > step {
-        return Err("invalid_cloud_layout");
-    }
-    let total = ((msg.width as usize) * (msg.height.max(1) as usize)).min(msg.data.len() / step);
+    let layout = msg.xyz_layout(false, true).ok_or("invalid_cloud_layout")?;
+    let (ox, oy, oz, step, total) = (layout.ox, layout.oy, layout.oz, layout.step, layout.count);
     let tf: Option<&RigidTransform> = match msg.header.frame_id.as_str() {
         "map" => None,
         "odom" => Some(map_odom.ok_or("map_odom_tf_missing")?),

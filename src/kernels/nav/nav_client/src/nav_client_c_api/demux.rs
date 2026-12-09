@@ -266,24 +266,8 @@ pub(super) struct CloudXyziLayout {
 }
 
 pub(super) fn cloud_xyzi_layout(cloud: &msg::PointCloud2) -> Option<CloudXyziLayout> {
-    let mut ox = None;
-    let mut oy = None;
-    let mut oz = None;
-    let mut oi = None;
-    for f in &cloud.fields {
-        match f.name.as_str() {
-            "x" => ox = Some(f.offset as usize),
-            "y" => oy = Some(f.offset as usize),
-            "z" => oz = Some(f.offset as usize),
-            "intensity" | "i" => oi = Some(f.offset as usize),
-            _ => {}
-        }
-    }
-    let (ox, oy, oz) = (ox?, oy?, oz?);
-    let step = cloud.point_step as usize;
-    if step < 12 || cloud.data.is_empty() {
-        return None;
-    }
+    let layout = cloud.xyz_layout(false, false)?;
+    let (ox, oy, oz, oi, step) = (layout.ox, layout.oy, layout.oz, layout.oi, layout.step);
     let count = (cloud.data.len() / step).min(MAP_SCENE_MAX_POINTS_PER_LAYER);
     if count == 0 {
         return None;

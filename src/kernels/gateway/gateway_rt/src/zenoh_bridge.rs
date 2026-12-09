@@ -1258,27 +1258,10 @@ fn extract_pointcloud2_xyz_into(
     out: &mut Vec<[f32; 3]>,
 ) {
     out.clear();
-    let step = cloud.point_step as usize;
-    if step == 0 || cloud.data.is_empty() {
-        return;
-    }
-    let mut off_x = None;
-    let mut off_y = None;
-    let mut off_z = None;
-    for f in &cloud.fields {
-        match f.name.as_str() {
-            "x" => off_x = Some(f.offset as usize),
-            "y" => off_y = Some(f.offset as usize),
-            "z" => off_z = Some(f.offset as usize),
-            _ => {}
-        }
-    }
-    let (Some(ox), Some(oy), Some(oz)) = (off_x, off_y, off_z) else {
+    let Some(layout) = cloud.xyz_layout(false, false) else {
         return;
     };
-    let count = (cloud.width as usize)
-        .saturating_mul((cloud.height as usize).max(1))
-        .min(cloud.data.len() / step);
+    let (ox, oy, oz, step, count) = (layout.ox, layout.oy, layout.oz, layout.step, layout.count);
     if count == 0 {
         return;
     }
