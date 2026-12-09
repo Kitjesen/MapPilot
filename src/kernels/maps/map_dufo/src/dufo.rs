@@ -327,23 +327,50 @@ impl PoseTransform {
 }
 
 #[inline(always)]
+fn fast_floor_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i - i64::from(x < (i as f64))
+}
+
+#[inline(always)]
+fn fast_ceil_f32(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0_f32 {
+        let i = x as i32;
+        let fi = i as f32;
+        (i + i32::from(x > fi)) as f32
+    } else {
+        x.ceil()
+    }
+}
+
+#[inline(always)]
 pub fn to_key_axis(coord: f32, resolution_m: f64) -> MapResult<u32> {
     if !coord.is_finite() {
         return Err(MapError::invalid_arg("coordinate is non-finite"));
     }
-    let shifted = ((coord as f64) / resolution_m).floor() + (DUFO_HALF_MAX_VALUE as f64);
-    if !(0.0..DUFO_MAX_KEY_VALUE as f64).contains(&shifted) {
+    let q = (coord as f64) / resolution_m;
+    let half = DUFO_HALF_MAX_VALUE as f64;
+    if !(q >= -half && q < half) {
         return Err(MapError::out_of_range(
             "coordinate exceeds depth-20 DUFOMap range",
         ));
     }
-    Ok(shifted as u32)
+    Ok((fast_floor_i64(q) + DUFO_HALF_MAX_VALUE as i64) as u32)
 }
 
 #[inline(always)]
 fn to_key_axis_unchecked(coord: f32, resolution_m: f64) -> u32 {
-    let shifted = ((coord as f64) / resolution_m).floor() + (DUFO_HALF_MAX_VALUE as f64);
-    shifted.clamp(0.0, (DUFO_MAX_KEY_VALUE - 1) as f64) as u32
+    let q = (coord as f64) / resolution_m;
+    let half = DUFO_HALF_MAX_VALUE as f64;
+    if q >= -half && q < half {
+        (fast_floor_i64(q) + DUFO_HALF_MAX_VALUE as i64) as u32
+    } else if q < -half {
+        0
+    } else if q >= half {
+        DUFO_MAX_KEY_VALUE - 1
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -401,16 +428,6 @@ fn unpack_block_key(key: u64) -> (u32, u32, u32) {
 #[inline(always)]
 fn pack_voxel_key(kx: u32, ky: u32, kz: u32) -> u64 {
     ((kz as u64) << 42) | ((ky as u64) << 21) | (kx as u64)
-}
-
-#[inline(always)]
-fn unpack_voxel_key(code: u64) -> (u32, u32, u32) {
-    const MASK: u64 = (1u64 << 21) - 1;
-    (
-        (code & MASK) as u32,
-        ((code >> 21) & MASK) as u32,
-        ((code >> 42) & MASK) as u32,
-    )
 }
 
 /// 64x64x64 voxel bitset organized as 16x16x16 words of 4x4x4 linear bits:
@@ -541,6 +558,7 @@ fn erode_xy_slice(nb_blocks: &[Option<&BitBlock>; 27], z_idx: i32, out_ey: &mut 
         (1usize, z_idx as usize)
     };
     let mut ex = [0u64; 18 * 16];
+    let mut row_nonzero = 0u32;
     let z_shift = lz << 8;
     for ey_idx in 0usize..18 {
         let (by_off, ly) = if ey_idx == 0 {
@@ -556,20 +574,40 @@ fn erode_xy_slice(nb_blocks: &[Option<&BitBlock>; 27], z_idx: i32, out_ey: &mut 
         };
         let row_base = z_shift | (ly << 4);
         let mw = &mid.words[row_base..row_base + 16];
+        let mut any = 0u64;
+        for &w in mw {
+            any |= w;
+        }
+        if any == 0 {
+            continue;
+        }
         let dst = &mut ex[ey_idx * 16..ey_idx * 16 + 16];
         let xm0 = nb_blocks[nb_base].map_or(0, |b| b.words[row_base | 15]);
         let xp15 = nb_blocks[nb_base + 2].map_or(0, |b| b.words[row_base]);
-        dst[0] = erode_x(xm0, mw[0], mw[1]);
+        let d0 = erode_x(xm0, mw[0], mw[1]);
+        dst[0] = d0;
+        let mut out_any = d0;
         for sx in 1..15 {
-            dst[sx] = erode_x(mw[sx - 1], mw[sx], mw[sx + 1]);
+            let v = erode_x(mw[sx - 1], mw[sx], mw[sx + 1]);
+            dst[sx] = v;
+            out_any |= v;
         }
-        dst[15] = erode_x(mw[14], mw[15], xp15);
+        let d15 = erode_x(mw[14], mw[15], xp15);
+        dst[15] = d15;
+        out_any |= d15;
+        if out_any != 0 {
+            row_nonzero |= 1u32 << ey_idx;
+        }
     }
     for sy in 0usize..16 {
+        let out_row = &mut out_ey[sy * 16..sy * 16 + 16];
+        if (row_nonzero & (1u32 << (sy + 1))) == 0 {
+            out_row.fill(0);
+            continue;
+        }
         let r0 = &ex[sy * 16..sy * 16 + 16];
         let r1 = &ex[(sy + 1) * 16..(sy + 1) * 16 + 16];
         let r2 = &ex[(sy + 2) * 16..(sy + 2) * 16 + 16];
-        let out_row = &mut out_ey[sy * 16..sy * 16 + 16];
         for sx in 0..16 {
             out_row[sx] = erode_y(r0[sx], r1[sx], r2[sx]);
         }
@@ -786,9 +824,100 @@ fn get_or_insert_block<'a>(
     grids.entry(bkey).or_insert_with(|| pool.acquire())
 }
 
+/// 2x2x2 direct-indexed block cache covering `±64` voxels (`±6.4 m` at `0.1 m` resolution)
+/// around the sensor origin, eliminating hash lookups during hit inflation and free-ray casting.
+struct NearBlocks {
+    ox: u32,
+    oy: u32,
+    oz: u32,
+    slots: [Option<BitBlock>; 8],
+}
+
+impl NearBlocks {
+    #[inline]
+    fn new(origin_key: [u32; 3]) -> Self {
+        Self {
+            ox: origin_key[0].wrapping_sub(32) >> 6,
+            oy: origin_key[1].wrapping_sub(32) >> 6,
+            oz: origin_key[2].wrapping_sub(32) >> 6,
+            slots: [None, None, None, None, None, None, None, None],
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(&self, bx: u32, by: u32, bz: u32) -> Option<usize> {
+        let dx = bx.wrapping_sub(self.ox);
+        let dy = by.wrapping_sub(self.oy);
+        let dz = bz.wrapping_sub(self.oz);
+        if (dx | dy | dz) < 2 {
+            Some(((dz << 2) | (dy << 1) | dx) as usize)
+        } else {
+            None
+        }
+    }
+
+    fn flush_into(self, dst: &mut FastHashMap<u64, BitBlock>) {
+        for (slot, blk_opt) in self.slots.into_iter().enumerate() {
+            if let Some(blk) = blk_opt {
+                let bx = self.ox.wrapping_add((slot & 1) as u32);
+                let by = self.oy.wrapping_add(((slot >> 1) & 1) as u32);
+                let bz = self.oz.wrapping_add(((slot >> 2) & 1) as u32);
+                let bkey = pack_block_key(bx, by, bz);
+                if let Some(existing) = dst.get_mut(&bkey) {
+                    existing.or_from(&blk);
+                } else {
+                    dst.insert(bkey, blk);
+                }
+            }
+        }
+    }
+}
+
+struct NearHitRefs<'a> {
+    ox: u32,
+    oy: u32,
+    oz: u32,
+    slots: [Option<&'a BitBlock>; 8],
+}
+
+impl<'a> NearHitRefs<'a> {
+    fn from_map(origin_key: [u32; 3], hits: &'a FastHashMap<u64, BitBlock>) -> Self {
+        let ox = origin_key[0].wrapping_sub(32) >> 6;
+        let oy = origin_key[1].wrapping_sub(32) >> 6;
+        let oz = origin_key[2].wrapping_sub(32) >> 6;
+        let mut slots = [None; 8];
+        for (slot, dst) in slots.iter_mut().enumerate() {
+            let bx = ox.wrapping_add((slot & 1) as u32);
+            let by = oy.wrapping_add(((slot >> 1) & 1) as u32);
+            let bz = oz.wrapping_add(((slot >> 2) & 1) as u32);
+            *dst = hits.get(&pack_block_key(bx, by, bz));
+        }
+        Self { ox, oy, oz, slots }
+    }
+
+    #[inline(always)]
+    fn get(
+        &self,
+        far: &'a FastHashMap<u64, BitBlock>,
+        bx: u32,
+        by: u32,
+        bz: u32,
+    ) -> Option<&'a BitBlock> {
+        let dx = bx.wrapping_sub(self.ox);
+        let dy = by.wrapping_sub(self.oy);
+        let dz = bz.wrapping_sub(self.oz);
+        if (dx | dy | dz) < 2 {
+            self.slots[((dz << 2) | (dy << 1) | dx) as usize]
+        } else {
+            far.get(&pack_block_key(bx, by, bz))
+        }
+    }
+}
+
 /// UFOMap `computeRay` overload 1: marks inflated hit segment `[origin, goal]`.
 #[allow(clippy::too_many_arguments)]
 fn cast_hit_ray(
+    near_hits: &mut NearBlocks,
     hits: &mut FastHashMap<u64, BitBlock>,
     pool: &mut BlockPool,
     origin: [f32; 3],
@@ -797,6 +926,8 @@ fn cast_hit_ray(
     voxel_border: [f32; 3],
     dir: [f32; 3],
     grid_size: f32,
+    half: f32,
+    inv_grid: f32,
 ) {
     let ddx = goal[0] - origin[0];
     let ddy = goal[1] - origin[1];
@@ -804,13 +935,11 @@ fn cast_hit_ray(
     let distance = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt();
 
     let step = [sgn_f32(dir[0]), sgn_f32(dir[1]), sgn_f32(dir[2])];
-    let half = grid_size * 0.5_f32;
-    let inv_grid = 1.0_f32 / grid_size;
     let (mut tmx, tdx, s0) = if step[0] != 0 {
         let inv_d = 1.0_f32 / dir[0];
         let tm = (voxel_border[0] + (step[0] as f32) * half) * inv_d;
         let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[0].abs() * inv_grid)).ceil().max(0.0_f32);
+        let sc = fast_ceil_f32((distance - tm) * (dir[0].abs() * inv_grid)).max(0.0_f32);
         (tm, td, sc)
     } else {
         (f32::MAX, f32::MAX, 0.0_f32)
@@ -819,7 +948,7 @@ fn cast_hit_ray(
         let inv_d = 1.0_f32 / dir[1];
         let tm = (voxel_border[1] + (step[1] as f32) * half) * inv_d;
         let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[1].abs() * inv_grid)).ceil().max(0.0_f32);
+        let sc = fast_ceil_f32((distance - tm) * (dir[1].abs() * inv_grid)).max(0.0_f32);
         (tm, td, sc)
     } else {
         (f32::MAX, f32::MAX, 0.0_f32)
@@ -828,7 +957,7 @@ fn cast_hit_ray(
         let inv_d = 1.0_f32 / dir[2];
         let tm = (voxel_border[2] + (step[2] as f32) * half) * inv_d;
         let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[2].abs() * inv_grid)).ceil().max(0.0_f32);
+        let sc = fast_ceil_f32((distance - tm) * (dir[2].abs() * inv_grid)).max(0.0_f32);
         (tm, td, sc)
     } else {
         (f32::MAX, f32::MAX, 0.0_f32)
@@ -837,99 +966,13 @@ fn cast_hit_ray(
     let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
     let (sx, sy, sz) = (step[0] as u32, step[1] as u32, step[2] as u32);
 
-    let mut cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-    let mut blk = get_or_insert_block(hits, pool, cur_bkey);
-    blk.set(kx, ky, kz);
-
-    while steps > 0 {
-        steps -= 1;
-        let crossed = if tmx <= tmy && tmx <= tmz {
-            let prev = kx;
-            kx = prev.wrapping_add(sx);
-            tmx += tdx;
-            ((prev ^ kx) & !63u32) != 0
-        } else if tmy <= tmz {
-            let prev = ky;
-            ky = prev.wrapping_add(sy);
-            tmy += tdy;
-            ((prev ^ ky) & !63u32) != 0
-        } else {
-            let prev = kz;
-            kz = prev.wrapping_add(sz);
-            tmz += tdz;
-            ((prev ^ kz) & !63u32) != 0
+    'blk: loop {
+        let (bx, by, bz) = (kx >> 6, ky >> 6, kz >> 6);
+        let blk = match near_hits.slot_index(bx, by, bz) {
+            Some(s) => near_hits.slots[s].get_or_insert_with(|| pool.acquire()),
+            None => get_or_insert_block(hits, pool, pack_block_key(bx, by, bz)),
         };
-        if crossed {
-            cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-            blk = get_or_insert_block(hits, pool, cur_bkey);
-        }
         blk.set(kx, ky, kz);
-    }
-}
-
-/// UFOMap `computeRay` overload 2: marks free-space ray from `origin` toward `goal`.
-#[allow(clippy::too_many_arguments)]
-fn cast_miss_ray(
-    misses: &mut FastHashMap<u64, BitBlock>,
-    pool: &mut BlockPool,
-    hits: &FastHashMap<u64, BitBlock>,
-    dir: [f32; 3],
-    raw_distance: f32,
-    mut k: [u32; 3],
-    voxel_border: [f32; 3],
-    grid_size: f32,
-    max_distance: f32,
-    compensate_inflate_unknown: u32,
-    ray_passthrough_hits: bool,
-) {
-    if raw_distance <= 0.0_f32 || !raw_distance.is_finite() {
-        return;
-    }
-    let distance = raw_distance.min(max_distance);
-
-    let step = [sgn_f32(dir[0]), sgn_f32(dir[1]), sgn_f32(dir[2])];
-    if step[0] == 0 && step[1] == 0 && step[2] == 0 {
-        return;
-    }
-
-    let half = grid_size * 0.5_f32;
-    let inv_grid = 1.0_f32 / grid_size;
-    let (mut tmx, tdx, s0) = if step[0] != 0 {
-        let inv_d = 1.0_f32 / dir[0];
-        let tm = (voxel_border[0] + (step[0] as f32) * half) * inv_d;
-        let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[0].abs() * inv_grid)).ceil();
-        (tm, td, sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let (mut tmy, tdy, s1) = if step[1] != 0 {
-        let inv_d = 1.0_f32 / dir[1];
-        let tm = (voxel_border[1] + (step[1] as f32) * half) * inv_d;
-        let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[1].abs() * inv_grid)).ceil();
-        (tm, td, sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let (mut tmz, tdz, s2) = if step[2] != 0 {
-        let inv_d = 1.0_f32 / dir[2];
-        let tm = (voxel_border[2] + (step[2] as f32) * half) * inv_d;
-        let td = grid_size * inv_d.abs();
-        let sc = ((distance - tm) * (dir[2].abs() * inv_grid)).ceil();
-        (tm, td, sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let mut steps = (s0 + s1 + s2).max(0.0_f32) as usize;
-    let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
-    let (sx, sy, sz) = (step[0] as u32, step[1] as u32, step[2] as u32);
-
-    let mut cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-    let mut blk = get_or_insert_block(misses, pool, cur_bkey);
-    blk.set(kx, ky, kz);
-
-    if ray_passthrough_hits {
         while steps > 0 {
             steps -= 1;
             let crossed = if tmx <= tmy && tmx <= tmz {
@@ -949,81 +992,211 @@ fn cast_miss_ray(
                 ((prev ^ kz) & !63u32) != 0
             };
             if crossed {
-                cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-                blk = get_or_insert_block(misses, pool, cur_bkey);
+                continue 'blk;
             }
             blk.set(kx, ky, kz);
         }
+        break;
+    }
+}
+
+/// UFOMap `computeRay` overload 2: marks free-space ray from `origin` toward `goal`.
+/// Uses 2x2x2 direct-indexed `near_misses` / `near_hits` caches and 4x4x4 register word
+/// coalescing (cutting `BitBlock` memory reads/writes by ~3-4x along each ray).
+#[allow(clippy::too_many_arguments)]
+fn cast_miss_ray(
+    near_misses: &mut NearBlocks,
+    near_hits: &NearHitRefs<'_>,
+    misses: &mut FastHashMap<u64, BitBlock>,
+    pool: &mut BlockPool,
+    hits: &FastHashMap<u64, BitBlock>,
+    dir: [f32; 3],
+    raw_distance: f32,
+    mut k: [u32; 3],
+    voxel_border: [f32; 3],
+    grid_size: f32,
+    half: f32,
+    inv_grid: f32,
+    max_distance: f32,
+    compensate_inflate_unknown: u32,
+    ray_passthrough_hits: bool,
+) {
+    if raw_distance <= 0.0_f32 || !raw_distance.is_finite() {
+        return;
+    }
+    let distance = raw_distance.min(max_distance);
+
+    let step = [sgn_f32(dir[0]), sgn_f32(dir[1]), sgn_f32(dir[2])];
+    if step[0] == 0 && step[1] == 0 && step[2] == 0 {
+        return;
+    }
+
+    let (mut tmx, tdx, s0) = if step[0] != 0 {
+        let inv_d = 1.0_f32 / dir[0];
+        let tm = (voxel_border[0] + (step[0] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = fast_ceil_f32((distance - tm) * (dir[0].abs() * inv_grid));
+        (tm, td, sc)
     } else {
-        let mut hit_blk = hits.get(&cur_bkey);
-        let (mut cur_w, mut cur_b) = BitBlock::word_and_bit(kx, ky, kz);
-        'ray: while steps > 0 {
-            if let Some(hb) = hit_blk {
+        (f32::MAX, f32::MAX, 0.0_f32)
+    };
+    let (mut tmy, tdy, s1) = if step[1] != 0 {
+        let inv_d = 1.0_f32 / dir[1];
+        let tm = (voxel_border[1] + (step[1] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = fast_ceil_f32((distance - tm) * (dir[1].abs() * inv_grid));
+        (tm, td, sc)
+    } else {
+        (f32::MAX, f32::MAX, 0.0_f32)
+    };
+    let (mut tmz, tdz, s2) = if step[2] != 0 {
+        let inv_d = 1.0_f32 / dir[2];
+        let tm = (voxel_border[2] + (step[2] as f32) * half) * inv_d;
+        let td = grid_size * inv_d.abs();
+        let sc = fast_ceil_f32((distance - tm) * (dir[2].abs() * inv_grid));
+        (tm, td, sc)
+    } else {
+        (f32::MAX, f32::MAX, 0.0_f32)
+    };
+    let mut steps = (s0 + s1 + s2).max(0.0_f32) as usize;
+    let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
+    let (sx, sy, sz) = (step[0] as u32, step[1] as u32, step[2] as u32);
+    let (by_delta, bz_delta) = (sy.wrapping_shl(2), sz.wrapping_shl(4));
+
+    let (mut cur_w, mut cur_b) = BitBlock::word_and_bit(kx, ky, kz);
+
+    if ray_passthrough_hits {
+        'pass: loop {
+            let (bx, by, bz) = (kx >> 6, ky >> 6, kz >> 6);
+            let blk = match near_misses.slot_index(bx, by, bz) {
+                Some(s) => near_misses.slots[s].get_or_insert_with(|| pool.acquire()),
+                None => get_or_insert_block(misses, pool, pack_block_key(bx, by, bz)),
+            };
+            let mut miss_acc = 1u64 << cur_b;
+            while steps > 0 {
+                steps -= 1;
+                let diff = if tmx <= tmy && tmx <= tmz {
+                    let prev = kx;
+                    kx = prev.wrapping_add(sx);
+                    tmx += tdx;
+                    cur_b = cur_b.wrapping_add(sx);
+                    prev ^ kx
+                } else if tmy <= tmz {
+                    let prev = ky;
+                    ky = prev.wrapping_add(sy);
+                    tmy += tdy;
+                    cur_b = cur_b.wrapping_add(by_delta);
+                    prev ^ ky
+                } else {
+                    let prev = kz;
+                    kz = prev.wrapping_add(sz);
+                    tmz += tdz;
+                    cur_b = cur_b.wrapping_add(bz_delta);
+                    prev ^ kz
+                };
+                if (diff & !3u32) == 0 {
+                    miss_acc |= 1u64 << cur_b;
+                } else {
+                    blk.words[cur_w] |= miss_acc;
+                    let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
+                    cur_w = w;
+                    cur_b = b;
+                    if (diff & !63u32) != 0 {
+                        continue 'pass;
+                    }
+                    miss_acc = 1u64 << b;
+                }
+            }
+            blk.words[cur_w] |= miss_acc;
+            break;
+        }
+    } else {
+        'ray: loop {
+            let (bx, by, bz) = (kx >> 6, ky >> 6, kz >> 6);
+            let blk = match near_misses.slot_index(bx, by, bz) {
+                Some(s) => near_misses.slots[s].get_or_insert_with(|| pool.acquire()),
+                None => get_or_insert_block(misses, pool, pack_block_key(bx, by, bz)),
+            };
+            let mut miss_acc = 1u64 << cur_b;
+            if let Some(hb) = near_hits.get(hits, bx, by, bz) {
+                let mut hb_word = hb.words[cur_w];
                 while steps > 0 {
-                    if (hb.words[cur_w] & (1u64 << cur_b)) != 0 {
+                    if (hb_word & (1u64 << cur_b)) != 0 {
+                        blk.words[cur_w] |= miss_acc;
                         break 'ray;
                     }
                     steps -= 1;
-                    let crossed = if tmx <= tmy && tmx <= tmz {
+                    let diff = if tmx <= tmy && tmx <= tmz {
                         let prev = kx;
                         kx = prev.wrapping_add(sx);
                         tmx += tdx;
-                        ((prev ^ kx) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(sx);
+                        prev ^ kx
                     } else if tmy <= tmz {
                         let prev = ky;
                         ky = prev.wrapping_add(sy);
                         tmy += tdy;
-                        ((prev ^ ky) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(by_delta);
+                        prev ^ ky
                     } else {
                         let prev = kz;
                         kz = prev.wrapping_add(sz);
                         tmz += tdz;
-                        ((prev ^ kz) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(bz_delta);
+                        prev ^ kz
                     };
-                    let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
-                    cur_w = w;
-                    cur_b = b;
-                    if crossed {
-                        cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-                        blk = get_or_insert_block(misses, pool, cur_bkey);
-                        hit_blk = hits.get(&cur_bkey);
-                        blk.words[w] |= 1u64 << b;
-                        continue 'ray;
+                    if (diff & !3u32) == 0 {
+                        miss_acc |= 1u64 << cur_b;
+                    } else {
+                        blk.words[cur_w] |= miss_acc;
+                        let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
+                        cur_w = w;
+                        cur_b = b;
+                        if (diff & !63u32) != 0 {
+                            continue 'ray;
+                        }
+                        miss_acc = 1u64 << b;
+                        hb_word = hb.words[w];
                     }
-                    blk.words[w] |= 1u64 << b;
                 }
             } else {
                 while steps > 0 {
                     steps -= 1;
-                    let crossed = if tmx <= tmy && tmx <= tmz {
+                    let diff = if tmx <= tmy && tmx <= tmz {
                         let prev = kx;
                         kx = prev.wrapping_add(sx);
                         tmx += tdx;
-                        ((prev ^ kx) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(sx);
+                        prev ^ kx
                     } else if tmy <= tmz {
                         let prev = ky;
                         ky = prev.wrapping_add(sy);
                         tmy += tdy;
-                        ((prev ^ ky) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(by_delta);
+                        prev ^ ky
                     } else {
                         let prev = kz;
                         kz = prev.wrapping_add(sz);
                         tmz += tdz;
-                        ((prev ^ kz) & !63u32) != 0
+                        cur_b = cur_b.wrapping_add(bz_delta);
+                        prev ^ kz
                     };
-                    let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
-                    cur_w = w;
-                    cur_b = b;
-                    if crossed {
-                        cur_bkey = pack_block_key(kx >> 6, ky >> 6, kz >> 6);
-                        blk = get_or_insert_block(misses, pool, cur_bkey);
-                        hit_blk = hits.get(&cur_bkey);
-                        blk.words[w] |= 1u64 << b;
-                        continue 'ray;
+                    if (diff & !3u32) == 0 {
+                        miss_acc |= 1u64 << cur_b;
+                    } else {
+                        blk.words[cur_w] |= miss_acc;
+                        let (w, b) = BitBlock::word_and_bit(kx, ky, kz);
+                        cur_w = w;
+                        cur_b = b;
+                        if (diff & !63u32) != 0 {
+                            continue 'ray;
+                        }
+                        miss_acc = 1u64 << b;
                     }
-                    blk.words[w] |= 1u64 << b;
                 }
             }
+            blk.words[cur_w] |= miss_acc;
+            break;
         }
     }
 
@@ -1033,20 +1206,33 @@ fn cast_miss_ray(
         let t_delta = [tdx, tdy, tdz];
         let last = k;
         let mut advance_dim = 0usize;
-        while last[advance_dim].abs_diff(k[advance_dim]) != compensate_inflate_unknown {
-            advance_dim = min_element_index(t_max);
-            if step[advance_dim] == 0 {
-                break;
+        'comp: loop {
+            let (bx, by, bz) = (k[0] >> 6, k[1] >> 6, k[2] >> 6);
+            let blk = match near_misses.slot_index(bx, by, bz) {
+                Some(s) => near_misses.slots[s].get_or_insert_with(|| pool.acquire()),
+                None => get_or_insert_block(misses, pool, pack_block_key(bx, by, bz)),
+            };
+            while last[advance_dim].abs_diff(k[advance_dim]) != compensate_inflate_unknown {
+                advance_dim = min_element_index(t_max);
+                if step[advance_dim] == 0 {
+                    break 'comp;
+                }
+                let prev = k[advance_dim];
+                let next = prev.wrapping_add(step[advance_dim] as u32);
+                k[advance_dim] = next;
+                t_max[advance_dim] += t_delta[advance_dim];
+                if ((prev ^ next) & !63u32) != 0 {
+                    let (nbx, nby, nbz) = (k[0] >> 6, k[1] >> 6, k[2] >> 6);
+                    let nblk = match near_misses.slot_index(nbx, nby, nbz) {
+                        Some(s) => near_misses.slots[s].get_or_insert_with(|| pool.acquire()),
+                        None => get_or_insert_block(misses, pool, pack_block_key(nbx, nby, nbz)),
+                    };
+                    nblk.set(k[0], k[1], k[2]);
+                    continue 'comp;
+                }
+                blk.set(k[0], k[1], k[2]);
             }
-            let prev = k[advance_dim];
-            let next = prev.wrapping_add(step[advance_dim] as u32);
-            k[advance_dim] = next;
-            t_max[advance_dim] += t_delta[advance_dim];
-            if ((prev ^ next) & !63u32) != 0 {
-                cur_bkey = pack_block_key(k[0] >> 6, k[1] >> 6, k[2] >> 6);
-                blk = get_or_insert_block(misses, pool, cur_bkey);
-            }
-            blk.set(k[0], k[1], k[2]);
+            break;
         }
     }
 }
@@ -1055,8 +1241,53 @@ fn cast_miss_ray(
 // Per-Scan Scratch & DUFOMap Accumulator
 // ============================================================================
 
+/// Reusable O(N) open-addressing deduplicator for depth-20 packed voxel keys
+/// (bit 63 always set so `0` marks an empty slot).
+struct FlatCodeSet {
+    slots: Vec<u64>,
+    mask: usize,
+}
+
+impl FlatCodeSet {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    fn prepare(&mut self, max_entries: usize) {
+        let needed = (max_entries.saturating_mul(2)).max(64).next_power_of_two();
+        if self.slots.len() < needed {
+            self.slots.clear();
+            self.slots.resize(needed, 0);
+        } else {
+            self.slots[..needed].fill(0);
+        }
+        self.mask = needed - 1;
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, code: u64) -> bool {
+        let key = code | (1u64 << 63);
+        let h = key.wrapping_mul(0x517cc1b727220a95);
+        let mut slot = ((h ^ (h >> 32)) as usize) & self.mask;
+        loop {
+            let cur = self.slots[slot];
+            if cur == 0 {
+                self.slots[slot] = key;
+                return true;
+            }
+            if cur == key {
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
 struct ScanScratch {
-    codes: Vec<u64>,
+    code_set: FlatCodeSet,
     goal_rays: Vec<([f32; 3], [f32; 3], f32)>,
     hits: FastHashMap<u64, BitBlock>,
     misses: FastHashMap<u64, BitBlock>,
@@ -1066,12 +1297,58 @@ struct ScanScratch {
 impl ScanScratch {
     fn new() -> Self {
         Self {
-            codes: Vec::new(),
+            code_set: FlatCodeSet::new(),
             goal_rays: Vec::new(),
             hits: fast_map_with_capacity(128),
             misses: fast_map_with_capacity(128),
             pool: BlockPool::new(),
         }
+    }
+
+    fn build_goal_rays(
+        &mut self,
+        cfg: &ValidatedConfig,
+        scan: &[LtMapDufoPointXyzi],
+        xform: &PoseTransform,
+        origin: [f32; 3],
+    ) -> MapResult<()> {
+        let min_range_sq = cfg.min_range_m * cfg.min_range_m;
+        self.code_set.prepare(scan.len());
+        self.goal_rays.clear();
+        self.goal_rays.reserve(scan.len());
+        let res = cfg.resolution_m;
+        for pt in scan {
+            let world = xform.apply_xyz(pt.x, pt.y, pt.z);
+            if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
+                return Err(MapError::invalid_arg("transformed scan point is non-finite"));
+            }
+            let dx = world[0] - origin[0];
+            let dy = world[1] - origin[1];
+            let dz = world[2] - origin[2];
+            if dx * dx + dy * dy + dz * dz >= min_range_sq {
+                let kx = to_key_axis(world[0], res)?;
+                let ky = to_key_axis(world[1], res)?;
+                let kz = to_key_axis(world[2], res)?;
+                let code = pack_voxel_key(kx, ky, kz);
+                if self.code_set.insert(code) {
+                    let goal = [
+                        to_coord_axis(kx, res),
+                        to_coord_axis(ky, res),
+                        to_coord_axis(kz, res),
+                    ];
+                    let gdx = goal[0] - origin[0];
+                    let gdy = goal[1] - origin[1];
+                    let gdz = goal[2] - origin[2];
+                    let distance = (gdx * gdx + gdy * gdy + gdz * gdz).sqrt();
+                    if distance > 0.0_f32 && distance.is_finite() {
+                        let inv_d = 1.0_f32 / distance;
+                        self.goal_rays
+                            .push((goal, [gdx * inv_d, gdy * inv_d, gdz * inv_d], distance));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn integrate_single_scan(
@@ -1105,57 +1382,20 @@ impl ScanScratch {
             origin_coord[2] - origin[2],
         ];
 
-        let min_range_sq = cfg.min_range_m * cfg.min_range_m;
-        self.codes.clear();
-        self.codes.reserve(scan.len());
-        for pt in scan {
-            let world = xform.apply_xyz(pt.x, pt.y, pt.z);
-            if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
-                return Err(MapError::invalid_arg("transformed scan point is non-finite"));
-            }
-            let dx = world[0] - origin[0];
-            let dy = world[1] - origin[1];
-            let dz = world[2] - origin[2];
-            if dx * dx + dy * dy + dz * dz >= min_range_sq {
-                let kx = to_key_axis(world[0], cfg.resolution_m)?;
-                let ky = to_key_axis(world[1], cfg.resolution_m)?;
-                let kz = to_key_axis(world[2], cfg.resolution_m)?;
-                self.codes.push(pack_voxel_key(kx, ky, kz));
-            }
-        }
-        if self.codes.is_empty() {
+        self.build_goal_rays(cfg, scan, &xform, origin)?;
+        if self.goal_rays.is_empty() {
             return Ok(());
-        }
-
-        self.codes.sort_unstable();
-        self.codes.dedup();
-
-        self.goal_rays.clear();
-        self.goal_rays.reserve(self.codes.len());
-        for &code in &self.codes {
-            let (kx, ky, kz) = unpack_voxel_key(code);
-            let goal = [
-                to_coord_axis(kx, cfg.resolution_m),
-                to_coord_axis(ky, cfg.resolution_m),
-                to_coord_axis(kz, cfg.resolution_m),
-            ];
-            let dx = goal[0] - origin[0];
-            let dy = goal[1] - origin[1];
-            let dz = goal[2] - origin[2];
-            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-            if distance > 0.0_f32 && distance.is_finite() {
-                let inv_d = 1.0_f32 / distance;
-                self.goal_rays
-                    .push((goal, [dx * inv_d, dy * inv_d, dz * inv_d], distance));
-            }
         }
 
         self.pool.recycle_map(&mut self.hits);
         self.pool.recycle_map(&mut self.misses);
 
         let grid_size = cfg.resolution_m as f32;
+        let half = grid_size * 0.5_f32;
+        let inv_grid = 1.0_f32 / grid_size;
 
         // Pass 1: Inflate hits along `[goal - dir * inflate_hits_dist, goal]`.
+        let mut near_hits = NearBlocks::new(origin_key);
         for &(goal, dir, distance) in &self.goal_rays {
             if cfg.min_range_m > distance {
                 continue;
@@ -1176,6 +1416,7 @@ impl ScanScratch {
                 to_coord_axis(hk[2], cfg.resolution_m) - hit_origin[2],
             ];
             cast_hit_ray(
+                &mut near_hits,
                 &mut self.hits,
                 &mut self.pool,
                 hit_origin,
@@ -1184,12 +1425,19 @@ impl ScanScratch {
                 hborder,
                 dir,
                 grid_size,
+                half,
+                inv_grid,
             );
         }
+        near_hits.flush_into(&mut self.hits);
 
         // Pass 2: Cast free-space rays from sensor origin toward each voxel goal.
+        let near_hit_refs = NearHitRefs::from_map(origin_key, &self.hits);
+        let mut near_misses = NearBlocks::new(origin_key);
         for &(_, dir, distance) in &self.goal_rays {
             cast_miss_ray(
+                &mut near_misses,
+                &near_hit_refs,
                 &mut self.misses,
                 &mut self.pool,
                 &self.hits,
@@ -1198,11 +1446,14 @@ impl ScanScratch {
                 origin_key,
                 origin_border,
                 grid_size,
+                half,
+                inv_grid,
                 cfg.max_distance,
                 cfg.compensate_inflate_unknown,
                 cfg.ray_passthrough_hits,
             );
         }
+        near_misses.flush_into(&mut self.misses);
 
         // Pass 3: Erode free-space grids and accumulate into persistent `seen_free`.
         accumulate_eroded_misses(
@@ -1364,110 +1615,120 @@ impl DufoMap {
             origin_coord[2] - origin[2],
         ];
 
-        let min_range_sq = cfg.min_range_m * cfg.min_range_m;
-        self.scratch.codes.clear();
-        self.scratch.codes.reserve(scan.len());
-        for pt in scan {
-            let world = xform.apply_xyz(pt.x, pt.y, pt.z);
-            if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
-                return Err(MapError::invalid_arg("transformed scan point is non-finite"));
-            }
-            let dx = world[0] - origin[0];
-            let dy = world[1] - origin[1];
-            let dz = world[2] - origin[2];
-            if dx * dx + dy * dy + dz * dz >= min_range_sq {
-                let kx = to_key_axis(world[0], cfg.resolution_m)?;
-                let ky = to_key_axis(world[1], cfg.resolution_m)?;
-                let kz = to_key_axis(world[2], cfg.resolution_m)?;
-                self.scratch.codes.push(pack_voxel_key(kx, ky, kz));
-            }
-        }
-        if self.scratch.codes.is_empty() {
+        self.scratch.build_goal_rays(&cfg, scan, &xform, origin)?;
+        if self.scratch.goal_rays.is_empty() {
             return Ok(());
-        }
-        self.scratch.codes.sort_unstable();
-        self.scratch.codes.dedup();
-        self.scratch.goal_rays.clear();
-        self.scratch.goal_rays.reserve(self.scratch.codes.len());
-        for &code in &self.scratch.codes {
-            let (kx, ky, kz) = unpack_voxel_key(code);
-            let goal = [
-                to_coord_axis(kx, cfg.resolution_m),
-                to_coord_axis(ky, cfg.resolution_m),
-                to_coord_axis(kz, cfg.resolution_m),
-            ];
-            let dx = goal[0] - origin[0];
-            let dy = goal[1] - origin[1];
-            let dz = goal[2] - origin[2];
-            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-            if distance > 0.0_f32 && distance.is_finite() {
-                let inv_d = 1.0_f32 / distance;
-                self.scratch
-                    .goal_rays
-                    .push((goal, [dx * inv_d, dy * inv_d, dz * inv_d], distance));
-            }
         }
 
-        let goal_rays = &self.scratch.goal_rays;
-        if goal_rays.is_empty() {
-            return Ok(());
-        }
-        let threads = cfg.num_threads.min(goal_rays.len().div_ceil(1024)).max(1);
-        let chunk_size = goal_rays.len().div_ceil(threads);
+        self.scratch.pool.recycle_map(&mut self.scratch.hits);
+        self.scratch.pool.recycle_map(&mut self.scratch.misses);
+
         let grid_size = cfg.resolution_m as f32;
+        let half = grid_size * 0.5_f32;
+        let inv_grid = 1.0_f32 / grid_size;
+        let threads = cfg
+            .num_threads
+            .min(self.scratch.goal_rays.len().div_ceil(1024))
+            .max(1);
+        let chunk_size = self.scratch.goal_rays.len().div_ceil(threads);
 
-        // Parallel Pass 1: build hit grids per chunk, then merge.
-        let mut hits = fast_map_with_capacity::<u64, BitBlock>(128);
-        let partial_hits: Vec<FastHashMap<u64, BitBlock>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = goal_rays
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let mut local_hits = fast_map_with_capacity::<u64, BitBlock>(64);
-                        let mut local_pool = BlockPool::new();
-                        for &(goal, dir, distance) in chunk {
-                            if cfg.min_range_m > distance {
-                                continue;
+        // Pass 1: hit segments are only ~2-4 voxels long, so trace directly into recycled
+        // `scratch.hits` on moderate scans to avoid thread spawn + N-way BitBlock merge overhead.
+        if self.scratch.goal_rays.len() < 32_768 {
+            let mut near_hits = NearBlocks::new(origin_key);
+            for &(goal, dir, distance) in &self.scratch.goal_rays {
+                if cfg.min_range_m > distance {
+                    continue;
+                }
+                let hit_origin = [
+                    goal[0] - dir[0] * cfg.inflate_hits_dist_m,
+                    goal[1] - dir[1] * cfg.inflate_hits_dist_m,
+                    goal[2] - dir[2] * cfg.inflate_hits_dist_m,
+                ];
+                let hk = [
+                    to_key_axis_unchecked(hit_origin[0], cfg.resolution_m),
+                    to_key_axis_unchecked(hit_origin[1], cfg.resolution_m),
+                    to_key_axis_unchecked(hit_origin[2], cfg.resolution_m),
+                ];
+                let hborder = [
+                    to_coord_axis(hk[0], cfg.resolution_m) - hit_origin[0],
+                    to_coord_axis(hk[1], cfg.resolution_m) - hit_origin[1],
+                    to_coord_axis(hk[2], cfg.resolution_m) - hit_origin[2],
+                ];
+                cast_hit_ray(
+                    &mut near_hits,
+                    &mut self.scratch.hits,
+                    &mut self.scratch.pool,
+                    hit_origin,
+                    goal,
+                    hk,
+                    hborder,
+                    dir,
+                    grid_size,
+                    half,
+                    inv_grid,
+                );
+            }
+            near_hits.flush_into(&mut self.scratch.hits);
+        } else {
+            let goal_rays = &self.scratch.goal_rays;
+            let partial_hits: Vec<FastHashMap<u64, BitBlock>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = goal_rays
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut local_hits = fast_map_with_capacity::<u64, BitBlock>(64);
+                            let mut local_pool = BlockPool::new();
+                            let mut near_hits = NearBlocks::new(origin_key);
+                            for &(goal, dir, distance) in chunk {
+                                if cfg.min_range_m > distance {
+                                    continue;
+                                }
+                                let hit_origin = [
+                                    goal[0] - dir[0] * cfg.inflate_hits_dist_m,
+                                    goal[1] - dir[1] * cfg.inflate_hits_dist_m,
+                                    goal[2] - dir[2] * cfg.inflate_hits_dist_m,
+                                ];
+                                let hk = [
+                                    to_key_axis_unchecked(hit_origin[0], cfg.resolution_m),
+                                    to_key_axis_unchecked(hit_origin[1], cfg.resolution_m),
+                                    to_key_axis_unchecked(hit_origin[2], cfg.resolution_m),
+                                ];
+                                let hborder = [
+                                    to_coord_axis(hk[0], cfg.resolution_m) - hit_origin[0],
+                                    to_coord_axis(hk[1], cfg.resolution_m) - hit_origin[1],
+                                    to_coord_axis(hk[2], cfg.resolution_m) - hit_origin[2],
+                                ];
+                                cast_hit_ray(
+                                    &mut near_hits,
+                                    &mut local_hits,
+                                    &mut local_pool,
+                                    hit_origin,
+                                    goal,
+                                    hk,
+                                    hborder,
+                                    dir,
+                                    grid_size,
+                                    half,
+                                    inv_grid,
+                                );
                             }
-                            let hit_origin = [
-                                goal[0] - dir[0] * cfg.inflate_hits_dist_m,
-                                goal[1] - dir[1] * cfg.inflate_hits_dist_m,
-                                goal[2] - dir[2] * cfg.inflate_hits_dist_m,
-                            ];
-                            let hk = [
-                                to_key_axis_unchecked(hit_origin[0], cfg.resolution_m),
-                                to_key_axis_unchecked(hit_origin[1], cfg.resolution_m),
-                                to_key_axis_unchecked(hit_origin[2], cfg.resolution_m),
-                            ];
-                            let hborder = [
-                                to_coord_axis(hk[0], cfg.resolution_m) - hit_origin[0],
-                                to_coord_axis(hk[1], cfg.resolution_m) - hit_origin[1],
-                                to_coord_axis(hk[2], cfg.resolution_m) - hit_origin[2],
-                            ];
-                            cast_hit_ray(
-                                &mut local_hits,
-                                &mut local_pool,
-                                hit_origin,
-                                goal,
-                                hk,
-                                hborder,
-                                dir,
-                                grid_size,
-                            );
-                        }
-                        local_hits
+                            near_hits.flush_into(&mut local_hits);
+                            local_hits
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for part in partial_hits {
-            merge_block_maps(&mut hits, part);
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for part in partial_hits {
+                merge_block_maps(&mut self.scratch.hits, part);
+            }
         }
 
-        // Parallel Pass 2: cast miss rays against immutable `hits`.
-        let hits_ref = &hits;
-        let mut misses = fast_map_with_capacity::<u64, BitBlock>(128);
+        // Parallel Pass 2: cast miss rays against immutable `hits` with 2x2x2 near-block cache.
+        let hits_ref = &self.scratch.hits;
+        let near_hit_refs = &NearHitRefs::from_map(origin_key, hits_ref);
+        let goal_rays = &self.scratch.goal_rays;
         let partial_misses: Vec<FastHashMap<u64, BitBlock>> = std::thread::scope(|scope| {
             let handles: Vec<_> = goal_rays
                 .chunks(chunk_size)
@@ -1475,8 +1736,11 @@ impl DufoMap {
                     scope.spawn(move || {
                         let mut local_misses = fast_map_with_capacity::<u64, BitBlock>(64);
                         let mut local_pool = BlockPool::new();
+                        let mut near_misses = NearBlocks::new(origin_key);
                         for &(_, dir, distance) in chunk {
                             cast_miss_ray(
+                                &mut near_misses,
+                                near_hit_refs,
                                 &mut local_misses,
                                 &mut local_pool,
                                 hits_ref,
@@ -1485,11 +1749,14 @@ impl DufoMap {
                                 origin_key,
                                 origin_border,
                                 grid_size,
+                                half,
+                                inv_grid,
                                 cfg.max_distance,
                                 cfg.compensate_inflate_unknown,
                                 cfg.ray_passthrough_hits,
                             );
                         }
+                        near_misses.flush_into(&mut local_misses);
                         local_misses
                     })
                 })
@@ -1497,13 +1764,13 @@ impl DufoMap {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         for part in partial_misses {
-            merge_block_maps(&mut misses, part);
+            merge_block_maps(&mut self.scratch.misses, part);
         }
 
         accumulate_eroded_misses(
             cfg.inflate_unknown,
-            &misses,
-            &hits,
+            &self.scratch.misses,
+            &self.scratch.hits,
             &mut self.seen_free,
             &mut self.scratch.pool,
         );
