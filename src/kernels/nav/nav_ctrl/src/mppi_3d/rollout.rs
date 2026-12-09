@@ -25,6 +25,13 @@ impl Mppi3dController {
         // to absorb stale velocity-estimation drift (0 cm at fresh scan, up to 6 cm at >250 ms lag).
         let age_hard_pad = (pred_age.max(0.0) * 0.22).min(0.06);
         let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
+        // Online conformal uncertainty padding (arXiv:2601.02948): widens future soft repulsion
+        // and swept-tube margins without inflating the `t = 0` physical hard collision core.
+        let cp_pad = if grid.conformal_pad_m.is_finite() {
+            grid.conformal_pad_m.clamp(0.0, 0.30)
+        } else {
+            0.0
+        };
         let fx0 = start_pos[0] + cyl_off * start_cy;
         let fy0 = start_pos[1] + cyl_off * start_sy;
         let rx0 = start_pos[0] - cyl_off * start_cy;
@@ -37,9 +44,9 @@ impl Mppi3dController {
             let plen_sq = pdx * pdx + pdy * pdy;
             let base_t = pred_age;
             let hard_r = pred.radius + age_hard_pad;
-            let dyn_buf = hard_r + 0.42 + age_pad;
+            let dyn_buf = hard_r + 0.42 + age_pad + cp_pad;
             let stop_r = hard_r + 0.10;
-            let tube_r = hard_r + 0.10 + 0.5 * age_pad;
+            let tube_r = hard_r + 0.10 + 0.5 * age_pad + 0.85 * cp_pad;
             let (has_tube, rdx, rdy, inv_rlen_sq, rlen, inv_rlen) = if plen_sq > 0.04 {
                 let rdx = pdx * ray_scale;
                 let rdy = pdy * ray_scale;
@@ -68,7 +75,7 @@ impl Mppi3dController {
             slot.hard_r_sq = hard_r * hard_r;
             slot.dyn_buf = dyn_buf;
             slot.dyn_buf_sq = dyn_buf * dyn_buf;
-            slot.near_r = hard_r + 0.08 + 0.5 * age_pad;
+            slot.near_r = hard_r + 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
             slot.stop_r = stop_r;
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;

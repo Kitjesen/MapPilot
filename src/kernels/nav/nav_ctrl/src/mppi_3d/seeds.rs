@@ -366,6 +366,75 @@ impl Mppi3dController {
         idx
     }
 
+    /// Budget-neutral DIAL-MPC Stage-1 noise: uses 16 fine (`0..16`) + all 12 broad (`32..44`)
+    /// samples (`28` total), reserving the disjoint `16..32` fine bank for Stage-2 annealing so
+    /// total clutter sample count stays `28 + 16 = 44` (zero budget expansion).
+    pub(super) fn append_dial_stage1_noise(
+        &mut self,
+        start_idx: usize,
+        center: &[[f64; 3]; HORIZON_STEPS],
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let mut idx = start_idx;
+        let fine_keep = K_FINE_NOISE - K_ANNEAL_NOISE;
+        for k in (0..fine_keep).chain(K_FINE_NOISE..K_NOISE_TOTAL) {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
+            let noise = &self.noise_bank[k];
+            let dst = &mut self.candidates[idx];
+            for t in 0..HORIZON_STEPS {
+                dst[t] = [
+                    (center[t][0] + noise[t][0] * v_max).clamp(0.0, v_max),
+                    (center[t][1] + noise[t][1] * vy_max).clamp(-vy_max, vy_max),
+                    (center[t][2] + noise[t][2] * w_max).clamp(-w_max, w_max),
+                ];
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    /// DIAL-MPC / APC Stage-2 horizon-annealed perturbations (arXiv:2409.15610):
+    /// uses the disjoint fine bank `16..32` with tighter variance at near-horizon steps
+    /// (`0.65 * beta`) and broader tail flexibility (`1.20 * beta`) around Stage-1 elite mean.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_annealed_candidates(
+        &mut self,
+        start_idx: usize,
+        count: usize,
+        center: &[[f64; 3]; HORIZON_STEPS],
+        beta: f64,
+        v_lo: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let mut idx = start_idx;
+        let bank_start = K_FINE_NOISE - K_ANNEAL_NOISE;
+        let limit = count.min(K_ANNEAL_NOISE);
+        let inv_h = 1.0 / ((HORIZON_STEPS - 1).max(1) as f64);
+        for j in 0..limit {
+            if idx >= K_MAX_TOTAL {
+                break;
+            }
+            let noise = &self.noise_bank[bank_start + j];
+            let dst = &mut self.candidates[idx];
+            for t in 0..HORIZON_STEPS {
+                let h_scale = beta * (0.65 + 0.55 * (t as f64) * inv_h);
+                dst[t] = [
+                    (center[t][0] + noise[t][0] * h_scale * v_max).clamp(v_lo, v_max),
+                    (center[t][1] + noise[t][1] * h_scale * vy_max).clamp(-vy_max, vy_max),
+                    (center[t][2] + noise[t][2] * h_scale * w_max).clamp(-w_max, w_max),
+                ];
+            }
+            idx += 1;
+        }
+        idx
+    }
+
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_pursuit_seed(

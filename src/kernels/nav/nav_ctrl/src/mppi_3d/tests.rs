@@ -981,6 +981,7 @@ fn nan_config_sanitized() {
         height_tolerance_m: f64::NAN,
         esdf_margin_m: f64::NAN,
         temperature: f64::NAN,
+        dial_anneal_enabled: true,
         actuator: ActuatorModel {
             vx_deadband: f64::NAN,
             vy_deadband: f64::NAN,
@@ -4233,4 +4234,95 @@ fn margin_escape_blocks_ratchet() {
         "creeping deeper into wall from occ!=0 must be infeasible (cost={:.2})",
         eval.cost
     );
+}
+
+// Budget-neutral DIAL-MPC Stage-2 annealing threads a staggered obstacle corridor cleanly
+// without collisions, and conformal padding on ScanGridView widens soft dynamic margins
+// without invalidating physical t=0 feasibility.
+#[test]
+fn dial_anneal_and_conformal_margin() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 1.2, 6.5, 1.2);
+    push_wall(&mut pts, -0.5, -1.2, 6.5, -1.2);
+    push_wall(&mut pts, 2.0, -1.2, 2.0, 0.10);
+    push_wall(&mut pts, 2.25, -1.2, 2.25, 0.10);
+    push_wall(&mut pts, 4.0, -0.10, 4.0, 1.2);
+    push_wall(&mut pts, 4.25, -0.10, 4.25, 1.2);
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let goal = [5.6, 0.0, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [2.1, 0.60, 0.45],
+        [4.1, -0.60, 0.45],
+        goal,
+    ];
+    let cfg = Mppi3dConfig {
+        dial_anneal_enabled: true,
+        ..Mppi3dConfig::default()
+    };
+    let mut ctrl = Mppi3dController::new();
+    let mut reached = false;
+    for step in 0..500 {
+        let now_s = step as f64 * 0.02;
+        let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        assert_eq!(view.cylinder_occupancy(pos, yaw), 0, "collision at step {step}");
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let eff = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz]);
+                let a = cfg.actuator.lag_alpha(0.02);
+                for i in 0..3 {
+                    exec[i] += a * (eff[i] - exec[i]);
+                }
+                let (sy, cy) = yaw.sin_cos();
+                pos[0] += (exec[0] * cy - exec[1] * sy) * 0.02;
+                pos[1] += (exec[0] * sy + exec[1] * cy) * 0.02;
+                yaw += exec[2] * 0.02;
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("DIAL-MPC blocked unexpectedly: {r}"),
+        }
+    }
+    assert!(reached, "DIAL-MPC must reach goal through staggered corridor");
+
+    // Verify conformal_pad_m expands soft/tube margins in prepare_pred_cache while keeping hard_r intact.
+    let pred = LtScanPrediction {
+        start_x: 2.6,
+        start_y: 0.10,
+        end_x: 1.6,
+        end_y: 0.10,
+        radius: 0.50,
+        min_z: -0.2,
+        max_z: 1.2,
+    };
+    let (grid, inf, meas, _esdf) = build_scene(&[], [0.0, 0.0, 0.45], 0.0, vec![pred], 1.0);
+    let view_base = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let view_cp = view_base.with_conformal_pad(0.20);
+    let mut c_base = Mppi3dController::new();
+    let mut c_cp = Mppi3dController::new();
+    c_base.prepare_pred_cache(&view_base, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12);
+    c_cp.prepare_pred_cache(&view_cp, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12);
+    assert!((c_cp.pred_cache[0].hard_r - c_base.pred_cache[0].hard_r).abs() < 1e-9);
+    assert!(c_cp.pred_cache[0].dyn_buf >= c_base.pred_cache[0].dyn_buf + 0.19);
+    assert!(c_cp.pred_cache[0].tube_r >= c_base.pred_cache[0].tube_r + 0.16);
 }

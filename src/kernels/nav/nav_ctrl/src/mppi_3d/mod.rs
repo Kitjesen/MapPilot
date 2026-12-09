@@ -43,9 +43,10 @@ const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
+const K_ANNEAL_NOISE: usize = 12;
 const K_MAX_SEEDS: usize = 64;
 const K_MAX_REV_SEEDS: usize = 26;
-const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS;
+const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ANNEAL_NOISE;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
 const REF_WINDOW_M: f64 = 3.6;
@@ -71,6 +72,8 @@ pub struct Mppi3dConfig {
     pub esdf_margin_m: f64,
     /// Softmax inverse-temperature parameter (Nav2 MPPI temperature).
     pub temperature: f64,
+    /// Enable DIAL-MPC / APC 2-stage coarse-to-fine annealed sampling in tight/cluttered scenes.
+    pub dial_anneal_enabled: bool,
     /// Quadruped RL locomotion deadband, lateral gain, and first-order lag model.
     pub actuator: ActuatorModel,
 }
@@ -90,6 +93,7 @@ impl Default for Mppi3dConfig {
             height_tolerance_m: 0.75,
             esdf_margin_m: 0.36,
             temperature: 0.45,
+            dial_anneal_enabled: true,
             actuator: ActuatorModel::quadruped_default(),
         }
     }
@@ -916,14 +920,18 @@ impl Mppi3dController {
                 }
                 _ => self.u_seq,
             };
-            let after_noise = self.append_noise_candidates(
-                after_extra,
-                K_NOISE_TOTAL,
-                &noise_center,
-                v_max,
-                vy_max,
-                w_max,
-            );
+            let after_noise = if cfg.dial_anneal_enabled && !has_preds && !in_stair_regime {
+                self.append_dial_stage1_noise(after_extra, &noise_center, v_max, vy_max, w_max)
+            } else {
+                self.append_noise_candidates(
+                    after_extra,
+                    K_NOISE_TOTAL,
+                    &noise_center,
+                    v_max,
+                    vy_max,
+                    w_max,
+                )
+            };
             self.eval_range(
                 after_extra..after_noise,
                 &ctx,
@@ -1421,11 +1429,14 @@ impl Mppi3dController {
             }
         }
 
-        let Some(best_idx) = best_k else {
-            self.u_seq = [[0.0; 3]; HORIZON_STEPS];
-            self.reset_shaper();
-            self.consecutive_blocked += 1;
-            return Mppi3dStepOutcome::Blocked("mppi_no_feasible_rollout");
+        let mut best_idx = match best_k {
+            Some(idx) => idx,
+            None => {
+                self.u_seq = [[0.0; 3]; HORIZON_STEPS];
+                self.reset_shaper();
+                self.consecutive_blocked += 1;
+                return Mppi3dStepOutcome::Blocked("mppi_no_feasible_rollout");
+            }
         };
         // Safety guard: never let a relaxed forward escape charge into a narrow bottleneck.
         if relaxed_dyn
@@ -1447,15 +1458,118 @@ impl Mppi3dController {
             0.0
         };
 
+        // 5b. DIAL-MPC / APC Stage-2 coarse-to-fine annealed refinement (arXiv:2409.15610):
+        //     In tight static clutter or obstructed passages with real forward motion, compute
+        //     the Stage-1 unimodal elite mean and run 16 horizon-annealed perturbations
+        //     (beta = 0.45) at tighter temperature around it. Skip when Stage-1 is stationary
+        //     (e.g. enclosed box) so annealing never invents micro-wiggles instead of reporting Blocked.
+        let mut eff_temp = if has_preds { (temp * 0.55).max(0.12) } else { temp };
+        let side_guard_thr = if has_preds { 0.04 } else { 0.14 };
+        let stage1_moving = (best_eval.end_s - start_s) > 0.06
+            || (d_goal_xy - best_eval.end_goal_dist) > 0.06
+            || best_eval.escaped_margin;
+        let need_dial_anneal = cfg.dial_anneal_enabled
+            && !has_preds
+            && need_phase2
+            && stage1_moving
+            && !in_stair_regime
+            && !reverse_yielding
+            && !static_backing_out
+            && !self.aligning_heading
+            && total_k + K_ANNEAL_NOISE <= K_MAX_TOTAL
+            && (ref_blocked_ahead
+                || feasible_count <= 14
+                || best_eval.min_clearance_m < eff_esdf_margin * 0.70
+                || (best_eval.end_s - start_s)
+                    < 0.78 * horizon_reach.min(self.ref_total_s - start_s));
+        if need_dial_anneal {
+            let mut s1_mean = [[0.0; 3]; HORIZON_STEPS];
+            let mut s1_wsum = 0.0;
+            let s1_side = self.lateral_bias[best_idx];
+            let s1_wz0 = self.candidates[best_idx][0][2];
+            let s1_inv_t = 1.0 / eff_temp;
+            for k in 0..total_k {
+                if !self.feasible[k] {
+                    continue;
+                }
+                if s1_side.abs() > side_guard_thr {
+                    let side_k = self.lateral_bias[k];
+                    if (side_k.abs() > side_guard_thr && s1_side.signum() != side_k.signum())
+                        || (has_preds && side_k * s1_side <= 0.0)
+                    {
+                        continue;
+                    }
+                }
+                if has_preds && s1_wz0.abs() > 0.25 && self.candidates[k][0][2] * s1_wz0 < -0.05 {
+                    continue;
+                }
+                let diff = ((self.costs[k] - min_cost) * s1_inv_t).min(40.0);
+                let w = (-diff).exp();
+                if w > 1e-6 {
+                    s1_wsum += w;
+                    let cand = &self.candidates[k];
+                    for t in 0..HORIZON_STEPS {
+                        s1_mean[t][0] += w * cand[t][0];
+                        s1_mean[t][1] += w * cand[t][1];
+                        s1_mean[t][2] += w * cand[t][2];
+                    }
+                }
+            }
+            let anneal_center = if s1_wsum > 1e-9 && feasible_count > 1 {
+                let inv_w = 1.0 / s1_wsum;
+                for u in &mut s1_mean {
+                    u[0] *= inv_w;
+                    u[1] *= inv_w;
+                    u[2] *= inv_w;
+                }
+                let m_eval = self.eval_exact(&s1_mean, &ctx, has_preds, relaxed_dyn);
+                if m_eval.feasible && m_eval.cost <= best_eval.cost + 1.5 {
+                    s1_mean
+                } else {
+                    self.candidates[best_idx]
+                }
+            } else {
+                self.candidates[best_idx]
+            };
+
+            let anneal_start = total_k;
+            let anneal_end = self.append_annealed_candidates(
+                anneal_start,
+                K_ANNEAL_NOISE,
+                &anneal_center,
+                0.45,
+                v_lo,
+                v_max,
+                vy_max,
+                w_max,
+            );
+            let anneal_temp = (eff_temp * 0.65).max(0.10);
+            let anneal_prune = (10.0 * anneal_temp + 1.0).min(prune_margin);
+            self.eval_range(
+                anneal_start..anneal_end,
+                &ctx,
+                flat_fast,
+                has_preds,
+                relaxed_dyn,
+                anneal_prune,
+                &mut min_cost,
+                &mut best_k,
+                &mut feasible_count,
+                &mut best_eval,
+            );
+            if let Some(new_bk) = best_k {
+                best_idx = new_bk;
+            }
+            total_k = anneal_end;
+            eff_temp = anneal_temp;
+        }
+
         // 6. Softmax-weighted control fusion + Savitzky-Golay filter with 3D collision re-check.
         let mut u_blend = [[0.0; 3]; HORIZON_STEPS];
         let mut w_sum = 0.0;
         let best_side = self.lateral_bias[best_idx];
         let best_wz0 = self.candidates[best_idx][0][2];
-        // Sharpen softmax temperature under active dynamic obstacles so evasive turns stay decisive.
-        let eff_temp = if has_preds { (temp * 0.55).max(0.12) } else { temp };
         let inv_temp = 1.0 / eff_temp;
-        let side_guard_thr = if has_preds { 0.04 } else { 0.14 };
         for k in 0..total_k {
             if !self.feasible[k] {
                 continue;

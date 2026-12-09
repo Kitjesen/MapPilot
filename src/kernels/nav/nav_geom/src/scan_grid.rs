@@ -243,9 +243,20 @@ impl<'a> FlatOccPlane<'a> {
 pub struct ScanGridView<'a> {
     pub grid: &'a ScanGrid,
     pub bits: ScanBitmaps<'a>,
+    /// Optional online conformal prediction uncertainty radius [m] (arXiv:2601.02948)
+    /// added to MPPI's soft/future dynamic safety envelopes without bloating `t = 0` hard cores.
+    pub conformal_pad_m: f64,
 }
 
 impl<'a> ScanGridView<'a> {
+    /// Attach an online conformal dynamic uncertainty padding [m] to this view.
+    #[inline]
+    pub fn with_conformal_pad(mut self, pad_m: f64) -> Self {
+        if pad_m.is_finite() && pad_m > 0.0 {
+            self.conformal_pad_m = pad_m.min(0.35);
+        }
+        self
+    }
     #[inline]
     pub fn cylinder_occupancy(&self, center: [f64; 3], yaw: f64) -> i32 {
         self.grid.cylinder_occupancy(self.bits, center, yaw)
@@ -1338,7 +1349,11 @@ pub struct ScanGrid {
 impl ScanGrid {
     #[inline]
     pub fn view<'a>(&'a self, bits: ScanBitmaps<'a>) -> ScanGridView<'a> {
-        ScanGridView { grid: self, bits }
+        ScanGridView {
+            grid: self,
+            bits,
+            conformal_pad_m: 0.0,
+        }
     }
 
     /// Construct a `ScanGrid` from safe owned/borrowed parameters (zero `unsafe`).

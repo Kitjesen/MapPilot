@@ -1,0 +1,1381 @@
+//! Matched BEFORE vs AFTER closed-loop local avoidance stress benchmark (S1–S4).
+//!
+//! Exercises the real 3D navigation stack (`ObstacleScene3D` / `LocalObstacleMap` +
+//! `MotionLayer` + `LocalEsdf3d` + `Mppi3dController` with `ActuatorModel::quadruped_default`)
+//! across 4 hard scenarios plus 3 non-regression control cases:
+//! - S1: Tight staggered slalom / offset narrow doorways (DIAL-MPC / APC 2-stage annealing)
+//! - S2a/S2b: Erratic juking pedestrians + steady-walker anti-freeze control (Conformal Prediction)
+//! - S3a/S3b/S3c: Blind 90-deg L-corner with occluded pop-out obstacles + open control (SUPER backup)
+//! - S4a/S4b: Invisible glass partition with doorway + open control (VP-Nav proprioceptive barrier)
+
+use std::f64::consts::PI;
+use std::time::Instant;
+
+use lingtu_nav_core::control::LtNavTwist;
+use lingtu_nav_core::esdf_3d::LocalEsdf3d;
+use lingtu_nav_core::local_map::{LocalMapConfig, LocalObstacleMap};
+use lingtu_nav_core::motion_layer::{
+    LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
+};
+use lingtu_nav_core::mppi_3d::{Mppi3dConfig, Mppi3dController, Mppi3dStepOutcome};
+use lingtu_nav_core::nav_gates::ActuatorModel;
+use lingtu_nav_core::scan_grid::{LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid};
+use lingtu_nav_rt::geofence::GeofenceStore;
+use lingtu_nav_rt::navd::{NavdConfig, ObstacleScene3D};
+use lingtu_zenoh_bus::generated::messages as msg;
+
+const DT: f64 = 0.02; // 50 Hz control loop
+const CYL_RAD: f64 = 0.28;
+const CYL_OFF: f64 = 0.15;
+
+#[derive(Clone, Copy)]
+struct Box2d {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl Box2d {
+    fn dist_to_point(&self, x: f64, y: f64) -> f64 {
+        let dx = if x < self.x0 {
+            self.x0 - x
+        } else if x > self.x1 {
+            x - self.x1
+        } else {
+            0.0
+        };
+        let dy = if y < self.y0 {
+            self.y0 - y
+        } else if y > self.y1 {
+            y - self.y1
+        } else {
+            0.0
+        };
+        dx.hypot(dy)
+    }
+
+    /// Ray-box slab intersection distance in [0, max_r] along 2D ray `(ox,oy) + t*(dx,dy)`.
+    fn intersect_ray_2d(&self, ox: f64, oy: f64, dx: f64, dy: f64, max_r: f64) -> Option<f64> {
+        let mut tmin = 0.0_f64;
+        let mut tmax = max_r;
+        if dx.abs() < 1e-12 {
+            if ox < self.x0 || ox > self.x1 {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dx;
+            let mut t1 = (self.x0 - ox) * inv;
+            let mut t2 = (self.x1 - ox) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+        if dy.abs() < 1e-12 {
+            if oy < self.y0 || oy > self.y1 {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dy;
+            let mut t1 = (self.y0 - oy) * inv;
+            let mut t2 = (self.y1 - oy) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+        if tmin > 0.05 && tmin <= max_r {
+            Some(tmin)
+        } else {
+            None
+        }
+    }
+}
+
+/// Twin-cylinder minimum clearance to static boxes (negative = penetration/collision).
+fn twin_cyl_clearance(pos: [f64; 3], yaw: f64, boxes: &[Box2d]) -> f64 {
+    let (sy, cy) = yaw.sin_cos();
+    let fx = pos[0] + CYL_OFF * cy;
+    let fy = pos[1] + CYL_OFF * sy;
+    let rx = pos[0] - CYL_OFF * cy;
+    let ry = pos[1] - CYL_OFF * sy;
+    let mut best = f64::INFINITY;
+    for b in boxes {
+        let d = b.dist_to_point(fx, fy).min(b.dist_to_point(rx, ry)) - CYL_RAD;
+        best = best.min(d);
+    }
+    best
+}
+
+fn twin_cyl_actor_clearance(pos: [f64; 3], yaw: f64, ax: f64, ay: f64, ar: f64) -> f64 {
+    let (sy, cy) = yaw.sin_cos();
+    let fx = pos[0] + CYL_OFF * cy;
+    let fy = pos[1] + CYL_OFF * sy;
+    let rx = pos[0] - CYL_OFF * cy;
+    let ry = pos[1] - CYL_OFF * sy;
+    let d = (fx - ax).hypot(fy - ay).min((rx - ax).hypot(ry - ay));
+    d - CYL_RAD - ar
+}
+
+/// Simulate quadruped actuator first-order lag + deadband for one 50 Hz physics step.
+fn step_quadruped(
+    pos: &mut [f64; 3],
+    yaw: &mut f64,
+    exec: &mut [f64; 3],
+    cmd: LtNavTwist,
+    act: &ActuatorModel,
+    dt: f64,
+) {
+    let alpha = act.lag_alpha(dt);
+    let eff = act.effective_twist([cmd.vx, cmd.vy, cmd.wz]);
+    exec[0] += alpha * (eff[0] - exec[0]);
+    exec[1] += alpha * (eff[1] - exec[1]);
+    exec[2] += alpha * (eff[2] - exec[2]);
+    let mid_yaw = *yaw + 0.5 * exec[2] * dt;
+    let (ms, mc) = mid_yaw.sin_cos();
+    pos[0] += (exec[0] * mc - exec[1] * ms) * dt;
+    pos[1] += (exec[0] * ms + exec[1] * mc) * dt;
+    *yaw += exec[2] * dt;
+}
+
+/// Raycast 2.5D LiDAR scan against `boxes` + circular `actors` from `origin` up to `max_r`.
+fn raycast_lidar_xyzh(
+    origin: [f64; 3],
+    boxes: &[Box2d],
+    actors: &[(f64, f64, f64)], // (x, y, radius)
+    n_beams: usize,
+    max_r: f64,
+    z_layers: &[f32],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n_beams * z_layers.len() * 4);
+    let ox = origin[0];
+    let oy = origin[1];
+    for bi in 0..n_beams {
+        let ang = (bi as f64) * (2.0 * PI / n_beams as f64);
+        let dx = ang.cos();
+        let dy = ang.sin();
+        let mut best_t = max_r;
+        let mut hit = false;
+        for b in boxes {
+            if let Some(t) = b.intersect_ray_2d(ox, oy, dx, dy, best_t) {
+                best_t = t;
+                hit = true;
+            }
+        }
+        for &(ax, ay, ar) in actors {
+            let rx = ox - ax;
+            let ry = oy - ay;
+            let b_dot = rx * dx + ry * dy;
+            let c = rx * rx + ry * ry - ar * ar;
+            let disc = b_dot * b_dot - c;
+            if disc >= 0.0 {
+                let t = -b_dot - disc.sqrt();
+                if t > 0.15 && t < best_t {
+                    best_t = t;
+                    hit = true;
+                }
+            }
+        }
+        if hit {
+            let hx = (ox + best_t * dx) as f32;
+            let hy = (oy + best_t * dy) as f32;
+            for &z in z_layers {
+                out.extend_from_slice(&[hx, hy, z, z]);
+            }
+        }
+    }
+    out
+}
+
+fn make_cloud_from_xyzh(xyzh: &[f32], stamp_s: f64) -> msg::PointCloud2 {
+    let n = xyzh.len() / 4;
+    let mut data = Vec::with_capacity(n * 12);
+    for c in xyzh.chunks_exact(4) {
+        data.extend_from_slice(&c[0].to_le_bytes());
+        data.extend_from_slice(&c[1].to_le_bytes());
+        data.extend_from_slice(&c[2].to_le_bytes());
+    }
+    let sec = stamp_s.floor() as i32;
+    let nanosec = ((stamp_s - sec as f64) * 1e9).round() as u32;
+    msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec, nanosec },
+            frame_id: "map".to_owned(),
+        },
+        height: 1,
+        width: n as u32,
+        fields: vec![
+            msg::PointField {
+                name: "x".to_owned(),
+                offset: 0,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "y".to_owned(),
+                offset: 4,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "z".to_owned(),
+                offset: 8,
+                datatype: 7,
+                count: 1,
+            },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: (n * 12) as u32,
+        data,
+        is_dense: true,
+    }
+}
+
+fn make_scan_grid_cfg(
+    meta: &lingtu_nav_core::local_map::LocalMapMeta,
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    pred_age: f64,
+    pred_horizon: f64,
+) -> LtScanGridConfig {
+    LtScanGridConfig {
+        valid: 1,
+        check_obstacle: 1,
+        collision_valid: 1,
+        allow_boundary_departure: 1,
+        configured_resolution: meta.resolution_m,
+        cylinder_offset: CYL_OFF,
+        cylinder_radius: CYL_RAD,
+        clearance_below: 0.20,
+        clearance_above: 0.65,
+        heading_align_threshold_rad: 0.9,
+        max_departure_yaw_rate_rad_s: 1.2,
+        heading_sweep_padding: 0.0,
+        robot_yaw,
+        robot_pos,
+        prediction_age_s: pred_age,
+        prediction_horizon_s: pred_horizon,
+        size_x: meta.size_x as i32,
+        size_y: meta.size_y as i32,
+        size_z: meta.size_z as i32,
+        resolution: meta.resolution_m,
+        aabb_min: meta.min_xyz,
+        aabb_max: meta.max_xyz,
+        grid_from_planning_translation: [0.0; 3],
+        grid_from_planning_yaw: 0.0,
+        grid_from_planning_cos: 1.0,
+        grid_from_planning_sin: 0.0,
+        inflated_bits: std::ptr::null(),
+        inflated_bytes: 0,
+        measured_bits: std::ptr::null(),
+        measured_bytes: 0,
+        body_headings: std::ptr::null(),
+        body_headings_count: 0,
+        no_go_boxes: std::ptr::null(),
+        no_go_count: 0,
+        predictions: std::ptr::null(),
+        prediction_count: 0,
+    }
+}
+
+fn p99_us(samples: &mut [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((samples.len() as f64) * 0.99).ceil() as usize;
+    samples[idx.saturating_sub(1).min(samples.len() - 1)]
+}
+
+/// S1: Tight staggered slalom / narrow offset doorways (tests DIAL-MPC / APC 2-stage annealing).
+fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
+    let boxes = vec![
+        // Corridor outer walls y = +-1.05, x in [-0.5, 13.0]
+        Box2d { x0: -0.5, y0: 1.05, x1: 13.0, y1: 1.20 },
+        Box2d { x0: -0.5, y0: -1.20, x1: 13.0, y1: -1.05 },
+        // 4 alternating staggered baffles leaving ~0.92 m clear gap (only ~18 cm/side around 0.28 m body)
+        Box2d { x0: 2.20, y0: -1.05, x1: 2.40, y1: 0.13 }, // gap y in [0.13, 1.05]
+        Box2d { x0: 4.50, y0: -0.13, x1: 4.70, y1: 1.05 }, // gap y in [-1.05, -0.13]
+        Box2d { x0: 6.80, y0: -1.05, x1: 7.00, y1: 0.13 }, // gap y in [0.13, 1.05]
+        Box2d { x0: 9.10, y0: -0.13, x1: 9.30, y1: 1.05 }, // gap y in [-1.05, -0.13]
+        // Extra offset chicane pillar
+        Box2d { x0: 10.65, y0: -0.35, x1: 10.90, y1: 0.35 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 180,
+        size_y: 120,
+        size_z: 32,
+        max_ray_range_m: 6.0,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: dial_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [12.0, 0.0, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [2.3, 0.56, 0.45],
+        [4.6, -0.56, 0.45],
+        [6.9, 0.56, 0.45],
+        [9.2, -0.56, 0.45],
+        [10.8, 0.55, 0.45],
+        goal,
+    ];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut min_clear = f64::INFINITY;
+    let mut collisions = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut prev_wz = 0.0_f64;
+    let mut jerk_sq_sum = 0.0_f64;
+    let mut speed_sum = 0.0_f64;
+    let mut step_us = Vec::with_capacity(1800);
+
+    for tick in 0..1800 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 6.0, &z_layers);
+            let meta = lm.update(pos, &pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let t0 = Instant::now();
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        step_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                LtNavTwist::default()
+            }
+        };
+        let dw = (cmd.wz - prev_wz) / DT;
+        jerk_sq_sum += dw * dw;
+        prev_wz = cmd.wz;
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        speed_sum += exec[0].hypot(exec[1]);
+
+        let clr = twin_cyl_clearance(pos, yaw, &boxes);
+        min_clear = min_clear.min(clr);
+        if clr < 0.0 {
+            collisions += 1;
+        }
+        time_s = now_s;
+    }
+
+    let n = step_us.len().max(1) as f64;
+    let mean_us = step_us.iter().sum::<f64>() / n;
+    let p99 = p99_us(&mut step_us);
+    let rms_jerk = (jerk_sq_sum / n).sqrt();
+    let mean_spd = speed_sum / n;
+    println!(
+        "[{tag} S1a tight_slalom] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s collisions={collisions} min_clr={min_clear:.3}m mean_v={mean_spd:.3}m/s rms_wz_rate={rms_jerk:.2} blocked={blocked_ticks} step_mean={mean_us:.1}us p99={p99:.1}us",
+        pos[0], pos[1]
+    );
+}
+
+/// S1b: Passable cluttered pillar corridor (8 staggered obstacles requiring continuous smooth S-curves).
+fn run_s1b_cluttered_slalom(dial_enabled: bool, tag: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: 1.25, x1: 13.5, y1: 1.40 },
+        Box2d { x0: -0.5, y0: -1.40, x1: 13.5, y1: -1.25 },
+        Box2d { x0: 13.3, y0: -1.40, x1: 13.5, y1: 1.40 },
+        // Staggered pillars & offset baffles leaving ~1.08 m clear gaps (passable at 0.85 m/s)
+        Box2d { x0: 2.10, y0: -1.25, x1: 2.35, y1: 0.12 },
+        Box2d { x0: 4.30, y0: -0.12, x1: 4.55, y1: 1.25 },
+        Box2d { x0: 6.50, y0: -0.35, x1: 6.80, y1: 0.35 },
+        Box2d { x0: 8.60, y0: -1.25, x1: 8.85, y1: 0.10 },
+        Box2d { x0: 10.60, y0: -0.10, x1: 10.85, y1: 1.25 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 180,
+        size_y: 120,
+        size_z: 32,
+        max_ray_range_m: 6.0,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: dial_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [12.3, 0.0, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [2.2, 0.65, 0.45],
+        [4.4, -0.65, 0.45],
+        [6.65, 0.72, 0.45],
+        [8.7, 0.65, 0.45],
+        [10.7, -0.65, 0.45],
+        goal,
+    ];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut min_clear = f64::INFINITY;
+    let mut collisions = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut prev_wz = 0.0_f64;
+    let mut jerk_sq_sum = 0.0_f64;
+    let mut speed_sum = 0.0_f64;
+    let mut step_us = Vec::with_capacity(1800);
+
+    for tick in 0..1800 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 6.0, &z_layers);
+            let meta = lm.update(pos, &pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let t0 = Instant::now();
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        step_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                LtNavTwist::default()
+            }
+        };
+        let dw = (cmd.wz - prev_wz) / DT;
+        jerk_sq_sum += dw * dw;
+        prev_wz = cmd.wz;
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        speed_sum += exec[0].hypot(exec[1]);
+
+        let clr = twin_cyl_clearance(pos, yaw, &boxes);
+        min_clear = min_clear.min(clr);
+        if clr < 0.0 {
+            collisions += 1;
+        }
+        time_s = now_s;
+    }
+
+    let n = step_us.len().max(1) as f64;
+    let mean_us = step_us.iter().sum::<f64>() / n;
+    let p99 = p99_us(&mut step_us);
+    let rms_jerk = (jerk_sq_sum / n).sqrt();
+    let mean_spd = speed_sum / n;
+    println!(
+        "[{tag} S1b cluttered_slalom] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s collisions={collisions} min_clr={min_clear:.3}m mean_v={mean_spd:.3}m/s rms_wz_rate={rms_jerk:.2} blocked={blocked_ticks} step_mean={mean_us:.1}us p99={p99:.1}us",
+        pos[0], pos[1]
+    );
+}
+
+/// S2: Erratic juking pedestrians (S2a) + steady-walker anti-freeze control (S2b) via real MotionLayer.
+fn run_s2_dynamic_pedestrians(erratic: bool, conformal_enabled: bool, label: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: 1.55, x1: 14.0, y1: 1.75 },
+        Box2d { x0: -0.5, y0: -1.75, x1: 14.0, y1: -1.55 },
+        Box2d { x0: 13.8, y0: -1.75, x1: 14.0, y1: 1.75 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.08,
+        size_x: 150,
+        size_y: 80,
+        size_z: 24,
+        max_ray_range_m: 6.0,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut mcfg = LtMotionLayerConfig::default();
+    mcfg.voxel_size_m = 0.08;
+    mcfg.ray_clear_max_range_m = 6.0;
+    mcfg.max_clearing_rays = 1024;
+    let mut motion = MotionLayer::new(mcfg);
+    if !conformal_enabled {
+        motion.set_conformal_max_pad_m(0.0);
+    }
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: false,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [11.5, 0.0, 0.45];
+    let ref_path = [[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
+    let actor_r = 0.22_f64;
+
+    // Prime free-space void along corridor for 4 scans (simulating stationary pre-start observation)
+    for pi in 0..4 {
+        let t = -0.8 + pi as f64 * 0.2;
+        let pts = raycast_lidar_xyzh(pos, &boxes, &[], 220, 6.0, &z_layers);
+        motion.update_from_scan(
+            LtSensorOrigin { x: pos[0], y: pos[1], z: pos[2], valid: 1 },
+            &pts,
+            t,
+            None,
+        );
+        lm.update(pos, &pts);
+    }
+
+    // Pedestrian trajectories: 2 oncoming actors. When `erratic=true`, they juke sharply laterally
+    // and weave aggressively as they close in.
+    let actor_state = |t: f64| -> Vec<(f64, f64, f64)> {
+        if erratic {
+            // Actor 1: starts at (5.6, +0.25), walks -X at 0.95 m/s and weaves/jukes sharply across y=0
+            let a1x = 5.6 - 0.95 * t;
+            let a1y = 0.25 - 0.72 * ((t - 1.2) * 1.9).sin() * if t > 1.2 { 1.0 } else { 0.0 };
+            // Actor 2: starts at (9.8, -0.35), accelerates & cuts sharply across lane
+            let a2x = 9.8 - 0.85 * t - 0.06 * (t - 2.0).max(0.0).powi(2).min(2.5);
+            let a2y = -0.35 + 0.78 * ((t - 3.0) * 1.7).sin() * if t > 3.0 { 1.0 } else { 0.0 };
+            vec![(a1x, a1y, actor_r), (a2x, a2y, actor_r)]
+        } else {
+            // Steady constant-velocity pedestrians on offset lanes
+            let a1x = 5.8 - 0.90 * t;
+            let a1y = 0.15;
+            let a2x = 10.2 - 0.85 * t;
+            let a2y = -0.15;
+            vec![(a1x, a1y, actor_r), (a2x, a2y, actor_r)]
+        }
+    };
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut preds: Vec<LtScanPrediction> = Vec::new();
+    let mut last_pred_t = 0.0_f64;
+    let mut min_actor_clr = f64::INFINITY;
+    let mut actor_collisions = 0usize;
+    let mut near_misses = 0usize;
+    let mut wall_collisions = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut motion_us_sum = 0.0_f64;
+    let mut motion_frames = 0usize;
+    let mut cp_q_max = 0.0_f64;
+
+    for tick in 0..1400 {
+        let now_s = tick as f64 * DT;
+        let actors = actor_state(now_s);
+        if tick % 5 == 0 {
+            let t0 = Instant::now();
+            let pts = raycast_lidar_xyzh(pos, &boxes, &actors, 240, 6.0, &z_layers);
+            motion.update_from_scan(
+                LtSensorOrigin { x: pos[0], y: pos[1], z: pos[2], valid: 1 },
+                &pts,
+                now_s,
+                None,
+            );
+            let _ = motion.prepare_predicted_volumes(now_s);
+            cp_q_max = cp_q_max.max(motion.conformal_quantile_m());
+            motion_us_sum += t0.elapsed().as_secs_f64() * 1e6;
+            motion_frames += 1;
+
+            preds.clear();
+            for v in motion.predicted_volumes() {
+                preds.push(LtScanPrediction {
+                    start_x: v.start[0],
+                    start_y: v.start[1],
+                    end_x: v.end[0],
+                    end_y: v.end[1],
+                    radius: v.radius + CYL_RAD,
+                    min_z: v.min_z - 0.65,
+                    max_z: v.max_z + 0.20,
+                });
+            }
+            last_pred_t = now_s;
+
+            // Update static map with static walls only (simulating clean dynamic separation)
+            let static_pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 6.0, &z_layers);
+            let meta = lm.update(pos, &static_pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let pred_age = (now_s - last_pred_t).max(0.0);
+        let pred_h = if preds.is_empty() { 0.0 } else { DYNAMIC_PREDICTION_HORIZON_S };
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, pred_age, pred_h);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds.clone(), None, None);
+        let view = grid
+            .view(ScanBitmaps {
+                inflated: &inf,
+                measured: &meas,
+            })
+            .with_conformal_pad(if conformal_enabled {
+                motion.conformal_quantile_m()
+            } else {
+                0.0
+            });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => LtNavTwist::default(),
+        };
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+
+        for &(ax, ay, ar) in &actors {
+            let ac = twin_cyl_actor_clearance(pos, yaw, ax, ay, ar);
+            min_actor_clr = min_actor_clr.min(ac);
+            if ac < 0.0 {
+                actor_collisions += 1;
+            } else if ac < 0.15 {
+                near_misses += 1;
+            }
+        }
+        if twin_cyl_clearance(pos, yaw, &boxes) < 0.0 {
+            wall_collisions += 1;
+        }
+        time_s = now_s;
+    }
+
+    let mean_motion_us = motion_us_sum / motion_frames.max(1) as f64;
+    println!(
+        "[{label}] reached={reached} time={time_s:.2}s actor_col={actor_collisions} near_miss={near_misses} wall_col={wall_collisions} min_actor_clr={min_actor_clr:.3}m cp_q_max={cp_q_max:.3}m motion_mean={mean_motion_us:.1}us"
+    );
+}
+
+/// S2c: Sudden close-range adversarial juke (pedestrian walks parallel then abruptly cuts across
+/// the robot's path twice with sharp acceleration — where constant-velocity prediction lags).
+fn run_s2c_sudden_juke(conformal_enabled: bool, label: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: 1.55, x1: 14.0, y1: 1.75 },
+        Box2d { x0: -0.5, y0: -1.75, x1: 14.0, y1: -1.55 },
+        Box2d { x0: 13.8, y0: -1.75, x1: 14.0, y1: 1.75 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.08,
+        size_x: 150,
+        size_y: 80,
+        size_z: 24,
+        max_ray_range_m: 6.0,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut mcfg = LtMotionLayerConfig::default();
+    mcfg.voxel_size_m = 0.08;
+    mcfg.ray_clear_max_range_m = 6.0;
+    mcfg.max_clearing_rays = 1024;
+    let mut motion = MotionLayer::new(mcfg);
+    if !conformal_enabled {
+        motion.set_conformal_max_pad_m(0.0);
+    }
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: false,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [11.0, 0.0, 0.45];
+    let ref_path = [[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
+    let actor_r = 0.22_f64;
+
+    for pi in 0..4 {
+        let t = -0.8 + pi as f64 * 0.2;
+        let pts = raycast_lidar_xyzh(pos, &boxes, &[], 220, 6.0, &z_layers);
+        motion.update_from_scan(
+            LtSensorOrigin { x: pos[0], y: pos[1], z: pos[2], valid: 1 },
+            &pts,
+            t,
+            None,
+        );
+        lm.update(pos, &pts);
+    }
+
+    // Two erratic actors that start on parallel lanes, then suddenly swerve directly across the
+    // robot's current lateral position right as range closes below ~2.4 m!
+    let mut a1 = (4.8_f64, 0.60_f64, -0.90_f64, 0.0_f64);
+    let mut a2 = (8.8_f64, -0.60_f64, -0.95_f64, 0.0_f64);
+    let mut a1_juked = false;
+    let mut a2_juked = false;
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut preds: Vec<LtScanPrediction> = Vec::new();
+    let mut last_pred_t = 0.0_f64;
+    let mut min_actor_clr = f64::INFINITY;
+    let mut actor_collisions = 0usize;
+    let mut near_misses = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut cp_q_max = 0.0_f64;
+
+    for tick in 0..1400 {
+        let now_s = tick as f64 * DT;
+        // Dynamic erratic weave + sudden cut-in when approaching robot
+        let d1 = a1.0 - pos[0];
+        if d1 < 2.6 && d1 > -0.4 {
+            a1_juked = true;
+        }
+        if a1_juked {
+            // Sudden S-juke across robot's lane
+            a1.3 = if d1 > 1.2 {
+                -0.95
+            } else {
+                0.75 * ((now_s * 4.5).sin())
+            };
+        } else {
+            a1.3 = 0.35 * (now_s * 2.5).sin();
+        }
+        a1.0 += a1.2 * DT;
+        a1.1 = (a1.1 + a1.3 * DT).clamp(-1.15, 1.15);
+
+        let d2 = a2.0 - pos[0];
+        if d2 < 2.6 && d2 > -0.4 {
+            a2_juked = true;
+        }
+        if a2_juked {
+            a2.3 = if d2 > 1.2 {
+                0.95
+            } else {
+                -0.75 * ((now_s * 4.5).sin())
+            };
+        } else {
+            a2.3 = -0.35 * (now_s * 2.5).sin();
+        }
+        a2.0 += a2.2 * DT;
+        a2.1 = (a2.1 + a2.3 * DT).clamp(-1.15, 1.15);
+
+        let actors = [(a1.0, a1.1, actor_r), (a2.0, a2.1, actor_r)];
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &actors, 240, 6.0, &z_layers);
+            motion.update_from_scan(
+                LtSensorOrigin { x: pos[0], y: pos[1], z: pos[2], valid: 1 },
+                &pts,
+                now_s,
+                None,
+            );
+            let _ = motion.prepare_predicted_volumes(now_s);
+            cp_q_max = cp_q_max.max(motion.conformal_quantile_m());
+            preds.clear();
+            for v in motion.predicted_volumes() {
+                preds.push(LtScanPrediction {
+                    start_x: v.start[0],
+                    start_y: v.start[1],
+                    end_x: v.end[0],
+                    end_y: v.end[1],
+                    radius: v.radius + CYL_RAD,
+                    min_z: v.min_z - 0.65,
+                    max_z: v.max_z + 0.20,
+                });
+            }
+            last_pred_t = now_s;
+            let static_pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 6.0, &z_layers);
+            let meta = lm.update(pos, &static_pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let pred_age = (now_s - last_pred_t).max(0.0);
+        let pred_h = if preds.is_empty() { 0.0 } else { DYNAMIC_PREDICTION_HORIZON_S };
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, pred_age, pred_h);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds.clone(), None, None);
+        let view = grid
+            .view(ScanBitmaps {
+                inflated: &inf,
+                measured: &meas,
+            })
+            .with_conformal_pad(if conformal_enabled {
+                motion.conformal_quantile_m()
+            } else {
+                0.0
+            });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => LtNavTwist::default(),
+        };
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        for &(ax, ay, ar) in &actors {
+            let ac = twin_cyl_actor_clearance(pos, yaw, ax, ay, ar);
+            min_actor_clr = min_actor_clr.min(ac);
+            if ac < 0.0 {
+                actor_collisions += 1;
+            } else if ac < 0.15 {
+                near_misses += 1;
+            }
+        }
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} time={time_s:.2}s actor_col={actor_collisions} near_miss={near_misses} min_actor_clr={min_actor_clr:.3}m cp_q_max={cp_q_max:.3}m"
+    );
+}
+
+/// S3: Blind 90-deg L-corner with occluded obstacle right behind the corner (tests SUPER backup).
+fn run_s3_blind_corner(
+    full_block: bool,
+    close_popout: bool,
+    open_control: bool,
+    backup_enabled: bool,
+    label: &str,
+) {
+    let mut boxes = if open_control {
+        vec![
+            Box2d { x0: -0.5, y0: 1.0, x1: 9.0, y1: 1.2 },
+            Box2d { x0: -0.5, y0: -1.2, x1: 9.0, y1: -1.0 },
+        ]
+    } else {
+        // Horizontal leg y in [-0.85, +0.85], x in [-0.5, 4.7]; turns left (+Y) at x in [3.0, 4.7]
+        vec![
+            Box2d { x0: -0.5, y0: -1.05, x1: 4.9, y1: -0.85 }, // bottom wall
+            Box2d { x0: -0.5, y0: 0.85, x1: 3.0, y1: 1.05 },   // inner horizontal wall
+            Box2d { x0: 2.8, y0: 0.85, x1: 3.0, y1: 6.5 },     // inner vertical wall (occludes +Y!)
+            Box2d { x0: 4.7, y0: -1.05, x1: 4.9, y1: 6.5 },    // outer vertical wall
+        ]
+    };
+    if !open_control {
+        if close_popout {
+            // Sudden barrier tucked immediately around the blind corner at y = 1.25 m
+            // (hidden by inner corner wall x=3.0, y=0.85 until robot enters the turn!).
+            boxes.push(Box2d { x0: 3.0, y0: 1.25, x1: 4.7, y1: 1.45 });
+        } else if full_block {
+            // Sudden dead-end barrier hidden right behind the blind corner at y = 1.65 m
+            boxes.push(Box2d { x0: 3.0, y0: 1.65, x1: 4.7, y1: 1.85 });
+        } else {
+            // Sudden occluded pallet blocking the inner lane right behind the corner (outer lane open)
+            boxes.push(Box2d { x0: 3.0, y0: 1.55, x1: 3.85, y1: 2.10 });
+        }
+    }
+
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 160,
+        size_y: 160,
+        size_z: 32,
+        max_ray_range_m: 5.5,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.90,
+        dial_anneal_enabled: backup_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let (ref_path, goal): (Vec<[f64; 3]>, [f64; 3]) = if open_control {
+        let g = [7.5, 0.0, 0.45];
+        (vec![[0.0, 0.0, 0.45], g], g)
+    } else {
+        let g = [3.85, 4.8, 0.45];
+        (
+            vec![
+                [0.0, 0.0, 0.45],
+                [2.8, 0.0, 0.45],
+                [3.45, 0.25, 0.45],
+                [3.70, 0.90, 0.45],
+                [3.85, 2.0, 0.45],
+                g,
+            ],
+            g,
+        )
+    };
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut min_clear = f64::INFINITY;
+    let mut collisions = 0usize;
+    let mut corner_entry_v = 0.0_f64;
+    let mut reached = false;
+    let mut blocked_ticks = 0usize;
+    let mut time_s = 0.0_f64;
+    let mut step_us = Vec::with_capacity(900);
+
+    // Simulate 1-scan (0.10 s) realistic LiDAR-to-map pipeline latency on `close_popout`
+    let mut pending_scan: Option<([f64; 3], Vec<f32>)> = None;
+    for tick in 0..900 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 5.5, &z_layers);
+            let (use_pos, use_pts) = if close_popout {
+                let prev = pending_scan.replace((pos, pts));
+                prev.unwrap_or((pos, Vec::new()))
+            } else {
+                (pos, pts)
+            };
+            let meta = lm.update(use_pos, &use_pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let t0 = Instant::now();
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        step_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                LtNavTwist::default()
+            }
+        };
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        if !open_control && pos[0] >= 2.8 && pos[0] <= 3.6 && pos[1] <= 0.9 {
+            corner_entry_v = corner_entry_v.max(exec[0].hypot(exec[1]));
+        }
+        let clr = twin_cyl_clearance(pos, yaw, &boxes);
+        min_clear = min_clear.min(clr);
+        if clr < 0.0 {
+            collisions += 1;
+        }
+        time_s = now_s;
+    }
+
+    let mean_us = step_us.iter().sum::<f64>() / step_us.len().max(1) as f64;
+    println!(
+        "[{label}] reached={reached} time={time_s:.2}s collisions={collisions} min_clr={min_clear:.3}m corner_peak_v={corner_entry_v:.3}m/s blocked={blocked_ticks} step_mean={mean_us:.1}us"
+    );
+}
+
+/// S4: Invisible glass wall (transparent to LiDAR, solid to physical body) with open doorway.
+fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, label: &str) {
+    let lidar_walls = vec![
+        Box2d { x0: -0.5, y0: wall_half_y, x1: 9.0, y1: wall_half_y + 0.20 },
+        Box2d { x0: -0.5, y0: -(wall_half_y + 0.20), x1: 9.0, y1: -wall_half_y },
+        Box2d { x0: 8.8, y0: -(wall_half_y + 0.20), x1: 9.0, y1: wall_half_y + 0.20 },
+    ];
+    // Glass spans y in [-wall_half_y, +0.35] at x = 3.20..3.30; open doorway at y in [+0.35, +wall_half_y].
+    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.35 };
+
+    let mut ncfg = NavdConfig::default();
+    ncfg.obstacle_voxel_size_m = 0.08;
+    ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_offset_m = CYL_OFF;
+    let mut scene = ObstacleScene3D::new(&ncfg);
+    scene.set_proprioceptive_barrier_enabled(proprio_enabled);
+    let geofence = GeofenceStore::new(None);
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: false,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [6.5, 0.0, 0.45];
+    let mut ref_path = vec![[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.4, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut glass_contact_ticks = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut last_replan_s = -10.0_f64;
+    let mut backup_ticks = 0usize;
+
+    for tick in 0..1500 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &lidar_walls, &[], 200, 6.0, &z_layers);
+            let cloud = make_cloud_from_xyzh(&pts, now_s + 1.0);
+            scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
+        }
+        let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
+            backup_ticks -= 1;
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+        } else {
+            let gen = scene.generation();
+            let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
+                let view = view_opt.expect("grid view");
+                esdf.rebuild(&view, pos, gen, 0);
+                mppi.step(
+                    pos,
+                    yaw,
+                    LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+                    &ref_path,
+                    goal,
+                    None,
+                    false,
+                    now_s,
+                    &cfg,
+                    &view,
+                    &esdf,
+                )
+            });
+            match out {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    time_s = now_s;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+                Mppi3dStepOutcome::Blocked(_) => {
+                    blocked_ticks += 1;
+                    (LtNavTwist::default(), true, true)
+                }
+            }
+        };
+        // Mirror navd's RecoveryController backup + local detour replan on Blocked (identical for BEFORE & AFTER).
+        if need_replan && now_s - last_replan_s >= 0.40 {
+            last_replan_s = now_s;
+            backup_ticks = 16;
+            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                if detour.len() >= 2 {
+                    ref_path = detour;
+                    mppi.reset();
+                }
+            }
+        }
+
+        let mut next_pos = pos;
+        let mut next_yaw = yaw;
+        let mut next_exec = exec;
+        step_quadruped(&mut next_pos, &mut next_yaw, &mut next_exec, cmd, &cfg.actuator, DT);
+
+        // Enforce physical glass contact (transparent to LiDAR, solid rigid wall to robot body):
+        // resolve penetration via normal pushback along -X so the body can never pass through
+        // the glass while still allowing realistic pivoting/sliding along the glass surface.
+        let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
+        if with_glass && nxt_clr < 0.0 {
+            glass_contact_ticks += 1;
+            let push_dir = if pos[0] <= 0.5 * (glass.x0 + glass.x1) { -1.0 } else { 1.0 };
+            let resolved = [next_pos[0] + push_dir * (-nxt_clr + 1e-4), next_pos[1], next_pos[2]];
+            if twin_cyl_clearance(resolved, next_yaw, &[glass]) >= -1e-6 {
+                pos = resolved;
+                yaw = next_yaw;
+                exec = [0.0, next_exec[1], next_exec[2]];
+            } else {
+                exec = [0.0, 0.0, 0.0];
+            }
+        } else {
+            pos = next_pos;
+            yaw = next_yaw;
+            exec = next_exec;
+        }
+        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s glass_contact={:.2}s barriers={} blocked={blocked_ticks}",
+        pos[0],
+        pos[1],
+        glass_contact_ticks as f64 * DT,
+        scene.virtual_barrier_inject_count()
+    );
+}
+
+/// S3e: High-speed (1.45 m/s) blind 90-deg corner with realistic 0.12 s LiDAR lag and an
+/// occluded barrier tucked immediately behind the inner corner (SUPER Science Robotics regime).
+fn run_s3e_high_speed_blind_corner(backup_enabled: bool, label: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: -1.05, x1: 4.5, y1: -0.85 }, // bottom wall
+        Box2d { x0: -0.5, y0: 0.75, x1: 3.1, y1: 0.95 },   // inner horizontal wall
+        Box2d { x0: 2.9, y0: 0.75, x1: 3.1, y1: 6.5 },     // inner vertical wall (occludes +Y!)
+        Box2d { x0: 4.3, y0: -1.05, x1: 4.5, y1: 6.5 },    // outer vertical wall
+        // Occluded dead-end barrier tucked tightly behind the inner corner at y = 1.15 m
+        Box2d { x0: 3.1, y0: 1.15, x1: 4.3, y1: 1.35 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.05,
+        size_x: 160,
+        size_y: 160,
+        size_z: 32,
+        max_ray_range_m: 5.5,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 1.45,
+        max_accel_mps2: 1.25,
+        dial_anneal_enabled: backup_enabled,
+        ..Mppi3dConfig::default()
+    };
+    let goal = [3.70, 4.8, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [2.7, 0.0, 0.45],
+        [3.35, 0.15, 0.45],
+        [3.65, 0.75, 0.45],
+        [3.70, 1.8, 0.45],
+        goal,
+    ];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut min_clear = f64::INFINITY;
+    let mut collisions = 0usize;
+    let mut corner_entry_v = 0.0_f64;
+    let mut blocked_ticks = 0usize;
+    let mut pending_scan: Option<([f64; 3], Vec<f32>)> = None;
+
+    for tick in 0..500 {
+        let now_s = tick as f64 * DT;
+        if tick % 6 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &[], 240, 5.5, &z_layers);
+            let prev = pending_scan.replace((pos, pts));
+            let (use_pos, use_pts) = prev.unwrap_or((pos, Vec::new()));
+            let meta = lm.update(use_pos, &use_pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+
+        let out = mppi.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        );
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => break,
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                LtNavTwist::default()
+            }
+        };
+        step_quadruped(&mut pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        if pos[0] >= 2.8 && pos[0] <= 3.9 && pos[1] >= 0.05 && pos[1] <= 1.0 {
+            corner_entry_v = corner_entry_v.max(exec[0].hypot(exec[1]));
+        }
+        let clr = twin_cyl_clearance(pos, yaw, &boxes);
+        min_clear = min_clear.min(clr);
+        if clr < 0.0 {
+            collisions += 1;
+        }
+    }
+    println!(
+        "[{label}] collisions={collisions} min_clr={min_clear:.3}m corner_peak_v={corner_entry_v:.3}m/s blocked={blocked_ticks}"
+    );
+}
+
+fn main() {
+    for &(upgraded, label) in &[(false, "BEFORE"), (true, "AFTER ")] {
+        println!("\n=== LingTu Local Avoidance A/B Stress Benchmark ({label}) ===");
+        run_s1_tight_slalom(upgraded, label);
+        run_s1b_cluttered_slalom(upgraded, label);
+        run_s2_dynamic_pedestrians(true, upgraded, &format!("{label} S2a juking_pedestrians"));
+        run_s2_dynamic_pedestrians(false, upgraded, &format!("{label} S2b steady_pedestrians_ctrl"));
+        run_s2c_sudden_juke(upgraded, &format!("{label} S2c sudden_juke_cutin"));
+        run_s3_blind_corner(true, false, false, upgraded, &format!("{label} S3a blind_corner_deadend"));
+        run_s3_blind_corner(false, false, false, upgraded, &format!("{label} S3b blind_corner_pallet"));
+        run_s3_blind_corner(true, true, false, upgraded, &format!("{label} S3d blind_corner_close_popout"));
+        run_s3e_high_speed_blind_corner(upgraded, &format!("{label} S3e high_speed_blind_corner"));
+        run_s3_blind_corner(false, false, true, upgraded, &format!("{label} S3c open_corridor_ctrl"));
+        run_s4_glass_wall(true, 1.60, upgraded, &format!("{label} S4a glass_wall_125cm_door"));
+        run_s4_glass_wall(true, 1.35, upgraded, &format!("{label} S4c glass_wall_100cm_door"));
+        run_s4_glass_wall(false, 1.60, upgraded, &format!("{label} S4b open_glass_ctrl"));
+    }
+}

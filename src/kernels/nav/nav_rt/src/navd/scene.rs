@@ -130,11 +130,273 @@ impl ScanGridSnapshot {
     }
 }
 
+struct VirtualBarrierPatch {
+    points: Vec<[f64; 3]>,
+    center_xy: [f64; 2],
+    expires_s: f64,
+}
+
+/// VP-Nav proprioceptive contact guard (arXiv:2112.02094):
+/// Detects sustained translation-command vs odometry displacement mismatch when forward
+/// perception reports clear (signature of transparent glass / thin unobserved barriers),
+/// injecting a bounded TTL 3D virtual obstacle patch overlaid non-destructively onto the
+/// inflated/measured grid without mutating LiDAR log-odds.
+pub struct ProprioceptiveBarrierGuard {
+    enabled: bool,
+    window_start_s: Option<f64>,
+    window_start_pos: [f64; 2],
+    expected_disp_m: f64,
+    cmd_dir_sum: [f64; 2],
+    last_mono_s: Option<f64>,
+    last_inject_s: f64,
+    patches: Vec<VirtualBarrierPatch>,
+    flat_points: Vec<[f64; 3]>,
+    inject_count: u64,
+    rev: u64,
+}
+
+impl Default for ProprioceptiveBarrierGuard {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_start_s: None,
+            window_start_pos: [0.0, 0.0],
+            expected_disp_m: 0.0,
+            cmd_dir_sum: [0.0, 0.0],
+            last_mono_s: None,
+            last_inject_s: -100.0,
+            patches: Vec::new(),
+            flat_points: Vec::new(),
+            inject_count: 0,
+            rev: 0,
+        }
+    }
+}
+
+impl ProprioceptiveBarrierGuard {
+    const WINDOW_S: f64 = 0.45;
+    const MIN_CMD_SPEED: f64 = 0.22;
+    const MIN_EXPECTED_DISP_M: f64 = 0.13;
+    const MAX_ACTUAL_DISP_M: f64 = 0.035;
+    const MAX_PROGRESS_RATIO: f64 = 0.20;
+    const SAME_SPOT_COOLDOWN_S: f64 = 1.10;
+    const ADJACENT_COOLDOWN_S: f64 = 0.40;
+    const PATCH_TTL_S: f64 = 25.0;
+    const MAX_PATCHES: usize = 8;
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.reset_window();
+            if !self.patches.is_empty() {
+                self.patches.clear();
+                self.flat_points.clear();
+                self.rev = self.rev.wrapping_add(1);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.reset_window();
+        self.last_mono_s = None;
+        self.last_inject_s = -100.0;
+        self.patches.clear();
+        self.flat_points.clear();
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn points(&self) -> &[[f64; 3]] {
+        &self.flat_points
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    #[inline]
+    pub fn inject_count(&self) -> u64 {
+        self.inject_count
+    }
+
+    fn reset_window(&mut self) {
+        self.window_start_s = None;
+        self.expected_disp_m = 0.0;
+        self.cmd_dir_sum = [0.0, 0.0];
+    }
+
+    pub fn prune(&mut self, mono_s: f64) -> bool {
+        if !mono_s.is_finite() || self.patches.is_empty() {
+            return false;
+        }
+        let before = self.patches.len();
+        self.patches.retain(|p| mono_s <= p.expires_s);
+        if self.patches.len() != before {
+            self.rebuild_flat();
+            self.rev = self.rev.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn rebuild_flat(&mut self) {
+        self.flat_points.clear();
+        for p in &self.patches {
+            self.flat_points.extend_from_slice(&p.points);
+        }
+    }
+
+    /// Update the proprioceptive stall monitor; returns `Some((dir_x, dir_y))` when a sustained
+    /// unobserved physical contact is detected and ready for barrier injection.
+    fn update_detector(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        cmd: LtNavTwist,
+        safety_stopped: bool,
+        mono_s: f64,
+    ) -> Option<[f64; 2]> {
+        if !self.enabled || !mono_s.is_finite() || !pos[0].is_finite() || !pos[1].is_finite() {
+            return None;
+        }
+        let dt = match self.last_mono_s {
+            Some(prev) if mono_s > prev && (mono_s - prev) <= 0.35 => mono_s - prev,
+            Some(prev) if mono_s <= prev => return None,
+            _ => {
+                self.last_mono_s = Some(mono_s);
+                self.reset_window();
+                return None;
+            }
+        };
+        self.last_mono_s = Some(mono_s);
+
+        let cmd_spd = if cmd.vx.is_finite() && cmd.vy.is_finite() {
+            cmd.vx.hypot(cmd.vy)
+        } else {
+            0.0
+        };
+        let cmd_w = if cmd.wz.is_finite() { cmd.wz.abs() } else { 0.0 };
+        if safety_stopped || cmd_spd < Self::MIN_CMD_SPEED || cmd_spd < 0.35 * cmd_w {
+            self.reset_window();
+            return None;
+        }
+
+        let (sy, cy) = yaw.sin_cos();
+        let wx = cmd.vx * cy - cmd.vy * sy;
+        let wy = cmd.vx * sy + cmd.vy * cy;
+        let w_norm = wx.hypot(wy);
+        if w_norm < 1e-6 {
+            self.reset_window();
+            return None;
+        }
+        let ux = wx / w_norm;
+        let uy = wy / w_norm;
+
+        let Some(t0) = self.window_start_s else {
+            self.window_start_s = Some(mono_s);
+            self.window_start_pos = [pos[0], pos[1]];
+            self.expected_disp_m = cmd_spd * dt;
+            self.cmd_dir_sum = [ux * cmd_spd * dt, uy * cmd_spd * dt];
+            return None;
+        };
+
+        self.expected_disp_m += cmd_spd * dt;
+        self.cmd_dir_sum[0] += ux * cmd_spd * dt;
+        self.cmd_dir_sum[1] += uy * cmd_spd * dt;
+
+        let dir_len = self.cmd_dir_sum[0].hypot(self.cmd_dir_sum[1]);
+        if dir_len < 1e-6 {
+            self.reset_window();
+            return None;
+        }
+        let dir = [self.cmd_dir_sum[0] / dir_len, self.cmd_dir_sum[1] / dir_len];
+        let actual_along = (pos[0] - self.window_start_pos[0]) * dir[0]
+            + (pos[1] - self.window_start_pos[1]) * dir[1];
+
+        // If the robot is genuinely advancing along its command, roll window forward cleanly.
+        if actual_along >= Self::MAX_ACTUAL_DISP_M * 1.5 {
+            self.window_start_s = Some(mono_s);
+            self.window_start_pos = [pos[0], pos[1]];
+            self.expected_disp_m = 0.0;
+            self.cmd_dir_sum = [0.0, 0.0];
+            return None;
+        }
+
+        if (mono_s - t0) < Self::WINDOW_S || self.expected_disp_m < Self::MIN_EXPECTED_DISP_M {
+            return None;
+        }
+
+        let progress_ratio = actual_along.max(0.0) / self.expected_disp_m.max(1e-6);
+        self.reset_window();
+        if actual_along < Self::MAX_ACTUAL_DISP_M && progress_ratio < Self::MAX_PROGRESS_RATIO {
+            Some(dir)
+        } else {
+            None
+        }
+    }
+
+    fn inject_patch(
+        &mut self,
+        pos: [f64; 3],
+        dir: [f64; 2],
+        ground_z: f64,
+        contact_reach_m: f64,
+        mono_s: f64,
+    ) -> bool {
+        let center_xy = [
+            pos[0] + contact_reach_m * dir[0],
+            pos[1] + contact_reach_m * dir[1],
+        ];
+        let near_existing = self.patches.iter().any(|p| {
+            (p.center_xy[0] - center_xy[0]).hypot(p.center_xy[1] - center_xy[1]) < 0.28
+        });
+        let cooldown = if near_existing {
+            Self::SAME_SPOT_COOLDOWN_S
+        } else {
+            Self::ADJACENT_COOLDOWN_S
+        };
+        if mono_s - self.last_inject_s < cooldown {
+            return false;
+        }
+        let px = -dir[1];
+        let py = dir[0];
+        let mut pts = Vec::with_capacity(15);
+        let z0 = (ground_z + 0.20).max(pos[2] - 0.25);
+        // Compact tactile patch (+-0.06 m raw -> ~0.68 m inflated): blocks the contacted glass
+        // segment without sealing an adjacent doorway when an oblique detour grazes the edge.
+        for lat_i in -1..=1 {
+            let lat = (lat_i as f64) * 0.06;
+            let x = center_xy[0] + lat * px;
+            let y = center_xy[1] + lat * py;
+            for zi in 0..5 {
+                let z = z0 + (zi as f64) * 0.11;
+                pts.push([x, y, z]);
+            }
+        }
+        if self.patches.len() >= Self::MAX_PATCHES {
+            self.patches.remove(0);
+        }
+        self.patches.push(VirtualBarrierPatch {
+            points: pts,
+            center_xy,
+            expires_s: mono_s + Self::PATCH_TTL_S,
+        });
+        self.last_inject_s = mono_s;
+        self.inject_count += 1;
+        self.rebuild_flat();
+        self.rev = self.rev.wrapping_add(1);
+        true
+    }
+}
+
 pub struct ObstacleScene3D {
     local_map: LocalObstacleMap,
     motion_layer: MotionLayer,
     depth_filter: DepthSupplementFilter,
     depth_rev: u64,
+    proprio_guard: ProprioceptiveBarrierGuard,
     dynamic_cluster_count: usize,
     pub(super) grid: SceneGridCache,
     initialized: bool,
@@ -261,6 +523,7 @@ impl ObstacleScene3D {
             motion_layer,
             depth_filter,
             depth_rev: 0,
+            proprio_guard: ProprioceptiveBarrierGuard::default(),
             dynamic_cluster_count: 0,
             grid,
             initialized: false,
@@ -325,6 +588,7 @@ impl ObstacleScene3D {
         self.motion_layer.clear();
         self.depth_filter.clear();
         self.depth_rev = self.depth_rev.wrapping_add(1);
+        self.proprio_guard.clear();
         self.dynamic_cluster_count = 0;
         self.grid.last_motion_stamp_s = -1.0;
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
@@ -484,6 +748,7 @@ impl ObstacleScene3D {
             .update_from_scan(origin, &self.scratch_xyzh, motion_stamp, None);
         let vol_count = self.motion_layer.prepare_predicted_volumes(motion_stamp);
         self.dynamic_cluster_count = self.motion_layer.dynamic_clusters().len();
+        self.grid.conformal_pad_m = self.motion_layer.conformal_quantile_m();
         self.grid.predictions.clear();
         if vol_count > 0 {
             self.grid.predictions.reserve(vol_count);
@@ -598,6 +863,57 @@ impl ObstacleScene3D {
         self.depth_filter.stats().clone()
     }
 
+    pub fn set_proprioceptive_barrier_enabled(&mut self, enabled: bool) {
+        self.proprio_guard.set_enabled(enabled);
+    }
+
+    pub fn virtual_barrier_inject_count(&self) -> u64 {
+        self.proprio_guard.inject_count()
+    }
+
+    /// Feed proprioceptive control/odometry feedback into the VP-Nav virtual barrier guard.
+    /// Injects a bounded TTL virtual wall patch only when sustained forward/lateral motion is
+    /// physically blocked while forward 3D perception still reports clear (glass / thin barrier).
+    pub fn record_proprioceptive_feedback(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        cmd: LtNavTwist,
+        safety_stopped: bool,
+        mono_s: f64,
+    ) -> bool {
+        let _ = self.proprio_guard.prune(mono_s);
+        let Some(dir) = self
+            .proprio_guard
+            .update_detector(pos, yaw, cmd, safety_stopped, mono_s)
+        else {
+            return false;
+        };
+        // Only inject if perception currently reports clear 12 cm ahead along the blocked
+        // command direction (never double-inject against visible LiDAR walls).
+        let clear_ahead = match self.grid.cached_grid.as_ref() {
+            Some(g) => {
+                let bits = ScanBitmaps {
+                    inflated: self.grid.inflated_bits.as_slice(),
+                    measured: self.grid.measured_bits.as_slice(),
+                };
+                g.view(bits)
+                    .pose_clear([pos[0] + 0.12 * dir[0], pos[1] + 0.12 * dir[1], pos[2]], yaw)
+            }
+            None => true,
+        };
+        if !clear_ahead {
+            return false;
+        }
+        // Place virtual barrier strictly outside the front cylinder's inflated + voxel-quantized
+        // footprint (`cyl_off + cyl_rad + voxel_res + 0.04`) so injection NEVER traps the robot
+        // in `start_in_collision` on any voxel resolution.
+        let vox = self.local_map.meta().resolution_m.max(0.05);
+        let reach = self.grid.cylinder_offset_m + self.grid.cylinder_radius_m + vox + 0.04;
+        self.proprio_guard
+            .inject_patch(pos, dir, self.last_ground_z, reach, mono_s)
+    }
+
     pub fn extract_observed_clear_columns(
         &self,
         sensor_origin: [f64; 3],
@@ -684,7 +1000,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.plan_scan_spline(
             meta,
@@ -723,7 +1040,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid
             .snapshot_scan_grid(meta, Some(pack), pos, yaw, geofence, now_s)
@@ -747,7 +1065,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid
             .check_scan_spline_collision(meta, Some(pack), planner, pos, yaw, now_s, geofence)
@@ -825,7 +1144,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.with_grid_view(
             meta,
@@ -859,7 +1179,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.with_grid_view(
             meta,
@@ -894,7 +1215,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.path_segment_blocked(
             meta,
@@ -930,7 +1252,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.path_segment_blocked(
             meta,
@@ -964,7 +1287,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.plan_local_detour(
             meta,
@@ -996,7 +1320,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.plan_local_detour(
             meta,
@@ -1027,7 +1352,8 @@ impl ObstacleScene3D {
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
             depth_points: self.depth_filter.confirmed_points(),
-            depth_rev: self.depth_rev,
+            virtual_barrier_points: self.proprio_guard.points(),
+            depth_rev: self.depth_rev.wrapping_add(self.proprio_guard.rev()),
         };
         self.grid.evaluate_safety(
             meta,
@@ -1464,6 +1790,7 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) mapped_path: &'a [[f64; 3]],
     pub(crate) support_height_m: f64,
     pub(crate) depth_points: &'a [[f64; 3]],
+    pub(crate) virtual_barrier_points: &'a [[f64; 3]],
     pub(crate) depth_rev: u64,
 }
 
@@ -1476,6 +1803,7 @@ fn pack_local_map_with_negatives(
     mapped_path: &[[f64; 3]],
     support_height_m: f64,
     depth_points: &[[f64; 3]],
+    virtual_barrier_points: &[[f64; 3]],
     inf: &mut [u8],
     meas: &mut [u8],
 ) {
@@ -1494,6 +1822,9 @@ fn pack_local_map_with_negatives(
     if !depth_points.is_empty() {
         let _ = local_map.overlay_points(depth_points, inf, meas);
     }
+    if !virtual_barrier_points.is_empty() {
+        let _ = local_map.overlay_points(virtual_barrier_points, inf, meas);
+    }
 }
 
 pub(crate) struct SceneGridCache {
@@ -1506,6 +1837,7 @@ pub(crate) struct SceneGridCache {
     pub(crate) max_yaw_rate_rad_s: f64,
     pub(crate) inflated_bits: Arc<Vec<u8>>,
     pub(crate) measured_bits: Arc<Vec<u8>>,
+    pub(crate) conformal_pad_m: f64,
     pub(crate) predictions: Vec<LtScanPrediction>,
     pub(crate) last_motion_stamp_s: f64,
     pub(crate) last_prediction_mono_s: f64,
@@ -1531,6 +1863,7 @@ impl SceneGridCache {
             max_yaw_rate_rad_s: cfg.max_yaw_rate_rad_s,
             inflated_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
             measured_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
+            conformal_pad_m: 0.0,
             predictions: Vec::new(),
             last_motion_stamp_s: -1.0,
             last_prediction_mono_s: -10.0,
@@ -1551,6 +1884,7 @@ impl SceneGridCache {
         let meas = Arc::make_mut(&mut self.measured_bits);
         meas.clear();
         meas.resize(bitmap_bytes, 0);
+        self.conformal_pad_m = 0.0;
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
         self.last_geofence_rev = u64::MAX;
@@ -1621,6 +1955,7 @@ impl SceneGridCache {
                 src.mapped_path,
                 src.support_height_m,
                 src.depth_points,
+                src.virtual_barrier_points,
                 inf,
                 meas,
             );
@@ -1687,7 +2022,15 @@ impl SceneGridCache {
             inflated: self.inflated_bits.as_slice(),
             measured: self.measured_bits.as_slice(),
         };
-        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
+        let cp = if include_predictions {
+            self.conformal_pad_m
+        } else {
+            0.0
+        };
+        let view = self
+            .cached_grid
+            .as_ref()
+            .map(|g| g.view(bits).with_conformal_pad(cp));
         f(view)
     }
 
@@ -2142,12 +2485,21 @@ struct DepthIngestJob {
     mono_s: f64,
 }
 
+struct ProprioFeedbackJob {
+    pos: [f64; 3],
+    yaw: f64,
+    cmd: LtNavTwist,
+    safety_stopped: bool,
+    mono_s: f64,
+}
+
 struct SceneWorkerInput {
     shutdown: bool,
     clear_epoch: u64,
     init_pos: Option<[f64; 3]>,
     latest_cloud: Option<CloudIngestJob>,
     latest_depth: Option<DepthIngestJob>,
+    latest_proprio: Option<ProprioFeedbackJob>,
     prune_depth_mono_s: Option<f64>,
     mapped_support_path: Option<Arc<Vec<[f64; 3]>>>,
     want_clear_columns: bool,
@@ -2163,6 +2515,7 @@ struct LiveSceneSnapshot {
     last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
     predictions: Vec<LtScanPrediction>,
+    conformal_pad_m: f64,
     last_prediction_mono_s: f64,
     inflated_bits: Arc<Vec<u8>>,
     measured_bits: Arc<Vec<u8>>,
@@ -2212,6 +2565,7 @@ impl AsyncObstacleScene {
                 init_pos: None,
                 latest_cloud: None,
                 latest_depth: None,
+                latest_proprio: None,
                 prune_depth_mono_s: None,
                 mapped_support_path: None,
                 want_clear_columns: false,
@@ -2238,6 +2592,7 @@ impl AsyncObstacleScene {
                     init_pos,
                     cloud_job,
                     depth_job,
+                    proprio_job,
                     prune_depth_mono_s,
                     mapped_path,
                     want_clear,
@@ -2252,6 +2607,7 @@ impl AsyncObstacleScene {
                         && slot.init_pos.is_none()
                         && slot.latest_cloud.is_none()
                         && slot.latest_depth.is_none()
+                        && slot.latest_proprio.is_none()
                         && slot.prune_depth_mono_s.is_none()
                         && slot.mapped_support_path.is_none()
                         && !slot.want_clear_columns
@@ -2266,6 +2622,7 @@ impl AsyncObstacleScene {
                     let ip = slot.init_pos.take();
                     let cj = slot.latest_cloud.take();
                     let dj = slot.latest_depth.take();
+                    let pj = slot.latest_proprio.take();
                     let pd = slot.prune_depth_mono_s.take();
                     let mp = slot.mapped_support_path.take();
                     let wc = slot.want_clear_columns;
@@ -2273,7 +2630,7 @@ impl AsyncObstacleScene {
                     let co = slot.clear_sensor_origin;
                     let cg = slot.clear_ground_z;
                     let sr = slot.sync_plan_req.take();
-                    (ce, ip, cj, dj, pd, mp, wc, co, cg, sr)
+                    (ce, ip, cj, dj, pj, pd, mp, wc, co, cg, sr)
                 };
 
                 if clear_ep > worker_clear_epoch {
@@ -2317,8 +2674,22 @@ impl AsyncObstacleScene {
                     depth_touched = true;
                     depth_changed |= worker_scene.prune_depth(p_mono);
                 }
+                let mut proprio_changed = false;
+                if let Some(job) = proprio_job {
+                    proprio_changed = worker_scene.record_proprioceptive_feedback(
+                        job.pos,
+                        job.yaw,
+                        job.cmd,
+                        job.safety_stopped,
+                        job.mono_s,
+                    );
+                }
 
-                let snap = if (cloud_updated || depth_changed || init_pos.is_some() || path_updated)
+                let snap = if (cloud_updated
+                    || depth_changed
+                    || proprio_changed
+                    || init_pos.is_some()
+                    || path_updated)
                     && worker_scene.initialized
                 {
                     let meta = worker_scene.local_map.meta();
@@ -2339,6 +2710,7 @@ impl AsyncObstacleScene {
                         &worker_scene.mapped_support_path,
                         worker_scene.support_height_m,
                         worker_scene.depth_filter.confirmed_points(),
+                        worker_scene.proprio_guard.points(),
                         &mut inf,
                         &mut meas,
                     );
@@ -2357,6 +2729,7 @@ impl AsyncObstacleScene {
                         last_cloud_mono_s: worker_scene.last_cloud_mono_s,
                         dynamic_cluster_count: worker_scene.dynamic_cluster_count,
                         predictions: worker_scene.grid.predictions.clone(),
+                        conformal_pad_m: worker_scene.grid.conformal_pad_m,
                         last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
                         inflated_bits: Arc::new(inf),
                         measured_bits: Arc::new(meas),
@@ -2585,6 +2958,26 @@ impl AsyncObstacleScene {
         cvar.notify_one();
     }
 
+    pub fn submit_proprioceptive_feedback(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        cmd: LtNavTwist,
+        safety_stopped: bool,
+        mono_s: f64,
+    ) {
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest_proprio = Some(ProprioFeedbackJob {
+            pos,
+            yaw,
+            cmd,
+            safety_stopped,
+            mono_s,
+        });
+        cvar.notify_one();
+    }
+
     pub fn maybe_prune_depth(&mut self, mono_s: f64) {
         if self.depth_stats.enabled
             && self.depth_stats.confirmed_voxels > 0
@@ -2707,18 +3100,14 @@ impl AsyncObstacleScene {
         let rec_meas = Arc::try_unwrap(old_meas).ok();
         if rec_inf.is_some() || rec_meas.is_some() {
             let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = rec_inf {
-                if out.recycle_bins.len() < 4 {
-                    out.recycle_bins.push(v);
-                }
-            }
-            if let Some(v) = rec_meas {
+            for v in [rec_inf, rec_meas].into_iter().flatten() {
                 if out.recycle_bins.len() < 4 {
                     out.recycle_bins.push(v);
                 }
             }
         }
         self.grid.predictions = snap.predictions;
+        self.grid.conformal_pad_m = snap.conformal_pad_m;
         self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
         self.live_obstacle_cols.clear();
         self.debug_points = snap.debug_points;

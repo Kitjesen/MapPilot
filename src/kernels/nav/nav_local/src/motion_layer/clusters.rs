@@ -945,7 +945,16 @@ impl MotionLayer {
         };
 
         let mut candidates: Vec<Candidate> = Vec::new();
-        let min_cells = self.config.dynamic_min_cells;
+        let raw_min_cells = self.config.dynamic_min_cells;
+        // Allow smaller ever-free cores (>= 3 voxels) exclusively to keep already-confirmed
+        // moving tracks alive when entering narrow near-sensor clearing cones; new tracks still
+        // require the full `raw_min_cells` threshold.
+        let has_confirmed_tracks = self.cluster_tracks.iter().any(|t| t.confirmed);
+        let min_cells = if has_confirmed_tracks {
+            raw_min_cells.min(3)
+        } else {
+            raw_min_cells
+        };
 
         if !self.candidate_nodes_scratch.is_empty() {
             let first_key = self.candidate_nodes_scratch[0].key;
@@ -1339,8 +1348,11 @@ impl MotionLayer {
 
         let mut matched = vec![false; self.cluster_tracks.len()];
         let mut next_tracks = Vec::with_capacity(candidates.len() + self.cluster_tracks.len());
+        let mut new_cp_scores = [0.0_f64; 16];
+        let mut new_cp_count = 0usize;
 
         for mut candidate in candidates {
+            let below_min_cells = candidate.member_len < raw_min_cells;
             let cluster = &mut candidate.cluster;
             let min_free_req = ((0.05 * (cluster.cells as f64)).ceil() as usize).max(2);
             let has_free_evidence_single = candidate.prior_free_cells >= min_free_req;
@@ -1350,7 +1362,7 @@ impl MotionLayer {
             let mut best_distance = f64::INFINITY;
             let mut best_index = self.cluster_tracks.len();
             for (i, trk) in self.cluster_tracks.iter().enumerate() {
-                if matched[i] {
+                if matched[i] || (below_min_cells && !trk.confirmed) {
                     continue;
                 }
                 let predict_dt = (cur_stamp - trk.last_seen_s).max(0.0);
@@ -1646,7 +1658,71 @@ impl MotionLayer {
                     }
                 }
                 track.confirmed = confirmed;
+                track.pred_hist = previous.pred_hist;
+                track.pred_hist_len = previous.pred_hist_len;
+                track.pred_hist_head = previous.pred_hist_head;
+                track.conformal_pad_m = previous.conformal_pad_m;
+                let sensor_dist = if self.last_sensor_origin.valid != 0 {
+                    (cluster.x - self.last_sensor_origin.x)
+                        .hypot(cluster.y - self.last_sensor_origin.y)
+                } else {
+                    2.0
+                };
+                let max_cp_range = (self.config.ray_clear_max_range_m - 0.8).max(2.5);
+                if previous.confirmed
+                    && previous.observations >= 6
+                    && sensor_dist >= 1.2
+                    && sensor_dist <= max_cp_range
+                    && self.cp_max_pad_m > 0.0
+                {
+                    // Cross-track multi-step conformal residual over [0.22, 0.65] s lookback
+                    // (arXiv:2601.02948): perpendicular error to prior velocity is immune to
+                    // longitudinal single-sided LiDAR crescent shift on steady walkers while
+                    // spiking immediately on lateral jukes and sudden cut-ins.
+                    let hist_n = (previous.pred_hist_len as usize).min(CP_TRACK_HIST);
+                    let mut best_dt_err = f64::INFINITY;
+                    let mut best_pred_err = None;
+                    for hi in 0..hist_n {
+                        let (hs, hx, hy, hvx, hvy) = previous.pred_hist[hi];
+                        let dt_h = cur_stamp - hs;
+                        let h_spd = hvx.hypot(hvy);
+                        if (0.22..=0.65).contains(&dt_h)
+                            && h_spd >= self.config.dynamic_min_speed_mps * 0.5
+                        {
+                            let d_target = (dt_h - 0.45).abs();
+                            if d_target < best_dt_err {
+                                best_dt_err = d_target;
+                                let ex = cluster.x - (hx + hvx * dt_h);
+                                let ey = cluster.y - (hy + hvy * dt_h);
+                                let lat_err = (ex * (-hvy) + ey * hvx).abs() / h_spd;
+                                let lon_err = (ex * hvx + ey * hvy).abs() / h_spd;
+                                let eff_err = lat_err.max(0.45 * lon_err);
+                                best_pred_err = Some((eff_err, dt_h));
+                            }
+                        }
+                    }
+                    if let Some((err_m, dt_h)) = best_pred_err {
+                        let quant_floor = (1.60 * self.config.voxel_size_m).max(0.13);
+                        let norm_score = ((err_m - quant_floor).max(0.0)
+                            * (0.50 / dt_h).clamp(0.65, 1.45))
+                        .clamp(0.0, self.cp_max_pad_m);
+                        if new_cp_count < new_cp_scores.len() {
+                            new_cp_scores[new_cp_count] = norm_score;
+                            new_cp_count += 1;
+                        }
+                        let prev_pad = previous.conformal_pad_m;
+                        track.conformal_pad_m = if norm_score > prev_pad {
+                            0.65 * norm_score + 0.35 * prev_pad
+                        } else {
+                            0.85 * prev_pad + 0.15 * norm_score
+                        }
+                        .clamp(0.0, self.cp_max_pad_m);
+                    }
+                }
             } else {
+                if below_min_cells {
+                    continue;
+                }
                 cluster.id = self.next_cluster_id;
                 self.next_cluster_id = self.next_cluster_id.wrapping_add(1);
                 cluster.age_s = 0.0;
@@ -1669,6 +1745,12 @@ impl MotionLayer {
             track.vy = cluster.vy;
             track.vz = cluster.vz;
             track.last_seen_s = cur_stamp;
+            let ph_idx = (track.pred_hist_head as usize) % CP_TRACK_HIST;
+            track.pred_hist[ph_idx] = (cur_stamp, cluster.x, cluster.y, cluster.vx, cluster.vy);
+            track.pred_hist_head = ((ph_idx + 1) % CP_TRACK_HIST) as u8;
+            if (track.pred_hist_len as usize) < CP_TRACK_HIST {
+                track.pred_hist_len += 1;
+            }
             let mut emitted = *cluster;
             if track.confirmed {
                 emitted.confidence = (0.5 * (emitted.cells as f64)
@@ -1689,7 +1771,7 @@ impl MotionLayer {
                 let mut max_fx = f64::NEG_INFINITY;
                 let mut min_fy = f64::INFINITY;
                 let mut max_fy = f64::NEG_INFINITY;
-                let mut rim_queue: Vec<(VoxelKey, u8)> = Vec::with_capacity(mem_slice.len() * 2);
+                let mut rim_queue: Vec<(VoxelKey, u8, u8)> = Vec::with_capacity(mem_slice.len() * 2);
                 for &m_idx in mem_slice {
                     let n = self.candidate_nodes_scratch[m_idx as usize];
                     core_min_zk = core_min_zk.min(n.key.z);
@@ -1698,7 +1780,7 @@ impl MotionLayer {
                     min_fy = min_fy.min(n.y as f64);
                     max_fy = max_fy.max(n.y as f64);
                     self.current_dynamic_keys.insert(n.key);
-                    rim_queue.push((n.key, 0));
+                    rim_queue.push((n.key, 0, 0));
                 }
                 rim_queue.sort_unstable_by(|a, b| {
                     a.0.z
@@ -1708,20 +1790,31 @@ impl MotionLayer {
                 });
                 let max_rim_r = (emitted.radius_xy + 0.55).min(emitted.radius_xy * 2.5 + 0.35);
                 let max_rim_r2 = max_rim_r * max_rim_r;
-                let max_rim_cells = (candidate.member_len * 4).max(96);
+                // Keep horizontal rim expansion strictly bounded (<= 5 hops, <= max_rim_r) while
+                // allowing vertical climb along an open-sky pedestrian's own non-Static torso.
+                let max_z_hops = (2.0 * self.inv_voxel_size).ceil().clamp(6.0, 28.0) as u8;
+                let max_rim_cells = (candidate.member_len * 6).max(160);
                 let mut rim_added = 0usize;
                 let mut rim_pts: Vec<(f64, f64)> = Vec::new();
                 let mut rq_head = 0usize;
                 while rq_head < rim_queue.len() && rim_added < max_rim_cells {
-                    let (uk, depth) = rim_queue[rq_head];
+                    let (uk, xy_depth, z_depth) = rim_queue[rq_head];
                     rq_head += 1;
-                    if depth >= 5 {
+                    if xy_depth >= 5 && z_depth >= max_z_hops {
                         continue;
                     }
+                    // Keep horizontal expansion tight (`-1..=1`) while using `dz in -2..=2`
+                    // (matching main 5x5x5 clustering) so 1-voxel vertical LiDAR ring gaps
+                    // never slice off an open-sky pedestrian's upper torso.
                     for dx in -1..=1 {
-                        for dy in -1..=1 {
-                            for dz in -1..=1 {
+                        for dy in -1i32..=1 {
+                            for dz in -2i32..=2 {
                                 if dx == 0 && dy == 0 && dz == 0 {
+                                    continue;
+                                }
+                                let next_xy = xy_depth + u8::from(dx != 0 || dy != 0);
+                                let next_z = z_depth + (dz.unsigned_abs() as u8);
+                                if next_xy > 5 || next_z > max_z_hops {
                                     continue;
                                 }
                                 let nk = VoxelKey {
@@ -1764,8 +1857,9 @@ impl MotionLayer {
                                 emitted.height = emitted.height.max(nc.dynamic_height);
                                 rim_pts.push((nx, ny));
                                 rim_added += 1;
-                                if depth + 1 < 5 && rim_added < max_rim_cells {
-                                    rim_queue.push((nk, depth + 1));
+                                if (next_xy < 5 || next_z < max_z_hops) && rim_added < max_rim_cells
+                                {
+                                    rim_queue.push((nk, next_xy, next_z));
                                 }
                                 if rim_added >= max_rim_cells {
                                     break;
@@ -1841,6 +1935,9 @@ impl MotionLayer {
             }
         }
 
+        for &sc in &new_cp_scores[..new_cp_count] {
+            self.push_conformal_score(sc);
+        }
         self.cluster_tracks = next_tracks;
         self.last_dynamic_clusters
             .sort_by(|a, b| b.cells.cmp(&a.cells));

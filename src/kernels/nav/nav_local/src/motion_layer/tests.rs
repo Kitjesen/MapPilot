@@ -854,3 +854,75 @@ fn split_column_no_double_emit() {
         layer.stats().dynamic_cells
     );
 }
+
+// Online conformal prediction quantile stays near zero on a steady linear walker and rises
+// boundedly when the actor executes an abrupt lateral juke perpendicular to its prior heading.
+#[test]
+fn conformal_quantile_tracks_juke() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 1024;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_match_distance_m = 0.55;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.6, valid: 1 };
+
+    let mut clear_rays = Vec::new();
+    for iy in -18..=18 {
+        let y = iy as f32 * 0.12;
+        for iz in 2..=8 {
+            let z = iz as f32 * 0.10;
+            clear_rays.extend_from_slice(&[5.8, y, z, z]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                for dz in [0.30_f32, 0.46, 0.62] {
+                    pts.extend_from_slice(&[cx + dx, cy + dy, dz, dz]);
+                }
+            }
+        }
+        pts
+    };
+
+    // Phase 1: steady linear motion along -X over 12 frames (x = 4.6 -> 3.5 m).
+    let mut t = 0.4;
+    for k in 0..12 {
+        let x = 4.6 - k as f32 * 0.10;
+        layer.update_from_scan(origin, &make_box(x, 0.0), t, None);
+        let _ = layer.prepare_predicted_volumes(t);
+        t += 0.1;
+    }
+    let linear_q = layer.conformal_quantile_m();
+    assert!(
+        linear_q <= 0.02,
+        "steady linear actor should keep conformal quantile near 0 (got {linear_q:.3}m)"
+    );
+
+    // Phase 2: sharp lateral juke (+Y at 1.2 m/s while continuing -X) over 8 frames.
+    let mut x = 3.5_f32;
+    let mut y = 0.0_f32;
+    for _ in 0..8 {
+        x -= 0.08;
+        y += 0.12;
+        layer.update_from_scan(origin, &make_box(x, y), t, None);
+        let _ = layer.prepare_predicted_volumes(t);
+        t += 0.1;
+    }
+    let juke_q = layer.conformal_quantile_m();
+    assert!(
+        juke_q >= 0.08 && juke_q <= 0.24,
+        "abrupt lateral juke must raise bounded conformal quantile (got {juke_q:.3}m)"
+    );
+
+    layer.set_conformal_max_pad_m(0.0);
+    assert_eq!(layer.conformal_quantile_m(), 0.0);
+}

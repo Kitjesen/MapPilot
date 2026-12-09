@@ -1163,7 +1163,8 @@ fn depth_confirm_and_ttl_expiry() {
         cy: 18.0,
         depth_scale: 0.001,
     };
-    let frame = make_test_depth_frame(48, 36, 0.35, 100.0);
+    let frame1 = make_test_depth_frame(48, 36, 0.35, 100.0);
+    let frame2 = make_test_depth_frame(48, 36, 0.35, 100.1);
     let eval = build_final_eval_input(
         &cfg,
         enums::NavigationControlMode::TELEOP_AVOID,
@@ -1180,14 +1181,14 @@ fn depth_confirm_and_ttl_expiry() {
     );
 
     // Frame 1 alone stays unconfirmed and does not block forward motion.
-    assert!(!scene.ingest_depth_frame(&frame, &intr, &map_body, 10.0));
+    assert!(!scene.ingest_depth_frame(&frame1, &intr, &map_body, 10.0));
     assert_eq!(scene.depth_stats().confirmed_voxels, 0);
     let dec1 = scene.evaluate_safety(&eval, &geofence, true, 10.0);
     assert_eq!(dec1.stopped, 0);
     assert_eq!(dec1.slowed, 0);
 
     // Frame 2 confirms the wall inside the braking envelope without touching cloud_fresh.
-    assert!(scene.ingest_depth_frame(&frame, &intr, &map_body, 10.1));
+    assert!(scene.ingest_depth_frame(&frame2, &intr, &map_body, 10.1));
     assert!(scene.depth_stats().confirmed_voxels > 0);
     assert_eq!(scene.cloud_count, 0);
     assert!(scene.last_cloud_mono_s.is_none());
@@ -1252,9 +1253,10 @@ fn depth_never_erases_lidar() {
         cy: 18.0,
         depth_scale: 0.001,
     };
-    let depth_frame = make_test_depth_frame(48, 36, 0.35, 10.1);
-    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.1);
-    let _ = scene.ingest_depth_frame(&depth_frame, &intr, &map_body, 10.2);
+    let depth_frame1 = make_test_depth_frame(48, 36, 0.35, 10.1);
+    let depth_frame2 = make_test_depth_frame(48, 36, 0.35, 10.2);
+    let _ = scene.ingest_depth_frame(&depth_frame1, &intr, &map_body, 10.1);
+    let _ = scene.ingest_depth_frame(&depth_frame2, &intr, &map_body, 10.2);
     assert!(scene.depth_stats().confirmed_voxels > 0);
     assert_eq!(scene.occupied_cells(), lidar_cells);
 
@@ -1376,4 +1378,106 @@ fn stop_evidence_physical_settled_proof() {
     // Non-zero command publication resets the physical settling window.
     ev.on_cmd_published(false);
     assert!(ev.quiet_since_s.is_none());
+}
+
+// VP-Nav proprioceptive glass guard must ignore normal driving and safety stops, inject a
+// non-destructive virtual barrier on sustained unobserved contact without mutating LiDAR
+// log-odds, and automatically clear the virtual patch once its TTL expires.
+#[test]
+fn proprioceptive_glass_barrier() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.08;
+    cfg.live_obstacle_inflation_radius_m = 0.28;
+    cfg.collision_cylinder_radius_m = 0.28;
+    cfg.collision_cylinder_offset_m = 0.15;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    // Populate side corridor walls only (clear straight ahead along +X, simulating invisible glass).
+    let mut data = Vec::new();
+    let mut pt_count = 0u32;
+    for ix in 0..40 {
+        let x = ix as f32 * 0.15;
+        for z in [0.30_f32, 0.50] {
+            for y in [1.4_f32, -1.4_f32] {
+                data.extend_from_slice(&x.to_le_bytes());
+                data.extend_from_slice(&y.to_le_bytes());
+                data.extend_from_slice(&z.to_le_bytes());
+                pt_count += 1;
+            }
+        }
+    }
+    let cloud = msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec: 1, nanosec: 0 },
+            frame_id: "map".into(),
+        },
+        height: 1,
+        width: pt_count,
+        fields: vec![
+            msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+            msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+            msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: pt_count * 12,
+        data,
+        is_dense: true,
+    };
+    scene.ingest_cloud([0.0, 0.0, 0.45], &cloud, 1.0, 1.0);
+    let gen_before = scene.generation();
+
+    // 1) Normal forward progress -> zero false positives.
+    let fwd_cmd = LtNavTwist { vx: 0.60, vy: 0.0, wz: 0.0 };
+    for k in 0..40 {
+        let t = 1.0 + k as f64 * 0.02;
+        let x = k as f64 * 0.012;
+        let _ = scene.record_proprioceptive_feedback([x, 0.0, 0.45], 0.0, fwd_cmd, false, t);
+    }
+    assert_eq!(scene.virtual_barrier_inject_count(), 0);
+
+    // 2) Safety-stopped -> zero false positives even while stationary.
+    for k in 0..40 {
+        let t = 2.0 + k as f64 * 0.02;
+        let _ = scene.record_proprioceptive_feedback([0.5, 0.0, 0.45], 0.0, fwd_cmd, true, t);
+    }
+    assert_eq!(scene.virtual_barrier_inject_count(), 0);
+
+    // 3) Refresh cached grid view (clear ahead), then hold stationary under active forward cmd.
+    let clear_before = scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        v.unwrap().pose_clear([0.85, 0.0, 0.45], 0.0)
+    });
+    assert!(clear_before);
+
+    let mut injected = false;
+    for k in 0..35 {
+        let t = 3.0 + k as f64 * 0.02;
+        if scene.record_proprioceptive_feedback([0.5, 0.0, 0.45], 0.0, fwd_cmd, false, t) {
+            injected = true;
+            break;
+        }
+    }
+    assert!(injected, "sustained unobserved stall must inject a virtual barrier");
+    assert_eq!(scene.virtual_barrier_inject_count(), 1);
+    // LiDAR log-odds map generation must remain untouched (non-destructive overlay only).
+    assert_eq!(scene.generation(), gen_before);
+
+    let clear_after = scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        v.unwrap().pose_clear([0.85, 0.0, 0.45], 0.0)
+    });
+    assert!(!clear_after, "injected virtual barrier must block pose_clear ahead");
+
+    // 4) After TTL expiry (>25 s), virtual barrier prunes cleanly and space clears again.
+    let _ = scene.record_proprioceptive_feedback(
+        [0.5, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        false,
+        35.0,
+    );
+    let clear_expired = scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        v.unwrap().pose_clear([0.85, 0.0, 0.45], 0.0)
+    });
+    assert!(clear_expired, "expired virtual barrier must clear cleanly");
 }

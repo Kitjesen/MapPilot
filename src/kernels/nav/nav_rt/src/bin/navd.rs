@@ -2291,6 +2291,15 @@ impl NavdRuntime {
 
         let safety_stopped = decision.stopped != 0
             && (linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4);
+        if let Some((pos, yaw)) = self.pose {
+            self.scene.submit_proprioceptive_feedback(
+                pos,
+                yaw,
+                decision.cmd,
+                decision.stopped != 0,
+                mono_s,
+            );
+        }
         self.last_safety_stopped = decision.stopped != 0;
         self.last_safety_reason = cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned();
         self.last_raw_cmd = raw_cmd;
