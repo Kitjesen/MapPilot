@@ -17,9 +17,22 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from tests.decision.test_semantic_target_verification import harness
-from tests.gateway.test_gateway_commands import _endpoint, _payload
 
 from decision.modules.agent_planner import AgentPlannerModule
+
+
+def _endpoint(gateway, path: str, method: str | None = None):
+    return next(
+        route.endpoint
+        for route in gateway._app.routes
+        if route.path == path and (method is None or method.upper() in (getattr(route, "methods", None) or ()))
+    )
+
+
+def _payload(response_or_payload):
+    if hasattr(response_or_payload, "body"):
+        return json.loads(response_or_payload.body)
+    return response_or_payload
 from decision.modules.visual_servo import VisualServoModule
 from gateway.gateway_module import GatewayModule
 from gateway.schemas import AgentTaskCancelRequest, InstructionRequest

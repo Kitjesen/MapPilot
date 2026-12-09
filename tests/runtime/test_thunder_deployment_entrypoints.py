@@ -202,7 +202,7 @@ def test_thunder_main_lingtu_service_consumes_product_control_runtime() -> None:
     wants = next(line for line in text.splitlines() if line.startswith("Wants="))
     after = next(line for line in text.splitlines() if line.startswith("After="))
 
-    assert "Description=LingTu Python application host" in text
+    assert "Description=LingTu runtime host (pure-Rust gateway)" in text
     assert wants == "Wants=network-online.target"
     assert after == "After=network-online.target"
     assert "lt-driver.service" not in wants + after

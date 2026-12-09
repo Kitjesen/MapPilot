@@ -215,8 +215,6 @@ class GatewayModule(Module, layer=6):
                 + ", ".join(sorted(kw))
             )
         super().__init__()
-        from gateway.maps.status import EnvironmentMapFeedback
-        from gateway.services.blackbox_recorder import BlackBoxRecorder
         from gateway.services.init_state import (
             init_cloud_and_frame_state,
             init_core_state,
@@ -320,7 +318,6 @@ class GatewayModule(Module, layer=6):
         refresh_session_projection(self)
         init_recording_state(self)
         init_cloud_and_frame_state(self, frame_tree=frame_tree)
-        self._environment_map_feedback = EnvironmentMapFeedback()
 
         self._webrtc_upstream = os.environ.get("LINGTU_WEBRTC_URL", "")
         self._webrtc_status_file = os.environ.get("LINGTU_VIDEO_STATUS_FILE", "")
@@ -341,14 +338,11 @@ class GatewayModule(Module, layer=6):
 
         init_drift_watchdog_state(
             self,
-            enabled=os.environ.get("LINGTU_DRIFT_WATCHDOG", "1") not in ("0", "false", "False"),
-            interval_s=float(os.environ.get("LINGTU_DRIFT_WATCHDOG_INTERVAL", "5")),
-            v_limit=float(os.environ.get("LINGTU_DRIFT_WATCHDOG_V_LIMIT", "10")),
-            cooldown_s=float(os.environ.get("LINGTU_DRIFT_WATCHDOG_COOLDOWN", "300")),
+            enabled=False,
+            interval_s=5.0,
+            v_limit=10.0,
+            cooldown_s=300.0,
         )
-
-        # Keep odometry evidence before the watchdog clears the runtime cache.
-        self._blackbox = BlackBoxRecorder.from_env()
 
         init_exploration_state(self)
         init_server_state(self)
@@ -422,39 +416,6 @@ class GatewayModule(Module, layer=6):
         except NativeRecordingError as exc:
             logger.warning("blackbox not started: %s (%s)", exc.code, exc)
 
-    def _drift_odom_diverged(
-        self,
-        odom: dict[str, Any],
-    ) -> tuple[bool, float, float, float, float, bool]:
-        from gateway.services.drift import odom_diverged
-
-        return odom_diverged(self, odom)
-
-    def _drift_current_odom_divergence(
-        self,
-    ) -> tuple[bool, float, float, float, float, bool]:
-        from gateway.services.drift import current_odom_divergence
-
-        return current_odom_divergence(self)
-
-    def _drift_watchdog_loop(self, stop_event: threading.Event | None = None) -> None:
-        from gateway.services.drift import watchdog_loop
-
-        watchdog_loop(self, stop_event=stop_event)
-
-    def _drift_report_divergence(
-        self,
-        *,
-        xy: float,
-        y_abs: float,
-        v: float,
-        stop_event: threading.Event | None = None,
-    ) -> bool:
-        """Report SLAM divergence without taking ProductControl ownership."""
-        from gateway.services.drift import report_drift
-
-        return report_drift(self, xy=xy, y_abs=y_abs, v=v, stop_event=stop_event)
-
     def start_mode_reconciler(self, *, interval_s: float = 1.5) -> None:
         from gateway.routes.mode import ensure_mode_controller
 
@@ -485,49 +446,13 @@ class GatewayModule(Module, layer=6):
         attach_module_refs(self, modules)
 
     def _explorer_backend(self) -> str:
-        from gateway.services.exploration import explorer_backend
-
-        return explorer_backend(self)
+        return "native_dds"
 
     def _explorer_available(self) -> bool:
-        from gateway.services.exploration import explorer_available
-
-        return explorer_available(self)
+        return False
 
     def _explorer_stop_available(self) -> bool:
-        from gateway.services.exploration import explorer_stop_available
-
-        return explorer_stop_available(self)
-
-    def _explorer_unavailable_detail(self) -> dict[str, Any]:
-        from gateway.services.exploration import explorer_unavailable_detail
-
-        return explorer_unavailable_detail()
-
-    def _begin_exploration(self) -> Any:
-        from gateway.services.exploration import begin_exploration
-
-        return begin_exploration(self)
-
-    def _end_exploration(self) -> Any:
-        from gateway.services.exploration import end_exploration
-
-        return end_exploration(self)
-
-    def _tare_status_payload(self) -> dict[str, Any]:
-        from gateway.services.exploration import tare_status_payload
-
-        return tare_status_payload(self)
-
-    def _exploration_status_payload(self) -> dict[str, Any]:
-        from gateway.services.exploration import exploration_status_payload
-
-        return exploration_status_payload(self)
-
-    def _exploration_start_readiness(self) -> dict[str, Any]:
-        from gateway.services.exploration import exploration_start_readiness
-
-        return exploration_start_readiness(self)
+        return False
 
     # -- native teleop helpers -----------------------------------------------
 
@@ -614,7 +539,6 @@ class GatewayModule(Module, layer=6):
         self._cloud_viewer.on_map_observation(frame)
 
     def _on_map_scene(self, frame: MapSceneFrame | dict[str, Any]) -> None:
-        self._environment_map_feedback.observe_scene(frame)
         self._cloud_viewer.on_map_scene(frame)
 
     @staticmethod
@@ -669,25 +593,17 @@ class GatewayModule(Module, layer=6):
         handle_localization_status(self, state)
 
     def _on_global_path(self, path: Path | list) -> None:
-        from gateway.services.viewer_events import handle_global_path
-
-        handle_global_path(self, path)
-
-    @staticmethod
-    def _xyz_point(point: Any) -> tuple[float, float, float] | None:
-        from gateway.services.viewer_events import xyz_point
-
-        return xyz_point(point)
+        pts = getattr(path, "poses", None) if not isinstance(path, list) else path
+        with self._state_lock:
+            self._last_path = list(pts or ())
 
     def _on_local_path(self, path: Path) -> None:
-        from gateway.services.viewer_events import handle_local_path
+        pts = getattr(path, "poses", None)
+        with self._state_lock:
+            self._last_local_path = list(pts or ())
 
-        handle_local_path(self, path)
-
-    def _on_native_traversability(self, data: dict[str, Any]) -> None:
-        from gateway.services.viewer_events import handle_native_traversability
-
-        handle_native_traversability(self, data)
+    def _on_native_traversability(self, _data: dict[str, Any]) -> None:
+        return None
 
     def _on_joint_state(self, state: JointState) -> None:
         age_s = time.time() - state.ts
@@ -879,7 +795,6 @@ class GatewayModule(Module, layer=6):
         return info
 
     def clear_map_cloud_cache(self, reason: str = "manual_reset") -> None:
-        self._environment_map_feedback.clear()
         self._cloud_viewer.clear(reason=reason)
 
     def clear_localization_runtime_cache(self, reason: str = "localization_restart") -> None:

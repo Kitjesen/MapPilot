@@ -152,7 +152,7 @@ impl<R: Runner> Field<'_, R> {
                         })
                     })
             });
-        if self.args.profile == "semantic" && effective_impl.as_deref() == Some("rust") {
+        if self.args.profile == "semantic" && effective_impl.as_deref() != Some("python") {
             required.push("lt-agent.service".into());
         }
         Ok((required, extras))
@@ -225,16 +225,15 @@ impl<R: Runner> Field<'_, R> {
                 vars.push(("LINGTU_ROBOT", robot));
             }
         }
-        if let Some(imp) = &a.implementation {
-            vars.push(("LINGTU_GATEWAY_IMPL", imp));
-            if imp == "rust" {
-                vars.push((
-                    "LINGTU_ENABLE_AGENT_SIDECAR",
-                    if a.profile == "semantic" { "1" } else { "0" },
-                ));
-                if a.profile == "semantic" {
-                    vars.push(("LINGTU_AGENT_UPSTREAM_URL", "http://127.0.0.1:5051"));
-                }
+        let imp = a.implementation.as_deref().unwrap_or("rust");
+        vars.push(("LINGTU_GATEWAY_IMPL", imp));
+        if imp == "rust" {
+            vars.push((
+                "LINGTU_ENABLE_AGENT_SIDECAR",
+                if a.profile == "semantic" { "1" } else { "0" },
+            ));
+            if a.profile == "semantic" {
+                vars.push(("LINGTU_AGENT_UPSTREAM_URL", "http://127.0.0.1:5051"));
             }
         }
         fs::create_dir_all(&a.session)?;

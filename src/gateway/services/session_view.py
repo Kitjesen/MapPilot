@@ -96,35 +96,9 @@ def refresh_session_projection(gw: Any) -> dict[str, Any]:
 
 
 def reconcile_native_explore(gw: Any) -> bool:
-    """Reconcile native Explore state for an active Explore Product."""
-
-    if refresh_session_projection(gw)["mode"] != "exploring":
-        return False
-
-    from gateway.services.exploration import (
-        ExplorationRunError,
-        external_explore_binding,
-        reconcile_exploration_runtime,
-    )
-
-    binding = external_explore_binding(gw)
-    if not binding.get("valid"):
-        return False
-
-    status = binding.get("native_status")
-    if not isinstance(status, Mapping):
-        return False
-
-    try:
-        reconcile_exploration_runtime(gw, binding)
-    except ExplorationRunError:
-        # Product session recovery remains truthful even when the durable run
-        # projection is unavailable. Explore readiness exposes that blocker and
-        # prevents new motion admission.
-        pass
-
-    gw._exploring = status.get("active") is True
-    return True
+    """Exploration lifecycle is owned by pure-Rust lingtu_gateway / lingtu_explore_dds."""
+    refresh_session_projection(gw)
+    return False
 
 
 def detect_current_mode(gw: Any) -> tuple[str, str | None]:
@@ -294,24 +268,7 @@ def _exploration_blockers(
     if gw._exploring:
         blockers.append("exploration_already_active")
     session_mode = str(gw._session_mode or "idle").lower()
-    staged_field_explore = False
-    if session_mode == "exploring" and not gw._exploring:
-        try:
-            from gateway.services.exploration import (
-                _native_start_idle,
-                external_explore_binding,
-            )
-
-            binding = external_explore_binding(gw)
-            native_status = binding.get("native_status")
-            staged_field_explore = bool(
-                binding.get("valid")
-                and isinstance(native_status, Mapping)
-                and _native_start_idle(native_status)
-            )
-        except Exception:
-            staged_field_explore = False
-    if session_mode != "idle" and not staged_field_explore:
+    if session_mode != "idle":
         blockers.append("session_not_idle")
     if gw._mode == "estop":
         blockers.append("estop_active")

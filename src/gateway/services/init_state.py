@@ -13,20 +13,52 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from gateway.maps.transport import active_map
-from gateway.services.cloud_viewer import CloudViewerService
 from gateway.services.commands import CommandJournal, ControlLease
 from gateway.services.inspection_task_lifecycle import create_inspection_task_timeline
 from gateway.services.loc_cache import LocCache
 from gateway.services.recording import NativeRecordingService
-from gateway.services.sse import call_queue_put_latest, running_loop_or_none
-from gateway.services.traffic import (
-    DEFAULT_CLOUD_QUEUE_MAXSIZE,
-    DEFAULT_SSE_QUEUE_MAXSIZE,
-)
-from gateway.services.ws_registry import WebSocketRegistry
+from gateway.services.traffic import DEFAULT_SSE_QUEUE_MAXSIZE
 from localization.service import Localization
 from runtime.tf.tree import FrameTree
+
+
+class _NullBlackBox:
+    """No-op blackbox stub; native lingtu_gateway / recording_core own blackbox capture."""
+
+    def record(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def health(self) -> dict[str, Any]:
+        return {"enabled": False, "owner": "rust_gateway"}
+
+
+class _NullCloudViewer:
+    """No-op cloud viewer stub; pure-Rust lingtu_gateway owns PCLD cloud/scan streaming."""
+
+    def cache_point_count(self) -> int:
+        return 0
+
+    def map_summary(self) -> dict[str, Any]:
+        return {"live_points": 0, "live_cloud_frames": 0}
+
+    def debug_snapshot(self, **_kwargs: Any) -> dict[str, Any]:
+        return {"owner": "rust_gateway", "cache_points": 0}
+
+    def traffic_snapshot(self) -> dict[str, Any]:
+        empty = {"clients": 0, "queue_maxsize": None, "drop_policy": "drop_oldest"}
+        return {"cloud": dict(empty), "scan": dict(empty)}
+
+    def clear(self, **_kwargs: Any) -> None:
+        return None
+
+    def on_lidar_scan(self, _cloud: Any) -> None:
+        return None
+
+    def on_map_observation(self, _frame: Any) -> None:
+        return None
+
+    def on_map_scene(self, _frame: Any) -> None:
+        return None
 
 
 def init_core_state(
@@ -102,15 +134,8 @@ def init_recording_state(gw: Any) -> None:
 
 
 def init_cloud_and_frame_state(gw: Any, *, frame_tree: Any | None) -> None:
-    gw._cloud_viewer = CloudViewerService(
-        queue_put_latest=call_queue_put_latest,
-        current_loop=running_loop_or_none,
-        push_event=gw.push_event,
-        session_mode=lambda: gw._session_mode,
-        active_session_map=lambda: gw._session_map,
-        saved_active_map=lambda: active_map(gw),
-        queue_maxsize=DEFAULT_CLOUD_QUEUE_MAXSIZE,
-    )
+    gw._cloud_viewer = _NullCloudViewer()
+    gw._blackbox = _NullBlackBox()
     gw._frame_tree = frame_tree or FrameTree.from_robot_config()
 
 
@@ -165,4 +190,4 @@ def init_server_state(gw: Any) -> None:
     gw._defer_server = False
     gw._runtime_status_provider = None
     gw._system_handle = None
-    gw._ws_registry = WebSocketRegistry()
+    gw._ws_registry = None

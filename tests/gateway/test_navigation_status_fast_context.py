@@ -187,6 +187,8 @@ def test_goal_route_submits_during_transient_input_hold(native_gateway, reason):
                 "request_id": request_id,
             }
 
+    from gateway.navigation.actions import go
+
     gateway, snapshot, path, _events = native_gateway
     snapshot["input_gate"] = {"ready": False, "reason": reason}
     snapshot["navigation_ready"] = False
@@ -194,18 +196,16 @@ def test_goal_route_submits_during_transient_input_hold(native_gateway, reason):
     goals = FakeGoals()
     gateway.setup()
     gateway.on_system_modules({"nav.goals": goals})
-    post_goal = next(route.endpoint for route in gateway._app.routes if route.path == "/api/v1/goal")
 
-    result = asyncio.run(
-        post_goal(
-            GoalRequest(
-                x=1.0,
-                y=2.0,
-                z=0.0,
-                request_id="collision-stale-goal",
-                client_id="test",
-            )
-        )
+    result = go(
+        gateway,
+        GoalRequest(
+            x=1.0,
+            y=2.0,
+            z=0.0,
+            request_id="collision-stale-goal",
+            client_id="test",
+        ),
     )
 
     assert result["accepted"] is True

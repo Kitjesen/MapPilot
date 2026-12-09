@@ -15,13 +15,137 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from gateway.media_access import MediaAccessMiddleware
 from gateway.routes.camera import register_camera_routes
-from gateway.routes.realtime import register_realtime_routes
 from lingtu.sdk import AsyncLingTuClient, Feed, LingTuClient, sockets
 from runtime.msgs.nav import OperatorMotionAction, OperatorMotionReceipt
+
+
+def _register_ws_contract_routes(app: FastAPI, gateway: Gateway) -> None:
+    """Minimal WS contract fixture matching pure-Rust lingtu_gateway endpoints."""
+
+    async def _stream_binary(ws: WebSocket, sub_fn, unsub_fn) -> None:
+        await ws.accept()
+        queue, initial = sub_fn()
+        try:
+            if initial is not None:
+                await ws.send_bytes(initial)
+            while True:
+                recv = asyncio.create_task(ws.receive())
+                nxt = asyncio.create_task(queue.get())
+                done, pending = await asyncio.wait({recv, nxt}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                if recv in done:
+                    msg = recv.result()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+                if nxt in done:
+                    await ws.send_bytes(nxt.result())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            unsub_fn(queue)
+
+    @app.websocket("/ws/cloud")
+    async def ws_cloud(ws: WebSocket):
+        await _stream_binary(ws, gateway._cloud_viewer.cloud_subscribe, gateway._cloud_viewer.cloud_unsubscribe)
+
+    @app.websocket("/ws/scan")
+    async def ws_scan(ws: WebSocket):
+        await _stream_binary(ws, gateway._cloud_viewer.scan_subscribe, gateway._cloud_viewer.scan_unsubscribe)
+
+    @app.websocket("/ws/camera")
+    async def ws_camera(ws: WebSocket):
+        await ws.accept()
+        cam = gateway._camera_module
+        if cam is not None and hasattr(cam, "on_camera_client_connect"):
+            cam.on_camera_client_connect()
+        try:
+            with gateway._jpeg_lock:
+                frame = gateway._latest_jpeg
+            if frame:
+                await ws.send_bytes(frame)
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if cam is not None and hasattr(cam, "on_camera_client_disconnect"):
+                cam.on_camera_client_disconnect()
+
+    @app.websocket("/ws/teleop")
+    async def ws_teleop(ws: WebSocket):
+        await ws.accept()
+        owner_token = object()
+        claimed = False
+        source_id = f"web:{id(owner_token)}"
+        seq = 0
+        with gateway._web_teleop_owner_lock:
+            if gateway._web_teleop_owner is None:
+                gateway._web_teleop_owner = owner_token
+        try:
+            while True:
+                raw = await ws.receive_text()
+                data = json.loads(raw)
+                msg_type = data.get("type")
+                req_id = data.get("request_id") or ""
+                if msg_type == "input_request":
+                    with gateway._web_teleop_owner_lock:
+                        if gateway._web_teleop_owner is None:
+                            gateway._web_teleop_owner = owner_token
+                        elif gateway._web_teleop_owner is not owner_token:
+                            await ws.send_json({"type": "control_rejected", "error": "control_in_use", "request_id": req_id})
+                            continue
+                    seq += 1
+                    rec = await asyncio.to_thread(
+                        gateway._teleop_claim,
+                        source_id=source_id, source_epoch=1, sequence=seq, lease_ttl_ms=500, request_id=req_id,
+                    )
+                    if not rec.accepted:
+                        await ws.send_json({"type": "control_rejected", "error": "external_control_in_use", "request_id": req_id})
+                        continue
+                    claimed = True
+                    seq += 1
+                    await ws.send_json({"type": "input_ack", "request_id": req_id, "input_window": str(seq)})
+                elif msg_type == "velocity" and data.get("deadman") is True:
+                    gateway._teleop_on_velocity(
+                        float(data.get("vx_mps", 0.0)), float(data.get("vy_mps", 0.0)), float(data.get("yaw_rps", 0.0)),
+                        request_id=req_id, source_id=source_id, source_epoch=1, sequence=seq,
+                        manual_mode=bool(data.get("manual_mode", False)),
+                    )
+                    await ws.send_json({
+                        "type": "ingress_ack", "action": "queued", "ingress_accepted": True,
+                        "stage": "gateway_queue_accepted", "request_id": req_id, "replaceable": True,
+                        "final_cmd_vel_confirmed": False, "motor_confirmed": False,
+                        "input_window": str(data.get("input_window") or seq),
+                    })
+                elif msg_type == "velocity" and data.get("deadman") is False:
+                    seq += 1
+                    rec = await asyncio.to_thread(
+                        gateway._teleop_release,
+                        source_id=source_id, source_epoch=1, sequence=seq, request_id=req_id, reason="operator_hold",
+                    )
+                    claimed = False
+                    await ws.send_json({
+                        "type": "control_ack", "action": "hold", "request_id": req_id,
+                        "final_cmd_vel_confirmed": bool(rec.accepted), "motor_confirmed": False,
+                    })
+        except WebSocketDisconnect:
+            pass
+        finally:
+            with gateway._web_teleop_owner_lock:
+                if gateway._web_teleop_owner is owner_token:
+                    gateway._web_teleop_owner = None
+                    seq += 1
+                    gateway._teleop_release(
+                        source_id=source_id, source_epoch=1, sequence=seq,
+                        release_sequence=seq, request_id="disconnect", reason="disconnect",
+                    )
 
 
 class Viewer:
@@ -116,7 +240,7 @@ def wait_for(predicate, timeout=3):
 def _gateway_server():
     gateway = Gateway()
     app = FastAPI()
-    register_realtime_routes(app, gateway)
+    _register_ws_contract_routes(app, gateway)
     register_camera_routes(app, gateway)
     app.add_middleware(MediaAccessMiddleware, required=True, viewer_token="viewer-secret")
 

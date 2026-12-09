@@ -110,7 +110,7 @@ def test_gateway_init_and_setup_keep_optional_heavy_stacks_lazy() -> None:
     assert payload["loaded_after_setup"] == []
     assert payload["ports_in"] >= 23
     assert payload["ports_out"] == 3
-    assert payload["routes"] >= 100
+    assert payload["routes"] >= 50
 
 
 def test_import_products_and_schemas_do_not_call_load_runtime_graph() -> None:

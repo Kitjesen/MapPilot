@@ -319,7 +319,7 @@ def test_app_factory_registers_the_bound_control_route(monkeypatch, configured):
     from gateway.app_factory import build_gateway_app
 
     # Video registration requires unrelated Gateway ports, not this boundary.
-    monkeypatch.setattr("gateway.routes.operations.register_video_routes", lambda app, gw: None)
+    monkeypatch.setattr("gateway.routes.video.register_video_routes", lambda app, gw: None)
     source = FakeSourceModule()
     gateway = SimpleNamespace(_sensor_control_module=source) if configured else None
     with TestClient(build_gateway_app(gateway)) as client:

@@ -11,10 +11,7 @@ logger = logging.getLogger(__name__)
 
 def start_background_threads(gw: Any) -> None:
     stop_event = gw._stop_event
-    scheduler = getattr(gw, "_inspection_scheduler", None)
-    if scheduler is not None:
-        scheduler.start()
-    # Start HTTP before importing gRPC/protobuf so :5050 initializes concurrently.
+    # Start HTTP before importing gRPC/protobuf so the sidecar initializes concurrently.
     if not gw._defer_server and (gw._server_thread is None or not gw._server_thread.is_alive()):
         gw._server_thread = threading.Thread(
             target=gw._run_server,
@@ -27,57 +24,13 @@ def start_background_threads(gw: Any) -> None:
         from gateway.rpc.server import start
 
         gw._grpc_server = start(gw, f"{gw._host}:{gw._grpc_port}")
-    if getattr(gw, "_zenoh_bridge", None) is None:
-        from gateway.services.zenoh_bridge import start_zenoh_bridge
-
-        start_zenoh_bridge(gw)
-    if getattr(gw, "_voice_cue_bridge", None) is None:
-        from gateway.services.voice_cue_bridge import start_voice_cue_bridge
-
-        start_voice_cue_bridge(gw)
-    if getattr(gw, "_brainstem_telemetry", None) is None:
-        from gateway.services.brainstem_telemetry import start_brainstem_telemetry
-
-        start_brainstem_telemetry(gw)
-    if getattr(gw, "_yunzhuo_avoid_bridge", None) is None:
-        from gateway.services.yunzhuo_avoid_bridge import start_yunzhuo_avoid_bridge
-
-        start_yunzhuo_avoid_bridge(gw)
-
-    if gw._drift_watchdog_enabled and (gw._drift_watchdog_thread is None or not gw._drift_watchdog_thread.is_alive()):
-        gw._drift_watchdog_thread = threading.Thread(
-            target=gw._drift_watchdog_loop,
-            args=(stop_event,),
-            daemon=True,
-            name="drift_watchdog",
-        )
-        gw._drift_watchdog_thread.start()
 
 
 def stop_background_threads(gw: Any) -> None:
     gw._stop_event.set()
-    scheduler = getattr(gw, "_inspection_scheduler", None)
-    if scheduler is not None:
-        scheduler.stop()
     if gw._grpc_server is not None:
         gw._grpc_server.stop(0).wait(timeout=2.0)
         gw._grpc_server = None
-    if getattr(gw, "_zenoh_bridge", None) is not None:
-        from gateway.services.zenoh_bridge import stop_zenoh_bridge
-
-        stop_zenoh_bridge(gw)
-    if getattr(gw, "_voice_cue_bridge", None) is not None:
-        from gateway.services.voice_cue_bridge import stop_voice_cue_bridge
-
-        stop_voice_cue_bridge(gw)
-    if getattr(gw, "_brainstem_telemetry", None) is not None:
-        from gateway.services.brainstem_telemetry import stop_brainstem_telemetry
-
-        stop_brainstem_telemetry(gw)
-    if getattr(gw, "_yunzhuo_avoid_bridge", None) is not None:
-        from gateway.services.yunzhuo_avoid_bridge import stop_yunzhuo_avoid_bridge
-
-        stop_yunzhuo_avoid_bridge(gw)
     server = gw._server
     if server is not None:
         try:
