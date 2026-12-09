@@ -79,12 +79,18 @@ exclude = [
 
 [profile.release]
 opt-level = 3
-# ThinLTO on ARM64 Zenoh+tokio adds 3-8 min per target; opt in with CARGO_PROFILE_RELEASE_LTO=thin.
+# Keep dev `--release` fast; use `--profile field` (or CARGO_PROFILE_RELEASE_LTO=thin)
+# for production cross-crate ThinLTO + single-CGU codegen.
 lto = false
 codegen-units = 16
 # Strip local symbol tables on release binaries/cdylibs (preserves `.dynsym` C ABI exports);
 # override with CARGO_PROFILE_RELEASE_STRIP=none when profiling.
 strip = "symbols"
+
+[profile.field]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
 
 [profile.dev]
 debug = 0

@@ -692,7 +692,14 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             };
             let now_inst = Instant::now();
             let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
-            if due {
+            let want_trav = trav_pub.has_matching_subscribers();
+            let want_local = odom_frame == "odom" && local_trav_pub.has_matching_subscribers();
+            let want_grid = exp_grid_pub.has_matching_subscribers();
+            let want_snap = exp_snap_pub.has_matching_subscribers();
+            let want_exec = exp_exec_pub.has_matching_subscribers();
+            let want_exp = rolling_exp.is_some() && (want_grid || want_snap || want_exec);
+            let want_any = want_trav || want_local || want_exp;
+            if due && want_any {
                 let c_stamp = (cloud_msg.header.stamp.sec as f64) + (cloud_msg.header.stamp.nanosec as f64) * 1e-9;
                 if let Some((mb, _)) = map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s) {
                     let tf_rx_fresh = map_odom_rx_at
@@ -727,21 +734,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                             last_pub_inst = Some(now_inst);
                             let pose = mb.to_pose6d();
                             let sensor_origin = mb.transform_point(cfg.sensor_offset);
-                            let (mut occ_grid, obs) = build_fast_occupancy_grid(
-                                &xyz,
-                                pose,
-                                sensor_origin,
-                                c_stamp,
-                                &mut observed_free,
-                                cfg.radius,
-                                cfg.resolution,
-                                cfg.observed_free_ttl_s,
-                                cfg.obstacle_min_z,
-                                cfg.z_max,
-                            );
-                            last_observed_cells = obs.iter().filter(|&&b| b != 0).count();
 
-                            // Submit to slow terrain worker at slow_hz.
+                            // Submit to slow terrain worker at slow_hz while any consumer is active.
                             if now_inst >= next_slow_inst {
                                 next_slow_inst = now_inst + slow_period;
                                 slow_gen += 1;
@@ -761,11 +755,21 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                             let terrain_fresh = last_terrain_stamp_s > 0.0
                                 && (c_stamp - last_terrain_stamp_s).abs() <= terrain_max_age_s;
 
-                            // Fuse fresh terrain risk and publish /nav/traversability + /nav/local_traversability when matched.
-                            let want_trav = trav_pub.has_matching_subscribers();
-                            let want_local = odom_frame == "odom"
-                                && local_trav_pub.has_matching_subscribers();
+                            // Build fast 2D occupancy and publish /nav/traversability + /nav/local_traversability only when matched.
                             if want_trav || want_local {
+                                let (mut occ_grid, obs) = build_fast_occupancy_grid(
+                                    &xyz,
+                                    pose,
+                                    sensor_origin,
+                                    c_stamp,
+                                    &mut observed_free,
+                                    cfg.radius,
+                                    cfg.resolution,
+                                    cfg.observed_free_ttl_s,
+                                    cfg.obstacle_min_z,
+                                    cfg.z_max,
+                                );
+                                last_observed_cells = obs.iter().filter(|&&b| b != 0).count();
                                 if terrain_fresh {
                                     if let Some(ref tr) = terrain_risk {
                                         let _ = occ_grid.merge_max(tr);
@@ -789,14 +793,11 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                 }
                             }
 
-                            // Update rolling 3D occupancy & publish ExplorationGrid + ExplorationExecutionGrid when matched.
-                            if let Some(ref mut re) = rolling_exp {
-                                let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
-                                if let Ok(mut snap) = re.update(&xyz, sensor_origin, pose.z, stamp_ns) {
-                                    let want_grid = exp_grid_pub.has_matching_subscribers();
-                                    let want_snap = exp_snap_pub.has_matching_subscribers();
-                                    let want_exec = exp_exec_pub.has_matching_subscribers();
-                                    if want_grid || want_snap || want_exec {
+                            // Update rolling 3D occupancy & publish ExplorationGrid + ExplorationExecutionGrid ONLY when matched.
+                            if want_exp {
+                                if let Some(ref mut re) = rolling_exp {
+                                    let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
+                                    if let Ok(mut snap) = re.update(&xyz, sensor_origin, pose.z, stamp_ns) {
                                         if terrain_fresh {
                                             if let Some(ref tr) = terrain_risk {
                                                 let _ = snap.grid.merge_max_masked(tr, &snap.observed);
@@ -856,11 +857,11 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                                 terrain_risk_ready: tr_ready,
                                             });
                                         }
+                                        last_exp_free = snap.free_cells;
+                                        last_exp_occ = snap.occupied_cells;
+                                        last_exp_unk = snap.unknown_cells;
+                                        exp_snap_count += 1;
                                     }
-                                    last_exp_free = snap.free_cells;
-                                    last_exp_occ = snap.occupied_cells;
-                                    last_exp_unk = snap.unknown_cells;
-                                    exp_snap_count += 1;
                                 }
                             }
                             publish_count += 1;
@@ -874,6 +875,13 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         if Instant::now() >= next_status_inst {
             next_status_inst = Instant::now() + Duration::from_millis(500);
             if let Some(ref path) = cfg.status_file {
+                let shm = lingtu_zenoh_bus::sum_publisher_stats(&[
+                    trav_pub.stats(),
+                    local_trav_pub.stats(),
+                    exp_grid_pub.stats(),
+                    exp_snap_pub.stats(),
+                    exp_exec_pub.stats(),
+                ]);
                 let body = json!({
                     "schema_version": "lingtu.traversability.status.v2",
                     "endpoint": "lingtu_traversability_dds",
@@ -923,6 +931,12 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                         "registered_clouds": cloud_count,
                         "published": publish_count,
                         "slow_published": slow_publish_count,
+                    },
+                    "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
+                    "shm": {
+                        "published": shm.shm_published,
+                        "heap_fallback": shm.heap_fallback,
+                        "alloc_failed": shm.shm_alloc_failed,
                     },
                 });
                 write_status_atomic(path, &body);

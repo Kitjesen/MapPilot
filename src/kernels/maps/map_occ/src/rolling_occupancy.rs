@@ -1,17 +1,26 @@
 #![forbid(unsafe_code)]
 
 use std::hint;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use lingtu_map_io::common::{
     fast_map_with_capacity, CloudSlice, FastHashMap, MapError, MapResult,
-    LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
+    LT_MAP_CLOUD_XYZ_F32_INTERLEAVED, LT_MAP_CLOUD_XYZ_F32_SOA,
 };
 
-const OCC_WORKER_SPIN: u32 = 512;
-const OCC_MAIN_SPIN: u32 = 1_024;
+use crate::exploration_projection::{
+    finalize_exploration_projection, LtMapExplorationGridSummary, LtMapExplorationProjectionConfig,
+};
+
+const OCC_WORKER_SPIN_FAST: u32 = 256;
+const OCC_MAIN_SPIN_FAST: u32 = 512;
+const OCC_WORKER_SPIN_CONTENDED: u32 = 32;
+const OCC_MAIN_SPIN_CONTENDED: u32 = 64;
+const OCC_CONTENTION_DECAY_STEPS: u32 = 64;
+const OCC_MAX_DEFAULT_THREADS: usize = 3;
+const OCC_MAX_CONFIGURED_THREADS: usize = 8;
 const OCC_RAY_STEAL_CHUNK: usize = 128;
 
 #[repr(align(64))]
@@ -24,12 +33,29 @@ fn fast_floor_i64(x: f64) -> i64 {
 }
 
 #[inline]
-fn cached_hw_cores() -> usize {
-    static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| {
-        std::thread::available_parallelism()
+fn occ_max_threads() -> usize {
+    static MAX_THREADS: OnceLock<usize> = OnceLock::new();
+    *MAX_THREADS.get_or_init(|| {
+        let hw = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
+            .max(1);
+        for key in ["LINGTU_MAP_THREADS", "LINGTU_OCC_THREADS"] {
+            if let Ok(raw) = std::env::var(key) {
+                if let Ok(n) = raw.trim().parse::<usize>() {
+                    return n.clamp(1, OCC_MAX_CONFIGURED_THREADS.min(hw));
+                }
+            }
+        }
+        if hw <= 1 {
+            1
+        } else if hw <= 8 {
+            // Keep default threads bounded on 6-8 core embedded boards so sibling
+            // daemons (slamd/navd/driver) are not oversubscribed.
+            (hw / 2).clamp(2, OCC_MAX_DEFAULT_THREADS).min(hw)
+        } else {
+            (hw / 2).clamp(2, OCC_MAX_CONFIGURED_THREADS)
+        }
     })
 }
 
@@ -400,11 +426,23 @@ struct OccRayWorkerOut {
     touched: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct EpEntry {
     physical: u32,
     total: u32,
     hits: u32,
+    bounds_idx: u32,
+}
+
+impl Default for EpEntry {
+    fn default() -> Self {
+        Self {
+            physical: 0,
+            total: 0,
+            hits: 0,
+            bounds_idx: u32::MAX,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -423,6 +461,7 @@ struct FlatEndpointTable {
     gen: u32,
     last_unique: usize,
     entries: Vec<EpEntry>,
+    entry_bounds: Vec<[f64; 6]>,
     sort_tmp: Vec<EpEntry>,
 }
 
@@ -435,6 +474,7 @@ impl FlatEndpointTable {
             gen: 0,
             last_unique: 0,
             entries: Vec::new(),
+            entry_bounds: Vec::new(),
             sort_tmp: Vec::new(),
         }
     }
@@ -447,6 +487,7 @@ impl FlatEndpointTable {
 
     fn prepare(&mut self, point_count: usize) {
         self.entries.clear();
+        self.entry_bounds.clear();
         let hint = if self.last_unique > 0 {
             self.last_unique + (self.last_unique >> 2)
         } else {
@@ -498,7 +539,7 @@ impl FlatEndpointTable {
     }
 
     #[inline(always)]
-    fn record(&mut self, physical: usize, reached_hit: bool) {
+    fn record_hit(&mut self, physical: usize, reached_hit: bool, hx: f64, hy: f64, hz: f64) {
         let p = physical as u32;
         let hit_inc = u32::from(reached_hit);
         let cur_gen = self.gen;
@@ -508,6 +549,13 @@ impl FlatEndpointTable {
             let s = self.slots[slot];
             if s.gen != cur_gen {
                 let idx = self.entries.len() as u32;
+                let bounds_idx = if reached_hit {
+                    let b_idx = self.entry_bounds.len() as u32;
+                    self.entry_bounds.push([hx, hy, hz, hx, hy, hz]);
+                    b_idx
+                } else {
+                    u32::MAX
+                };
                 self.slots[slot] = EpSlot {
                     physical: p,
                     entry_idx: idx,
@@ -517,6 +565,7 @@ impl FlatEndpointTable {
                     physical: p,
                     total: 1,
                     hits: hit_inc,
+                    bounds_idx,
                 });
                 if self.entries.len() >= self.grow_at {
                     self.grow();
@@ -526,7 +575,22 @@ impl FlatEndpointTable {
             if s.physical == p {
                 let e = &mut self.entries[s.entry_idx as usize];
                 e.total += 1;
-                e.hits += hit_inc;
+                if reached_hit {
+                    e.hits += 1;
+                    if e.bounds_idx == u32::MAX {
+                        let b_idx = self.entry_bounds.len() as u32;
+                        self.entry_bounds.push([hx, hy, hz, hx, hy, hz]);
+                        e.bounds_idx = b_idx;
+                    } else {
+                        let b = &mut self.entry_bounds[e.bounds_idx as usize];
+                        b[0] = b[0].min(hx);
+                        b[1] = b[1].min(hy);
+                        b[2] = b[2].min(hz);
+                        b[3] = b[3].max(hx);
+                        b[4] = b[4].max(hy);
+                        b[5] = b[5].max(hz);
+                    }
+                }
                 return;
             }
             slot = (slot + 1) & mask;
@@ -647,6 +711,7 @@ struct OccRayPoolShared {
     done_workers: CachePadded<AtomicUsize>,
     sleeping_workers: CachePadded<AtomicUsize>,
     main_sleeping: CachePadded<AtomicBool>,
+    contention_decay: AtomicU32,
     cv_work: Condvar,
     done_mu: Mutex<()>,
     cv_done: Condvar,
@@ -683,6 +748,7 @@ impl OccRayPool {
             done_workers: CachePadded(AtomicUsize::new(0)),
             sleeping_workers: CachePadded(AtomicUsize::new(0)),
             main_sleeping: CachePadded(AtomicBool::new(false)),
+            contention_decay: AtomicU32::new(0),
             cv_work: Condvar::new(),
             done_mu: Mutex::new(()),
             cv_done: Condvar::new(),
@@ -696,7 +762,12 @@ impl OccRayPool {
                 loop {
                     let mut gen = s.generation.0.load(Ordering::Acquire);
                     if gen == seen_gen {
-                        for _ in 0..OCC_WORKER_SPIN {
+                        let spin_budget = if s.contention_decay.load(Ordering::Relaxed) > 0 {
+                            OCC_WORKER_SPIN_CONTENDED
+                        } else {
+                            OCC_WORKER_SPIN_FAST
+                        };
+                        for _ in 0..spin_budget {
                             hint::spin_loop();
                             gen = s.generation.0.load(Ordering::Acquire);
                             if gen != seen_gen {
@@ -843,8 +914,14 @@ impl OccRayPool {
         }
 
         let mut done = self.shared.done_workers.0.load(Ordering::Acquire);
+        let decayed = self.shared.contention_decay.load(Ordering::Relaxed);
+        let main_spin = if decayed > 0 {
+            OCC_MAIN_SPIN_CONTENDED
+        } else {
+            OCC_MAIN_SPIN_FAST
+        };
         if done < active {
-            for _ in 0..OCC_MAIN_SPIN {
+            for _ in 0..main_spin {
                 hint::spin_loop();
                 done = self.shared.done_workers.0.load(Ordering::Acquire);
                 if done == active {
@@ -853,12 +930,21 @@ impl OccRayPool {
             }
         }
         if done < active {
+            // External preemption stalled a worker beyond spin budget: drop spin
+            // immediately so sibling daemons on shared ARM64 cores are not starved.
+            self.shared
+                .contention_decay
+                .store(OCC_CONTENTION_DECAY_STEPS, Ordering::Relaxed);
             let mut guard = self.shared.done_mu.lock().unwrap();
             self.shared.main_sleeping.0.store(true, Ordering::SeqCst);
             while self.shared.done_workers.0.load(Ordering::SeqCst) < active {
                 guard = self.shared.cv_done.wait(guard).unwrap();
             }
             self.shared.main_sleeping.0.store(false, Ordering::Relaxed);
+        } else if decayed > 0 {
+            self.shared
+                .contention_decay
+                .store(decayed - 1, Ordering::Relaxed);
         }
         {
             let mut st = self.shared.state.lock().unwrap();
@@ -2215,6 +2301,7 @@ impl RollingOccupancyGrid {
             self.ray_ep_summary[ep_wi >> 6] = 0;
         }
         self.ep_table.entries.clear();
+        self.ep_table.entry_bounds.clear();
         self.ray_jobs.clear();
     }
 
@@ -2363,8 +2450,14 @@ impl RollingOccupancyGrid {
         let fast_f32_interleaved = cloud.layout == LT_MAP_CLOUD_XYZ_F32_INTERLEAVED
             && cloud.precise_xyz.is_none()
             && cloud.interleaved.len() >= cloud.point_count.saturating_mul(3);
+        let fast_f32_soa = cloud.layout == LT_MAP_CLOUD_XYZ_F32_SOA
+            && cloud.precise_xyz.is_none()
+            && cloud.x.len() >= cloud.point_count
+            && cloud.y.len() >= cloud.point_count
+            && cloud.z.len() >= cloud.point_count;
 
-        // Pass 1: ingest endpoints, record hit bounds + ray_endpoint_bits, and queue ray jobs.
+        // Pass 1: ingest endpoints, accumulate per-cell hit bounds in L2-resident
+        // `ep_table`, mark `ray_endpoint_bits`, and queue ray jobs.
         for point in 0..cloud.point_count {
             let (mut hit_x, mut hit_y, mut hit_z) = if fast_f32_interleaved {
                 let b = point * 3;
@@ -2372,6 +2465,12 @@ impl RollingOccupancyGrid {
                     cloud.interleaved[b] as f64,
                     cloud.interleaved[b + 1] as f64,
                     cloud.interleaved[b + 2] as f64,
+                )
+            } else if fast_f32_soa {
+                (
+                    cloud.x[point] as f64,
+                    cloud.y[point] as f64,
+                    cloud.z[point] as f64,
                 )
             } else {
                 match cloud.read_f64_checked(point) {
@@ -2464,37 +2563,8 @@ impl RollingOccupancyGrid {
             stats.accepted_points += 1;
             let reached_hit = has_hit && endpoint_coord == hit_coord;
             let endpoint = self.physical_index(endpoint_coord);
-            if reached_hit {
-                use std::collections::hash_map::Entry;
-                match self.hit_bounds.entry(endpoint as u32) {
-                    Entry::Vacant(v) => {
-                        v.insert([hit_x, hit_y, hit_z, hit_x, hit_y, hit_z]);
-                        self.cells[endpoint].has_hit_bounds = true;
-                        set_bit(&mut self.stable_free_bits, endpoint, false);
-                        self.collision_dirty = true;
-                    }
-                    Entry::Occupied(mut o) => {
-                        let b = o.get_mut();
-                        if hit_x < b[0]
-                            || hit_y < b[1]
-                            || hit_z < b[2]
-                            || hit_x > b[3]
-                            || hit_y > b[4]
-                            || hit_z > b[5]
-                        {
-                            b[0] = b[0].min(hit_x);
-                            b[1] = b[1].min(hit_y);
-                            b[2] = b[2].min(hit_z);
-                            b[3] = b[3].max(hit_x);
-                            b[4] = b[4].max(hit_y);
-                            b[5] = b[5].max(hit_z);
-                            self.collision_dirty = true;
-                        }
-                    }
-                }
-            }
-
-            self.ep_table.record(endpoint, reached_hit);
+            self.ep_table
+                .record_hit(endpoint, reached_hit, hit_x, hit_y, hit_z);
             let ep_wi = endpoint >> 6;
             let ep_bit = 1u64 << (endpoint & 63);
             if (self.ray_ep_bits[ep_wi] & ep_bit) == 0 {
@@ -2525,8 +2595,8 @@ impl RollingOccupancyGrid {
                 let ep_bits = self.ray_ep_bits.as_slice();
                 let n_words = self.ray_free_bits.len();
                 let n_threads = if jobs.len() >= 2048 {
-                    let cores = cached_hw_cores();
-                    (cores / 2).clamp(1, 8).min(jobs.len() / 1024).max(1)
+                    let cap = occ_max_threads();
+                    cap.min(jobs.len() / 1024).max(1)
                 } else {
                     1
                 };
@@ -2554,8 +2624,7 @@ impl RollingOccupancyGrid {
                 } else {
                     let extra = n_threads - 1;
                     let pool = self.ray_pool.get_or_insert_with(|| {
-                        let cores = cached_hw_cores();
-                        let max_extra = (cores / 2).clamp(1, 8).saturating_sub(1).max(1);
+                        let max_extra = occ_max_threads().saturating_sub(1).max(1);
                         OccRayPool::new(max_extra)
                     });
                     let active_extra = extra.min(pool.num_workers);
@@ -2623,14 +2692,46 @@ impl RollingOccupancyGrid {
         let hit_lo = self.config.hit_log_odds;
         let miss_lo = self.config.miss_log_odds;
 
-        // Pass 3a: resolve all endpoints in ascending physical order (exact majority vote).
+        // Pass 3a: resolve all endpoints in ascending physical order (exact majority vote)
+        // and merge deduplicated per-cell hit bounds once per unique hit voxel.
         self.ep_table.last_unique = self.ep_table.entries.len();
         self.ep_table.sort_by_physical();
         let touched = std::mem::take(&mut self.ep_table.entries);
+        let entry_bounds = std::mem::take(&mut self.ep_table.entry_bounds);
         for &entry in &touched {
             let physical = entry.physical as usize;
             let total = entry.total;
             let hits = entry.hits;
+            if entry.bounds_idx != u32::MAX {
+                use std::collections::hash_map::Entry;
+                let nb = entry_bounds[entry.bounds_idx as usize];
+                match self.hit_bounds.entry(entry.physical) {
+                    Entry::Vacant(v) => {
+                        v.insert(nb);
+                        self.cells[physical].has_hit_bounds = true;
+                        set_bit(&mut self.stable_free_bits, physical, false);
+                        self.collision_dirty = true;
+                    }
+                    Entry::Occupied(mut o) => {
+                        let b = o.get_mut();
+                        if nb[0] < b[0]
+                            || nb[1] < b[1]
+                            || nb[2] < b[2]
+                            || nb[3] > b[3]
+                            || nb[4] > b[4]
+                            || nb[5] > b[5]
+                        {
+                            b[0] = b[0].min(nb[0]);
+                            b[1] = b[1].min(nb[1]);
+                            b[2] = b[2].min(nb[2]);
+                            b[3] = b[3].max(nb[3]);
+                            b[4] = b[4].max(nb[4]);
+                            b[5] = b[5].max(nb[5]);
+                            self.collision_dirty = true;
+                        }
+                    }
+                }
+            }
             let hit = hits >= total - hits;
             let (was_stable_occ, was_stable_free, was_unresolved_occ, cur_lo) = {
                 let cell = &mut self.cells[physical];
@@ -2660,6 +2761,7 @@ impl RollingOccupancyGrid {
                 {
                     if let Err(err) = self.refresh_membership(physical) {
                         self.ep_table.entries = touched;
+                        self.ep_table.entry_bounds = entry_bounds;
                         self.cleanup_touched();
                         if traced_free_rays {
                             self.ray_free_bits.fill(0);
@@ -2693,6 +2795,7 @@ impl RollingOccupancyGrid {
                 if !(unchanged_occ || unchanged_free) {
                     if let Err(err) = self.refresh_membership(physical) {
                         self.ep_table.entries = touched;
+                        self.ep_table.entry_bounds = entry_bounds;
                         self.cleanup_touched();
                         if traced_free_rays {
                             self.ray_free_bits.fill(0);
@@ -2725,6 +2828,7 @@ impl RollingOccupancyGrid {
                     self.cells[physical].log_odds = min_lo;
                     if let Err(err) = self.refresh_membership(physical) {
                         self.ep_table.entries = touched;
+                        self.ep_table.entry_bounds = entry_bounds;
                         self.cleanup_touched();
                         if traced_free_rays {
                             self.ray_free_bits.fill(0);
@@ -2750,6 +2854,7 @@ impl RollingOccupancyGrid {
             }
             if let Err(err) = self.refresh_membership(physical) {
                 self.ep_table.entries = touched;
+                self.ep_table.entry_bounds = entry_bounds;
                 self.cleanup_touched();
                 if traced_free_rays {
                     self.ray_free_bits.fill(0);
@@ -2765,6 +2870,8 @@ impl RollingOccupancyGrid {
         }
         self.ep_table.entries = touched;
         self.ep_table.entries.clear();
+        self.ep_table.entry_bounds = entry_bounds;
+        self.ep_table.entry_bounds.clear();
 
         // Pass 3b: strictly ascending sequential sweep over pure ray-free cells (`hits == 0`).
         // Skip already-stable-free cells 64 voxels at a time via `stable_free_bits` without
@@ -3171,7 +3278,155 @@ impl RollingOccupancyGrid {
         })
     }
 
+    /// Direct 3D packed-bitmap -> 2D exploration grid projection with circular inflation,
+    /// avoiding a multi-megabyte full 3D `snapshot()` allocation every frame.
+    pub fn project_exploration_2d_into(
+        &self,
+        config: &LtMapExplorationProjectionConfig,
+        grid_data_out: &mut [f32],
+        observed_out: &mut [u8],
+    ) -> MapResult<LtMapExplorationGridSummary> {
+        if !config.robot_z_m.is_finite()
+            || !config.obstacle_min_z_m.is_finite()
+            || !config.obstacle_max_z_m.is_finite()
+            || !config.inflation_radius_m.is_finite()
+            || config.obstacle_min_z_m > config.obstacle_max_z_m
+            || config.inflation_radius_m < 0.0
+        {
+            return Err(MapError::invalid_arg(
+                "exploration projection configuration is invalid",
+            ));
+        }
+
+        let sx = self.config.size_x as usize;
+        let sy = self.config.size_y as usize;
+        let sz = self.config.size_z as usize;
+        let plane = sx
+            .checked_mul(sy)
+            .ok_or_else(|| MapError::overflow("exploration grid cell count overflow"))?;
+        if grid_data_out.len() < plane || observed_out.len() < plane {
+            return Err(MapError::capacity(
+                "exploration grid output buffer is smaller than size_x * size_y",
+            ));
+        }
+
+        let data = &mut grid_data_out[..plane];
+        let observed = &mut observed_out[..plane];
+        data.fill(0.0);
+        observed.fill(0);
+        let mut occupied = vec![0u8; plane];
+
+        let ring_x = self.ring_x as usize;
+        let first_len = sx - ring_x;
+        let project_span = |mut phys_bit: usize,
+                            mut logical_x: usize,
+                            mut count: usize,
+                            dst_data: &mut [f32],
+                            dst_obs: &mut [u8],
+                            dst_occ: &mut [u8]| {
+            while count > 0 {
+                let word_idx = phys_bit / BITS_PER_WORD;
+                let bit_off = phys_bit % BITS_PER_WORD;
+                let chunk = count.min(BITS_PER_WORD - bit_off);
+                let mask = if chunk == BITS_PER_WORD {
+                    !0u64
+                } else {
+                    (1u64 << chunk) - 1
+                };
+                let mut occ = (self.measured_occupied_bits[word_idx] >> bit_off) & mask;
+                let mut free = (self.known_free_bits[word_idx] >> bit_off) & mask;
+                if (occ | free) != 0 {
+                    while occ != 0 {
+                        let bit = occ.trailing_zeros() as usize;
+                        let col = logical_x + bit;
+                        dst_occ[col] = 1;
+                        dst_data[col] = 100.0;
+                        dst_obs[col] = 1;
+                        occ &= occ - 1;
+                    }
+                    while free != 0 {
+                        let bit = free.trailing_zeros() as usize;
+                        dst_obs[logical_x + bit] = 1;
+                        free &= free - 1;
+                    }
+                }
+                phys_bit += chunk;
+                logical_x += chunk;
+                count -= chunk;
+            }
+        };
+
+        for lz in 0..sz {
+            let center_z =
+                (self.origin_z_m + ((lz as f32 + 0.5_f32) as f64) * self.config.resolution_m) as f32;
+            let relative_z = center_z - config.robot_z_m;
+            if relative_z < config.obstacle_min_z_m || relative_z > config.obstacle_max_z_m {
+                continue;
+            }
+            let mut pz = (lz as i32) + self.ring_z;
+            if pz >= self.config.size_z {
+                pz -= self.config.size_z;
+            }
+            let phys_plane = (pz as usize) * plane;
+            for ly in 0..self.config.size_y {
+                let mut py = ly + self.ring_y;
+                if py >= self.config.size_y {
+                    py -= self.config.size_y;
+                }
+                let phys_row = phys_plane + (py as usize) * sx;
+                let dst_start = (ly as usize) * sx;
+                let dst_end = dst_start + sx;
+                project_span(
+                    phys_row + ring_x,
+                    0,
+                    first_len,
+                    &mut data[dst_start..dst_end],
+                    &mut observed[dst_start..dst_end],
+                    &mut occupied[dst_start..dst_end],
+                );
+                if ring_x > 0 {
+                    project_span(
+                        phys_row,
+                        first_len,
+                        ring_x,
+                        &mut data[dst_start..dst_end],
+                        &mut observed[dst_start..dst_end],
+                        &mut occupied[dst_start..dst_end],
+                    );
+                }
+            }
+        }
+
+        finalize_exploration_projection(
+            &occupied,
+            self.config.size_x,
+            self.config.size_y,
+            self.config.resolution_m,
+            self.origin_x_m,
+            self.origin_y_m,
+            config.inflation_radius_m,
+            data,
+            observed,
+        )
+    }
+
     pub fn inflated_snapshot(&self) -> RollingInflatedSnapshot {
+        self.inflated_snapshot_impl(None)
+    }
+
+    pub fn inflated_snapshot_within_xy(
+        &self,
+        center_x: f64,
+        center_y: f64,
+        radius_m: f64,
+    ) -> RollingInflatedSnapshot {
+        self.inflated_snapshot_impl(Some((center_x, center_y, radius_m * radius_m)))
+    }
+
+    fn inflated_snapshot_impl(
+        &self,
+        xy_filter: Option<(f64, f64, f64)>,
+    ) -> RollingInflatedSnapshot {
         let packed_len = packed_byte_count(self.cells.len());
         let mut occupied_bits = vec![0u8; packed_len];
         let mut measured_occupied_bits = vec![0u8; packed_len];
@@ -3181,12 +3436,14 @@ impl RollingOccupancyGrid {
             if self.ring_x == 0 && self.ring_y == 0 && self.ring_z == 0 {
                 let mut byte = 0usize;
                 for &word in physical_bits {
-                    let mut shift = 0u32;
-                    while shift < 64 && byte < logical_bits.len() {
-                        logical_bits[byte] = (word >> shift) as u8;
-                        byte += 1;
-                        shift += 8;
+                    let rem = logical_bits.len() - byte;
+                    if rem == 0 {
+                        break;
                     }
+                    let le = word.to_le_bytes();
+                    let take = rem.min(8);
+                    logical_bits[byte..byte + take].copy_from_slice(&le[..take]);
+                    byte += take;
                 }
                 return;
             }
@@ -3240,6 +3497,13 @@ impl RollingOccupancyGrid {
             let physical = physical_u32 as usize;
             if !bit_set(&self.measured_occupied_bits, physical) {
                 continue;
+            }
+            if let Some((cx, cy, r2)) = xy_filter {
+                let dx = 0.5 * (stored[0] + stored[3]) - cx;
+                let dy = 0.5 * (stored[1] + stored[4]) - cy;
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
             }
             let logical = self.physical_to_logical(physical);
             hit_bounds.push(LtMapCollisionHitBounds {

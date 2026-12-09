@@ -95,6 +95,28 @@ pub struct LiveEngineStats {
     pub last_error: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveIngestMask {
+    pub decode_points: bool,
+    pub voxel: bool,
+    pub occupancy: bool,
+    pub accumulated: bool,
+}
+
+impl LiveIngestMask {
+    pub const ALL: Self = Self {
+        decode_points: true,
+        voxel: true,
+        occupancy: true,
+        accumulated: true,
+    };
+
+    #[inline]
+    pub fn needs_points(self) -> bool {
+        self.decode_points || self.voxel || self.occupancy || self.accumulated
+    }
+}
+
 pub struct LiveMapEngine {
     cfg: LiveEngineConfig,
     voxel: VoxelLayer,
@@ -210,6 +232,13 @@ impl LiveMapEngine {
     }
 
     pub fn ingest_observation(&mut self, obs: &msg::MapObservation) {
+        self.ingest_observation_masked(obs, LiveIngestMask::ALL);
+    }
+
+    /// Ingest a SLAM observation while updating only spatial layers that have
+    /// active subscribers (`LiveIngestMask`). Avoids running redundant 3D raycasts
+    /// when downstream consumers (e.g. `navd` / `traversability`) maintain their own grids.
+    pub fn ingest_observation_masked(&mut self, obs: &msg::MapObservation, mask: LiveIngestMask) {
         self.stats.accepted_observations += 1;
         let frame = if obs.header.frame_id.is_empty() {
             "map"
@@ -250,84 +279,96 @@ impl LiveMapEngine {
             orientation: obs.map_sensor.rotation.clone(),
         };
 
-        let scan_in_map_frame = !obs.scan.header.frame_id.is_empty()
-            && obs.scan.header.frame_id == frame;
-        if let Err(err) = decode_transformed_xyz_soa(
-            &obs.scan,
-            if scan_in_map_frame {
-                None
-            } else {
-                Some(&obs.map_sensor)
-            },
-            &mut self.last_x,
-            &mut self.last_y,
-            &mut self.last_z,
-        ) {
-            self.stats.last_error = err;
-            return;
-        }
-        let point_count = self.last_x.len();
-
-        let slice = CloudSlice {
-            point_count,
-            layout: LT_MAP_CLOUD_XYZ_F32_SOA,
-            interleaved: &[],
-            x: &self.last_x,
-            y: &self.last_y,
-            z: &self.last_z,
-            precise_xyz: None,
-        };
-
-        let vox_params = LtMapVoxelFrameParams {
-            stamp_ns: self.last_stamp_ns,
-            sensor_origin_x_m: self.last_sensor_origin[0],
-            sensor_origin_y_m: self.last_sensor_origin[1],
-            sensor_origin_z_m: self.last_sensor_origin[2],
-            column_carving_min_z_m: -0.7,
-            column_carving_max_z_m: 1.8,
-            column_carving_z_range_enabled: 0,
-            _pad: [0; 7],
-        };
-        match self.voxel.update(&slice, frame, &vox_params, None) {
-            Ok(vstats) => self.stats.voxel_cells = vstats.total_voxels as u64,
-            Err(e) => self.stats.last_error = e.message,
-        }
-
-        let occ_params = LtMapRollingOccFrameParams {
-            stamp_ns: self.last_stamp_ns,
-            decay_stamp_ns: self.last_stamp_ns,
-            sensor_origin_x_m: self.last_sensor_origin[0],
-            sensor_origin_y_m: self.last_sensor_origin[1],
-            sensor_origin_z_m: self.last_sensor_origin[2],
-        };
-        if let Err(e) = self.occupancy.update(&slice, frame, &occ_params) {
-            self.stats.last_error = e.message;
-        }
-
-        // Feed accumulated persistent block grid with sparse ray updates.
-        if point_count > 0 {
-            self.scratch_hits.clear();
-            self.scratch_hits.reserve(point_count * 3);
-            for i in 0..point_count {
-                self.scratch_hits.push(self.last_x[i]);
-                self.scratch_hits.push(self.last_y[i]);
-                self.scratch_hits.push(self.last_z[i]);
+        let point_count: usize;
+        if mask.needs_points() {
+            let scan_in_map_frame = !obs.scan.header.frame_id.is_empty()
+                && obs.scan.header.frame_id == frame;
+            if let Err(err) = decode_transformed_xyz_soa(
+                &obs.scan,
+                if scan_in_map_frame {
+                    None
+                } else {
+                    Some(&obs.map_sensor)
+                },
+                &mut self.last_x,
+                &mut self.last_y,
+                &mut self.last_z,
+            ) {
+                self.stats.last_error = err;
+                return;
             }
-            self.accumulated.set_frame(frame);
-            self.accumulated.set_stamp_ns(self.last_stamp_ns);
-            let origin = [
-                self.last_sensor_origin[0] as f32,
-                self.last_sensor_origin[1] as f32,
-                self.last_sensor_origin[2] as f32,
-            ];
-            let _ = self.accumulated.insert_rays(
-                None,
-                Some(origin),
-                &self.scratch_hits,
+            point_count = self.last_x.len();
+
+            let slice = CloudSlice {
                 point_count,
-                self.cfg.occ_max_ray_range_m as f32,
-            );
-            self.stats.accumulated_cells = self.accumulated.cell_count() as u64;
+                layout: LT_MAP_CLOUD_XYZ_F32_SOA,
+                interleaved: &[],
+                x: &self.last_x,
+                y: &self.last_y,
+                z: &self.last_z,
+                precise_xyz: None,
+            };
+
+            if mask.voxel {
+                let vox_params = LtMapVoxelFrameParams {
+                    stamp_ns: self.last_stamp_ns,
+                    sensor_origin_x_m: self.last_sensor_origin[0],
+                    sensor_origin_y_m: self.last_sensor_origin[1],
+                    sensor_origin_z_m: self.last_sensor_origin[2],
+                    column_carving_min_z_m: -0.7,
+                    column_carving_max_z_m: 1.8,
+                    column_carving_z_range_enabled: 0,
+                    _pad: [0; 7],
+                };
+                match self.voxel.update(&slice, frame, &vox_params, None) {
+                    Ok(vstats) => self.stats.voxel_cells = vstats.total_voxels as u64,
+                    Err(e) => self.stats.last_error = e.message,
+                }
+            }
+
+            if mask.occupancy {
+                let occ_params = LtMapRollingOccFrameParams {
+                    stamp_ns: self.last_stamp_ns,
+                    decay_stamp_ns: self.last_stamp_ns,
+                    sensor_origin_x_m: self.last_sensor_origin[0],
+                    sensor_origin_y_m: self.last_sensor_origin[1],
+                    sensor_origin_z_m: self.last_sensor_origin[2],
+                };
+                if let Err(e) = self.occupancy.update(&slice, frame, &occ_params) {
+                    self.stats.last_error = e.message;
+                }
+            }
+
+            // Feed accumulated persistent block grid with sparse ray updates.
+            if mask.accumulated && point_count > 0 {
+                self.scratch_hits.clear();
+                self.scratch_hits.reserve(point_count * 3);
+                for i in 0..point_count {
+                    self.scratch_hits.push(self.last_x[i]);
+                    self.scratch_hits.push(self.last_y[i]);
+                    self.scratch_hits.push(self.last_z[i]);
+                }
+                self.accumulated.set_frame(frame);
+                self.accumulated.set_stamp_ns(self.last_stamp_ns);
+                let origin = [
+                    self.last_sensor_origin[0] as f32,
+                    self.last_sensor_origin[1] as f32,
+                    self.last_sensor_origin[2] as f32,
+                ];
+                let _ = self.accumulated.insert_rays(
+                    None,
+                    Some(origin),
+                    &self.scratch_hits,
+                    point_count,
+                    self.cfg.occ_max_ray_range_m as f32,
+                );
+                self.stats.accumulated_cells = self.accumulated.cell_count() as u64;
+            }
+        } else {
+            self.last_x.clear();
+            self.last_y.clear();
+            self.last_z.clear();
+            point_count = (obs.scan.width as usize).saturating_mul(obs.scan.height.max(1) as usize);
         }
 
         self.stats.live = true;
@@ -395,31 +436,31 @@ impl LiveMapEngine {
     }
 
     pub fn build_local_collision(&self) -> msg::MapCollisionLayer {
-        let snap = self.occupancy.inflated_snapshot();
+        let snap = self.occupancy.inflated_snapshot_within_xy(
+            self.last_pose.position.x,
+            self.last_pose.position.y,
+            COLLISION_TERRAIN_RADIUS_M,
+        );
         let max_x = snap.origin_x_m + (snap.size_x as f64) * snap.resolution_m;
         let max_y = snap.origin_y_m + (snap.size_y as f64) * snap.resolution_m;
         let max_z = snap.origin_z_m + (snap.size_z as f64) * snap.resolution_m;
-        let radius_sq = COLLISION_TERRAIN_RADIUS_M * COLLISION_TERRAIN_RADIUS_M;
-        let mut hit_bounds = Vec::with_capacity(snap.hit_bounds.len());
-        for hb in &snap.hit_bounds {
-            let dx = 0.5 * (hb.min_x + hb.max_x) - self.last_pose.position.x;
-            let dy = 0.5 * (hb.min_y + hb.max_y) - self.last_pose.position.y;
-            if dx * dx + dy * dy <= radius_sq {
-                hit_bounds.push(msg::MapCollisionHitBounds {
-                    cell_index: hb.cell_index,
-                    minimum: msg::Point {
-                        x: hb.min_x,
-                        y: hb.min_y,
-                        z: hb.min_z,
-                    },
-                    maximum: msg::Point {
-                        x: hb.max_x,
-                        y: hb.max_y,
-                        z: hb.max_z,
-                    },
-                });
-            }
-        }
+        let hit_bounds = snap
+            .hit_bounds
+            .into_iter()
+            .map(|hb| msg::MapCollisionHitBounds {
+                cell_index: hb.cell_index,
+                minimum: msg::Point {
+                    x: hb.min_x,
+                    y: hb.min_y,
+                    z: hb.min_z,
+                },
+                maximum: msg::Point {
+                    x: hb.max_x,
+                    y: hb.max_y,
+                    z: hb.max_z,
+                },
+            })
+            .collect();
         msg::MapCollisionLayer {
             header: self.header(),
             reset_epoch: self.stats.reset_epoch,
@@ -485,10 +526,12 @@ impl LiveMapEngine {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 continue;
             }
-            data.extend_from_slice(&x.to_le_bytes());
-            data.extend_from_slice(&y.to_le_bytes());
-            data.extend_from_slice(&z.to_le_bytes());
-            data.extend_from_slice(&prob.to_le_bytes());
+            let mut rec = [0u8; 16];
+            rec[0..4].copy_from_slice(&x.to_le_bytes());
+            rec[4..8].copy_from_slice(&y.to_le_bytes());
+            rec[8..12].copy_from_slice(&z.to_le_bytes());
+            rec[12..16].copy_from_slice(&prob.to_le_bytes());
+            data.extend_from_slice(&rec);
             count += 1;
         }
         let header = self.header();
@@ -682,9 +725,11 @@ fn build_xyz_cloud_layer(
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             continue;
         }
-        data.extend_from_slice(&x.to_le_bytes());
-        data.extend_from_slice(&y.to_le_bytes());
-        data.extend_from_slice(&z.to_le_bytes());
+        let mut rec = [0u8; 12];
+        rec[0..4].copy_from_slice(&x.to_le_bytes());
+        rec[4..8].copy_from_slice(&y.to_le_bytes());
+        rec[8..12].copy_from_slice(&z.to_le_bytes());
+        data.extend_from_slice(&rec);
         count += 1;
     }
     msg::MapCloudLayer {
@@ -953,5 +998,54 @@ mod tests {
         assert!((xs[0] - 1.25).abs() < 1e-4);
         assert!((ys[0] + 0.5).abs() < 1e-4);
         assert!((zs[0] - 0.25).abs() < 1e-4);
+    }
+
+    // Idle mask must skip heavy spatial updates while preserving observation metadata.
+    #[test]
+    fn masked_ingest_skips_unsubscribed_layers() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let obs = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 4,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 0.0, y: 0.0, z: 0.35 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 0.0, y: 0.0, z: 0.35 },
+            scan: pack_xyz_cloud("map", &[[2.0, 0.0, 0.5], [2.5, 0.5, 0.6]]),
+            pose_confidence: 0.9,
+            localization_quality: 0.9,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        let idle = LiveIngestMask {
+            decode_points: false,
+            voxel: false,
+            occupancy: false,
+            accumulated: false,
+        };
+        engine.ingest_observation_masked(&obs, idle);
+        assert!(engine.stats().live);
+        assert_eq!(engine.stats().generation, 1);
+        assert_eq!(engine.stats().live_points, 2);
+        assert_eq!(engine.stats().voxel_cells, 0);
+        assert_eq!(engine.stats().accumulated_cells, 0);
+
+        let voxel_only = LiveIngestMask {
+            decode_points: true,
+            voxel: true,
+            occupancy: false,
+            accumulated: false,
+        };
+        engine.ingest_observation_masked(&obs, voxel_only);
+        assert_eq!(engine.stats().generation, 2);
+        assert!(engine.stats().voxel_cells > 0);
+        assert_eq!(engine.stats().accumulated_cells, 0);
     }
 }

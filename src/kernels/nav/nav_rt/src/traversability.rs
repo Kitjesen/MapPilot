@@ -4,9 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use lingtu_map_core_rs::common::{CloudSlice, LT_MAP_CLOUD_XYZ_F32_INTERLEAVED};
-use lingtu_map_core_rs::exploration_projection::{
-    project_exploration_grid_into, LtMapExplorationProjectionConfig, RollingSnapshotInput,
-};
+use lingtu_map_core_rs::exploration_projection::LtMapExplorationProjectionConfig;
 use lingtu_map_core_rs::rolling_occupancy::{
     LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
 };
@@ -985,32 +983,22 @@ impl RollingExplorationMap {
             sensor_origin_z_m: sensor_origin[2],
         };
         let _ = self.occ.update(&cloud, "map", &params).map_err(|e| e.message)?;
-        let snap = self.occ.snapshot();
-        let plane = (snap.size_x as usize) * (snap.size_y as usize);
+        let plane = (self.occ.config().size_x as usize) * (self.occ.config().size_y as usize);
         let mut grid_data = vec![0.0_f32; plane];
         let mut observed = vec![0u8; plane];
-        let input = RollingSnapshotInput {
-            resolution_m: snap.resolution_m,
-            size_x: snap.size_x,
-            size_y: snap.size_y,
-            size_z: snap.size_z,
-            origin_x_m: snap.origin_x_m,
-            origin_y_m: snap.origin_y_m,
-            origin_z_m: snap.origin_z_m,
-            state: &snap.state,
-        };
-        let summary = project_exploration_grid_into(
-            &input,
-            &LtMapExplorationProjectionConfig {
-                robot_z_m: robot_z as f32,
-                obstacle_min_z_m: self.obstacle_min_z,
-                obstacle_max_z_m: self.obstacle_max_z,
-                inflation_radius_m: self.inflation_radius_m,
-            },
-            &mut grid_data,
-            &mut observed,
-        )
-        .map_err(|e| e.message)?;
+        let summary = self
+            .occ
+            .project_exploration_2d_into(
+                &LtMapExplorationProjectionConfig {
+                    robot_z_m: robot_z as f32,
+                    obstacle_min_z_m: self.obstacle_min_z,
+                    obstacle_max_z_m: self.obstacle_max_z,
+                    inflation_radius_m: self.inflation_radius_m,
+                },
+                &mut grid_data,
+                &mut observed,
+            )
+            .map_err(|e| e.message)?;
         Ok(ExplorationSnapshotOut {
             grid: SafetyGrid2D {
                 rows: summary.meta.rows as usize,
@@ -1021,7 +1009,7 @@ impl RollingExplorationMap {
                 data: grid_data,
             },
             observed,
-            generation: snap.generation.max(1),
+            generation: self.occ.generation().max(1),
             stamp_ns: stamp_ns.max(1),
             free_cells: summary.free_cells,
             occupied_cells: summary.occupied_cells,

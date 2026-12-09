@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1010,6 +1010,7 @@ impl BusSession {
     ) -> Result<TypedPublisher<T>, String> {
         Ok(TypedPublisher {
             inner: self.declare_publisher(wire_key, qos)?,
+            last_encoded_len: AtomicUsize::new(0),
             _marker: PhantomData,
         })
     }
@@ -1619,6 +1620,9 @@ impl Drop for BusLivelinessToken {
 
 pub struct TypedPublisher<T: CdrEncode> {
     inner: BusPublisher,
+    /// Last encoded payload size used to skip the pre-count pass on small (< SHM threshold)
+    /// high-rate topics (`Odometry`, `Imu`, `TFMessage`, `FinalVelocityCommand`).
+    last_encoded_len: AtomicUsize,
     _marker: PhantomData<T>,
 }
 
@@ -1628,8 +1632,25 @@ impl<T: CdrEncode> TypedPublisher<T> {
     }
 
     pub fn publish_with_timestamp(&self, msg: &T, source_ts_ns: u64) -> Result<(), String> {
+        let prev_len = self.last_encoded_len.load(Ordering::Relaxed);
+        let use_single_pass =
+            !self.inner.shm_enabled || (prev_len > 0 && prev_len < SHM_MIN_PAYLOAD_BYTES);
+        if use_single_pass {
+            let cap = if prev_len > 0 {
+                prev_len.saturating_add(64)
+            } else {
+                256
+            };
+            let mut w = CdrWriter::with_capacity(cap);
+            msg.encode_cdr_into(&mut w);
+            let encoded = w.finish();
+            self.last_encoded_len.store(encoded.len(), Ordering::Relaxed);
+            return self.inner.publish_owned(encoded, source_ts_ns);
+        }
+
         let len = msg.encoded_cdr_len();
-        if self.inner.shm_enabled && len >= SHM_MIN_PAYLOAD_BYTES {
+        self.last_encoded_len.store(len, Ordering::Relaxed);
+        if len >= SHM_MIN_PAYLOAD_BYTES {
             self.inner
                 .publish_in_place(len, source_ts_ns, |slot| {
                     let _ = msg.encode_cdr_into_slice(slot);

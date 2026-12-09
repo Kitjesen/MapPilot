@@ -14,10 +14,11 @@ use std::thread::{self, JoinHandle};
 
 const MAX_DEFAULT_THREADS: usize = 4;
 const MAX_CONFIGURED_THREADS: usize = 8;
-// Adaptive hybrid spin: keep back-to-back per-frame phases sub-microsecond in single-stream
-// execution (~40-80 us), dropping to ~1 us immediately when `run_lock` detects oversubscription.
-const WORKER_SPIN_FAST: u32 = 4_000;
-const MAIN_SPIN_FAST: u32 = 8_000;
+// Bounded adaptive hybrid spin: keeps back-to-back per-frame phases fast when idle,
+// and drops immediately to low-spin (`64/128`) on either in-process `run_lock` contention
+// or external OS preemption (when the calling thread sleeps on `done_cv`).
+const WORKER_SPIN_FAST: u32 = 512;
+const MAIN_SPIN_FAST: u32 = 1_024;
 const WORKER_SPIN_CONTENDED: u32 = 64;
 const MAIN_SPIN_CONTENDED: u32 = 128;
 const CONTENTION_DECAY_STEPS: u32 = 64;
@@ -267,6 +268,11 @@ fn dispatch_tasks<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
         }
     }
     if done < num_workers {
+        // Worker stalled past spin budget (external daemon preemption on shared cores):
+        // drop spin immediately so sibling daemons (slamd/mapd/driver) are not starved.
+        pool_ref
+            .contention_decay
+            .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
         let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
         pool_ref.main_sleeping.store(true, Ordering::SeqCst);
         while pool_ref.done_workers.load(Ordering::SeqCst) < num_workers {

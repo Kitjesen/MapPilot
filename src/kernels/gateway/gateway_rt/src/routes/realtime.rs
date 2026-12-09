@@ -238,14 +238,14 @@ async fn handle_cloud_ws(
 
     // Send latest cached PCLD v2 binary frame immediately on connect if available.
     let initial_frames: Vec<bytes::Bytes> = {
-        let guard = state.cloud.lock();
         let mut out = Vec::new();
         if stream_filter != Some(2) {
-            if let Some(f) = &guard.latest_map_frame {
-                out.push(f.clone());
+            if let Some(f) = state.ensure_latest_map_frame() {
+                out.push(f);
             }
         }
         if stream_filter != Some(1) {
+            let guard = state.cloud.lock();
             if let Some(f) = &guard.latest_scan_frame {
                 out.push(f.clone());
             }
@@ -274,14 +274,14 @@ async fn handle_cloud_ws(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let resync_frames: Vec<bytes::Bytes> = {
-                            let guard = state.cloud.lock();
                             let mut out = Vec::new();
                             if stream_filter != Some(2) {
-                                if let Some(f) = &guard.latest_map_frame {
-                                    out.push(f.clone());
+                                if let Some(f) = state.ensure_latest_map_frame() {
+                                    out.push(f);
                                 }
                             }
                             if stream_filter != Some(1) {
+                                let guard = state.cloud.lock();
                                 if let Some(f) = &guard.latest_scan_frame {
                                     out.push(f.clone());
                                 }

@@ -1252,10 +1252,15 @@ pub fn apply_nav_goal_status(state: &GatewayState, status: &msg::NavigationGoalS
     );
 }
 
-fn extract_pointcloud2_xyz(cloud: &msg::PointCloud2) -> Vec<[f32; 3]> {
+fn extract_pointcloud2_xyz_into(
+    cloud: &msg::PointCloud2,
+    flat: &mut Vec<f32>,
+    out: &mut Vec<[f32; 3]>,
+) {
+    out.clear();
     let step = cloud.point_step as usize;
     if step == 0 || cloud.data.is_empty() {
-        return Vec::new();
+        return;
     }
     let mut off_x = None;
     let mut off_y = None;
@@ -1269,15 +1274,18 @@ fn extract_pointcloud2_xyz(cloud: &msg::PointCloud2) -> Vec<[f32; 3]> {
         }
     }
     let (Some(ox), Some(oy), Some(oz)) = (off_x, off_y, off_z) else {
-        return Vec::new();
+        return;
     };
     let count = (cloud.width as usize)
         .saturating_mul((cloud.height as usize).max(1))
         .min(cloud.data.len() / step);
     if count == 0 {
-        return Vec::new();
+        return;
     }
-    let mut flat = vec![0.0f32; count * 3];
+    let need = count * 3;
+    if flat.len() < need {
+        flat.resize(need, 0.0);
+    }
     let Ok(kept) = unpack_pointcloud2_xyz_strided(
         &cloud.data,
         count,
@@ -1286,14 +1294,14 @@ fn extract_pointcloud2_xyz(cloud: &msg::PointCloud2) -> Vec<[f32; 3]> {
         oy,
         oz,
         true,
-        &mut flat,
+        &mut flat[..need],
     ) else {
-        return Vec::new();
+        return;
     };
-    flat[..kept * 3]
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect()
+    out.reserve(kept);
+    for c in flat[..kept * 3].chunks_exact(3) {
+        out.push([c[0], c[1], c[2]]);
+    }
 }
 
 fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<GatewayState>) {
@@ -1365,12 +1373,13 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             topics::MAP_CLOUD.qos,
         )
         .ok();
-    let reg_cloud_sub = session
-        .declare_typed_subscriber::<msg::PointCloud2>(
-            topics::REGISTERED_CLOUD.wire_key,
-            topics::REGISTERED_CLOUD.qos,
-        )
-        .ok();
+    // Subscribe to high-rate live scans (`REGISTERED_CLOUD`) on demand only while
+    // WebSocket cloud viewers are attached, avoiding 10 Hz point-cloud decode overhead when idle.
+    let mut reg_cloud_sub: Option<lingtu_zenoh_bus::TypedSubscriber<msg::PointCloud2>> = None;
+    let mut reg_cloud_idle_since: Option<Instant> = None;
+    const REG_CLOUD_IDLE_GRACE: Duration = Duration::from_secs(5);
+    let mut scratch_flat: Vec<f32> = Vec::new();
+    let mut scratch_pts: Vec<[f32; 3]> = Vec::new();
     let imu_body_sub = session
         .declare_typed_subscriber::<msg::Imu>(topics::IMU_BODY.wire_key, topics::IMU_BODY.qos)
         .ok();
@@ -1564,29 +1573,48 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &map_cloud_sub {
             if let Ok(Some((cloud, _, _))) = sub.take_latest() {
-                let pts = extract_pointcloud2_xyz(&cloud);
-                if !pts.is_empty() {
+                extract_pointcloud2_xyz_into(&cloud, &mut scratch_flat, &mut scratch_pts);
+                if !scratch_pts.is_empty() {
                     let fid = if cloud.header.frame_id.is_empty() {
                         "map"
                     } else {
                         &cloud.header.frame_id
                     };
-                    let _ = state.ingest_points_pcld_v2(1, fid, &pts, false);
+                    let _ = state.ingest_points_lazy(1, fid, &scratch_pts, false);
                 }
             }
         }
 
-        if let Some(sub) = &reg_cloud_sub {
-            if let Ok(Some((cloud, _, _))) = sub.take_latest() {
-                let pts = extract_pointcloud2_xyz(&cloud);
-                if !pts.is_empty() {
-                    let fid = if cloud.header.frame_id.is_empty() {
-                        "map"
-                    } else {
-                        &cloud.header.frame_id
-                    };
-                    let _ = state.ingest_points_pcld_v2(2, fid, &pts, true);
+        let has_cloud_viewers = state.cloud_tx.receiver_count() > 0;
+        if has_cloud_viewers {
+            reg_cloud_idle_since = None;
+            if reg_cloud_sub.is_none() {
+                reg_cloud_sub = session
+                    .declare_typed_subscriber::<msg::PointCloud2>(
+                        topics::REGISTERED_CLOUD.wire_key,
+                        topics::REGISTERED_CLOUD.qos,
+                    )
+                    .ok();
+            }
+            if let Some(sub) = &reg_cloud_sub {
+                if let Ok(Some((cloud, _, _))) = sub.take_latest() {
+                    extract_pointcloud2_xyz_into(&cloud, &mut scratch_flat, &mut scratch_pts);
+                    if !scratch_pts.is_empty() {
+                        let fid = if cloud.header.frame_id.is_empty() {
+                            "map"
+                        } else {
+                            &cloud.header.frame_id
+                        };
+                        let _ = state.ingest_points_lazy(2, fid, &scratch_pts, true);
+                    }
                 }
+            }
+        } else if reg_cloud_sub.is_some() {
+            let idle_start = *reg_cloud_idle_since.get_or_insert_with(Instant::now);
+            if idle_start.elapsed() >= REG_CLOUD_IDLE_GRACE {
+                reg_cloud_sub = None;
+                reg_cloud_idle_since = None;
+                state.cloud.lock().latest_scan_frame = None;
             }
         }
 

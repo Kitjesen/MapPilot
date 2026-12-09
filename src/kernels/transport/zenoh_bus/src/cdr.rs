@@ -156,8 +156,9 @@ impl<'a> CdrWriter<'a> {
 
     #[inline]
     pub fn align(&mut self, n: usize) {
+        debug_assert!(n.is_power_of_two());
         let payload = self.len() - CDR_LE_HEADER.len();
-        let rem = payload % n;
+        let rem = payload & (n - 1);
         if rem != 0 {
             self.write_zeros(n - rem);
         }
@@ -343,8 +344,9 @@ impl<'a> CdrReader<'a> {
 
     #[inline]
     pub fn align(&mut self, n: usize) -> CdrResult<()> {
+        debug_assert!(n.is_power_of_two());
         let payload = self.pos - 4;
-        let rem = payload % n;
+        let rem = payload & (n - 1);
         if rem != 0 {
             let pad = n - rem;
             if pad > self.remaining() {

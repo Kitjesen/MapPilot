@@ -124,6 +124,10 @@ def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: s
     assert plan.native_process_environment["OMP_NUM_THREADS"] == "1"
     assert plan.native_process_environment["OPENBLAS_NUM_THREADS"] == "1"
     assert plan.native_process_environment["MKL_NUM_THREADS"] == "1"
+    assert plan.native_process_environment["LINGTU_SLAM_THREADS"] == "3"
+    assert plan.native_process_environment["LINGTU_NAV_THREADS"] == "3"
+    assert plan.native_process_environment["LINGTU_MAP_THREADS"] == "2"
+    assert plan.native_process_environment["LINGTU_GATEWAY_THREADS"] == "1"
     builder = host_builder_from_run_plan(plan)
     assert builder.module_names == plan.modules
 

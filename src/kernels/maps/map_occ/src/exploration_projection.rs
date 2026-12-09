@@ -134,8 +134,39 @@ pub fn project_exploration_grid_into(
         }
     }
 
-    let inflation_r = config.inflation_radius_m as f64;
-    let res = snapshot.resolution_m;
+    finalize_exploration_projection(
+        &occupied,
+        snapshot.size_x,
+        snapshot.size_y,
+        snapshot.resolution_m,
+        snapshot.origin_x_m,
+        snapshot.origin_y_m,
+        config.inflation_radius_m,
+        data,
+        observed,
+    )
+}
+
+/// Shared circular obstacle inflation + summary counting for both dense snapshot
+/// projection and direct packed-bitmap `RollingOccupancyGrid::project_exploration_2d_into`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_exploration_projection(
+    occupied: &[u8],
+    size_x: i32,
+    size_y: i32,
+    resolution_m: f64,
+    origin_x_m: f64,
+    origin_y_m: f64,
+    inflation_radius_m: f32,
+    data: &mut [f32],
+    observed: &mut [u8],
+) -> MapResult<LtMapExplorationGridSummary> {
+    let sx = size_x as usize;
+    let sy = size_y as usize;
+    let plane_cells = sx * sy;
+
+    let inflation_r = inflation_radius_m as f64;
+    let res = resolution_m;
     let max_dim = sx.max(sy) as i32;
     let inflation_cells_f = (inflation_r / res).ceil();
     let inflation_cells = if inflation_cells_f >= max_dim as f64 {
@@ -171,8 +202,8 @@ pub fn project_exploration_grid_into(
             }
         }
 
-        let rows_i32 = snapshot.size_y;
-        let cols_i32 = snapshot.size_x;
+        let rows_i32 = size_y;
+        let cols_i32 = size_x;
         for row in 0..sy {
             let src_row_off = row * sx;
             for col in 0..sx {
@@ -213,11 +244,11 @@ pub fn project_exploration_grid_into(
 
     Ok(LtMapExplorationGridSummary {
         meta: LtMapGridMeta {
-            rows: snapshot.size_y,
-            cols: snapshot.size_x,
-            resolution: snapshot.resolution_m,
-            origin_x: snapshot.origin_x_m,
-            origin_y: snapshot.origin_y_m,
+            rows: size_y,
+            cols: size_x,
+            resolution: resolution_m,
+            origin_x: origin_x_m,
+            origin_y: origin_y_m,
         },
         free_cells,
         occupied_cells,
@@ -293,6 +324,106 @@ mod tests {
         assert_eq!(sum_high.occupied_cells, 0);
         assert_eq!(sum_high.free_cells, 0);
         assert_eq!(sum_high.unknown_cells, 9);
+    }
+
+    #[test]
+    fn bitmap_projection_matches_snapshot_after_roll() {
+        use crate::rolling_occupancy::{
+            LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
+        };
+        use lingtu_map_io::common::{CloudSlice, LT_MAP_CLOUD_XYZ_F32_INTERLEAVED};
+
+        let mut grid = RollingOccupancyGrid::new(LtMapRollingOccConfig {
+            size_x: 24,
+            size_y: 24,
+            size_z: 12,
+            roll_margin_x: 4,
+            roll_margin_y: 4,
+            roll_margin_z: 2,
+            resolution_m: 0.25,
+            max_ray_range_m: 6.0,
+            hit_log_odds: 0.85,
+            miss_log_odds: 0.40,
+            min_log_odds: -2.0,
+            max_log_odds: 3.5,
+            occupied_probability: 0.65,
+            inflation_radius_m: 0.0,
+            inflation_z_up_m: 0.0,
+            inflation_z_down_m: 0.0,
+            ground_height_m: 0.0,
+            local_update_range_x_m: 3.0,
+            local_update_range_y_m: 3.0,
+            local_update_range_z_m: 1.5,
+            decay_after_ns: 0,
+            decay_factor: 1.0,
+            auto_roll: 1,
+            reject_out_of_order: 0,
+            _pad: [0; 6],
+        })
+        .unwrap();
+
+        // Feed two frames shifting origin so ring_x / ring_y / ring_z are all non-zero.
+        let pts1: Vec<f32> = vec![1.5, 0.2, 0.3, -1.2, 1.0, 0.4, 0.5, -1.5, 0.2, 2.0, 1.5, 0.5];
+        let pts2: Vec<f32> = vec![3.1, 1.9, 0.6, 0.4, 2.3, 0.7, 2.6, 0.1, 0.5, 3.3, 2.5, 0.8];
+        for (idx, (origin, pts)) in [([0.0, 0.0, 0.2], &pts1), ([1.75, 1.5, 0.5], &pts2)]
+            .into_iter()
+            .enumerate()
+        {
+            let cloud = CloudSlice {
+                layout: LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
+                point_count: pts.len() / 3,
+                interleaved: pts,
+                x: &[],
+                y: &[],
+                z: &[],
+                precise_xyz: None,
+            };
+            let params = LtMapRollingOccFrameParams {
+                stamp_ns: (idx as i64 + 1) * 100_000_000,
+                decay_stamp_ns: (idx as i64 + 1) * 100_000_000,
+                sensor_origin_x_m: origin[0],
+                sensor_origin_y_m: origin[1],
+                sensor_origin_z_m: origin[2],
+            };
+            grid.update(&cloud, "map", &params).unwrap();
+        }
+
+        let cfg = LtMapExplorationProjectionConfig {
+            robot_z_m: 0.3,
+            obstacle_min_z_m: -0.1,
+            obstacle_max_z_m: 1.0,
+            inflation_radius_m: 0.45,
+        };
+        let snap = grid.snapshot();
+        let plane = (snap.size_x * snap.size_y) as usize;
+        let mut ref_data = vec![0.0f32; plane];
+        let mut ref_obs = vec![0u8; plane];
+        let ref_sum = project_exploration_grid_into(
+            &RollingSnapshotInput {
+                resolution_m: snap.resolution_m,
+                size_x: snap.size_x,
+                size_y: snap.size_y,
+                size_z: snap.size_z,
+                origin_x_m: snap.origin_x_m,
+                origin_y_m: snap.origin_y_m,
+                origin_z_m: snap.origin_z_m,
+                state: &snap.state,
+            },
+            &cfg,
+            &mut ref_data,
+            &mut ref_obs,
+        )
+        .unwrap();
+
+        let mut fast_data = vec![0.0f32; plane];
+        let mut fast_obs = vec![0u8; plane];
+        let fast_sum = grid
+            .project_exploration_2d_into(&cfg, &mut fast_data, &mut fast_obs)
+            .unwrap();
+
+        assert_eq!(fast_sum, ref_sum);
+        assert_eq!(fast_data, ref_data);
+        assert_eq!(fast_obs, ref_obs);
     }
 
     #[test]

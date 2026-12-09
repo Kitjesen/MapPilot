@@ -836,10 +836,15 @@ def _process_environment(
         environment.pop("LINGTU_PRODUCT", None)
         if "slam" in roles:
             environment["LINGTU_SLAM_MODE"] = str(lifecycle["slam_mode"])
-    # Prevent OpenMP/BLAS thread oversubscription across concurrent native daemons.
+    # Prevent OpenMP/BLAS and Rust worker-pool thread oversubscription across concurrent
+    # native daemons on 6-8 core ARM64 boards (callers may still override via env).
     environment.setdefault("OMP_NUM_THREADS", "1")
     environment.setdefault("OPENBLAS_NUM_THREADS", "1")
     environment.setdefault("MKL_NUM_THREADS", "1")
+    environment.setdefault("LINGTU_SLAM_THREADS", "3")
+    environment.setdefault("LINGTU_NAV_THREADS", "3")
+    environment.setdefault("LINGTU_MAP_THREADS", "2")
+    environment.setdefault("LINGTU_GATEWAY_THREADS", "1")
     return environment
 
 
