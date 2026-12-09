@@ -366,6 +366,329 @@ impl Mppi3dController {
         idx
     }
 
+    /// ESDF-guided C-Free medial-axis trajectory seeds (CFU-MPPI, ICRA 2026 arXiv:2510.16905).
+    /// ESDF-guided SE(2) C-Free medial-axis sampling (CFU-MPPI, ICRA 2026 arXiv:2510.16905).
+    ///
+    /// Scans cross-sections perpendicular to the smooth lookahead passage axis to locate 3D
+    /// C-free clearance ridges (`esdf >= cyl_rad - 0.04` and exact twin-cylinder `occ == 0` at
+    /// channel heading), then generates align-and-thread seeds that strafe/orient into narrow
+    /// static gaps even when the nominal polyline grazes an obstacle or enters at a steep yaw.
+    /// Returns `(new_end_idx, max_ridge_clearance_m)` where `max_ridge_clearance_m` is the
+    /// highest physical ESDF clearance (`esdf - cyl_rad`, clamped >= 0) across discovered C-free
+    /// openings ahead (or `None` if no C-free opening exists).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_cfree_ridge_seeds(
+        &mut self,
+        start_idx: usize,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        start_s: f64,
+        z_ref_offset: f64,
+        cyl_rad: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        grid: &ScanGridView<'_>,
+        esdf: &LocalEsdf3d,
+    ) -> (usize, Option<f64>) {
+        if self.ref_total_s <= start_s + 0.25 || start_idx >= K_MAX_TOTAL {
+            return (start_idx, None);
+        }
+        // Use smooth lookahead chord ONLY when the reference ahead is reasonably straight
+        // (`chord / arc >= 0.86`); on sharp 90-deg detours around barriers, follow local tangent
+        // so C-free scanning never cuts across the barrier corner.
+        let base_a = self.sample_ref_at_s(start_s);
+        let s_far = (start_s + 1.45).min(self.ref_total_s);
+        let arc_len = (s_far - start_s).max(1e-4);
+        let base_far = self.sample_ref_at_s(s_far);
+        let cdx = base_far[0] - base_a[0];
+        let cdy = base_far[1] - base_a[1];
+        let clen = cdx.hypot(cdy);
+        let (ax_c, ax_s) = if clen > 0.20 && (clen / arc_len) >= 0.78 {
+            (cdx / clen, cdy / clen)
+        } else {
+            let s_mid = (start_s + 0.45).min(self.ref_total_s);
+            let base_m = self.sample_ref_at_s(s_mid);
+            let (_, _, _, tc, ts, _, _, _) = self.project_local(base_m[0], base_m[1], 0);
+            (tc, ts)
+        };
+        let chan_yaw = ax_s.atan2(ax_c);
+        let probe_z = pos[2];
+        let esdf_min = (cyl_rad - 0.045).max(0.10);
+        let robot_lat = -(pos[0] - base_a[0]) * ax_s + (pos[1] - base_a[1]) * ax_c;
+
+        // Scan C-free openings across lookahead depths (closest gap first if needed).
+        let mut best_pos: Option<(f64, f64)> = None; // (lat_off_from_base_a, esdf_dist)
+        let mut best_neg: Option<(f64, f64)> = None;
+        for &d_ahead in &[0.72_f64, 0.50, 0.98] {
+            let bx = pos[0] + d_ahead * ax_c - robot_lat * (-ax_s);
+            let by = pos[1] + d_ahead * ax_s - robot_lat * ax_c;
+            for &side in &[1.0_f64, -1.0] {
+                let mut d = 0.0_f64;
+                while d <= 1.32 + 1e-6 {
+                    let lat = robot_lat + side * d;
+                    if lat.abs() > 1.45 {
+                        break;
+                    }
+                    // Never jump across a solid side wall into the exterior void or another room.
+                    if d > 0.06 {
+                        let wx0 = pos[0] - (side * d) * ax_s;
+                        let wy0 = pos[1] + (side * d) * ax_c;
+                        if (esdf.distance_m([wx0, wy0, probe_z]) as f64) < cyl_rad - 0.06 {
+                            break;
+                        }
+                    }
+                    let px = bx - lat * ax_s;
+                    let py = by + lat * ax_c;
+                    let clr = esdf.distance_m([px, py, probe_z]) as f64;
+                    if clr >= esdf_min
+                        && grid.cylinder_occupancy([px, py, probe_z], chan_yaw) == 0
+                    {
+                        let slot = if side > 0.0 { &mut best_pos } else { &mut best_neg };
+                        let score = clr - 0.07 * (lat - robot_lat).abs();
+                        let better = match *slot {
+                            None => true,
+                            Some((old_lat, old_clr)) => {
+                                score > old_clr - 0.07 * (old_lat - robot_lat).abs()
+                            }
+                        };
+                        if better {
+                            *slot = Some((lat, clr));
+                        }
+                    }
+                    d += 0.06;
+                }
+            }
+            if best_pos.is_some() || best_neg.is_some() {
+                break;
+            }
+        }
+
+        let mut modes = [(0.0_f64, 0.0_f64); 2];
+        let n_modes: usize;
+        let max_esdf_ridge: f64;
+        match (best_pos, best_neg) {
+            (Some(p), Some(n)) => {
+                max_esdf_ridge = p.1.max(n.1);
+                let sp = p.1 - 0.05 * (p.0 - robot_lat).abs();
+                let sn = n.1 - 0.05 * (n.0 - robot_lat).abs();
+                if sp >= sn {
+                    modes[0] = p;
+                    modes[1] = n;
+                } else {
+                    modes[0] = n;
+                    modes[1] = p;
+                }
+                n_modes = 2;
+            }
+            (Some(p), None) => {
+                max_esdf_ridge = p.1;
+                modes[0] = p;
+                n_modes = 1;
+            }
+            (None, Some(n)) => {
+                max_esdf_ridge = n.1;
+                modes[0] = n;
+                n_modes = 1;
+            }
+            (None, None) => return (start_idx, None),
+        }
+
+        let mut idx = start_idx;
+        let max_end = (start_idx + K_CFREE_SEEDS).min(K_MAX_TOTAL);
+        // (mode_index, v_frac, align_thread_mode)
+        let specs: &[(usize, f64, bool)] = &[
+            (0, 0.78, false),
+            (0, 0.62, true),
+            (1, 0.62, true),
+            (0, 0.42, true),
+        ];
+        for &(m_idx, v_frac, align_thread) in specs {
+            if idx >= max_end || m_idx >= n_modes {
+                continue;
+            }
+            self.candidates[idx] = self.build_cfree_ridge_seed(
+                pos,
+                start_cy,
+                start_sy,
+                base_a,
+                ax_c,
+                ax_s,
+                modes[m_idx].0,
+                z_ref_offset,
+                cyl_rad,
+                (v_frac * v_max).clamp(0.0, v_max),
+                vy_max,
+                w_max,
+                align_thread,
+                esdf,
+            );
+            idx += 1;
+        }
+        (idx, Some((max_esdf_ridge - cyl_rad).max(0.0)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cfree_ridge_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        origin_a: [f64; 3],
+        ax_c: f64,
+        ax_s: f64,
+        init_lat: f64,
+        z_ref_offset: f64,
+        cyl_rad: f64,
+        v_cap: f64,
+        vy_max: f64,
+        w_max: f64,
+        align_thread: bool,
+        esdf: &LocalEsdf3d,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut sx = pos[0];
+        let mut sy = pos[1];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        let mut hint = 0usize;
+        let mut ridge_lat = init_lat;
+        let esdf_min = (cyl_rad - 0.045).max(0.10);
+        let la = if align_thread {
+            0.34
+        } else {
+            (0.40 + 0.18 * v_cap).clamp(0.40, 0.54)
+        };
+
+        for step_u in &mut seq {
+            let (_, _, _, _, _, z_cur, _, next_hint) = self.project_local(sx, sy, hint);
+            hint = next_hint;
+            let qz = (z_cur + z_ref_offset).clamp(pos[2] - 0.35, pos[2] + 0.35);
+
+            // Project current state onto the smooth passage axis `(ax_c, ax_s)` and track the
+            // continuous local 3D ESDF medial-axis ridge ahead without jumping across walls.
+            let along = (sx - origin_a[0]) * ax_c + (sy - origin_a[1]) * ax_s;
+            let cur_lat = -(sx - origin_a[0]) * ax_s + (sy - origin_a[1]) * ax_c;
+            let base_x = origin_a[0] + (along + la) * ax_c;
+            let base_y = origin_a[1] + (along + la) * ax_s;
+            let far_x = origin_a[0] + (along + 0.72) * ax_c;
+            let far_y = origin_a[1] + (along + 0.72) * ax_s;
+
+            // Score candidate lateral ridges by the bottleneck clearance across `[la, 0.72 m]`
+            // ahead so open vestibule space in front of a pillar never pulls `ridge_lat` off
+            // the committed narrow doorway centerline back into the pillar face.
+            let mut best_lat = ridge_lat;
+            let c_near = esdf.distance_m([
+                base_x - ridge_lat * ax_s,
+                base_y + ridge_lat * ax_c,
+                qz,
+            ]) as f64;
+            let c_far = esdf.distance_m([
+                far_x - ridge_lat * ax_s,
+                far_y + ridge_lat * ax_c,
+                qz,
+            ]) as f64;
+            let mut best_score = c_near.min(c_far) - 0.04 * (ridge_lat - init_lat).abs();
+            for &side in &[1.0_f64, -1.0] {
+                for step_i in 1..=4 {
+                    let dlat = side * (step_i as f64) * 0.06;
+                    let cand = (ridge_lat + dlat).clamp(-1.40, 1.40);
+                    let cn = esdf.distance_m([
+                        base_x - cand * ax_s,
+                        base_y + cand * ax_c,
+                        qz,
+                    ]) as f64;
+                    if cn < cyl_rad - 0.06 {
+                        break;
+                    }
+                    let cf = esdf.distance_m([
+                        far_x - cand * ax_s,
+                        far_y + cand * ax_c,
+                        qz,
+                    ]) as f64;
+                    let clr = cn.min(cf);
+                    let score = clr - 0.04 * (cand - init_lat).abs() - 0.04 * dlat.abs();
+                    if clr >= esdf_min && score > best_score {
+                        best_score = score;
+                        best_lat = cand;
+                    }
+                }
+            }
+            ridge_lat = 0.70 * best_lat + 0.30 * ridge_lat;
+
+            let tx = base_x - ridge_lat * ax_s;
+            let ty = base_y + ridge_lat * ax_c;
+            let dx = tx - sx;
+            let dy = ty - sy;
+            if dx * dx + dy * dy <= 0.0049 {
+                *step_u = [0.0; 3];
+                continue;
+            }
+            let err_fwd = cy * dx + s_y * dy;
+            let err_lat = -s_y * dx + cy * dy;
+            let bearing_err = err_lat.atan2(err_fwd);
+            // Heading error relative to the passage axis itself (zero yaw keeps twin-cylinder
+            // footprint at minimum 2*cyl_rad width inside razor-tight static gaps).
+            let chan_err = (cy * ax_s - s_y * ax_c).atan2(cy * ax_c + s_y * ax_s);
+            let lat_gap = ridge_lat - cur_lat;
+
+            let (vx, vy, wz) = if align_thread {
+                // Climb onto the C-free ridge first while `|lat_gap|` is large, then lock
+                // heading onto `chan_yaw` once near the ridge centerline so the elongated body
+                // enters the narrow pinch straight and centered.
+                let ridge_lock = ((0.16 - lat_gap.abs()) * (1.0 / 0.12)).clamp(0.0, 0.85);
+                let desired_err = ridge_lock * chan_err + (1.0 - ridge_lock) * bearing_err;
+                let wz = (2.6 * desired_err).clamp(-w_max, w_max);
+                let ay = desired_err.abs();
+                let align_scale = if ay >= 1.15 {
+                    0.0
+                } else if ay <= 0.38 {
+                    1.0
+                } else {
+                    1.0 - (ay - 0.38) * (1.0 / 0.77)
+                };
+                // Slow slightly while straightening into the gap (`ridge_lock > 0.4 && |chan_err| > 0.25`)
+                // so the front cylinder does not overshoot the wall before yaw finishes aligning.
+                let turn_brake = if ridge_lock > 0.35 && chan_err.abs() > 0.22 {
+                    (1.0 - (chan_err.abs() - 0.22) * 1.1).clamp(0.28, 1.0)
+                } else {
+                    1.0
+                };
+                let vx = (v_cap * align_scale * turn_brake).clamp(0.0, v_cap);
+                let body_lat_shift = -s_y * (-lat_gap * ax_s) + cy * (lat_gap * ax_c);
+                let vy = (1.2 * body_lat_shift).clamp(-vy_max, vy_max);
+                (vx, vy, wz)
+            } else {
+                let wz = (2.2 * bearing_err).clamp(-w_max, w_max);
+                let ay = bearing_err.abs();
+                let align_scale = if ay >= 1.05 {
+                    0.0
+                } else if ay <= 0.30 {
+                    1.0
+                } else {
+                    1.0 - (ay - 0.30) * (1.0 / 0.75)
+                };
+                let vx = (v_cap * align_scale).clamp(0.0, v_cap);
+                let vy = (0.85 * err_lat).clamp(-vy_max, vy_max);
+                (vx, vy, wz)
+            };
+            *step_u = [vx, vy, wz];
+
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+            sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
+    }
+
     /// Budget-neutral DIAL-MPC Stage-1 noise: uses 16 fine (`0..16`) + all 12 broad (`32..44`)
     /// samples (`28` total), reserving the disjoint `16..32` fine bank for Stage-2 annealing so
     /// total clutter sample count stays `28 + 16 = 44` (zero budget expansion).

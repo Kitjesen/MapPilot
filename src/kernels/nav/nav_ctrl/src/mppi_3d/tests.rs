@@ -982,6 +982,7 @@ fn nan_config_sanitized() {
         esdf_margin_m: f64::NAN,
         temperature: f64::NAN,
         dial_anneal_enabled: true,
+        cfree_sampling_enabled: true,
         actuator: ActuatorModel {
             vx_deadband: f64::NAN,
             vy_deadband: f64::NAN,
@@ -3484,6 +3485,7 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         inv_margin: 1.0 / 0.36,
         crit_margin: 0.10,
         inv_crit: 10.0,
+        esdf_soft_scale: 1.0,
         cross_w: 4.2,
         inv_two_acc: 1.0 / 2.4,
         end_goal_s_thr: ctrl.ref_total_s - 0.35,
@@ -4209,6 +4211,7 @@ fn margin_escape_blocks_ratchet() {
         inv_margin: 1.0 / 0.36,
         crit_margin: 0.10,
         inv_crit: 10.0,
+        esdf_soft_scale: 1.0,
         cross_w: 4.2,
         inv_two_acc: 1.0 / 2.4,
         end_goal_s_thr: ctrl.ref_total_s - 0.35,
@@ -4325,4 +4328,134 @@ fn dial_anneal_and_conformal_margin() {
     assert!((c_cp.pred_cache[0].hard_r - c_base.pred_cache[0].hard_r).abs() < 1e-9);
     assert!(c_cp.pred_cache[0].dyn_buf >= c_base.pred_cache[0].dyn_buf + 0.19);
     assert!(c_cp.pred_cache[0].tube_r >= c_base.pred_cache[0].tube_r + 0.16);
+}
+
+// ESDF-guided SE(2) C-Free ridge seeds thread a tight 0.70 m chicane gap from a steep entry yaw.
+#[test]
+fn cfree_ridge_threads_tight_chicane() {
+    let mut pts = Vec::new();
+    // Corridor walls y = +-1.05, previous baffle x=1.30, centered chicane pillar x=2.65..2.90, y=-0.35..0.35
+    push_wall(&mut pts, -0.5, 1.05, 5.5, 1.05);
+    push_wall(&mut pts, -0.5, -1.05, 5.5, -1.05);
+    push_wall(&mut pts, 1.30, -0.13, 1.30, 1.05);
+    push_wall(&mut pts, 2.65, -0.35, 2.65, 0.35);
+    push_wall(&mut pts, 2.90, -0.35, 2.90, 0.35);
+    push_wall(&mut pts, 2.65, 0.35, 2.90, 0.35);
+    push_wall(&mut pts, 2.65, -0.35, 2.90, -0.35);
+
+    let build_028 = |pos: [f64; 3], yaw: f64| {
+        let lm_cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 160,
+            size_y: 120,
+            size_z: 32,
+            max_ray_range_m: 5.5,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.28,
+            inflate_z_min_m: -0.65,
+            inflate_z_max_m: 0.20,
+            roll_slide_m: 0.25,
+        };
+        let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+        lm.update(pos, &pts);
+        let meta = lm.meta();
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        lm.pack_inflated(&mut inf);
+        lm.pack_measured(&mut meas);
+        let gcfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 1,
+            configured_resolution: meta.resolution_m,
+            cylinder_offset: 0.15,
+            cylinder_radius: 0.28,
+            clearance_below: 0.20,
+            clearance_above: 0.65,
+            heading_align_threshold_rad: 0.9,
+            max_departure_yaw_rate_rad_s: 1.2,
+            heading_sweep_padding: 0.0,
+            robot_yaw: yaw,
+            robot_pos: pos,
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: meta.size_x as i32,
+            size_y: meta.size_y as i32,
+            size_z: meta.size_z as i32,
+            resolution: meta.resolution_m,
+            aabb_min: meta.min_xyz,
+            aabb_max: meta.max_xyz,
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let mut esdf = LocalEsdf3d::default();
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+        (grid, inf, meas, esdf)
+    };
+
+    let goal = [4.0, 0.0, 0.45];
+    let ref_path = [[1.2, -0.56, 0.45], [2.8, 0.55, 0.45], goal];
+    let mut pos = [2.07, 0.30, 0.45];
+    let mut yaw = 65.0_f64.to_radians();
+    let mut exec = [0.0_f64; 3];
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: true,
+        cfree_sampling_enabled: true,
+        ..Mppi3dConfig::default()
+    };
+    let mut ctrl = Mppi3dController::new();
+    let mut reached = false;
+    for step in 0..450 {
+        let now_s = step as f64 * 0.02;
+        let (grid, inf, meas, esdf) = build_028(pos, yaw);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        assert_eq!(view.cylinder_occupancy(pos, yaw), 0, "collision at step {step}");
+        match ctrl.step(
+            pos,
+            yaw,
+            LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path,
+            goal,
+            None,
+            false,
+            now_s,
+            &cfg,
+            &view,
+            &esdf,
+        ) {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let eff = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz]);
+                let a = cfg.actuator.lag_alpha(0.02);
+                for i in 0..3 {
+                    exec[i] += a * (eff[i] - exec[i]);
+                }
+                let (sy, cy) = yaw.sin_cos();
+                pos[0] += (exec[0] * cy - exec[1] * sy) * 0.02;
+                pos[1] += (exec[0] * sy + exec[1] * cy) * 0.02;
+                yaw += exec[2] * 0.02;
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("C-Free MPPI blocked at step {step}: {r}"),
+        }
+    }
+    assert!(reached, "C-Free MPPI must thread 0.70 m chicane gap");
 }

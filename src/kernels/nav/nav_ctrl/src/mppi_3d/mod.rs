@@ -44,9 +44,11 @@ const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
 const K_ANNEAL_NOISE: usize = 12;
+const K_CFREE_SEEDS: usize = 4;
 const K_MAX_SEEDS: usize = 64;
 const K_MAX_REV_SEEDS: usize = 26;
-const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ANNEAL_NOISE;
+const K_MAX_TOTAL: usize =
+    K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ANNEAL_NOISE + K_CFREE_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
 const REF_WINDOW_M: f64 = 3.6;
@@ -74,6 +76,8 @@ pub struct Mppi3dConfig {
     pub temperature: f64,
     /// Enable DIAL-MPC / APC 2-stage coarse-to-fine annealed sampling in tight/cluttered scenes.
     pub dial_anneal_enabled: bool,
+    /// Enable ESDF-guided C-Free medial-axis sampling (CFU-MPPI, ICRA 2026 arXiv:2510.16905).
+    pub cfree_sampling_enabled: bool,
     /// Quadruped RL locomotion deadband, lateral gain, and first-order lag model.
     pub actuator: ActuatorModel,
 }
@@ -94,6 +98,7 @@ impl Default for Mppi3dConfig {
             esdf_margin_m: 0.36,
             temperature: 0.45,
             dial_anneal_enabled: true,
+            cfree_sampling_enabled: true,
             actuator: ActuatorModel::quadruped_default(),
         }
     }
@@ -239,6 +244,7 @@ struct RolloutCtx<'a> {
     inv_margin: f64,
     crit_margin: f64,
     inv_crit: f64,
+    esdf_soft_scale: f64,
     cross_w: f64,
     inv_two_acc: f64,
     end_goal_s_thr: f64,
@@ -818,6 +824,7 @@ impl Mppi3dController {
             inv_margin: 1.0 / eff_esdf_margin.max(0.10),
             crit_margin,
             inv_crit: 1.0 / crit_margin,
+            esdf_soft_scale: 1.0,
             cross_w: if in_stair_regime {
                 5.0
             } else if has_preds {
@@ -907,6 +914,78 @@ impl Mppi3dController {
                 &mut feasible_count,
                 &mut best_eval,
             );
+            // ESDF-guided C-Free medial-axis seeds (CFU-MPPI, ICRA 2026 arXiv:2510.16905):
+            // in tight/obstructed static passages, project trajectory guides onto the local 3D
+            // ESDF clearance ridge so Stage-1/Stage-2 sampling concentrates inside narrow C-free
+            // gaps rather than wasting perturbations against walls.
+            let mut seed_end = after_extra;
+            let need_cfree = cfg.cfree_sampling_enabled
+                && !has_preds
+                && !in_stair_regime
+                && !self.aligning_heading
+                && esdf.valid()
+                && (ref_blocked_ahead
+                    || best_k.is_none()
+                    || best_eval.min_clearance_m < eff_esdf_margin * 0.75
+                    || (best_eval.end_s - start_s)
+                        < 0.72 * horizon_reach.min(self.ref_total_s - start_s));
+            if need_cfree {
+                let (after_cfree, max_ridge_clr) = self.append_cfree_ridge_seeds(
+                    seed_end,
+                    pos,
+                    start_cy,
+                    start_sy,
+                    start_s,
+                    z_ref_offset,
+                    cyl_rad,
+                    v_max,
+                    vy_max,
+                    w_max,
+                    grid,
+                    esdf,
+                );
+                // When the widest verified 3D C-free gap ahead has quantized clearance below
+                // `crit_margin` (e.g., 0.68-0.78 m doorways), scale down the soft repulsive
+                // potential so the penalty never exceeds progress and stops dead outside a
+                // collision-free doorway. Exact 3D voxel occupancy remains strictly hard.
+                if let Some(ridge_clr) = max_ridge_clr {
+                    if ridge_clr < 0.085 {
+                        ctx.esdf_soft_scale = (ridge_clr / 0.085).clamp(0.18, 1.0);
+                        // Re-evaluate existing seeds under the unified tight-gap objective so
+                        // Stage-1 compares all candidates on the exact same cost scale.
+                        min_cost = INFEASIBLE_COST;
+                        best_k = None;
+                        feasible_count = 0;
+                        self.eval_range(
+                            0..seed_end,
+                            &ctx,
+                            flat_fast,
+                            false,
+                            false,
+                            prune_margin,
+                            &mut min_cost,
+                            &mut best_k,
+                            &mut feasible_count,
+                            &mut best_eval,
+                        );
+                    }
+                }
+                if after_cfree > seed_end {
+                    self.eval_range(
+                        seed_end..after_cfree,
+                        &ctx,
+                        flat_fast,
+                        false,
+                        false,
+                        prune_margin,
+                        &mut min_cost,
+                        &mut best_k,
+                        &mut feasible_count,
+                        &mut best_eval,
+                    );
+                    seed_end = after_cfree;
+                }
+            }
             // Center noise on the winning static homotopy when warm-start Seed 0 is
             // infeasible or clearly outperformed; keep dynamic tracking centered on `u_seq`
             // so single-frame tracker jitter never collapses dodge continuity onto a stop seed.
@@ -921,10 +1000,10 @@ impl Mppi3dController {
                 _ => self.u_seq,
             };
             let after_noise = if cfg.dial_anneal_enabled && !has_preds && !in_stair_regime {
-                self.append_dial_stage1_noise(after_extra, &noise_center, v_max, vy_max, w_max)
+                self.append_dial_stage1_noise(seed_end, &noise_center, v_max, vy_max, w_max)
             } else {
                 self.append_noise_candidates(
-                    after_extra,
+                    seed_end,
                     K_NOISE_TOTAL,
                     &noise_center,
                     v_max,
@@ -933,7 +1012,7 @@ impl Mppi3dController {
                 )
             };
             self.eval_range(
-                after_extra..after_noise,
+                seed_end..after_noise,
                 &ctx,
                 flat_fast,
                 has_preds,

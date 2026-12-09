@@ -698,10 +698,10 @@ impl Mppi3dController {
             // 3. 3D ESDF clearance repulsion + physics-derived forward stopping-distance check.
             if clearance < eff_esdf_margin {
                 let pen = (eff_esdf_margin - clearance) * inv_margin;
-                cost += 6.5 * pen * pen * DT;
+                cost += ctx.esdf_soft_scale * 6.5 * pen * pen * DT;
                 if clearance < crit_margin {
                     let cpen = (crit_margin - clearance) * inv_crit;
-                    cost += 22.0 * cpen * cpen * DT;
+                    cost += ctx.esdf_soft_scale * 22.0 * cpen * cpen * DT;
                 }
             }
             let speed_sq = exec_u[0] * exec_u[0] + exec_u[1] * exec_u[1];
@@ -733,7 +733,7 @@ impl Mppi3dController {
                     let d_stop_clear = d_stop_esdf - cyl_rad;
                     if d_stop_clear < 0.08 {
                         let bpen = (0.08 - d_stop_clear) * (1.0 / 0.16);
-                        cost += 18.0 * bpen * bpen * DT;
+                        cost += ctx.esdf_soft_scale * 18.0 * bpen * bpen * DT;
                     }
                 }
                 if clearance < PROX_DIST {

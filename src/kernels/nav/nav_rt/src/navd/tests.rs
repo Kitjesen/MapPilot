@@ -1481,3 +1481,123 @@ fn proprioceptive_glass_barrier() {
     });
     assert!(clear_expired, "expired virtual barrier must clear cleanly");
 }
+
+// Pre-contact LiDAR specular glass overlay blocks pose_clear, resists penetrating ray-clear, and
+// ignores glossy solid walls / oblique retro-signs / thin shiny poles.
+#[test]
+fn specular_glass_blocks_before_contact() {
+    let make_xyzi_cloud = |pts: &[[f32; 4]], stamp_s: f64| -> msg::PointCloud2 {
+        let mut data = Vec::with_capacity(pts.len() * 16);
+        for p in pts {
+            for v in p {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        msg::PointCloud2 {
+            header: msg::Header {
+                stamp: msg::Time { sec: stamp_s.floor() as i32, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            height: 1,
+            width: pts.len() as u32,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+                msg::PointField { name: "intensity".into(), offset: 12, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 16,
+            row_step: (pts.len() * 16) as u32,
+            data,
+            is_dense: true,
+        }
+    };
+
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    // 1) Two scans facing a clear glass wall at x = 2.5 m (normal specular peak +-4 deg, oblique rays
+    //    penetrate to back wall at x = 5.5 m) must confirm glass pre-contact and block pose_clear.
+    let mut glass_pts = Vec::new();
+    for bi in 0..360 {
+        let ang = (bi as f64) * (std::f64::consts::TAU / 360.0);
+        let (dy, dx) = ang.sin_cos();
+        if dx <= 0.2 {
+            continue;
+        }
+        let near_norm = dx >= 4.0_f64.to_radians().cos();
+        let (x_hit, inten) = if near_norm { (2.5, 215.0_f32) } else { (5.5, 55.0_f32) };
+        let y_hit = x_hit * (dy / dx);
+        for z in [0.30_f32, 0.45, 0.60] {
+            glass_pts.push([x_hit as f32, y_hit as f32, z, inten]);
+        }
+    }
+    let cloud1 = make_xyzi_cloud(&glass_pts, 1.0);
+    let cloud2 = make_xyzi_cloud(&glass_pts, 1.1);
+    scene.ingest_cloud([0.0, 0.0, 0.45], &cloud1, 1.0, 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.45], &cloud2, 1.1, 1.1);
+    assert!(scene.specular_glass_plane_count() >= 1, "glass wall must confirm in 2 scans");
+    let blocked_glass = scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        !v.unwrap().pose_clear([2.45, 0.0, 0.45], 0.0)
+    });
+    assert!(blocked_glass, "confirmed specular glass must block pose_clear on glass plane");
+
+    // 2) Subsequent penetrating oblique scans (zero hits at x = 2.5, all rays hit x = 5.5) must NOT
+    //    erase the confirmed glass overlay via LiDAR ray-clearing.
+    let mut oblique_pts = Vec::new();
+    for bi in -20..=20 {
+        let ang = (bi as f64).to_radians();
+        let (dy, dx) = ang.sin_cos();
+        let y_hit = 5.5 * (dy / dx);
+        for z in [0.30_f32, 0.45, 0.60] {
+            oblique_pts.push([5.5, y_hit as f32, z, 55.0]);
+        }
+    }
+    for k in 0..4 {
+        let t = 1.3 + k as f64 * 0.1;
+        let c = make_xyzi_cloud(&oblique_pts, t);
+        scene.ingest_cloud([0.4, 0.9, 0.45], &c, t, t);
+    }
+    let still_blocked = scene.with_grid_view([0.4, 0.9, 0.45], 0.0, &geofence, true, |v| {
+        !v.unwrap().pose_clear([2.45, 0.0, 0.45], 0.0)
+    });
+    assert!(still_blocked, "penetrating oblique scans must not erase confirmed glass overlay");
+
+    // 3) Glossy solid wall + oblique retro sign + thin 5 cm shiny pole -> zero false glass planes.
+    let mut decoy_scene = ObstacleScene3D::new(&cfg);
+    let mut decoy_pts = Vec::new();
+    for bi in 0..360 {
+        let ang = (bi as f64) * (std::f64::consts::TAU / 360.0);
+        let (dy, dx) = ang.sin_cos();
+        if dy > 0.15 {
+            let t = 1.45 / dy;
+            if t <= 5.5 {
+                for z in [0.30_f32, 0.45, 0.60] {
+                    decoy_pts.push([(t * dx) as f32, 1.45, z, 210.0]);
+                }
+            }
+        } else if dy < -0.15 {
+            let t = -1.45 / dy;
+            if t <= 5.5 {
+                let x = t * dx;
+                let inten = if (2.5..=3.2).contains(&x) { 235.0 } else { 55.0 };
+                for z in [0.30_f32, 0.45, 0.60] {
+                    decoy_pts.push([x as f32, -1.45, z, inten]);
+                }
+            }
+        }
+    }
+    // Add thin 5 cm shiny pole
+    for z in [0.30_f32, 0.45, 0.60] {
+        decoy_pts.push([2.20, -0.90, z, 215.0]);
+        decoy_pts.push([2.24, -0.90, z, 215.0]);
+    }
+    for k in 0..4 {
+        let t = 2.0 + k as f64 * 0.1;
+        let c = make_xyzi_cloud(&decoy_pts, t);
+        decoy_scene.ingest_cloud([k as f64 * 0.15, 0.0, 0.45], &c, t, t);
+    }
+    assert_eq!(decoy_scene.specular_glass_confirmed_total(), 0, "decoys must trigger zero glass planes");
+}

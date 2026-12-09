@@ -329,6 +329,7 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
     let cfg = Mppi3dConfig {
         max_speed_mps: 0.85,
         dial_anneal_enabled: dial_enabled,
+        cfree_sampling_enabled: dial_enabled,
         ..Mppi3dConfig::default()
     };
 
@@ -462,6 +463,7 @@ fn run_s1b_cluttered_slalom(dial_enabled: bool, tag: &str) {
     let cfg = Mppi3dConfig {
         max_speed_mps: 0.85,
         dial_anneal_enabled: dial_enabled,
+        cfree_sampling_enabled: dial_enabled,
         ..Mppi3dConfig::default()
     };
 
@@ -1010,6 +1012,7 @@ fn run_s3_blind_corner(
     let cfg = Mppi3dConfig {
         max_speed_mps: 0.90,
         dial_anneal_enabled: backup_enabled,
+        cfree_sampling_enabled: backup_enabled,
         ..Mppi3dConfig::default()
     };
 
@@ -1126,7 +1129,7 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
         Box2d { x0: 8.8, y0: -(wall_half_y + 0.20), x1: 9.0, y1: wall_half_y + 0.20 },
     ];
     // Glass spans y in [-wall_half_y, +0.35] at x = 3.20..3.30; open doorway at y in [+0.35, +wall_half_y].
-    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.35 };
+    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.55 };
 
     let mut ncfg = NavdConfig::default();
     ncfg.obstacle_voxel_size_m = 0.08;
@@ -1361,6 +1364,563 @@ fn run_s3e_high_speed_blind_corner(backup_enabled: bool, label: &str) {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpticalKind {
+    MatteWall,
+    Glass,
+    GlossyWall,
+    RetroSign,
+    ShinyPole,
+}
+
+#[derive(Clone, Copy)]
+struct OpticalBox {
+    rect: Box2d,
+    kind: OpticalKind,
+}
+
+impl OpticalBox {
+    /// Ray-box intersection returning `(distance, outward_normal_xy)`.
+    fn intersect_ray_normal(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+        max_r: f64,
+    ) -> Option<(f64, [f64; 2])> {
+        let b = &self.rect;
+        let mut tmin = 0.0_f64;
+        let mut tmax = max_r;
+        let mut n_enter = [0.0_f64; 2];
+
+        if dx.abs() < 1e-12 {
+            if ox < b.x0 || ox > b.x1 {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dx;
+            let (t1, t2, nx) = if inv >= 0.0 {
+                ((b.x0 - ox) * inv, (b.x1 - ox) * inv, -1.0)
+            } else {
+                ((b.x1 - ox) * inv, (b.x0 - ox) * inv, 1.0)
+            };
+            if t1 > tmin {
+                tmin = t1;
+                n_enter = [nx, 0.0];
+            }
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+
+        if dy.abs() < 1e-12 {
+            if oy < b.y0 || oy > b.y1 {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dy;
+            let (t1, t2, ny) = if inv >= 0.0 {
+                ((b.y0 - oy) * inv, (b.y1 - oy) * inv, -1.0)
+            } else {
+                ((b.y1 - oy) * inv, (b.y0 - oy) * inv, 1.0)
+            };
+            if t1 > tmin {
+                tmin = t1;
+                n_enter = [0.0, ny];
+            }
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+
+        if tmin > 0.05 && tmin <= max_r {
+            Some((tmin, n_enter))
+        } else {
+            None
+        }
+    }
+}
+
+/// Fresnel optical-physics 3D LiDAR raycaster emitting `[x, y, z, intensity]` points.
+///
+/// - Matte walls return diffuse intensity `55`.
+/// - Glossy walls / retro signs / shiny poles return high solid intensity (`210..235`) with zero penetration.
+/// - Clear glass obeys Fresnel optics: rays within `<= 6 deg` of surface normal produce a specular peak (`I=215`);
+///   rays in `6..7 deg` emit dual-return (glass glint + background solid); oblique rays (`> 7 deg`) transmit
+///   straight through to the background solid wall.
+fn raycast_lidar_xyzi_optical(
+    origin: [f64; 3],
+    objects: &[OpticalBox],
+    n_beams: usize,
+    max_r: f64,
+    z_layers: &[f32],
+) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(n_beams * z_layers.len());
+    let ox = origin[0];
+    let oy = origin[1];
+    let cos_spec_full = 3.5_f64.to_radians().cos();
+    let cos_dual_edge = 4.5_f64.to_radians().cos();
+
+    for bi in 0..n_beams {
+        let ang = (bi as f64) * (2.0 * PI / n_beams as f64);
+        let dx = ang.cos();
+        let dy = ang.sin();
+
+        let mut best_solid: Option<(f64, f32)> = None;
+        let mut best_glass: Option<(f64, [f64; 2])> = None;
+
+        for obj in objects {
+            if let Some((t, n)) = obj.intersect_ray_normal(ox, oy, dx, dy, max_r) {
+                match obj.kind {
+                    OpticalKind::Glass => {
+                        if best_glass.map_or(true, |(bt, _)| t < bt) {
+                            best_glass = Some((t, n));
+                        }
+                    }
+                    kind => {
+                        let inten = match kind {
+                            OpticalKind::MatteWall => 55.0_f32,
+                            OpticalKind::GlossyWall => 210.0_f32,
+                            OpticalKind::RetroSign => 235.0_f32,
+                            OpticalKind::ShinyPole => 215.0_f32,
+                            OpticalKind::Glass => 215.0_f32,
+                        };
+                        if best_solid.map_or(true, |(bt, _)| t < bt) {
+                            best_solid = Some((t, inten));
+                        }
+                    }
+                }
+            }
+        }
+
+        let solid_t = best_solid.map_or(f64::INFINITY, |(t, _)| t);
+        let mut emit_solid = true;
+        if let Some((gt, gn)) = best_glass {
+            if gt < solid_t {
+                let cos_inc = (dx * gn[0] + dy * gn[1]).abs();
+                if cos_inc >= cos_spec_full {
+                    let gx = (ox + gt * dx) as f32;
+                    let gy = (oy + gt * dy) as f32;
+                    for &z in z_layers {
+                        out.push([gx, gy, z, 215.0]);
+                    }
+                    emit_solid = false;
+                } else if cos_inc >= cos_dual_edge {
+                    let gx = (ox + gt * dx) as f32;
+                    let gy = (oy + gt * dy) as f32;
+                    for &z in z_layers {
+                        out.push([gx, gy, z, 185.0]);
+                    }
+                    // Dual-return: also emit the penetrated background solid hit below.
+                }
+            }
+        }
+        if emit_solid {
+            if let Some((st, inten)) = best_solid {
+                let sx = (ox + st * dx) as f32;
+                let sy = (oy + st * dy) as f32;
+                for &z in z_layers {
+                    out.push([sx, sy, z, inten]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn make_cloud_from_xyzi(xyzi: &[[f32; 4]], stamp_s: f64) -> msg::PointCloud2 {
+    let n = xyzi.len();
+    let mut data = Vec::with_capacity(n * 16);
+    for p in xyzi {
+        data.extend_from_slice(&p[0].to_le_bytes());
+        data.extend_from_slice(&p[1].to_le_bytes());
+        data.extend_from_slice(&p[2].to_le_bytes());
+        data.extend_from_slice(&p[3].to_le_bytes());
+    }
+    let sec = stamp_s.floor() as i32;
+    let nanosec = ((stamp_s - sec as f64) * 1e9).round() as u32;
+    msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec, nanosec },
+            frame_id: "map".to_owned(),
+        },
+        height: 1,
+        width: n as u32,
+        fields: vec![
+            msg::PointField {
+                name: "x".to_owned(),
+                offset: 0,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "y".to_owned(),
+                offset: 4,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "z".to_owned(),
+                offset: 8,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "intensity".to_owned(),
+                offset: 12,
+                datatype: 7,
+                count: 1,
+            },
+        ],
+        is_bigendian: false,
+        point_step: 16,
+        row_step: (n * 16) as u32,
+        data,
+        is_dense: true,
+    }
+}
+
+/// S5: Optical-physics Fresnel LiDAR glass detection + false-positive controls
+/// (TOPGN arXiv:2408.05608 + Zhao et al. arXiv:2406.10494).
+fn run_s5_optical_glass(
+    with_glass: bool,
+    false_pos_decoys: bool,
+    wall_half_y: f64,
+    specular_enabled: bool,
+    proprio_enabled: bool,
+    label: &str,
+) {
+    let mut objects = vec![
+        OpticalBox {
+            rect: Box2d { x0: -0.5, y0: wall_half_y, x1: 9.0, y1: wall_half_y + 0.20 },
+            kind: if false_pos_decoys {
+                OpticalKind::GlossyWall
+            } else {
+                OpticalKind::MatteWall
+            },
+        },
+        OpticalBox {
+            rect: Box2d { x0: -0.5, y0: -(wall_half_y + 0.20), x1: 9.0, y1: -wall_half_y },
+            kind: OpticalKind::MatteWall,
+        },
+        OpticalBox {
+            rect: Box2d { x0: 8.8, y0: -(wall_half_y + 0.20), x1: 9.0, y1: wall_half_y + 0.20 },
+            kind: OpticalKind::MatteWall,
+        },
+    ];
+    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.55 };
+    if with_glass {
+        objects.push(OpticalBox {
+            rect: glass,
+            kind: OpticalKind::Glass,
+        });
+    }
+    if false_pos_decoys {
+        // Wall-mounted high-intensity retro-reflective sign on the south solid wall.
+        objects.push(OpticalBox {
+            rect: Box2d { x0: 2.50, y0: -wall_half_y - 0.01, x1: 3.20, y1: -wall_half_y + 0.03 },
+            kind: OpticalKind::RetroSign,
+        });
+        // Thin 5 cm shiny chrome stanchion pole well clear of corridor center.
+        objects.push(OpticalBox {
+            rect: Box2d { x0: 3.18, y0: -1.15, x1: 3.23, y1: -1.10 },
+            kind: OpticalKind::ShinyPole,
+        });
+    }
+
+    let mut ncfg = NavdConfig::default();
+    ncfg.obstacle_voxel_size_m = 0.08;
+    ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_offset_m = CYL_OFF;
+    let mut scene = ObstacleScene3D::new(&ncfg);
+    scene.set_specular_glass_enabled(specular_enabled);
+    scene.set_proprioceptive_barrier_enabled(proprio_enabled);
+    let geofence = GeofenceStore::new(None);
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: specular_enabled,
+        cfree_sampling_enabled: specular_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [6.5, 0.0, 0.45];
+    let mut ref_path = vec![[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.4, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.35, 0.45, 0.55, 0.65];
+
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut glass_contact_ticks = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut last_replan_s = -10.0_f64;
+    let mut backup_ticks = 0usize;
+
+    for tick in 0..1500 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzi_optical(pos, &objects, 360, 6.0, &z_layers);
+            let cloud = make_cloud_from_xyzi(&pts, now_s + 1.0);
+            scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
+        }
+        let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
+            backup_ticks -= 1;
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+        } else {
+            let gen = scene.generation();
+            let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
+                let view = view_opt.expect("grid view");
+                esdf.rebuild(&view, pos, gen, 0);
+                mppi.step(
+                    pos,
+                    yaw,
+                    LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+                    &ref_path,
+                    goal,
+                    None,
+                    false,
+                    now_s,
+                    &cfg,
+                    &view,
+                    &esdf,
+                )
+            });
+            match out {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    time_s = now_s;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+                Mppi3dStepOutcome::Blocked(_) => {
+                    blocked_ticks += 1;
+                    (LtNavTwist::default(), true, true)
+                }
+            }
+        };
+        if need_replan && now_s - last_replan_s >= 0.40 {
+            last_replan_s = now_s;
+            backup_ticks = 16;
+            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                if detour.len() >= 2 {
+                    ref_path = detour;
+                    mppi.reset();
+                }
+            }
+        }
+
+        let mut next_pos = pos;
+        let mut next_yaw = yaw;
+        let mut next_exec = exec;
+        step_quadruped(&mut next_pos, &mut next_yaw, &mut next_exec, cmd, &cfg.actuator, DT);
+
+        let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
+        if with_glass && nxt_clr < 0.0 {
+            glass_contact_ticks += 1;
+            let push_dir = if pos[0] <= 0.5 * (glass.x0 + glass.x1) { -1.0 } else { 1.0 };
+            let resolved = [next_pos[0] + push_dir * (-nxt_clr + 1e-4), next_pos[1], next_pos[2]];
+            if twin_cyl_clearance(resolved, next_yaw, &[glass]) >= -1e-6 {
+                pos = resolved;
+                yaw = next_yaw;
+                exec = [0.0, next_exec[1], next_exec[2]];
+            } else {
+                exec = [0.0, 0.0, 0.0];
+            }
+        } else {
+            pos = next_pos;
+            yaw = next_yaw;
+            exec = next_exec;
+        }
+        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s glass_contact={:.2}s spec_planes={} proprio_barriers={} blocked={blocked_ticks}",
+        pos[0],
+        pos[1],
+        glass_contact_ticks as f64 * DT,
+        scene.specular_glass_confirmed_total(),
+        scene.virtual_barrier_inject_count()
+    );
+}
+
+/// S5b: Office glass conference-room corridor — robot walks parallel to a clear glass wall
+/// (`y = 0.75..0.85, x in [1.0, 4.4]`) where oblique rays erase raw LiDAR hits after passing,
+/// then turns left toward an interior room goal `(3.6, 2.0)` reachable only via doorway `x in [4.4, 5.8]`.
+fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, label: &str) {
+    let glass = Box2d { x0: 1.00, y0: 0.75, x1: 4.40, y1: 0.85 };
+    let objects = vec![
+        // Corridor south wall
+        OpticalBox {
+            rect: Box2d { x0: -0.5, y0: -1.30, x1: 7.5, y1: -1.10 },
+            kind: OpticalKind::MatteWall,
+        },
+        // Corridor north solid wall west of glass
+        OpticalBox {
+            rect: Box2d { x0: -0.5, y0: 0.75, x1: 1.00, y1: 0.95 },
+            kind: OpticalKind::MatteWall,
+        },
+        // Corridor north solid wall east of doorway
+        OpticalBox {
+            rect: Box2d { x0: 5.80, y0: 0.75, x1: 7.5, y1: 0.95 },
+            kind: OpticalKind::MatteWall,
+        },
+        // Corridor east dead-end wall
+        OpticalBox {
+            rect: Box2d { x0: 7.3, y0: -1.30, x1: 7.5, y1: 0.95 },
+            kind: OpticalKind::MatteWall,
+        },
+        // Conference room north / west / east matte walls
+        OpticalBox {
+            rect: Box2d { x0: 0.8, y0: 3.00, x1: 6.0, y1: 3.20 },
+            kind: OpticalKind::MatteWall,
+        },
+        OpticalBox {
+            rect: Box2d { x0: 0.8, y0: 0.75, x1: 1.0, y1: 3.20 },
+            kind: OpticalKind::MatteWall,
+        },
+        OpticalBox {
+            rect: Box2d { x0: 5.8, y0: 0.75, x1: 6.0, y1: 3.20 },
+            kind: OpticalKind::MatteWall,
+        },
+        // Floor-to-ceiling clear architectural glass partition separating corridor & conference room
+        OpticalBox {
+            rect: glass,
+            kind: OpticalKind::Glass,
+        },
+    ];
+
+    let mut ncfg = NavdConfig::default();
+    ncfg.obstacle_voxel_size_m = 0.08;
+    ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_offset_m = CYL_OFF;
+    let mut scene = ObstacleScene3D::new(&ncfg);
+    scene.set_specular_glass_enabled(specular_enabled);
+    scene.set_proprioceptive_barrier_enabled(proprio_enabled);
+    let geofence = GeofenceStore::new(None);
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: specular_enabled,
+        cfree_sampling_enabled: specular_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [3.6, 2.0, 0.45];
+    // Global planner unaware of glass routes straight down corridor then cuts left across glass!
+    let mut ref_path = vec![[0.4, -0.1, 0.45], [2.6, -0.1, 0.45], [3.6, 0.9, 0.45], goal];
+    let mut pos = [0.4, -0.1, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.35, 0.45, 0.55, 0.65];
+
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+    let mut glass_contact_ticks = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut last_replan_s = -10.0_f64;
+    let mut backup_ticks = 0usize;
+
+    for tick in 0..1500 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzi_optical(pos, &objects, 360, 6.0, &z_layers);
+            let cloud = make_cloud_from_xyzi(&pts, now_s + 1.0);
+            scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
+        }
+        let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
+            backup_ticks -= 1;
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+        } else {
+            let gen = scene.generation();
+            let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
+                let view = view_opt.expect("grid view");
+                esdf.rebuild(&view, pos, gen, 0);
+                mppi.step(
+                    pos,
+                    yaw,
+                    LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+                    &ref_path,
+                    goal,
+                    None,
+                    false,
+                    now_s,
+                    &cfg,
+                    &view,
+                    &esdf,
+                )
+            });
+            match out {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    time_s = now_s;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+                Mppi3dStepOutcome::Blocked(_) => {
+                    blocked_ticks += 1;
+                    (LtNavTwist::default(), true, true)
+                }
+            }
+        };
+        if need_replan && now_s - last_replan_s >= 0.40 {
+            last_replan_s = now_s;
+            backup_ticks = 16;
+            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                if detour.len() >= 2 {
+                    ref_path = detour;
+                    mppi.reset();
+                }
+            }
+        }
+
+        let mut next_pos = pos;
+        let mut next_yaw = yaw;
+        let mut next_exec = exec;
+        step_quadruped(&mut next_pos, &mut next_yaw, &mut next_exec, cmd, &cfg.actuator, DT);
+
+        // Enforce rigid glass wall contact along normal Y.
+        let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
+        if nxt_clr < 0.0 {
+            glass_contact_ticks += 1;
+            let push_dir = if pos[1] <= 0.5 * (glass.y0 + glass.y1) { -1.0 } else { 1.0 };
+            let resolved = [next_pos[0], next_pos[1] + push_dir * (-nxt_clr + 1e-4), next_pos[2]];
+            if twin_cyl_clearance(resolved, next_yaw, &[glass]) >= -1e-6 {
+                pos = resolved;
+                yaw = next_yaw;
+                exec = [next_exec[0], 0.0, next_exec[2]];
+            } else {
+                exec = [0.0, 0.0, 0.0];
+            }
+        } else {
+            pos = next_pos;
+            yaw = next_yaw;
+            exec = next_exec;
+        }
+        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s glass_contact={:.2}s spec_planes={} proprio_barriers={} blocked={blocked_ticks}",
+        pos[0],
+        pos[1],
+        glass_contact_ticks as f64 * DT,
+        scene.specular_glass_confirmed_total(),
+        scene.virtual_barrier_inject_count()
+    );
+}
+
 fn main() {
     for &(upgraded, label) in &[(false, "BEFORE"), (true, "AFTER ")] {
         println!("\n=== LingTu Local Avoidance A/B Stress Benchmark ({label}) ===");
@@ -1374,8 +1934,11 @@ fn main() {
         run_s3_blind_corner(true, true, false, upgraded, &format!("{label} S3d blind_corner_close_popout"));
         run_s3e_high_speed_blind_corner(upgraded, &format!("{label} S3e high_speed_blind_corner"));
         run_s3_blind_corner(false, false, true, upgraded, &format!("{label} S3c open_corridor_ctrl"));
-        run_s4_glass_wall(true, 1.60, upgraded, &format!("{label} S4a glass_wall_125cm_door"));
-        run_s4_glass_wall(true, 1.35, upgraded, &format!("{label} S4c glass_wall_100cm_door"));
+        run_s4_glass_wall(true, 1.60, upgraded, &format!("{label} S4a ar_glass_125cm_door"));
+        run_s4_glass_wall(true, 1.35, upgraded, &format!("{label} S4c ar_glass_100cm_door"));
         run_s4_glass_wall(false, 1.60, upgraded, &format!("{label} S4b open_glass_ctrl"));
+        run_s5_optical_glass(true, false, 1.60, upgraded, upgraded, &format!("{label} S5a optical_glass_wide_door"));
+        run_s5b_glass_corridor_turn(upgraded, upgraded, &format!("{label} S5b optical_glass_room_wall"));
+        run_s5_optical_glass(false, true, 1.45, upgraded, upgraded, &format!("{label} S5c optical_false_pos_ctrl"));
     }
 }
