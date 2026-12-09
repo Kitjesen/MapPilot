@@ -2,6 +2,7 @@
 Description=LingTu native Livox SDK2 DDS publisher
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=!/etc/doso/features/lidar.disabled
 PartOf=lt-stack.target
 StartLimitIntervalSec=60
 StartLimitBurst=5

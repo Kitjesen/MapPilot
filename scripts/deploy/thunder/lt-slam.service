@@ -1,7 +1,8 @@
 [Unit]
 Description=LingTu C++ Zenoh SLAM runtime
-After=network-online.target
+After=network-online.target lt-lidar.service
 Wants=network-online.target
+ConditionPathExists=!/etc/doso/features/lidar.disabled
 PartOf=lt-stack.target
 StartLimitIntervalSec=60
 StartLimitBurst=5

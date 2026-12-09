@@ -1,6 +1,6 @@
 [Unit]
 Description=LingTu native field driver
-After=network-online.target
+After=network-online.target doso-brainstem.service
 Wants=network-online.target
 PartOf=lt-stack.target
 Conflicts=lingtu-driver.service lingtu-thunder-dds-endpoint.service thunder-dds-endpoint.service dds-endpoint.service driver.service

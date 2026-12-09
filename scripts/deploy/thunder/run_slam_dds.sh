@@ -7,6 +7,12 @@ set -euo pipefail
 export OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS
 
 : "${LINGTU_REPO:=/opt/lingtu/current}"
+: "${LINGTU_LIDAR_REQUIRED:=0}"
+: "${LINGTU_LIDAR_DISABLED_MARKER:=/run/lingtu/lidar_disabled}"
+if [ "${LINGTU_LIDAR_REQUIRED}" != "1" ] && { [ -f "${LINGTU_LIDAR_DISABLED_MARKER}" ] || [ -f /etc/doso/features/lidar.disabled ]; }; then
+  echo "LingTu SLAM skipped cleanly: LiDAR not detected or disabled." >&2
+  exit 0
+fi
 SLAM_BIN="${LINGTU_SLAM_BIN:-${LINGTU_REPO}/bin/slamd}"
 SLAM_CONFIG="${LINGTU_SLAM_CONFIG:?LINGTU_SLAM_CONFIG is required}"
 if [ ! -x "$SLAM_BIN" ]; then
