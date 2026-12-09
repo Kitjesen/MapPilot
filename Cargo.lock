@@ -1874,11 +1874,15 @@ dependencies = [
  "lingtu_nav_client",
  "lingtu_zenoh_bus",
  "parking_lot",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

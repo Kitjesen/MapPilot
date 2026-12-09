@@ -1,4 +1,4 @@
-//! Microbenchmark and 8-scenario closed-loop stress evaluator for `lingtu_follow_core`.
+//! Microbenchmark and 12-scenario closed-loop stress evaluator for `lingtu_follow_core`.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -1619,11 +1619,143 @@ fn eval_s12_dual_memory_backview() -> bool {
     pass
 }
 
+fn eval_s13_harsh_depth_mode() -> bool {
+    let w = 160u32;
+    let h = 160u32;
+    let mut px = vec![4900u16; (w * h) as usize];
+    for r in 20..140u32 {
+        for c in 40..120u32 {
+            let hash = ((r * 73856093) ^ (c * 19349663)) % 100;
+            if hash < 38 {
+                px[(r * w + c) as usize] = 0;
+            } else {
+                let u = ((hash as f64 - 69.0) / 31.0).clamp(-1.0, 1.0);
+                px[(r * w + c) as usize] = (2026.0 + u * u * u * 135.0).round() as u16;
+            }
+        }
+    }
+    let depth = DepthBuffer {
+        width: w,
+        height: h,
+        ts: 1.0,
+        scale_m: 0.001,
+        range_m: [0.3, 8.0],
+        pixels: DepthPixels::U16(px),
+    };
+    let k = CameraIntrinsics {
+        width: w,
+        height: h,
+        fx: 200.0,
+        fy: 200.0,
+        cx: 80.0,
+        cy: 80.0,
+        depth_scale: 0.001,
+        dist: [0.0; 5],
+    };
+    let err = project_person_3d([40.0, 20.0, 120.0, 140.0], &depth, &k, None)
+        .map_or(f64::INFINITY, |p| (p[2] - 2.026).abs());
+    let pass = err < 0.015;
+    println!("S13 harsh_depth_mode : {}  mode_err={:.4}m", if pass { "PASS" } else { "FAIL" }, err);
+    pass
+}
+
+fn eval_s14_hmiou_reid_crossing() -> bool {
+    let f1 = make_unit_vec(12, None);
+    let f2 = make_unit_vec(77, None);
+    let mut bt = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let mk = |bbox: [f32; 4], score: f32, f: &[f32]| Detection2D {
+        bbox,
+        score,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: Some(f.to_vec()),
+    };
+    let t0 = bt.update(&[mk([100.0, 100.0, 160.0, 300.0], 0.9, &f1), mk([125.0, 100.0, 185.0, 300.0], 0.9, &f2)], None, Some(1.0));
+    let id1 = t0[0].track_id;
+    let id2 = t0[1].track_id;
+    let t1 = bt.update(&[mk([122.0, 100.0, 182.0, 300.0], 0.9, &f1), mk([103.0, 100.0, 163.0, 300.0], 0.85, &f2)], None, Some(1.07));
+    let ok1 = t1.iter().find(|d| d.dino_feature.as_deref() == Some(f1.as_slice())).and_then(|d| d.track_id) == id1;
+    let ok2 = t1.iter().find(|d| d.dino_feature.as_deref() == Some(f2.as_slice())).and_then(|d| d.track_id) == id2;
+    let pass = ok1 && ok2;
+    println!("S14 hmiou_reid_cross : {}  id_swaps={}", if pass { "PASS" } else { "FAIL" }, usize::from(!ok1) + usize::from(!ok2));
+    pass
+}
+
+fn eval_s15_one_euro_jitter_lag() -> bool {
+    let mut pt = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    pt.set_capabilities(false, true);
+    let f = make_unit_vec(9, None);
+    let lock = CandidateSnapshot {
+        id: "p1".into(),
+        label: "person".into(),
+        position: Some([2.0, 0.0, 0.9]),
+        bbox: [100.0, 80.0, 160.0, 320.0],
+        confidence: 0.95,
+        dino_feature: Some(f),
+        clip_feature: None,
+        description_score: None,
+        ts: 1.0,
+    };
+    pt.lock_target(&lock, None, 1.0, 1.0);
+    let mut jitter = 0.0_f64;
+    for i in 1..=10 {
+        let t = 1.0 + i as f64 / 15.0;
+        let sign = if i % 2 == 1 { 1.0 } else { -1.0 };
+        pt.update(&[CandidateSnapshot { ts: t, position: Some([2.0 + sign * 0.08, 0.0, 0.9]), confidence: 0.85, ..lock.clone() }], None, t, t);
+        jitter = jitter.max((pt.get_person_position(t).unwrap()[0] - 2.0).abs());
+    }
+    let mut walker = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    walker.set_capabilities(false, true);
+    walker.lock_target(&lock, None, 1.0, 1.0);
+    for i in 1..=8 {
+        let t = 1.0 + i as f64 * 0.20;
+        walker.update(&[CandidateSnapshot { ts: t, position: Some([2.0 + 1.4 * (i as f64 * 0.20), 0.0, 0.9]), confidence: 0.95, ..lock.clone() }], None, t, t);
+    }
+    let walk_lag = (2.0 + 1.4 * 1.6) - walker.get_person_position(2.6).unwrap()[0];
+    let pass = jitter < 0.026 && walk_lag < 0.36;
+    println!("S15 one_euro_adapt   : {}  max_jitter={:.4}m  walk_lag={:.4}m (ema_lag=0.4129m)", if pass { "PASS" } else { "FAIL" }, jitter, walk_lag);
+    pass
+}
+
+fn eval_s16_giou_relink_occl() -> bool {
+    let f1 = make_unit_vec(19, None);
+    let f2 = make_unit_vec(91, None);
+    let mk = |bbox: [f32; 4], f: &[f32]| Detection2D {
+        bbox,
+        score: 0.9,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: Some(f.to_vec()),
+    };
+    let mut bt = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let t0 = bt.update(&[mk([100.0, 100.0, 160.0, 300.0], &f1)], None, Some(1.0));
+    let id0 = t0[0].track_id;
+    for k in 1..=4 {
+        let _ = bt.update(&[], None, Some(1.0 + k as f64 * 0.07));
+    }
+    let rec = bt.update(&[mk([175.0, 100.0, 235.0, 300.0], &f1)], None, Some(1.35));
+    let relinked = rec.first().and_then(|d| d.track_id) == id0;
+
+    let mut bt_str = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let s0 = bt_str.update(&[mk([100.0, 100.0, 160.0, 300.0], &f1)], None, Some(1.0));
+    let sid0 = s0[0].track_id;
+    for k in 1..=4 {
+        let _ = bt_str.update(&[], None, Some(1.0 + k as f64 * 0.07));
+    }
+    let srec = bt_str.update(&[mk([175.0, 100.0, 235.0, 300.0], &f2)], None, Some(1.35));
+    let stranger_new = srec.first().and_then(|d| d.track_id) != sid0;
+    let pass = relinked && stranger_new;
+    println!("S16 giou_relink_occl : {}  relinked={}  stranger_new_id={}", if pass { "PASS" } else { "FAIL" }, relinked, stranger_new);
+    pass
+}
+
 fn main() {
     run_microbenchmarks();
-    println!("\n=== PART B: 12-SCENARIO CLOSED-LOOP TRILOCK STRESS EVALUATION ===");
+    println!("\n=== PART B: 16-SCENARIO CLOSED-LOOP TRILOCK STRESS EVALUATION ===");
     let mut passed = 0usize;
-    let total = 12usize;
+    let total = 16usize;
     for ok in [
         eval_s1_straight(),
         eval_s2_rapid_turn(),
@@ -1637,6 +1769,10 @@ fn main() {
         eval_s10_corner_breadcrumb_hold(),
         eval_s11_vlm_timeout_search(),
         eval_s12_dual_memory_backview(),
+        eval_s13_harsh_depth_mode(),
+        eval_s14_hmiou_reid_crossing(),
+        eval_s15_one_euro_jitter_lag(),
+        eval_s16_giou_relink_occl(),
     ] {
         if ok {
             passed += 1;

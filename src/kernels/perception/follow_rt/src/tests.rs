@@ -144,9 +144,50 @@ fn http_endpoint_ports() {
 
     let explicit = HttpEndpoint::parse("http://[::1]:9876/chat?model=local").unwrap();
     assert_eq!(explicit.authority, "[::1]:9876");
+    assert!(!explicit.is_https);
     assert_eq!(explicit.join_path(""), "/chat?model=local");
     assert!(HttpEndpoint::parse("http://camera.local:invalid").is_err());
-    assert!(HttpEndpoint::parse("https://camera.local").is_err());
+    assert!(HttpEndpoint::parse("ftp://camera.local").is_err());
+}
+
+#[test]
+fn https_endpoint_ports() {
+    use crate::backends::remote_http::HttpEndpoint;
+
+    let moonshot = HttpEndpoint::parse("https://api.moonshot.cn/v1").unwrap();
+    assert!(moonshot.is_https);
+    assert_eq!(moonshot.authority, "api.moonshot.cn:443");
+    assert_eq!(moonshot.join_path("/chat/completions"), "/v1/chat/completions");
+
+    let custom = HttpEndpoint::parse("https://[::1]:8443/v1/chat/completions").unwrap();
+    assert!(custom.is_https);
+    assert_eq!(custom.authority, "[::1]:8443");
+    assert!(HttpEndpoint::parse("wss://api.moonshot.cn").is_err());
+}
+
+#[test]
+fn yolo_letterbox_uses_height_width_order() {
+    use crate::backends::trt_ffi::prepare_yolo_input;
+
+    let w = 640u32;
+    let h = 480u32;
+    let mut data = vec![0u8; (w * h * 3) as usize];
+    // Top row (y = 0) bright blue; bottom row (y = 479) bright red.
+    for x in 0..w as usize {
+        data[x * 3] = 255;
+        let bot = ((h as usize - 1) * (w as usize) + x) * 3;
+        data[bot + 2] = 255;
+    }
+    let bgr = ImageBgr { width: w, height: h, data };
+    let (nchw, scale, pad_w, pad_h) = prepare_yolo_input(&bgr).unwrap();
+    assert!((scale - 1.0).abs() < 1e-6);
+    assert_eq!((pad_w, pad_h), (0, 80));
+    let plane = 640 * 640;
+    // Pad row y=0..80 uses pad_value=114; top row lands at y=80, bottom row at y=559.
+    let pad_expected = 114.0_f32 / 255.0;
+    assert!((nchw[0] - pad_expected).abs() < 1e-5);
+    assert!((nchw[2 * plane + 80 * 640] - 1.0).abs() < 1e-5);
+    assert!((nchw[559 * 640] - 1.0).abs() < 1e-5);
 }
 
 // Verify RemoteVisionBackend and OpenAiVlmBackend against mock HTTP/1 servers.
@@ -837,4 +878,177 @@ async fn runtime_vlm_timeout_no_other() {
     let st = rt.status_json();
     assert_eq!(st["verify_in_flight"], false);
     assert!(st["person"]["identity_retry_until"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remote_vision_health_nested_models() {
+    let app = Router::new().route(
+        "/health",
+        get(|| async {
+            json_ok(json!({
+                "ready": true,
+                "models": {
+                    "yolo": true,
+                    "clip": true,
+                    "dino": true,
+                    "qwen": false
+                }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let remote = RemoteVisionBackend::new(&format!("http://{addr}"), Duration::from_secs(2)).unwrap();
+    remote.probe_health().await.unwrap();
+    assert!(remote.ready());
+    assert!(remote.has_dino());
+    assert!(remote.has_clip());
+
+    server.abort();
+}
+
+struct BrightnessDinoBackend {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl BrightnessDinoBackend {
+    fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl AppearanceBackend for BrightnessDinoBackend {
+    fn has_dino(&self) -> bool {
+        true
+    }
+
+    fn has_clip(&self) -> bool {
+        false
+    }
+
+    fn encode_dino<'a>(
+        &'a self,
+        crops_bgr: &'a [ImageBgr],
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out: Vec<Vec<f32>> = crops_bgr
+            .iter()
+            .map(|c| {
+                let b = c.data.first().copied().unwrap_or(0);
+                let mut v = vec![0.0_f32; 384];
+                if b > 100 {
+                    v[0] = 1.0;
+                } else {
+                    v[10] = 1.0;
+                }
+                v
+            })
+            .collect();
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+fn striped_bgr(w: u32, h: u32, bright_left: bool) -> ImageBgr {
+    let mut data = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let val = if (x < w / 2) == bright_left { 200u8 } else { 20u8 };
+            let i = ((y * w + x) * 3) as usize;
+            data[i] = val;
+            data[i + 1] = val;
+            data[i + 2] = val;
+        }
+    }
+    ImageBgr { width: w, height: h, data }
+}
+
+// Verify RgbDPerceptionPipeline pre-extracts DINO before ByteTracker2D on multi-person crossings.
+#[tokio::test]
+async fn pretrack_reid_prevents_swap() {
+    let det = Arc::new(MockDetectorBackend::new(
+        true,
+        vec![
+            Detection2D {
+                bbox: [100.0, 100.0, 160.0, 300.0],
+                score: 0.9,
+                label: "person".into(),
+                class_id: 0,
+                track_id: None,
+                dino_feature: None,
+            },
+            Detection2D {
+                bbox: [125.0, 100.0, 185.0, 300.0],
+                score: 0.9,
+                label: "person".into(),
+                class_id: 0,
+                track_id: None,
+                dino_feature: None,
+            },
+        ],
+    ));
+    let app: Arc<dyn AppearanceBackend> = Arc::new(BrightnessDinoBackend::new());
+    let det_dyn: Arc<dyn DetectorBackend> = det.clone();
+    let mut pipe = RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-rt-reid", Some(pinholes()));
+    let pose = RobotPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, frame_id: "map".into() };
+    let obs0 = pipe
+        .process_frame(striped_bgr(640, 480, true), Some(synthetic_depth(640, 480, 2000)), None, Some(pose.clone()), 1, 10.0, "person", 0.45, Some(&det_dyn), Some(&app))
+        .await;
+    let bright_id0 = obs0.detections.iter().find(|d| d.dino_feature.as_deref().is_some_and(|v| v[0] > 0.9)).unwrap().id.clone();
+
+    // Flip appearances so bright person moved into box near old dark track and vice versa.
+    det.set_detections(vec![
+        Detection2D { bbox: [122.0, 100.0, 182.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+        Detection2D { bbox: [103.0, 100.0, 163.0, 300.0], score: 0.85, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+    ]);
+    let obs1 = pipe
+        .process_frame(striped_bgr(640, 480, true), Some(synthetic_depth(640, 480, 2000)), None, Some(pose), 1, 10.1, "person", 0.45, Some(&det_dyn), Some(&app))
+        .await;
+    let bright_id1 = obs1.detections.iter().find(|d| d.dino_feature.as_deref().is_some_and(|v| v[0] > 0.9)).unwrap().id.clone();
+    assert_eq!(bright_id1, bright_id0);
+}
+
+// Verify single-person DINO refresh cache skips redundant encodes until interval elapses.
+#[tokio::test]
+async fn dino_refresh_cache_skips_redundant() {
+    let det = Arc::new(MockDetectorBackend::new(
+        true,
+        vec![Detection2D {
+            bbox: [100.0, 100.0, 160.0, 300.0],
+            score: 0.9,
+            label: "person".into(),
+            class_id: 0,
+            track_id: None,
+            dino_feature: None,
+        }],
+    ));
+    let app_raw = Arc::new(BrightnessDinoBackend::new());
+    let app: Arc<dyn AppearanceBackend> = app_raw.clone();
+    let det_dyn: Arc<dyn DetectorBackend> = det.clone();
+    let mut pipe = RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-cache", Some(pinholes()));
+    pipe.set_dino_refresh_interval_s(0.5);
+    let pose = RobotPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, frame_id: "map".into() };
+    let bgr = striped_bgr(640, 480, true);
+    let depth = synthetic_depth(640, 480, 2000);
+
+    for ts in [10.0, 10.1, 10.2, 10.4] {
+        let obs = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, ts, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+        assert!(obs.detections[0].dino_feature.is_some());
+    }
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Beyond 0.5s interval refreshes DINO once; a 2-person frame encodes immediately.
+    let _ = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.6, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    det.set_detections(vec![
+        Detection2D { bbox: [100.0, 100.0, 160.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+        Detection2D { bbox: [380.0, 100.0, 440.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+    ]);
+    let _ = pipe.process_frame(bgr, Some(depth), None, Some(pose), 1, 10.65, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
 }

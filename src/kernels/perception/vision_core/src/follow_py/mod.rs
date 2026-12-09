@@ -4,7 +4,9 @@
 mod engine;
 mod policy;
 
-pub use engine::{decode_yolo_person, PyOcSortByteTracker, PyTriLockFollowEngine};
+pub use engine::{
+    decode_yolo_person, preprocess_dino_crop, PyOcSortByteTracker, PyTriLockFollowEngine,
+};
 pub use policy::{
     candidate_depth_stats, parse_person_review, wrap_angle, PyFollowGoalPolicy,
     PyLostTargetSearch, PyPersonTrackCounter,

@@ -11,6 +11,7 @@ use lingtu_follow_core::{
     is_person_label, CameraIntrinsics, DepthBuffer, DepthPixels, Detection2D, Detection3D,
     ImageBgr, ObservationStatus, RobotPose, SemanticObservation, Transform3D,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const MAX_SENSOR_SKEW_S: f64 = 0.10;
@@ -146,6 +147,8 @@ pub struct RgbDPerceptionPipeline {
     product_session_id: String,
     default_intrinsics: Option<CameraIntrinsics>,
     last_attitude: Option<StampedAttitude>,
+    dino_refresh_interval_s: f64,
+    dino_cache: HashMap<i64, (f64, Vec<f32>)>,
 }
 
 impl RgbDPerceptionPipeline {
@@ -161,7 +164,17 @@ impl RgbDPerceptionPipeline {
             product_session_id: product_session_id.into(),
             default_intrinsics,
             last_attitude: None,
+            dino_refresh_interval_s: 0.0,
+            dino_cache: HashMap::new(),
         }
+    }
+
+    pub fn set_dino_refresh_interval_s(&mut self, seconds: f64) {
+        self.dino_refresh_interval_s = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -288,16 +301,53 @@ impl RgbDPerceptionPipeline {
                 .await
             {
                 Ok(raw) => {
-                    let mut tracked = self.track_detections(
-                        raw,
-                        backend.has_internal_tracker(),
-                        &bgr,
-                        prompt,
-                        source_ts,
-                        prior_shift,
-                    );
-                    if let Some(app) = appearance.filter(|app| app.has_dino()) {
-                        add_dino_features(&mut tracked, &bgr, app.as_ref()).await;
+                    let mut filtered = filter_detections(raw, prompt);
+                    let app_dino = appearance.filter(|app| app.has_dino());
+                    if !backend.has_internal_tracker() && filtered.len() > 1 {
+                        if let Some(app) = app_dino {
+                            add_dino_features(&mut filtered, &bgr, app.as_ref()).await;
+                        }
+                    }
+                    let mut tracked = if backend.has_internal_tracker() {
+                        filtered
+                    } else {
+                        self.tracker.update_with_camera_shift(
+                            &filtered,
+                            Some(&bgr),
+                            Some(source_ts),
+                            prior_shift,
+                        )
+                    };
+                    if let Some(app) = app_dino {
+                        let use_cached = self.dino_refresh_interval_s > 0.0
+                            && tracked.len() == 1
+                            && tracked[0].dino_feature.is_none()
+                            && tracked[0].track_id.is_some_and(|tid| {
+                                self.dino_cache.get(&tid).is_some_and(|(cached_ts, _)| {
+                                    let dt = source_ts - *cached_ts;
+                                    dt >= 0.0 && dt < self.dino_refresh_interval_s
+                                })
+                            });
+                        if use_cached {
+                            if let Some(tid) = tracked[0].track_id {
+                                if let Some((_, feat)) = self.dino_cache.get(&tid) {
+                                    tracked[0].dino_feature = Some(feat.clone());
+                                }
+                            }
+                        } else {
+                            add_dino_features(&mut tracked, &bgr, app.as_ref()).await;
+                            if self.dino_cache.len() > 16 {
+                                self.dino_cache
+                                    .retain(|_, (ts, _)| (source_ts - *ts).abs() <= 10.0);
+                            }
+                            for d in &tracked {
+                                if let (Some(tid), Some(feat)) =
+                                    (d.track_id, d.dino_feature.as_ref())
+                                {
+                                    self.dino_cache.insert(tid, (source_ts, feat.clone()));
+                                }
+                            }
+                        }
                     }
                     detections_3d = project_detections(
                         tracked,
@@ -345,31 +395,18 @@ impl RgbDPerceptionPipeline {
         }
     }
 
-    fn track_detections(
-        &mut self,
-        mut raw: Vec<Detection2D>,
-        internal_tracker: bool,
-        bgr: &ImageBgr,
-        prompt: &str,
-        source_ts: f64,
-        prior_shift: [f32; 2],
-    ) -> Vec<Detection2D> {
-        // Drop invalid or tiny noise detections before tracker, DINO, and 3D depth work.
-        let person_only = prompt.trim().is_empty() || is_person_label(prompt);
-        raw.retain(|d| {
-            d.bbox.iter().all(|v| v.is_finite())
-                && (d.bbox[2] - d.bbox[0]) >= 12.0
-                && (d.bbox[3] - d.bbox[1]) >= 12.0
-                && (!person_only || is_person_label(&d.label))
-        });
+}
 
-        if internal_tracker {
-            raw
-        } else {
-            self.tracker
-                .update_with_camera_shift(&raw, Some(bgr), Some(source_ts), prior_shift)
-        }
-    }
+fn filter_detections(mut raw: Vec<Detection2D>, prompt: &str) -> Vec<Detection2D> {
+    // Drop invalid or tiny noise detections before tracker, DINO, and 3D depth work.
+    let person_only = prompt.trim().is_empty() || is_person_label(prompt);
+    raw.retain(|d| {
+        d.bbox.iter().all(|v| v.is_finite())
+            && (d.bbox[2] - d.bbox[0]) >= 12.0
+            && (d.bbox[3] - d.bbox[1]) >= 12.0
+            && (!person_only || is_person_label(&d.label))
+    });
+    raw
 }
 
 async fn add_dino_features(

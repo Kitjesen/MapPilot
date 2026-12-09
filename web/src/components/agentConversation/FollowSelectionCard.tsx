@@ -33,7 +33,7 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
       try {
         const ref = { follow_task_id, product_session_id }
         const previous = latest.current
-        const next: FollowSelection = previous?.review_state === 'ready'
+        const next: FollowSelection = previous?.review_state === 'ready' || previous?.review_state === 'unavailable'
           ? { ...previous, ...await getFollowTask(ref) }
           : await getFollowSelection(ref, previous === null && revision > 0)
         if (!live) return
@@ -55,14 +55,18 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
 
   const pending = view?.found && !view.terminal && view.state !== 'cancelling' && view.confirmation_required === true
   const reviewed = view?.review_state === 'ready'
+  const unreviewed = view?.review_state === 'unavailable'
+  const selectable = reviewed || unreviewed
   useEffect(() => {
-    if (pending && reviewed && view?.image) root.current?.scrollIntoView({ block: 'nearest' })
-  }, [pending, reviewed, view?.image])
+    if (pending && selectable && view?.image) root.current?.scrollIntoView({ block: 'nearest' })
+  }, [pending, selectable, view?.image])
   const candidates = (view?.candidates ?? []).map((item, index) => ({ ...item, number: index + 1 }))
-  const excluded = reviewed ? candidates.filter(item => item.kind === 'non_person') : []
-  const retained = reviewed ? candidates.filter(item => item.kind !== 'non_person') : []
+  const excluded = selectable ? candidates.filter(item => item.kind === 'non_person') : []
+  const retained = selectable ? candidates.filter(item => item.kind !== 'non_person') : []
   const visible = comparison === 'original' ? candidates : retained
   const chosen = view?.confirmed_target_id || selected
+  const canConfirmSelection = (item: { target_id: string; kind?: string }) =>
+    item.target_id === selected && (unreviewed ? item.kind !== 'non_person' : item.kind === 'person')
   const act = async (cancel: boolean) => {
     if (busy || !pending) return
     setBusy(true); setError('')
@@ -82,24 +86,24 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
     {view?.image && <div className={styles.comparison} role="group" aria-label="筛选前后对比">
       <button type="button" aria-pressed={comparison === 'original'} onClick={() => { setComparison('original'); setInspected('') }}>
         原始候选 <span>{candidates.length}</span></button>
-      <button type="button" aria-pressed={comparison === 'filtered'} disabled={!reviewed}
-        onClick={() => { setComparison('filtered'); setInspected('') }}>过滤结果 <span>{reviewed ? retained.length : '…'}</span></button>
-      <span className={styles.reviewCount}>{reviewed ? `已排除 ${excluded.length}` : '正在核验'}</span>
+      <button type="button" aria-pressed={comparison === 'filtered'} disabled={!selectable}
+        onClick={() => { setComparison('filtered'); setInspected('') }}>过滤结果 <span>{selectable ? retained.length : '…'}</span></button>
+      <span className={styles.reviewCount}>{reviewed ? `已排除 ${excluded.length}` : unreviewed ? '未经模型审核' : '正在核验'}</span>
     </div>}
     {view?.image && view.width && view.height ? <div className={styles.frame} style={{ aspectRatio: `${view.width} / ${view.height}` }}>
       <img src={view.image} alt="机器人相机中的候选人员" width={view.width} height={view.height} />
       {visible.map(candidate => <button key={candidate.target_id} type="button"
         className={styles.box} data-selected={comparison === 'filtered' && chosen === candidate.target_id}
-        data-uncertain={comparison === 'filtered' && candidate.kind !== 'person'} data-inspected={inspected === candidate.target_id}
+        data-uncertain={comparison === 'filtered' && reviewed && candidate.kind !== 'person'} data-inspected={inspected === candidate.target_id}
         data-edge={candidate.bbox[2] / view.width! > .95 ? 'right' : undefined}
-        disabled={comparison === 'original' || !pending || busy || candidate.kind !== 'person'} aria-pressed={comparison === 'filtered' && chosen === candidate.target_id}
+        disabled={comparison === 'original' || !pending || busy || !selectable || (reviewed && candidate.kind !== 'person')} aria-pressed={comparison === 'filtered' && chosen === candidate.target_id}
         aria-label={comparison === 'original' ? `原始候选 ${candidate.number}` : `选择人员 ${candidate.number}`}
         onClick={() => { setSelected(candidate.target_id); setError('') }}
         style={{ left: `${candidate.bbox[0] / view.width! * 100}%`, top: `${candidate.bbox[1] / view.height! * 100}%`,
           width: `${(candidate.bbox[2] - candidate.bbox[0]) / view.width! * 100}%`,
           height: `${(candidate.bbox[3] - candidate.bbox[1]) / view.height! * 100}%` }}>
         <span>{comparison === 'filtered' && chosen === candidate.target_id && <Check size={12} />}
-          {comparison === 'original' ? `候选 ${candidate.number}` : candidate.kind === 'person' ? `人员 ${candidate.number}` : `待核实 ${candidate.number}`}</span>
+          {comparison === 'original' ? `候选 ${candidate.number}` : (candidate.kind === 'person' || unreviewed) ? `人员 ${candidate.number}` : `待核实 ${candidate.number}`}</span>
       </button>)}
     </div> : view?.terminal || view?.confirmation_required === false ? null
       : <div className={styles.waiting}>{reasons[view?.reason ?? ''] ?? (view?.found === false ? '无法读取这次跟随' : '等待候选画面')}</div>}
@@ -113,9 +117,9 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
       </li>)}</ul>
     </details>}
     {pending && <footer>
-      <button type="button" className={styles.confirm} disabled={comparison === 'original' || busy || !reviewed || !retained.some(item => item.target_id === selected && item.kind === 'person')}
+      <button type="button" className={styles.confirm} disabled={comparison === 'original' || busy || !selectable || !retained.some(canConfirmSelection)}
         onClick={() => { void act(false) }}>{busy ? '正在提交…' : '确认跟踪'}</button>
-      {comparison === 'original' && reviewed && (
+      {comparison === 'original' && selectable && (
         <button type="button" disabled={busy} onClick={() => { setComparison('filtered'); setInspected('') }}>返回过滤结果</button>
       )}
       <button type="button" disabled={busy} onClick={() => { void act(true) }}>取消</button>
@@ -123,7 +127,7 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
         setSelected(''); setView(null); setError(''); setComparison('filtered'); setInspected(''); setRevision(value => value + 1)
       }}><RotateCw size={13} />刷新画面</button>
     </footer>}
-    {(error || (pending && reviewed && comparison === 'original') || view?.review_state === 'unavailable' || reviewed && !retained.some(item => item.kind === 'person')) &&
-      <p role="status">{error || (pending && reviewed && comparison === 'original' ? '请切回过滤结果确认' : view?.review_state === 'unavailable' ? '候选核验不可用，请稍后刷新' : '暂未确认可跟随的人员')}</p>}
+    {(error || (pending && selectable && comparison === 'original') || (pending && unreviewed) || (reviewed && !retained.some(item => item.kind === 'person'))) &&
+      <p role="status">{error || (pending && selectable && comparison === 'original' ? '请切回过滤结果确认' : unreviewed ? '未经模型审核' : '暂未确认可跟随的人员')}</p>}
   </section>
 }

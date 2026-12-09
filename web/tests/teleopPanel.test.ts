@@ -227,6 +227,7 @@ function inputHarness(connected = true, connectionReady = true, statusAgeS = 0, 
   const context = {
     Element: FocusElement, HTMLElement: FocusElement,
     document,
+    navigation: navigation as NavigationStatusResponse | null,
     panelRef: { current: Object.assign(panel, { focus: () => { document.activeElement = panel } }) }, keysRef, blockedKeysRef,
     inputActiveRef: { current: false }, manualModeRef: { current: false },
     gamepadArmedRef: { current: false }, inputMode: 'keyboard' as 'keyboard' | 'gamepad', selectedGamepad: null as number | null,
@@ -259,6 +260,7 @@ function inputHarness(connected = true, connectionReady = true, statusAgeS = 0, 
     onDisconnect: (event: { gamepad: Gamepad }) => void
   }
   const updateNavigation = (next: NavigationStatusResponse | null) => {
+    context.navigation = next
     context.inputBlocked = teleopInputBlocked(product, next)
     handlers.applyInputGate()
   }

@@ -15,6 +15,10 @@ pub const MOTION_PREDICT_DT: f64 = 0.3;
 
 pub const EMA_ALPHA: f64 = 0.4;
 pub const APPEARANCE_ALPHA: f64 = 0.1;
+const ONE_EURO_MIN_CUTOFF_HZ: f64 = 0.65;
+const ONE_EURO_BETA: f64 = 1.8;
+// Casiez et al., ACM CHI 2012 standard derivative filter cutoff (Hz).
+const ONE_EURO_D_CUTOFF_HZ: f64 = 1.0;
 pub const MATCH_DIST_THRESHOLD: f64 = 2.0;
 pub const REACQUIRE_CONFIRM_FRAMES: usize = 3;
 pub const REACQUIRE_GAP: f64 = 1.0;
@@ -84,11 +88,35 @@ pub fn normalize_dino(v: &[f32]) -> Result<Vec<f32>, &'static str> {
     normalize_vec(v).ok_or("invalid provided DINO appearance feature")
 }
 
+/// Adaptive 1-Euro smoothing factor scaled by target speed (m/s) and detection confidence.
+#[inline]
+fn one_euro_alpha(dt: f64, speed_mps: f64, confidence: f64) -> f64 {
+    let dt_c = dt.clamp(0.01, 1.0);
+    let conf_scale = if confidence.is_finite() {
+        confidence.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let cutoff = (ONE_EURO_MIN_CUTOFF_HZ + ONE_EURO_BETA * speed_mps.max(0.0)) * conf_scale;
+    let tau = 1.0 / (2.0 * std::f64::consts::PI * cutoff.max(0.1));
+    (1.0 / (1.0 + tau / dt_c)).clamp(0.12, 0.46)
+}
+
+/// Dynamic Appearance rate (Deep OC-SORT, ICIP 2023): attenuates blurred low-confidence updates.
+#[inline]
+fn dynamic_app_alpha(confidence: f64) -> f64 {
+    if !confidence.is_finite() {
+        return APPEARANCE_ALPHA;
+    }
+    APPEARANCE_ALPHA * ((confidence - 0.55) / 0.45).clamp(0.0, 1.0)
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackedPerson {
     pub position: Option<[f64; 3]>,
     pub last_raw_pos: Option<[f64; 3]>,
     pub velocity: [f64; 2],
+    pub filtered_speed_mps: f64,
     pub last_seen: f64,
     pub last_seen_mono: f64,
     pub last_position_mono: f64,
@@ -396,6 +424,7 @@ impl PersonTracker {
             position: pos,
             last_raw_pos: pos,
             velocity: [0.0, 0.0],
+            filtered_speed_mps: 0.0,
             last_seen: now_wall,
             last_seen_mono: now_mono,
             last_position_mono: if pos.is_some() { now_mono } else { 0.0 },
@@ -777,6 +806,7 @@ impl PersonTracker {
                 .or(old_smoothed);
             if let Some(os) = old_smoothed {
                 let mut after_gap = false;
+                let mut pos_dt = 0.067_f64;
                 if let (Some(ts), Some(pts), Some(oraw)) = (obs_ts, self.last_raw_pos_ts, old_raw) {
                     let dt = ts - pts;
                     if (np[0] - oraw[0]).hypot(np[1] - oraw[1])
@@ -788,10 +818,12 @@ impl PersonTracker {
                         }
                         return false;
                     }
+                    pos_dt = dt;
                     after_gap = dt > REACQUIRE_GAP;
                     if let Some(ref mut p) = self.person {
                         if after_gap {
                             p.velocity = [0.0, 0.0];
+                            p.filtered_speed_mps = 0.0;
                         } else {
                             // Clamp minimum dt and speed so burst sensor timestamps cannot explode velocity.
                             let dt_vel = dt.max(0.05);
@@ -807,13 +839,22 @@ impl PersonTracker {
                                 ivx * 0.3 + p.velocity[0] * 0.7,
                                 ivy * 0.3 + p.velocity[1] * 0.7,
                             ];
+                            // One Euro derivative low-pass filter guards cutoff against transient jitter spikes.
+                            let tau_d = 1.0 / (2.0 * std::f64::consts::PI * ONE_EURO_D_CUTOFF_HZ);
+                            let alpha_d = (1.0 / (1.0 + tau_d / pos_dt.clamp(0.01, 1.0))).clamp(0.05, 0.70);
+                            p.filtered_speed_mps = alpha_d * ispd.min(MAX_PERSON_SPEED)
+                                + (1.0 - alpha_d) * p.filtered_speed_mps;
                         }
                     }
                 }
+                let speed = self
+                    .person
+                    .as_ref()
+                    .map_or(0.0, |p| p.filtered_speed_mps);
                 let a = if after_gap || !self.observation_context_valid {
                     1.0
                 } else {
-                    EMA_ALPHA
+                    one_euro_alpha(pos_dt, speed, obj.confidence)
                 };
                 if let Some(ref mut p) = self.person {
                     p.position = Some([
@@ -825,6 +866,7 @@ impl PersonTracker {
             } else if let Some(ref mut p) = self.person {
                 p.position = Some(np);
                 p.velocity = [0.0, 0.0];
+                p.filtered_speed_mps = 0.0;
             }
             if let Some(ref mut p) = self.person {
                 p.last_raw_pos = Some(np);
@@ -897,18 +939,22 @@ impl PersonTracker {
 
         let allow_app_blend =
             verified_commit.is_some() || (!crowd_overlap && obj.confidence >= 0.55);
+        let app_alpha = if verified_commit.is_some() {
+            APPEARANCE_ALPHA
+        } else {
+            dynamic_app_alpha(obj.confidence)
+        };
 
         if !dino_active {
             if let Some(clip_feat) = obj.clip_feature.as_deref().and_then(normalize_vec) {
                 let person = self.person.as_mut().expect("person exists");
                 if let Some(ref old_app) = person.appearance {
-                    if allow_app_blend {
+                    if allow_app_blend && app_alpha > 0.0 {
                         let blended: Vec<f32> = clip_feat
                             .iter()
                             .zip(old_app.iter())
                             .map(|(&n, &o)| {
-                                (APPEARANCE_ALPHA as f32) * n
-                                    + ((1.0 - APPEARANCE_ALPHA) as f32) * o
+                                (app_alpha as f32) * n + ((1.0 - app_alpha) as f32) * o
                             })
                             .collect();
                         person.appearance = normalize_vec(&blended).or(Some(blended));
@@ -922,12 +968,12 @@ impl PersonTracker {
         if let Some(ref dino_feat) = fresh_dino_norm {
             let person = self.person.as_mut().expect("person exists");
             if let Some(ref prev) = person.dino_feat {
-                if allow_app_blend {
+                if allow_app_blend && app_alpha > 0.0 {
                     let blended: Vec<f32> = dino_feat
                         .iter()
                         .zip(prev.iter())
                         .map(|(&n, &o)| {
-                            (APPEARANCE_ALPHA as f32) * n + ((1.0 - APPEARANCE_ALPHA) as f32) * o
+                            (app_alpha as f32) * n + ((1.0 - app_alpha) as f32) * o
                         })
                         .collect();
                     if let Some(normed) = normalize_vec(&blended) {

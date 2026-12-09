@@ -1,15 +1,20 @@
 //! Shared gateway runtime state with monotonic freshness tracking and pluggable backend.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use lingtu_follow_core::{FollowConfig, GoalAdmissionUpdate};
-use lingtu_follow_rt::backends::{DosoGatewayVlmBackend, VlmBackend};
-use lingtu_follow_rt::{FollowGoalSink, FollowRuntime, FollowRuntimeConfig};
+use lingtu_follow_core::{CameraIntrinsics, FollowConfig, GoalAdmissionUpdate};
+use lingtu_follow_rt::backends::{
+    AppearanceBackend, DetectorBackend, DosoGatewayVlmBackend, OpenAiVlmBackend,
+    RemoteVisionBackend, TrtDinoBackend, TrtYoloBackend, VlmBackend,
+};
+use lingtu_follow_rt::{
+    CameraExtrinsics, FollowGoalSink, FollowRuntime, FollowRuntimeConfig, LiveIntakeHandle,
+};
 use lingtu_cloud_ai::{
     DosoAuthConfig, DosoGatewayClient, DosoGatewayConfig, RobotAgentRuntime, DEFAULT_NAV_PURPOSE,
 };
@@ -57,6 +62,7 @@ pub struct GatewayConfig {
     pub web_dist: Option<PathBuf>,
     pub maps_dir: PathBuf,
     pub modes_dir: PathBuf,
+    pub robots_dir: PathBuf,
     pub recording_root: PathBuf,
     pub inspection_dir: PathBuf,
     pub whep_url: String,
@@ -69,6 +75,15 @@ pub struct GatewayConfig {
     pub domain_id: u32,
     pub api_key: Option<String>,
     pub camera_shm_name: String,
+    pub depth_shm_name: String,
+    pub vision_service_url: Option<String>,
+    pub yolo_trt_engine: Option<PathBuf>,
+    pub dino_trt_engine: Option<PathBuf>,
+    pub vlm_url: Option<String>,
+    pub vlm_model: String,
+    pub vlm_api_key: Option<String>,
+    pub follow_distance: f64,
+    pub follow_lost_timeout_s: f64,
     pub teleop_deadman_ms: u64,
     pub teleop_max_linear_mps: f64,
     pub teleop_max_lateral_mps: f64,
@@ -128,6 +143,11 @@ impl Default for GatewayConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/maps"));
         let modes_dir = PathBuf::from("config/system/modes");
+        let robots_dir = std::env::var("LINGTU_ROBOTS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("config/robots"));
         let recording_root = resolve_recording_root();
         let inspection_dir = default_inspection_dir();
         let web_dist = {
@@ -150,6 +170,36 @@ impl Default for GatewayConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/lingtu_camera_color".to_owned());
+        let depth_shm_name = std::env::var("LINGTU_CAMERA_DEPTH_SHM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/lingtu_camera_depth".to_owned());
+        let vision_service_url = std::env::var("LINGTU_VISION_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let yolo_trt_engine = std::env::var("LINGTU_YOLO_TRT_ENGINE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let dino_trt_engine = std::env::var("LINGTU_DINO_TRT_ENGINE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let vlm_url = std::env::var("LINGTU_VLM_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let vlm_model = std::env::var("LINGTU_VLM_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let vlm_api_key = std::env::var("LINGTU_VLM_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let teleop_max_linear_mps = env_positive_f64(
             &["LINGTU_TELEOP_MAX_SPEED_MPS", "LINGTU_TELEOP_MAX_LINEAR_MPS"],
             DEFAULT_TELEOP_MAX_LINEAR_MPS,
@@ -185,6 +235,7 @@ impl Default for GatewayConfig {
             web_dist,
             maps_dir,
             modes_dir,
+            robots_dir,
             recording_root,
             inspection_dir,
             whep_url,
@@ -197,6 +248,15 @@ impl Default for GatewayConfig {
             domain_id,
             api_key: AuthConfig::from_env().api_key,
             camera_shm_name,
+            depth_shm_name,
+            vision_service_url,
+            yolo_trt_engine,
+            dino_trt_engine,
+            vlm_url,
+            vlm_model,
+            vlm_api_key,
+            follow_distance: 1.5,
+            follow_lost_timeout_s: 5.0,
             teleop_deadman_ms: DEFAULT_TELEOP_DEADMAN_MS,
             teleop_max_linear_mps,
             teleop_max_lateral_mps,
@@ -926,6 +986,8 @@ pub struct GatewayState {
     pub cloud_ai: Option<Arc<DosoGatewayClient>>,
     pub cloud_agent: Option<Arc<RobotAgentRuntime>>,
     pub follow: Arc<FollowRuntime>,
+    pub follow_remote_vision: Option<Arc<RemoteVisionBackend>>,
+    pub follow_intake: Mutex<Option<LiveIntakeHandle>>,
     pub backend: Arc<dyn RuntimeBackend>,
     pub mode_controller: RuntimeModeController,
     pub yunzhuo: Arc<YunzhuoBridgeHandle>,
@@ -978,7 +1040,8 @@ impl GatewayState {
             let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
                 state: weak.clone(),
             });
-            let follow = build_follow_runtime(&session_id, sink, cloud_ai.as_ref());
+            let (follow, follow_remote_vision) =
+                build_follow_runtime(&config, &session_id, sink, cloud_ai.as_ref());
             let cloud_agent = cloud_ai.as_ref().map(|client| {
                 let exec = Arc::new(GatewayToolExecutor {
                     state: weak.clone(),
@@ -996,6 +1059,8 @@ impl GatewayState {
             cloud_ai,
             cloud_agent,
             follow,
+            follow_remote_vision,
+            follow_intake: Mutex::new(None),
             backend,
             mode_controller,
             yunzhuo,
@@ -1050,12 +1115,20 @@ impl GatewayState {
 
     pub fn mark_shutting_down(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(intake) = self.follow_intake.lock().take() {
+            intake.stop();
+        }
+        self.follow.shutdown();
         self.yunzhuo.notify_wake();
         self.backend.shutdown();
     }
 
     pub async fn shutdown_async(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(intake) = self.follow_intake.lock().take() {
+            intake.stop();
+        }
+        self.follow.shutdown();
         self.yunzhuo.shutdown().await;
         self.backend.shutdown();
     }
@@ -1747,6 +1820,8 @@ impl GatewayState {
                 "deadman_active": tel.teleop.deadman_active,
                 "manual_mode": tel.teleop.manual_mode,
             },
+            "visual_servo": self.follow.status_json(),
+            "follow": self.follow.status_json(),
         })
     }
 
@@ -1876,7 +1951,7 @@ impl FollowGoalSink for GatewayFollowSink {
             task_id: task_id.to_owned(),
             acceptance_radius_m: 0.35,
             max_speed_mps: 0.0,
-            continue_motion: true,
+            continue_motion: !state.follow.is_search_active(),
         };
         let outcome = state.backend.send_nav_goal(&req)?;
         Ok(GoalAdmissionUpdate {
@@ -1908,37 +1983,209 @@ impl FollowGoalSink for GatewayFollowSink {
             task_ids.to_vec()
         };
         for tid in targets {
-            let _ = state.backend.send_nav_simple(
+            let res = state.backend.send_nav_simple(
                 enums::NavigationCommandKind::TASK_CANCEL,
                 &tid,
                 reason,
             );
+            if !state.backend.is_live_zenoh()
+                && !tid.is_empty()
+                && res.as_ref().is_ok_and(|o| o.accepted)
+            {
+                let mut gst = lingtu_zenoh_bus::generated::messages::NavigationGoalStatus::default();
+                gst.task_id = tid;
+                gst.state = enums::NavigationGoalState::CANCELLED;
+                gst.reason = reason.to_owned();
+                state.follow.on_navigation_goal_status_sync(&gst);
+            }
         }
     }
 
     fn on_status(&self, status: Value) {
         if let Some(state) = self.state.upgrade() {
-            state.emit_event("servo_status", status);
+            state.emit_event("visual_servo_status", status);
         }
     }
 
     fn on_task_terminated(&self, follow_task_id: &str, reason: &str) {
         tracing::info!("follow task {follow_task_id} terminated: {reason}");
+        if let Some(state) = self.state.upgrade() {
+            state
+                .mode_controller
+                .schedule_follow_standby_restore(&state, follow_task_id, reason);
+        }
     }
 }
 
+#[derive(Deserialize)]
+struct RobotYamlDoc {
+    camera: Option<RobotCameraYaml>,
+}
+
+#[derive(Deserialize)]
+struct RobotCameraYaml {
+    position_x: Option<f64>,
+    position_y: Option<f64>,
+    position_z: Option<f64>,
+    roll: Option<f64>,
+    pitch: Option<f64>,
+    yaw: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fx: Option<f64>,
+    fy: Option<f64>,
+    cx: Option<f64>,
+    cy: Option<f64>,
+    depth_scale: Option<f64>,
+}
+
+fn resolve_robot_yaml_path(robots_dir: &Path, robot_model: &str) -> Option<PathBuf> {
+    let model = robot_model.trim().trim_matches(['/', '\\']);
+    if model.is_empty() || model.split(['/', '\\']).any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let direct = robots_dir.join(model).join("robot.yaml");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if !model.contains('/') && !model.contains('\\') {
+        if let Ok(entries) = std::fs::read_dir(robots_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path().join(model).join("robot.yaml");
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_robot_camera_config(
+    robots_dir: &Path,
+    robot_model: &str,
+) -> Option<(CameraExtrinsics, Option<CameraIntrinsics>)> {
+    let path = resolve_robot_yaml_path(robots_dir, robot_model)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let doc: RobotYamlDoc = serde_yaml::from_str(&raw).ok()?;
+    let cam = doc.camera?;
+    let mut ext = CameraExtrinsics::default();
+    if let Some(v) = cam.position_x.filter(|v| v.is_finite()) {
+        ext.x = v;
+    }
+    if let Some(v) = cam.position_y.filter(|v| v.is_finite()) {
+        ext.y = v;
+    }
+    if let Some(v) = cam.position_z.filter(|v| v.is_finite()) {
+        ext.z = v;
+    }
+    if let Some(v) = cam.roll.filter(|v| v.is_finite()) {
+        ext.roll = v;
+    }
+    if let Some(v) = cam.pitch.filter(|v| v.is_finite()) {
+        ext.pitch = v;
+    }
+    if let Some(v) = cam.yaw.filter(|v| v.is_finite()) {
+        ext.yaw = v;
+    }
+    let intrinsics = match (cam.fx, cam.fy) {
+        (Some(fx), Some(fy)) if fx.is_finite() && fy.is_finite() && fx > 0.0 && fy > 0.0 => {
+            let width = cam.width.unwrap_or(640).max(1);
+            let height = cam.height.unwrap_or(480).max(1);
+            Some(CameraIntrinsics {
+                width,
+                height,
+                fx,
+                fy,
+                cx: cam.cx.filter(|v| v.is_finite()).unwrap_or(width as f64 * 0.5),
+                cy: cam.cy.filter(|v| v.is_finite()).unwrap_or(height as f64 * 0.5),
+                depth_scale: cam
+                    .depth_scale
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.001),
+                dist: [0.0; 5],
+            })
+        }
+        _ => None,
+    };
+    Some((ext, intrinsics))
+}
+
 fn build_follow_runtime(
+    cfg: &GatewayConfig,
     session_id: &str,
     sink: Arc<dyn FollowGoalSink>,
     cloud_ai: Option<&Arc<DosoGatewayClient>>,
-) -> Arc<FollowRuntime> {
-    let vlm: Option<Arc<dyn VlmBackend>> = cloud_ai.map(|client| {
-        Arc::new(DosoGatewayVlmBackend::new(Arc::clone(client))) as Arc<dyn VlmBackend>
+) -> (Arc<FollowRuntime>, Option<Arc<RemoteVisionBackend>>) {
+    let remote = cfg.vision_service_url.as_deref().and_then(|u| {
+        match RemoteVisionBackend::new(u, Duration::from_secs(5)) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::error!("invalid vision_service_url '{u}': {err}");
+                None
+            }
+        }
     });
+
+    let detector: Option<Arc<dyn DetectorBackend>> = if let Some(ref eng) = cfg.yolo_trt_engine {
+        let so = TrtYoloBackend::default_so_path(eng);
+        match TrtYoloBackend::load(so, eng) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::warn!("YOLO TensorRT load failed: {err}");
+                remote.clone().map(|r| r as Arc<dyn DetectorBackend>)
+            }
+        }
+    } else {
+        remote.clone().map(|r| r as Arc<dyn DetectorBackend>)
+    };
+
+    let appearance: Option<Arc<dyn AppearanceBackend>> = if let Some(ref eng) = cfg.dino_trt_engine {
+        let so = TrtDinoBackend::default_so_path(eng);
+        match TrtDinoBackend::load(so, eng) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::warn!("DINO TensorRT load failed: {err}");
+                remote.clone().map(|r| r as Arc<dyn AppearanceBackend>)
+            }
+        }
+    } else {
+        remote.clone().map(|r| r as Arc<dyn AppearanceBackend>)
+    };
+
+    let vlm: Option<Arc<dyn VlmBackend>> = cfg
+        .vlm_url
+        .as_deref()
+        .and_then(|u| {
+            match OpenAiVlmBackend::new(
+                u,
+                cfg.vlm_model.clone(),
+                cfg.vlm_api_key.clone(),
+                Duration::from_secs(15),
+            ) {
+                Ok(v) => Some(Arc::new(v) as Arc<dyn VlmBackend>),
+                Err(err) => {
+                    tracing::error!("invalid vlm_url '{u}': {err}");
+                    None
+                }
+            }
+        })
+        .or_else(|| {
+            cloud_ai.map(|client| {
+                Arc::new(DosoGatewayVlmBackend::new(Arc::clone(client))) as Arc<dyn VlmBackend>
+            })
+        });
+
     let mut follow_cfg = FollowRuntimeConfig::default();
     follow_cfg.follow = FollowConfig {
         product_session_id: session_id.to_owned(),
+        follow_distance: cfg.follow_distance,
+        target_distance: cfg.follow_distance,
+        lost_timeout_s: cfg.follow_lost_timeout_s,
         ..Default::default()
     };
-    FollowRuntime::new(follow_cfg, None, None, vlm, sink)
+    (
+        FollowRuntime::new(follow_cfg, detector, appearance, vlm, sink),
+        remote,
+    )
 }

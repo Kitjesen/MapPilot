@@ -1386,6 +1386,7 @@ export interface VisualServoPersonStatus {
   id: string | null
   identity_id?: string
   native_track_id?: string | null
+  identity_zone?: 'green' | 'yellow' | 'red' | null
   position: number[] | null
   velocity: number[]
   last_seen: number
@@ -1407,6 +1408,10 @@ export interface VisualServoStatus {
   target_visible: boolean
   state: string
   reason?: string
+  standoff_state?: string
+  search_active?: boolean
+  verify_in_flight?: boolean
+  breadcrumb_len?: number
   navigation_state: string
   navigation_task_id: string | null
   navigation_reason: string

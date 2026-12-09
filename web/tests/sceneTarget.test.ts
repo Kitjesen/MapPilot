@@ -69,12 +69,19 @@ test('lost and reacquiring clear any implication of visible target lock', () => 
   const lost = input()
   lost.sseState.visualServoStatus!.target_visible = false
   assert.equal(deriveSceneTarget(lost)?.state, 'lost')
-  for (const state of ['selecting', 'reacquiring', 'lost'] as const) {
+  for (const state of ['selecting', 'reacquiring', 'searching', 'lost'] as const) {
     const value = input()
     value.sseState.visualServoStatus!.state = state
     assert.equal(deriveSceneTarget(value)?.state, state)
     assert.equal(deriveSceneTarget(value)?.marker, null)
   }
+  const activeSearch = input()
+  activeSearch.sseState.visualServoStatus!.state = 'reacquiring'
+  activeSearch.sseState.visualServoStatus!.search_active = true
+  assert.equal(deriveSceneTarget(activeSearch)?.state, 'searching')
+  const hold = input()
+  hold.sseState.visualServoStatus!.standoff_state = 'hold'
+  assert.equal(deriveSceneTarget(hold)?.detail, '已到达跟随距离，保持等待。')
 })
 
 test('completed, superseded, unowned, and absent Agent tasks show no current follow target', () => {

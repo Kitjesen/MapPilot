@@ -248,6 +248,10 @@ impl FollowEngine {
             || (!self.follow_task_id.is_empty() && task.is_some_and(|t| !t.terminal))
     }
 
+    pub fn is_search_active(&self) -> bool {
+        self.lost_search.active
+    }
+
     pub fn active_follow_ref(&self) -> Option<(String, String)> {
         if self.is_active_follow() && !self.follow_task_id.is_empty() {
             Some((

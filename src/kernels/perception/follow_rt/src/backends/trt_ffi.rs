@@ -6,6 +6,24 @@ use lingtu_follow_core::{Detection2D, ImageBgr};
 
 use super::{AppearanceBackend, BoxFuture, DetectorBackend};
 
+#[cfg(any(unix, test))]
+const YOLO_INPUT_SIDE: usize = 640;
+
+#[cfg(any(unix, test))]
+pub(crate) fn prepare_yolo_input(bgr: &ImageBgr) -> Result<(Vec<f32>, f64, usize, usize), String> {
+    if !bgr.is_valid() {
+        return Err("invalid BGR image buffer".to_owned());
+    }
+    lingtu_follow_core::codec::letterbox_bgr_to_nchw_f32(
+        &bgr.data,
+        bgr.height as usize,
+        bgr.width as usize,
+        YOLO_INPUT_SIDE,
+        114,
+    )
+    .map_err(str::to_owned)
+}
+
 #[cfg(unix)]
 mod unix_ffi {
     use super::*;
@@ -13,10 +31,9 @@ mod unix_ffi {
     use std::path::PathBuf;
 
     use lingtu_follow_core::byte_track::decode_yolo_person;
-    use lingtu_follow_core::codec::{letterbox_bgr_to_nchw_f32, preprocess_dino_crop};
+    use lingtu_follow_core::codec::preprocess_dino_crop;
     use parking_lot::Mutex;
 
-    const YOLO_INPUT_SIDE: usize = 640;
     const YOLO_OUTPUT_LEN: usize = 5 * 8400;
     const DINO_INPUT_SIDE: usize = 336;
     const DINO_OUTPUT_LEN: usize = 384;
@@ -137,16 +154,7 @@ mod unix_ffi {
         }
 
         pub fn infer_sync(&self, bgr: &ImageBgr, confidence: f32) -> Result<Vec<Detection2D>, String> {
-            if !bgr.is_valid() {
-                return Err("invalid BGR image buffer".to_owned());
-            }
-            let (input, ratio, pad_w, pad_h) = letterbox_bgr_to_nchw_f32(
-                &bgr.data,
-                bgr.width as usize,
-                bgr.height as usize,
-                YOLO_INPUT_SIDE,
-                114,
-            )?;
+            let (input, ratio, pad_w, pad_h) = prepare_yolo_input(bgr)?;
             let mut output = vec![0.0_f32; YOLO_OUTPUT_LEN];
             let rc = {
                 let guard = self.inner.lock();

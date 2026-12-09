@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use http::StatusCode;
 use lingtu_zenoh_bus::generated::enums;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::http_util::{is_safe_id, unix_now_s};
 use crate::state::{GatewayState, MapActivationOp};
@@ -169,9 +170,18 @@ impl ModeSwitchError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FollowAutonomyLease {
+    token: String,
+    follow_task_id: Option<String>,
+    restore_mode: String,
+}
+
 pub struct RuntimeModeController {
     specs: BTreeMap<String, ModeSpec>,
     status: RwLock<ModeStatus>,
+    follow_lease: Mutex<Option<FollowAutonomyLease>>,
+    follow_standby_restore_error: RwLock<Option<String>>,
     transition_lock: tokio::sync::Mutex<()>,
 }
 
@@ -196,6 +206,8 @@ impl RuntimeModeController {
         Self {
             specs,
             status: RwLock::new(ModeStatus::standby()),
+            follow_lease: Mutex::new(None),
+            follow_standby_restore_error: RwLock::new(None),
             transition_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -206,6 +218,7 @@ impl RuntimeModeController {
 
     pub fn status_json(&self) -> Value {
         let st = self.status.read().clone();
+        let restore_err = self.follow_standby_restore_error.read().clone();
         let modes: Vec<&ModeSpec> = SUPPORTED_MODES
             .iter()
             .filter_map(|m| self.specs.get(*m))
@@ -226,14 +239,174 @@ impl RuntimeModeController {
             "target_mode": st.target_mode,
             "last_error": st.last_error,
             "last_switched_at": st.last_switched_at,
+            "follow_standby_restore_error": restore_err,
             "available_modes": modes,
         })
+    }
+
+    pub fn follow_mode_blocker(&self) -> Option<&'static str> {
+        let st = self.status.read();
+        if st.switching {
+            return Some("mode_switch_in_progress");
+        }
+        match st.mode.as_str() {
+            "nav" | "teleop" | "teleop_avoid" => None,
+            other => Some(Self::follow_blocker_code(other)),
+        }
+    }
+
+    pub fn bind_follow_autonomy_task(&self, token: &str, follow_task_id: &str) {
+        let mut lease = self.follow_lease.lock();
+        if let Some(ref mut cur) = *lease {
+            if cur.token == token {
+                cur.follow_task_id = Some(follow_task_id.to_owned());
+            }
+        }
+    }
+
+    pub fn clear_follow_lease(&self) {
+        *self.follow_lease.lock() = None;
+    }
+
+    fn follow_blocker_code(mode: &str) -> &'static str {
+        match mode {
+            "map" => "follow_blocked_in_map_mode",
+            "explore" => "follow_blocked_in_explore_mode",
+            _ => "follow_mode_incompatible",
+        }
+    }
+
+    pub async fn acquire_follow_autonomy_mode(
+        &self,
+        state: &Arc<GatewayState>,
+        follow_task_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if state.is_estop_latched() {
+            return Err("estop_latched".to_owned());
+        }
+        let current = self.current_status();
+        if current.switching {
+            return Err("mode_switch_in_progress".to_owned());
+        }
+        if current.mode == "nav" {
+            return Ok(None);
+        }
+        if !matches!(current.mode.as_str(), "teleop" | "teleop_avoid") {
+            return Err(Self::follow_blocker_code(&current.mode).to_owned());
+        }
+        let req = ModeSwitchRequest {
+            mode: "nav".to_owned(),
+            map_name: None,
+            initial_pose: None,
+            allow_mapless: true,
+            teleop_local_planner: Some(true),
+            reset_map: false,
+            reason: Some("visual_follow_autonomy".to_owned()),
+            client_id: None,
+        };
+        self.switch_internal(state, req, true, true, false)
+            .await
+            .map_err(|e| e.code.to_owned())?;
+        let token = Uuid::new_v4().simple().to_string();
+        *self.follow_standby_restore_error.write() = None;
+        *self.follow_lease.lock() = Some(FollowAutonomyLease {
+            token: token.clone(),
+            follow_task_id: follow_task_id.map(str::to_owned),
+            restore_mode: current.mode,
+        });
+        Ok(Some(token))
+    }
+
+    pub async fn restore_follow_standby_mode(
+        &self,
+        state: &Arc<GatewayState>,
+        lease_token: Option<&str>,
+        follow_task_id: Option<&str>,
+        reason: &str,
+    ) {
+        let matched = {
+            let mut guard = self.follow_lease.lock();
+            let matches = match guard.as_ref() {
+                None => false,
+                Some(cur) => {
+                    let tok_ok = lease_token.is_none_or(|t| cur.token == t);
+                    let id_ok = match (&cur.follow_task_id, follow_task_id) {
+                        (Some(a), Some(b)) => a == b,
+                        (Some(_), None) if lease_token.is_none() => false,
+                        _ => true,
+                    };
+                    tok_ok && id_ok
+                }
+            };
+            if matches {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(lease) = matched else {
+            return;
+        };
+        if self.current_status().mode != "nav" || state.is_estop_latched() {
+            return;
+        }
+        let req = ModeSwitchRequest {
+            mode: lease.restore_mode,
+            map_name: None,
+            initial_pose: None,
+            allow_mapless: false,
+            teleop_local_planner: None,
+            reset_map: false,
+            reason: Some(reason.to_owned()),
+            client_id: None,
+        };
+        if let Err(err) = self.switch_internal(state, req, true, true, false).await {
+            *self.follow_standby_restore_error.write() = Some(err.message);
+        } else {
+            *self.follow_standby_restore_error.write() = None;
+        }
+    }
+
+    pub fn schedule_follow_standby_restore(
+        &self,
+        state: &Arc<GatewayState>,
+        follow_task_id: &str,
+        reason: &str,
+    ) {
+        let has_matching_lease = self.follow_lease.lock().as_ref().is_some_and(|l| {
+            l.follow_task_id.as_deref() == Some(follow_task_id)
+        });
+        if !has_matching_lease {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state_cl = Arc::clone(state);
+            let tid = follow_task_id.to_owned();
+            let reason_owned = reason.to_owned();
+            handle.spawn(async move {
+                state_cl
+                    .mode_controller
+                    .restore_follow_standby_mode(&state_cl, None, Some(&tid), &reason_owned)
+                    .await;
+            });
+        }
     }
 
     pub async fn switch(
         &self,
         state: &Arc<GatewayState>,
         req: ModeSwitchRequest,
+    ) -> Result<Value, ModeSwitchError> {
+        self.switch_internal(state, req, false, false, false).await
+    }
+
+    async fn switch_internal(
+        &self,
+        state: &Arc<GatewayState>,
+        req: ModeSwitchRequest,
+        preserve_visual_servo: bool,
+        preserve_odometry: bool,
+        already_stopped: bool,
     ) -> Result<Value, ModeSwitchError> {
         let _guard = self.transition_lock.try_lock().map_err(|_| {
             ModeSwitchError::new(
@@ -242,13 +415,22 @@ impl RuntimeModeController {
                 "Another mode transition is already in progress",
             )
         })?;
-        self.switch_locked(state, req, false).await
+        self.switch_locked(
+            state,
+            req,
+            preserve_visual_servo,
+            preserve_odometry,
+            already_stopped,
+        )
+        .await
     }
 
     async fn switch_locked(
         &self,
         state: &Arc<GatewayState>,
         req: ModeSwitchRequest,
+        preserve_visual_servo: bool,
+        preserve_odometry: bool,
         already_stopped: bool,
     ) -> Result<Value, ModeSwitchError> {
         let target_mode = req.mode.trim().to_ascii_lowercase();
@@ -377,6 +559,10 @@ impl RuntimeModeController {
         let reason = req
             .reason
             .unwrap_or_else(|| format!("mode switch to {target_mode}"));
+        if !preserve_visual_servo {
+            let _ = state.follow.cancel_for_mode_switch(&reason).await;
+            self.clear_follow_lease();
+        }
         let effective_avoid = req
             .teleop_local_planner
             .unwrap_or(spec.teleop_local_planner);
@@ -434,6 +620,7 @@ impl RuntimeModeController {
                 effective_control_mode,
                 effective_avoid,
                 avoid_toggle_in_place,
+                preserve_odometry,
                 map_name.as_deref(),
                 &resolved_map_path,
                 initial_pose,
@@ -538,6 +725,8 @@ impl RuntimeModeController {
                 "Another mode transition is already in progress",
             )
         })?;
+        let _ = state.follow.cancel_for_mode_switch(reason).await;
+        self.clear_follow_lease();
         // Hold switching=true and wake Yunzhuo before stopping so RC cannot inject motion
         // during stop confirmation or between stop and standby transition.
         {
@@ -591,6 +780,8 @@ impl RuntimeModeController {
                     reason: Some(reason.to_owned()),
                     client_id: None,
                 },
+                false,
+                false,
                 true,
             )
             .await;
@@ -661,20 +852,25 @@ impl RuntimeModeController {
         effective_control_mode: &str,
         teleop_avoid: bool,
         avoid_toggle_in_place: bool,
+        preserve_odometry: bool,
         map_name: Option<&str>,
         map_path: &str,
         initial_pose: Option<[f64; 4]>,
         reason: &str,
     ) -> Result<(String, bool), (String, bool)> {
         let has_map = map_name.is_some();
-        let slam_mode = if has_map {
+        let slam_mode = if preserve_odometry {
+            "odometry".to_owned()
+        } else if has_map {
             spec.slam_mode_with_map
                 .clone()
                 .unwrap_or_else(|| spec.slam_mode.clone())
         } else {
             spec.slam_mode.clone()
         };
-        let map_save_allowed = if has_map {
+        let map_save_allowed = if preserve_odometry {
+            false
+        } else if has_map {
             spec.map_save_allowed_with_map.unwrap_or(spec.map_save_allowed)
         } else {
             spec.map_save_allowed_live.unwrap_or(spec.map_save_allowed)
@@ -697,11 +893,12 @@ impl RuntimeModeController {
         let maps_dir = state.config.maps_dir.clone();
         let reason_owned = reason.to_owned();
         let backend = Arc::clone(&state.backend);
+        let skip_map_and_slam = avoid_toggle_in_place || preserve_odometry;
 
         tokio::task::spawn_blocking(move || {
             let mut active_epoch: i64 = 0;
             let mut mutated_runtime = false;
-            if !avoid_toggle_in_place {
+            if !skip_map_and_slam {
                 // 1) mapd activation/clear via canonical rt/maps/query
                 let map_op = if !map_id.is_empty() {
                     MapActivationOp::Stage

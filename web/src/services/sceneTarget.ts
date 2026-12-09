@@ -1,7 +1,7 @@
 import type { AgentTaskStatusResponse, SSEState, VisualServoStatus } from '../types/index.ts'
 import { estimateSceneTime, freshSource } from './sceneTelemetry.ts'
 
-export type SceneTargetState = 'selecting' | 'following' | 'reacquiring' | 'lost' | 'unavailable'
+export type SceneTargetState = 'selecting' | 'following' | 'reacquiring' | 'searching' | 'lost' | 'unavailable'
 
 export interface SceneTargetPresentation {
   state: SceneTargetState
@@ -27,6 +27,7 @@ const LABELS: Record<SceneTargetState, string> = {
   selecting: '正在选择目标',
   following: '正在跟随目标',
   reacquiring: '正在重新识别目标',
+  searching: '正在搜寻目标',
   lost: '目标暂时丢失',
   unavailable: '目标状态待确认',
 }
@@ -63,6 +64,9 @@ export function deriveSceneTarget({ task, sseState, nowS, cameraLive = false }: 
   const targetLabel = visual.target?.trim() || null
   const state = visual.state.trim().toLowerCase()
   if (state === 'selecting') return presentation('selecting', cameraLive, '正在从当前观测中选择符合指令的人员。', targetLabel)
+  if (state === 'searching' || visual.search_active === true) {
+    return presentation('searching', cameraLive, '未见目标，正在环顾搜寻。', targetLabel)
+  }
   if (state === 'reacquiring') return presentation('reacquiring', cameraLive, '正在核验重新出现的人员身份。', targetLabel)
   if (state === 'lost' || (state === 'following' && !visual.target_visible)) {
     return presentation('lost', cameraLive, '当前观测未确认目标，正在等待重新识别。', targetLabel)
@@ -70,6 +74,12 @@ export function deriveSceneTarget({ task, sseState, nowS, cameraLive = false }: 
   if (state === 'following' && visual.target_visible) {
     if (['visual_servo_perception_stale', 'stale_observation', 'waiting_perception'].includes(visual.reason ?? '')) {
       return unavailable('目标观测尚未更新，等待新的确认。')
+    }
+    if (visual.standoff_state === 'hold') {
+      return presentation('following', cameraLive, '已到达跟随距离，保持等待。', targetLabel)
+    }
+    if (visual.verify_in_flight === true) {
+      return presentation('following', cameraLive, '正在持续跟踪并核验目标。', targetLabel)
     }
     return presentation('following', cameraLive, '当前跟随任务已确认目标可见。', targetLabel)
   }

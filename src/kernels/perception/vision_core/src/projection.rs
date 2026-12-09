@@ -461,9 +461,19 @@ pub fn histogram_layers(
         if previous.is_some_and(|prev| seed <= prev + 2) {
             continue;
         }
-        previous = Some(seed);
-        let lo = edges[seed.saturating_sub(1).min(edges.len() - 1)];
-        let hi = edges[(seed + 2).min(edges.len() - 1)];
+        let mut peak = seed;
+        while peak + 1 < bin_count
+            && (support[peak + 1] > support[peak]
+                || (support[peak + 1] == support[peak] && counts[peak + 1] > counts[peak]))
+        {
+            peak += 1;
+        }
+        if previous.is_some_and(|prev| peak <= prev + 2) {
+            continue;
+        }
+        previous = Some(peak);
+        let lo = edges[peak.saturating_sub(1).min(edges.len() - 1)];
+        let hi = edges[(peak + 2).min(edges.len() - 1)];
         let cnt = depths.iter().filter(|&&d| d >= lo && d <= hi).count() as i64;
         if cnt < required {
             continue;
@@ -1297,6 +1307,23 @@ mod tests {
         assert_eq!(layers.len(), 2);
         assert!(layers[0].0 <= 1.80 && layers[0].1 >= 1.80);
         assert!(layers[1].0 <= 4.20 && layers[1].1 >= 4.20);
+    }
+
+    // Verify noisy foreground histogram aligns to distribution peak rather than left tail.
+    #[test]
+    fn histogram_layers_tracks_noisy_mode() {
+        let mut depths = Vec::new();
+        for i in 0..400 {
+            let phase = ((i % 20) as f64 - 9.5) / 9.5;
+            // Triangular/Gaussian-like concentration around 2.026 m with +/-0.14 m noisy tails.
+            let offset = phase * phase * phase * 0.14;
+            depths.push(2.026 + offset);
+        }
+        let layers = histogram_layers(&depths, 0.3, 8.0, true).unwrap();
+        assert_eq!(layers.len(), 1);
+        let (lo, hi) = layers[0];
+        let mut selected: Vec<f64> = depths.into_iter().filter(|&d| d >= lo && d <= hi).collect();
+        assert!((median(&mut selected) - 2.026).abs() < 0.015);
     }
 
     #[test]

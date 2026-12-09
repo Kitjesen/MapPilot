@@ -192,10 +192,10 @@ test('invalidates mapList on no-go writes', async () => {
   }
 })
 
-// Bug #53 and #57: globalRelocalize uses 50s timeout and validateMapPlan omits forbidden client_id.
+// Bug #53 and #57: globalRelocalize uses 95s timeout and validateMapPlan omits forbidden client_id.
 test('checks relocalize timeout and plan body', async () => {
   const apiSrc = readSrc('services/api.ts')
-  assert.match(apiSrc, /const GLOBAL_RELOCALIZE_TIMEOUT_MS = 50_000/)
+  assert.match(apiSrc, /const GLOBAL_RELOCALIZE_TIMEOUT_MS = 95_000/)
   assert.match(apiSrc, /export async function globalRelocalize[\s\S]*?AbortSignal\.timeout\(GLOBAL_RELOCALIZE_TIMEOUT_MS\)/)
 
   const originalFetch = globalThis.fetch

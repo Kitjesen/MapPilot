@@ -1,6 +1,7 @@
 //! HTTP/1.1 clients (`hyper`) for the shared remote vision service and OpenAI/HTTP VLM endpoints.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -12,13 +13,33 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use lingtu_follow_core::codec::encode_bgr_jpeg;
 use lingtu_follow_core::{Detection2D, ImageBgr};
+use rustls::RootCertStore;
+use rustls_pki_types::ServerName;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 use super::{AppearanceBackend, BoxFuture, DetectorBackend, VlmBackend};
 
+fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HttpEndpoint {
+    pub(crate) is_https: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     pub(crate) authority: String,
     base_path: String,
     query: Option<String>,
@@ -27,21 +48,36 @@ pub(crate) struct HttpEndpoint {
 impl HttpEndpoint {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let uri: Uri = raw.trim().parse().map_err(|e| format!("invalid endpoint URL: {e}"))?;
-        if uri.scheme() != Some(&Scheme::HTTP) {
-            return Err("endpoint URL requires http://".to_owned());
-        }
+        let is_https = match uri.scheme() {
+            Some(s) if s == &Scheme::HTTP => false,
+            Some(s) if s == &Scheme::HTTPS => true,
+            _ => return Err("endpoint URL requires http:// or https://".to_owned()),
+        };
         let authority = uri.authority().ok_or("endpoint URL missing host")?;
-        let host = authority.host();
+        let host = authority.host().to_owned();
+        let default_port = if is_https { 443 } else { 80 };
         let port = if authority.as_str() == host {
-            80
+            default_port
         } else {
             authority.port_u16().ok_or("invalid endpoint port")?
         };
         Ok(Self {
+            is_https,
             authority: format!("{host}:{port}"),
+            host,
+            port,
             base_path: uri.path().trim_end_matches('/').to_owned(),
             query: uri.query().map(str::to_owned),
         })
+    }
+
+    fn host_header(&self) -> String {
+        let default_port = if self.is_https { 443 } else { 80 };
+        if self.port == default_port {
+            self.host.clone()
+        } else {
+            self.authority.clone()
+        }
     }
 
     pub(crate) fn join_path(&self, path: &str) -> String {
@@ -59,6 +95,54 @@ impl HttpEndpoint {
     }
 }
 
+async fn send_http1_json<I>(
+    io: I,
+    method: Method,
+    target_path: &str,
+    host_header: &str,
+    payload_bytes: Vec<u8>,
+    bearer: Option<&str>,
+) -> Result<Value, String>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = http1::handshake(io)
+        .await
+        .map_err(|e| format!("http_handshake_failed:{e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(target_path)
+        .header(header::HOST, host_header)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = bearer.filter(|t| !t.trim().is_empty()) {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(payload_bytes)))
+        .map_err(|e| format!("http_request_build_failed:{e}"))?;
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("http_send_failed:{e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("http_body_read_failed:{e}"))?
+        .to_bytes();
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("http_utf8_failed:{e}"))?;
+    if !status.is_success() {
+        return Err(format!("http_status_{}:{text}", status.as_u16()));
+    }
+    serde_json::from_str::<Value>(text).map_err(|e| format!("http_json_decode_failed:{e}"))
+}
+
 async fn request_json(
     endpoint: &HttpEndpoint,
     method: Method,
@@ -69,6 +153,9 @@ async fn request_json(
 ) -> Result<Value, String> {
     let target_path = endpoint.join_path(path);
     let authority = endpoint.authority.clone();
+    let host_header = endpoint.host_header();
+    let sni_host = endpoint.host.trim_matches(['[', ']']).to_owned();
+    let is_https = endpoint.is_https;
     let payload_bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| format!("json_encode_error:{e}"))?,
         None => Vec::new(),
@@ -80,43 +167,33 @@ async fn request_json(
         let stream = TcpStream::connect(&authority)
             .await
             .map_err(|e| format!("http_connect_failed:{authority}:{e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = http1::handshake(io)
+        if is_https {
+            let server_name = ServerName::try_from(sni_host)
+                .map_err(|e| format!("tls_server_name_failed:{e}"))?;
+            let tls_stream = TlsConnector::from(tls_client_config())
+                .connect(server_name, stream)
+                .await
+                .map_err(|e| format!("tls_handshake_failed:{authority}:{e}"))?;
+            send_http1_json(
+                TokioIo::new(tls_stream),
+                method,
+                &target_path,
+                &host_header,
+                payload_bytes,
+                bearer.as_deref(),
+            )
             .await
-            .map_err(|e| format!("http_handshake_failed:{e}"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(&target_path)
-            .header(header::HOST, &authority)
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(tok) = bearer.as_deref().filter(|t| !t.trim().is_empty()) {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        } else {
+            send_http1_json(
+                TokioIo::new(stream),
+                method,
+                &target_path,
+                &host_header,
+                payload_bytes,
+                bearer.as_deref(),
+            )
+            .await
         }
-        let req = builder
-            .body(Full::new(Bytes::from(payload_bytes)))
-            .map_err(|e| format!("http_request_build_failed:{e}"))?;
-
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| format!("http_send_failed:{e}"))?;
-        let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("http_body_read_failed:{e}"))?
-            .to_bytes();
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|e| format!("http_utf8_failed:{e}"))?;
-        if !status.is_success() {
-            return Err(format!("http_status_{}:{text}", status.as_u16()));
-        }
-        serde_json::from_str::<Value>(text).map_err(|e| format!("http_json_decode_failed:{e}"))
     })
     .await
     .map_err(|_| format!("http_timeout:{timeout_path}"))?
@@ -188,10 +265,18 @@ impl RemoteVisionBackend {
         let resp = request_json(&self.endpoint, Method::GET, "/health", None, None, self.timeout).await?;
         let ready = resp.get("ready").and_then(Value::as_bool).unwrap_or(false);
         self.ready.store(ready, Ordering::Relaxed);
-        if let Some(has_dino) = resp.get("has_dino").and_then(Value::as_bool) {
+        let has_dino = resp
+            .get("has_dino")
+            .or_else(|| resp.pointer("/models/dino"))
+            .and_then(Value::as_bool);
+        if let Some(has_dino) = has_dino {
             self.has_dino.store(has_dino, Ordering::Relaxed);
         }
-        if let Some(has_clip) = resp.get("has_clip").and_then(Value::as_bool) {
+        let has_clip = resp
+            .get("has_clip")
+            .or_else(|| resp.pointer("/models/clip"))
+            .and_then(Value::as_bool);
+        if let Some(has_clip) = has_clip {
             self.has_clip.store(has_clip, Ordering::Relaxed);
         }
         if let Some(tracker) = resp.get("has_internal_tracker").and_then(Value::as_bool) {

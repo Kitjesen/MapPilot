@@ -124,9 +124,19 @@ fn histogram_layers(depths: &[f64], min_depth: f64, max_depth: f64, first_only: 
             if sup < required || prev.is_some_and(|p| seed <= p + 2) {
                 continue;
             }
-            prev = Some(seed);
-            let lo = edges[seed.saturating_sub(1).min(bin_count)];
-            let hi = edges[(seed + 2).min(bin_count)];
+            let mut peak = seed;
+            while peak + 1 < bin_count
+                && (support[peak + 1] > support[peak]
+                    || (support[peak + 1] == support[peak] && counts[peak + 1] > counts[peak]))
+            {
+                peak += 1;
+            }
+            if prev.is_some_and(|p| peak <= p + 2) {
+                continue;
+            }
+            prev = Some(peak);
+            let lo = edges[peak.saturating_sub(1).min(bin_count)];
+            let hi = edges[(peak + 2).min(bin_count)];
             if depths.iter().filter(|&&d| d >= lo && d <= hi).count() as i64 >= required {
                 bounds.push((lo, hi));
                 if first_only {
@@ -164,9 +174,19 @@ fn histogram_layers(depths: &[f64], min_depth: f64, max_depth: f64, first_only: 
         if sup < required || prev.is_some_and(|p| seed <= p + 2) {
             continue;
         }
-        prev = Some(seed);
-        let lo = edge_at(seed.saturating_sub(1).min(bin_count));
-        let hi = edge_at((seed + 2).min(bin_count));
+        let mut peak = seed;
+        while peak + 1 < bin_count
+            && (support[peak + 1] > support[peak]
+                || (support[peak + 1] == support[peak] && counts[peak + 1] > counts[peak]))
+        {
+            peak += 1;
+        }
+        if prev.is_some_and(|p| peak <= p + 2) {
+            continue;
+        }
+        prev = Some(peak);
+        let lo = edge_at(peak.saturating_sub(1).min(bin_count));
+        let hi = edge_at((peak + 2).min(bin_count));
         if depths.iter().filter(|&&d| d >= lo && d <= hi).count() as i64 >= required {
             bounds.push((lo, hi));
             if first_only {

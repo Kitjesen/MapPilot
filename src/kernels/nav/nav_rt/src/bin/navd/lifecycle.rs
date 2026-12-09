@@ -223,6 +223,7 @@ impl NavdRuntime {
         self.last_local_reason.clear();
         self.last_plan_accepted = false;
         self.exec_grid = None;
+        self.semantic_view_frame_epoch = self.semantic_view_frame_epoch.wrapping_add(1).max(1);
     }
 
     pub(super) fn cancel_active_inspection(&mut self, reason: &str, now_s: f64) {

@@ -18,6 +18,8 @@ pub struct LiveIntakeConfig {
     pub depth_shm_name: String,
     pub extrinsics: CameraExtrinsics,
     pub default_intrinsics: Option<CameraIntrinsics>,
+    pub min_period_ms: u64,
+    pub dino_refresh_s: f64,
 }
 
 impl Default for LiveIntakeConfig {
@@ -28,6 +30,8 @@ impl Default for LiveIntakeConfig {
             depth_shm_name: "/lingtu_camera_depth".to_owned(),
             extrinsics: CameraExtrinsics::default(),
             default_intrinsics: None,
+            min_period_ms: 33,
+            dino_refresh_s: 0.25,
         }
     }
 }
@@ -192,11 +196,12 @@ pub fn start_live_intake(
                 follow.product_session_id(),
                 cfg.default_intrinsics.clone(),
             );
+            pipeline.set_dino_refresh_interval_s(cfg.dino_refresh_s);
             let mut latest_odom: Option<(RobotPose, [f64; 4], f64)> = None;
             let mut latest_depth: Option<DepthBuffer> = None;
             let mut latest_info: Option<CameraIntrinsics> = cfg.default_intrinsics.clone();
             let mut last_tick = Instant::now();
-            let min_period = Duration::from_millis(66);
+            let min_period = Duration::from_millis(cfg.min_period_ms.max(10));
 
             while !stop_flag.load(Ordering::Relaxed) {
                 if let Some(sub) = &odom_sub {
@@ -291,7 +296,7 @@ pub fn start_live_intake(
                         rt_handle.block_on(follow.on_observation(obs, None));
                     }
                 } else {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(4));
                 }
             }
         })

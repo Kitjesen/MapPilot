@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::byte_track::{decode_yolo_person, nms_by_class, solve_square_lsap, ByteTracker2D};
+use crate::byte_track::{
+    decode_yolo_person, giou_f32, hmiou_f32, iou_f32, nms_by_class, solve_square_lsap,
+    ByteTracker2D,
+};
 use crate::candidates::{
     candidate_geometry, parse_person_review, parse_vlm_selection_index, point_cloud_plane_rms,
     PersonReviewCache,
@@ -1404,4 +1407,229 @@ fn breadcrumb_corner_and_hold() {
     let acts_stale = eng.on_observation(make_obs_sess("sess-hold", 15, 3.60, vec![d_no_pos], true), None, 3.60, 3.60);
     assert!(acts_stale.iter().any(|a| matches!(a, FollowAction::CancelGoals { reason, .. } if reason == "visual_servo_position_stale")));
     assert_eq!(eng.get_servo_status(3.60, 3.60)["target_visible"], true);
+}
+
+// Verify noisy harsh stereo depth foreground peak avoids -8cm left-tail bias.
+#[test]
+fn projection_noisy_mode_alignment() {
+    let w = 160u32;
+    let h = 160u32;
+    let mut px = vec![4900u16; (w * h) as usize];
+    for r in 20..140u32 {
+        for c in 40..120u32 {
+            let hash = (r.wrapping_mul(73856093) ^ c.wrapping_mul(19349663)) % 100;
+            if hash < 35 {
+                px[(r * w + c) as usize] = 0;
+            } else {
+                let u = ((hash as f64 - 67.0) / 33.0).clamp(-1.0, 1.0);
+                let mm = (2026.0 + u * u * u * 130.0).round() as u16;
+                px[(r * w + c) as usize] = mm;
+            }
+        }
+    }
+    let depth = DepthBuffer {
+        width: w,
+        height: h,
+        ts: 1.0,
+        scale_m: 0.001,
+        range_m: [0.3, 8.0],
+        pixels: DepthPixels::U16(px),
+    };
+    let k = CameraIntrinsics {
+        width: w,
+        height: h,
+        fx: 200.0,
+        fy: 200.0,
+        cx: 80.0,
+        cy: 80.0,
+        depth_scale: 0.001,
+        dist: [0.0; 5],
+    };
+    let pt = project_person_3d([40.0, 20.0, 120.0, 140.0], &depth, &k, None).unwrap();
+    assert!((pt[2] - 2.026).abs() < 0.015, "got noisy depth {:.4}", pt[2]);
+}
+
+// Verify BoT-SORT gated ReID fusion prevents swaps at close crossings and NSA scales velocity.
+#[test]
+fn hmiou_reid_crossing_and_nsa() {
+    let f1 = make_dino_unit(11);
+    let f2 = make_dino_unit(42);
+    let mut bt = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let mk_det = |bbox: [f32; 4], score: f32, feat: &[f32]| Detection2D {
+        bbox,
+        score,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: Some(feat.to_vec()),
+    };
+
+    let t0 = bt.update(
+        &[
+            mk_det([100.0, 100.0, 160.0, 300.0], 0.9, &f1),
+            mk_det([125.0, 100.0, 185.0, 300.0], 0.9, &f2),
+        ],
+        None,
+        Some(1.0),
+    );
+    let id1 = t0[0].track_id.unwrap();
+    let id2 = t0[1].track_id.unwrap();
+
+    // Crossing boxes overlap heavily so IoU favors swapping, while BoT-SORT ReID preserves IDs.
+    let t1 = bt.update(
+        &[
+            mk_det([122.0, 100.0, 182.0, 300.0], 0.9, &f1),
+            mk_det([103.0, 100.0, 163.0, 300.0], 0.85, &f2),
+        ],
+        None,
+        Some(1.07),
+    );
+    let got_f1 = t1.iter().find(|d| d.dino_feature.as_deref() == Some(f1.as_slice())).unwrap();
+    let got_f2 = t1.iter().find(|d| d.dino_feature.as_deref() == Some(f2.as_slice())).unwrap();
+    assert_eq!(got_f1.track_id, Some(id1));
+    assert_eq!(got_f2.track_id, Some(id2));
+    assert!(
+        hmiou_f32([100.0, 40.0, 160.0, 420.0], [102.0, 140.0, 162.0, 300.0])
+            < 0.5 * iou_f32([100.0, 40.0, 160.0, 420.0], [102.0, 140.0, 162.0, 300.0])
+    );
+}
+
+// Verify 1-Euro jitter reduction at rest, low lag during fast motion, and DA low-conf protection.
+#[test]
+fn one_euro_and_dynamic_appearance() {
+    let mut pt = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    pt.set_capabilities(false, true);
+    let f_clean = make_dino_unit(7);
+    let f_blur = make_dino_unit(90);
+    let mut f_mix = vec![0.0_f32; 384];
+    f_mix[7] = 0.85;
+    f_mix[90] = (1.0_f32 - 0.85 * 0.85).sqrt();
+
+    let lock = CandidateSnapshot {
+        id: "p1".into(),
+        label: "person".into(),
+        position: Some([2.0, 0.0, 0.9]),
+        bbox: [100.0, 80.0, 160.0, 320.0],
+        confidence: 0.95,
+        dino_feature: Some(f_clean.clone()),
+        clip_feature: None,
+        description_score: None,
+        ts: 1.0,
+    };
+    pt.lock_target(&lock, None, 1.0, 1.0);
+
+    // Stationary target with +/-0.08m noise at 15 Hz: 1-Euro should stay tighter than fixed EMA (0.4 * 0.08).
+    let mut max_jitter = 0.0_f64;
+    for i in 1..=10 {
+        let t = 1.0 + i as f64 / 15.0;
+        let sign = if i % 2 == 1 { 1.0 } else { -1.0 };
+        let c = CandidateSnapshot {
+            ts: t,
+            position: Some([2.0 + sign * 0.08, 0.0, 0.9]),
+            confidence: 0.85,
+            ..lock.clone()
+        };
+        assert!(pt.update(&[c], None, t, t));
+        let pos = pt.get_person_position(t).unwrap();
+        max_jitter = max_jitter.max((pos[0] - 2.0).abs());
+    }
+    assert!(max_jitter < 0.026, "expected low stationary jitter, got {max_jitter}");
+
+    // Low-FPS walking (5 Hz, 1.4 m/s): 1-Euro keeps lag < 0.36 m vs 0.413 m fixed EMA.
+    let mut lag_tracker = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    lag_tracker.set_capabilities(false, true);
+    lag_tracker.lock_target(&lock, None, 1.0, 1.0);
+    let mut last_raw_x = 2.0;
+    for i in 1..=8 {
+        let t = 1.0 + i as f64 * 0.20;
+        last_raw_x = 2.0 + 1.4 * (i as f64 * 0.20);
+        let c = CandidateSnapshot {
+            ts: t,
+            position: Some([last_raw_x, 0.0, 0.9]),
+            confidence: 0.95,
+            dino_feature: Some(f_clean.clone()),
+            ..lock.clone()
+        };
+        assert!(lag_tracker.update(&[c], None, t, t));
+    }
+    let lag = last_raw_x - lag_tracker.get_person_position(2.6).unwrap()[0];
+    assert!(lag < 0.36, "expected low fast-walk lag, got {lag}");
+
+    // Blurred conf=0.58 frame shifts feature by < 25% of fixed APPEARANCE_ALPHA.
+    let blur = CandidateSnapshot {
+        ts: 2.0,
+        position: Some([2.0, 0.0, 0.9]),
+        confidence: 0.58,
+        dino_feature: Some(f_mix),
+        ..lock
+    };
+    assert!(pt.update(&[blur], None, 2.0, 2.0));
+    let drift_cos = cosine_dot(pt.current_dino_feat().unwrap(), &f_blur);
+    assert!(drift_cos < 0.015, "expected DA protection, got {drift_cos}");
+}
+
+// Verify Round-4 appearance-gated GIoU re-links post-occlusion target beyond IoU overlap.
+#[test]
+fn giou_relink_post_occlusion() {
+    let f_target = make_dino_unit(21);
+    let f_other = make_dino_unit(88);
+    let mk_det = |bbox: [f32; 4], feat: &[f32]| Detection2D {
+        bbox,
+        score: 0.9,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: Some(feat.to_vec()),
+    };
+
+    let mut bt = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let t0 = bt.update(&[mk_det([100.0, 100.0, 160.0, 300.0], &f_target)], None, Some(1.0));
+    let id0 = t0[0].track_id.unwrap();
+    for k in 1..=4 {
+        assert!(bt.update(&[], None, Some(1.0 + k as f64 * 0.07)).is_empty());
+    }
+    let shifted = [175.0_f32, 100.0, 235.0, 300.0];
+    assert_eq!(iou_f32([100.0, 100.0, 160.0, 300.0], shifted), 0.0);
+    assert!(giou_f32([100.0, 100.0, 160.0, 300.0], shifted) > -0.25);
+
+    let t_rec = bt.update(&[mk_det(shifted, &f_target)], None, Some(1.35));
+    assert_eq!(t_rec[0].track_id, Some(id0));
+
+    // Disjoint reappearance with orthogonal appearance must NOT hijack original ID.
+    let mut bt_stranger = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let s0 = bt_stranger.update(&[mk_det([100.0, 100.0, 160.0, 300.0], &f_target)], None, Some(1.0));
+    let sid0 = s0[0].track_id.unwrap();
+    for k in 1..=4 {
+        assert!(bt_stranger.update(&[], None, Some(1.0 + k as f64 * 0.07)).is_empty());
+    }
+    let s_rec = bt_stranger.update(&[mk_det(shifted, &f_other)], None, Some(1.35));
+    assert_ne!(s_rec[0].track_id, Some(sid0));
+}
+
+// Verify One Euro d_cutoff derivative filter keeps burst dt spikes tightly damped.
+#[test]
+fn one_euro_spike_derivative_guard() {
+    let mut pt = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    pt.set_capabilities(false, true);
+    let lock = CandidateSnapshot {
+        id: "p1".into(),
+        label: "person".into(),
+        position: Some([2.0, 0.0, 0.9]),
+        bbox: [100.0, 80.0, 160.0, 320.0],
+        confidence: 0.95,
+        dino_feature: Some(make_dino_unit(3)),
+        clip_feature: None,
+        description_score: None,
+        ts: 1.0,
+    };
+    pt.lock_target(&lock, None, 1.0, 1.0);
+    let spike = CandidateSnapshot {
+        ts: 1.02,
+        position: Some([2.05, 0.0, 0.9]),
+        confidence: 0.90,
+        ..lock
+    };
+    assert!(pt.update(&[spike], None, 1.02, 1.02));
+    let dx = (pt.get_person_position(1.02).unwrap()[0] - 2.0).abs();
+    assert!(dx < 0.008, "expected damped spike shift, got {dx}");
 }

@@ -19,6 +19,7 @@ pub struct TrackState {
     was_missed: bool,
     obs_history: [(f64, [f32; 2]); 3],
     obs_hist_len: u8,
+    appearance: Option<Vec<f32>>,
 }
 
 #[inline]
@@ -38,6 +39,16 @@ fn warp_box(b: [f32; 4], t: [f32; 6]) -> [f32; 4] {
 
 const OCM_WEIGHT: f64 = 0.2;
 const OCM_MIN_DISP_PX: f32 = 2.0;
+const BOT_EMB_THRESH: f64 = 0.35;
+// Relaxed vs upstream BoT-SORT (0.50) to accommodate 10-15 Hz quadruped frame gaps.
+const BOT_PROX_THRESH: f64 = 0.65;
+// Slightly lower than Deep OC-SORT upstream (0.95) for faster robot viewpoint adaptation.
+const DA_ALPHA_BASE: f64 = 0.90;
+// Round-4 post-occlusion Re-Link gates (GIoU, Rezatofighi et al. CVPR 2019 + DINO cosine).
+const RELINK_EMB_THRESH: f64 = 0.28;
+const RELINK_MIN_GIOU: f32 = -0.25;
+const RELINK_MIN_HIOU: f32 = 0.50;
+const RELINK_MAX_COST: f64 = 0.50;
 
 #[inline]
 pub fn iou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -50,6 +61,61 @@ pub fn iou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
     let a2 = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
     let union = (a1 + a2 - inter).max(1e-6);
     inter / union
+}
+
+/// Vertical height IoU factor shared by Hybrid-SORT HMIoU and occlusion re-linking.
+#[inline]
+pub fn hiou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let h_inter = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let h_union = (a[3].max(b[3]) - a[1].min(b[1])).max(1e-6);
+    h_inter / h_union
+}
+
+/// Height-modulated IoU (Hybrid-SORT, AAAI 2024) separating foreground/background overlaps.
+#[inline]
+pub fn hmiou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
+    iou_f32(a, b) * hiou_f32(a, b)
+}
+
+/// Generalized IoU (Rezatofighi et al., CVPR 2019) yielding graded distance when disjoint.
+#[inline]
+pub fn giou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let a1 = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let a2 = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let union = (a1 + a2 - inter).max(1e-6);
+    let iou = inter / union;
+    let cx1 = a[0].min(b[0]);
+    let cy1 = a[1].min(b[1]);
+    let cx2 = a[2].max(b[2]);
+    let cy2 = a[3].max(b[3]);
+    let c_area = ((cx2 - cx1).max(0.0) * (cy2 - cy1).max(0.0)).max(1e-6);
+    (iou - (c_area - union) / c_area).clamp(-1.0, 1.0)
+}
+
+fn norm_embed(v: &[f32]) -> Option<Vec<f32>> {
+    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let norm = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    if norm <= 1e-12 {
+        return None;
+    }
+    let inv = (1.0 / norm) as f32;
+    Some(v.iter().map(|&x| x * inv).collect())
+}
+
+#[inline]
+fn cos_dist(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+    Some((1.0 - dot).clamp(0.0, 1.0))
 }
 
 /// Greedy class-aware NMS returning indices in descending score order per class.
@@ -843,7 +909,22 @@ impl ByteTracker2D {
             true,
         );
 
-        for di in unmatched_after_ocr {
+        // Round-4: Re-link remaining missed tracks shifted beyond 2D IoU overlap using GIoU + DINO.
+        let relink_tracks: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, tr)| tr.was_missed && !tr.is_activated && tr.appearance.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let unmatched_final = self.relink_appearance_giou(
+            &relink_tracks,
+            &unmatched_after_ocr,
+            detections,
+            obs_ts,
+        );
+
+        for di in unmatched_final {
             let d = &detections[di];
             if (d.score as f64) < self.new_track_thresh {
                 continue;
@@ -868,6 +949,7 @@ impl ByteTracker2D {
                     (0.0, [0.0; 2]),
                 ],
                 obs_hist_len: 1,
+                appearance: d.dino_feature.as_deref().and_then(norm_embed),
             });
         }
 
@@ -917,6 +999,131 @@ impl ByteTracker2D {
         OCM_WEIGHT * (det.score as f64).max(0.0) * (0.5 - theta / PI)
     }
 
+    fn normalize_det_embeds(
+        det_indices: &[usize],
+        detections: &[Detection2D],
+    ) -> Option<Vec<Option<Vec<f32>>>> {
+        det_indices
+            .iter()
+            .any(|&di| detections[di].dino_feature.is_some())
+            .then(|| {
+                det_indices
+                    .iter()
+                    .map(|&di| detections[di].dino_feature.as_deref().and_then(norm_embed))
+                    .collect()
+            })
+    }
+
+    fn apply_match_update(
+        &mut self,
+        ti: usize,
+        di: usize,
+        det: &Detection2D,
+        new_emb: Option<&[f32]>,
+        obs_ts: f64,
+    ) {
+        let low_thresh = self.track_low_thresh;
+        let tr = &mut self.tracks[ti];
+        if tr.unobserved_s > 0.0 {
+            let inv_dt = 1.0 / tr.unobserved_s;
+            let vel_alpha = 0.3 * (det.score as f64).clamp(0.15, 1.0);
+            for k in 0..4 {
+                let measured = ((det.bbox[k] - tr.obs_bbox[k]) as f64) * inv_dt;
+                if tr.was_missed {
+                    // ORU: reset velocity directly from recovered displacement instead of decaying EMA.
+                    tr.velocity[k] = measured as f32;
+                } else {
+                    tr.velocity[k] =
+                        ((1.0 - vel_alpha) * (tr.velocity[k] as f64) + vel_alpha * measured) as f32;
+                }
+            }
+        }
+        if let Some(emb) = new_emb {
+            let sigma = low_thresh.clamp(0.0, 0.95);
+            let s = (det.score as f64).clamp(sigma, 1.0);
+            let alpha_t = DA_ALPHA_BASE
+                + (1.0 - DA_ALPHA_BASE) * (1.0 - (s - sigma) / (1.0 - sigma).max(1e-6));
+            tr.appearance = match tr.appearance.as_deref() {
+                Some(old_emb) if old_emb.len() == emb.len() => {
+                    let blended: Vec<f32> = old_emb
+                        .iter()
+                        .zip(emb.iter())
+                        .map(|(&o, &n)| (alpha_t as f32) * o + ((1.0 - alpha_t) as f32) * n)
+                        .collect();
+                    norm_embed(&blended).or_else(|| Some(emb.to_vec()))
+                }
+                _ => Some(emb.to_vec()),
+            };
+        }
+        tr.bbox = det.bbox;
+        tr.obs_bbox = det.bbox;
+        tr.score = det.score;
+        tr.det_idx = di as i32;
+        tr.unobserved_s = 0.0;
+        tr.hits += 1;
+        tr.is_activated = true;
+        tr.was_missed = false;
+        let center = box_center(det.bbox);
+        let len = tr.obs_hist_len as usize;
+        if len < 3 {
+            tr.obs_history[len] = (obs_ts, center);
+            tr.obs_hist_len += 1;
+        } else {
+            tr.obs_history[0] = tr.obs_history[1];
+            tr.obs_history[1] = tr.obs_history[2];
+            tr.obs_history[2] = (obs_ts, center);
+        }
+    }
+
+    fn solve_and_apply_matches(
+        &mut self,
+        track_indices: &[usize],
+        det_indices: &[usize],
+        detections: &[Detection2D],
+        max_cost: f64,
+        det_embeds: Option<&[Option<Vec<f32>>]>,
+        obs_ts: f64,
+    ) -> Vec<usize> {
+        let tc = track_indices.len();
+        let dc = det_indices.len();
+        let dim = tc + dc;
+        for r in tc..dim {
+            let base = r * dim;
+            for c in dc..dim {
+                self.lsap_ws.assign[base + c] = 0.0;
+            }
+        }
+        let costs = std::mem::take(&mut self.lsap_ws.assign);
+        let solved = self.lsap_ws.solve_square(dim, &costs).is_ok();
+        self.lsap_ws.assign = costs;
+        if !solved {
+            return det_indices.to_vec();
+        }
+
+        self.lsap_ws.d_matched.resize(dc, false);
+        self.lsap_ws.d_matched.fill(false);
+        let matches: Vec<(usize, usize, usize)> = self
+            .lsap_ws
+            .col4row
+            .iter()
+            .take(tc)
+            .enumerate()
+            .filter_map(|(lr, &lc)| {
+                (lc < dc && self.lsap_ws.assign[lr * dim + lc] <= max_cost)
+                    .then(|| (track_indices[lr], lc, det_indices[lc]))
+            })
+            .collect();
+        for (ti, lc, di) in matches {
+            self.lsap_ws.d_matched[lc] = true;
+            let new_emb = det_embeds.and_then(|v| v[lc].as_deref());
+            self.apply_match_update(ti, di, &detections[di], new_emb, obs_ts);
+        }
+        (0..dc)
+            .filter(|&c| !self.lsap_ws.d_matched[c])
+            .map(|c| det_indices[c])
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn associate_subset(
         &mut self,
@@ -934,6 +1141,7 @@ impl ByteTracker2D {
         let tc = track_indices.len();
         let dc = det_indices.len();
         let dim = tc + dc;
+        let det_embeds = Self::normalize_det_embeds(det_indices, detections);
         self.lsap_ws.assign.resize(dim * dim, 0.0);
         self.lsap_ws.assign.fill(max_cost * 0.5_f64);
         for (r, &ti) in track_indices.iter().enumerate() {
@@ -946,76 +1154,105 @@ impl ByteTracker2D {
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
                     continue;
                 }
-                let raw_cost = (1.0_f32 - iou_f32(tbox, det.bbox)) as f64;
+                let raw_cost = (1.0_f32 - hmiou_f32(tbox, det.bbox)) as f64;
                 if raw_cost > max_cost {
-                    // Reject out-of-gate edges before OCM so direction bonuses cannot rescue low-IoU pairs.
+                    // Reject out-of-gate edges before ReID/OCM bonuses so distant pairs stay gated.
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
-                } else if use_ocm {
-                    let bonus = Self::ocm_cost_adjustment(tr, det);
-                    self.lsap_ws.assign[base + c] = (raw_cost - bonus).clamp(0.0, max_cost);
                 } else {
-                    self.lsap_ws.assign[base + c] = raw_cost;
-                }
-            }
-        }
-        for r in tc..dim {
-            let base = r * dim;
-            for c in dc..dim {
-                self.lsap_ws.assign[base + c] = 0.0;
-            }
-        }
-        let costs = std::mem::take(&mut self.lsap_ws.assign);
-        let solved = self.lsap_ws.solve_square(dim, &costs).is_ok();
-        self.lsap_ws.assign = costs;
-        if !solved {
-            return det_indices.to_vec();
-        }
-
-        self.lsap_ws.d_matched.resize(dc, false);
-        self.lsap_ws.d_matched.fill(false);
-        for (lr, &lc) in self.lsap_ws.col4row.iter().take(tc).enumerate() {
-            if lc >= dc || self.lsap_ws.assign[lr * dim + lc] > max_cost {
-                continue;
-            }
-            self.lsap_ws.d_matched[lc] = true;
-            let ti = track_indices[lr];
-            let di = det_indices[lc];
-            let det = &detections[di];
-            let tr = &mut self.tracks[ti];
-            if tr.unobserved_s > 0.0 {
-                let inv_dt = 1.0 / tr.unobserved_s;
-                for k in 0..4 {
-                    let measured = ((det.bbox[k] - tr.obs_bbox[k]) as f64) * inv_dt;
-                    if tr.was_missed {
-                        // ORU: reset velocity directly from recovered displacement instead of decaying EMA.
-                        tr.velocity[k] = measured as f32;
+                    let mut base_cost = raw_cost;
+                    if let (Some(tr_emb), Some(det_emb)) = (
+                        tr.appearance.as_deref(),
+                        det_embeds.as_ref().and_then(|v| v[c].as_deref()),
+                    ) {
+                        if let Some(d_cos) = cos_dist(tr_emb, det_emb) {
+                            if d_cos < BOT_EMB_THRESH && raw_cost < BOT_PROX_THRESH {
+                                base_cost = raw_cost.min(0.5 * d_cos);
+                            }
+                        }
+                    }
+                    if use_ocm {
+                        let bonus = Self::ocm_cost_adjustment(tr, det);
+                        self.lsap_ws.assign[base + c] = (base_cost - bonus).clamp(0.0, max_cost);
                     } else {
-                        tr.velocity[k] = (0.7 * (tr.velocity[k] as f64) + 0.3 * measured) as f32;
+                        self.lsap_ws.assign[base + c] = base_cost;
                     }
                 }
             }
-            tr.bbox = det.bbox;
-            tr.obs_bbox = det.bbox;
-            tr.score = det.score;
-            tr.det_idx = di as i32;
-            tr.unobserved_s = 0.0;
-            tr.hits += 1;
-            tr.is_activated = true;
-            tr.was_missed = false;
-            let center = box_center(det.bbox);
-            let len = tr.obs_hist_len as usize;
-            if len < 3 {
-                tr.obs_history[len] = (obs_ts, center);
-                tr.obs_hist_len += 1;
-            } else {
-                tr.obs_history[0] = tr.obs_history[1];
-                tr.obs_history[1] = tr.obs_history[2];
-                tr.obs_history[2] = (obs_ts, center);
+        }
+        self.solve_and_apply_matches(
+            track_indices,
+            det_indices,
+            detections,
+            max_cost,
+            det_embeds.as_deref(),
+            obs_ts,
+        )
+    }
+
+    fn relink_appearance_giou(
+        &mut self,
+        track_indices: &[usize],
+        det_indices: &[usize],
+        detections: &[Detection2D],
+        obs_ts: f64,
+    ) -> Vec<usize> {
+        if track_indices.is_empty()
+            || det_indices.is_empty()
+            || !track_indices
+                .iter()
+                .any(|&ti| self.tracks[ti].appearance.is_some())
+        {
+            return det_indices.to_vec();
+        }
+        let Some(det_embeds) = Self::normalize_det_embeds(det_indices, detections) else {
+            return det_indices.to_vec();
+        };
+        let tc = track_indices.len();
+        let dc = det_indices.len();
+        let dim = tc + dc;
+        self.lsap_ws.assign.resize(dim * dim, 0.0);
+        self.lsap_ws.assign.fill(RELINK_MAX_COST * 0.5_f64);
+        for (r, &ti) in track_indices.iter().enumerate() {
+            let tr = &self.tracks[ti];
+            let base = r * dim;
+            for (c, &di) in det_indices.iter().enumerate() {
+                let det = &detections[di];
+                if tr.class_id != det.class_id {
+                    self.lsap_ws.assign[base + c] = 1_000_000.0;
+                    continue;
+                }
+                let (Some(tr_emb), Some(det_emb)) =
+                    (tr.appearance.as_deref(), det_embeds[c].as_deref())
+                else {
+                    self.lsap_ws.assign[base + c] = 1_000_000.0;
+                    continue;
+                };
+                let Some(d_cos) = cos_dist(tr_emb, det_emb) else {
+                    self.lsap_ws.assign[base + c] = 1_000_000.0;
+                    continue;
+                };
+                let giou = giou_f32(tr.bbox, det.bbox).max(giou_f32(tr.obs_bbox, det.bbox));
+                let hiou = hiou_f32(tr.bbox, det.bbox).max(hiou_f32(tr.obs_bbox, det.bbox));
+                if d_cos >= RELINK_EMB_THRESH || giou < RELINK_MIN_GIOU || hiou < RELINK_MIN_HIOU {
+                    self.lsap_ws.assign[base + c] = 1_000_000.0;
+                    continue;
+                }
+                let giou_dist = ((1.0 - giou as f64) * 0.5).clamp(0.0, 1.0);
+                let cost = 0.5 * d_cos + 0.5 * giou_dist;
+                self.lsap_ws.assign[base + c] = if cost > RELINK_MAX_COST {
+                    1_000_000.0
+                } else {
+                    cost
+                };
             }
         }
-        (0..dc)
-            .filter(|&c| !self.lsap_ws.d_matched[c])
-            .map(|c| det_indices[c])
-            .collect()
+        self.solve_and_apply_matches(
+            track_indices,
+            det_indices,
+            detections,
+            RELINK_MAX_COST,
+            Some(&det_embeds),
+            obs_ts,
+        )
     }
 }

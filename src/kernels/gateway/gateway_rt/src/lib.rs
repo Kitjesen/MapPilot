@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 pub use routes::build_router;
-pub use state::{GatewayConfig, GatewayState, RuntimeBackend, DEFAULT_PORT};
+pub use state::{load_robot_camera_config, GatewayConfig, GatewayState, RuntimeBackend, DEFAULT_PORT};
 pub use zenoh_bridge::{OfflineMockBackend, ZenohRuntimeBackend};
 
 pub const CLI_USAGE: &str = "\
@@ -33,12 +33,21 @@ Usage: lingtu_gateway [OPTIONS]
   --web-dist DIR              Static SPA web/dist directory
   --maps-dir DIR              Maps storage directory (default: data/maps)
   --modes-dir DIR             Mode YAML directory (default: config/system/modes)
+  --robots-dir DIR            Robot configs root directory (default: config/robots)
   --recording-root DIR        Recordings storage directory (overrides LINGTU_RECORDING_ROOT)
   --inspection-dir DIR        Inspection storage directory (overrides LINGTU_INSPECTION_DIR)
   --whep-url URL              Local WHEP server URL (default: http://127.0.0.1:8889)
   --agent-upstream URL        Optional Python semantic AI sidecar base URL
   --cloud-gateway-url URL     DOSO cloud AI gateway base URL (overrides DOSO_VOICE_GATEWAY_URL)
   --brainstem-admin-url URL   Brainstem admin HTTP base URL (default: http://127.0.0.1:5054)
+  --depth-shm NAME            Aligned depth POSIX SHM ring name (default: /lingtu_camera_depth)
+  --vision-service-url URL    Shared HTTP vision service base URL
+  --yolo-trt-engine FILE      Jetson TensorRT YOLO person engine path
+  --dino-trt-engine FILE      Jetson TensorRT DINOv2 engine path
+  --vlm-url URL               VLM OpenAI/chat completions URL
+  --vlm-model MODEL           VLM model name for OpenAI chat completions
+  --follow-distance M         Default person-following standoff distance in meters (default: 1.5)
+  --follow-lost-timeout S     Lost target timeout in seconds (default: 5.0)
   --robot-model MODEL         Robot hardware model (overrides LINGTU_ROBOT_MODEL)
   --no-zenoh                  Run with deterministic offline mock backend (no Zenoh bus)
   --domain-id ID              Zenoh/DDS domain ID (default: 0)
@@ -93,6 +102,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<GatewayConfig, CliParseError> {
                 cfg.modes_dir = PathBuf::from(next(i)?.trim());
                 i += 2;
             }
+            "--robots-dir" => {
+                cfg.robots_dir = PathBuf::from(next(i)?.trim());
+                i += 2;
+            }
             "--recording-root" => {
                 cfg.recording_root = PathBuf::from(next(i)?.trim());
                 i += 2;
@@ -134,6 +147,48 @@ pub fn parse_cli_args(args: &[String]) -> Result<GatewayConfig, CliParseError> {
             }
             "--robot-model" => {
                 cfg.robot_model = next(i)?.trim().to_owned();
+                i += 2;
+            }
+            "--depth-shm" => {
+                cfg.depth_shm_name = next(i)?.trim().to_owned();
+                i += 2;
+            }
+            "--vision-service-url" => {
+                let raw = next(i)?.trim();
+                cfg.vision_service_url = (!raw.is_empty() && raw != "-").then(|| raw.to_owned());
+                i += 2;
+            }
+            "--yolo-trt-engine" => {
+                let raw = next(i)?.trim();
+                cfg.yolo_trt_engine = (!raw.is_empty() && raw != "-").then(|| PathBuf::from(raw));
+                i += 2;
+            }
+            "--dino-trt-engine" => {
+                let raw = next(i)?.trim();
+                cfg.dino_trt_engine = (!raw.is_empty() && raw != "-").then(|| PathBuf::from(raw));
+                i += 2;
+            }
+            "--vlm-url" => {
+                let raw = next(i)?.trim();
+                cfg.vlm_url = (!raw.is_empty() && raw != "-").then(|| raw.to_owned());
+                i += 2;
+            }
+            "--vlm-model" => {
+                cfg.vlm_model = next(i)?.trim().to_owned();
+                i += 2;
+            }
+            "--follow-distance" => {
+                let raw = next(i)?;
+                cfg.follow_distance = raw
+                    .parse::<f64>()
+                    .map_err(|_| CliParseError::Invalid(format!("invalid --follow-distance: {raw}")))?;
+                i += 2;
+            }
+            "--follow-lost-timeout" => {
+                let raw = next(i)?;
+                cfg.follow_lost_timeout_s = raw.parse::<f64>().map_err(|_| {
+                    CliParseError::Invalid(format!("invalid --follow-lost-timeout: {raw}"))
+                })?;
                 i += 2;
             }
             "--no-zenoh" => {
@@ -203,6 +258,67 @@ pub async fn serve_listener<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let rt_handle = tokio::runtime::Handle::current();
+    state.follow.start_watchdog(&rt_handle);
+    if let Some(ref remote) = state.follow_remote_vision {
+        let probe_state = Arc::clone(&state);
+        let probe_remote = Arc::clone(remote);
+        rt_handle.spawn(async move {
+            for _ in 0..15 {
+                if probe_state.is_shutting_down() {
+                    break;
+                }
+                match probe_remote.probe_health().await {
+                    Ok(_) => {
+                        probe_state.follow.refresh_capabilities();
+                        if probe_state.follow.detector_ready() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("remote vision /health probe pending: {err}");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+    if state.backend.is_live_zenoh() && state.follow.detector().is_some() {
+        let mut intake_cfg = lingtu_follow_rt::LiveIntakeConfig {
+            domain_id: state.config.domain_id,
+            color_shm_name: state.config.camera_shm_name.clone(),
+            depth_shm_name: state.config.depth_shm_name.clone(),
+            ..Default::default()
+        };
+        if let Some((ext, intr)) =
+            load_robot_camera_config(&state.config.robots_dir, &state.config.robot_model)
+        {
+            tracing::info!(
+                "loaded camera extrinsics for robot_model='{}' (x={:.3}, y={:.3}, z={:.3}, roll={:.3}, pitch={:.3}, yaw={:.3})",
+                state.config.robot_model,
+                ext.x,
+                ext.y,
+                ext.z,
+                ext.roll,
+                ext.pitch,
+                ext.yaw,
+            );
+            intake_cfg.extrinsics = ext;
+            intake_cfg.default_intrinsics = intr;
+        } else if !state.config.robot_model.trim().is_empty() {
+            tracing::warn!(
+                "no camera config found for robot_model='{}' under {}; using default CameraExtrinsics",
+                state.config.robot_model,
+                state.config.robots_dir.display(),
+            );
+        }
+        let intake = lingtu_follow_rt::start_live_intake(
+            intake_cfg,
+            Arc::clone(&state.follow),
+            &rt_handle,
+        );
+        *state.follow_intake.lock() = Some(intake);
+    }
     yunzhuo_bridge::start_yunzhuo_bridge(Arc::clone(&state)).await;
     let app = build_router(Arc::clone(&state));
     let state_shutdown = Arc::clone(&state);

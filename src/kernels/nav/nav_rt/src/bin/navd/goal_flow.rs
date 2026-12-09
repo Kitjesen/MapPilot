@@ -406,56 +406,75 @@ impl NavdRuntime {
                 );
                 return Err(reason);
             }
-            let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
-            let waypoints = if start_to_goal_xy > radius
-                && self.scene.path_segment_blocked(
-                    start_pos,
-                    start_yaw,
-                    &straight,
-                    0,
-                    start_to_goal_xy.min(4.5),
-                    &self.geofence,
-                ) {
-                let (detour_target, tail_idx) = if start_to_goal_xy <= 4.5 {
-                    (goal_xyz, None)
-                } else {
-                    let idx = straight
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            let da = ((a[0] - start_pos[0]).hypot(a[1] - start_pos[1]) - 4.5).abs();
-                            let db = ((b[0] - start_pos[0]).hypot(b[1] - start_pos[1]) - 4.5).abs();
-                            da.total_cmp(&db)
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(straight.len() - 1);
-                    (straight[idx], Some(idx + 1))
-                };
-                let Some(mut detour) =
-                    self.scene
-                        .plan_local_detour(start_pos, start_yaw, detour_target, &self.geofence)
-                else {
-                    let reason = "path_blocked_by_obstacle".to_owned();
-                    self.goal_epoch_seq += 1;
-                    let goal_epoch = self.goal_epoch_seq;
-                    self.emit_goal_status(
-                        goal_pub,
-                        &task_id,
-                        &request_id,
-                        goal_epoch,
-                        enums::NavigationGoalState::FAILED,
-                        &reason,
-                    );
-                    return Err(reason);
-                };
-                if let Some(idx) = tail_idx {
-                    if idx < straight.len() {
-                        detour.extend_from_slice(&straight[idx..]);
-                    }
-                }
-                detour
+            let live_grid_path = self
+                .exec_grid
+                .as_ref()
+                .filter(|(_, t)| mono_s - *t <= self.cfg.segment_map_max_age_s.max(5.0))
+                .and_then(|(grid, _)| {
+                    plan_execution_segment(
+                        grid,
+                        start_pos,
+                        [goal_xyz[0], goal_xyz[1]],
+                        self.cfg.segment_risk_stop,
+                        45.0,
+                    )
+                    .ok()
+                });
+            let waypoints = if let Some(grid_pts) = live_grid_path {
+                grid_pts
             } else {
-                straight
+                let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
+                if start_to_goal_xy > radius
+                    && self.scene.path_segment_blocked(
+                        start_pos,
+                        start_yaw,
+                        &straight,
+                        0,
+                        start_to_goal_xy.min(4.5),
+                        &self.geofence,
+                    )
+                {
+                    let (detour_target, tail_idx) = if start_to_goal_xy <= 4.5 {
+                        (goal_xyz, None)
+                    } else {
+                        let idx = straight
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                let da = ((a[0] - start_pos[0]).hypot(a[1] - start_pos[1]) - 4.5).abs();
+                                let db = ((b[0] - start_pos[0]).hypot(b[1] - start_pos[1]) - 4.5).abs();
+                                da.total_cmp(&db)
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(straight.len() - 1);
+                        (straight[idx], Some(idx + 1))
+                    };
+                    let Some(mut detour) =
+                        self.scene
+                            .plan_local_detour(start_pos, start_yaw, detour_target, &self.geofence)
+                    else {
+                        let reason = "path_blocked_by_obstacle".to_owned();
+                        self.goal_epoch_seq += 1;
+                        let goal_epoch = self.goal_epoch_seq;
+                        self.emit_goal_status(
+                            goal_pub,
+                            &task_id,
+                            &request_id,
+                            goal_epoch,
+                            enums::NavigationGoalState::FAILED,
+                            &reason,
+                        );
+                        return Err(reason);
+                    };
+                    if let Some(idx) = tail_idx {
+                        if idx < straight.len() {
+                            detour.extend_from_slice(&straight[idx..]);
+                        }
+                    }
+                    detour
+                } else {
+                    straight
+                }
             };
             self.cancel_active_segment("preempted_by_goal", SEGMENT_STATE_CANCELLED, seg_status_pub);
             self.cancel_pending_goal("superseded_by_new_goal", goal_pub);

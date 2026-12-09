@@ -3,6 +3,7 @@
 use lingtu_follow_core::byte_track::{
     decode_yolo_person as core_decode_yolo_person, ByteTracker2D as CoreByteTracker2D,
 };
+use lingtu_follow_core::codec::preprocess_dino_crop as core_preprocess_dino_crop;
 use lingtu_follow_core::engine::FollowEngine as CoreFollowEngine;
 use lingtu_follow_core::{
     FollowConfig, GoalAdmissionUpdate, NavGoalUpdate, ObservationStatus, RobotPose,
@@ -13,7 +14,7 @@ use pyo3::prelude::*;
 use serde_json::{json, Value};
 
 use super::{actions_to_json, parse_detections_2d, parse_detections_3d, read_bgr_image};
-use crate::py_array::read_f32_vec;
+use crate::py_array::{make_f32_array4, read_f32_vec};
 
 #[pyclass(name = "OcSortByteTracker")]
 pub struct PyOcSortByteTracker {
@@ -364,4 +365,16 @@ pub fn decode_yolo_person(
         })
         .collect();
     serde_json::to_string(&out).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (bgr, input_size = 336))]
+pub fn preprocess_dino_crop(
+    py: Python<'_>,
+    bgr: &Bound<'_, PyAny>,
+    input_size: usize,
+) -> PyResult<Py<PyAny>> {
+    let image = read_bgr_image(bgr)?;
+    let nchw = core_preprocess_dino_crop(&image, input_size).map_err(PyValueError::new_err)?;
+    make_f32_array4(py, 1, 3, input_size, input_size, &nchw)
 }

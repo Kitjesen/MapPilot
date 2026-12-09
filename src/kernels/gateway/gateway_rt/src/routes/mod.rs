@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod commands;
 pub mod diagnostics;
+pub mod follow;
 pub mod health;
 pub mod inspection;
 pub mod localization;
@@ -535,15 +536,24 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/observations/{*path}",
             any(realtime::proxy_agent_upstream),
         )
-        .route("/api/v1/follow", any(realtime::proxy_agent_upstream))
+        // Native Rust Follow / Visual Servo lifecycle
+        .route("/api/v1/visual_servo", post(follow::post_visual_servo))
+        .route("/api/v1/visual_servo/status", get(follow::get_follow_status))
+        .route("/api/v1/visual_servo/target", get(follow::get_visual_servo_target))
+        .route("/api/v1/follow/status", get(follow::get_follow_status))
+        .route("/api/v1/follow/stop_active", post(follow::post_follow_stop_active))
+        .route("/api/v1/follow/{follow_task_id}", get(follow::get_follow_task))
         .route(
-            "/api/v1/follow/{*path}",
-            any(realtime::proxy_agent_upstream),
+            "/api/v1/follow/{follow_task_id}/selection",
+            get(follow::get_follow_selection),
         )
-        .route("/api/v1/visual_servo", any(realtime::proxy_agent_upstream))
         .route(
-            "/api/v1/visual_servo/{*path}",
-            any(realtime::proxy_agent_upstream),
+            "/api/v1/follow/{follow_task_id}/confirm",
+            post(follow::post_follow_confirm),
+        )
+        .route(
+            "/api/v1/follow/{follow_task_id}/cancel",
+            post(follow::post_follow_cancel),
         )
         // Static SPA fallback
         .fallback(fallback_static)

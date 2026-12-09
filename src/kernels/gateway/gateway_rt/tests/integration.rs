@@ -99,6 +99,7 @@ async fn spawn_server(
         web_dist: Some(ws.web_dist.clone()),
         maps_dir: ws.maps_dir.clone(),
         modes_dir: PathBuf::from("config/system/modes"),
+        robots_dir: PathBuf::from("config/robots"),
         recording_root: ws.root.join("recordings"),
         inspection_dir: ws.root.join("inspection"),
         whep_url: "http://127.0.0.1:1".to_owned(),
@@ -111,6 +112,15 @@ async fn spawn_server(
         domain_id: 0,
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
+        depth_shm_name: "/lingtu_test_unused_depth".to_owned(),
+        vision_service_url: None,
+        yolo_trt_engine: None,
+        dino_trt_engine: None,
+        vlm_url: None,
+        vlm_model: String::new(),
+        vlm_api_key: None,
+        follow_distance: 1.5,
+        follow_lost_timeout_s: 5.0,
         teleop_deadman_ms: 150,
         teleop_max_linear_mps: 0.5,
         teleop_max_lateral_mps: 0.5,
@@ -714,6 +724,7 @@ async fn sse_delivers_initial_snapshot_and_live_events() {
     assert!(read_init.is_ok(), "timed out waiting for SSE snapshot: {snapshot_block}");
     assert!(!snapshot_block.contains("event:"), "SSE must be unnamed for browser EventSource.onmessage");
     assert!(snapshot_block.contains("lingtu_gateway_rs"));
+    assert!(snapshot_block.contains("\"visual_servo\""));
 
     // Emit a live event and verify SSE client receives it as an unnamed envelope.
     srv.state.emit_event("custom_ping", json!({"marker": 12345}));
@@ -1116,6 +1127,8 @@ fn cli_argument_parsing_covers_all_flags() {
         "/tmp/maps",
         "--modes-dir",
         "config/system/modes",
+        "--robots-dir",
+        "config/robots",
         "--recording-root",
         "/tmp/recordings",
         "--inspection-dir",
@@ -1144,6 +1157,7 @@ fn cli_argument_parsing_covers_all_flags() {
     assert_eq!(cfg.web_dist, Some(PathBuf::from("web/dist")));
     assert_eq!(cfg.maps_dir, PathBuf::from("/tmp/maps"));
     assert_eq!(cfg.modes_dir, PathBuf::from("config/system/modes"));
+    assert_eq!(cfg.robots_dir, PathBuf::from("config/robots"));
     assert_eq!(cfg.recording_root, PathBuf::from("/tmp/recordings"));
     assert_eq!(cfg.inspection_dir, PathBuf::from("/tmp/inspection"));
     assert_eq!(cfg.whep_url, "http://127.0.0.1:9090");
@@ -2468,33 +2482,30 @@ async fn diagnostics_robot_logs_dataflow_geo_measurements_and_ai_proxy() {
     use lingtu_gateway::state::ImuSample;
     use lingtu_recording_core_rs::crc32::crc32_bytes;
 
-    // 1. Gateway without agent_upstream -> semantic AI routes return clean 503 JSON.
+    // 1. Gateway without agent_upstream -> AI sidecar routes return clean 503 JSON,
+    // while native Follow / VisualServo routes answer locally with 200 OK.
     let srv_no_agent = spawn_server("diag_no_agent", |_, _| {}).await;
     for (method, path) in [
         (Method::POST, "/api/v1/instruction"),
-        (Method::POST, "/api/v1/follow"),
-        (Method::GET, "/api/v1/follow/status"),
-        (Method::POST, "/api/v1/visual_servo"),
-        (Method::GET, "/api/v1/visual_servo/target"),
+        (Method::GET, "/api/v1/observations"),
+        (Method::GET, "/api/v1/agent"),
+        (Method::GET, "/api/v1/conversations"),
     ] {
         let (st, err) = http_json(srv_no_agent.addr, method, path, &[], None).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "expected 503 on {path}");
         assert_eq!(err["code"], "semantic_sidecar_unavailable");
     }
+    for path in ["/api/v1/follow/status", "/api/v1/visual_servo/status"] {
+        let (st, body) = http_json(srv_no_agent.addr, Method::GET, path, &[], None).await;
+        assert_eq!(st, StatusCode::OK, "expected native 200 on {path}");
+        assert_eq!(body["mode"], "idle");
+    }
 
-    // 2. Local mock semantic AI sidecar (`lt-agent`) for forwarding test.
+    // 2. Local mock semantic AI sidecar (`lt-agent`) for instruction proxy test.
     let agent_app = Router::new()
         .route(
             "/api/v1/instruction",
             post(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","kind":"instruction"}"#) }),
-        )
-        .route(
-            "/api/v1/follow/status",
-            get(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","following":false}"#) }),
-        )
-        .route(
-            "/api/v1/visual_servo/status",
-            get(|| async { (StatusCode::OK, r#"{"ok":true,"via":"lt-agent","servo":"idle"}"#) }),
         );
     let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent_addr = agent_listener.local_addr().unwrap();
@@ -2705,12 +2716,12 @@ async fn diagnostics_robot_logs_dataflow_geo_measurements_and_ai_proxy() {
 
     let (st, follow) = http_json(srv.addr, Method::GET, "/api/v1/follow/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(follow["via"], "lt-agent");
+    assert_eq!(follow["mode"], "idle");
 
     let (st, vs) =
         http_json(srv.addr, Method::GET, "/api/v1/visual_servo/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(vs["via"], "lt-agent");
+    assert_eq!(vs["mode"], "idle");
 }
 
 struct ConfigurableTestBackend {
@@ -2877,6 +2888,7 @@ async fn spawn_custom_server(
         web_dist: Some(ws.web_dist.clone()),
         maps_dir: ws.maps_dir.clone(),
         modes_dir: PathBuf::from("config/system/modes"),
+        robots_dir: PathBuf::from("config/robots"),
         recording_root: ws.root.join("recordings"),
         inspection_dir: ws.root.join("inspection"),
         whep_url: "http://127.0.0.1:1".to_owned(),
@@ -2889,6 +2901,15 @@ async fn spawn_custom_server(
         domain_id: 0,
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
+        depth_shm_name: "/lingtu_test_unused_depth".to_owned(),
+        vision_service_url: None,
+        yolo_trt_engine: None,
+        dino_trt_engine: None,
+        vlm_url: None,
+        vlm_model: String::new(),
+        vlm_api_key: None,
+        follow_distance: 1.5,
+        follow_lost_timeout_s: 5.0,
         teleop_deadman_ms: 150,
         teleop_max_linear_mps: 0.5,
         teleop_max_lateral_mps: 0.5,
@@ -4720,4 +4741,464 @@ async fn pure_rust_cloud_ai_agent_navigates_poi_inspects_camera_and_tests_health
     let (st, nav) = http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(nav["state"], "EXECUTING");
+}
+
+fn synthetic_follow_obs(session_id: &str, seq: u64) -> lingtu_follow_core::SemanticObservation {
+    lingtu_follow_core::SemanticObservation {
+        product_session_id: session_id.to_owned(),
+        sequence: seq,
+        source_generation: 1,
+        map_id: String::new(),
+        content_epoch: 0,
+        status: lingtu_follow_core::ObservationStatus::Positive,
+        reason: String::new(),
+        source_ts: 10.0 + seq as f64 * 0.1,
+        robot_pose: Some(lingtu_follow_core::RobotPose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            frame_id: "map".to_owned(),
+        }),
+        map_from_camera: Some([
+            [0.0, 0.0, 1.0, 0.3],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.2],
+            [0.0, 0.0, 0.0, 1.0],
+        ]),
+        camera_info: None,
+        image: Some(lingtu_follow_core::ImageBgr {
+            width: 320,
+            height: 240,
+            data: vec![120u8; 320 * 240 * 3],
+        }),
+        depth: None,
+        detections: vec![lingtu_follow_core::Detection3D {
+            id: "p_1".to_owned(),
+            label: "person".to_owned(),
+            confidence: 0.92,
+            bbox_2d: [60.0, 30.0, 140.0, 200.0],
+            position: Some([3.0, 0.2, 0.0]),
+            dino_feature: None,
+            ts: 10.0 + seq as f64 * 0.1,
+        }],
+    }
+}
+
+// Verify follow start acquires mapless autonomy lease without resetting SLAM/mapd and restores standby on stop.
+#[tokio::test]
+async fn native_follow_mode_lease() {
+    let srv = spawn_server("follow_lease", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+    let (st, init_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(init_mode["mode"], "teleop_avoid");
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target_id": "p_1", "request_id": "req-lease-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    let task_id = start["follow_task_id"].as_str().unwrap().to_owned();
+
+    let (st, mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mode["mode"], "nav");
+    assert_eq!(mode["slam_mode"], "odometry");
+    assert!(srv.mock.recorded_map_activations().is_empty());
+    assert!(srv.mock.recorded_slam_actions().is_empty());
+
+    let (st, stop) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/follow/stop_active",
+        &[],
+        Some(json!({"reason": "operator_done"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop["accepted"], true);
+    assert_eq!(stop["follow_task_id"], task_id);
+
+    let (st, restored) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["mode"], "teleop_avoid");
+    assert_eq!(restored["teleop_local_planner"], true);
+}
+
+// Verify operator confirmation keeps standby mode until confirm, then acquires nav and dispatches goals.
+#[tokio::test]
+async fn native_follow_offline_confirm() {
+    let srv = spawn_server("follow_confirm", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "follow",
+            "target": "person",
+            "require_confirmation": true,
+            "request_id": "req-conf-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    assert_eq!(start["confirmation_required"], true);
+    let task_id = start["follow_task_id"].as_str().unwrap().to_owned();
+
+    let (_, pre_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(pre_mode["mode"], "teleop_avoid");
+
+    let obs = synthetic_follow_obs(&srv.state.session_id, 1);
+    srv.state.follow.on_observation(obs, None).await;
+
+    let sel_path = format!(
+        "/api/v1/follow/{task_id}/selection?product_session_id={}",
+        srv.state.session_id
+    );
+    let (st, sel) = http_json(srv.addr, Method::GET, &sel_path, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sel["review_state"], "unavailable");
+    assert_eq!(sel["candidates"][0]["target_id"], "p_1");
+
+    let conf_path = format!("/api/v1/follow/{task_id}/confirm");
+    let (st, conf) = http_json(
+        srv.addr,
+        Method::POST,
+        &conf_path,
+        &[],
+        Some(json!({
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.session_id,
+            "target_id": "p_1",
+            "observation_sequence": 1,
+            "request_id": "req-conf-2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conf["accepted"], true);
+
+    let (_, post_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(post_mode["mode"], "nav");
+
+    let task_path = format!(
+        "/api/v1/follow/{task_id}?product_session_id={}",
+        srv.state.session_id
+    );
+    let (st, view) = http_json(srv.addr, Method::GET, &task_path, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(view["confirmed_target_id"], "p_1");
+
+    let (st, stop) = http_json(srv.addr, Method::POST, "/api/v1/follow/stop_active", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop["accepted"], true);
+    let (_, restored) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(restored["mode"], "teleop_avoid");
+    assert_eq!(restored["teleop_local_planner"], true);
+}
+
+// Verify HTTP E-STOP cancels an active native Follow execution and child nav goals immediately.
+#[tokio::test]
+async fn native_follow_estop_abort() {
+    let srv = spawn_server("follow_estop", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    let obs = synthetic_follow_obs(&srv.state.session_id, 1);
+    srv.state.follow.on_observation(obs, None).await;
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target_id": "p_1", "request_id": "req-estop-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    assert!(srv.state.follow.is_active_follow());
+
+    let (st, estop) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "field_test_abort"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(estop["estop_latched"], true);
+    assert!(!srv.state.follow.is_active_follow());
+}
+
+// Verify manual mode switch cancels active Follow execution cleanly before reconfiguring runtime daemons.
+#[tokio::test]
+async fn native_follow_mode_switch_cancel() {
+    let srv = spawn_server("follow_modesw", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target_id": "p_1", "request_id": "req-sw-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    assert!(srv.state.follow.is_active_follow());
+
+    let (st, sw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sw["mode"], "map");
+    assert!(!srv.state.follow.is_active_follow());
+}
+
+// Verify TriLock Red-zone zero-VLM rejection and Hold standoff state through live gateway HTTP routes.
+#[tokio::test]
+async fn native_follow_trilock_red_and_standoff() {
+    let srv = spawn_server("follow_trilock", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, true, true);
+
+    let mut f_anchor = vec![0.0_f32; 384];
+    f_anchor[0] = 1.0;
+    let mut f_stranger = vec![0.0_f32; 384];
+    f_stranger[0] = 0.20;
+    f_stranger[1] = (1.0_f32 - 0.04).sqrt();
+
+    let mut obs1 = synthetic_follow_obs(&srv.state.session_id, 1);
+    obs1.source_ts = 10.0;
+    obs1.detections[0].position = Some([2.8, 0.0, 0.0]);
+    obs1.detections[0].dino_feature = Some(f_anchor.clone());
+    obs1.detections[0].ts = 10.0;
+    srv.state.follow.on_observation(obs1, None).await;
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target_id": "p_1", "request_id": "req-tri-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+
+    for (seq, ts) in [(2u64, 10.1_f64), (3u64, 10.2_f64)] {
+        let mut obs = synthetic_follow_obs(&srv.state.session_id, seq);
+        obs.source_ts = ts;
+        obs.detections[0].id = "p_2".to_owned();
+        obs.detections[0].dino_feature = Some(f_stranger.clone());
+        obs.detections[0].ts = ts;
+        srv.state.follow.on_observation(obs, None).await;
+    }
+
+    let (st, red_status) = http_json(srv.addr, Method::GET, "/api/v1/follow/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(red_status["person"]["identity_zone"], "red");
+    assert_eq!(red_status["verify_in_flight"], false);
+
+    for (idx, (ts, px)) in [
+        (10.4_f64, 2.8_f64),
+        (10.6, 2.4),
+        (10.8, 1.9),
+        (11.0, 1.4),
+        (11.2, 0.9),
+        (11.4, 0.8),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut obs = synthetic_follow_obs(&srv.state.session_id, 4 + idx as u64);
+        obs.source_ts = *ts;
+        obs.detections[0].id = "p_1".to_owned();
+        obs.detections[0].position = Some([*px, 0.0, 0.0]);
+        obs.detections[0].dino_feature = Some(f_anchor.clone());
+        obs.detections[0].ts = *ts;
+        srv.state.follow.on_observation(obs, None).await;
+    }
+
+    let (st, hold_status) = http_json(srv.addr, Method::GET, "/api/v1/follow/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hold_status["standoff_state"], "hold");
+    assert!(hold_status["breadcrumb_len"].as_u64().unwrap_or(0) >= 1);
+}
+
+// Verify /api/v1/stop cancels active follow and prevents future observation frames from restarting motion.
+#[tokio::test]
+async fn native_follow_stop_cancels_follow() {
+    let srv = spawn_server("follow_stop_btn", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    let obs1 = synthetic_follow_obs(&srv.state.session_id, 1);
+    srv.state.follow.on_observation(obs1, None).await;
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target_id": "p_1", "request_id": "req-stopbtn-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    assert_eq!(start["ok"], true);
+    assert!(srv.state.follow.is_active_follow());
+
+    let (st, stop) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/stop",
+        &[],
+        Some(json!({"reason": "operator_stop_btn"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop["ok"], true);
+    assert!(!srv.state.follow.is_active_follow());
+
+    let goals_before = srv.mock.recorded_goals().len();
+    let obs2 = synthetic_follow_obs(&srv.state.session_id, 2);
+    srv.state.follow.on_observation(obs2, None).await;
+    assert_eq!(srv.mock.recorded_goals().len(), goals_before);
+
+    let (_, mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(mode["mode"], "teleop_avoid");
+}
+
+// Verify Web UI explicit null fields deserialize cleanly and responses include both `ok` and `accepted`.
+#[tokio::test]
+async fn native_follow_accepts_web_null_payload_and_returns_ok() {
+    let srv = spawn_server("follow_web_null", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "follow",
+            "target": "person",
+            "target_id": null,
+            "require_confirmation": true,
+            "request_id": null,
+            "client_id": null
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["ok"], true);
+    assert_eq!(start["accepted"], true);
+    let task_id = start["follow_task_id"].as_str().unwrap().to_owned();
+
+    let (st, stop) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "stop",
+            "target": null,
+            "target_id": null,
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.session_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop["ok"], true);
+    assert_eq!(stop["accepted"], true);
+}
+
+// Verify start_follow fails closed when detector is unready and reports mode-specific blocker in map mode.
+#[tokio::test]
+async fn native_follow_rejects_without_detector_and_reports_map_blocker() {
+    let srv = spawn_server("follow_precheck", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+
+    let (st, unavail) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target": "person", "request_id": "req-nodet-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavail["ok"], false);
+    assert_eq!(unavail["accepted"], false);
+    assert_eq!(unavail["error"], "detector_unavailable");
+
+    srv.state.follow.set_capabilities(true, false, false, false);
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, blocked) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target": "person", "request_id": "req-mapblk-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(blocked["ok"], false);
+    assert_eq!(blocked["accepted"], false);
+    assert_eq!(blocked["error"], "follow_blocked_in_map_mode");
+}
+
+#[test]
+fn robot_camera_extrinsics_loaded_from_yaml() {
+    let robots_dir = std::path::Path::new("config/robots");
+    if !robots_dir.is_dir() {
+        return;
+    }
+
+    let (go2_ext, go2_intr) =
+        lingtu_gateway::load_robot_camera_config(robots_dir, "go2").expect("go2 config");
+    assert!((go2_ext.x - 0.28).abs() < 1e-6);
+    assert!((go2_ext.roll - (-1.7453292519943295)).abs() < 1e-6);
+    assert!(go2_intr.is_none());
+
+    let (th_ext, th_intr) = lingtu_gateway::load_robot_camera_config(robots_dir, "doso/thunder_v4")
+        .expect("thunder_v4 config");
+    assert!((th_ext.x - 0.423358800364963).abs() < 1e-6);
+    assert!((th_ext.roll - (-1.91986217719376)).abs() < 1e-6);
+    let intr = th_intr.expect("thunder_v4 camera intrinsics");
+    assert_eq!((intr.width, intr.height), (640, 480));
+    assert!((intr.fx - 615.0).abs() < 1e-6);
 }

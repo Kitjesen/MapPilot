@@ -123,6 +123,10 @@ impl OfflineMockBackend {
     pub fn recorded_map_activations(&self) -> Vec<(MapActivationOp, String)> {
         self.inner.lock().map_activations.clone()
     }
+
+    pub fn recorded_goals(&self) -> Vec<GoalDispatch> {
+        self.inner.lock().goals.clone()
+    }
 }
 
 impl RuntimeBackend for OfflineMockBackend {
@@ -1408,6 +1412,7 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &nav_sub {
             if let Ok(Some((nav, _, _))) = sub.take_latest() {
+                state.follow.on_navigation_state_sync(&nav);
                 let task_id = nav.active_task_id.clone();
                 let request_id = nav.active_request_id.clone();
                 let lifecycle = nav.lifecycle_state;
@@ -1427,6 +1432,7 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &goal_status_sub {
             while let Ok(Some((gs, _))) = sub.take() {
+                state.follow.on_navigation_goal_status_sync(&gs);
                 apply_nav_goal_status(&state, &gs);
                 dirty = true;
             }

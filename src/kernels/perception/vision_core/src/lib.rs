@@ -4,17 +4,23 @@
 
 pub mod bpu_postprocess;
 pub mod byte_tracker;
+pub mod depth_grounding;
+pub mod depth_noise;
 #[cfg(feature = "extension-module")]
 pub mod follow_py;
 pub mod frontiers;
 pub mod geometry;
 pub mod goals;
 pub mod image_ops;
+pub mod online_grid;
 pub mod projection;
 pub mod scene_graph;
+pub mod semantic_mem;
 pub mod splat_io;
 pub mod structural_mesh;
+pub mod topdown_render;
 pub mod tracking;
+pub mod vector_search;
 
 #[cfg(feature = "extension-module")]
 mod py_array;
@@ -79,6 +85,24 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(follow_py::candidate_depth_stats, m)?)?;
     m.add_function(wrap_pyfunction!(follow_py::encode_bgr_jpeg, m)?)?;
     m.add_function(wrap_pyfunction!(follow_py::decode_yolo_person, m)?)?;
+    m.add_function(wrap_pyfunction!(follow_py::preprocess_dino_crop, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_noise::apply_depth_degradation, m)?)?;
+    m.add_function(wrap_pyfunction!(online_grid::online_grid_integrate, m)?)?;
+    m.add_function(wrap_pyfunction!(online_grid::online_grid_update_semantic, m)?)?;
+    m.add_function(wrap_pyfunction!(online_grid::online_grid_extract_frontiers, m)?)?;
+    m.add_function(wrap_pyfunction!(online_grid::online_grid_plan_path, m)?)?;
+    m.add_function(wrap_pyfunction!(online_grid::online_grid_render_map_bgr, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::project_patch_world_points, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::project_visual_point_coords, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::project_bbox_target_coords, m)?)?;
+    m.add_function(wrap_pyfunction!(topdown_render::render_topdown_minimap, m)?)?;
+    m.add_function(wrap_pyfunction!(topdown_render::render_semantic_topdown_map, m)?)?;
+    m.add_function(wrap_pyfunction!(semantic_mem::match_landmark_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(semantic_mem::cluster_room_nodes, m)?)?;
+    m.add_function(wrap_pyfunction!(semantic_mem::nearest_visited_node, m)?)?;
+    m.add_function(wrap_pyfunction!(semantic_mem::visited_node_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(vector_search::cosine_top_k, m)?)?;
+    m.add_function(wrap_pyfunction!(vector_search::vector_query_top_k, m)?)?;
     Ok(())
 }
 

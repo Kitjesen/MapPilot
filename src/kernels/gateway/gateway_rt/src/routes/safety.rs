@@ -81,6 +81,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
         tel.safety.updated_at = Some(Instant::now());
     }
     state.yunzhuo.notify_wake();
+    let _ = state.follow.cancel_for_estop(reason).await;
+    state.mode_controller.clear_follow_lease();
 
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
@@ -244,6 +246,19 @@ pub async fn post_stop(
     OptionalJsonBody(req): OptionalJsonBody<StopRequest>,
 ) -> Response {
     let reason = req.reason.unwrap_or_else(|| "operator stop".to_owned());
+    if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
+        let _ = state
+            .follow
+            .cancel_follow_task(&active_id, &active_sess, &reason, "")
+            .await;
+        state
+            .mode_controller
+            .restore_follow_standby_mode(&state, None, Some(&active_id), &reason)
+            .await;
+    } else if state.follow.is_active_follow() {
+        let _ = state.follow.stop_servo("", &state.session_id).await;
+        state.mode_controller.clear_follow_lease();
+    }
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.clone();
     let res = tokio::task::spawn_blocking(move || {

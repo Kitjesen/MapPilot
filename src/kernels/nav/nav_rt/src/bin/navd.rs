@@ -89,6 +89,8 @@ mod goal_flow;
 mod autonomy_step;
 #[path = "navd/lifecycle.rs"]
 mod lifecycle;
+#[path = "navd/semantic_views.rs"]
+mod semantic_views;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -553,6 +555,7 @@ struct NavdRuntime {
     pending_goal: Option<ActiveGoal>,
     active_segment: Option<ActiveSegment>,
     exec_grid: Option<(msg::ExplorationExecutionGrid, f64)>,
+    semantic_view_frame_epoch: u64,
     inspection_store: Option<InspectionStore>,
     inspection_persist: Option<InspectionPersistWorker>,
     pending_startup_inspection_event: Option<InspectionTaskEvent>,
@@ -742,6 +745,7 @@ impl NavdRuntime {
             pending_goal: None,
             active_segment: None,
             exec_grid: None,
+            semantic_view_frame_epoch: 1,
             inspection_store,
             inspection_persist,
             pending_startup_inspection_event,
@@ -2937,6 +2941,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::INSPECTION_EVIDENCE_RESULT.wire_key,
         topics::INSPECTION_EVIDENCE_RESULT.qos,
     )?;
+    let sem_view_req_sub = session.declare_typed_subscriber::<msg::SemanticViewRequest>(
+        topics::SEMANTIC_VIEW_REQUEST.wire_key,
+        topics::SEMANTIC_VIEW_REQUEST.qos,
+    )?;
     let map_clear_sub = session.declare_typed_subscriber::<msg::Bool>(
         topics::MAP_CLEARING.wire_key,
         topics::MAP_CLEARING.qos,
@@ -3034,6 +3042,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     let insp_evid_req_pub = session.declare_typed_publisher::<msg::InspectionEvidenceRequest>(
         topics::INSPECTION_EVIDENCE_REQUEST.wire_key,
         topics::INSPECTION_EVIDENCE_REQUEST.qos,
+    )?;
+    let sem_view_res_pub = session.declare_typed_publisher::<msg::SemanticViewResult>(
+        topics::SEMANTIC_VIEW_RESULT.wire_key,
+        topics::SEMANTIC_VIEW_RESULT.qos,
     )?;
 
     let mut rt = NavdRuntime::new(cfg);
@@ -3430,6 +3442,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     }
                     rt.inspection_exec
                         .on_map_changed(rt.map_id.as_bytes(), rt.map_content_epoch);
+                    rt.semantic_view_frame_epoch =
+                        rt.semantic_view_frame_epoch.wrapping_add(1).max(1);
                 }
         }
 
@@ -3437,12 +3451,14 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             if flag.data {
                 rt.scene.clear();
                 rt.local_esdf.invalidate();
+                rt.semantic_view_frame_epoch = rt.semantic_view_frame_epoch.wrapping_add(1).max(1);
             }
         }
         while let Ok(Some((flag, _))) = cloud_clear_sub.take() {
             if flag.data {
                 rt.scene.clear();
                 rt.local_esdf.invalidate();
+                rt.semantic_view_frame_epoch = rt.semantic_view_frame_epoch.wrapping_add(1).max(1);
             }
         }
 
@@ -3479,15 +3495,96 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         live_obstacles: rt.live_obstacle_columns_for_plan(),
                     });
                 } else {
-                    let pts = sample_straight_line(start_pos, [req.goal.x, req.goal.y, req.goal.z], 0.5);
+                    let goal_xyz = [req.goal.x, req.goal.y, req.goal.z];
+                    let dist_xy = (goal_xyz[0] - start_pos[0]).hypot(goal_xyz[1] - start_pos[1]);
+                    let mut reject_reason: Option<String> = None;
+                    if !goal_xyz.iter().all(|v| v.is_finite()) {
+                        reject_reason = Some("non_finite_goal".to_owned());
+                    } else if let Some(zone) = rt
+                        .geofence
+                        .segment_violates([start_pos[0], start_pos[1]], [goal_xyz[0], goal_xyz[1]])
+                        .or_else(|| rt.geofence.violated_zone(goal_xyz[0], goal_xyz[1]))
+                    {
+                        reject_reason = Some(format!("goal_in_geofence:{zone}"));
+                    } else if dist_xy <= 5.0 {
+                        let clear_3d = rt.scene.with_grid_view(
+                            start_pos,
+                            start_yaw,
+                            &rt.geofence,
+                            false,
+                            |v| v.is_none_or(|g| g.pose_clear([goal_xyz[0], goal_xyz[1], start_pos[2]], start_yaw)),
+                        );
+                        if !clear_3d {
+                            reject_reason = Some("goal_blocked_in_3d".to_owned());
+                        }
+                    }
+
+                    let (feasible, reason, planner, pts) = if let Some(reason) = reject_reason {
+                        (false, reason, "live_3d_gate".to_owned(), Vec::new())
+                    } else {
+                        let exec_fresh = rt
+                            .exec_grid
+                            .as_ref()
+                            .filter(|(_, t)| mono_s - *t <= rt.cfg.segment_map_max_age_s.max(5.0));
+                        if let Some((grid, _)) = exec_fresh {
+                            match plan_execution_segment(
+                                grid,
+                                start_pos,
+                                [goal_xyz[0], goal_xyz[1]],
+                                rt.cfg.segment_risk_stop,
+                                45.0,
+                            ) {
+                                Ok(pts) => (true, "ok".to_owned(), "live_exec_grid".to_owned(), pts),
+                                Err(err) => {
+                                    if dist_xy <= 5.0 {
+                                        if let Some(detour) = rt.scene.plan_local_detour(
+                                            start_pos,
+                                            start_yaw,
+                                            goal_xyz,
+                                            &rt.geofence,
+                                        ) {
+                                            (true, "local_detour".to_owned(), "local_detour_3d".to_owned(), detour)
+                                        } else {
+                                            (false, err, "live_exec_grid".to_owned(), Vec::new())
+                                        }
+                                    } else {
+                                        (false, err, "live_exec_grid".to_owned(), Vec::new())
+                                    }
+                                }
+                            }
+                        } else if dist_xy <= 5.0 {
+                            let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
+                            if !rt.scene.path_segment_blocked(
+                                start_pos,
+                                start_yaw,
+                                &straight,
+                                0,
+                                dist_xy.min(4.5),
+                                &rt.geofence,
+                            ) {
+                                (true, "open_space".to_owned(), "direct_3d".to_owned(), straight)
+                            } else if let Some(detour) = rt.scene.plan_local_detour(
+                                start_pos,
+                                start_yaw,
+                                goal_xyz,
+                                &rt.geofence,
+                            ) {
+                                (true, "local_detour".to_owned(), "local_detour_3d".to_owned(), detour)
+                            } else {
+                                (false, "path_blocked_in_3d".to_owned(), "local_detour_3d".to_owned(), Vec::new())
+                            }
+                        } else {
+                            (false, "execution_grid_missing".to_owned(), "live_exec_grid".to_owned(), Vec::new())
+                        }
+                    };
                     let _ = plan_result_pub.publish(&msg::PlanResult {
                         header: now_header(&rt.map_frame),
                         request_id: req.request_id,
-                        feasible: true,
+                        feasible,
                         start_valid: true,
-                        reason: "open_space".to_owned(),
-                        elapsed_ms: 0.1,
-                        planner: "direct_3d".to_owned(),
+                        reason,
+                        elapsed_ms: 0.2,
+                        planner,
                         start: msg::Point {
                             x: start_pos[0],
                             y: start_pos[1],
@@ -3555,6 +3652,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 res.reason.as_bytes(),
                 now_s,
             );
+        }
+        while let Ok(Some((req, _))) = sem_view_req_sub.take() {
+            rt.handle_semantic_view_request(&req, mono_s, &sem_view_res_pub);
         }
 
         // 3. Refresh live static-map obstacle clearing, collect planner results, advance inspection.
@@ -4154,5 +4254,186 @@ mod tests {
         let (ok, reason) = rt.apply_task_speed_limit("task-stale", 1.5);
         assert!(!ok && reason == "task_id_mismatch");
         assert_eq!(rt.task_speed_limit, Some(0.6));
+    }
+
+    // Semantic view extraction separates rooms via Dijkstra route cost, splits wide arcs, and skips covered views.
+    #[test]
+    fn semantic_views_two_room_dijkstra_splits_and_suppresses_covered_views() {
+        let w = 80usize;
+        let h = 40usize;
+        let res = 0.25_f64;
+        let mut occ = vec![255u8; w * h];
+        let set_cell = |occ: &mut [u8], gx: usize, gy: usize, val: u8| {
+            occ[gy * w + gx] = val;
+        };
+
+        // Free main yard x=[4..44], y=[4..36] -> x=[1..11 m], y=[1..9 m].
+        for gy in 4..36 {
+            for gx in 4..44 {
+                set_cell(&mut occ, gx, gy, 0);
+            }
+        }
+        // Separating wall at gx=24 (x=6 m) with a narrow doorway at gy=28..32 (y=7..8 m).
+        for gy in 4..36 {
+            if !(28..=32).contains(&gy) {
+                set_cell(&mut occ, 24, gy, 100);
+            }
+        }
+        // Far East unknown opening past x=11 m (gx=44..47, gy=16..24), left as 255.
+        // Near West bay unknown at gx=4..7, gy=4..10 (reset to 255).
+        for gy in 4..10 {
+            for gx in 4..8 {
+                set_cell(&mut occ, gx, gy, 255);
+            }
+        }
+
+        let grid = msg::ExplorationExecutionGrid {
+            header: now_header("map"),
+            info: msg::MapMetaData {
+                map_load_time: msg::Time { sec: 0, nanosec: 0 },
+                resolution: res as f32,
+                width: w as u32,
+                height: h as u32,
+                origin: msg::Pose {
+                    position: msg::Point { x: 0.0, y: 0.0, z: 0.0 },
+                    orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                },
+            },
+            occupancy: occ,
+            terrain_cost: Vec::new(),
+            session_id: "s".to_owned(),
+            reset_epoch: 1,
+            generation: 1,
+            live: true,
+            terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
+            terrain_risk_ready: true,
+        };
+
+        let cfg = NavdConfig::default();
+        let geofence = GeofenceStore::new(None);
+        let mut scene = AsyncObstacleScene::new(&cfg);
+        let (cands, exhausted) = semantic_views::compute_semantic_view_candidates(
+            &grid,
+            [2.5, 4.0, 0.45],
+            0.0,
+            0.75,
+            8.0,
+            1.1,
+            &[],
+            &geofence,
+            &mut scene,
+        )
+        .expect("semantic views computation should succeed");
+        assert!(!exhausted);
+        assert!(cands.len() >= 2);
+        // Candidates behind the wall must reflect detour route_cost_m (> Euclidean dist).
+        let east_cand = cands.iter().find(|c| c.position.x > 8.0).expect("east opening candidate");
+        let euclid = (east_cand.position.x - 2.5).hypot(east_cand.position.y - 4.0);
+        assert!(east_cand.route_cost_m > euclid + 0.5);
+
+        // Covering a candidate opening with a prior camera view suppresses that same viewpoint.
+        let south_cand = cands
+            .iter()
+            .find(|c| c.position.x < 5.5)
+            .expect("local yard opening candidate")
+            .clone();
+        let old_views = vec![msg::SemanticCameraView {
+            x: south_cand.position.x,
+            y: south_cand.position.y,
+            yaw: south_cand.yaw,
+            range_m: 8.0,
+            horizontal_fov_rad: 1.5,
+        }];
+        let (cands_after, _) = semantic_views::compute_semantic_view_candidates(
+            &grid,
+            [2.5, 4.0, 0.45],
+            0.0,
+            0.75,
+            8.0,
+            1.1,
+            &old_views,
+            &geofence,
+            &mut scene,
+        )
+        .expect("second semantic view query should succeed");
+        assert!(cands_after.iter().all(|c| {
+            (c.position.x - south_cand.position.x).hypot(c.position.y - south_cand.position.y) >= 1.5
+                || c.visible_cells < south_cand.visible_cells
+        }));
+    }
+
+    // Unready terrain must return inputs_not_ready instead of exhaustion, and robot blind spot is bridged.
+    #[test]
+    fn semantic_views_waits_for_terrain_and_bridges_robot_blindspot() {
+        let w = 60usize;
+        let h = 60usize;
+        let res = 0.2_f64;
+        let mut occ = vec![255u8; w * h];
+        for gy in 5..55 {
+            for gx in 5..55 {
+                let wx = (gx as f64 + 0.5) * res;
+                let wy = (gy as f64 + 0.5) * res;
+                let dist = (wx - 6.0).hypot(wy - 6.0);
+                if dist > 0.7 && dist <= 4.5 {
+                    occ[gy * w + gx] = 0;
+                }
+            }
+        }
+
+        let mut grid = msg::ExplorationExecutionGrid {
+            header: now_header("map"),
+            info: msg::MapMetaData {
+                map_load_time: msg::Time { sec: 0, nanosec: 0 },
+                resolution: res as f32,
+                width: w as u32,
+                height: h as u32,
+                origin: msg::Pose {
+                    position: msg::Point { x: 0.0, y: 0.0, z: 0.0 },
+                    orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                },
+            },
+            occupancy: occ,
+            terrain_cost: vec![100u8; w * h],
+            session_id: "s".to_owned(),
+            reset_epoch: 1,
+            generation: 1,
+            live: true,
+            terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
+            terrain_risk_ready: false,
+        };
+
+        let cfg = NavdConfig::default();
+        let geofence = GeofenceStore::new(None);
+        let mut scene = AsyncObstacleScene::new(&cfg);
+        let err = semantic_views::compute_semantic_view_candidates(
+            &grid,
+            [6.0, 6.0, 0.45],
+            0.0,
+            0.85,
+            8.0,
+            1.1,
+            &[],
+            &geofence,
+            &mut scene,
+        )
+        .expect_err("unready terrain must not claim exhaustion");
+        assert_eq!(err, "semantic_search_inputs_not_ready");
+
+        grid.terrain_risk_ready = true;
+        grid.terrain_cost = vec![0u8; w * h];
+        let (cands, exhausted) = semantic_views::compute_semantic_view_candidates(
+            &grid,
+            [6.0, 6.0, 0.45],
+            0.0,
+            0.85,
+            8.0,
+            1.1,
+            &[],
+            &geofence,
+            &mut scene,
+        )
+        .expect("blindspot around robot should bridge to outer free frontiers");
+        assert!(!exhausted);
+        assert!(!cands.is_empty());
     }
 }

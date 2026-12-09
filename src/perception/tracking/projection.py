@@ -273,9 +273,17 @@ def _person_layer_sample(
     for seed in candidates.tolist():
         if previous is not None and seed <= previous + 2:
             continue  # same layer as the previous seed
-        previous = seed
-        lo = edges[max(0, seed - 1)]
-        hi = edges[min(len(edges) - 1, seed + 2)]
+        peak = seed
+        while peak + 1 < bin_count and (
+            int(support[peak + 1]) > int(support[peak])
+            or (int(support[peak + 1]) == int(support[peak]) and int(counts[peak + 1]) > int(counts[peak]))
+        ):
+            peak += 1
+        if previous is not None and peak <= previous + 2:
+            continue
+        previous = peak
+        lo = edges[max(0, peak - 1)]
+        hi = edges[min(len(edges) - 1, peak + 2)]
         layer = (depths >= lo) & (depths <= hi)
         if int(np.count_nonzero(layer)) < required:
             continue

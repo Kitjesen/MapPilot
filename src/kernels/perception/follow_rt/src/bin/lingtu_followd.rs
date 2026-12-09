@@ -93,6 +93,8 @@ struct DaemonArgs {
     depth_shm: String,
     follow_distance: f64,
     lost_timeout_s: f64,
+    target_fps: u64,
+    dino_refresh_s: f64,
 }
 
 fn parse_args() -> DaemonArgs {
@@ -132,6 +134,15 @@ fn parse_args() -> DaemonArgs {
             .unwrap_or_else(|| "/lingtu_camera_depth".to_owned()),
         follow_distance: 1.5,
         lost_timeout_s: 5.0,
+        target_fps: std::env::var("LINGTU_FOLLOW_TARGET_FPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(30, |v: u64| v.clamp(1, 60)),
+        dino_refresh_s: std::env::var("LINGTU_DINO_REFRESH_S")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.25),
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -181,6 +192,20 @@ fn parse_args() -> DaemonArgs {
                 }
                 i += 1;
             }
+            "--target-fps" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    out.target_fps = v.clamp(1, 60);
+                }
+                i += 1;
+            }
+            "--dino-refresh-s" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    if v.is_finite() && v >= 0.0 {
+                        out.dino_refresh_s = v;
+                    }
+                }
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -207,11 +232,15 @@ async fn main() {
         goal_timeout: Duration::from_secs(2),
     });
 
-    let remote_vision = args
-        .vision_url
-        .as_deref()
-        .and_then(|u| RemoteVisionBackend::new(u, Duration::from_secs(5)).ok())
-        .map(Arc::new);
+    let remote_vision = args.vision_url.as_deref().and_then(|u| {
+        match RemoteVisionBackend::new(u, Duration::from_secs(5)) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                tracing::error!("invalid --vision-url '{u}': {err}");
+                None
+            }
+        }
+    });
     if let Some(ref rv) = remote_vision {
         if let Err(err) = rv.probe_health().await {
             tracing::warn!("remote vision health probe failed: {err}");
@@ -249,14 +278,18 @@ async fn main() {
     };
 
     let vlm: Option<Arc<dyn VlmBackend>> = args.vlm_url.as_deref().and_then(|u| {
-        OpenAiVlmBackend::new(
+        match OpenAiVlmBackend::new(
             u,
             args.vlm_model.clone(),
             args.vlm_api_key.clone(),
             Duration::from_secs(15),
-        )
-        .map(|v| Arc::new(v) as Arc<dyn VlmBackend>)
-        .ok()
+        ) {
+            Ok(v) => Some(Arc::new(v) as Arc<dyn VlmBackend>),
+            Err(err) => {
+                tracing::error!("invalid --vlm-url '{u}': {err}");
+                None
+            }
+        }
     });
 
     let mut cfg = FollowRuntimeConfig::default();
@@ -267,11 +300,14 @@ async fn main() {
     let runtime = FollowRuntime::new(cfg, detector, appearance, vlm, sink);
     let handle = tokio::runtime::Handle::current();
     runtime.start_watchdog(&handle);
+    let min_period_ms = (1000 / args.target_fps.clamp(1, 60)).max(16);
     let intake = start_live_intake(
         LiveIntakeConfig {
             domain_id: args.domain_id,
             color_shm_name: args.color_shm,
             depth_shm_name: args.depth_shm,
+            min_period_ms,
+            dino_refresh_s: args.dino_refresh_s,
             ..Default::default()
         },
         Arc::clone(&runtime),

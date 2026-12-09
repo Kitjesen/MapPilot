@@ -256,6 +256,10 @@ impl FollowRuntime {
         self.engine.lock().is_active_follow()
     }
 
+    pub fn is_search_active(&self) -> bool {
+        self.engine.lock().is_search_active()
+    }
+
     pub fn active_follow_ref(&self) -> Option<(String, String)> {
         self.engine.lock().active_follow_ref()
     }
