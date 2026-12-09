@@ -2658,6 +2658,7 @@ impl NavdRuntime {
             "schema_version": "lingtu.nav.endpoint.status.v1",
             "endpoint": "navd",
             "runtime": "rust",
+            "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
             "native_product": {
                 "product": self.cfg.product,
                 "product_session_id": self.cfg.product_session_id,

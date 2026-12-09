@@ -190,6 +190,13 @@ if [[ "$(uname -m)" == "aarch64" \
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=${LINGTU_RUST_TARGET_CPU:-native}"
 fi
 
+# Enable ThinLTO + 4-CGU parallel codegen for field deploys unless opted out
+# (set LINGTU_RELEASE_LTO=off for fastest incremental dev iterations).
+if [[ -z "${CARGO_PROFILE_RELEASE_LTO:-}" && "${LINGTU_RELEASE_LTO:-thin}" != "off" ]]; then
+  export CARGO_PROFILE_RELEASE_LTO="${LINGTU_RELEASE_LTO:-thin}"
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-${LINGTU_RELEASE_CGU:-4}}"
+fi
+
 DRIVER_CARGO_ARGS=(-p lingtu_motion_core_rs --bin lingtu_driver)
 if [[ "${LINGTU_DRIVER_BACKEND}" == "go2" ]]; then
   export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"

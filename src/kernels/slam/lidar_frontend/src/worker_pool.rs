@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+const MAX_DEFAULT_THREADS: usize = 4;
 const MAX_POOL_THREADS: usize = 6;
 // Short adaptive hybrid spin: keep back-to-back per-scan barriers sub-microsecond
 // without burning cores or blocking on late/sleeping workers.
@@ -69,11 +70,22 @@ fn pool() -> &'static StaticPool {
         let hw = thread::available_parallelism()
             .map_or(1, |n| n.get())
             .max(1);
+        // Cap default threads to half the physical cores on 6-8 core embedded boards
+        // so SLAM coexists cleanly with navd/mapd/driver; larger hosts keep up to
+        // `MAX_POOL_THREADS`, and explicit `LINGTU_SLAM_THREADS` always takes precedence.
         let total_threads = std::env::var("LINGTU_SLAM_THREADS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, hw.min(MAX_POOL_THREADS)))
-            .unwrap_or_else(|| hw.clamp(1, MAX_POOL_THREADS));
+            .unwrap_or_else(|| {
+                if hw <= 1 {
+                    1
+                } else if hw <= 8 {
+                    (hw / 2).clamp(2, MAX_DEFAULT_THREADS).min(hw)
+                } else {
+                    hw.clamp(1, MAX_POOL_THREADS)
+                }
+            });
         let inner = Box::new(StaticPool {
             total_threads,
             run_lock: Mutex::new(()),
@@ -274,6 +286,9 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
             }
         }
         if job.remaining.load(Ordering::Acquire) > 0 {
+            pool_ref
+                .contention_decay
+                .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
             let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
             while job.remaining.load(Ordering::SeqCst) > 0 {
@@ -297,6 +312,9 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
             }
         }
         if (pool_ref.state.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+            pool_ref
+                .contention_decay
+                .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
             let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
             while (pool_ref.state.0.load(Ordering::SeqCst) & ACTIVE_MASK) != 0 {

@@ -1283,6 +1283,7 @@ pub fn status_snapshot_json(
 \"map_odometry\":{},\
 \"map_scan_pose\":{},\
 \"state_estimation_at_scan\":{},\
+\"rss_bytes\":{},\
 \"odometry\":{{\"frame_id\":\"odom\",\"child_frame_id\":\"body\",\"pose\":{}}}}}",
         json_escape(runtime_instance_id()),
         simulation_identity_json(),
@@ -1375,6 +1376,9 @@ pub fn status_snapshot_json(
         map_odometry_json,
         map_scan_json,
         state_estimation_at_scan_json,
+        lingtu_zenoh_bus::process_rss_bytes()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
         pose_json(&pose),
     )
 }
@@ -2242,11 +2246,19 @@ impl ZenohSlamBus {
         log_zenoh_err(self.state_writer.publish(msg), "zenoh publish(state)");
     }
 
+    fn has_registered_subscribers(&self) -> bool {
+        self.registered_writer.matched_subscribers() > 0
+    }
+
     fn write_registered(&self, msg: &msg::PointCloud2) {
         log_zenoh_err(
             self.registered_writer.publish(msg),
             "zenoh publish(registered_cloud)",
         );
+    }
+
+    fn has_map_observation_subscribers(&self) -> bool {
+        self.map_observation_writer.matched_subscribers() > 0
     }
 
     fn write_map_observation(&self, msg: &msg::MapObservation) {
@@ -3442,20 +3454,32 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             }
         }
 
+        let observation_is_new = out.source_epoch > last_map_observation_epoch
+            || (out.source_epoch == last_map_observation_epoch
+                && out.observation_sequence > last_map_observation_sequence);
+        let want_obs = out.source_epoch > 0
+            && out.observation_sequence > 0
+            && observation_is_new
+            && bus.has_map_observation_subscribers();
+        let want_reg = bus.has_registered_subscribers();
+
         let mut packed_registered_cloud: Option<msg::PointCloud2> = None;
         if let Some(reg_cloud) = out.registered_cloud_body.as_ref() {
             if (reg_cloud.stamp_s - last_registered_cloud_stamp_s).abs() > 1.0e-6 {
                 last_registered_cloud_stamp_s = reg_cloud.stamp_s;
-                let packed = to_dds_cloud(reg_cloud);
-                bus.write_registered(&packed);
-                packed_registered_cloud = Some(packed);
+                if want_reg || want_obs {
+                    let packed = to_dds_cloud(reg_cloud);
+                    if want_reg {
+                        bus.write_registered(&packed);
+                    }
+                    if want_obs {
+                        packed_registered_cloud = Some(packed);
+                    }
+                }
             }
         }
 
-        let observation_is_new = out.source_epoch > last_map_observation_epoch
-            || (out.source_epoch == last_map_observation_epoch
-                && out.observation_sequence > last_map_observation_sequence);
-        if out.source_epoch > 0 && out.observation_sequence > 0 && observation_is_new {
+        if want_obs {
             if let Some(mut observation) = to_dds_map_observation(
                 &out,
                 &cli.body_sensor,

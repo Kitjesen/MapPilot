@@ -10,6 +10,7 @@ pub mod ffi;
 pub mod generated;
 pub mod qos;
 pub mod session;
+pub mod telemetry;
 
 pub use cdr::{CdrDecode, CdrEncode, CdrError, CdrReader, CdrResult, CdrWriter};
 pub use qos::{QosProfile, QosSpec};
@@ -18,3 +19,4 @@ pub use session::{
     ConnectivityInfo, LinkInfo, PublisherStats, ReceivedSample, SubscriberStats, TypedPublisher,
     TypedSubscriber,
 };
+pub use telemetry::{process_rss_bytes, sum_publisher_stats};

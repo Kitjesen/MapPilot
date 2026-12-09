@@ -48,28 +48,28 @@ fn fib_hash_u128(k: u128, shift: u32) -> usize {
 #[inline]
 pub fn quantize_axis_f32(coord: f32, inv_voxel: f32) -> i64 {
     let s = coord * inv_voxel;
-    if s.is_nan() {
+    if s > VOXEL_MIN_F32 && s < VOXEL_MAX_F32 {
+        (s as i64) + VOXEL_KEY_BIAS
+    } else if s.is_nan() {
         VOXEL_KEY_BIAS
     } else if s <= VOXEL_MIN_F32 {
         0
-    } else if s >= VOXEL_MAX_F32 {
-        2 * VOXEL_KEY_BIAS - 1
     } else {
-        (s as i64) + VOXEL_KEY_BIAS
+        2 * VOXEL_KEY_BIAS - 1
     }
 }
 
 #[inline]
 pub fn quantize_axis_f64(coord: f64, inv_voxel: f64) -> i64 {
     let s = coord * inv_voxel;
-    if s.is_nan() {
+    if s > VOXEL_MIN_F64 && s < VOXEL_MAX_F64 {
+        (s as i64) + VOXEL_KEY_BIAS
+    } else if s.is_nan() {
         VOXEL_KEY_BIAS
     } else if s <= VOXEL_MIN_F64 {
         0
-    } else if s >= VOXEL_MAX_F64 {
-        2 * VOXEL_KEY_BIAS - 1
     } else {
-        (s as i64) + VOXEL_KEY_BIAS
+        2 * VOXEL_KEY_BIAS - 1
     }
 }
 
@@ -1267,60 +1267,70 @@ fn limit_indices_owned_with_pool(
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        if cores >= 4 {
-            let pool = pool_slot.get_or_insert_with(|| SpecDownsamplePool::new(3));
+        // Cap gateway speculative downsample helpers so it never crowds real-time
+        // SLAM/navigation daemons on 6-8 core ARM64 boards.
+        let total_threads = std::env::var("LINGTU_GATEWAY_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 4))
+            .unwrap_or_else(|| {
+                if cores <= 4 {
+                    1
+                } else if cores <= 8 {
+                    2
+                } else {
+                    4
+                }
+            });
+        let extra_workers = total_threads.saturating_sub(1);
+        if extra_workers >= 1 {
+            let pool = pool_slot.get_or_insert_with(|| SpecDownsamplePool::new(extra_workers));
             let mut v = voxel;
             let mut v_all = [0.0f64; 7];
             for item in &mut v_all {
                 *item = v;
                 v *= 1.25;
             }
-            // Zero-copy move of owned `pts` Vec into worker batch and back.
-            let taken = std::mem::take(pts);
-            let (ok1, returned) = pool.run_wave(
-                taken,
-                bounds,
-                [v_all[0], v_all[1], v_all[2], v_all[3]],
-                0,
-                4,
-                max_points,
-                set,
-                bits,
-                out_idx,
-            );
-            if ok1 {
-                *pts = returned;
-                return;
-            }
-            let (ok2, returned2) = pool.run_wave(
-                returned,
-                bounds,
-                [v_all[4], v_all[5], v_all[6], v_all[6]],
-                4,
-                3,
-                max_points,
-                set,
-                bits,
-                out_idx,
-            );
-            *pts = returned2;
-            if ok2 {
-                if out_idx.len() > max_points {
-                    let len = out_idx.len();
-                    if max_points == 1 {
-                        out_idx.truncate(1);
-                        return;
+            let stride = (pool.num_workers + 1).min(4);
+            let mut taken = std::mem::take(pts);
+            let mut base = 0usize;
+            while base < 7 {
+                let n_att = (7 - base).min(stride);
+                let mut wave_v = [v_all[6]; 4];
+                wave_v[..n_att].copy_from_slice(&v_all[base..base + n_att]);
+                let (ok, returned) = pool.run_wave(
+                    taken,
+                    bounds,
+                    wave_v,
+                    base,
+                    n_att,
+                    max_points,
+                    set,
+                    bits,
+                    out_idx,
+                );
+                taken = returned;
+                if ok {
+                    *pts = taken;
+                    if base + n_att >= 7 && out_idx.len() > max_points {
+                        let len = out_idx.len();
+                        if max_points == 1 {
+                            out_idx.truncate(1);
+                            return;
+                        }
+                        let step = ((len - 1) as f64) / ((max_points - 1) as f64);
+                        for i in 0..(max_points - 1) {
+                            let src = ((i as f64) * step) as usize;
+                            out_idx[i] = out_idx[src];
+                        }
+                        out_idx[max_points - 1] = out_idx[len - 1];
+                        out_idx.truncate(max_points);
                     }
-                    let step = ((len - 1) as f64) / ((max_points - 1) as f64);
-                    for i in 0..(max_points - 1) {
-                        let src = ((i as f64) * step) as usize;
-                        out_idx[i] = out_idx[src];
-                    }
-                    out_idx[max_points - 1] = out_idx[len - 1];
-                    out_idx.truncate(max_points);
+                    return;
                 }
-                return;
+                base += n_att;
             }
+            *pts = taken;
         }
     }
     limit_indices_with_pool(pts, voxel_size, max_points, set, bits, out_idx, None);
@@ -1663,31 +1673,38 @@ impl LtCloudSceneCache {
         }
         let inv = self.inv_voxel_f32;
         self.scratch_voxels.begin_frame(pts.len());
-        for (i, &pt) in pts.iter().enumerate() {
-            let key = pack_voxel_key_f32(pt, inv);
-            if self.scratch_voxels.insert_first(key, i as u32) {
-                self.scratch_unique.push((i as u32, key));
+        const AXIS_MASK: i64 = (1i64 << 21) - 1;
+        let mut min_kx = i64::MAX;
+        let mut max_kx = i64::MIN;
+        let mut min_ky = i64::MAX;
+        let mut max_ky = i64::MIN;
+        let mut min_kz = i64::MAX;
+        let mut max_kz = i64::MIN;
+        if build_xy {
+            for (i, &pt) in pts.iter().enumerate() {
+                let kx = quantize_axis_f32(pt[0], inv);
+                let ky = quantize_axis_f32(pt[1], inv);
+                let kz = quantize_axis_f32(pt[2], inv);
+                let key = (kx << 42) | (ky << 21) | kz;
+                if self.scratch_voxels.insert_first(key, i as u32) {
+                    self.scratch_unique.push((i as u32, key));
+                    if kx < min_kx { min_kx = kx; }
+                    if kx > max_kx { max_kx = kx; }
+                    if ky < min_ky { min_ky = ky; }
+                    if ky > max_ky { max_ky = ky; }
+                    if kz < min_kz { min_kz = kz; }
+                    if kz > max_kz { max_kz = kz; }
+                }
+            }
+        } else {
+            for (i, &pt) in pts.iter().enumerate() {
+                let key = pack_voxel_key_f32(pt, inv);
+                if self.scratch_voxels.insert_first(key, i as u32) {
+                    self.scratch_unique.push((i as u32, key));
+                }
             }
         }
-        if build_xy {
-            const AXIS_MASK: i64 = (1i64 << 21) - 1;
-            let mut min_kx = i64::MAX;
-            let mut max_kx = i64::MIN;
-            let mut min_ky = i64::MAX;
-            let mut max_ky = i64::MIN;
-            let mut min_kz = i64::MAX;
-            let mut max_kz = i64::MIN;
-            for &(_, key) in &self.scratch_unique {
-                let kx = key >> 42;
-                let ky = (key >> 21) & AXIS_MASK;
-                let kz = key & AXIS_MASK;
-                if kx < min_kx { min_kx = kx; }
-                if kx > max_kx { max_kx = kx; }
-                if ky < min_ky { min_ky = ky; }
-                if ky > max_ky { max_ky = ky; }
-                if kz < min_kz { min_kz = kz; }
-                if kz > max_kz { max_kz = kz; }
-            }
+        if build_xy && !self.scratch_unique.is_empty() {
             self.frame_xy_bounds = (min_kx, max_kx, min_ky, max_ky);
             self.frame_z_bounds = (min_kz, max_kz);
             let dx = (max_kx - min_kx + 1) as u64;

@@ -660,6 +660,7 @@ pub struct CloudStreamState {
     pub scene_cache: LtCloudSceneCache,
     pub latest_map_frame: Option<Bytes>,
     pub latest_scan_frame: Option<Bytes>,
+    pub map_frame_id: String,
     pub epoch: u32,
     pub map_sequence: u32,
     pub scan_sequence: u32,
@@ -674,6 +675,7 @@ impl Default for CloudStreamState {
             scene_cache: LtCloudSceneCache::new(0.15, 120_000, 1, 4, 2000),
             latest_map_frame: None,
             latest_scan_frame: None,
+            map_frame_id: "map".to_owned(),
             epoch: 1,
             map_sequence: 0,
             scan_sequence: 0,
@@ -1298,6 +1300,65 @@ impl GatewayState {
         points: &[[f32; 3]],
         replace: bool,
     ) -> Option<Bytes> {
+        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, true)
+    }
+
+    /// Updates the cloud cache and encodes PCLD v2 only when WebSocket viewers are connected.
+    pub fn ingest_points_lazy(
+        &self,
+        stream_code: u8,
+        frame_id: &str,
+        points: &[[f32; 3]],
+        replace: bool,
+    ) -> Option<Bytes> {
+        let has_viewers = self.cloud_tx.receiver_count() > 0;
+        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, has_viewers)
+    }
+
+    /// Lazily encodes `latest_map_frame` from `scene_cache` when a WebSocket client connects
+    /// after map updates arrived with zero active viewers.
+    pub fn ensure_latest_map_frame(&self) -> Option<Bytes> {
+        let mut guard = self.cloud.lock();
+        if let Some(frame) = &guard.latest_map_frame {
+            return Some(frame.clone());
+        }
+        let encode_points = guard.scene_cache.points_slice();
+        if encode_points.is_empty() {
+            return None;
+        }
+        let fid_bytes = guard.map_frame_id.as_bytes();
+        let fid_len = fid_bytes.len().min(255);
+        let flat_xyz = encode_points.as_flattened();
+        let count = encode_points.len() as u32;
+        let stamp_s = unix_now_s();
+        let plan = plan_v2_encode(flat_xyz, count, 0.002, false, fid_len as u8, stamp_s, 1).ok()?;
+        let mut buf = vec![0u8; plan.total_len];
+        encode_v2_into(
+            &mut buf,
+            flat_xyz,
+            count,
+            None,
+            &fid_bytes[..fid_len],
+            guard.epoch,
+            guard.map_sequence,
+            stamp_s,
+            1,
+            &plan,
+        )
+        .ok()?;
+        let bytes = Bytes::from(buf);
+        guard.latest_map_frame = Some(bytes.clone());
+        Some(bytes)
+    }
+
+    fn ingest_points_pcld_v2_inner(
+        &self,
+        stream_code: u8,
+        frame_id: &str,
+        points: &[[f32; 3]],
+        replace: bool,
+        encode: bool,
+    ) -> Option<Bytes> {
         let mut guard = self.cloud.lock();
         let (encode_points, seq) = if stream_code == 1 {
             if replace {
@@ -1307,10 +1368,24 @@ impl GatewayState {
             }
             guard.map_sequence = guard.map_sequence.wrapping_add(1);
             guard.map_point_count = guard.scene_cache.point_count();
+            if guard.map_frame_id != frame_id {
+                guard.map_frame_id.clear();
+                guard.map_frame_id.push_str(frame_id);
+            }
+            if !encode {
+                guard.latest_map_frame = None;
+                guard.updated_at = Some(Instant::now());
+                return None;
+            }
             (guard.scene_cache.points_slice(), guard.map_sequence)
         } else {
             guard.scan_sequence = guard.scan_sequence.wrapping_add(1);
             guard.scan_point_count = points.len();
+            if !encode {
+                guard.latest_scan_frame = None;
+                guard.updated_at = Some(Instant::now());
+                return None;
+            }
             (points, guard.scan_sequence)
         };
         let flat_xyz = encode_points.as_flattened();

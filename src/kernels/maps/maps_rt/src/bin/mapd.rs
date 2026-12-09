@@ -23,14 +23,18 @@ use lingtu_maps_rt::activation::{
     format_activation_result_json, ActivationCoordinator, ActivationOperation, ActivationRequest,
     ActivationResult,
 };
-use lingtu_maps_rt::live_engine::{LiveEngineConfig, LiveEngineStats, LiveMapEngine};
+use lingtu_maps_rt::live_engine::{
+    LiveEngineConfig, LiveEngineStats, LiveIngestMask, LiveMapEngine,
+};
 use lingtu_maps_rt::save_coord::{
     run_commit_work_with_progress, SaveCoordinator, SaveCoordinatorConfig,
 };
 use lingtu_maps_rt::service::{dispatch_query_json_shared, MapsService};
 use lingtu_maps_rt::store::{write_text_atomic, MapStore};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
-use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrEncode};
+use lingtu_zenoh_bus::{
+    process_rss_bytes, sum_publisher_stats, BusPublisher, BusSession, CdrEncode, PublisherStats,
+};
 use serde_json::json;
 
 #[path = "lingtu_mapctl.rs"]
@@ -70,6 +74,7 @@ struct Options {
     scene_hz: f64,
     snapshot_timeout_s: u64,
     query_enabled: bool,
+    eager_layers: bool,
     engine_cfg: LiveEngineConfig,
 }
 
@@ -256,6 +261,9 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
         scene_hz: env_f64("LINGTU_MAPD_SCENE_HZ")?.filter(|&v| v > 0.0).unwrap_or(1.0),
         snapshot_timeout_s,
         query_enabled: true,
+        eager_layers: env::var("LINGTU_MAPD_EAGER_LAYERS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
         engine_cfg,
     };
 
@@ -492,6 +500,7 @@ fn write_status_snapshot(
     last_scene_gen: u64,
     write_attempts: u64,
     write_failures: u64,
+    shm: PublisherStats,
 ) {
     let publications_ready = stats.live && last_cloud_gen > 0;
     let current_generation_published = stats.live && cloud_current;
@@ -547,6 +556,12 @@ fn write_status_snapshot(
         "accumulated_cells": stats.accumulated_cells,
         "dds_write_attempts": write_attempts,
         "dds_write_failures": write_failures,
+        "rss_bytes": process_rss_bytes(),
+        "shm": {
+            "published": shm.shm_published,
+            "heap_fallback": shm.heap_fallback,
+            "alloc_failed": shm.shm_alloc_failed,
+        },
     });
     let _ = write_text_atomic(path, &format!("{payload}\n"));
 }
@@ -872,11 +887,32 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             }
         }
 
-        // 3. Ingest latest MapObservation into LiveMapEngine (decoding newest only).
+        // 3. Ingest latest MapObservation into LiveMapEngine (decoding newest only,
+        // and updating only spatial layers that have matching subscribers unless eager).
         if let Ok(Some((obs, _, drained))) = obs_sub.take_latest() {
             dds_received += drained as u64;
             dds_decoded += 1;
-            engine.ingest_observation(&obs);
+            let mask = if opts.eager_layers {
+                LiveIngestMask::ALL
+            } else {
+                let has_scene = scene_pub.has_matching_subscribers();
+                let voxel = has_scene || voxel_cloud_pub.has_matching_subscribers();
+                let occupancy = has_scene
+                    || collision_pub.has_matching_subscribers()
+                    || occupancy_pub.has_matching_subscribers()
+                    || elevation_pub.has_matching_subscribers()
+                    || esdf_pub.has_matching_subscribers();
+                let accumulated = has_scene || accum_cloud_pub.has_matching_subscribers();
+                let decode_points =
+                    voxel || occupancy || accumulated || live_cloud_pub.has_matching_subscribers();
+                LiveIngestMask {
+                    decode_points,
+                    voxel,
+                    occupancy,
+                    accumulated,
+                }
+            };
+            engine.ingest_observation_masked(&obs, mask);
         }
 
         let now = Instant::now();
@@ -1056,6 +1092,16 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 write_failures += 1;
             }
             if let Some(ref status_path) = opts.status_file {
+                let shm = sum_publisher_stats(&[
+                    live_cloud_pub.stats(),
+                    voxel_cloud_pub.stats(),
+                    collision_pub.stats(),
+                    accum_cloud_pub.stats(),
+                    occupancy_pub.stats(),
+                    elevation_pub.stats(),
+                    esdf_pub.stats(),
+                    scene_pub.stats(),
+                ]);
                 write_status_snapshot(
                     status_path,
                     true,
@@ -1073,6 +1119,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     last_scene_gen,
                     write_attempts,
                     write_failures,
+                    shm,
                 );
             }
             next_state = now + state_period;
@@ -1090,6 +1137,16 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active_identity();
+        let shm = sum_publisher_stats(&[
+            live_cloud_pub.stats(),
+            voxel_cloud_pub.stats(),
+            collision_pub.stats(),
+            accum_cloud_pub.stats(),
+            occupancy_pub.stats(),
+            elevation_pub.stats(),
+            esdf_pub.stats(),
+            scene_pub.stats(),
+        ]);
         write_status_snapshot(
             status_path,
             false,
@@ -1107,6 +1164,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             last_scene_gen,
             write_attempts,
             write_failures,
+            shm,
         );
     }
     Ok(())

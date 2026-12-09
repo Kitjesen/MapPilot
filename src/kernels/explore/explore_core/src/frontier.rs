@@ -5,7 +5,6 @@ pub const CELL_FREE: i8 = 0;
 pub const CELL_OCCUPIED: i8 = 100;
 pub const CELL_UNKNOWN: i8 = -1;
 
-const NEIGHBOR_4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const NEIGHBOR_8: [(i32, i32); 8] = [
     (-1, -1),
     (-1, 0),
@@ -149,19 +148,6 @@ pub fn cell_to_world(grid: &GridView<'_>, row: i32, col: i32) -> (f64, f64) {
 }
 
 #[inline]
-fn can_traverse(grid: &GridView<'_>, row: i32, col: i32, next_row: i32, next_col: i32) -> bool {
-    if !grid.is_free(next_row, next_col) {
-        return false;
-    }
-    let dr = next_row - row;
-    let dc = next_col - col;
-    if dr != 0 && dc != 0 {
-        return grid.is_free(row + dr, col) && grid.is_free(row, col + dc);
-    }
-    true
-}
-
-#[inline]
 pub(crate) fn mix64(mut value: u64) -> u64 {
     value ^= value >> 30;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -253,16 +239,13 @@ pub fn has_free_line_of_sight(grid: &GridView<'_>, from: LtExplorePose2D, to: Lt
 
 #[derive(Clone, Copy)]
 struct QueueEntry {
-    dist: f64,
-    row: i32,
-    col: i32,
+    dist_bits: u64,
+    pos: usize,
 }
 
 impl PartialEq for QueueEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.dist.to_bits() == other.dist.to_bits()
-            && self.row == other.row
-            && self.col == other.col
+        self.dist_bits == other.dist_bits && self.pos == other.pos
     }
 }
 
@@ -275,13 +258,14 @@ impl PartialOrd for QueueEntry {
 }
 
 impl Ord for QueueEntry {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap matching C++ std::greater<std::tuple<double, int, int>>.
+        // For finite non-negative distances and row-major `pos = row * width + col`,
+        // integer comparison matches `(dist, row, col)` min-heap ordering identically.
         other
-            .dist
-            .total_cmp(&self.dist)
-            .then_with(|| other.row.cmp(&self.row))
-            .then_with(|| other.col.cmp(&self.col))
+            .dist_bits
+            .cmp(&self.dist_bits)
+            .then_with(|| other.pos.cmp(&self.pos))
     }
 }
 
@@ -311,136 +295,216 @@ where
     }
     result.robot_cell = robot_cell;
 
-    let cell_count = grid.cells.len();
+    let w = grid.width as usize;
+    let h = grid.height as usize;
+    let cells = grid.cells;
+    let cell_count = cells.len();
     result.reachable = vec![0u8; cell_count];
     result.travel_distance_m = vec![f64::INFINITY; cell_count];
 
-    let mut queue = BinaryHeap::new();
+    let step_card = grid.resolution;
+    let step_diag = DIAGONAL_COST * grid.resolution;
+
+    let mut queue = BinaryHeap::with_capacity((cell_count / 8).clamp(64, 4096));
     let start_index = grid.index(robot_cell.row, robot_cell.col);
     result.travel_distance_m[start_index] = 0.0;
     queue.push(QueueEntry {
-        dist: 0.0,
-        row: robot_cell.row,
-        col: robot_cell.col,
+        dist_bits: 0.0f64.to_bits(),
+        pos: start_index,
     });
 
     let mut iterations: usize = 0;
     while let Some(entry) = queue.pop() {
-        let position = grid.index(entry.row, entry.col);
-        if entry.dist > result.travel_distance_m[position] + 1e-9 {
+        let position = entry.pos;
+        if result.reachable[position] != 0 {
             continue;
         }
-        if result.reachable[position] == 0 {
-            result.reachable[position] = 1;
-            result.reachable_free_cells += 1;
+        let dist = f64::from_bits(entry.dist_bits);
+        if dist > result.travel_distance_m[position] + 1e-9 {
+            continue;
         }
+        result.reachable[position] = 1;
+        result.reachable_free_cells += 1;
+
         iterations += 1;
         if (iterations & 1023) == 0 && cancel() {
             result.reason = "cancelled";
             return result;
         }
 
-        for &(dr, dc) in &NEIGHBOR_8 {
-            let next_row = entry.row + dr;
-            let next_col = entry.col + dc;
-            if !can_traverse(grid, entry.row, entry.col, next_row, next_col) {
-                continue;
-            }
-            let next_position = grid.index(next_row, next_col);
-            let step = (if dr != 0 && dc != 0 {
-                DIAGONAL_COST
-            } else {
-                1.0
-            }) * grid.resolution;
-            let next_distance = entry.dist + step;
-            if next_distance + 1e-9 < result.travel_distance_m[next_position] {
-                result.travel_distance_m[next_position] = next_distance;
+        let row = position / w;
+        let col = position - row * w;
+        let has_up = row > 0;
+        let has_dn = row + 1 < h;
+        let has_lt = col > 0;
+        let has_rt = col + 1 < w;
+
+        let up_pos = position.wrapping_sub(w);
+        let dn_pos = position + w;
+        let lt_pos = position.wrapping_sub(1);
+        let rt_pos = position + 1;
+
+        let up_free = has_up && cells[up_pos] == CELL_FREE;
+        let dn_free = has_dn && cells[dn_pos] == CELL_FREE;
+        let lt_free = has_lt && cells[lt_pos] == CELL_FREE;
+        let rt_free = has_rt && cells[rt_pos] == CELL_FREE;
+
+        let d_card = dist + step_card;
+        let d_diag = dist + step_diag;
+
+        // Expand cardinal neighbors first, then corner-cut-free diagonals reusing the
+        // 4 cardinal free flags (cuts grid reads per settled cell by >2x).
+        if up_free && d_card + 1e-9 < result.travel_distance_m[up_pos] {
+            result.travel_distance_m[up_pos] = d_card;
+            queue.push(QueueEntry {
+                dist_bits: d_card.to_bits(),
+                pos: up_pos,
+            });
+        }
+        if dn_free && d_card + 1e-9 < result.travel_distance_m[dn_pos] {
+            result.travel_distance_m[dn_pos] = d_card;
+            queue.push(QueueEntry {
+                dist_bits: d_card.to_bits(),
+                pos: dn_pos,
+            });
+        }
+        if lt_free && d_card + 1e-9 < result.travel_distance_m[lt_pos] {
+            result.travel_distance_m[lt_pos] = d_card;
+            queue.push(QueueEntry {
+                dist_bits: d_card.to_bits(),
+                pos: lt_pos,
+            });
+        }
+        if rt_free && d_card + 1e-9 < result.travel_distance_m[rt_pos] {
+            result.travel_distance_m[rt_pos] = d_card;
+            queue.push(QueueEntry {
+                dist_bits: d_card.to_bits(),
+                pos: rt_pos,
+            });
+        }
+        if up_free && lt_free {
+            let p = up_pos - 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
+                result.travel_distance_m[p] = d_diag;
                 queue.push(QueueEntry {
-                    dist: next_distance,
-                    row: next_row,
-                    col: next_col,
+                    dist_bits: d_diag.to_bits(),
+                    pos: p,
+                });
+            }
+        }
+        if up_free && rt_free {
+            let p = up_pos + 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
+                result.travel_distance_m[p] = d_diag;
+                queue.push(QueueEntry {
+                    dist_bits: d_diag.to_bits(),
+                    pos: p,
+                });
+            }
+        }
+        if dn_free && lt_free {
+            let p = dn_pos - 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
+                result.travel_distance_m[p] = d_diag;
+                queue.push(QueueEntry {
+                    dist_bits: d_diag.to_bits(),
+                    pos: p,
+                });
+            }
+        }
+        if dn_free && rt_free {
+            let p = dn_pos + 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
+                result.travel_distance_m[p] = d_diag;
+                queue.push(QueueEntry {
+                    dist_bits: d_diag.to_bits(),
+                    pos: p,
                 });
             }
         }
     }
 
     let mut frontier = vec![0u8; cell_count];
-    for row in 0..grid.height {
-        for col in 0..grid.width {
-            let position = grid.index(row, col);
+    let mut frontier_positions = Vec::new();
+    for row in 0..h {
+        let row_off = row * w;
+        let has_up = row > 0;
+        let has_dn = row + 1 < h;
+        for col in 0..w {
+            let position = row_off + col;
             if result.reachable[position] == 0 {
                 continue;
             }
-            for &(dr, dc) in &NEIGHBOR_4 {
-                let next_row = row + dr;
-                let next_col = col + dc;
-                if grid.in_bounds(next_row, next_col) && grid.at(next_row, next_col) == CELL_UNKNOWN
-                {
-                    frontier[position] = 1;
-                    result.frontier_cells += 1;
-                    if result.frontier_cells > max_frontier_cells {
-                        result.resource_limited = true;
-                        result.reason = "resource_limit_frontier_cells";
-                        return result;
-                    }
-                    break;
+            let touches_unknown = (has_up && cells[position - w] == CELL_UNKNOWN)
+                || (has_dn && cells[position + w] == CELL_UNKNOWN)
+                || (col > 0 && cells[position - 1] == CELL_UNKNOWN)
+                || (col + 1 < w && cells[position + 1] == CELL_UNKNOWN);
+            if touches_unknown {
+                frontier[position] = 1;
+                frontier_positions.push(position);
+                result.frontier_cells += 1;
+                if result.frontier_cells > max_frontier_cells {
+                    result.resource_limited = true;
+                    result.reason = "resource_limit_frontier_cells";
+                    return result;
                 }
             }
         }
     }
 
     let min_size = min_frontier_size.max(1) as usize;
-    let mut seen = vec![0u8; cell_count];
     let mut pending = VecDeque::new();
-    for row in 0..grid.height {
-        for col in 0..grid.width {
-            let start = grid.index(row, col);
-            if frontier[start] == 0 || seen[start] != 0 {
-                continue;
-            }
-            let mut cells = Vec::new();
-            seen[start] = 1;
-            pending.push_back(LtExploreCell { row, col });
-            while let Some(current) = pending.pop_front() {
-                cells.push(current);
-                iterations += 1;
-                if (iterations & 1023) == 0 && cancel() {
-                    result.reason = "cancelled";
-                    return result;
-                }
-                for &(dr, dc) in &NEIGHBOR_8 {
-                    let next_row = current.row + dr;
-                    let next_col = current.col + dc;
-                    if !grid.in_bounds(next_row, next_col) {
-                        continue;
-                    }
-                    let position = grid.index(next_row, next_col);
-                    if frontier[position] == 0 || seen[position] != 0 {
-                        continue;
-                    }
-                    seen[position] = 1;
-                    pending.push_back(LtExploreCell {
-                        row: next_row,
-                        col: next_col,
-                    });
-                }
-            }
-            if cells.len() < min_size {
-                continue;
-            }
-            if result.clusters.len() >= max_frontier_clusters {
-                result.resource_limited = true;
-                result.reason = "resource_limit_frontier_clusters";
+    for &start in &frontier_positions {
+        if frontier[start] != 1 {
+            continue;
+        }
+        let start_row = (start / w) as i32;
+        let start_col = (start - (start_row as usize) * w) as i32;
+        let mut cluster_cells = Vec::new();
+        frontier[start] = 2;
+        pending.push_back(LtExploreCell {
+            row: start_row,
+            col: start_col,
+        });
+        while let Some(current) = pending.pop_front() {
+            cluster_cells.push(current);
+            iterations += 1;
+            if (iterations & 1023) == 0 && cancel() {
+                result.reason = "cancelled";
                 return result;
             }
-            let centroid = centroid_cell(&cells);
-            let id = cluster_id(grid, centroid, cells.len());
-            result.clusters.push(FrontierCluster {
-                id,
-                centroid,
-                cells,
-            });
+            for &(dr, dc) in &NEIGHBOR_8 {
+                let next_row = current.row + dr;
+                let next_col = current.col + dc;
+                if !grid.in_bounds(next_row, next_col) {
+                    continue;
+                }
+                let position = grid.index(next_row, next_col);
+                if frontier[position] != 1 {
+                    continue;
+                }
+                frontier[position] = 2;
+                pending.push_back(LtExploreCell {
+                    row: next_row,
+                    col: next_col,
+                });
+            }
         }
+        if cluster_cells.len() < min_size {
+            continue;
+        }
+        if result.clusters.len() >= max_frontier_clusters {
+            result.resource_limited = true;
+            result.reason = "resource_limit_frontier_clusters";
+            return result;
+        }
+        let centroid = centroid_cell(&cluster_cells);
+        let id = cluster_id(grid, centroid, cluster_cells.len());
+        result.clusters.push(FrontierCluster {
+            id,
+            centroid,
+            cells: cluster_cells,
+        });
     }
 
     result.valid = true;
