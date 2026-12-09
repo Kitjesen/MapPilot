@@ -1,0 +1,51 @@
+{
+  "world": "factory_workshop@3.0.0",
+  "extends": "factory_workshop@2.0.0",
+  "zone_count": 7,
+  "prop_count": 59,
+  "solid_count": 86,
+  "bake_stats": {
+    "office_lounge": {
+      "obj_bytes": 596640,
+      "png_bytes": 3206777,
+      "lit_mean_rgb": 119.4
+    },
+    "qc_lab": {
+      "obj_bytes": 259052,
+      "png_bytes": 2949591,
+      "lit_mean_rgb": 127.4
+    },
+    "loading_dock": {
+      "obj_bytes": 388076,
+      "png_bytes": 3070555,
+      "lit_mean_rgb": 118.7
+    },
+    "electrical_room": {
+      "obj_bytes": 336730,
+      "png_bytes": 3157499,
+      "lit_mean_rgb": 117.5
+    },
+    "charging_bay": {
+      "obj_bytes": 127846,
+      "png_bytes": 2504272,
+      "lit_mean_rgb": 163.4
+    },
+    "assembly_reception": {
+      "obj_bytes": 263077,
+      "png_bytes": 2723239,
+      "lit_mean_rgb": 143.0
+    },
+    "exterior_plaza": {
+      "obj_bytes": 270546,
+      "png_bytes": 3547991,
+      "lit_mean_rgb": 118.3
+    }
+  },
+  "mujoco_compile": {
+    "ngeom": 7353,
+    "nmesh": 57,
+    "nv": 0,
+    "headless_strip_ok": true
+  },
+  "elapsed_s": 25.06
+}

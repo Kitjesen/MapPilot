@@ -10,6 +10,7 @@ Core logic sourced from nova_nav_bridge.py:
 """
 
 import math
+import os
 import tempfile
 import threading
 import time
@@ -52,6 +53,37 @@ def resolve_scene_asset_paths(scene_root: Any, scene_path: Path) -> None:
         elif asset.tag == "texture":
             directory = settings.get("texturedir", directory)
         asset.set("file", (scene_path.resolve().parent / directory / filename).resolve().as_posix())
+
+
+def _strip_visual_only_scene_assets(scene_root: Any) -> None:
+    """Drop non-colliding group-2 visual meshes/textures for headless physics-only runs."""
+    worldbody = scene_root.find("worldbody")
+    if worldbody is None:
+        return
+    for parent in worldbody.iter():
+        for child in list(parent):
+            if (
+                child.tag == "geom"
+                and child.attrib.get("group") == "2"
+                and child.attrib.get("contype") == "0"
+                and child.attrib.get("conaffinity") == "0"
+            ):
+                parent.remove(child)
+
+    used_meshes = {g.attrib["mesh"] for g in worldbody.iter("geom") if g.attrib.get("mesh")}
+    used_materials = {el.attrib["material"] for el in worldbody.iter() if el.attrib.get("material")}
+    asset = scene_root.find("asset")
+    if asset is None:
+        return
+    for el in list(asset):
+        if el.tag == "mesh" and el.attrib.get("name") not in used_meshes:
+            asset.remove(el)
+        elif el.tag == "material" and el.attrib.get("name") not in used_materials:
+            asset.remove(el)
+    used_textures = {m.attrib["texture"] for m in asset.findall("material") if m.attrib.get("texture")}
+    for tex in list(asset.findall("texture")):
+        if "file" in tex.attrib and tex.attrib.get("name") not in used_textures:
+            asset.remove(tex)
 
 
 def _freeze_scene_euler_orientations(scene_root: Any, mujoco_module: Any) -> None:
@@ -252,6 +284,8 @@ class MuJoCoEngine(SimEngine):
                     # robot root, raw Euler triples would silently inherit the
                     # robot convention and describe different geometry.
                     _freeze_scene_euler_orientations(scene_root, mujoco)
+                    if os.environ.get("LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY") == "1" and not self._camera_cfgs:
+                        _strip_visual_only_scene_assets(scene_root)
                     resolve_scene_asset_paths(scene_root, Path(xml_path))
                     scene_asset = scene_root.find("asset")
                     robot_asset = robot_root.find("asset")

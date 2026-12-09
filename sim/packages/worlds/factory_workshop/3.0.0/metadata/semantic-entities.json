@@ -1,0 +1,2041 @@
+{
+  "schema": "lingtu.sim.semantic-entities.v1",
+  "world": "factory_workshop@3.0.0",
+  "zones": [
+    {
+      "zone_id": "office_lounge",
+      "room_type": "office",
+      "floor_bounds": [
+        64.6,
+        20.3,
+        73.7,
+        33.85
+      ],
+      "doorways": [
+        {
+          "id": "office_west_portal",
+          "width_m": 2.8
+        },
+        {
+          "id": "office_north_portal",
+          "width_m": 3.0
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "qc_lab",
+      "room_type": "qc_lab",
+      "floor_bounds": [
+        74.5,
+        30.3,
+        88.65,
+        39.05
+      ],
+      "doorways": [
+        {
+          "id": "qc_north_portal",
+          "width_m": 3.2
+        },
+        {
+          "id": "qc_west_corridor",
+          "width_m": 4.5
+        },
+        {
+          "id": "qc_se_portal",
+          "width_m": 2.5
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "loading_dock",
+      "room_type": "loading_dock",
+      "floor_bounds": [
+        90.6,
+        21.0,
+        98.6,
+        39.0
+      ],
+      "doorways": [
+        {
+          "id": "east_dock_door_0",
+          "width_m": 6.0
+        },
+        {
+          "id": "dock_west_aisle",
+          "width_m": 5.8
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "electrical_room",
+      "room_type": "electrical_room",
+      "floor_bounds": [
+        31.35,
+        60.9,
+        47.65,
+        67.2
+      ],
+      "doorways": [
+        {
+          "id": "elec_south_portal",
+          "width_m": 3.2
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "charging_bay",
+      "room_type": "charging_bay",
+      "floor_bounds": [
+        50.6,
+        61.2,
+        59.4,
+        67.2
+      ],
+      "doorways": [
+        {
+          "id": "charging_open_front",
+          "width_m": 7.8
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "assembly_reception",
+      "room_type": "assembly_area",
+      "floor_bounds": [
+        31.2,
+        29.2,
+        41.8,
+        34.8
+      ],
+      "doorways": [
+        {
+          "id": "assembly_aisle",
+          "width_m": 4.0
+        }
+      ],
+      "is_exterior": false
+    },
+    {
+      "zone_id": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "floor_bounds": [
+        103.5,
+        3.5,
+        114.5,
+        10.5
+      ],
+      "doorways": [
+        {
+          "id": "gazebo_open_yard",
+          "width_m": 8.0
+        }
+      ],
+      "is_exterior": true
+    }
+  ],
+  "entities": [
+    {
+      "id": "blue_sofa",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "sofa",
+      "preset_key": "blue_sofa",
+      "bounds_lo": [
+        65.2,
+        21.95,
+        0.005
+      ],
+      "bounds_hi": [
+        67.6,
+        23.7,
+        0.86
+      ],
+      "center": [
+        66.4,
+        22.825,
+        0.432
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "blue",
+        "seating",
+        "lounge"
+      ]
+    },
+    {
+      "id": "coffee_table",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "table",
+      "preset_key": null,
+      "bounds_lo": [
+        66.15,
+        21.55,
+        0.005
+      ],
+      "bounds_hi": [
+        67.25,
+        22.25,
+        0.45
+      ],
+      "center": [
+        66.7,
+        21.9,
+        0.228
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "lounge"
+      ]
+    },
+    {
+      "id": "armchair_tan",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "chair",
+      "preset_key": null,
+      "bounds_lo": [
+        68.25,
+        22.65,
+        0.005
+      ],
+      "bounds_hi": [
+        69.15,
+        23.55,
+        0.85
+      ],
+      "center": [
+        68.7,
+        23.1,
+        0.427
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "tan",
+        "distractor",
+        "seating"
+      ]
+    },
+    {
+      "id": "wall_tv",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "television",
+      "preset_key": "wall_tv",
+      "bounds_lo": [
+        65.95,
+        20.41,
+        1.15
+      ],
+      "bounds_hi": [
+        67.55,
+        20.55,
+        2.05
+      ],
+      "center": [
+        66.75,
+        20.48,
+        1.6
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "black",
+        "screen",
+        "wall_mounted"
+      ]
+    },
+    {
+      "id": "media_credenza",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "cabinet",
+      "preset_key": null,
+      "bounds_lo": [
+        65.6,
+        20.41,
+        0.005
+      ],
+      "bounds_hi": [
+        67.9,
+        20.86,
+        0.52
+      ],
+      "center": [
+        66.75,
+        20.635,
+        0.263
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "oak",
+        "credenza"
+      ]
+    },
+    {
+      "id": "framed_poster",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "wall_art",
+      "preset_key": null,
+      "bounds_lo": [
+        68.35,
+        20.41,
+        1.25
+      ],
+      "bounds_hi": [
+        69.45,
+        20.49,
+        2.02
+      ],
+      "center": [
+        68.9,
+        20.45,
+        1.635
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "distractor",
+        "poster"
+      ]
+    },
+    {
+      "id": "office_desk_0",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "desk",
+      "preset_key": "office_desk",
+      "bounds_lo": [
+        71.4,
+        21.6,
+        0.005
+      ],
+      "bounds_hi": [
+        73.2,
+        23.8,
+        1.18
+      ],
+      "center": [
+        72.3,
+        22.7,
+        0.592
+      ],
+      "yaw_deg": 90.0,
+      "tags": [
+        "office",
+        "monitor"
+      ]
+    },
+    {
+      "id": "office_chair_0",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "chair",
+      "preset_key": null,
+      "bounds_lo": [
+        70.7,
+        22.35,
+        0.005
+      ],
+      "bounds_hi": [
+        71.32,
+        22.98,
+        1.08
+      ],
+      "center": [
+        71.01,
+        22.665,
+        0.542
+      ],
+      "yaw_deg": -90.0,
+      "tags": [
+        "office",
+        "swivel"
+      ]
+    },
+    {
+      "id": "office_desk_1",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "desk",
+      "preset_key": "office_desk",
+      "bounds_lo": [
+        71.4,
+        24.8,
+        0.005
+      ],
+      "bounds_hi": [
+        73.2,
+        27.0,
+        1.18
+      ],
+      "center": [
+        72.3,
+        25.9,
+        0.592
+      ],
+      "yaw_deg": 90.0,
+      "tags": [
+        "office",
+        "monitor"
+      ]
+    },
+    {
+      "id": "office_chair_1",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "chair",
+      "preset_key": null,
+      "bounds_lo": [
+        70.7,
+        25.55,
+        0.005
+      ],
+      "bounds_hi": [
+        71.32,
+        26.18,
+        1.08
+      ],
+      "center": [
+        71.01,
+        25.865,
+        0.542
+      ],
+      "yaw_deg": -90.0,
+      "tags": [
+        "office",
+        "swivel"
+      ]
+    },
+    {
+      "id": "pantry_counter",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "table",
+      "preset_key": null,
+      "bounds_lo": [
+        71.8,
+        29.4,
+        0.005
+      ],
+      "bounds_hi": [
+        73.3,
+        31.8,
+        1.25
+      ],
+      "center": [
+        72.55,
+        30.6,
+        0.627
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "pantry",
+        "coffee_machine",
+        "microwave"
+      ]
+    },
+    {
+      "id": "refrigerator",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "refrigerator",
+      "preset_key": "refrigerator",
+      "bounds_lo": [
+        72.0,
+        32.1,
+        0.005
+      ],
+      "bounds_hi": [
+        73.1,
+        33.05,
+        1.92
+      ],
+      "center": [
+        72.55,
+        32.575,
+        0.962
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "silver",
+        "appliance"
+      ]
+    },
+    {
+      "id": "potted_plant_office_0",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "potted plant",
+      "preset_key": "v3_potted_plant",
+      "bounds_lo": [
+        64.78,
+        28.08,
+        0.005
+      ],
+      "bounds_hi": [
+        65.42,
+        28.72,
+        1.38
+      ],
+      "center": [
+        65.1,
+        28.4,
+        0.692
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "plant"
+      ]
+    },
+    {
+      "id": "potted_plant_office_1",
+      "zone": "office_lounge",
+      "room_type": "office",
+      "category": "potted plant",
+      "preset_key": "v3_potted_plant",
+      "bounds_lo": [
+        69.48,
+        32.88,
+        0.005
+      ],
+      "bounds_hi": [
+        70.12,
+        33.52,
+        1.38
+      ],
+      "center": [
+        69.8,
+        33.2,
+        0.692
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "plant"
+      ]
+    },
+    {
+      "id": "cmm_machine",
+      "zone": "qc_lab",
+      "room_type": "qc_lab",
+      "category": "cmm machine",
+      "preset_key": "cmm_machine",
+      "bounds_lo": [
+        81.8,
+        31.8,
+        0.005
+      ],
+      "bounds_hi": [
+        85.4,
+        34.4,
+        2.35
+      ],
+      "center": [
+        83.6,
+        33.1,
+        1.177
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "metrology",
+        "granite",
+        "industrial"
+      ]
+    },
+    {
+      "id": "qc_workbench",
+      "zone": "qc_lab",
+      "room_type": "qc_lab",
+      "category": "workbench",
+      "preset_key": null,
+      "bounds_lo": [
+        75.2,
+        31.0,
+        0.005
+      ],
+      "bounds_hi": [
+        78.6,
+        32.2,
+        1.32
+      ],
+      "center": [
+        76.9,
+        31.6,
+        0.662
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "esd",
+        "oscilloscope",
+        "microscope"
+      ]
+    },
+    {
+      "id": "qc_stool",
+      "zone": "qc_lab",
+      "room_type": "qc_lab",
+      "category": "chair",
+      "preset_key": null,
+      "bounds_lo": [
+        76.6,
+        32.6,
+        0.005
+      ],
+      "bounds_hi": [
+        77.2,
+        33.2,
+        0.72
+      ],
+      "center": [
+        76.9,
+        32.9,
+        0.362
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "stool"
+      ]
+    },
+    {
+      "id": "blue_tool_cart",
+      "zone": "qc_lab",
+      "room_type": "qc_lab",
+      "category": "tool cart",
+      "preset_key": "blue_tool_cart",
+      "bounds_lo": [
+        75.2,
+        36.2,
+        0.005
+      ],
+      "bounds_hi": [
+        76.2,
+        37.1,
+        0.96
+      ],
+      "center": [
+        75.7,
+        36.65,
+        0.482
+      ],
+      "yaw_deg": 90.0,
+      "tags": [
+        "blue",
+        "distractor",
+        "cart"
+      ]
+    },
+    {
+      "id": "lab_cabinet",
+      "zone": "qc_lab",
+      "room_type": "qc_lab",
+      "category": "cabinet",
+      "preset_key": null,
+      "bounds_lo": [
+        86.8,
+        31.4,
+        0.005
+      ],
+      "bounds_hi": [
+        88.2,
+        36.0,
+        2.12
+      ],
+      "center": [
+        87.5,
+        33.7,
+        1.062
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "glass",
+        "instruments"
+      ]
+    },
+    {
+      "id": "forklift",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "forklift",
+      "preset_key": "forklift",
+      "bounds_lo": [
+        91.8,
+        22.2,
+        0.005
+      ],
+      "bounds_hi": [
+        95.0,
+        24.0,
+        2.18
+      ],
+      "center": [
+        93.4,
+        23.1,
+        1.093
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "yellow",
+        "vehicle",
+        "industrial"
+      ]
+    },
+    {
+      "id": "v3_yellow_barrel_0",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "barrel",
+      "preset_key": "v3_yellow_barrel",
+      "bounds_lo": [
+        96.55,
+        21.65,
+        0.005
+      ],
+      "bounds_hi": [
+        97.25,
+        22.35,
+        0.96
+      ],
+      "center": [
+        96.9,
+        22.0,
+        0.482
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "yellow",
+        "drum"
+      ]
+    },
+    {
+      "id": "v3_yellow_barrel_1",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "barrel",
+      "preset_key": "v3_yellow_barrel",
+      "bounds_lo": [
+        97.55,
+        21.65,
+        0.005
+      ],
+      "bounds_hi": [
+        98.25,
+        22.35,
+        0.96
+      ],
+      "center": [
+        97.9,
+        22.0,
+        0.482
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "yellow",
+        "drum"
+      ]
+    },
+    {
+      "id": "v3_blue_barrel_0",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "barrel",
+      "preset_key": null,
+      "bounds_lo": [
+        96.55,
+        22.75,
+        0.005
+      ],
+      "bounds_hi": [
+        97.25,
+        23.45,
+        0.96
+      ],
+      "center": [
+        96.9,
+        23.1,
+        0.482
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "blue",
+        "drum"
+      ]
+    },
+    {
+      "id": "pallet_crates_0",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "pallet",
+      "preset_key": null,
+      "bounds_lo": [
+        91.2,
+        36.8,
+        0.005
+      ],
+      "bounds_hi": [
+        94.2,
+        38.6,
+        1.38
+      ],
+      "center": [
+        92.7,
+        37.7,
+        0.692
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "cardboard",
+        "cargo"
+      ]
+    },
+    {
+      "id": "pallet_crates_1",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "pallet",
+      "preset_key": null,
+      "bounds_lo": [
+        95.4,
+        25.6,
+        0.005
+      ],
+      "bounds_hi": [
+        98.0,
+        28.0,
+        1.38
+      ],
+      "center": [
+        96.7,
+        26.8,
+        0.692
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "cardboard",
+        "cargo"
+      ]
+    },
+    {
+      "id": "pallet_jack",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "tool",
+      "preset_key": null,
+      "bounds_lo": [
+        91.2,
+        34.0,
+        0.005
+      ],
+      "bounds_hi": [
+        92.8,
+        34.8,
+        1.18
+      ],
+      "center": [
+        92.0,
+        34.4,
+        0.592
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "handling"
+      ]
+    },
+    {
+      "id": "fire_extinguisher_dock",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "fire extinguisher",
+      "preset_key": "fire_extinguisher",
+      "bounds_lo": [
+        97.8,
+        28.35,
+        0.005
+      ],
+      "bounds_hi": [
+        98.4,
+        28.95,
+        1.15
+      ],
+      "center": [
+        98.1,
+        28.65,
+        0.577
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "red",
+        "safety"
+      ]
+    },
+    {
+      "id": "orange_cargo_crate",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "crate",
+      "preset_key": null,
+      "bounds_lo": [
+        106.0,
+        24.0,
+        0.02
+      ],
+      "bounds_hi": [
+        108.4,
+        26.2,
+        1.45
+      ],
+      "center": [
+        107.2,
+        25.1,
+        0.735
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "exterior",
+        "distractor"
+      ]
+    },
+    {
+      "id": "exterior_pallet_stack",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "pallet",
+      "preset_key": null,
+      "bounds_lo": [
+        109.5,
+        24.0,
+        0.02
+      ],
+      "bounds_hi": [
+        112.0,
+        26.0,
+        1.35
+      ],
+      "center": [
+        110.75,
+        25.0,
+        0.685
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "exterior"
+      ]
+    },
+    {
+      "id": "blue_dumpster",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "shipping container",
+      "preset_key": null,
+      "bounds_lo": [
+        112.6,
+        24.0,
+        0.02
+      ],
+      "bounds_hi": [
+        114.9,
+        26.5,
+        1.48
+      ],
+      "center": [
+        113.75,
+        25.25,
+        0.75
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "blue",
+        "exterior",
+        "skip"
+      ]
+    },
+    {
+      "id": "safety_cone_dock_0",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "traffic cone",
+      "preset_key": null,
+      "bounds_lo": [
+        104.25,
+        28.75,
+        0.02
+      ],
+      "bounds_hi": [
+        104.75,
+        29.25,
+        0.72
+      ],
+      "center": [
+        104.5,
+        29.0,
+        0.37
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "safety"
+      ]
+    },
+    {
+      "id": "safety_cone_dock_1",
+      "zone": "loading_dock",
+      "room_type": "loading_dock",
+      "category": "traffic cone",
+      "preset_key": null,
+      "bounds_lo": [
+        104.25,
+        36.65,
+        0.02
+      ],
+      "bounds_hi": [
+        104.75,
+        37.15,
+        0.72
+      ],
+      "center": [
+        104.5,
+        36.9,
+        0.37
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "safety"
+      ]
+    },
+    {
+      "id": "server_rack_bank",
+      "zone": "electrical_room",
+      "room_type": "electrical_room",
+      "category": "server rack",
+      "preset_key": "server_rack",
+      "bounds_lo": [
+        32.0,
+        65.5,
+        0.005
+      ],
+      "bounds_hi": [
+        35.8,
+        66.75,
+        2.18
+      ],
+      "center": [
+        33.9,
+        66.125,
+        1.093
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "black",
+        "server",
+        "led",
+        "distractor"
+      ]
+    },
+    {
+      "id": "electrical_cabinet_bank",
+      "zone": "electrical_room",
+      "room_type": "electrical_room",
+      "category": "electrical cabinet",
+      "preset_key": "electrical_cabinet",
+      "bounds_lo": [
+        42.2,
+        65.5,
+        0.005
+      ],
+      "bounds_hi": [
+        46.7,
+        66.75,
+        2.12
+      ],
+      "center": [
+        44.45,
+        66.125,
+        1.062
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "gray",
+        "switchgear",
+        "hazard"
+      ]
+    },
+    {
+      "id": "control_console",
+      "zone": "electrical_room",
+      "room_type": "electrical_room",
+      "category": "desk",
+      "preset_key": null,
+      "bounds_lo": [
+        32.1,
+        61.9,
+        0.005
+      ],
+      "bounds_hi": [
+        34.9,
+        63.0,
+        1.32
+      ],
+      "center": [
+        33.5,
+        62.45,
+        0.662
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "console",
+        "monitors"
+      ]
+    },
+    {
+      "id": "control_chair",
+      "zone": "electrical_room",
+      "room_type": "electrical_room",
+      "category": "chair",
+      "preset_key": null,
+      "bounds_lo": [
+        33.15,
+        63.15,
+        0.005
+      ],
+      "bounds_hi": [
+        33.85,
+        63.85,
+        1.08
+      ],
+      "center": [
+        33.5,
+        63.5,
+        0.542
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "office",
+        "swivel"
+      ]
+    },
+    {
+      "id": "fire_extinguisher_elec",
+      "zone": "electrical_room",
+      "room_type": "electrical_room",
+      "category": "fire extinguisher",
+      "preset_key": "fire_extinguisher",
+      "bounds_lo": [
+        41.1,
+        61.35,
+        0.005
+      ],
+      "bounds_hi": [
+        41.66,
+        61.91,
+        1.08
+      ],
+      "center": [
+        41.38,
+        61.63,
+        0.542
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "red",
+        "safety"
+      ]
+    },
+    {
+      "id": "charging_station_0",
+      "zone": "charging_bay",
+      "room_type": "charging_bay",
+      "category": "charging station",
+      "preset_key": "charging_station",
+      "bounds_lo": [
+        52.0,
+        65.5,
+        0.005
+      ],
+      "bounds_hi": [
+        53.2,
+        66.7,
+        1.72
+      ],
+      "center": [
+        52.6,
+        66.1,
+        0.862
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "white",
+        "teal",
+        "charger"
+      ]
+    },
+    {
+      "id": "charging_station_1",
+      "zone": "charging_bay",
+      "room_type": "charging_bay",
+      "category": "charging station",
+      "preset_key": "charging_station",
+      "bounds_lo": [
+        54.4,
+        65.5,
+        0.005
+      ],
+      "bounds_hi": [
+        55.6,
+        66.7,
+        1.72
+      ],
+      "center": [
+        55.0,
+        66.1,
+        0.862
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "white",
+        "teal",
+        "charger"
+      ]
+    },
+    {
+      "id": "green_safety_cabinet",
+      "zone": "charging_bay",
+      "room_type": "charging_bay",
+      "category": "cabinet",
+      "preset_key": null,
+      "bounds_lo": [
+        57.3,
+        65.55,
+        0.005
+      ],
+      "bounds_hi": [
+        58.9,
+        66.65,
+        1.98
+      ],
+      "center": [
+        58.1,
+        66.1,
+        0.992
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "safety",
+        "distractor"
+      ]
+    },
+    {
+      "id": "diagnostic_cart",
+      "zone": "charging_bay",
+      "room_type": "charging_bay",
+      "category": "tool cart",
+      "preset_key": null,
+      "bounds_lo": [
+        51.6,
+        62.2,
+        0.005
+      ],
+      "bounds_hi": [
+        52.6,
+        63.0,
+        1.02
+      ],
+      "center": [
+        52.1,
+        62.6,
+        0.512
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "yellow",
+        "gray",
+        "cart"
+      ]
+    },
+    {
+      "id": "conveyor_belt",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "conveyor belt",
+      "preset_key": "conveyor_belt",
+      "bounds_lo": [
+        32.2,
+        31.2,
+        0.005
+      ],
+      "bounds_hi": [
+        39.4,
+        32.3,
+        0.98
+      ],
+      "center": [
+        35.8,
+        31.75,
+        0.492
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "blue",
+        "tote",
+        "automation"
+      ]
+    },
+    {
+      "id": "robot_arm_pedestal",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "industrial machine",
+      "preset_key": null,
+      "bounds_lo": [
+        35.2,
+        33.0,
+        0.005
+      ],
+      "bounds_hi": [
+        36.4,
+        34.2,
+        2.05
+      ],
+      "center": [
+        35.8,
+        33.6,
+        1.027
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "robotic_arm",
+        "automation"
+      ]
+    },
+    {
+      "id": "reception_kiosk",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "desk",
+      "preset_key": null,
+      "bounds_lo": [
+        54.4,
+        21.1,
+        0.005
+      ],
+      "bounds_hi": [
+        57.0,
+        22.4,
+        2.08
+      ],
+      "center": [
+        55.7,
+        21.75,
+        1.042
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "reception",
+        "directory",
+        "screen"
+      ]
+    },
+    {
+      "id": "recycling_station",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "cabinet",
+      "preset_key": null,
+      "bounds_lo": [
+        51.4,
+        21.0,
+        0.005
+      ],
+      "bounds_hi": [
+        53.4,
+        21.8,
+        0.94
+      ],
+      "center": [
+        52.4,
+        21.4,
+        0.472
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "bins",
+        "waste"
+      ]
+    },
+    {
+      "id": "potted_plant_lobby_0",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "potted plant",
+      "preset_key": "v3_potted_plant",
+      "bounds_lo": [
+        57.18,
+        21.08,
+        0.005
+      ],
+      "bounds_hi": [
+        57.82,
+        21.72,
+        1.38
+      ],
+      "center": [
+        57.5,
+        21.4,
+        0.692
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "plant"
+      ]
+    },
+    {
+      "id": "fire_extinguisher_lobby",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "fire extinguisher",
+      "preset_key": "fire_extinguisher",
+      "bounds_lo": [
+        49.45,
+        24.75,
+        0.005
+      ],
+      "bounds_hi": [
+        50.01,
+        25.31,
+        1.08
+      ],
+      "center": [
+        49.73,
+        25.03,
+        0.542
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "red",
+        "safety"
+      ]
+    },
+    {
+      "id": "aisle_cone_0",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "traffic cone",
+      "preset_key": null,
+      "bounds_lo": [
+        42.95,
+        34.15,
+        0.005
+      ],
+      "bounds_hi": [
+        43.45,
+        34.65,
+        0.72
+      ],
+      "center": [
+        43.2,
+        34.4,
+        0.362
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "safety"
+      ]
+    },
+    {
+      "id": "aisle_cone_1",
+      "zone": "assembly_reception",
+      "room_type": "assembly_area",
+      "category": "traffic cone",
+      "preset_key": null,
+      "bounds_lo": [
+        42.95,
+        42.95,
+        0.005
+      ],
+      "bounds_hi": [
+        43.45,
+        43.45,
+        0.72
+      ],
+      "center": [
+        43.2,
+        43.2,
+        0.362
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "orange",
+        "safety"
+      ]
+    },
+    {
+      "id": "vending_machine",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "vending machine",
+      "preset_key": "vending_machine",
+      "bounds_lo": [
+        64.6,
+        18.7,
+        0.02
+      ],
+      "bounds_hi": [
+        65.8,
+        19.55,
+        2.02
+      ],
+      "center": [
+        65.2,
+        19.125,
+        1.02
+      ],
+      "yaw_deg": 180.0,
+      "tags": [
+        "red",
+        "beverage",
+        "exterior"
+      ]
+    },
+    {
+      "id": "outdoor_bench_0",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "bench",
+      "preset_key": null,
+      "bounds_lo": [
+        67.0,
+        18.8,
+        0.02
+      ],
+      "bounds_hi": [
+        69.0,
+        19.45,
+        0.85
+      ],
+      "center": [
+        68.0,
+        19.125,
+        0.435
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "seating",
+        "exterior"
+      ]
+    },
+    {
+      "id": "outdoor_bench_1",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "bench",
+      "preset_key": null,
+      "bounds_lo": [
+        53.2,
+        18.8,
+        0.02
+      ],
+      "bounds_hi": [
+        55.2,
+        19.45,
+        0.85
+      ],
+      "center": [
+        54.2,
+        19.125,
+        0.435
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "seating",
+        "exterior"
+      ]
+    },
+    {
+      "id": "campus_map_sign",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "sign",
+      "preset_key": null,
+      "bounds_lo": [
+        55.8,
+        18.85,
+        0.02
+      ],
+      "bounds_hi": [
+        57.0,
+        19.45,
+        2.15
+      ],
+      "center": [
+        56.4,
+        19.15,
+        1.085
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "map",
+        "sign",
+        "exterior"
+      ]
+    },
+    {
+      "id": "planter_box_south_0",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "potted plant",
+      "preset_key": null,
+      "bounds_lo": [
+        65.95,
+        18.75,
+        0.02
+      ],
+      "bounds_hi": [
+        66.75,
+        19.45,
+        0.95
+      ],
+      "center": [
+        66.35,
+        19.1,
+        0.485
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "plant",
+        "exterior"
+      ]
+    },
+    {
+      "id": "planter_box_south_1",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "potted plant",
+      "preset_key": null,
+      "bounds_lo": [
+        52.0,
+        18.75,
+        0.02
+      ],
+      "bounds_hi": [
+        52.8,
+        19.45,
+        0.95
+      ],
+      "center": [
+        52.4,
+        19.1,
+        0.485
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "plant",
+        "exterior"
+      ]
+    },
+    {
+      "id": "picnic_table_0",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "table",
+      "preset_key": null,
+      "bounds_lo": [
+        105.6,
+        5.8,
+        0.024
+      ],
+      "bounds_hi": [
+        107.6,
+        8.2,
+        0.82
+      ],
+      "center": [
+        106.6,
+        7.0,
+        0.422
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "gazebo",
+        "exterior"
+      ]
+    },
+    {
+      "id": "picnic_table_1",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "table",
+      "preset_key": null,
+      "bounds_lo": [
+        109.6,
+        5.8,
+        0.024
+      ],
+      "bounds_hi": [
+        111.6,
+        8.2,
+        0.82
+      ],
+      "center": [
+        110.6,
+        7.0,
+        0.422
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "wood",
+        "gazebo",
+        "exterior"
+      ]
+    },
+    {
+      "id": "outdoor_trash_bin",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "cabinet",
+      "preset_key": null,
+      "bounds_lo": [
+        104.5,
+        8.6,
+        0.024
+      ],
+      "bounds_hi": [
+        105.1,
+        9.2,
+        0.95
+      ],
+      "center": [
+        104.8,
+        8.9,
+        0.487
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "green",
+        "bin",
+        "exterior"
+      ]
+    },
+    {
+      "id": "bike_rack",
+      "zone": "exterior_plaza",
+      "room_type": "exterior_yard",
+      "category": "bike rack",
+      "preset_key": null,
+      "bounds_lo": [
+        112.4,
+        5.2,
+        0.024
+      ],
+      "bounds_hi": [
+        113.6,
+        7.6,
+        1.15
+      ],
+      "center": [
+        113.0,
+        6.4,
+        0.587
+      ],
+      "yaw_deg": 0.0,
+      "tags": [
+        "metal",
+        "bicycle",
+        "exterior"
+      ]
+    }
+  ],
+  "target_presets": {
+    "blue_sofa": [
+      {
+        "id": "blue_sofa",
+        "xy_lo": [
+          65.2,
+          21.95
+        ],
+        "xy_hi": [
+          67.6,
+          23.7
+        ]
+      }
+    ],
+    "wall_tv": [
+      {
+        "id": "wall_tv",
+        "xy_lo": [
+          65.95,
+          20.41
+        ],
+        "xy_hi": [
+          67.55,
+          20.55
+        ]
+      }
+    ],
+    "office_desk": [
+      {
+        "id": "office_desk_0",
+        "xy_lo": [
+          71.4,
+          21.6
+        ],
+        "xy_hi": [
+          73.2,
+          23.8
+        ]
+      },
+      {
+        "id": "office_desk_1",
+        "xy_lo": [
+          71.4,
+          24.8
+        ],
+        "xy_hi": [
+          73.2,
+          27.0
+        ]
+      }
+    ],
+    "refrigerator": [
+      {
+        "id": "refrigerator",
+        "xy_lo": [
+          72.0,
+          32.1
+        ],
+        "xy_hi": [
+          73.1,
+          33.05
+        ]
+      }
+    ],
+    "v3_potted_plant": [
+      {
+        "id": "potted_plant_office_0",
+        "xy_lo": [
+          64.78,
+          28.08
+        ],
+        "xy_hi": [
+          65.42,
+          28.72
+        ]
+      },
+      {
+        "id": "potted_plant_office_1",
+        "xy_lo": [
+          69.48,
+          32.88
+        ],
+        "xy_hi": [
+          70.12,
+          33.52
+        ]
+      },
+      {
+        "id": "potted_plant_lobby_0",
+        "xy_lo": [
+          57.18,
+          21.08
+        ],
+        "xy_hi": [
+          57.82,
+          21.72
+        ]
+      }
+    ],
+    "cmm_machine": [
+      {
+        "id": "cmm_machine",
+        "xy_lo": [
+          81.8,
+          31.8
+        ],
+        "xy_hi": [
+          85.4,
+          34.4
+        ]
+      }
+    ],
+    "blue_tool_cart": [
+      {
+        "id": "blue_tool_cart",
+        "xy_lo": [
+          75.2,
+          36.2
+        ],
+        "xy_hi": [
+          76.2,
+          37.1
+        ]
+      }
+    ],
+    "forklift": [
+      {
+        "id": "forklift",
+        "xy_lo": [
+          91.8,
+          22.2
+        ],
+        "xy_hi": [
+          95.0,
+          24.0
+        ]
+      }
+    ],
+    "v3_yellow_barrel": [
+      {
+        "id": "v3_yellow_barrel_0",
+        "xy_lo": [
+          96.55,
+          21.65
+        ],
+        "xy_hi": [
+          97.25,
+          22.35
+        ]
+      },
+      {
+        "id": "v3_yellow_barrel_1",
+        "xy_lo": [
+          97.55,
+          21.65
+        ],
+        "xy_hi": [
+          98.25,
+          22.35
+        ]
+      }
+    ],
+    "fire_extinguisher": [
+      {
+        "id": "fire_extinguisher_dock",
+        "xy_lo": [
+          97.8,
+          28.35
+        ],
+        "xy_hi": [
+          98.4,
+          28.95
+        ]
+      },
+      {
+        "id": "fire_extinguisher_elec",
+        "xy_lo": [
+          41.1,
+          61.35
+        ],
+        "xy_hi": [
+          41.66,
+          61.91
+        ]
+      },
+      {
+        "id": "fire_extinguisher_lobby",
+        "xy_lo": [
+          49.45,
+          24.75
+        ],
+        "xy_hi": [
+          50.01,
+          25.31
+        ]
+      }
+    ],
+    "server_rack": [
+      {
+        "id": "server_rack_bank",
+        "xy_lo": [
+          32.0,
+          65.5
+        ],
+        "xy_hi": [
+          35.8,
+          66.75
+        ]
+      }
+    ],
+    "electrical_cabinet": [
+      {
+        "id": "electrical_cabinet_bank",
+        "xy_lo": [
+          42.2,
+          65.5
+        ],
+        "xy_hi": [
+          46.7,
+          66.75
+        ]
+      }
+    ],
+    "charging_station": [
+      {
+        "id": "charging_station_0",
+        "xy_lo": [
+          52.0,
+          65.5
+        ],
+        "xy_hi": [
+          53.2,
+          66.7
+        ]
+      },
+      {
+        "id": "charging_station_1",
+        "xy_lo": [
+          54.4,
+          65.5
+        ],
+        "xy_hi": [
+          55.6,
+          66.7
+        ]
+      }
+    ],
+    "conveyor_belt": [
+      {
+        "id": "conveyor_belt",
+        "xy_lo": [
+          32.2,
+          31.2
+        ],
+        "xy_hi": [
+          39.4,
+          32.3
+        ]
+      }
+    ],
+    "vending_machine": [
+      {
+        "id": "vending_machine",
+        "xy_lo": [
+          64.6,
+          18.7
+        ],
+        "xy_hi": [
+          65.8,
+          19.55
+        ]
+      }
+    ]
+  }
+}

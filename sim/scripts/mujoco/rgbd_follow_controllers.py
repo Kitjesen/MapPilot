@@ -340,6 +340,8 @@ class TrilockFollowController:
         auto_switch_mode=False,
         continue_motion=True,
         lost_search_enabled=True,
+        dino_encoder=None,
+        dino_refresh_interval_s=0.5,
     ):
         vc = load_vision_core()
         if vc is None:
@@ -372,6 +374,18 @@ class TrilockFollowController:
         self.mode_switch_latency_s = None
         self._cmd_thread = None
         self._cmd_done = None
+        self._dino_thread = None
+        self._dino_done = None
+        self._sim_clock = None
+        self.dino_encoder = dino_encoder
+        self.dino_refresh_interval_s = max(0.0, float(dino_refresh_interval_s))
+        self.dino_features_extracted = 0
+        self._dino_track_cache = {}
+        self._last_standoff_state = None
+        self._max_breadcrumb_len = 0
+        self._last_identity_zone = None
+        self._standoff_states_seen = []
+        self._identity_zones_seen = []
 
         self.tracker = vc.OcSortByteTracker(10, 0.45, 0.10, 0.50, 300, 0.80, 0.50)
         self.engine = vc.TriLockFollowEngine(
@@ -381,17 +395,15 @@ class TrilockFollowController:
             lost_timeout_s=5.0,
             lost_search_enabled=self.lost_search_enabled,
         )
-        self.engine.set_capabilities(True, False, False, False)
-        now_wall, now_mono = time.time(), time.monotonic()
-        self._last_source_ts = now_wall
+        self.engine.set_capabilities(True, False, self.dino_encoder is not None, False)
         rcpt_s, acts_s = self.engine.start_follow(
             "person",
             "",
             "",
             "mujoco_rgbd",
             self.auto_switch_mode,
-            now_wall,
-            now_mono,
+            0.0,
+            0.0,
         )
         receipt = json.loads(rcpt_s)
         self.follow_task_id = str(receipt.get("follow_task_id") or "")
@@ -401,8 +413,31 @@ class TrilockFollowController:
     def command(self, arguments):
         return run_nav_command(self.binary, self.domain_id, arguments, self.log)
 
+    def _advance_clock(self, row):
+        raw_sim = row.get("sim_time_s")
+        raw_t = row.get("t")
+        if raw_sim is not None and raw_t is not None:
+            sim_mono = float(raw_sim)
+            sim_wall = float(raw_t)
+            if math.isfinite(sim_mono) and math.isfinite(sim_wall):
+                if self._sim_clock is not None:
+                    prev_wall, prev_mono = self._sim_clock
+                    sim_wall = max(sim_wall, prev_wall + 1e-4)
+                    sim_mono = max(sim_mono, prev_mono + 1e-4)
+                else:
+                    sim_wall = max(sim_wall, self._last_source_ts + 1e-4)
+                    sim_mono = max(sim_mono, 1e-4)
+                self._sim_clock = (sim_wall, sim_mono)
+                return sim_wall, sim_mono
+        return max(time.time(), self._last_source_ts + 1e-4), time.monotonic()
+
+    def _current_clock(self):
+        if self._sim_clock is not None:
+            return self._sim_clock
+        return time.time(), time.monotonic()
+
     def _reject_undispatched_goal(self, goal, reason):
-        now_wall, now_mono = time.time(), time.monotonic()
+        now_wall, now_mono = self._current_clock()
         self.engine.on_goal_admission(
             "visual_servo",
             str(goal["task_id"]),
@@ -441,10 +476,31 @@ class TrilockFollowController:
 
     def _apply_command_result(self, payload):
         kind = payload["kind"]
+        now_wall, now_mono = self._current_clock()
+        if kind == "autonomy_switch":
+            mode_res = payload["mode_res"]
+            resume_res = payload["resume_res"]
+            for res in (mode_res, resume_res):
+                if res is not None:
+                    self.log.write(json.dumps({"event": "command", **res}) + "\n")
+            self.log.flush()
+            if mode_res["ok"]:
+                self.auto_switched = True
+            if not (mode_res["ok"] and resume_res is not None and resume_res["ok"]):
+                return
+            self.mode_switch_latency_s = payload["elapsed_s"]
+            if (
+                payload.get("confirm_inline", False)
+                and self.mode_switch_latency_s < 1.0
+                and self.awaiting_confirm
+                and self.follow_task_id
+            ):
+                self._finish_confirm_target(payload["target_id"], payload["obs_seq"])
+            return
+
         result = payload["result"]
         self.log.write(json.dumps({"event": "command", **result}) + "\n")
         self.log.flush()
-        now_wall, now_mono = time.time(), time.monotonic()
         if kind == "cancel":
             cancelled_task = payload["cancelled_task"]
             cancelled_req = payload["cancelled_req"]
@@ -540,9 +596,91 @@ class TrilockFollowController:
         self._cmd_thread = threading.Thread(target=_worker, daemon=True)
         self._cmd_thread.start()
 
-    def _maybe_confirm_and_switch(self, now_wall, now_mono):
+    def _finish_confirm_target(self, target_id, obs_seq):
+        now_wall, now_mono = self._current_clock()
+        conf_s, acts_s = self.engine.confirm_follow_target(
+            self.follow_task_id,
+            self.product_session_id,
+            target_id,
+            obs_seq,
+            "",
+            now_wall,
+            now_mono,
+        )
+        confirm = json.loads(conf_s)
+        self.log.write(json.dumps({"event": "follow_confirm", **confirm}) + "\n")
+        self.log.flush()
+        self._handle_actions(json.loads(acts_s))
+        if confirm.get("accepted"):
+            self.awaiting_confirm = False
+
+    def _run_autonomy_switch_cmds(self, sync):
+        t0 = time.monotonic()
+        runner = (
+            self.command
+            if sync or "command" in self.__dict__
+            else (lambda args: run_nav_command(self.binary, self.domain_id, args, None))
+        )
+        try:
+            mode_res = runner(["mode", "autonomy"])
+        except Exception as exc:  # pragma: no cover - defensive subprocess guard
+            mode_res = {
+                "command": ["mode", "autonomy"],
+                "ok": False,
+                "stdout": "",
+                "stderr": str(exc),
+                "latency_s": 0.0,
+            }
+        resume_res = None
+        if mode_res["ok"]:
+            try:
+                resume_res = runner(["resume", "follow_auto_switch"])
+            except Exception as exc:  # pragma: no cover - defensive subprocess guard
+                resume_res = {
+                    "command": ["resume", "follow_auto_switch"],
+                    "ok": False,
+                    "stdout": "",
+                    "stderr": str(exc),
+                    "latency_s": 0.0,
+                }
+        return {
+            "kind": "autonomy_switch",
+            "mode_res": mode_res,
+            "resume_res": resume_res,
+            "elapsed_s": time.monotonic() - t0,
+        }
+
+    def _launch_autonomy_switch(self, target_id, obs_seq, sync):
+        if sync:
+            payload = self._run_autonomy_switch_cmds(sync=True)
+            payload["target_id"] = target_id
+            payload["obs_seq"] = obs_seq
+            payload["confirm_inline"] = True
+            self._apply_command_result(payload)
+            return
+        self._cmd_done = None
+
+        def _worker():
+            payload = self._run_autonomy_switch_cmds(sync=False)
+            payload["target_id"] = target_id
+            payload["obs_seq"] = obs_seq
+            payload["confirm_inline"] = False
+            self._cmd_done = payload
+
+        self._cmd_thread = threading.Thread(target=_worker, daemon=True)
+        self._cmd_thread.start()
+
+    def _maybe_confirm_and_switch(self, now_wall, now_mono, sync=True):
+        self._drain_completed_command()
         if not self.awaiting_confirm or not self.follow_task_id:
             return
+        if self._cmd_thread is not None and self._cmd_thread.is_alive():
+            if not sync:
+                return
+            self._cmd_thread.join(timeout=8.0)
+            self._drain_completed_command()
+            if not self.awaiting_confirm or not self.follow_task_id:
+                return
         sel_s, _ = self.engine.get_follow_selection(
             self.follow_task_id, self.product_session_id, self.auto_switched, now_wall, now_mono
         )
@@ -551,31 +689,9 @@ class TrilockFollowController:
             return
         target_id, obs_seq = picked
         if not self.auto_switched:
-            t0 = time.monotonic()
-            mode_res = self.command(["mode", "autonomy"])
-            if mode_res["ok"]:
-                self.auto_switched = True
-            resume_res = self.command(["resume", "follow_auto_switch"]) if mode_res["ok"] else {"ok": False}
-            if not (mode_res["ok"] and resume_res["ok"]):
-                return
-            self.mode_switch_latency_s = time.monotonic() - t0
-            if self.mode_switch_latency_s >= 1.0:
-                return
-        conf_s, acts_s = self.engine.confirm_follow_target(
-            self.follow_task_id,
-            self.product_session_id,
-            target_id,
-            obs_seq,
-            "",
-            time.time(),
-            time.monotonic(),
-        )
-        confirm = json.loads(conf_s)
-        self.log.write(json.dumps({"event": "follow_confirm", **confirm}) + "\n")
-        self.log.flush()
-        self._handle_actions(json.loads(acts_s))
-        if confirm.get("accepted"):
-            self.awaiting_confirm = False
+            self._launch_autonomy_switch(target_id, obs_seq, sync)
+            return
+        self._finish_confirm_target(target_id, obs_seq)
 
     def dispatch(self, sync=False):
         self._drain_completed_command()
@@ -585,7 +701,7 @@ class TrilockFollowController:
             self._cmd_thread.join(timeout=8.0)
             self._drain_completed_command()
 
-        now_wall, now_mono = time.time(), time.monotonic()
+        now_wall, now_mono = self._current_clock()
         if self.cancel_reason is not None:
             cancelled_task = self.task
             cancelled_req = self.task_request_id or (f"req-{cancelled_task}" if cancelled_task else "")
@@ -649,13 +765,48 @@ class TrilockFollowController:
             sync,
         )
 
+    def _drain_dino_result(self):
+        done = self._dino_done
+        if done is None:
+            return
+        self._dino_done = None
+        track_str, stamp, feat = done
+        if feat is not None:
+            self.dino_features_extracted += 1
+            self._dino_track_cache[track_str] = (stamp, feat)
+
+    def _submit_async_dino(self, track_str, bgr, bbox_xyxy, stamp):
+        if self._dino_thread is not None and self._dino_thread.is_alive():
+            return
+        h, w = bgr.shape[:2]
+        x1 = max(0, min(w - 1, int(round(float(bbox_xyxy[0])))))
+        y1 = max(0, min(h - 1, int(round(float(bbox_xyxy[1])))))
+        x2 = max(x1 + 1, min(w, int(round(float(bbox_xyxy[2])))))
+        y2 = max(y1 + 1, min(h, int(round(float(bbox_xyxy[3])))))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return
+        # Copy only the tight bbox slice so background DINO never shares mutable frame memory.
+        crop_copy = np.ascontiguousarray(bgr[y1:y2, x1:x2].copy(), dtype=np.uint8)
+        rel_box = np.asarray([0.0, 0.0, float(x2 - x1), float(y2 - y1)], dtype=np.float32)
+
+        def _worker():
+            try:
+                feat = self.dino_encoder.extract(crop_copy, rel_box)
+            except Exception:
+                feat = None
+            self._dino_done = (track_str, stamp, feat)
+
+        self._dino_done = None
+        self._dino_thread = threading.Thread(target=_worker, daemon=True)
+        self._dino_thread.start()
+
     def update(self, row, color, detections, map_from_camera, bgr=None, fx=None):
         del map_from_camera
         self._drain_completed_command()
+        self._drain_dino_result()
         self.observation_sequence += 1
-        source_ts = max(time.time(), self._last_source_ts + 1e-4)
+        source_ts, now_mono = self._advance_clock(row)
         self._last_source_ts = source_ts
-        now_mono = time.monotonic()
         raw_bgr = bgr if bgr is not None else cv2.cvtColor(color.data, cv2.COLOR_RGB2BGR)
         yaw = float(row["yaw"])
         yaw_delta = None
@@ -664,10 +815,20 @@ class TrilockFollowController:
             yaw_delta = math.atan2(math.sin(dyaw), math.cos(dyaw))
         self._prev_yaw = yaw
 
-        dets_2d = [
-            {"bbox": [float(v) for v in item.bbox_2d.tolist()], "score": float(item.score), "label": "person"}
-            for item in detections
-        ]
+        pre_feats = None
+        if len(detections) > 1 and self.dino_encoder is not None:
+            pre_feats = [self.dino_encoder.extract(raw_bgr, item.bbox_2d) for item in detections]
+
+        dets_2d = []
+        for idx, item in enumerate(detections):
+            d2 = {
+                "bbox": [float(v) for v in item.bbox_2d.tolist()],
+                "score": float(item.score),
+                "label": "person",
+            }
+            if pre_feats is not None and pre_feats[idx] is not None:
+                d2["dino_feature"] = pre_feats[idx]
+            dets_2d.append(d2)
         focal_px = float(fx) if fx is not None and fx > 0.0 else float(max(250.0, raw_bgr.shape[1]))
         tracked = json.loads(
             self.tracker.update(json.dumps(dets_2d), raw_bgr, source_ts, yaw_delta, focal_px)
@@ -681,6 +842,11 @@ class TrilockFollowController:
             else:
                 fallback_by_pos[pos] = entry
 
+        if len(self._dino_track_cache) > 16:
+            self._dino_track_cache = {
+                k: v for k, v in self._dino_track_cache.items() if (now_mono - v[0]) <= 10.0
+            }
+
         dets_3d = []
         for idx, item in enumerate(detections):
             entry = by_det_idx.get(idx)
@@ -688,16 +854,40 @@ class TrilockFollowController:
                 entry = fallback_by_pos.get(idx)
             tid = entry.get("track_id") if entry is not None else None
             track_str = f"track_{tid}" if tid is not None else f"det_{idx}"
-            dets_3d.append(
-                {
-                    "id": track_str,
-                    "label": "person",
-                    "confidence": float(item.score),
-                    "bbox_2d": [float(v) for v in item.bbox_2d.tolist()],
-                    "position": [float(v) for v in item.position],
-                    "ts": source_ts,
-                }
-            )
+            feat = None
+            if pre_feats is not None:
+                feat = pre_feats[idx]
+                if feat is not None:
+                    self.dino_features_extracted += 1
+                    if track_str.startswith("track_"):
+                        self._dino_track_cache[track_str] = (now_mono, feat)
+            elif self.dino_encoder is not None:
+                stable_track = track_str.startswith("track_")
+                cached = self._dino_track_cache.get(track_str)
+                if not stable_track or cached is None or self.awaiting_confirm:
+                    feat = self.dino_encoder.extract(raw_bgr, item.bbox_2d)
+                    if feat is not None:
+                        self.dino_features_extracted += 1
+                        if stable_track:
+                            self._dino_track_cache[track_str] = (now_mono, feat)
+                else:
+                    feat = cached[1]
+                    if (
+                        self.dino_refresh_interval_s > 0.0
+                        and (now_mono - cached[0]) >= self.dino_refresh_interval_s
+                    ):
+                        self._submit_async_dino(track_str, raw_bgr, item.bbox_2d, now_mono)
+            d3 = {
+                "id": track_str,
+                "label": "person",
+                "confidence": float(item.score),
+                "bbox_2d": [float(v) for v in item.bbox_2d.tolist()],
+                "position": [float(v) for v in item.position],
+                "ts": source_ts,
+            }
+            if feat is not None:
+                d3["dino_feature"] = feat
+            dets_3d.append(d3)
         acts_s = self.engine.on_observation(
             self.observation_sequence,
             source_ts,
@@ -711,27 +901,54 @@ class TrilockFollowController:
             now_mono,
         )
         self._handle_actions(json.loads(acts_s))
-        self._maybe_confirm_and_switch(time.time(), time.monotonic())
+        self._maybe_confirm_and_switch(source_ts, now_mono, sync=False)
         self.dispatch(sync=False)
+        self._record_telemetry()
+
+    def _record_telemetry(self):
+        now_wall, now_mono = self._current_clock()
+        st = json.loads(self.engine.get_servo_status(now_wall, now_mono))
+        standoff = st.get("standoff_state")
+        if standoff is not None:
+            self._last_standoff_state = standoff
+            if standoff not in self._standoff_states_seen:
+                self._standoff_states_seen.append(standoff)
+        crumb_len = int(st.get("breadcrumb_len") or 0)
+        if crumb_len > self._max_breadcrumb_len:
+            self._max_breadcrumb_len = crumb_len
+        person = st.get("person") or {}
+        zone = person.get("identity_zone")
+        if zone is not None:
+            self._last_identity_zone = zone
+            if zone not in self._identity_zones_seen:
+                self._identity_zones_seen.append(zone)
 
     def close(self):
         self.dispatch(sync=True)
         if self.follow_task_id:
+            now_wall, now_mono = self._current_clock()
             _, acts_s = self.engine.stop_servo(
-                self.follow_task_id, self.product_session_id, time.time(), time.monotonic()
+                self.follow_task_id, self.product_session_id, now_wall, now_mono
             )
             self._handle_actions(json.loads(acts_s))
         self.dispatch(sync=True)
         if self.auto_switched:
             res = self.command(["mode", "teleop_avoid"])
             self.standby_restored = bool(res["ok"])
+        if self._dino_thread is not None and self._dino_thread.is_alive():
+            self._dino_thread.join(timeout=3.0)
+        self._drain_dino_result()
+        if self.dino_encoder is not None and hasattr(self.dino_encoder, "close"):
+            self.dino_encoder.close()
 
     def extra_report_fields(self):
-        st = json.loads(self.engine.get_servo_status(time.time(), time.monotonic()))
-        person = st.get("person") or {}
         return {
             "engine": "trilock",
-            "standoff_state": st.get("standoff_state"),
-            "breadcrumb_len": st.get("breadcrumb_len"),
-            "identity_zone": person.get("identity_zone"),
+            "standoff_state": self._last_standoff_state,
+            "standoff_states_seen": list(self._standoff_states_seen),
+            "breadcrumb_len": self._max_breadcrumb_len,
+            "identity_zone": self._last_identity_zone,
+            "identity_zones_seen": list(self._identity_zones_seen),
+            "dino_encoder": getattr(self.dino_encoder, "name", None),
+            "dino_features_extracted": self.dino_features_extracted,
         }

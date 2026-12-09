@@ -77,3 +77,14 @@ checks. This package supplies native MuJoCo assets, not a cooked Unreal level.
 Landscape texture attribution: [sources](materials/landscape/SOURCES.md).
 The promotion recipe is `sim.tools.worlds.factory_workshop.install_campus`;
 it installs a new exact-version package and does not replace an existing one.
+
+## Expanded campus (`factory_workshop@3.0.0`)
+
+`3.0.0/` extends `2.0.0/` non-destructively (sharing `2.0.0/visual/native` meshes/lightmaps via relative paths) with seven Cycles-baked semantic zones: Office & Lounge, QC Metrology Lab, Loading & Dispatch Dock, Electrical & Server Room, Charging & Service Bay, Assembly & Reception, and South Plaza + SE Break Gazebo.
+
+```powershell
+.\.venv\Scripts\python.exe -m sim.tools.worlds.factory_workshop.v3_builder.assemble_v3
+.\.venv\Scripts\python.exe sim/tools/worlds/factory_workshop/export_map.py --world-package sim/packages/worlds/factory_workshop/3.0.0/world.package.yaml --output-dir "$HOME/data/lingtu/maps/factory_workshop_v3" --spacing 0.05 --resolution 0.1
+& build/cargo-target/release/lingtu-mapctl.exe build factory_workshop_v3 --map-root "$HOME/data/lingtu/maps" --build-mode native_octomap --resolution 0.1 --support-dilation-cells 0 --free-layers-above 3 --free-dilation-cells 1 --frame map --data-source mujoco --slam-source none --mapping-source synthetic_mujoco_collision_geometry
+.\.venv\Scripts\python.exe sim/scripts/mujoco/rgbd_visual_explore_acceptance.py --world-preset factory_workshop_v3 --target-preset compound_office_lab --instruction "先去办公室找蓝色沙发，再去质检室找三坐标测量机" --agent-mode --out-dir artifacts/v3_eval
+```

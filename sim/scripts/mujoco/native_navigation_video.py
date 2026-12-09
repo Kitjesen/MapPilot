@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 from bisect import bisect_right
@@ -1291,17 +1292,26 @@ def render_native_navigation_video(
     first_frame_path = output_path.with_name(f"{output_path.stem}_first.png")
     middle_frame_path = output_path.with_name(f"{output_path.stem}_middle.png")
     last_frame_path = output_path.with_name(f"{output_path.stem}_last.png")
-    engine = build_engine(
-        world=Path(world),
-        drive_mode="policy",
-        start=[float(value) for value in rows[0].get("start_xyz") or [0.0, 0.0, 0.48]],
-        mujoco_memory="96M",
-        mid360_samples_per_frame=15000,
-        lidar_backend="mujoco_lidar",
-        mujoco_lidar_backend="cpu",
-        require_product_lidar_backend=True,
-        policy_path=Path(policy_path),
-    )
+    # Video rendering needs full visual meshes even if parent shell set headless physics-only mode.
+    prev_headless_flag = os.environ.get("LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY")
+    os.environ["LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY"] = "0"
+    try:
+        engine = build_engine(
+            world=Path(world),
+            drive_mode="policy",
+            start=[float(value) for value in rows[0].get("start_xyz") or [0.0, 0.0, 0.48]],
+            mujoco_memory="96M",
+            mid360_samples_per_frame=15000,
+            lidar_backend="mujoco_lidar",
+            mujoco_lidar_backend="cpu",
+            require_product_lidar_backend=True,
+            policy_path=Path(policy_path),
+        )
+    finally:
+        if prev_headless_flag is None:
+            os.environ.pop("LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY", None)
+        else:
+            os.environ["LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY"] = prev_headless_flag
     model = engine.model
     data = engine.data
     _make_robot_readable(mujoco, model)

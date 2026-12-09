@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from sim.scripts.mujoco import native_navigation_acceptance as native
+from sim.scripts.mujoco.rgbd_depth_noise import DEPTH_NOISE_PROFILES
 
 from lingtu.assembly.compile_plan import compile_run_plan
 
@@ -102,6 +103,7 @@ def main():
     parser.add_argument("--no-auto-switch-mode", action="store_true", help="Start directly in autonomy instead of standby teleop_avoid -> confirm -> autonomy")
     parser.add_argument("--lost-search-probe", action="store_true", help="Walk the person out of camera FOV to verify bounded in-place yaw search")
     parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy", help="Select VisualServo engine: Python legacy or Rust TriLock")
+    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none", help="Inject realistic RGB-D depth degradation (none, d435i, harsh)")
     args = parser.parse_args()
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -112,6 +114,7 @@ def main():
     manifest["rgbd_follow_auto_switch_mode"] = not args.no_auto_switch_mode
     manifest["rgbd_follow_lost_search_enabled"] = True
     manifest["rgbd_follow_engine"] = args.engine
+    manifest["rgbd_follow_depth_noise"] = args.depth_noise
     manifest["map_dir"] = str(Path.home() / "data/lingtu/maps/industrial_park_tracking")
     if args.lost_search_probe:
         # Walk rapidly left out of the front camera's FOV so VisualServo triggers in-place yaw search.

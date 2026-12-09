@@ -1,0 +1,22 @@
+schema: lingtu.sim.world-package.v1
+id: factory_workshop
+version: 3.0.0
+kind: world
+description: DOSO 120 x 90 m campus v3 extending 2.0.0 with Cycles-baked Office &
+  Lounge, QC Metrology Lab, Loading & Dispatch Dock, Electrical & Server Room, Charging
+  Bay, Assembly & Reception, and Outdoor Plaza & Gazebo.
+physics:
+  mjcf: physics/campus.xml
+  global_policy:
+    timestep_s: 0.005
+    integrator: euler
+    solver: newton
+    iterations: 100
+    gravity_mps2:
+    - 0.0
+    - 0.0
+    - -9.81
+visual:
+  binding: WorldVisual:FactoryWorkshop
+  level: /Game/RobotSim/Maps/ThunderV4_RuntimePreview
+entities: []

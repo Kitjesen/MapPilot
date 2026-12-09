@@ -1247,7 +1247,8 @@ class NativeEvidence:
         traversability = _load_json(traversability_path)
         if nav:
             self.samples += 1
-            self.last_nav = nav
+            if collect_motion_health or self.last_nav is None or bool(nav.get("has_odom")):
+                self.last_nav = nav
             self.plan_accepted = self.plan_accepted or bool((nav.get("last_plan") or {}).get("accepted"))
             self.local_path_found = self.local_path_found or bool((nav.get("last_local") or {}).get("path_found"))
             self.max_global_path_points = max(
@@ -3440,29 +3441,36 @@ def _run_phase(
     )
     traversability = None
     if require_traversability:
-        traversability_command, traversability_env = _with_saved_map_traversability_env(
-            _native_command(
-                binaries["traversability"],
-                "--domain-id",
-                str(domain_id),
-                "--publish-hz",
-                str(float(traversability_runtime_cfg.get("publish_hz") or 10.0)),
-                "--slow-hz",
-                str(float(traversability_runtime_cfg.get("slow_hz") or 5.0)),
-                "--tick-hz",
-                "20",
-                "--resolution",
-                "0.2",
-                "--radius",
-                "6",
-                "--max-points",
-                "5000",
-                *lidar_offset_args,
-                "--status-file",
-                _native_path_arg(binaries["traversability"], traversability_status),
-            ),
-            native_map_env,
+        traversability_cmd = _native_command(
+            binaries["traversability"],
+            "--domain-id",
+            str(domain_id),
+            "--publish-hz",
+            str(float(traversability_runtime_cfg.get("publish_hz") or 10.0)),
+            "--slow-hz",
+            str(float(traversability_runtime_cfg.get("slow_hz") or 5.0)),
+            "--tick-hz",
+            "20",
+            "--resolution",
+            "0.2",
+            "--radius",
+            str(float(traversability_runtime_cfg.get("radius") or 6.0)),
+            "--max-points",
+            "5000",
+            *lidar_offset_args,
+            "--status-file",
+            _native_path_arg(binaries["traversability"], traversability_status),
         )
+        if bool(manifest.get("mapless")):
+            traversability_command, traversability_env = _with_native_env(
+                traversability_cmd,
+                **{**native_map_env, "LINGTU_EXPLORE_ROUTE": "live"},
+            )
+        else:
+            traversability_command, traversability_env = _with_saved_map_traversability_env(
+                traversability_cmd,
+                native_map_env,
+            )
         traversability = ManagedProcess(
             "traversability",
             traversability_command,
@@ -3708,11 +3716,16 @@ def _run_phase(
                 str(motion_log_lidar_points),
             ]
         )
+    sensor_env = (
+        {**native_map_env, "LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY": "1"}
+        if manifest.get("rgbd_visual_explore")
+        else native_map_env
+    )
     sensor = ManagedProcess(
         "sensor",
         sensor_args,
         phase_dir / "sensor.log",
-        env=native_map_env,
+        env=sensor_env,
         affinity_mask=support_affinity_mask,
     )
     goal_trigger = phase_dir / "goal_control.trigger"
@@ -3733,6 +3746,8 @@ def _run_phase(
             affinity_mask=support_affinity_mask,
         )
         if os.name == "nt" and binaries["navigation_control"].suffix.lower() != ".exe"
+        and not manifest.get("rgbd_follow")
+        and not manifest.get("rgbd_visual_explore")
         else None
     )
     rgbd_follow = None
@@ -3754,15 +3769,68 @@ def _run_phase(
             rgbd_follow_cmd.append("--no-lost-search")
         if manifest.get("rgbd_follow_engine"):
             rgbd_follow_cmd.extend(["--engine", str(manifest["rgbd_follow_engine"])])
+        if manifest.get("rgbd_follow_depth_noise") not in (None, "", "none"):
+            rgbd_follow_cmd.extend(["--depth-noise", str(manifest["rgbd_follow_depth_noise"])])
+        rgbd_follow_env = {**native_map_env, "LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY": "0"}
         rgbd_follow = ManagedProcess(
             "rgbd_follow",
             rgbd_follow_cmd,
-            phase_dir / "rgbd_follow.log", env=native_map_env,
+            phase_dir / "rgbd_follow.log", env=rgbd_follow_env,
+            affinity_mask=support_affinity_mask,
+        )
+    rgbd_explore = None
+    if manifest.get("rgbd_visual_explore"):
+        rgbd_explore_cmd = [
+            sys.executable, "-m", "sim.scripts.mujoco.rgbd_visual_explore_worker",
+            "--world", world_arg, "--phase-dir", str(phase_dir),
+            "--control-binary", str(binaries["navigation_control"]),
+            "--domain-id", str(domain_id),
+            "--instruction", str(manifest.get("rgbd_visual_explore_instruction") or "找到橙色集装箱"),
+            "--timeout-s", str(float(phase_cfg.get("duration_s", 95)) /
+                               float(runtime_tolerances.get("sim_hardware_realtime_factor", 0.5)) + 120),
+        ]
+        if manifest.get("rgbd_visual_explore_vlm_backend"):
+            rgbd_explore_cmd.extend(["--vlm-backend", str(manifest["rgbd_visual_explore_vlm_backend"])])
+        if manifest.get("rgbd_visual_explore_vlm_model"):
+            rgbd_explore_cmd.extend(["--vlm-model", str(manifest["rgbd_visual_explore_vlm_model"])])
+        if "rgbd_visual_explore_streaming" in manifest:
+            rgbd_explore_cmd.append("--streaming" if manifest["rgbd_visual_explore_streaming"] else "--no-streaming")
+        if manifest.get("rgbd_visual_explore_fast_vision_url"):
+            rgbd_explore_cmd.extend(["--fast-vision-url", str(manifest["rgbd_visual_explore_fast_vision_url"])])
+        if manifest.get("rgbd_visual_explore_vla_policy_url"):
+            rgbd_explore_cmd.extend(["--vla-policy-url", str(manifest["rgbd_visual_explore_vla_policy_url"])])
+        if manifest.get("rgbd_visual_explore_recheck_s"):
+            rgbd_explore_cmd.extend(["--recheck-s", str(manifest["rgbd_visual_explore_recheck_s"])])
+        if manifest.get("rgbd_visual_explore_agent_mode"):
+            rgbd_explore_cmd.append("--agent-mode")
+        if manifest.get("rgbd_visual_explore_agent_max_steps"):
+            rgbd_explore_cmd.extend(["--agent-max-steps", str(int(manifest["rgbd_visual_explore_agent_max_steps"]))])
+        if manifest.get("rgbd_visual_explore_approach_distance"):
+            rgbd_explore_cmd.extend(["--approach-distance", str(float(manifest["rgbd_visual_explore_approach_distance"]))])
+        if manifest.get("rgbd_follow_depth_noise") not in (None, "", "none"):
+            rgbd_explore_cmd.extend(["--depth-noise", str(manifest["rgbd_follow_depth_noise"])])
+        rgbd_explore_env = {**native_map_env, "LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY": "0"}
+        rgbd_explore_env["LINGTU_DDS_DOMAIN_ID"] = str(domain_id)
+        if not rgbd_explore_env.get("LINGTU_NAV_CLIENT_LIB"):
+            lib_name = "lingtu_nav_client.dll" if os.name == "nt" else "liblingtu_nav_client.so"
+            for rel_dir in (
+                ("build/nav-cpp/windows-x64-nav-endpoint/Release" if os.name == "nt" else "build/nav_endpoint"),
+                "build/cargo-target/release",
+            ):
+                lib_candidate = ROOT / rel_dir / lib_name
+                if lib_candidate.is_file():
+                    rgbd_explore_env["LINGTU_NAV_CLIENT_LIB"] = str(lib_candidate.resolve())
+                    break
+        rgbd_explore = ManagedProcess(
+            "rgbd_explore",
+            rgbd_explore_cmd,
+            phase_dir / "rgbd_explore.log",
+            env=rgbd_explore_env,
             affinity_mask=support_affinity_mask,
         )
     processes = [
         process
-        for process in (slam, mapd, traversability, navigation, deferred_goal, sensor, rgbd_follow)
+        for process in (slam, mapd, traversability, navigation, deferred_goal, sensor, rgbd_follow, rgbd_explore)
         if process is not None
     ]
     evidence = NativeEvidence()
@@ -3843,6 +3911,12 @@ def _run_phase(
                     )
                     if int(resume_result.get("returncode", 1)) == 0:
                         (phase_dir / "rgbd-follow.ready").touch()
+            elif rgbd_explore is not None:
+                resume_result = _resume_when_ready(
+                    binaries["navigation_control"], domain_id, timeout_s=plan_timeout_s,
+                )
+                if int(resume_result.get("returncode", 1)) == 0:
+                    (phase_dir / "rgbd-explore.ready").touch()
             elif deferred_goal is None:
                 control_attempts: list[dict[str, Any]] = []
                 for attempt in range(1, 5):
@@ -3885,6 +3959,8 @@ def _run_phase(
         while sensor.poll() is None and time.monotonic() < deadline:
             if rgbd_follow is not None and rgbd_follow.poll() is not None:
                 raise RuntimeError("RGB-D follow worker exited before the physical run ended")
+            if rgbd_explore is not None and rgbd_explore.poll() is not None:
+                raise RuntimeError("RGB-D visual explore worker exited before the physical run ended")
             evidence.sample(
                 nav_path=nav_status,
                 slam_path=slam_status,
@@ -3912,6 +3988,13 @@ def _run_phase(
                     rgbd_follow.wait(timeout_s=10)
                 except subprocess.TimeoutExpired:
                     phase_error = phase_error or "rgbd_follow_shutdown_timeout"
+        if rgbd_explore is not None:
+            (phase_dir / "rgbd-explore.stop").touch()
+            if rgbd_explore.poll() is None:
+                try:
+                    rgbd_explore.wait(timeout_s=10)
+                except subprocess.TimeoutExpired:
+                    phase_error = phase_error or "rgbd_explore_shutdown_timeout"
         for process in reversed(processes):
             process.stop()
         process_cleanup.extend(process.cleanup for process in processes)
@@ -3945,6 +4028,11 @@ def _run_phase(
                 width=int(video_cfg.get("width") or 1920),
                 height=int(video_cfg.get("height") or 1080),
                 fps=float(video_cfg.get("fps") or 24.0),
+                camera_preset=str(
+                    video_cfg.get("camera_preset")
+                    or dict(manifest.get("video") or {}).get("camera_preset")
+                    or "overview"
+                ),
                 require_candidate_evidence=False,
             )
             video_report["requested"] = True
@@ -4005,6 +4093,13 @@ def _run_phase(
             blockers.append("rgbd_follow_goal_updates_missing")
         if follow_report.get("error"):
             blockers.append("rgbd_follow_worker_failed")
+    elif rgbd_explore:
+        explore_report = _load_json(phase_dir / "rgbd-explore-report.json")
+        goal_result = {"source": "rendered_rgbd_visual_explore", **explore_report}
+        if int(explore_report.get("accepted_goals", 0)) < 1:
+            blockers.append("rgbd_visual_explore_goals_missing")
+        if explore_report.get("error"):
+            blockers.append("rgbd_visual_explore_worker_failed")
     elif int(goal_result.get("returncode") or 0) != 0 or not goal_result:
         blockers.append("native_goal_command_failed")
     if phase_error:
@@ -4037,7 +4132,8 @@ def _run_phase(
         "python_planner_used": False,
         "python_role": (
             "sim_rgbd_visual_servo_acceptance"
-            if rgbd_follow else "sim_supervisor_acceptance_only"
+            if rgbd_follow
+            else ("sim_rgbd_visual_explore_acceptance" if rgbd_explore else "sim_supervisor_acceptance_only")
         ),
         "navigation_compute_owner": "navd",
         "navigation_state_provider": state_provider,
@@ -4315,6 +4411,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "height": int(getattr(args, "video_height", 1080) or 1080),
         "fps": float(getattr(args, "video_fps", 24.0) or 24.0),
         "lidar_points": int(getattr(args, "video_lidar_points", 640) or 640),
+        "camera_preset": str(
+            configured_video.get("camera_preset")
+            or dict(manifest.get("video") or {}).get("camera_preset")
+            or "overview"
+        ),
     }
 
 

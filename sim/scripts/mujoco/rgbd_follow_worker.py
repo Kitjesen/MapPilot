@@ -15,6 +15,11 @@ import numpy as np
 from sim.compat.engine.core.robot import RobotConfig
 from sim.compat.engine.core.sensor import CameraConfig
 from sim.compat.engine.mujoco.engine import MuJoCoEngine
+from sim.scripts.mujoco.rgbd_depth_noise import (
+    DEPTH_NOISE_PROFILES,
+    apply_depth_degradation,
+    colorize_depth_with_holes,
+)
 from sim.scripts.mujoco.rgbd_follow_controllers import (
     FollowController,
     TrilockFollowController,
@@ -22,7 +27,9 @@ from sim.scripts.mujoco.rgbd_follow_controllers import (
 )
 from sim.scripts.mujoco.rgbd_follow_detectors import (
     FixturePersonPixelDetector,
+    OnnxDinoEncoder,
     OnnxYoloPersonDetector,
+    _ort_providers,
 )
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform
 
@@ -34,6 +41,7 @@ from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat
 __all__ = [
     "FixturePersonPixelDetector",
     "FollowController",
+    "OnnxDinoEncoder",
     "OnnxYoloPersonDetector",
     "TrilockFollowController",
     "observe_frame",
@@ -79,10 +87,20 @@ def _build_observation_source() -> RgbdObservationSource:
         source.load()
         return source
     except ModuleNotFoundError as exc:
-        onnx_path = Path(
-            os.environ.get("LINGTU_YOLO_ONNX", "").strip()
-            or (Path(__file__).resolve().parents[3] / "build" / "yolov8n.onnx")
-        )
+        env_onnx = os.environ.get("LINGTU_YOLO_ONNX", "").strip()
+        build_dir = Path(__file__).resolve().parents[3] / "build"
+        if env_onnx:
+            onnx_path = Path(env_onnx)
+        else:
+            candidates = (
+                ("yoloe-11s-seg.onnx", "yolo11n-seg.onnx", "yolov8n-seg.onnx", "yolov8n.onnx")
+                if "CUDAExecutionProvider" in _ort_providers()
+                else ("yolo11n-seg.onnx", "yolov8n-seg.onnx", "yoloe-11s-seg.onnx", "yolov8n.onnx")
+            )
+            onnx_path = next(
+                (build_dir / name for name in candidates if (build_dir / name).is_file()),
+                build_dir / "yolov8n.onnx",
+            )
         if not onnx_path.is_file():
             raise RuntimeError(f"missing person detector backend ({exc}); {onnx_path} not found") from exc
         if load_vision_core() is None:
@@ -110,15 +128,27 @@ def run(args):
     )
     log = (root / "rgbd-follow.jsonl").open("w", encoding="utf-8", buffering=1)
     controller_cls = TrilockFollowController if args.engine == "trilock" else FollowController
+    controller_kwargs = {
+        "goal_deadband_m": args.goal_deadband_m,
+        "mapless": args.mapless,
+        "auto_switch_mode": args.auto_switch_mode,
+        "continue_motion": not args.no_continue_motion,
+        "lost_search_enabled": not args.no_lost_search,
+    }
+    if controller_cls is TrilockFollowController and not getattr(args, "no_dino", False):
+        env_dino = os.environ.get("LINGTU_DINO_ONNX", "").strip()
+        dino_path = (
+            Path(env_dino)
+            if env_dino
+            else Path(__file__).resolve().parents[3] / "build" / "dino_vits14.onnx"
+        )
+        if dino_path.is_file():
+            controller_kwargs["dino_encoder"] = OnnxDinoEncoder(dino_path)
     controller = controller_cls(
         args.control_binary,
         args.domain_id,
         log,
-        goal_deadband_m=args.goal_deadband_m,
-        mapless=args.mapless,
-        auto_switch_mode=args.auto_switch_mode,
-        continue_motion=not args.no_continue_motion,
-        lost_search_enabled=not args.no_lost_search,
+        **controller_kwargs,
     )
     video = cv2.VideoWriter(
         str(root / "rgbd-camera.avi"),
@@ -126,12 +156,16 @@ def run(args):
         5,
         (cam_cfg.width * 2, cam_cfg.height),
     )
-    samples = visible = 0
+    samples = visible = pointcloud_samples = 0
+    last_panel = None
     last_seen = time.monotonic()
     max_gap = 0.0
     error = ""
     reader = None
     pending = ""
+    depth_noise = getattr(args, "depth_noise", "none")
+    depth_valid_fractions = []
+    pointcloud_points_counts: list[int] = []
     detector_name = getattr(getattr(source, "_detector", None), "name", source.name)
     try:
         engine.load(args.world)
@@ -159,23 +193,52 @@ def run(args):
                 time.sleep(0.04)
                 continue
             row = json.loads(lines[-1])
+            iter_started = time.monotonic()
             gap = time.monotonic() - last_seen
             max_gap = max(max_gap, gap) if samples else max_gap
             last_seen = time.monotonic()
             restore_snapshot(engine, row)
             frame = engine.get_camera_data()
+            if depth_noise != "none":
+                degraded_depth, dstats = apply_depth_degradation(
+                    frame.depth, frame.rgb, depth_noise, seed=samples
+                )
+                depth_valid_fractions.append(dstats["valid_fraction"])
+                frame_used = SimpleNamespace(
+                    rgb=frame.rgb, depth=degraded_depth, intrinsics=frame.intrinsics
+                )
+            else:
+                depth_valid_fractions.append(float(np.mean(frame.depth > 0.0)))
+                frame_used = frame
             map_from_camera = camera_optical_transform(engine._data, camera_id)
-            color, detections = observe_frame(source, frame, map_from_camera, row["t"])
+            color, detections = observe_frame(source, frame_used, map_from_camera, row["t"])
             samples += 1
             visible += bool(detections)
-            raw_bgr = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
+            has_pc = any(len(item.points) > 0 for item in detections)
+            pointcloud_samples += int(has_pc)
+            for item in detections:
+                if len(item.points) > 0:
+                    pointcloud_points_counts.append(len(item.points))
+            raw_bgr = cv2.cvtColor(frame_used.rgb, cv2.COLOR_RGB2BGR)
             annotated = raw_bgr.copy()
+            cam_from_map = np.linalg.inv(map_from_camera) if has_pc else None
+            fx_i, fy_i, cx_i, cy_i = frame.intrinsics
+            ann_h, ann_w = annotated.shape[:2]
             for item in detections:
                 x1, y1, x2, y2 = map(int, item.bbox_2d)
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 255), 2)
-            depth = cv2.applyColorMap(
-                (np.clip(frame.depth / 8, 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_TURBO
-            )
+                has_item_pc = len(item.points) > 0
+                box_color = (0, 255, 128) if has_item_pc else (0, 255, 255)
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), box_color, 2)
+                if has_item_pc and cam_from_map is not None:
+                    pts_cam = item.points @ cam_from_map[:3, :3].T + cam_from_map[:3, 3]
+                    z_vals = pts_cam[:, 2]
+                    valid_z = z_vals > 0.1
+                    if np.any(valid_z):
+                        us = np.rint(pts_cam[valid_z, 0] * fx_i / z_vals[valid_z] + cx_i).astype(np.int32)
+                        vs = np.rint(pts_cam[valid_z, 1] * fy_i / z_vals[valid_z] + cy_i).astype(np.int32)
+                        in_bounds = (us >= 0) & (us < ann_w) & (vs >= 0) & (vs < ann_h)
+                        annotated[vs[in_bounds], us[in_bounds]] = (255, 220, 0)
+            depth = colorize_depth_with_holes(frame_used.depth, max_range=8.0)
             panel = np.hstack([annotated, depth])
             cv2.putText(
                 panel,
@@ -189,8 +252,10 @@ def run(args):
             video.write(panel)
             if samples == 1:
                 cv2.imwrite(str(root / "rgbd-first.png"), panel)
-                np.save(root / "rgbd-first-depth.npy", frame.depth)
-            cv2.imwrite(str(root / "rgbd-latest.png"), panel)
+                np.save(root / "rgbd-first-depth.npy", frame_used.depth)
+            last_panel = panel
+            if samples == 1 or samples % 5 == 0:
+                cv2.imwrite(str(root / "rgbd-latest.png"), panel)
             projected = [item.position.tolist() for item in detections]
             log.write(
                 json.dumps(
@@ -210,13 +275,16 @@ def run(args):
                 )
             else:
                 controller.update(row, color, detections, map_from_camera, raw_bgr)
-            time.sleep(0.10)
+            remaining = 0.10 - (time.monotonic() - iter_started)
+            if remaining > 0.0:
+                time.sleep(remaining)
         else:
             error = "follow_worker_timeout"
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        extra_fields = controller.extra_report_fields()
         try:
             controller.close()
         except Exception as exc:
@@ -225,6 +293,8 @@ def run(args):
         finally:
             if reader:
                 reader.close()
+            if last_panel is not None:
+                cv2.imwrite(str(root / "rgbd-latest.png"), last_panel)
             engine.close()
             source.close()
             video.release()
@@ -233,6 +303,11 @@ def run(args):
                 "samples": samples,
                 "visible_samples": visible,
                 "visible_fraction": visible / max(1, samples),
+                "pointcloud_samples": pointcloud_samples,
+                "pointcloud_fraction": pointcloud_samples / max(1, samples),
+                "pointcloud_points_mean": (
+                    float(np.mean(pointcloud_points_counts)) if pointcloud_points_counts else 0.0
+                ),
                 "goals": controller.goals,
                 "accepted_goals": controller.accepted,
                 "cancels": controller.cancels,
@@ -246,8 +321,10 @@ def run(args):
                 "max_snapshot_gap_wall_s": max_gap,
                 "error": error,
                 "detector": detector_name,
+                "depth_noise": depth_noise,
+                "depth_valid_fraction_mean": float(np.mean(depth_valid_fractions)) if depth_valid_fractions else None,
                 "goal_deadband_m": args.goal_deadband_m,
-                **controller.extra_report_fields(),
+                **extra_fields,
             }
             (root / "rgbd-follow-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
@@ -264,5 +341,7 @@ if __name__ == "__main__":
     parser.add_argument("--auto-switch-mode", action="store_true")
     parser.add_argument("--no-continue-motion", action="store_true")
     parser.add_argument("--no-lost-search", action="store_true")
+    parser.add_argument("--no-dino", action="store_true")
+    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none")
     parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy")
     run(parser.parse_args())
