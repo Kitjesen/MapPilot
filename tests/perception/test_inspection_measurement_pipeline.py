@@ -5,20 +5,18 @@ DDS request delivery and native task events are controlled boundary inputs, not
 navigation/arrival evidence. The RGB image is a test chart, not a scene render.
 """
 
+import asyncio
 from contextlib import nullcontext
 from dataclasses import asdict
-from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from sim.scripts.mujoco.formal_measurements import FormalMeasurements, planned_measurements
 from sim.scripts.mujoco.native_sensor_records import HEADER, RECORD_MEASUREMENT
 
-from gateway.routes.inspection import register_inspection_routes
-from gateway.services.inspection.inspection_task_lifecycle import InspectionTaskTimeline
+from gateway.routes.inspection import task_report
+from gateway.services.inspection_task_lifecycle import InspectionTaskTimeline
 from perception.inspection.bridge_module import InspectionEvidenceModule
 from runtime.contracts.inspection_evidence import InspectionEvidenceStore
 from runtime.endpoints.dds.measurement import measurement_from_record
@@ -181,39 +179,28 @@ def test_physical_measurements_capture_to_reloaded_public_report(tmp_path, monke
         assert samples["thermal"].metadata["frame_metadata"]["calibrated_lwir"] is False
     assert timeline.observe(native_event(2, action=action, kind=5, evidence_id="capture"))
     assert timeline.observe(native_event(3, action="", state=7, point_index=1))
-    # Reload both durable stores; HTTP cannot rely on worker-local objects.
+    # Reload both durable stores; report projection cannot rely on worker-local objects.
+    reloaded = InspectionEvidenceStore(root).get("capture")
+    assert reloaded.analysis_verdict == verdict
+    rgb_bytes = (reloaded.directory / reloaded.manifest["artifacts"]["rgb"]["path"]).read_bytes()
+    image = cv2.imdecode(np.frombuffer(rgb_bytes, np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape == (8, 8, 3)
+    for sensor_id, meta in (reloaded.manifest.get("artifacts", {}).get("measurements") or {}).items():
+        source = samples[sensor_id]
+        assert meta["product_session_id"] == "product"
+        assert meta["stamp"] == source.metadata["stamp"]
+        with np.load(reloaded.directory / meta["path"], allow_pickle=False) as arrays:
+            for name in ("valid_mask", "temperature_k" if meta["modality"] == "thermal" else "pressure_pa"):
+                np.testing.assert_array_equal(arrays[name], getattr(source, name))
+            has_voltage = meta["modality"] == "acoustic" and physical.get("calibrated", True)
+            assert ("voltage_v" in arrays.files) == has_voltage
+            if has_voltage:
+                np.testing.assert_array_equal(arrays["voltage_v"], source.voltage_v)
     gateway = SimpleNamespace(_inspection_task_timeline=InspectionTaskTimeline(journal_path=journal))
-    app = FastAPI()
-    register_inspection_routes(app, gateway)
-    with TestClient(app) as client:
-        detail = client.get("/api/v1/inspection/evidence/capture")
-        assert detail.status_code == 200
-        assert detail.json()["evidence"]["analysis"]["verdict"] == verdict
-        rgb = client.get("/api/v1/inspection/evidence/capture/artifacts/rgb")
-        assert rgb.status_code == 200
-        image = cv2.imdecode(np.frombuffer(rgb.content, np.uint8), cv2.IMREAD_COLOR)
-        assert image.shape == (8, 8, 3)
-        for record in detail.json()["evidence"]["artifacts"]:
-            if record["kind"] != "measurement":
-                continue
-            response = client.get(record["download_url"])
-            assert response.status_code == 200
-            source = samples[record["sensor_id"]]
-            assert record["metadata"]["product_session_id"] == "product"
-            assert record["metadata"]["stamp"] == source.metadata["stamp"]
-            with np.load(BytesIO(response.content), allow_pickle=False) as arrays:
-                for name in ("valid_mask", "temperature_k" if record["modality"] == "thermal" else "pressure_pa"):
-                    np.testing.assert_array_equal(arrays[name], getattr(source, name))
-                has_voltage = record["modality"] == "acoustic" and physical.get("calibrated", True)
-                assert ("voltage_v" in arrays.files) == has_voltage
-                if has_voltage:
-                    np.testing.assert_array_equal(arrays["voltage_v"], source.voltage_v)
-        response = client.get("/api/v1/inspection/tasks/task/report")
-        assert response.status_code == 200
-        report = response.json()
-        assert report["execution"]["state"] == "SUCCESS"
-        assert report["coverage"]["verified_evidence"] == 1
-        assert report["report_status"] == "COMPLETE"
-        assert report["points"][0]["evidence_id"] == "capture"
-        assert report["points"][0]["inspection_result"] == verdict.upper()
-        assert report["inspection_result"]["status"] == verdict.upper()
+    report = asyncio.run(task_report(gateway, "task"))
+    assert report["execution"]["state"] == "SUCCESS"
+    assert report["coverage"]["verified_evidence"] == 1
+    assert report["report_status"] == "COMPLETE"
+    assert report["points"][0]["evidence_id"] == "capture"
+    assert report["points"][0]["inspection_result"] == verdict.upper()
+    assert report["inspection_result"]["status"] == verdict.upper()

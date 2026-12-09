@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from lingtu.sdk import AsyncLingTuClient, CommandResult, LingTuClient
@@ -182,8 +182,20 @@ def test_binding_rejection_comes_from_gateway(monkeypatch, action, binding, reas
     monkeypatch.setattr(inspection, "ensure_inspection_task_timeline", lambda _gw: timeline)
     native = Mock()
     monkeypatch.setattr(inspection, "_run_native_task_command", native)
+    from gateway.schemas import InspectionTaskControlRequest, InspectionTaskStartRequest
+
+    gw = SimpleNamespace()
     app = FastAPI()
-    inspection.register_inspection_routes(app, SimpleNamespace())
+
+    @app.post("/api/v1/inspection/tasks")
+    async def _start(request: Request):
+        body = InspectionTaskStartRequest.model_validate(await request.json())
+        return await inspection.start_task(gw, body)
+
+    @app.post("/api/v1/inspection/tasks/{task_id}/{act}")
+    async def _ctrl(task_id: str, act: str, request: Request):
+        body = InspectionTaskControlRequest.model_validate(await request.json())
+        return await inspection.control_task(gw, task_id, body, action=act)
 
     with TestClient(app) as http:
         def transport(request, **_options):

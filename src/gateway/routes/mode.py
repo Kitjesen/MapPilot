@@ -77,9 +77,14 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
 
 
 def _stop_gateway_exploration(gw: Any, reason: str) -> None:
-    from gateway.services.exploration import stop_active_exploration
-
-    stop_active_exploration(gw, reason=reason)
+    commands = navigation_commands(gw)
+    stop_fn = getattr(commands, "stop_exploration", None) if commands is not None else None
+    if callable(stop_fn):
+        try:
+            stop_fn(reason=reason)
+        except Exception:
+            logger.debug("Exploration stop hook skipped during mode transition", exc_info=True)
+    gw._exploring = False
 
 
 def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
@@ -142,18 +147,9 @@ def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
         controller = getattr(gw, "_mode_controller", None)
         payload = _mode_payload(controller, state, gw=gw) if controller is not None else state.to_dict()
         gw.push_event({"type": "mode", "data": payload})
-        zenoh_bridge = getattr(gw, "_zenoh_bridge", None)
-        if zenoh_bridge is not None:
-            zenoh_bridge.notify_state_changed()
         if state.switching:
             return
         _clear_gateway_paths(gw)
-        voice_bridge = getattr(gw, "_voice_cue_bridge", None)
-        if voice_bridge is not None:
-            voice_bridge.notify_mode(
-                state.mode,
-                teleop_avoid=getattr(state, "teleop_avoid", None),
-            )
         from gateway.services.session_view import refresh_session_projection, session_snapshot
 
         refresh_session_projection(gw)
@@ -519,68 +515,6 @@ def execute_mode_stop(
     return 200, {"ok": True, **state.to_dict()}
 
 
-def register_mode_routes(app: FastAPI, gw: Any) -> None:
-    """Register direct /api/v1/mode routes on the persistent Gateway app."""
-
-    @app.get("/api/v1/mode", summary="Current runtime mode and capabilities")
-    async def mode_status():
-        return mode_status_payload(gw)
-
-    @app.post("/api/v1/mode/switch", summary="Switch active runtime mode online")
-    async def mode_switch(request: HttpRequest):
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
-                status_code=400,
-            )
-        if not isinstance(body, dict):
-            return JSONResponse(
-                {"ok": False, "error": "invalid_body", "message": "Expected a JSON object"},
-                status_code=400,
-            )
-
-        client_id = (
-            str(request.headers.get("X-Operator-Id") or body.get("client_id") or "unknown").strip()
-            or "unknown"
-        )
-        status_code, payload = await asyncio.to_thread(
-            execute_mode_switch,
-            gw,
-            body,
-            client_id=client_id,
-            default_reason="operator_switch",
-        )
-        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
-
-    @app.post("/api/v1/mode/stop", summary="Stop active task and return to safe teleop_avoid standby")
-    async def mode_stop(request: HttpRequest):
-        reason = "operator_stop"
-        try:
-            raw = await request.body()
-            if raw:
-                body = await request.json()
-                if isinstance(body, dict) and body.get("reason"):
-                    reason = str(body["reason"])
-        except ValueError:
-            return JSONResponse(
-                {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
-                status_code=400,
-            )
-        status_code, payload = await asyncio.to_thread(execute_mode_stop, gw, reason=reason)
-        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
-
-    @app.post("/api/v1/mode/reconcile", summary="Trigger desired-vs-observed mode reconciliation")
-    async def mode_reconcile():
-        controller = ensure_mode_controller(gw)
-        reconcile_fn = getattr(controller, "reconcile_once", None)
-        if not callable(reconcile_fn):
-            return {"ok": True, "reconcile": {"in_sync": True, "drifts": []}}
-        result = await asyncio.to_thread(reconcile_fn)
-        return {"ok": True, "reconcile": result, **controller.current_mode().to_dict()}
-
-
 __all__ = [
     "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
@@ -588,6 +522,5 @@ __all__ = [
     "execute_mode_switch",
     "follow_mode_blocker",
     "mode_status_payload",
-    "register_mode_routes",
     "restore_follow_standby_mode",
 ]

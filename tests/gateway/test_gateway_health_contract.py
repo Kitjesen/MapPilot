@@ -57,186 +57,15 @@ def test_metrics_route_returns_operator_snapshot():
         "imu_input_hz": 200.0,
         "slam_tick_hz": 50.0,
     }
-    gateway._cloud_viewer.replace_map_points(
-        np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
-    )
-
     metrics = asyncio.run(_endpoint(gateway, "/api/v1/metrics")())
 
     assert metrics["ok"] is True
     assert metrics["gateway"]["port"] == gateway._port
     assert metrics["slam"]["hz"] == 9.5
     assert metrics["slam"]["backend"] == "native_dds"
-    assert metrics["map"]["points"] == 2
+    assert metrics["map"]["points"] == 0
     assert "traffic" in metrics
     assert "commands" in metrics
-
-
-def test_service_status_marks_current_gateway_http_observed():
-    from gateway.gateway_module import GatewayModule
-
-    gateway = GatewayModule()
-    gateway.setup()
-
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/services/status")("gateway,lingtu"))
-
-    assert payload["services"] == {"gateway": "running", "lingtu": "running"}
-    assert payload["readiness"] == {
-        "ok": True,
-        "ready": True,
-        "selected": ["gateway", "lingtu"],
-        "ready_services": ["gateway", "lingtu"],
-        "not_ready_services": [],
-        "blockers": [],
-        "blocker_count": 0,
-    }
-    for name in ("gateway", "lingtu"):
-        detail = payload["service_details"][name]
-        assert detail["ready"] is True
-        assert detail["blockers"] == []
-        assert detail["observed"]["http"] == {
-            "ok": True,
-            "checked": True,
-            "enabled": True,
-            "source": "current_gateway_route",
-            "path": "/api/v1/services/status",
-            "blockers": [],
-        }
-
-
-def test_service_status_summarizes_field_readiness_blockers(monkeypatch, tmp_path):
-    from gateway.gateway_module import GatewayModule
-    from gateway.schemas import ServiceStatusResponse
-
-    evidence = tmp_path / "service_readiness.json"
-    evidence.write_text(
-        json.dumps(
-            {
-                "schema": "lingtu.thunder.service_readiness.v1",
-                "summary": {"ok": True, "blockers": [], "blocker_count": 0},
-                "systemd": {
-                    "lt-lidar.service": {"active_state": "active", "sub_state": "running"},
-                    "lt-camera.service": {"active_state": "inactive", "sub_state": "dead"},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_JSON", str(evidence))
-
-    gateway = GatewayModule()
-    gateway.setup()
-
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/services/status")("lidar,camera"))
-    model = ServiceStatusResponse.model_validate(payload)
-
-    assert model.readiness["ok"] is False
-    assert model.readiness["ready_services"] == ["lidar"]
-    assert model.readiness["not_ready_services"] == ["camera"]
-    assert model.readiness["blockers"] == ["camera:status_stopped"]
-    assert model.service_details["lidar"]["observed"]["field_readiness"]["source"] == "field_readiness"
-
-
-def test_service_status_can_require_field_readiness_evidence(monkeypatch, tmp_path):
-    from gateway.gateway_module import GatewayModule
-
-    missing = tmp_path / "missing_service_readiness.json"
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_JSON", str(missing))
-    monkeypatch.setenv("LINGTU_REQUIRE_FIELD_SERVICE_READINESS", "1")
-
-    gateway = GatewayModule()
-    gateway.setup()
-
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/services/status")("lidar"))
-
-    assert payload["field_readiness"]["required"] is True
-    assert payload["field_readiness"]["available"] is False
-    assert payload["readiness"]["ok"] is False
-    assert payload["readiness"]["blockers"] == [
-        "lidar:status_unknown",
-        f"field_readiness:field_readiness_missing:{missing}",
-    ]
-
-
-def test_service_status_includes_fresh_field_readiness_summary(monkeypatch, tmp_path):
-    from gateway.gateway_module import GatewayModule
-    from gateway.schemas import ServiceStatusResponse
-
-    evidence = tmp_path / "service_readiness.json"
-    evidence.write_text(
-        json.dumps(
-            {
-                "schema": "lingtu.thunder.service_readiness.v1",
-                "stamp_s": 123.0,
-                    "summary": {
-                    "ok": False,
-                    "blockers": [
-                        "native_binaries:native_binary_missing_or_not_executable:camera_dds:/opt/lingtu/current/bin/lingtu_camera_dds"
-                    ],
-                        "blocker_count": 1,
-                    },
-                    "systemd": {
-                        "lt-lidar.service": {
-                            "active_state": "active",
-                            "sub_state": "running",
-                        }
-                    },
-                }
-        ),
-        encoding="utf-8",
-    )
-    now = time.time()
-    os.utime(evidence, (now, now))
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_JSON", str(evidence))
-    monkeypatch.setenv("LINGTU_REQUIRE_FIELD_SERVICE_READINESS", "1")
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_MAX_AGE_S", "300")
-
-    gateway = GatewayModule()
-    gateway.setup()
-
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/services/status")("lidar"))
-    model = ServiceStatusResponse.model_validate(payload)
-
-    assert model.field_readiness["available"] is True
-    assert model.field_readiness["fresh"] is True
-    assert model.field_readiness["summary"]["blocker_count"] == 1
-    assert model.readiness["ok"] is False
-    assert model.readiness["blockers"] == [
-        "field_readiness:native_binaries:native_binary_missing_or_not_executable:camera_dds:/opt/lingtu/current/bin/lingtu_camera_dds"
-    ]
-
-
-def test_service_status_marks_stale_field_readiness_evidence(monkeypatch, tmp_path):
-    from gateway.gateway_module import GatewayModule
-
-    evidence = tmp_path / "stale_service_readiness.json"
-    evidence.write_text(
-        json.dumps(
-            {
-                "schema": "lingtu.thunder.service_readiness.v1",
-                "stamp_s": 1.0,
-                "summary": {"ok": True, "blockers": [], "blocker_count": 0},
-            }
-        ),
-        encoding="utf-8",
-    )
-    old = time.time() - 1000.0
-    os.utime(evidence, (old, old))
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_JSON", str(evidence))
-    monkeypatch.setenv("LINGTU_REQUIRE_FIELD_SERVICE_READINESS", "1")
-    monkeypatch.setenv("LINGTU_SERVICE_READINESS_MAX_AGE_S", "1")
-
-    gateway = GatewayModule()
-    gateway.setup()
-
-    payload = asyncio.run(_endpoint(gateway, "/api/v1/services/status")("lidar"))
-
-    assert payload["field_readiness"]["fresh"] is False
-    assert payload["readiness"]["ok"] is False
-    assert payload["readiness"]["blockers"] == [
-        "lidar:status_unknown",
-        f"field_readiness:field_readiness_stale:{evidence}",
-    ]
 
 
 def test_health_schema_keeps_top_level_app_contract_flexible():
@@ -287,9 +116,6 @@ def test_health_uses_live_point_count_and_module_slam_rate(monkeypatch):
     gateway = GatewayModule()
     gateway.setup()
     gateway._all_modules = {"SlamAdapterModule": _Slam()}
-    gateway._cloud_viewer.replace_map_points(
-        np.asarray([(0.0, 0.0, 0.0)] * 42, dtype=np.float32)
-    )
 
     def _fail_shell_hz():
         raise AssertionError("health should prefer module port rate")
@@ -298,7 +124,7 @@ def test_health_uses_live_point_count_and_module_slam_rate(monkeypatch):
 
     health = asyncio.run(_endpoint(gateway, "/api/v1/health")())
 
-    assert health["map_points"] == 42
+    assert health["map_points"] == 0
     assert health["slam_hz"] == 4.2
     assert health["sensors"]["slam"]["hz"] == 4.2
 
@@ -327,26 +153,13 @@ def test_health_reports_gateway_cloud_debug():
 
     gateway = GatewayModule()
     gateway.setup()
-    gateway._cloud_viewer.publish_cloud_frame(
-        b"PCLD",
-        metadata={
-            "point_count": 7,
-            "source": "slam_map_cloud",
-            "session_mode": "mapping",
-            "z_min": -6.9,
-            "z_max": -2.8,
-        },
-    )
     gateway._all_modules = {}
 
     health = asyncio.run(_endpoint(gateway, "/api/v1/health")())
     cloud = health["gateway"]["cloud"]
 
-    assert cloud["has_latest_binary_frame"] is True
-    assert cloud["latest_frame"]["point_count"] == 7
-    assert cloud["latest_frame"]["source"] == "slam_map_cloud"
-    assert cloud["latest_frame"]["z_min"] == pytest.approx(-6.9)
-    assert cloud["latest_frame"]["z_max"] == pytest.approx(-2.8)
+    assert cloud["owner"] == "rust_gateway"
+    assert cloud["cache_points"] == 0
 
 
 def test_liveness_reports_lightweight_health_summary():
@@ -354,16 +167,12 @@ def test_liveness_reports_lightweight_health_summary():
 
     gateway = GatewayModule()
     gateway.setup()
-    gateway._cloud_viewer.publish_cloud_frame(
-        b"PCLD",
-        metadata={"point_count": 5, "source": "slam_map_cloud"},
-    )
 
     health = asyncio.run(_endpoint(gateway, "/health")())
 
     assert health["status"] == "ok"
     assert health["details_url"] == "/api/v1/health?details=true"
-    assert health["gateway"]["cloud"]["latest_frame"]["point_count"] == 5
+    assert health["gateway"]["cloud"]["owner"] == "rust_gateway"
     assert "slam" in health["sensors"]
 
 

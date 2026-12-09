@@ -10,7 +10,20 @@ from fastapi.testclient import TestClient
 from gateway.gateway_module import GatewayModule
 from gateway.mcp_server import MCPServerModule
 from gateway.schemas import AgentTaskCancelRequest, InstructionRequest
-from tests.gateway.test_gateway_commands import _endpoint, _payload
+
+
+def _endpoint(gateway, path: str, method: str | None = None):
+    return next(
+        route.endpoint
+        for route in gateway._app.routes
+        if route.path == path and (method is None or method.upper() in (getattr(route, "methods", None) or ()))
+    )
+
+
+def _payload(response_or_payload):
+    if hasattr(response_or_payload, "body"):
+        return json.loads(response_or_payload.body)
+    return response_or_payload
 
 
 class Agent:

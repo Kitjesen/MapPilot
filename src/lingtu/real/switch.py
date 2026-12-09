@@ -307,11 +307,11 @@ def start_real_stack(
                             break
             except OSError:
                 pass
-    effective_gateway_impl: str | None = None
-    if raw_gateway_impl is not None:
-        effective_gateway_impl = str(raw_gateway_impl).strip().lower()
-        if effective_gateway_impl not in _GATEWAY_IMPLS:
-            raise ValueError(f"gateway_impl must be 'python' or 'rust', got {raw_gateway_impl!r}")
+    effective_gateway_impl = (
+        str(raw_gateway_impl).strip().lower() if raw_gateway_impl is not None else "rust"
+    )
+    if effective_gateway_impl not in _GATEWAY_IMPLS:
+        raise ValueError(f"gateway_impl must be 'python' or 'rust', got {raw_gateway_impl!r}")
     session_values = build_session_environment(
         run_plan_path=plan_path,
         plan=resolved_plan,

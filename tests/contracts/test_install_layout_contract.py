@@ -182,7 +182,7 @@ def test_gateway_rust_opt_in_and_release_staging_contract() -> None:
     fast_release = _read("scripts/deploy/fast_robot_release.sh")
     packager = _read("scripts/deploy/package_native_release.sh")
 
-    assert "Environment=LINGTU_GATEWAY_IMPL=python" in host_unit
+    assert "Environment=LINGTU_GATEWAY_IMPL=rust" in host_unit
     assert "Environment=LINGTU_GATEWAY_BIN=/opt/lingtu/current/bin/lingtu_gateway" in host_unit
     assert "run_gateway_rust.sh" in host_unit
     assert 'exec "$${LINGTU_PYTHON}" -m lingtu.real.host' in host_unit

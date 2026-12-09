@@ -206,12 +206,10 @@ def test_deferred_real_host_bind_failure_cleans_up_without_masking_error(tmp_pat
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         gateway = GatewayModule(host="127.0.0.1", grpc_port=occupied.getsockname()[1])
-        gateway._drift_watchdog_enabled = False
-        gateway._inspection_scheduler = SimpleNamespace(start=lambda: events.append("scheduler-start"),
-                                                       stop=lambda: events.append("scheduler-stop"))
         gateway._run_server = lambda stopped: pytest.fail("HTTP must not run after gRPC bind failure")
 
         def stop():
+            events.append("stop")
             gateway.stop()
             if cleanup_fails:
                 raise RuntimeError("cleanup failed")
@@ -220,7 +218,7 @@ def test_deferred_real_host_bind_failure_cleans_up_without_masking_error(tmp_pat
         monkeypatch.setattr(plan, "build", lambda: system)
         with pytest.raises(RuntimeError, match="bind"):
             host_process.run(threading.Event())
-    assert events == ["scheduler-start", "scheduler-stop"]
+    assert events == ["stop"]
     assert gateway._stop_event.is_set()
     assert gateway._grpc_server is None
     assert gateway._server_thread is None

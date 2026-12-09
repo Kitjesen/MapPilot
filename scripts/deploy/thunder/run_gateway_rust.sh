@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Opt-in launcher for the pure-Rust lingtu_gateway binary (LINGTU_GATEWAY_IMPL=rust).
-# Invoked by lt-host.service when operators enable the zero-Python gateway path.
+# Default launcher for the pure-Rust lingtu_gateway binary (LINGTU_GATEWAY_IMPL=rust).
+# Invoked by lt-host.service as the primary zero-Python gateway runtime.
 
 set -euo pipefail
 

@@ -33,9 +33,6 @@ layers:
       - src/diagnostics/field/gates.py
       - src/diagnostics/field/evidence.py
       - src/runtime/backend_status.py
-      - src/diagnostics/field/field_check.py
-      - src/diagnostics/field/gateway_acceptance.py
-      - src/diagnostics/field/inspection.py
       - config/robots/
 
   - id: L2_product_composition
@@ -92,7 +89,6 @@ layers:
       - src/lingtu/assembly/host/plugin_catalog.py
       - src/lingtu/control.py
       - src/lingtu/mode_controller.py
-      - src/lingtu/operator_drive.py
       - src/lingtu/product_lock.py
       - src/lingtu/real/
       - src/lingtu/switch_contracts.py
@@ -145,9 +141,7 @@ import_boundaries:
   composition_exceptions:
     - lingtu/assembly/
     - lingtu/assembly/host/native_state_bridge.py
-    - diagnostics/field/gateway_acceptance.py
     - runtime/msgs/scene.py
-    - diagnostics/field/field_check.py
     - gateway/maps/routes.py
   hardware_compat_forbidden_import_roots:
     - runtime.adapters.ros2
