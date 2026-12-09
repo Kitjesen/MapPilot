@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, iso_now_utc, json_response, parse_query_map, unix_now_s, JsonBody,
-    OptionalJsonBody,
+    error_response, is_safe_id, iso_now_utc, json_response, parse_query_map, run_blocking_result,
+    unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::mode_controller::is_safe_map_name;
 use crate::state::{GatewayState, MapActivationOp, RuntimeBackend, DEFAULT_FRESHNESS_SECS};
@@ -250,17 +250,131 @@ fn map_dir_checked(state: &GatewayState, name: &str) -> Result<PathBuf, Response
     Ok(state.config.maps_dir.join(name))
 }
 
-pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
-    if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        if let Ok(Ok(Some(reply))) = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "list_maps"}))
+fn map_dir_existing(state: &GatewayState, name: &str) -> Result<PathBuf, Response> {
+    let dir = map_dir_checked(state, name)?;
+    if !dir.is_dir() {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            format!("Map '{name}' not found"),
+        ));
+    }
+    Ok(dir)
+}
+
+fn mapd_reply_ok(reply: &Value) -> bool {
+    reply
+        .get("success")
+        .or_else(|| reply.get("ok"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn mapd_query_sync(
+    backend: &Arc<dyn RuntimeBackend>,
+    cmd: Value,
+    op_label: &str,
+) -> Result<Value, HttpErr> {
+    backend
+        .mapd_query(cmd)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mapd_unavailable",
+                format!("mapd did not respond to {op_label}"),
+            )
         })
+}
+
+async fn mapd_rpc_optional(state: &GatewayState, cmd: Value) -> Option<Value> {
+    if !state.backend.is_live_zenoh() {
+        return None;
+    }
+    let backend = Arc::clone(&state.backend);
+    tokio::task::spawn_blocking(move || backend.mapd_query(cmd))
         .await
-        {
-            if reply.get("maps").is_some() {
-                return json_response(StatusCode::OK, reply);
-            }
+        .ok()?
+        .ok()?
+}
+
+async fn mapd_rpc(state: &GatewayState, cmd: Value, op_label: &str) -> Result<Value, Response> {
+    let backend = Arc::clone(&state.backend);
+    match tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await {
+        Ok(Ok(Some(reply))) => Ok(reply),
+        Ok(Ok(None)) => Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapd_unavailable",
+            format!("mapd did not respond to {op_label}"),
+        )),
+        Ok(Err(err)) => Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapd_query_failed",
+            err,
+        )),
+        Err(err) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mapd_query_error",
+            format!("{op_label} failed: {err}"),
+        )),
+    }
+}
+
+fn encode_pcld_v2_points(
+    pts: &[[f32; 3]],
+    frame_id: &str,
+    epoch: u32,
+    seq: u32,
+    stamp_s: f64,
+    stream_kind: u8,
+) -> Vec<u8> {
+    let mut flat = Vec::with_capacity(pts.len() * 3);
+    for p in pts {
+        flat.extend_from_slice(p);
+    }
+    let fid = &frame_id.as_bytes()[..frame_id.len().min(255)];
+    let Ok(plan) = plan_v2_encode(
+        &flat,
+        pts.len() as u32,
+        0.002,
+        false,
+        fid.len() as u8,
+        stamp_s,
+        stream_kind,
+    ) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; plan.total_len];
+    if encode_v2_into(
+        &mut buf,
+        &flat,
+        pts.len() as u32,
+        None,
+        fid,
+        epoch,
+        seq,
+        stamp_s,
+        stream_kind,
+        &plan,
+    )
+    .is_ok()
+    {
+        buf
+    } else {
+        Vec::new()
+    }
+}
+
+fn set_map_identity_headers(resp: &mut Response, map_id: &str, epoch: i64, frame_id: &str) {
+    set_header_str(resp, "x-lingtu-map-id", map_id);
+    set_header_str(resp, "x-lingtu-content-epoch", &epoch.to_string());
+    set_header_str(resp, "x-lingtu-frame-id", frame_id);
+}
+
+pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
+    if let Some(reply) = mapd_rpc_optional(&state, json!({"action": "list_maps"})).await {
+        if reply.get("maps").is_some() {
+            return json_response(StatusCode::OK, reply);
         }
     }
 
@@ -277,15 +391,8 @@ pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 pub async fn get_active_map(State(state): State<Arc<GatewayState>>) -> Response {
-    if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        if let Ok(Ok(Some(reply))) = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "get_active_map"}))
-        })
-        .await
-        {
-            return json_response(StatusCode::OK, reply);
-        }
+    if let Some(reply) = mapd_rpc_optional(&state, json!({"action": "get_active_map"})).await {
+        return json_response(StatusCode::OK, reply);
     }
 
     let active = state
@@ -620,110 +727,90 @@ pub async fn post_save_map(
         .unwrap_or_else(|| make_request_id("gw-save"));
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let name_owned = name.to_owned();
-        let req_id_cmd = req_id.clone();
         let auto_process = req.auto_process.unwrap_or(true);
         let notes = req.notes.clone().unwrap_or_default();
         let mut cmd = json!({
             "action": "save_map",
-            "request_id": req_id_cmd,
-            "map_id": name_owned,
-            "name": name_owned,
+            "request_id": req_id,
+            "map_id": name,
+            "name": name,
             "auto_process": auto_process,
         });
         if !notes.is_empty() {
             cmd["notes"] = Value::String(notes);
         }
-        let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let status_val = reply.get("status");
-                let op_id = reply
-                    .get("operation_id")
-                    .or_else(|| reply.get("job_id"))
-                    .or_else(|| {
-                        status_val
-                            .and_then(|s| s.get("operation_id").or_else(|| s.get("job_id")))
-                    })
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                let job_state = status_val
-                    .and_then(|s| s.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                let accepted = reply.get("accepted").and_then(Value::as_bool).unwrap_or(false);
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
-                let op_fallback = (!op_id.is_empty()).then_some(op_id.as_str());
-                if accepted && !op_id.is_empty() && job_state != "SUCCEEDED" {
-                    let payload = normalize_mapd_operation_reply(
-                        &reply,
-                        op_fallback,
-                        Some(name),
-                        Some(&req_id),
-                        true,
-                        Value::Null,
-                        Some(true),
-                    );
-                    json_response(StatusCode::ACCEPTED, payload)
-                } else if ok {
-                    state.emit_event("maps_changed", json!({"action": "save", "name": name}));
-                    let payload = normalize_mapd_operation_reply(
-                        &reply,
-                        op_fallback,
-                        Some(name),
-                        Some(&req_id),
-                        true,
-                        Value::Bool(true),
-                        Some(true),
-                    );
-                    json_response(StatusCode::OK, payload)
-                } else {
-                    let msg_lower = reply
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let code_lower = reply
-                        .get("reason_code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let st = if msg_lower.contains("invalid") || code_lower.contains("invalid") {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::CONFLICT
-                    };
-                    let payload = normalize_mapd_operation_reply(
-                        &reply,
-                        op_fallback,
-                        Some(name),
-                        Some(&req_id),
-                        false,
-                        Value::Bool(false),
-                        Some(false),
-                    );
-                    json_response(st, payload)
-                }
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to save_map request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("save_map query failed: {err}"),
-            ),
+        let reply = match mapd_rpc(&state, cmd, "save_map request").await {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let status_val = reply.get("status");
+        let op_id = reply
+            .get("operation_id")
+            .or_else(|| reply.get("job_id"))
+            .or_else(|| status_val.and_then(|s| s.get("operation_id").or_else(|| s.get("job_id"))))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let job_state = status_val
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let accepted = reply.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+        let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
+        let op_fallback = (!op_id.is_empty()).then_some(op_id.as_str());
+        if accepted && !op_id.is_empty() && job_state != "SUCCEEDED" {
+            let payload = normalize_mapd_operation_reply(
+                &reply,
+                op_fallback,
+                Some(name),
+                Some(&req_id),
+                true,
+                Value::Null,
+                Some(true),
+            );
+            return json_response(StatusCode::ACCEPTED, payload);
+        } else if ok {
+            state.emit_event("maps_changed", json!({"action": "save", "name": name}));
+            let payload = normalize_mapd_operation_reply(
+                &reply,
+                op_fallback,
+                Some(name),
+                Some(&req_id),
+                true,
+                Value::Bool(true),
+                Some(true),
+            );
+            return json_response(StatusCode::OK, payload);
+        } else {
+            let msg_lower = reply
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let code_lower = reply
+                .get("reason_code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let st = if msg_lower.contains("invalid") || code_lower.contains("invalid") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::CONFLICT
+            };
+            let payload = normalize_mapd_operation_reply(
+                &reply,
+                op_fallback,
+                Some(name),
+                Some(&req_id),
+                false,
+                Value::Bool(false),
+                Some(false),
+            );
+            return json_response(st, payload);
+        }
     }
 
     if let Err(err) = fs::create_dir_all(&dir) {
@@ -988,7 +1075,7 @@ pub async fn post_rename_map_legacy(
 }
 
 async fn rename_map_inner(state: &Arc<GatewayState>, old_name: &str, new_name: &str) -> Response {
-    let old_dir = match map_dir_checked(state, old_name) {
+    let old_dir = match map_dir_existing(state, old_name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
@@ -996,13 +1083,6 @@ async fn rename_map_inner(state: &Arc<GatewayState>, old_name: &str, new_name: &
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !old_dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{old_name}' not found"),
-        );
-    }
     if new_dir.exists() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1012,47 +1092,21 @@ async fn rename_map_inner(state: &Arc<GatewayState>, old_name: &str, new_name: &
     }
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let old_c = old_name.to_owned();
-        let new_c = new_name.to_owned();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({
-                "action": "rename_map",
-                "map_id": old_c,
-                "new_name": new_c,
-            }))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ok {
-                    state.emit_event(
-                        "maps_changed",
-                        json!({"action": "rename", "from": old_name, "to": new_name}),
-                    );
-                    json_response(StatusCode::OK, reply)
-                } else {
-                    json_response(StatusCode::CONFLICT, reply)
-                }
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to rename_map request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("rename_map query failed: {err}"),
-            ),
+        let reply = match mapd_rpc(
+            state,
+            json!({"action": "rename_map", "map_id": old_name, "new_name": new_name}),
+            "rename_map request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        return if mapd_reply_ok(&reply) {
+            state.emit_event("maps_changed", json!({"action": "rename", "from": old_name, "to": new_name}));
+            json_response(StatusCode::OK, reply)
+        } else {
+            json_response(StatusCode::CONFLICT, reply)
         };
     }
 
@@ -1088,10 +1142,10 @@ pub async fn delete_map(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let dir = match map_dir_checked(&state, name.trim()) {
-        Ok(d) => d,
-        Err(resp) => return resp,
-    };
+    let name = name.trim();
+    if let Err(resp) = map_dir_checked(&state, name) {
+        return resp;
+    }
     if state.active_save_map_job_async().await.is_some() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1099,48 +1153,27 @@ pub async fn delete_map(
             "Cannot delete map while SaveMap is active",
         );
     }
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{}' not found", name.trim()),
-        );
-    }
+    let dir = match map_dir_existing(&state, name) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let name_c = name.trim().to_owned();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "delete_map", "map_id": name_c}))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ok {
-                    state.emit_event("maps_changed", json!({"action": "delete", "name": name}));
-                    json_response(StatusCode::OK, reply)
-                } else {
-                    json_response(StatusCode::CONFLICT, reply)
-                }
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to delete_map request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("delete_map query failed: {err}"),
-            ),
+        let reply = match mapd_rpc(
+            &state,
+            json!({"action": "delete_map", "map_id": name}),
+            "delete_map request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        return if mapd_reply_ok(&reply) {
+            state.emit_event("maps_changed", json!({"action": "delete", "name": name}));
+            json_response(StatusCode::OK, reply)
+        } else {
+            json_response(StatusCode::CONFLICT, reply)
         };
     }
 
@@ -1151,29 +1184,22 @@ pub async fn delete_map(
             format!("failed to delete map: {err}"),
         );
     }
-    if read_active_map_file(&state.config.maps_dir).as_deref() == Some(name.trim()) {
+    if read_active_map_file(&state.config.maps_dir).as_deref() == Some(name) {
         let _ = write_active_map_file(&state.config.maps_dir, None);
         state.telemetry.write().map_runtime.active_map_id = None;
     }
-    state.emit_event("maps_changed", json!({"action": "delete", "name": name.trim()}));
-    json_response(StatusCode::OK, json!({"ok": true, "deleted": name.trim()}))
+    state.emit_event("maps_changed", json!({"action": "delete", "name": name}));
+    json_response(StatusCode::OK, json!({"ok": true, "deleted": name}))
 }
 
 pub async fn get_map_pois(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let dir = match map_dir_checked(&state, name.trim()) {
+    let dir = match map_dir_existing(&state, name.trim()) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{}' not found", name.trim()),
-        );
-    }
     let pois = load_pois_for_dir(&dir);
     json_response(
         StatusCode::OK,
@@ -1190,17 +1216,10 @@ pub async fn post_map_poi(
     AxumPath(name): AxumPath<String>,
     JsonBody(req): JsonBody<CreatePoiRequest>,
 ) -> Response {
-    let dir = match map_dir_checked(&state, name.trim()) {
+    let dir = match map_dir_existing(&state, name.trim()) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{}' not found", name.trim()),
-        );
-    }
     let poi_name = req.name.trim();
     if poi_name.is_empty() || !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() || !req.yaw.is_finite() {
         return error_response(
@@ -1249,17 +1268,10 @@ pub async fn delete_map_poi_query(
     AxumPath(name): AxumPath<String>,
     req: Request,
 ) -> Response {
-    let dir = match map_dir_checked(&state, name.trim()) {
+    let dir = match map_dir_existing(&state, name.trim()) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{}' not found", name.trim()),
-        );
-    }
     let q = parse_query_map(req.uri());
     let mut target_id = q.get("id").cloned();
     let mut target_name = q.get("name").cloned();
@@ -1305,17 +1317,10 @@ pub async fn delete_map_poi_by_id(
     State(state): State<Arc<GatewayState>>,
     AxumPath((name, poi_id)): AxumPath<(String, String)>,
 ) -> Response {
-    let dir = match map_dir_checked(&state, name.trim()) {
+    let dir = match map_dir_existing(&state, name.trim()) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{}' not found", name.trim()),
-        );
-    }
     let mut pois = load_pois_for_dir(&dir);
     let before = pois.len();
     pois.retain(|p| p.id != poi_id && p.name != poi_id);
@@ -1598,55 +1603,43 @@ fn active_locations_dir(state: &GatewayState) -> PathBuf {
 
 pub async fn get_map_operations(State(state): State<Arc<GatewayState>>) -> Response {
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "list_save_map_jobs", "limit": 100}))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
-                let ops: Vec<Value> = reply
-                    .get("operations")
-                    .or_else(|| reply.get("jobs"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(sanitize_external_operation_status)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let status = if ok {
-                    StatusCode::OK
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                json_response(
-                    status,
-                    json!({
-                        "schema_version": 1,
-                        "ok": ok,
-                        "success": ok,
-                        "count": ops.len(),
-                        "operations": ops,
-                        "ts": unix_now_s(),
-                    }),
-                )
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to list_save_map_jobs request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("list_save_map_jobs failed: {err}"),
-            ),
+        let reply = match mapd_rpc(
+            &state,
+            json!({"action": "list_save_map_jobs", "limit": 100}),
+            "list_save_map_jobs",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
+        let ops: Vec<Value> = reply
+            .get("operations")
+            .or_else(|| reply.get("jobs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(sanitize_external_operation_status)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let status = if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return json_response(
+            status,
+            json!({
+                "schema_version": 1,
+                "ok": ok,
+                "success": ok,
+                "count": ops.len(),
+                "operations": ops,
+                "ts": unix_now_s(),
+            }),
+        );
     }
     let active_job = state.active_save_map_job_async().await;
     let ops: Vec<Value> = state.map_operations.read().iter().rev().cloned().collect();
@@ -1677,45 +1670,28 @@ pub async fn get_map_operation(
         );
     }
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let oid = operation_id.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({"action": "get_save_map_status", "job_id": oid}))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
-                let status = if ok {
-                    StatusCode::OK
-                } else {
-                    StatusCode::NOT_FOUND
-                };
-                let payload = normalize_mapd_operation_reply(
-                    &reply,
-                    Some(&operation_id),
-                    None,
-                    None,
-                    ok,
-                    Value::Bool(ok),
-                    None,
-                );
-                json_response(status, payload)
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to get_save_map_status request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("get_save_map_status failed: {err}"),
-            ),
+        let reply = match mapd_rpc(
+            &state,
+            json!({"action": "get_save_map_status", "job_id": operation_id}),
+            "get_save_map_status",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(true);
+        let status = if ok { StatusCode::OK } else { StatusCode::NOT_FOUND };
+        let payload = normalize_mapd_operation_reply(
+            &reply,
+            Some(&operation_id),
+            None,
+            None,
+            ok,
+            Value::Bool(ok),
+            None,
+        );
+        return json_response(status, payload);
     }
 
     if let Some(op) = state
@@ -1771,59 +1747,41 @@ pub async fn post_map_operation_action(
     };
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let oid = operation_id.clone();
         let req_id = body
             .get("request_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| make_request_id("mapop"));
-        let req_id_copy = req_id.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({
-                "action": mapd_action,
-                "job_id": oid,
-                "request_id": req_id_copy,
-            }))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let accepted = reply.get("accepted").and_then(Value::as_bool).unwrap_or(false);
-                let (status, success_val) = if accepted {
-                    if action == "cancel" {
-                        (StatusCode::OK, Value::Bool(true))
-                    } else {
-                        (StatusCode::ACCEPTED, Value::Null)
-                    }
-                } else {
-                    (StatusCode::CONFLICT, Value::Bool(false))
-                };
-                let payload = normalize_mapd_operation_reply(
-                    &reply,
-                    Some(&operation_id),
-                    None,
-                    Some(&req_id),
-                    accepted,
-                    success_val,
-                    Some(accepted),
-                );
-                json_response(status, payload)
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to map operation request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("map operation request failed: {err}"),
-            ),
+        let reply = match mapd_rpc(
+            &state,
+            json!({"action": mapd_action, "job_id": operation_id, "request_id": req_id}),
+            "map operation request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let accepted = reply.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+        let (status, success_val) = if accepted {
+            if action == "cancel" {
+                (StatusCode::OK, Value::Bool(true))
+            } else {
+                (StatusCode::ACCEPTED, Value::Null)
+            }
+        } else {
+            (StatusCode::CONFLICT, Value::Bool(false))
+        };
+        let payload = normalize_mapd_operation_reply(
+            &reply,
+            Some(&operation_id),
+            None,
+            Some(&req_id),
+            accepted,
+            success_val,
+            Some(accepted),
+        );
+        return json_response(status, payload);
     }
 
     let mut ops = state.map_operations.write();
@@ -1919,58 +1877,9 @@ pub async fn get_global_map_points(State(state): State<Arc<GatewayState>>, req: 
     });
 
     if format == "binary" {
-        let mut flat = Vec::with_capacity(pts.len() * 3);
-        for p in &pts {
-            flat.extend_from_slice(p);
-        }
-        let fid = b"map";
-        let stamp_s = unix_now_s();
-        let frame_bytes = match plan_v2_encode(
-            &flat,
-            pts.len() as u32,
-            0.002,
-            false,
-            fid.len() as u8,
-            stamp_s,
-            1,
-        ) {
-            Ok(plan) => {
-                let mut buf = vec![0u8; plan.total_len];
-                if encode_v2_into(
-                    &mut buf,
-                    &flat,
-                    pts.len() as u32,
-                    None,
-                    fid,
-                    epoch,
-                    seq,
-                    stamp_s,
-                    1,
-                    &plan,
-                )
-                .is_ok()
-                {
-                    buf
-                } else {
-                    Vec::new()
-                }
-            }
-            Err(_) => Vec::new(),
-        };
-        let mut resp = Response::new(Body::from(frame_bytes));
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if let Ok(hdr) = HeaderValue::from_str(&meta.to_string()) {
-            resp.headers_mut().insert(
-                header::HeaderName::from_static("x-lingtu-global-mapping"),
-                hdr,
-            );
-        }
+        let frame_bytes = encode_pcld_v2_points(&pts, "map", epoch, seq, unix_now_s(), 1);
+        let mut resp = binary_file_response(frame_bytes, "application/octet-stream", None);
+        set_header_str(&mut resp, "x-lingtu-global-mapping", &meta.to_string());
         return resp;
     }
 
@@ -2151,43 +2060,29 @@ pub async fn post_import_pcd(
     let name_c = name.clone();
     let bounds_json = req.bounds.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
+    let payload = match run_blocking_result("import_error", "import_pcd task", move || {
         let src_path = resolve_import_source_path(&src_raw, &maps_dir)?;
         if live_zenoh {
-            return match backend.mapd_query(json!({
-                "action": "import_pcd",
-                "map_id": name_c,
-                "source_path": src_path.to_string_lossy(),
-                "voxel_size": voxel_size,
-                "bounds": bounds_json,
-            })) {
-                Ok(Some(reply)) => {
-                    let ok = reply
-                        .get("success")
-                        .or_else(|| reply.get("ok"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if ok {
-                        Ok((reply, true))
-                    } else {
-                        let msg = reply
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("mapd rejected import_pcd")
-                            .to_owned();
-                        Err((StatusCode::CONFLICT, "import_rejected", msg))
-                    }
-                }
-                Ok(None) => Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_unavailable",
-                    "mapd did not respond to import_pcd request".to_owned(),
-                )),
-                Err(err) => Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_query_failed",
-                    err,
-                )),
+            let reply = mapd_query_sync(
+                &backend,
+                json!({
+                    "action": "import_pcd",
+                    "map_id": name_c,
+                    "source_path": src_path.to_string_lossy(),
+                    "voxel_size": voxel_size,
+                    "bounds": bounds_json,
+                }),
+                "import_pcd request",
+            )?;
+            return if mapd_reply_ok(&reply) {
+                Ok(reply)
+            } else {
+                let msg = reply
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mapd rejected import_pcd")
+                    .to_owned();
+                Err((StatusCode::CONFLICT, "import_rejected", msg))
             };
         }
         let sampled = load_pcd_sampled_file(&src_path, 0).map_err(|e| {
@@ -2237,35 +2132,25 @@ pub async fn post_import_pcd(
             serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         );
         let entry = scan_map_entry(&target_dir, &name_c, read_active_map_file(&maps_dir).as_deref());
-        Ok((
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "success": true,
-                "name": name_c,
-                "map_id": name_c,
-                "point_count": filtered.len(),
-                "message": "Map imported.",
-                "map": entry,
-                "ts": unix_now_s(),
-            }),
-            false,
-        ))
+        Ok(json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": name_c,
+            "map_id": name_c,
+            "point_count": filtered.len(),
+            "message": "Map imported.",
+            "map": entry,
+            "ts": unix_now_s(),
+        }))
     })
-    .await;
-
-    match res {
-        Ok(Ok((payload, _))) => {
-            state.emit_event("maps_changed", json!({"action": "import", "name": name}));
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "import_error",
-            format!("import_pcd task failed: {err}"),
-        ),
-    }
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    state.emit_event("maps_changed", json!({"action": "import", "name": name}));
+    json_response(StatusCode::OK, payload)
 }
 
 pub async fn post_crop_map(
@@ -2291,52 +2176,33 @@ pub async fn post_crop_map(
         .unwrap_or(0.0);
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let name_c = map_name.clone();
-        let b_clone = bounds_val.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({
+        let reply = match mapd_rpc(
+            &state,
+            json!({
                 "action": "crop_pcd",
-                "map_id": name_c,
-                "bounds": b_clone,
+                "map_id": map_name,
+                "bounds": bounds_val,
                 "invert": invert,
                 "voxel_size": voxel_size,
-            }))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ok {
-                    let _ = state.reset_cloud_cache();
-                    state.emit_event("maps_changed", json!({"action": "crop", "name": map_name}));
-                    json_response(StatusCode::OK, reply)
-                } else {
-                    json_response(StatusCode::BAD_REQUEST, reply)
-                }
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to crop_pcd request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("crop_pcd query failed: {err}"),
-            ),
+            }),
+            "crop_pcd request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        return if mapd_reply_ok(&reply) {
+            let _ = state.reset_cloud_cache();
+            state.emit_event("maps_changed", json!({"action": "crop", "name": map_name}));
+            json_response(StatusCode::OK, reply)
+        } else {
+            json_response(StatusCode::BAD_REQUEST, reply)
         };
     }
 
     let name_c = map_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let (before, after) = match run_blocking_result("crop_error", "crop task", move || {
         let pcd_path = dir.join("map.pcd");
         if !pcd_path.is_file() {
             return Err((
@@ -2389,34 +2255,27 @@ pub async fn post_crop_map(
         );
         Ok((before, cropped.len()))
     })
-    .await;
-
-    match res {
-        Ok(Ok((before, after))) => {
-            let _ = state.reset_cloud_cache();
-            state.emit_event("maps_changed", json!({"action": "crop", "name": map_name}));
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "success": true,
-                    "name": map_name,
-                    "point_count": after,
-                    "removed_points": before.saturating_sub(after),
-                    "live_cloud_reset": true,
-                    "message": "Map cropped.",
-                    "ts": unix_now_s(),
-                }),
-            )
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "crop_error",
-            format!("crop task failed: {err}"),
-        ),
-    }
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let _ = state.reset_cloud_cache();
+    state.emit_event("maps_changed", json!({"action": "crop", "name": map_name}));
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": map_name,
+            "point_count": after,
+            "removed_points": before.saturating_sub(after),
+            "live_cloud_reset": true,
+            "message": "Map cropped.",
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 fn extract_voxel_center(body: &Value) -> Option<[f64; 3]> {
@@ -2466,33 +2325,17 @@ pub async fn post_mark_zone(
     };
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
         let mut cmd = body.clone();
         if let Some(obj) = cmd.as_object_mut() {
             obj.insert("action".to_owned(), Value::String("edit_octomap_voxels".to_owned()));
             obj.insert("map_id".to_owned(), Value::String(map_name.clone()));
         }
-        let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
-                let st = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-                json_response(st, reply)
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to build_octomap_artifact request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("build_octomap_artifact failed: {err}"),
-            ),
+        let reply = match mapd_rpc(&state, cmd, "edit_octomap_voxels request").await {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
+        return json_response(if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST }, reply);
     }
 
     let name_c = map_name.clone();
@@ -2508,7 +2351,7 @@ pub async fn post_mark_zone(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.5);
 
-    let res = tokio::task::spawn_blocking(move || {
+    let (edit, count) = match run_blocking_result("mark_zone_error", "mark_zone task", move || {
         if !dir.is_dir() {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -2539,29 +2382,24 @@ pub async fn post_mark_zone(
         })?;
         Ok((entry, edits.len()))
     })
-    .await;
-
-    match res {
-        Ok(Ok((edit, count))) => json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "success": true,
-                "name": map_name,
-                "edit": edit,
-                "edit_count": count,
-                "message": "Map zone updated.",
-                "ts": unix_now_s(),
-            }),
-        ),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "mark_zone_error",
-            format!("mark_zone task failed: {err}"),
-        ),
-    }
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": map_name,
+            "edit": edit,
+            "edit_count": count,
+            "message": "Map zone updated.",
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 pub async fn post_edit_preview(
@@ -2595,100 +2433,80 @@ pub async fn post_edit_preview(
     };
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let name_c = map_name.clone();
-        let ops_c = operations.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({
+        let reply = match mapd_rpc(
+            &state,
+            json!({
                 "action": "preview_source_edits",
-                "map_id": name_c,
+                "map_id": map_name,
                 "expected_source_content_epoch": expected_epoch,
-                "operations": ops_c,
-            }))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let st = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-                json_response(st, reply)
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to preview_source_edits request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("preview_source_edits query failed: {err}"),
-            ),
+                "operations": operations,
+            }),
+            "preview_source_edits request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let st = if mapd_reply_ok(&reply) { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+        return json_response(st, reply);
     }
 
     let name_c = map_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let pcd_path = dir.join("map.pcd");
-        if !pcd_path.is_file() {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "map_not_found",
-                format!("Map '{name_c}' not found"),
-            ));
-        }
-        let sampled = load_pcd_sampled_file(&pcd_path, 4096).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "map_pcd_unreadable",
-                format!("Unable to read map.pcd: {e}"),
-            )
-        })?;
-        // Flatten [x, y, z, ...] to match Web 3D map editor's Float32Array contract.
-        let mut preview_pts: Vec<f32> = Vec::with_capacity(sampled.points.len() * 3);
-        for p in &sampled.points {
-            preview_pts.push(p.x);
-            preview_pts.push(p.y);
-            preview_pts.push(p.z);
-        }
-        Ok((sampled.total_points, sampled.points.len(), preview_pts))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((total, sampled_count, preview_pts))) => json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "success": true,
-                "name": map_name,
-                "map_id": map_name,
-                "source_content_epoch": expected_epoch,
-                "frame_id": "map",
-                "point_count": total,
-                "removed_points": 0,
-                "added_points": 0,
-                "preview_points": preview_pts,
-                "preview_removed": [],
-                "preview_sample": sampled_count < total as usize,
-                "message": "Point-cloud preview ready.",
-                "ts": unix_now_s(),
-            }),
-        ),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "edit_preview_error",
-            format!("edit_preview task failed: {err}"),
-        ),
-    }
+    let (total, sampled_count, preview_pts) = match run_blocking_result(
+        "edit_preview_error",
+        "edit_preview task",
+        move || {
+            let pcd_path = dir.join("map.pcd");
+            if !pcd_path.is_file() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "map_not_found",
+                    format!("Map '{name_c}' not found"),
+                ));
+            }
+            let sampled = load_pcd_sampled_file(&pcd_path, 4096).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "map_pcd_unreadable",
+                    format!("Unable to read map.pcd: {e}"),
+                )
+            })?;
+            // Flatten [x, y, z, ...] to match Web 3D map editor's Float32Array contract.
+            let mut preview_pts: Vec<f32> = Vec::with_capacity(sampled.points.len() * 3);
+            for p in &sampled.points {
+                preview_pts.push(p.x);
+                preview_pts.push(p.y);
+                preview_pts.push(p.z);
+            }
+            Ok((sampled.total_points, sampled.points.len(), preview_pts))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": map_name,
+            "map_id": map_name,
+            "source_content_epoch": expected_epoch,
+            "frame_id": "map",
+            "point_count": total,
+            "removed_points": 0,
+            "added_points": 0,
+            "preview_points": preview_pts,
+            "preview_removed": [],
+            "preview_sample": sampled_count < total as usize,
+            "message": "Point-cloud preview ready.",
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 pub async fn post_save_as(
@@ -2731,55 +2549,36 @@ pub async fn post_save_as(
         .unwrap_or_default();
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
-        let src_c = src_name.clone();
-        let dst_c = target_name.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            backend.mapd_query(json!({
+        let reply = match mapd_rpc(
+            &state,
+            json!({
                 "action": "save_edited_source",
-                "map_id": src_c,
-                "new_map_id": dst_c,
+                "map_id": src_name,
+                "new_map_id": target_name,
                 "expected_source_content_epoch": expected_epoch,
                 "operations": operations,
-            }))
-        })
-        .await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply
-                    .get("success")
-                    .or_else(|| reply.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ok {
-                    state.emit_event(
-                        "maps_changed",
-                        json!({"action": "save_as", "from": src_name, "name": target_name}),
-                    );
-                    json_response(StatusCode::OK, reply)
-                } else {
-                    json_response(StatusCode::CONFLICT, reply)
-                }
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to save_edited_source request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("save_edited_source query failed: {err}"),
-            ),
+            }),
+            "save_edited_source request",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        return if mapd_reply_ok(&reply) {
+            state.emit_event(
+                "maps_changed",
+                json!({"action": "save_as", "from": src_name, "name": target_name}),
+            );
+            json_response(StatusCode::OK, reply)
+        } else {
+            json_response(StatusCode::CONFLICT, reply)
         };
     }
 
     let src_c = src_name.clone();
     let dst_c = target_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let point_count = match run_blocking_result("save_as_error", "save_as task", move || {
         let src_pcd = src_dir.join("map.pcd");
         if !src_dir.is_dir() || !src_pcd.is_file() {
             return Err((
@@ -2826,39 +2625,32 @@ pub async fn post_save_as(
         );
         Ok(point_count)
     })
-    .await;
-
-    match res {
-        Ok(Ok(point_count)) => {
-            state.emit_event(
-                "maps_changed",
-                json!({"action": "save_as", "from": src_name, "name": target_name}),
-            );
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "success": true,
-                    "name": target_name,
-                    "map_id": target_name,
-                    "source_map_id": src_name,
-                    "content_epoch": 1,
-                    "source_content_epoch": expected_epoch,
-                    "point_count": point_count,
-                    "activation_ready": false,
-                    "message": "Edited map saved. Navigation data must be rebuilt.",
-                    "ts": unix_now_s(),
-                }),
-            )
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "save_as_error",
-            format!("save_as task failed: {err}"),
-        ),
-    }
+    .await
+    {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    state.emit_event(
+        "maps_changed",
+        json!({"action": "save_as", "from": src_name, "name": target_name}),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": target_name,
+            "map_id": target_name,
+            "source_map_id": src_name,
+            "content_epoch": 1,
+            "source_content_epoch": expected_epoch,
+            "point_count": point_count,
+            "activation_ready": false,
+            "message": "Edited map saved. Navigation data must be rebuilt.",
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -2976,7 +2768,6 @@ pub async fn post_build_octomap(
         .to_owned();
 
     if state.backend.is_live_zenoh() {
-        let backend = Arc::clone(&state.backend);
         let mut cmd = json!({
             "action": "build_octomap_artifact",
             "map_id": map_name,
@@ -2996,32 +2787,17 @@ pub async fn post_build_octomap(
                 }
             }
         }
-        let res = tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await;
-        return match res {
-            Ok(Ok(Some(reply))) => {
-                let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
-                let st = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-                json_response(st, reply)
-            }
-            Ok(Ok(None)) => error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "mapd_unavailable",
-                "mapd did not respond to build_octomap_artifact request",
-            ),
-            Ok(Err(err)) => {
-                error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err)
-            }
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mapd_query_error",
-                format!("build_octomap_artifact failed: {err}"),
-            ),
+        let reply = match mapd_rpc(&state, cmd, "build_octomap_artifact request").await {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
+        let ok = reply.get("success").and_then(Value::as_bool).unwrap_or(false);
+        return json_response(if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST }, reply);
     }
 
     let name_c = map_name.clone();
     let frame_c = frame_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    if let Err(resp) = run_blocking_result("octomap_build_error", "build_octomap task", move || {
         let pcd_path = dir.join("map.pcd");
         if !dir.is_dir() || !pcd_path.is_file() {
             return Err((
@@ -3059,33 +2835,25 @@ pub async fn post_build_octomap(
         );
         Ok(())
     })
-    .await;
-
-    match res {
-        Ok(Ok(())) => {
-            state.emit_event("maps_changed", json!({"action": "build_octomap", "name": map_name}));
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "success": true,
-                    "name": map_name,
-                    "octomap_ok": true,
-                    "resolution": resolution,
-                    "frame_id": frame_id,
-                    "message": "OctoMap built.",
-                    "ts": unix_now_s(),
-                }),
-            )
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "octomap_build_error",
-            format!("build_octomap task failed: {err}"),
-        ),
+    .await
+    {
+        return resp;
     }
+    state.emit_event("maps_changed", json!({"action": "build_octomap", "name": map_name}));
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "name": map_name,
+            "octomap_ok": true,
+            "resolution": resolution,
+            "frame_id": frame_id,
+            "message": "OctoMap built.",
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 fn normalize_frame_id(raw: &str) -> String {
@@ -3153,18 +2921,13 @@ fn query_authoritative_map_identity(
     backend: &Arc<dyn RuntimeBackend>,
     dir: &Path,
     map_name: &str,
-) -> Result<(i64, String), (StatusCode, &'static str, String)> {
+) -> Result<(i64, String), HttpErr> {
     if backend.is_live_zenoh() {
-        let reply = backend
-            .mapd_query(json!({"action": "get_record", "map_id": map_name}))
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_unavailable",
-                    "Native map service did not respond".to_owned(),
-                )
-            })?;
+        let reply = mapd_query_sync(
+            backend,
+            json!({"action": "get_record", "map_id": map_name}),
+            "get_record",
+        )?;
         if reply.get("success").and_then(Value::as_bool) != Some(true) {
             let status = mapd_error_status(&reply);
             let msg = reply
@@ -3201,18 +2964,9 @@ fn query_authoritative_active_map(
     backend: &Arc<dyn RuntimeBackend>,
     cached: Option<String>,
     maps_dir: &Path,
-) -> Result<Option<String>, (StatusCode, &'static str, String)> {
+) -> Result<Option<String>, HttpErr> {
     if backend.is_live_zenoh() {
-        let reply = backend
-            .mapd_query(json!({"action": "get_active_map"}))
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_unavailable",
-                    "Native map service did not respond".to_owned(),
-                )
-            })?;
+        let reply = mapd_query_sync(backend, json!({"action": "get_active_map"}), "get_active_map")?;
         if reply.get("success").and_then(Value::as_bool) == Some(false) {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3249,7 +3003,7 @@ fn query_authoritative_active_map(
     Ok(cached.or_else(|| read_active_map_file(maps_dir)))
 }
 
-fn read_map_file_bytes(path: &Path) -> Result<Vec<u8>, (StatusCode, &'static str, String)> {
+fn read_map_file_bytes(path: &Path) -> Result<Vec<u8>, HttpErr> {
     fs::read(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             (
@@ -3275,26 +3029,12 @@ async fn forward_mapd_query(state: &GatewayState, cmd: Value, op_label: &str) ->
             format!("Native mapd is required for {op_label}"),
         );
     }
-    let backend = Arc::clone(&state.backend);
-    match tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await {
-        Ok(Ok(Some(reply))) => {
+    match mapd_rpc(state, cmd, op_label).await {
+        Ok(reply) => {
             let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
-            json_response(
-                if ok { StatusCode::OK } else { mapd_error_status(&reply) },
-                reply,
-            )
+            json_response(if ok { StatusCode::OK } else { mapd_error_status(&reply) }, reply)
         }
-        Ok(Ok(None)) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "mapd_unavailable",
-            format!("mapd did not respond to {op_label}"),
-        ),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "mapd_query_error",
-            format!("{op_label} failed: {err}"),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -3349,42 +3089,38 @@ pub async fn get_map_pcd(
     let requested_epoch = q.get("epoch").map(|s| s.trim().to_owned());
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (content_epoch, frame_id) =
-            query_authoritative_map_identity(&backend, &dir, &name_c)?;
-        let preview_path = dir.join("preview.pcd");
-        let (path, filename) = if lod == "preview"
-            && fs::metadata(&preview_path).is_ok_and(|m| m.is_file() && m.len() > 0)
-        {
-            (preview_path, "preview.pcd")
-        } else {
-            (dir.join("map.pcd"), "map.pcd")
-        };
-        let bytes = read_map_file_bytes(&path)?;
-        Ok::<_, (StatusCode, &'static str, String)>((bytes, filename, content_epoch, frame_id))
-    })
-    .await;
-    match res {
-        Ok(Ok((bytes, filename, content_epoch, frame_id))) => {
-            let mut resp = binary_file_response(bytes, "application/octet-stream", Some(filename));
-            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
-            set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
-            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
-            if requested_epoch.as_deref() == Some(content_epoch.to_string().as_str()) {
-                resp.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, max-age=31536000, immutable"),
-                );
-            }
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "artifact_error",
-            format!("map.pcd read failed: {err}"),
-        ),
+    let (bytes, filename, content_epoch, frame_id) = match run_blocking_result(
+        "artifact_error",
+        "map.pcd read",
+        move || {
+            let (content_epoch, frame_id) =
+                query_authoritative_map_identity(&backend, &dir, &name_c)?;
+            let preview_path = dir.join("preview.pcd");
+            let (path, filename) = if lod == "preview"
+                && fs::metadata(&preview_path).is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                (preview_path, "preview.pcd")
+            } else {
+                (dir.join("map.pcd"), "map.pcd")
+            };
+            let bytes = read_map_file_bytes(&path)?;
+            Ok((bytes, filename, content_epoch, frame_id))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut resp = binary_file_response(bytes, "application/octet-stream", Some(filename));
+    set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
+    if requested_epoch.as_deref() == Some(content_epoch.to_string().as_str()) {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        );
     }
+    resp
 }
 
 pub async fn get_map_octomap(
@@ -3398,29 +3134,24 @@ pub async fn get_map_octomap(
     };
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (content_epoch, frame_id) =
-            query_authoritative_map_identity(&backend, &dir, &name_c)?;
-        let bytes = read_map_file_bytes(&dir.join("octomap.ot"))?;
-        Ok::<_, (StatusCode, &'static str, String)>((bytes, content_epoch, frame_id))
-    })
-    .await;
-    match res {
-        Ok(Ok((bytes, content_epoch, frame_id))) => {
-            let mut resp =
-                binary_file_response(bytes, "application/octet-stream", Some("octomap.ot"));
-            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
-            set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
-            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "artifact_error",
-            format!("octomap.ot read failed: {err}"),
-        ),
-    }
+    let (bytes, content_epoch, frame_id) = match run_blocking_result(
+        "artifact_error",
+        "octomap.ot read",
+        move || {
+            let (content_epoch, frame_id) =
+                query_authoritative_map_identity(&backend, &dir, &name_c)?;
+            let bytes = read_map_file_bytes(&dir.join("octomap.ot"))?;
+            Ok((bytes, content_epoch, frame_id))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut resp = binary_file_response(bytes, "application/octet-stream", Some("octomap.ot"));
+    set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
+    resp
 }
 
 pub async fn get_map_operation_source_pcd(
@@ -3435,7 +3166,7 @@ pub async fn get_map_operation_source_pcd(
         );
     }
     let root = state.config.maps_dir.join(".save_jobs").join(&operation_id);
-    let res = tokio::task::spawn_blocking(move || {
+    let bytes = match run_blocking_result("artifact_error", "source PCD read", move || {
         for rel in ["capture/source.pcd", "capture/map.pcd", "source.pcd", "map.pcd"] {
             let p = root.join(rel);
             if p.is_file() {
@@ -3448,21 +3179,14 @@ pub async fn get_map_operation_source_pcd(
             "Saved source PCD not found for operation".to_owned(),
         ))
     })
-    .await;
-    match res {
-        Ok(Ok(bytes)) => {
-            let mut resp =
-                binary_file_response(bytes, "application/octet-stream", Some("source.pcd"));
-            set_header_str(&mut resp, "x-lingtu-operation-id", &operation_id);
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "artifact_error",
-            format!("source PCD read failed: {err}"),
-        ),
-    }
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let mut resp = binary_file_response(bytes, "application/octet-stream", Some("source.pcd"));
+    set_header_str(&mut resp, "x-lingtu-operation-id", &operation_id);
+    resp
 }
 
 pub async fn get_saved_map_points(
@@ -3502,204 +3226,167 @@ pub async fn get_saved_map_points(
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
-        let active_before =
-            query_authoritative_active_map(&backend, cached_active.clone(), &maps_dir)?;
-        if active_before.as_deref() != Some(name_c.as_str()) {
-            return Err((
-                StatusCode::CONFLICT,
-                "map_not_active",
-                format!(
-                    "Saved map is not the authoritative active map: requested {name_c}, active {}",
-                    active_before.as_deref().unwrap_or("none")
-                ),
-            ));
-        }
-
-        let reply = backend
-            .mapd_query(json!({
-                "action": "get_map_points",
-                "map_id": name_c,
-                "max_points": max_points,
-            }))
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_unavailable",
-                    "mapd did not respond to get_map_points".to_owned(),
-                )
-            })?;
-        if reply.get("success").and_then(Value::as_bool) != Some(true) {
-            let st = mapd_error_status(&reply);
-            let msg = reply
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Saved map points unavailable")
-                .to_owned();
-            return Err((st, "map_points_unavailable", msg));
-        }
-        let resp_map_id = reply
-            .get("map_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if resp_map_id != name_c {
-            return Err((
-                StatusCode::CONFLICT,
-                "map_identity_mismatch",
-                format!("Saved map identity mismatch: expected {name_c}, got {resp_map_id}"),
-            ));
-        }
-        let raw_frame = reply
-            .get("frame_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .trim_start_matches('/');
-        if raw_frame.is_empty() {
-            return Err((
-                StatusCode::CONFLICT,
-                "frame_id_unavailable",
-                format!("Saved map frame_id unavailable: {name_c}"),
-            ));
-        }
-        let epoch = reply
-            .get("content_epoch")
-            .and_then(Value::as_i64)
-            .filter(|&e| e > 0)
-            .ok_or_else(|| {
-                (
+    let (rows, total_points, content_epoch, frame_id) = match run_blocking_result(
+        "map_points_error",
+        "saved map points",
+        move || {
+            let active_before =
+                query_authoritative_active_map(&backend, cached_active.clone(), &maps_dir)?;
+            if active_before.as_deref() != Some(name_c.as_str()) {
+                return Err((
                     StatusCode::CONFLICT,
-                    "content_epoch_unavailable",
-                    format!("Saved map content_epoch unavailable: {name_c}"),
-                )
-            })?;
-        let mut rows = Vec::new();
-        if let Some(arr) = reply.get("points").and_then(Value::as_array) {
-            rows.reserve(arr.len());
-            for item in arr {
-                if let Some(triple) = item.as_array() {
-                    if triple.len() >= 3 {
-                        if let (Some(x), Some(y), Some(z)) = (
-                            triple[0].as_f64(),
-                            triple[1].as_f64(),
-                            triple[2].as_f64(),
-                        ) {
-                            if x.is_finite() && y.is_finite() && z.is_finite() {
-                                rows.push([x as f32, y as f32, z as f32]);
+                    "map_not_active",
+                    format!(
+                        "Saved map is not the authoritative active map: requested {name_c}, active {}",
+                        active_before.as_deref().unwrap_or("none")
+                    ),
+                ));
+            }
+
+            let reply = mapd_query_sync(
+                &backend,
+                json!({
+                    "action": "get_map_points",
+                    "map_id": name_c,
+                    "max_points": max_points,
+                }),
+                "get_map_points",
+            )?;
+            if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                let st = mapd_error_status(&reply);
+                let msg = reply
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Saved map points unavailable")
+                    .to_owned();
+                return Err((st, "map_points_unavailable", msg));
+            }
+            let resp_map_id = reply
+                .get("map_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if resp_map_id != name_c {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "map_identity_mismatch",
+                    format!("Saved map identity mismatch: expected {name_c}, got {resp_map_id}"),
+                ));
+            }
+            let raw_frame = reply
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('/');
+            if raw_frame.is_empty() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "frame_id_unavailable",
+                    format!("Saved map frame_id unavailable: {name_c}"),
+                ));
+            }
+            let epoch = reply
+                .get("content_epoch")
+                .and_then(Value::as_i64)
+                .filter(|&e| e > 0)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "content_epoch_unavailable",
+                        format!("Saved map content_epoch unavailable: {name_c}"),
+                    )
+                })?;
+            let mut rows = Vec::new();
+            if let Some(arr) = reply.get("points").and_then(Value::as_array) {
+                rows.reserve(arr.len());
+                for item in arr {
+                    if let Some(triple) = item.as_array() {
+                        if triple.len() >= 3 {
+                            if let (Some(x), Some(y), Some(z)) = (
+                                triple[0].as_f64(),
+                                triple[1].as_f64(),
+                                triple[2].as_f64(),
+                            ) {
+                                if x.is_finite() && y.is_finite() && z.is_finite() {
+                                    rows.push([x as f32, y as f32, z as f32]);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let total = reply
-            .get("point_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(rows.len() as u64);
+            let total = reply
+                .get("point_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(rows.len() as u64);
 
-        let active_after = query_authoritative_active_map(&backend, cached_active, &maps_dir)?;
-        if active_after.as_deref() != Some(name_c.as_str()) {
-            return Err((
-                StatusCode::CONFLICT,
-                "active_map_changed",
-                "Active map changed while loading saved map points; retry".to_owned(),
-            ));
-        }
-
-        Ok((rows, total, epoch, raw_frame.to_owned()))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((rows, total_points, content_epoch, frame_id))) => {
-            let (scene_epoch_after, scene_seq_after) = {
-                let g = state.cloud.lock();
-                (g.epoch, g.map_sequence)
-            };
-            if scene_epoch_after != scene_epoch_before {
-                return error_response(
+            let active_after = query_authoritative_active_map(&backend, cached_active, &maps_dir)?;
+            if active_after.as_deref() != Some(name_c.as_str()) {
+                return Err((
                     StatusCode::CONFLICT,
-                    "scene_changed",
-                    "Map scene changed while saved map points were loading; retry",
-                );
+                    "active_map_changed",
+                    "Active map changed while loading saved map points; retry".to_owned(),
+                ));
             }
-            let count = rows.len();
-            if format == "binary" {
-                let flat: Vec<f32> = rows.iter().flat_map(|p| p.iter().copied()).collect();
-                let fid = frame_id.as_bytes();
-                let stamp_s = unix_now_s();
-                let bytes = match plan_v2_encode(
-                    &flat,
-                    count as u32,
-                    0.002,
-                    false,
-                    fid.len().min(255) as u8,
-                    stamp_s,
-                    1,
-                ) {
-                    Ok(plan) => {
-                        let mut buf = vec![0u8; plan.total_len];
-                        if encode_v2_into(
-                            &mut buf,
-                            &flat,
-                            count as u32,
-                            None,
-                            &fid[..fid.len().min(255)],
-                            scene_epoch_after,
-                            scene_seq_after.max(scene_seq_before),
-                            stamp_s,
-                            1,
-                            &plan,
-                        )
-                        .is_ok()
-                        {
-                            buf
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    Err(_) => Vec::new(),
-                };
-                let mut resp = binary_file_response(bytes, "application/octet-stream", None);
-                set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
-                set_header_str(&mut resp, "x-lingtu-content-epoch", &content_epoch.to_string());
-                set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
-                resp
-            } else {
-                let now = unix_now_s();
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "schema_version": 1,
-                        "protocol_version": 2,
-                        "ok": true,
-                        "name": map_name,
-                        "map_id": map_name,
-                        "content_epoch": content_epoch,
-                        "layout": "xyz_rows",
-                        "frame_id": frame_id,
-                        "epoch": scene_epoch_after,
-                        "sequence": scene_seq_after.max(scene_seq_before),
-                        "stamp_s": now,
-                        "stream_kind": "map",
-                        "source": "mapd",
-                        "count": count,
-                        "total_points": total_points,
-                        "points": rows,
-                        "ts": now,
-                    }),
-                )
-            }
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "map_points_error",
-            format!("saved map points failed: {err}"),
-        ),
+
+            Ok((rows, total, epoch, raw_frame.to_owned()))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let (scene_epoch_after, scene_seq_after) = {
+        let g = state.cloud.lock();
+        (g.epoch, g.map_sequence)
+    };
+    if scene_epoch_after != scene_epoch_before {
+        return error_response(
+            StatusCode::CONFLICT,
+            "scene_changed",
+            "Map scene changed while saved map points were loading; retry",
+        );
     }
+    let count = rows.len();
+    if format == "binary" {
+        let bytes = encode_pcld_v2_points(
+            &rows,
+            &frame_id,
+            scene_epoch_after,
+            scene_seq_after.max(scene_seq_before),
+            unix_now_s(),
+            1,
+        );
+        let mut resp = binary_file_response(bytes, "application/octet-stream", None);
+        set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
+        return resp;
+    }
+    let now = unix_now_s();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "protocol_version": 2,
+            "ok": true,
+            "name": map_name,
+            "map_id": map_name,
+            "content_epoch": content_epoch,
+            "layout": "xyz_rows",
+            "frame_id": frame_id,
+            "epoch": scene_epoch_after,
+            "sequence": scene_seq_after.max(scene_seq_before),
+            "stamp_s": now,
+            "stream_kind": "map",
+            "source": "mapd",
+            "count": count,
+            "total_points": total_points,
+            "points": rows,
+            "ts": now,
+        }),
+    )
 }
 
 fn chunk_error(st: StatusCode, code: &str, msg: &str) -> Response {
@@ -3899,8 +3586,12 @@ fn render_minimap(
         (lo, hi) = ([-5.0, -5.0, 0.0], [5.0, 5.0, 0.0]);
     }
     let mut zs: Vec<f64> = points.iter().map(|p| p[2]).collect();
-    zs.sort_by(f64::total_cmp);
-    let floor_z = zs.get(zs.len() / 10).copied().unwrap_or(0.0);
+    let floor_z = if zs.is_empty() {
+        0.0
+    } else {
+        let k = zs.len() / 10;
+        *zs.select_nth_unstable_by(k, f64::total_cmp).1
+    };
     let obs_lo = z_min.unwrap_or(floor_z + 0.22);
     let obs_hi = z_max.unwrap_or(floor_z + 1.80);
     let (ground_lo, ground_hi) = (floor_z - 0.20, obs_lo.min(floor_z + 0.18));
@@ -4016,103 +3707,93 @@ pub async fn get_map_minimap(
 
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let reply = backend
-            .mapd_query(json!({"action": "get_map_points", "map_id": name_c, "max_points": 60_000}))
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mapd_unavailable",
-                    "mapd did not respond to get_map_points".to_owned(),
-                )
-            })?;
-        if reply.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err((
-                mapd_error_status(&reply),
-                "map_minimap_unavailable",
-                "Saved map minimap is unavailable.".to_owned(),
-            ));
-        }
-        let epoch = reply.get("content_epoch").and_then(Value::as_i64).unwrap_or(0);
-        if expected_epoch.is_some_and(|e| e != epoch) {
-            return Err((
-                StatusCode::CONFLICT,
-                "minimap_epoch_mismatch",
-                "Saved map minimap content changed; refresh the map list".to_owned(),
-            ));
-        }
-        let frame = reply
-            .get("frame_id")
-            .and_then(Value::as_str)
-            .map(normalize_frame_id)
-            .unwrap_or_else(|| "map".to_owned());
-        let pts: Vec<[f64; 3]> = reply
-            .get("points")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let t = p.as_array()?;
-                        Some([t.first()?.as_f64()?, t.get(1)?.as_f64()?, t.get(2)?.as_f64()?])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let total = reply
-            .get("point_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(pts.len() as u64);
-        let m = render_minimap(&pts, resolution_m, max_dim, z_min, z_max);
-        let meta = json!({
-            "schema_version": 1,
-            "map_id": name_c,
-            "content_epoch": epoch,
-            "frame_id": frame,
-            "width": m.width,
-            "height": m.height,
-            "resolution_m": m.resolution_m,
-            "origin_x": m.origin_x,
-            "origin_y": m.origin_y,
-            "bounds": {"min": m.bounds_min, "max": m.bounds_max},
-            "floor_z": m.floor_z,
-            "obstacle_z_min": m.obstacle_z_min,
-            "obstacle_z_max": m.obstacle_z_max,
-            "point_count": total,
-            "rendered_points": m.rendered_points,
-            "coordinate_convention": "x_right_y_up_top_left_pixel",
-            "mime_type": "image/png",
-        });
-        Ok((m.png, meta, epoch, frame))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((png_bytes, meta, epoch, frame_id))) => {
-            if as_json {
-                let mut obj = meta.as_object().cloned().unwrap_or_default();
-                obj.insert("ok".to_owned(), json!(true));
-                obj.insert(
-                    "image_png_b64".to_owned(),
-                    json!(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
-                );
-                obj.insert("ts".to_owned(), json!(unix_now_s()));
-                return json_response(StatusCode::OK, Value::Object(obj));
+    let (png_bytes, meta, epoch, frame_id) = match run_blocking_result(
+        "minimap_error",
+        "minimap render",
+        move || {
+            let reply = mapd_query_sync(
+                &backend,
+                json!({"action": "get_map_points", "map_id": name_c, "max_points": 60_000}),
+                "get_map_points",
+            )?;
+            if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err((
+                    mapd_error_status(&reply),
+                    "map_minimap_unavailable",
+                    "Saved map minimap is unavailable.".to_owned(),
+                ));
             }
-            let mut resp = binary_file_response(png_bytes, "image/png", None);
-            set_header_str(&mut resp, "x-lingtu-map-id", &map_name);
-            set_header_str(&mut resp, "x-lingtu-content-epoch", &epoch.to_string());
-            set_header_str(&mut resp, "x-lingtu-frame-id", &frame_id);
-            set_header_str(&mut resp, "x-lingtu-minimap-meta", &meta.to_string());
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "minimap_error",
-            format!("minimap render failed: {err}"),
-        ),
+            let epoch = reply.get("content_epoch").and_then(Value::as_i64).unwrap_or(0);
+            if expected_epoch.is_some_and(|e| e != epoch) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "minimap_epoch_mismatch",
+                    "Saved map minimap content changed; refresh the map list".to_owned(),
+                ));
+            }
+            let frame = reply
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(normalize_frame_id)
+                .unwrap_or_else(|| "map".to_owned());
+            let pts: Vec<[f64; 3]> = reply
+                .get("points")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let t = p.as_array()?;
+                            Some([t.first()?.as_f64()?, t.get(1)?.as_f64()?, t.get(2)?.as_f64()?])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let total = reply
+                .get("point_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(pts.len() as u64);
+            let m = render_minimap(&pts, resolution_m, max_dim, z_min, z_max);
+            let meta = json!({
+                "schema_version": 1,
+                "map_id": name_c,
+                "content_epoch": epoch,
+                "frame_id": frame,
+                "width": m.width,
+                "height": m.height,
+                "resolution_m": m.resolution_m,
+                "origin_x": m.origin_x,
+                "origin_y": m.origin_y,
+                "bounds": {"min": m.bounds_min, "max": m.bounds_max},
+                "floor_z": m.floor_z,
+                "obstacle_z_min": m.obstacle_z_min,
+                "obstacle_z_max": m.obstacle_z_max,
+                "point_count": total,
+                "rendered_points": m.rendered_points,
+                "coordinate_convention": "x_right_y_up_top_left_pixel",
+                "mime_type": "image/png",
+            });
+            Ok((m.png, meta, epoch, frame))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if as_json {
+        let mut obj = meta.as_object().cloned().unwrap_or_default();
+        obj.insert("ok".to_owned(), json!(true));
+        obj.insert(
+            "image_png_b64".to_owned(),
+            json!(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
+        );
+        obj.insert("ts".to_owned(), json!(unix_now_s()));
+        return json_response(StatusCode::OK, Value::Object(obj));
     }
+    let mut resp = binary_file_response(png_bytes, "image/png", None);
+    set_map_identity_headers(&mut resp, &map_name, epoch, &frame_id);
+    set_header_str(&mut resp, "x-lingtu-minimap-meta", &meta.to_string());
+    resp
 }
 
 pub async fn get_map_surface(
@@ -4452,46 +4133,35 @@ pub async fn get_map_voxel_edits(
             "Native mapd is required for get_voxel_edits",
         );
     }
-    let backend = Arc::clone(&state.backend);
-    let name_c = map_name.clone();
-    match tokio::task::spawn_blocking(move || {
-        backend.mapd_query(json!({"action": "get_voxel_edits", "map_id": name_c}))
-    })
+    let reply = match mapd_rpc(
+        &state,
+        json!({"action": "get_voxel_edits", "map_id": map_name}),
+        "get_voxel_edits",
+    )
     .await
     {
-        Ok(Ok(Some(reply))) => {
-            if reply.get("success").and_then(Value::as_bool) != Some(true) {
-                return json_response(mapd_error_status(&reply), reply);
-            }
-            let edits = reply
-                .get("edits")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "success": true,
-                    "map_id": map_name,
-                    "edits": edits,
-                    "count": edits.len(),
-                }),
-            )
-        }
-        Ok(Ok(None)) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "mapd_unavailable",
-            "mapd did not respond to get_voxel_edits",
-        ),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "voxel_edits_error",
-            format!("voxel edits lookup failed: {err}"),
-        ),
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if reply.get("success").and_then(Value::as_bool) != Some(true) {
+        return json_response(mapd_error_status(&reply), reply);
     }
+    let edits = reply
+        .get("edits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "success": true,
+            "map_id": map_name,
+            "edits": edits,
+            "count": edits.len(),
+        }),
+    )
 }
 
 #[cfg(test)]

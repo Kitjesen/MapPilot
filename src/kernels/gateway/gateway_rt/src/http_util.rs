@@ -40,6 +40,53 @@ impl<T: Serialize> IntoResponse for JsonBody<T> {
     }
 }
 
+pub type HttpErr = (StatusCode, &'static str, String);
+
+async fn read_body_bytes(req: Request) -> Result<bytes::Bytes, Response> {
+    Limited::new(req.into_body(), MAX_JSON_BODY_BYTES)
+        .collect()
+        .await
+        .map(|collected| collected.to_bytes())
+        .map_err(|err| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                format!("failed to read request body: {err}"),
+            )
+        })
+}
+
+fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice::<T>(bytes).map_err(|err| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            format!("invalid JSON payload: {err}"),
+        )
+    })
+}
+
+/// Run a fallible blocking task and map `HttpErr` / join errors to HTTP responses.
+pub async fn run_blocking_result<T, F>(
+    err_code: &'static str,
+    op_label: &str,
+    f: F,
+) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HttpErr> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err((st, code, msg))) => Err(error_response(st, code, msg)),
+        Err(err) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code,
+            format!("{op_label} failed: {err}"),
+        )),
+    }
+}
+
 impl<S, T> FromRequest<S> for JsonBody<T>
 where
     S: Send + Sync,
@@ -48,26 +95,8 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let limited = Limited::new(req.into_body(), MAX_JSON_BODY_BYTES);
-        let bytes = limited
-            .collect()
-            .await
-            .map_err(|err| {
-                error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_body",
-                    format!("failed to read request body: {err}"),
-                )
-            })?
-            .to_bytes();
-        let value = serde_json::from_slice::<T>(&bytes).map_err(|err| {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                format!("invalid JSON payload: {err}"),
-            )
-        })?;
-        Ok(Self(value))
+        let bytes = read_body_bytes(req).await?;
+        Ok(Self(decode_json_bytes(&bytes)?))
     }
 }
 
@@ -83,29 +112,11 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let limited = Limited::new(req.into_body(), MAX_JSON_BODY_BYTES);
-        let bytes = limited
-            .collect()
-            .await
-            .map_err(|err| {
-                error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_body",
-                    format!("failed to read request body: {err}"),
-                )
-            })?
-            .to_bytes();
+        let bytes = read_body_bytes(req).await?;
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Self(T::default()));
         }
-        let value = serde_json::from_slice::<T>(&bytes).map_err(|err| {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                format!("invalid JSON payload: {err}"),
-            )
-        })?;
-        Ok(Self(value))
+        Ok(Self(decode_json_bytes(&bytes)?))
     }
 }
 

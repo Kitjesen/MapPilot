@@ -983,24 +983,7 @@ pub fn build_ustar_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut tar = Vec::new();
     let mtime = unix_now_s() as u64;
     for &(name, data) in entries {
-        let mut header = [0u8; 512];
-        let name_bytes = name.as_bytes();
-        let copy_len = name_bytes.len().min(100);
-        header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        let size_octal = format!("{:011o}\0", data.len());
-        header[124..136].copy_from_slice(size_octal.as_bytes());
-        let mtime_octal = format!("{:011o}\0", mtime);
-        header[136..148].copy_from_slice(mtime_octal.as_bytes());
-        header[148..156].copy_from_slice(b"        ");
-        header[156] = b'0';
-        header[257..263].copy_from_slice(b"ustar\0");
-        header[263..265].copy_from_slice(b"00");
-        let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-        let chk_str = format!("{:06o}\0 ", checksum);
-        header[148..156].copy_from_slice(chk_str.as_bytes());
+        let header = crate::routes::recordings::build_ustar_header(name, data.len() as u64, mtime);
         tar.extend_from_slice(&header);
         tar.extend_from_slice(data);
         let rem = data.len() % 512;

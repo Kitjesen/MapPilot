@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, json_response, parse_query_map, unix_now_s, JsonBody,
-    OptionalJsonBody,
+    error_response, is_safe_id, json_response, parse_query_map, run_blocking_result, unix_now_s,
+    HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::state::GatewayState;
 
@@ -1674,7 +1674,7 @@ fn is_valid_review_verdict(verdict: &str) -> bool {
     matches!(verdict, "normal" | "anomaly" | "inconclusive")
 }
 
-fn read_evidence_reviews(dir: &Path) -> Result<Vec<Value>, (StatusCode, &'static str, String)> {
+fn read_evidence_reviews(dir: &Path) -> Result<Vec<Value>, HttpErr> {
     let raw = match fs::read_to_string(dir.join("reviews.json")) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1722,7 +1722,7 @@ fn read_evidence_reviews(dir: &Path) -> Result<Vec<Value>, (StatusCode, &'static
 fn load_evidence_manifest_and_reviews(
     root: &Path,
     eid: &str,
-) -> Result<(PathBuf, Value, Vec<Value>), (StatusCode, &'static str, String)> {
+) -> Result<(PathBuf, Value, Vec<Value>), HttpErr> {
     let dir = root.join("requests").join(eid);
     if !dir.is_dir() {
         return Err((
@@ -1756,9 +1756,7 @@ fn load_evidence_manifest_and_reviews(
     Ok((dir, manifest, reviews))
 }
 
-fn manifest_artifact_records(
-    manifest: &Value,
-) -> Result<&Vec<Value>, (StatusCode, &'static str, String)> {
+fn manifest_artifact_records(manifest: &Value) -> Result<&Vec<Value>, HttpErr> {
     let Some(persistence) = manifest.get("persistence").and_then(Value::as_object) else {
         return Err((
             StatusCode::CONFLICT,
@@ -1856,7 +1854,7 @@ fn read_manifest_evidence_artifact(
     manifest: &Value,
     kind: &str,
     sensor_id: Option<&str>,
-) -> Result<(Vec<u8>, String), (StatusCode, &'static str, String)> {
+) -> Result<(Vec<u8>, String), HttpErr> {
     let is_measurement = kind == "measurement" && sensor_id.is_some();
     if let Some(sid) = sensor_id {
         if !is_safe_id(sid) {
@@ -2027,17 +2025,17 @@ pub async fn get_inspection_evidence_detail(
         );
     }
     let root = evidence_root(&state.config.inspection_dir);
-    let eid = evidence_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (_dir, manifest, reviews) = load_evidence_manifest_and_reviews(&root, &eid)?;
-        Ok::<Value, (StatusCode, &'static str, String)>(build_evidence_summary(
-            &eid, &manifest, &reviews,
-        ))
-    })
-    .await;
-
-    match res {
-        Ok(Ok(evidence)) => json_response(
+    match run_blocking_result(
+        "inspection_evidence_error",
+        "inspection evidence lookup",
+        move || {
+            let (_dir, manifest, reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
+            Ok(build_evidence_summary(&evidence_id, &manifest, &reviews))
+        },
+    )
+    .await
+    {
+        Ok(evidence) => json_response(
             StatusCode::OK,
             json!({
                 "schema_version": "lingtu.inspection.evidence.detail.v1",
@@ -2046,87 +2044,73 @@ pub async fn get_inspection_evidence_detail(
                 "ts": unix_now_s(),
             }),
         ),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "inspection_evidence_error",
-            format!("inspection evidence lookup failed: {err}"),
-        ),
+        Err(resp) => resp,
     }
+}
+
+async fn serve_evidence_artifact(
+    state: &GatewayState,
+    evidence_id: String,
+    kind: String,
+    sensor_id: Option<String>,
+    err_code: &'static str,
+    label: &str,
+) -> Response {
+    if !is_safe_id(&evidence_id) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "inspection_evidence_not_found",
+            "inspection evidence was not found",
+        );
+    }
+    let root = evidence_root(&state.config.inspection_dir);
+    let (bytes, ct) = match run_blocking_result(err_code, label, move || {
+        let (dir, manifest, _reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
+        read_manifest_evidence_artifact(&dir, &manifest, &kind, sensor_id.as_deref())
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let content_type = HeaderValue::from_str(&ct)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub async fn get_inspection_evidence_artifact(
     State(state): State<Arc<GatewayState>>,
     AxumPath((evidence_id, kind)): AxumPath<(String, String)>,
 ) -> Response {
-    if !is_safe_id(&evidence_id) {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "inspection_evidence_not_found",
-            "inspection evidence was not found",
-        );
-    }
-    let root = evidence_root(&state.config.inspection_dir);
-    let res = tokio::task::spawn_blocking(move || {
-        let (dir, manifest, _reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
-        read_manifest_evidence_artifact(&dir, &manifest, &kind, None)
-    })
-    .await;
-    match res {
-        Ok(Ok((bytes, ct))) => {
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = StatusCode::OK;
-            let content_type = HeaderValue::from_str(&ct)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "inspection_artifact_error",
-            format!("evidence artifact lookup failed: {err}"),
-        ),
-    }
+    serve_evidence_artifact(
+        &state,
+        evidence_id,
+        kind,
+        None,
+        "inspection_artifact_error",
+        "evidence artifact lookup",
+    )
+    .await
 }
 
 pub async fn get_inspection_evidence_measurement(
     State(state): State<Arc<GatewayState>>,
     AxumPath((evidence_id, sensor_id)): AxumPath<(String, String)>,
 ) -> Response {
-    if !is_safe_id(&evidence_id) {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "inspection_evidence_not_found",
-            "inspection evidence was not found",
-        );
-    }
-    let root = evidence_root(&state.config.inspection_dir);
-    let res = tokio::task::spawn_blocking(move || {
-        let (dir, manifest, _reviews) = load_evidence_manifest_and_reviews(&root, &evidence_id)?;
-        read_manifest_evidence_artifact(&dir, &manifest, "measurement", Some(&sensor_id))
-    })
-    .await;
-    match res {
-        Ok(Ok((bytes, ct))) => {
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = StatusCode::OK;
-            let content_type = HeaderValue::from_str(&ct)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp
-        }
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "inspection_measurement_error",
-            format!("evidence measurement lookup failed: {err}"),
-        ),
-    }
+    serve_evidence_artifact(
+        &state,
+        evidence_id,
+        "measurement".to_owned(),
+        Some(sensor_id),
+        "inspection_measurement_error",
+        "evidence measurement lookup",
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2166,60 +2150,60 @@ pub async fn post_inspection_evidence_review(
     let root = evidence_root(&state.config.inspection_dir);
     let eid = evidence_id.clone();
     let note = req.note;
-    let res = tokio::task::spawn_blocking(move || {
-        let (dir, manifest, mut reviews) = load_evidence_manifest_and_reviews(&root, &eid)?;
-        let duplicate = reviews.last().is_some_and(|last| {
-            last.get("verdict").and_then(Value::as_str) == Some(verdict.as_str())
-                && last.get("note").and_then(Value::as_str) == Some(note.as_str())
-        });
-        if !duplicate {
-            let reviewed_at = chrono::Utc::now()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            reviews.push(json!({
-                "verdict": verdict,
-                "note": note,
-                "reviewed_at": reviewed_at,
-            }));
-            let raw = serde_json::to_vec_pretty(&reviews).unwrap_or_default();
-            let tmp = dir.join(format!(".reviews-{}", uuid::Uuid::new_v4().simple()));
-            fs::write(&tmp, &raw).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "inspection_review_save_failed",
-                    format!("Failed to write temp review history: {e}"),
-                )
-            })?;
-            atomic_publish_file(&tmp, &dir.join("reviews.json")).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "inspection_review_save_failed",
-                    format!("Failed to persist review history: {e}"),
-                )
-            })?;
-        }
-        let latest = reviews.last().cloned().unwrap_or(Value::Null);
-        let summary = build_evidence_summary(&eid, &manifest, &reviews);
-        Ok::<(Value, Value), (StatusCode, &'static str, String)>((summary, latest))
-    })
-    .await;
-    match res {
-        Ok(Ok((evidence, review))) => json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": "lingtu.inspection.evidence.detail.v1",
-                "ok": true,
-                "evidence_id": evidence_id,
-                "evidence": evidence,
-                "review": review,
-                "ts": unix_now_s(),
-            }),
-        ),
-        Ok(Err((st, code, msg))) => error_response(st, code, msg),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "inspection_review_error",
-            format!("evidence review failed: {err}"),
-        ),
-    }
+    let (evidence, review) = match run_blocking_result(
+        "inspection_review_error",
+        "evidence review",
+        move || {
+            let (dir, manifest, mut reviews) = load_evidence_manifest_and_reviews(&root, &eid)?;
+            let duplicate = reviews.last().is_some_and(|last| {
+                last.get("verdict").and_then(Value::as_str) == Some(verdict.as_str())
+                    && last.get("note").and_then(Value::as_str) == Some(note.as_str())
+            });
+            if !duplicate {
+                let reviewed_at = chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                reviews.push(json!({
+                    "verdict": verdict,
+                    "note": note,
+                    "reviewed_at": reviewed_at,
+                }));
+                let raw = serde_json::to_vec_pretty(&reviews).unwrap_or_default();
+                let tmp = dir.join(format!(".reviews-{}", uuid::Uuid::new_v4().simple()));
+                fs::write(&tmp, &raw).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "inspection_review_save_failed",
+                        format!("Failed to write temp review history: {e}"),
+                    )
+                })?;
+                atomic_publish_file(&tmp, &dir.join("reviews.json")).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "inspection_review_save_failed",
+                        format!("Failed to persist review history: {e}"),
+                    )
+                })?;
+            }
+            let latest = reviews.last().cloned().unwrap_or(Value::Null);
+            let summary = build_evidence_summary(&eid, &manifest, &reviews);
+            Ok((summary, latest))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": "lingtu.inspection.evidence.detail.v1",
+            "ok": true,
+            "evidence_id": evidence_id,
+            "evidence": evidence,
+            "review": review,
+            "ts": unix_now_s(),
+        }),
+    )
 }
