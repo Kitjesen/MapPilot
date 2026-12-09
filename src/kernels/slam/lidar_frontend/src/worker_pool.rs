@@ -4,13 +4,27 @@
 //! keeping stack-borrowed slices safe (`unsafe` slice/trampoline details are
 //! isolated strictly inside this module).
 
+use std::hint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 const MAX_POOL_THREADS: usize = 6;
+// Short adaptive hybrid spin: keep back-to-back per-scan barriers sub-microsecond
+// without burning cores or blocking on late/sleeping workers.
+const WORKER_SPIN_FAST: u32 = 512;
+const MAIN_SPIN_FAST: u32 = 1_024;
+const WORKER_SPIN_CONTENDED: u32 = 32;
+const MAIN_SPIN_CONTENDED: u32 = 64;
+const CONTENTION_DECAY_STEPS: u32 = 64;
+
+const ACTIVE_MASK: u64 = 0xFFFF;
+const EPOCH_STEP: u64 = 1u64 << 16;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 struct JobDesc {
     data: *const (),
@@ -24,24 +38,19 @@ struct JobDesc {
 unsafe impl Sync for JobDesc {}
 unsafe impl Send for JobDesc {}
 
-#[derive(Clone, Copy)]
-struct JobPtr(NonNull<JobDesc>);
-
-unsafe impl Send for JobPtr {}
-unsafe impl Sync for JobPtr {}
-
-struct PoolState {
-    generation: u64,
-    job: Option<JobPtr>,
-    active_workers: usize,
-}
-
 struct StaticPool {
     total_threads: usize,
     run_lock: Mutex<()>,
-    state_mu: Mutex<PoolState>,
-    state_cv: Condvar,
-    workers_done_cv: Condvar,
+    job_ptr: AtomicUsize,
+    /// Packed `(epoch << 16) | active_workers`:
+    /// - odd `epoch`: job is open (`job_ptr` valid; workers may CAS `active += 1`)
+    /// - even `epoch`: job is closed (no new workers may join; main waits only for `active == 0`)
+    state: CachePadded<AtomicU64>,
+    sleeping_workers: CachePadded<AtomicUsize>,
+    main_sleeping: CachePadded<AtomicBool>,
+    contention_decay: AtomicU32,
+    sleep_mu: Mutex<()>,
+    work_cv: Condvar,
     done_mu: Mutex<()>,
     done_cv: Condvar,
 }
@@ -68,13 +77,13 @@ fn pool() -> &'static StaticPool {
         let inner = Box::new(StaticPool {
             total_threads,
             run_lock: Mutex::new(()),
-            state_mu: Mutex::new(PoolState {
-                generation: 0,
-                job: None,
-                active_workers: 0,
-            }),
-            state_cv: Condvar::new(),
-            workers_done_cv: Condvar::new(),
+            job_ptr: AtomicUsize::new(0),
+            state: CachePadded(AtomicU64::new(0)),
+            sleeping_workers: CachePadded(AtomicUsize::new(0)),
+            main_sleeping: CachePadded(AtomicBool::new(false)),
+            contention_decay: AtomicU32::new(0),
+            sleep_mu: Mutex::new(()),
+            work_cv: Condvar::new(),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
         });
@@ -114,37 +123,81 @@ fn run_job_loop(pool_ref: &StaticPool, job: &JobDesc) {
         if res.is_err() {
             job.panicked.store(true, Ordering::Release);
         }
-        if job.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _done_guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if job.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && pool_ref.main_sleeping.0.load(Ordering::SeqCst)
+        {
+            let _guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.done_cv.notify_one();
         }
     }
 }
 
-fn worker_main(pool_ref: &StaticPool) {
-    let mut seen_gen = 0_u64;
-    let mut state_guard = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+#[inline]
+fn try_join_open_epoch(pool_ref: &StaticPool, seen_epoch: u64) -> Option<u64> {
+    let mut s = pool_ref.state.0.load(Ordering::Acquire);
     loop {
-        while state_guard.job.is_none() || state_guard.generation == seen_gen {
-            state_guard = pool_ref
-                .state_cv
-                .wait(state_guard)
-                .unwrap_or_else(|e| e.into_inner());
+        let ep = s >> 16;
+        if (ep & 1) == 0 || ep == seen_epoch {
+            return None;
         }
-        seen_gen = state_guard.generation;
-        let job_ptr = state_guard.job.expect("checked is_some").0;
-        state_guard.active_workers += 1;
-        drop(state_guard);
+        match pool_ref.state.0.compare_exchange_weak(
+            s,
+            s + 1,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(ep),
+            Err(actual) => s = actual,
+        }
+    }
+}
 
-        // SAFETY: Caller keeps `JobDesc` alive on its stack until `state.job` is cleared
-        // AND `state.active_workers` reaches zero.
-        let job_ref = unsafe { job_ptr.as_ref() };
+fn worker_main(pool_ref: &StaticPool) {
+    let mut seen_epoch = 0_u64;
+    loop {
+        let mut joined = try_join_open_epoch(pool_ref, seen_epoch);
+        if joined.is_none() {
+            let spin_limit = if pool_ref.contention_decay.load(Ordering::Relaxed) == 0 {
+                WORKER_SPIN_FAST
+            } else {
+                WORKER_SPIN_CONTENDED
+            };
+            for _ in 0..spin_limit {
+                hint::spin_loop();
+                joined = try_join_open_epoch(pool_ref, seen_epoch);
+                if joined.is_some() {
+                    break;
+                }
+            }
+        }
+        if joined.is_none() {
+            let mut guard = pool_ref.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+            pool_ref.sleeping_workers.0.fetch_add(1, Ordering::SeqCst);
+            loop {
+                if let Some(ep) = try_join_open_epoch(pool_ref, seen_epoch) {
+                    joined = Some(ep);
+                    break;
+                }
+                guard = pool_ref
+                    .work_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            pool_ref.sleeping_workers.0.fetch_sub(1, Ordering::Relaxed);
+        }
+        let ep = joined.unwrap();
+        seen_epoch = ep;
+
+        // SAFETY: `try_join_open_epoch` incremented `active_workers` while `ep` was odd,
+        // and the dispatcher keeps `JobDesc` on its stack until `ep` closes and `active == 0`.
+        let ptr = pool_ref.job_ptr.load(Ordering::Relaxed) as *const JobDesc;
+        let job_ref = unsafe { &*NonNull::new_unchecked(ptr as *mut JobDesc).as_ptr() };
         run_job_loop(pool_ref, job_ref);
 
-        state_guard = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state_guard.active_workers -= 1;
-        if state_guard.active_workers == 0 {
-            pool_ref.workers_done_cv.notify_one();
+        let prev = pool_ref.state.0.fetch_sub(1, Ordering::SeqCst);
+        if (prev & ACTIVE_MASK) == 1 && pool_ref.main_sleeping.0.load(Ordering::SeqCst) {
+            let _guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            pool_ref.done_cv.notify_one();
         }
     }
 }
@@ -171,11 +224,18 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
     // Nested calls (e.g. inside a worker or concurrent test caller) degrade cleanly
     // to sequential execution without risking pool deadlock.
     let Ok(_run_guard) = pool_ref.run_lock.try_lock() else {
+        pool_ref
+            .contention_decay
+            .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
         for idx in 0..num_tasks {
             task_fn(idx);
         }
         return;
     };
+    let decay = pool_ref.contention_decay.load(Ordering::Relaxed);
+    if decay > 0 {
+        pool_ref.contention_decay.store(decay - 1, Ordering::Relaxed);
+    }
 
     let job = JobDesc {
         data: (&task_fn as *const F) as *const (),
@@ -185,35 +245,67 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
         remaining: AtomicUsize::new(num_tasks),
         panicked: AtomicBool::new(false),
     };
-    let job_ptr = JobPtr(NonNull::from(&job));
 
-    {
-        let mut state_guard = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state_guard.generation = state_guard.generation.wrapping_add(1);
-        state_guard.job = Some(job_ptr);
-        pool_ref.state_cv.notify_all();
+    pool_ref
+        .job_ptr
+        .store((&job as *const JobDesc) as usize, Ordering::Relaxed);
+    // Open an odd epoch (`active == 0` is guaranteed because `run_lock` serializes callers).
+    let prev_even = pool_ref.state.0.load(Ordering::Relaxed);
+    let open_state = prev_even.wrapping_add(EPOCH_STEP);
+    pool_ref.state.0.store(open_state, Ordering::SeqCst);
+    if pool_ref.sleeping_workers.0.load(Ordering::SeqCst) > 0 {
+        let _guard = pool_ref.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+        pool_ref.work_cv.notify_all();
     }
 
     run_job_loop(pool_ref, &job);
 
-    {
-        let mut done_guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-        while job.remaining.load(Ordering::Acquire) > 0 {
-            done_guard = pool_ref
-                .done_cv
-                .wait(done_guard)
-                .unwrap_or_else(|e| e.into_inner());
+    let spin_limit = if pool_ref.contention_decay.load(Ordering::Relaxed) == 0 {
+        MAIN_SPIN_FAST
+    } else {
+        MAIN_SPIN_CONTENDED
+    };
+    // Wait for all tasks to complete; idle/late workers that haven't woken up are NOT waited on.
+    if job.remaining.load(Ordering::Acquire) > 0 {
+        for _ in 0..spin_limit {
+            hint::spin_loop();
+            if job.remaining.load(Ordering::Acquire) == 0 {
+                break;
+            }
+        }
+        if job.remaining.load(Ordering::Acquire) > 0 {
+            let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
+            while job.remaining.load(Ordering::SeqCst) > 0 {
+                guard = pool_ref
+                    .done_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            pool_ref.main_sleeping.0.store(false, Ordering::Relaxed);
         }
     }
 
-    {
-        let mut state_guard = pool_ref.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        state_guard.job = None;
-        while state_guard.active_workers > 0 {
-            state_guard = pool_ref
-                .workers_done_cv
-                .wait(state_guard)
-                .unwrap_or_else(|e| e.into_inner());
+    // Close the epoch (odd -> even) so no new worker can read `job_ptr`, then wait only for
+    // workers that already joined this epoch to exit `run_job_loop`.
+    let closed_prev = pool_ref.state.0.fetch_add(EPOCH_STEP, Ordering::SeqCst);
+    if (closed_prev & ACTIVE_MASK) != 0 {
+        for _ in 0..spin_limit {
+            hint::spin_loop();
+            if (pool_ref.state.0.load(Ordering::Acquire) & ACTIVE_MASK) == 0 {
+                break;
+            }
+        }
+        if (pool_ref.state.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+            let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
+            while (pool_ref.state.0.load(Ordering::SeqCst) & ACTIVE_MASK) != 0 {
+                guard = pool_ref
+                    .done_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            pool_ref.main_sleeping.0.store(false, Ordering::Relaxed);
         }
     }
 

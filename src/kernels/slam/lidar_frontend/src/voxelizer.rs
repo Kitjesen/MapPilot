@@ -121,7 +121,6 @@ fn hash_packed_u64(k: u64) -> u64 {
 struct FlatVoxelSet {
     slots: Vec<u64>,
     mask: usize,
-    shift: u32,
     overflow_keys: Vec<[i64; 3]>,
 }
 
@@ -130,7 +129,6 @@ impl FlatVoxelSet {
         Self {
             slots: Vec::new(),
             mask: 0,
-            shift: 63,
             overflow_keys: Vec::new(),
         }
     }
@@ -147,7 +145,7 @@ impl FlatVoxelSet {
         self.mask = needed - 1;
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert_packed(&mut self, pk: u64) -> bool {
         let mut slot = (hash_packed_u64(pk) as usize) & self.mask;
         loop {
@@ -177,6 +175,89 @@ impl FlatVoxelSet {
     }
 }
 
+/// Stable 3-pass (11+11+10 bit) LSD radix sort on the upper 32-bit curvature key.
+/// Because input elements are already strictly ordered by the lower 32-bit point index,
+/// stability preserves tie-break order bit-for-bit with `sort_unstable_by_key(|&(k, _)| k)`.
+fn radix_sort_curv_keys(
+    keys: &mut Vec<(u64, u64)>,
+    tmp: &mut Vec<(u64, u64)>,
+    curv_diff_mask: u32,
+) {
+    let n = keys.len();
+    if n < 256 {
+        keys.sort_unstable_by_key(|&(k, _)| k);
+        return;
+    }
+    let p0 = (curv_diff_mask & 0x7FF) != 0;
+    let p1 = ((curv_diff_mask >> 11) & 0x7FF) != 0;
+    let p2 = (curv_diff_mask >> 22) != 0;
+    if !(p0 || p1 || p2) {
+        return;
+    }
+
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    for &(k, _) in keys.iter() {
+        let c = (k >> 32) as u32;
+        if p0 {
+            h0[(c & 0x7FF) as usize] += 1;
+        }
+        if p1 {
+            h1[((c >> 11) & 0x7FF) as usize] += 1;
+        }
+        if p2 {
+            h2[(c >> 22) as usize] += 1;
+        }
+    }
+
+    tmp.resize(n, (0, 0));
+    let mut in_tmp = false;
+
+    let scatter = |src: &[(u64, u64)],
+                   dst: &mut [(u64, u64)],
+                   hist: &mut [u32],
+                   shift: u32,
+                   mask: u32| {
+        let mut sum = 0u32;
+        for c in hist.iter_mut() {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &item in src {
+            let bucket = (((item.0 >> 32) as u32 >> shift) & mask) as usize;
+            let pos = hist[bucket] as usize;
+            hist[bucket] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+    };
+
+    if p0 {
+        scatter(keys, tmp, &mut h0, 0, 0x7FF);
+        in_tmp = true;
+    }
+    if p1 {
+        if in_tmp {
+            scatter(tmp, keys, &mut h1, 11, 0x7FF);
+        } else {
+            scatter(keys, tmp, &mut h1, 11, 0x7FF);
+        }
+        in_tmp = !in_tmp;
+    }
+    if p2 {
+        if in_tmp {
+            scatter(tmp, keys, &mut h2, 22, 0x3FF);
+        } else {
+            scatter(keys, tmp, &mut h2, 22, 0x3FF);
+        }
+        in_tmp = !in_tmp;
+    }
+    if in_tmp {
+        std::mem::swap(keys, tmp);
+    }
+}
+
 /// Order-preserving IEEE-754 `f32` -> `u32` key matching `curvature_cmp` (normalizing `-0.0` to `+0.0`).
 #[inline(always)]
 fn f32_sortable_u32(v: f32) -> u32 {
@@ -203,12 +284,10 @@ pub struct ScaleAwareVoxelizer {
     voxel_set: FlatVoxelSet,
     finite_indices: Vec<u32>,
     probe_ranges: Vec<f64>,
-    mapping_pairs: Vec<(f32, u32)>,
     mapping_scratch: Vec<u32>,
     sort_keys: Vec<(u64, u64)>,
+    sort_tmp: Vec<(u64, u64)>,
     estimation_scratch: Vec<u32>,
-    map_idx_scratch: Vec<u32>,
-    est_idx_scratch: Vec<u32>,
 }
 
 impl ScaleAwareVoxelizer {
@@ -233,12 +312,10 @@ impl ScaleAwareVoxelizer {
             voxel_set: FlatVoxelSet::new(),
             finite_indices: Vec::new(),
             probe_ranges: Vec::new(),
-            mapping_pairs: Vec::new(),
             mapping_scratch: Vec::new(),
             sort_keys: Vec::new(),
+            sort_tmp: Vec::new(),
             estimation_scratch: Vec::new(),
-            map_idx_scratch: Vec::new(),
-            est_idx_scratch: Vec::new(),
         })
     }
 
@@ -402,6 +479,10 @@ impl ScaleAwareVoxelizer {
         let inv_map_leaf = 2.0 * inv_est_leaf;
         self.voxel_set.prepare(self.finite_indices.len());
         self.sort_keys.clear();
+        let mut first_curv = 0u32;
+        let mut prev_curv = 0u32;
+        let mut curv_diff_mask = 0u32;
+        let mut already_sorted = true;
         for &idx in &self.finite_indices {
             let pt_base = (idx as usize) * stride_floats;
             let base = pt_base + xyz_offset;
@@ -409,12 +490,25 @@ impl ScaleAwareVoxelizer {
             let ky = fast_floor_i64((buf[base + 1] as f64) * inv_map_leaf);
             let kz = fast_floor_i64((buf[base + 2] as f64) * inv_map_leaf);
             if self.voxel_set.insert([kx, ky, kz]) {
-                let curv_key = f32_sortable_u32(buf[pt_base + curvature_offset]) as u64;
+                let curv_u32 = f32_sortable_u32(buf[pt_base + curvature_offset]);
+                if self.sort_keys.is_empty() {
+                    first_curv = curv_u32;
+                    prev_curv = curv_u32;
+                } else {
+                    curv_diff_mask |= curv_u32 ^ first_curv;
+                    if curv_u32 < prev_curv {
+                        already_sorted = false;
+                    }
+                    prev_curv = curv_u32;
+                }
                 let est_pk = pack_fast_voxel_key(kx >> 1, ky >> 1, kz >> 1).unwrap_or(0);
-                self.sort_keys.push(((curv_key << 32) | (idx as u64), est_pk));
+                self.sort_keys
+                    .push((((curv_u32 as u64) << 32) | (idx as u64), est_pk));
             }
         }
-        self.sort_keys.sort_unstable_by_key(|&(k, _)| k);
+        if !already_sorted {
+            radix_sort_curv_keys(&mut self.sort_keys, &mut self.sort_tmp, curv_diff_mask);
+        }
         self.mapping_scratch.clear();
         self.mapping_scratch.reserve(self.sort_keys.len());
 
@@ -490,11 +584,7 @@ impl ScaleAwareVoxelizer {
         let float_slice = unsafe {
             std::slice::from_raw_parts(points.as_ptr() as *const f32, points.len() * 8)
         };
-        let mut map_idx = std::mem::take(&mut self.map_idx_scratch);
-        let mut est_idx = std::mem::take(&mut self.est_idx_scratch);
-        map_idx.resize(points.len(), 0);
-        est_idx.resize(points.len(), 0);
-        let result = self.process_strided_indices(
+        let stats = self.process_strided_core(
             float_slice,
             points.len(),
             8,
@@ -502,24 +592,19 @@ impl ScaleAwareVoxelizer {
             7,
             scan_end_time,
             blind_distance,
-            &mut map_idx,
-            &mut est_idx,
-        );
-        self.map_idx_scratch = map_idx;
-        self.est_idx_scratch = est_idx;
-        let stats = result?;
+        )?;
         if mapping_out.len() < stats.mapping_count || estimation_out.len() < stats.estimation_count {
             return Err("output point capacity too small");
         }
         for (dst, &idx) in mapping_out[..stats.mapping_count]
             .iter_mut()
-            .zip(&self.map_idx_scratch[..stats.mapping_count])
+            .zip(&self.mapping_scratch[..stats.mapping_count])
         {
             *dst = points[idx as usize];
         }
         for (dst, &idx) in estimation_out[..stats.estimation_count]
             .iter_mut()
-            .zip(&self.est_idx_scratch[..stats.estimation_count])
+            .zip(&self.estimation_scratch[..stats.estimation_count])
         {
             *dst = points[idx as usize];
         }
@@ -569,8 +654,10 @@ pub fn adaptive_voxel_step(
     voxel.clamp(cfg.min_voxel, cfg.max_voxel)
 }
 
+/// Lazy `f64` centroid accumulator allocated only for voxels receiving `>= 2` points.
+/// Single-point voxels write directly to `out[out_idx]` with zero `f64` conversion or second pass.
 #[derive(Clone, Copy, Default)]
-struct VoxelCentroidAccum {
+struct MultiCentroidAccum {
     x: f64,
     y: f64,
     z: f64,
@@ -579,6 +666,7 @@ struct VoxelCentroidAccum {
     ny: f64,
     nz: f64,
     curvature: f64,
+    out_idx: u32,
     count: u32,
 }
 
@@ -588,13 +676,16 @@ struct CentroidFilterScratch {
     indices: Vec<u32>,
     mask: usize,
     overflow: Vec<([i64; 3], u32)>,
-    accums: Vec<VoxelCentroidAccum>,
+    /// `0` = single-point voxel (already finalized in `out[out_idx]`); `k + 1` = `multi[k]`.
+    accum_ref: Vec<u32>,
+    multi: Vec<MultiCentroidAccum>,
 }
 
 impl CentroidFilterScratch {
     fn prepare(&mut self, point_count: usize) {
         self.overflow.clear();
-        self.accums.clear();
+        self.accum_ref.clear();
+        self.multi.clear();
         let needed = (point_count.saturating_mul(2)).max(64).next_power_of_two();
         if self.packed_keys.len() < needed {
             self.packed_keys.clear();
@@ -655,11 +746,10 @@ pub fn voxel_centroid_filter_strided(
     // Non-positive or non-finite leaf retains finite non-blind points in order without downsampling.
     if !(leaf_size > 0.0) || !leaf_size.is_finite() {
         let mut written = 0usize;
-        for i in 0..point_count {
-            let base = i * stride_floats;
-            let x = buf[base + xyz_offset] as f64;
-            let y = buf[base + xyz_offset + 1] as f64;
-            let z = buf[base + xyz_offset + 2] as f64;
+        for chunk in buf[..needed].chunks_exact(stride_floats) {
+            let x = chunk[xyz_offset] as f64;
+            let y = chunk[xyz_offset + 1] as f64;
+            let z = chunk[xyz_offset + 2] as f64;
             let r2 = x * x + y * y + z * z;
             if !r2.is_finite() || r2 < blind_sq {
                 continue;
@@ -668,14 +758,14 @@ pub fn voxel_centroid_filter_strided(
                 return Err("output capacity too small for filtered points");
             }
             out[written] = LtSlamPoint {
-                x: buf[base + xyz_offset],
-                y: buf[base + xyz_offset + 1],
-                z: buf[base + xyz_offset + 2],
-                intensity: buf[base + intensity_offset],
-                normal_x: buf[base + normal_offset],
-                normal_y: buf[base + normal_offset + 1],
-                normal_z: buf[base + normal_offset + 2],
-                curvature: buf[base + curvature_offset],
+                x: chunk[xyz_offset],
+                y: chunk[xyz_offset + 1],
+                z: chunk[xyz_offset + 2],
+                intensity: chunk[intensity_offset],
+                normal_x: chunk[normal_offset],
+                normal_y: chunk[normal_offset + 1],
+                normal_z: chunk[normal_offset + 2],
+                curvature: chunk[curvature_offset],
             };
             written += 1;
         }
@@ -691,45 +781,53 @@ pub fn voxel_centroid_filter_strided(
             ref mut packed_keys,
             ref mut indices,
             ref mut overflow,
-            ref mut accums,
+            ref mut accum_ref,
+            ref mut multi,
             ..
         } = *scratch;
 
+        let out_cap = out.len();
+        let mut n_out = 0usize;
+
         for i in 0..point_count {
             let base = i * stride_floats;
-            let x = buf[base + xyz_offset] as f64;
-            let y = buf[base + xyz_offset + 1] as f64;
-            let z = buf[base + xyz_offset + 2] as f64;
+            let xf = buf[base + xyz_offset];
+            let yf = buf[base + xyz_offset + 1];
+            let zf = buf[base + xyz_offset + 2];
+            let x = xf as f64;
+            let y = yf as f64;
+            let z = zf as f64;
             let r2 = x * x + y * y + z * z;
             if !r2.is_finite() || r2 < blind_sq {
                 continue;
             }
 
-            let key = [
-                fast_floor_i64(x * inv_leaf),
-                fast_floor_i64(y * inv_leaf),
-                fast_floor_i64(z * inv_leaf),
-            ];
-            let make_first = || VoxelCentroidAccum {
-                x,
-                y,
-                z,
-                intensity: buf[base + intensity_offset] as f64,
-                nx: buf[base + normal_offset] as f64,
-                ny: buf[base + normal_offset + 1] as f64,
-                nz: buf[base + normal_offset + 2] as f64,
-                curvature: buf[base + curvature_offset] as f64,
-                count: 1,
-            };
-            let existing = if let Some(pk) = pack_fast_voxel_key(key[0], key[1], key[2]) {
+            let kx = fast_floor_i64(x * inv_leaf);
+            let ky = fast_floor_i64(y * inv_leaf);
+            let kz = fast_floor_i64(z * inv_leaf);
+            let existing = if let Some(pk) = pack_fast_voxel_key(kx, ky, kz) {
                 let mut slot = (hash_packed_u64(pk) as usize) & mask;
                 loop {
                     let cur = packed_keys[slot];
                     if cur == 0 {
-                        let new_idx = accums.len() as u32;
+                        if n_out >= out_cap {
+                            return Err("output capacity too small for downsampled voxels");
+                        }
+                        let new_idx = n_out as u32;
                         packed_keys[slot] = pk;
                         indices[slot] = new_idx;
-                        accums.push(make_first());
+                        out[n_out] = LtSlamPoint {
+                            x: xf,
+                            y: yf,
+                            z: zf,
+                            intensity: buf[base + intensity_offset],
+                            normal_x: buf[base + normal_offset],
+                            normal_y: buf[base + normal_offset + 1],
+                            normal_z: buf[base + normal_offset + 2],
+                            curvature: buf[base + curvature_offset],
+                        };
+                        accum_ref.push(0);
+                        n_out += 1;
                         break None;
                     }
                     if cur == pk {
@@ -737,59 +835,79 @@ pub fn voxel_centroid_filter_strided(
                     }
                     slot = (slot + 1) & mask;
                 }
-            } else if let Some(&(_, idx)) = overflow.iter().find(|&&(k, _)| k == key) {
-                Some(idx as usize)
             } else {
-                let new_idx = accums.len() as u32;
-                overflow.push((key, new_idx));
-                accums.push(make_first());
-                None
+                let key = [kx, ky, kz];
+                if let Some(&(_, idx)) = overflow.iter().find(|&&(k, _)| k == key) {
+                    Some(idx as usize)
+                } else {
+                    if n_out >= out_cap {
+                        return Err("output capacity too small for downsampled voxels");
+                    }
+                    let new_idx = n_out as u32;
+                    overflow.push((key, new_idx));
+                    out[n_out] = LtSlamPoint {
+                        x: xf,
+                        y: yf,
+                        z: zf,
+                        intensity: buf[base + intensity_offset],
+                        normal_x: buf[base + normal_offset],
+                        normal_y: buf[base + normal_offset + 1],
+                        normal_z: buf[base + normal_offset + 2],
+                        curvature: buf[base + curvature_offset],
+                    };
+                    accum_ref.push(0);
+                    n_out += 1;
+                    None
+                }
             };
 
-            if let Some(acc_idx) = existing {
-                let acc = &mut accums[acc_idx];
-                acc.x += x;
-                acc.y += y;
-                acc.z += z;
-                acc.intensity += buf[base + intensity_offset] as f64;
-                acc.nx += buf[base + normal_offset] as f64;
-                acc.ny += buf[base + normal_offset + 1] as f64;
-                acc.nz += buf[base + normal_offset + 2] as f64;
-                acc.curvature += buf[base + curvature_offset] as f64;
-                acc.count += 1;
+            if let Some(out_idx) = existing {
+                let r = accum_ref[out_idx];
+                if r == 0 {
+                    let first = out[out_idx];
+                    let m_idx = multi.len();
+                    multi.push(MultiCentroidAccum {
+                        x: (first.x as f64) + x,
+                        y: (first.y as f64) + y,
+                        z: (first.z as f64) + z,
+                        intensity: (first.intensity as f64) + (buf[base + intensity_offset] as f64),
+                        nx: (first.normal_x as f64) + (buf[base + normal_offset] as f64),
+                        ny: (first.normal_y as f64) + (buf[base + normal_offset + 1] as f64),
+                        nz: (first.normal_z as f64) + (buf[base + normal_offset + 2] as f64),
+                        curvature: (first.curvature as f64) + (buf[base + curvature_offset] as f64),
+                        out_idx: out_idx as u32,
+                        count: 2,
+                    });
+                    accum_ref[out_idx] = (m_idx + 1) as u32;
+                } else {
+                    let acc = &mut multi[(r - 1) as usize];
+                    acc.x += x;
+                    acc.y += y;
+                    acc.z += z;
+                    acc.intensity += buf[base + intensity_offset] as f64;
+                    acc.nx += buf[base + normal_offset] as f64;
+                    acc.ny += buf[base + normal_offset + 1] as f64;
+                    acc.nz += buf[base + normal_offset + 2] as f64;
+                    acc.curvature += buf[base + curvature_offset] as f64;
+                    acc.count += 1;
+                }
             }
         }
 
-        if out.len() < accums.len() {
-            return Err("output capacity too small for downsampled voxels");
+        for acc in multi.iter() {
+            let inv_n = 1.0 / (acc.count as f64);
+            out[acc.out_idx as usize] = LtSlamPoint {
+                x: (acc.x * inv_n) as f32,
+                y: (acc.y * inv_n) as f32,
+                z: (acc.z * inv_n) as f32,
+                intensity: (acc.intensity * inv_n) as f32,
+                normal_x: (acc.nx * inv_n) as f32,
+                normal_y: (acc.ny * inv_n) as f32,
+                normal_z: (acc.nz * inv_n) as f32,
+                curvature: (acc.curvature * inv_n) as f32,
+            };
         }
-        for (dst, acc) in out[..accums.len()].iter_mut().zip(accums.iter()) {
-            if acc.count == 1 {
-                *dst = LtSlamPoint {
-                    x: acc.x as f32,
-                    y: acc.y as f32,
-                    z: acc.z as f32,
-                    intensity: acc.intensity as f32,
-                    normal_x: acc.nx as f32,
-                    normal_y: acc.ny as f32,
-                    normal_z: acc.nz as f32,
-                    curvature: acc.curvature as f32,
-                };
-            } else {
-                let inv_n = 1.0 / (acc.count as f64);
-                *dst = LtSlamPoint {
-                    x: (acc.x * inv_n) as f32,
-                    y: (acc.y * inv_n) as f32,
-                    z: (acc.z * inv_n) as f32,
-                    intensity: (acc.intensity * inv_n) as f32,
-                    normal_x: (acc.nx * inv_n) as f32,
-                    normal_y: (acc.ny * inv_n) as f32,
-                    normal_z: (acc.nz * inv_n) as f32,
-                    curvature: (acc.curvature * inv_n) as f32,
-                };
-            }
-        }
-        Ok(accums.len())
+        Ok(n_out)
     })
 }
 

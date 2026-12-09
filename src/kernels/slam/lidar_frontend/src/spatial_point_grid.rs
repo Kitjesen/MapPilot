@@ -12,8 +12,39 @@ use crate::deskew::LtSlamPoint;
 use crate::ikd_map::FastHashMap;
 
 const BUCKET_SIZE: f32 = 1.0;
+const INV_BUCKET_SIZE: f32 = 1.0 / BUCKET_SIZE;
 const POINT_DELETE_EPS: f32 = 1.0e-6;
-const MAX_SHELL_RADIUS: i32 = 4;
+const MAX_SHELL_RADIUS: i32 = 3;
+const KEY_BIAS: i64 = 1 << 20;
+const KEY_LIMIT: i64 = 1 << 21;
+const KEY_MASK: u64 = (1u64 << 21) - 1;
+
+#[inline(always)]
+fn fast_floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    i.saturating_sub(i32::from(x < (i as f32)))
+}
+
+#[inline(always)]
+fn pack_bucket_key(k: [i32; 3]) -> Option<u64> {
+    let bx = (k[0] as i64).wrapping_add(KEY_BIAS);
+    let by = (k[1] as i64).wrapping_add(KEY_BIAS);
+    let bz = (k[2] as i64).wrapping_add(KEY_BIAS);
+    if (bx | by | bz) >= 0 && bx < KEY_LIMIT && by < KEY_LIMIT && bz < KEY_LIMIT {
+        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn unpack_bucket_key(pk: u64) -> [i32; 3] {
+    [
+        (((pk >> 42) & KEY_MASK) as i64 - KEY_BIAS) as i32,
+        (((pk >> 21) & KEY_MASK) as i64 - KEY_BIAS) as i32,
+        ((pk & KEY_MASK) as i64 - KEY_BIAS) as i32,
+    ]
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -27,21 +58,21 @@ fn is_finite_point(p: &LtSlamPoint) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
-#[inline]
+#[inline(always)]
 fn bucket_key(x: f32, y: f32, z: f32) -> [i32; 3] {
     [
-        (x / BUCKET_SIZE).floor() as i32,
-        (y / BUCKET_SIZE).floor() as i32,
-        (z / BUCKET_SIZE).floor() as i32,
+        fast_floor_i32(x * INV_BUCKET_SIZE),
+        fast_floor_i32(y * INV_BUCKET_SIZE),
+        fast_floor_i32(z * INV_BUCKET_SIZE),
     ]
 }
 
-#[inline]
-fn voxel_key(p: &LtSlamPoint, ds: f32) -> [i32; 3] {
+#[inline(always)]
+fn voxel_key(p: &LtSlamPoint, inv_ds: f32) -> [i32; 3] {
     [
-        (p.x / ds).floor() as i32,
-        (p.y / ds).floor() as i32,
-        (p.z / ds).floor() as i32,
+        fast_floor_i32(p.x * inv_ds),
+        fast_floor_i32(p.y * inv_ds),
+        fast_floor_i32(p.z * inv_ds),
     ]
 }
 
@@ -100,8 +131,8 @@ fn aabb_min_dist_sq(q: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// SoA bucket keeping hot 12-byte XYZ coords separate from 32-byte full points,
-/// paired with a conservative tight AABB for fast bucket-level k-NN rejection.
+/// Compact bucket keeping hot XYZ coords in a contiguous 12-byte array alongside full points,
+/// paired with a tight AABB for fast bucket-level rejection.
 struct Bucket {
     min_xyz: [f32; 3],
     max_xyz: [f32; 3],
@@ -123,14 +154,14 @@ impl Default for Bucket {
 impl Bucket {
     #[inline]
     fn push(&mut self, pt: LtSlamPoint) {
-        let c = [pt.x, pt.y, pt.z];
-        if c[0] < self.min_xyz[0] { self.min_xyz[0] = c[0]; }
-        if c[1] < self.min_xyz[1] { self.min_xyz[1] = c[1]; }
-        if c[2] < self.min_xyz[2] { self.min_xyz[2] = c[2]; }
-        if c[0] > self.max_xyz[0] { self.max_xyz[0] = c[0]; }
-        if c[1] > self.max_xyz[1] { self.max_xyz[1] = c[1]; }
-        if c[2] > self.max_xyz[2] { self.max_xyz[2] = c[2]; }
-        self.coords.push(c);
+        let (x, y, z) = (pt.x, pt.y, pt.z);
+        if x < self.min_xyz[0] { self.min_xyz[0] = x; }
+        if y < self.min_xyz[1] { self.min_xyz[1] = y; }
+        if z < self.min_xyz[2] { self.min_xyz[2] = z; }
+        if x > self.max_xyz[0] { self.max_xyz[0] = x; }
+        if y > self.max_xyz[1] { self.max_xyz[1] = y; }
+        if z > self.max_xyz[2] { self.max_xyz[2] = z; }
+        self.coords.push([x, y, z]);
         self.points.push(pt);
     }
 
@@ -153,23 +184,24 @@ impl Bucket {
     fn recompute_bounds(&mut self) {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
-        for c in &self.coords {
-            if c[0] < lo[0] { lo[0] = c[0]; }
-            if c[1] < lo[1] { lo[1] = c[1]; }
-            if c[2] < lo[2] { lo[2] = c[2]; }
-            if c[0] > hi[0] { hi[0] = c[0]; }
-            if c[1] > hi[1] { hi[1] = c[1]; }
-            if c[2] > hi[2] { hi[2] = c[2]; }
+        for &[x, y, z] in &self.coords {
+            if x < lo[0] { lo[0] = x; }
+            if y < lo[1] { lo[1] = y; }
+            if z < lo[2] { lo[2] = z; }
+            if x > hi[0] { hi[0] = x; }
+            if y > hi[1] { hi[1] = y; }
+            if z > hi[2] { hi[2] = z; }
         }
         self.min_xyz = lo;
         self.max_xyz = hi;
     }
 }
 
-/// Uniform `1.0 m` spatial hash map storing 3D LiDAR map points.
+/// Uniform `1.0 m` spatial hash map storing 3D LiDAR map points with packed 64-bit keys.
 pub struct SpatialPointGrid {
     downsample_size: f32,
-    buckets: FastHashMap<[i32; 3], Bucket>,
+    buckets: FastHashMap<u64, Bucket>,
+    overflow: FastHashMap<[i32; 3], Bucket>,
     valid_count: usize,
     min_key: [i32; 3],
     max_key: [i32; 3],
@@ -183,6 +215,7 @@ impl SpatialPointGrid {
         Some(Self {
             downsample_size,
             buckets: FastHashMap::default(),
+            overflow: FastHashMap::default(),
             valid_count: 0,
             min_key: [i32::MAX; 3],
             max_key: [i32::MIN; 3],
@@ -199,9 +232,37 @@ impl SpatialPointGrid {
 
     pub fn reset(&mut self) {
         self.buckets.clear();
+        self.overflow.clear();
         self.valid_count = 0;
         self.min_key = [i32::MAX; 3];
         self.max_key = [i32::MIN; 3];
+    }
+
+    #[inline(always)]
+    fn get_bucket(&self, key: [i32; 3]) -> Option<&Bucket> {
+        if let Some(pk) = pack_bucket_key(key) {
+            self.buckets.get(&pk)
+        } else {
+            self.overflow.get(&key)
+        }
+    }
+
+    #[inline(always)]
+    fn get_bucket_mut(&mut self, key: [i32; 3]) -> Option<&mut Bucket> {
+        if let Some(pk) = pack_bucket_key(key) {
+            self.buckets.get_mut(&pk)
+        } else {
+            self.overflow.get_mut(&key)
+        }
+    }
+
+    #[inline(always)]
+    fn remove_bucket(&mut self, key: [i32; 3]) {
+        if let Some(pk) = pack_bucket_key(key) {
+            self.buckets.remove(&pk);
+        } else {
+            self.overflow.remove(&key);
+        }
     }
 
     #[inline]
@@ -229,14 +290,18 @@ impl SpatialPointGrid {
     fn insert_raw(&mut self, pt: LtSlamPoint) {
         let key = bucket_key(pt.x, pt.y, pt.z);
         self.expand_bounds(key);
-        self.buckets.entry(key).or_default().push(pt);
+        if let Some(pk) = pack_bucket_key(key) {
+            self.buckets.entry(pk).or_default().push(pt);
+        } else {
+            self.overflow.entry(key).or_default().push(pt);
+        }
         self.valid_count += 1;
     }
 
     /// Replaces all stored points with `points` (skipping non-finite entries).
     pub fn build(&mut self, points: &[LtSlamPoint]) {
         self.reset();
-        self.buckets.reserve(points.len() / 8);
+        self.buckets.reserve(points.len() / 16);
         for &pt in points {
             if is_finite_point(&pt) {
                 self.insert_raw(pt);
@@ -259,13 +324,14 @@ impl SpatialPointGrid {
         }
 
         let ds = self.downsample_size;
+        let inv_ds = 1.0 / ds;
         let eps = 1.0e-5_f32 * ds;
         let mut inserted = 0usize;
         for &pt in points {
             if !is_finite_point(&pt) {
                 continue;
             }
-            let vk = voxel_key(&pt, ds);
+            let vk = voxel_key(&pt, inv_ds);
             let vc = [
                 (vk[0] as f32 + 0.5) * ds,
                 (vk[1] as f32 + 0.5) * ds,
@@ -276,8 +342,8 @@ impl SpatialPointGrid {
             for axis in 0..3 {
                 let lo = vk[axis] as f32 * ds;
                 let hi = lo + ds;
-                bmin[axis] = (lo / BUCKET_SIZE).floor() as i32;
-                bmax[axis] = (((hi - eps) / BUCKET_SIZE).ceil() as i32 - 1).max(bmin[axis]);
+                bmin[axis] = fast_floor_i32(lo * INV_BUCKET_SIZE);
+                bmax[axis] = (((hi - eps) * INV_BUCKET_SIZE).ceil() as i32 - 1).max(bmin[axis]);
             }
 
             let mut best = pt;
@@ -288,10 +354,10 @@ impl SpatialPointGrid {
                     for bz in bmin[2]..=bmax[2] {
                         let bkey = [bx, by, bz];
                         let mut became_empty = false;
-                        if let Some(bucket) = self.buckets.get_mut(&bkey) {
+                        if let Some(bucket) = self.get_bucket_mut(bkey) {
                             let mut idx = 0usize;
                             while idx < bucket.len() {
-                                if voxel_key(&bucket.points[idx], ds) == vk {
+                                if voxel_key(&bucket.points[idx], inv_ds) == vk {
                                     let existing = bucket.swap_remove(idx);
                                     removed += 1;
                                     let d2 = dist_sq_arr(&existing, vc);
@@ -308,7 +374,7 @@ impl SpatialPointGrid {
                             became_empty = bucket.is_empty();
                         }
                         if became_empty {
-                            self.buckets.remove(&bkey);
+                            self.remove_bucket(bkey);
                         }
                     }
                 }
@@ -330,7 +396,8 @@ impl SpatialPointGrid {
             }
             let key = bucket_key(pt.x, pt.y, pt.z);
             let mut became_empty = false;
-            if let Some(bucket) = self.buckets.get_mut(&key) {
+            let mut removed = false;
+            if let Some(bucket) = self.get_bucket_mut(key) {
                 if let Some(pos) = bucket.points.iter().position(|p| {
                     (p.x - pt.x).abs() <= POINT_DELETE_EPS
                         && (p.y - pt.y).abs() <= POINT_DELETE_EPS
@@ -338,12 +405,15 @@ impl SpatialPointGrid {
                 }) {
                     bucket.swap_remove(pos);
                     deleted += 1;
-                    self.valid_count -= 1;
+                    removed = true;
                 }
                 became_empty = bucket.is_empty();
             }
+            if removed {
+                self.valid_count -= 1;
+            }
             if became_empty {
-                self.buckets.remove(&key);
+                self.remove_bucket(key);
             }
         }
         deleted
@@ -354,7 +424,7 @@ impl SpatialPointGrid {
             return 0;
         }
         let mut deleted = 0usize;
-        self.buckets.retain(|&key, bucket| {
+        let mut retain_bucket = |key: [i32; 3], bucket: &mut Bucket| -> bool {
             let bmin = [
                 key[0] as f32 * BUCKET_SIZE,
                 key[1] as f32 * BUCKET_SIZE,
@@ -410,7 +480,12 @@ impl SpatialPointGrid {
                 }
                 true
             }
-        });
+        };
+        self.buckets
+            .retain(|&pk, bucket| retain_bucket(unpack_bucket_key(pk), bucket));
+        if !self.overflow.is_empty() {
+            self.overflow.retain(|&key, bucket| retain_bucket(key, bucket));
+        }
         self.valid_count = self.valid_count.saturating_sub(deleted);
         deleted
     }
@@ -430,14 +505,14 @@ impl SpatialPointGrid {
             {
                 return;
             }
-            lo[axis] = (bbox.vertex_min[axis] / BUCKET_SIZE).floor() as i32;
-            hi[axis] = (((bbox.vertex_max[axis] - 1.0e-6) / BUCKET_SIZE).ceil() as i32 - 1)
+            lo[axis] = fast_floor_i32(bbox.vertex_min[axis] * INV_BUCKET_SIZE);
+            hi[axis] = (((bbox.vertex_max[axis] - 1.0e-6) * INV_BUCKET_SIZE).ceil() as i32 - 1)
                 .max(lo[axis]);
         }
         for bx in lo[0]..=hi[0] {
             for by in lo[1]..=hi[1] {
                 for bz in lo[2]..=hi[2] {
-                    if let Some(bucket) = self.buckets.get(&[bx, by, bz]) {
+                    if let Some(bucket) = self.get_bucket([bx, by, bz]) {
                         for &pt in &bucket.points {
                             if box_contains_point(bbox, &pt) {
                                 out.push(pt);
@@ -475,8 +550,6 @@ impl SpatialPointGrid {
         } else {
             f64::INFINITY
         };
-        let mut found = 0usize;
-
         let max_d2_f32 = if max_d2_f64 >= (f32::MAX as f64) {
             f32::INFINITY
         } else {
@@ -492,6 +565,22 @@ impl SpatialPointGrid {
         let qy = query[1];
         let qz = query[2];
 
+        // Fast deferred-copy path for small `k` (all SLAM plane-fit queries use `k = 5`):
+        // avoids reading 32-byte `LtSlamPoint` or swapping `out_pts` for evicted candidates.
+        if k <= 8 {
+            return self.nearest_search_small_k(
+                query,
+                k,
+                max_dist,
+                max_d2_f64,
+                max_d2_f32,
+                out_pts,
+                out_d2,
+            );
+        }
+
+        let mut found = 0usize;
+
         let consider_bucket = |bucket: &Bucket,
                                found: &mut usize,
                                out_pts: &mut [LtSlamPoint],
@@ -505,10 +594,10 @@ impl SpatialPointGrid {
             }
             let coords = &bucket.coords;
             let pts = &bucket.points;
-            for (idx, c) in coords.iter().enumerate() {
-                let dx = c[0] - qx;
-                let dy = c[1] - qy;
-                let dz = c[2] - qz;
+            for (idx, &[px, py, pz]) in coords.iter().enumerate() {
+                let dx = px - qx;
+                let dy = py - qy;
+                let dz = pz - qz;
                 let d2 = dx * dx + dy * dy + dz * dz;
                 if d2 > limit_f32 {
                     continue;
@@ -555,14 +644,29 @@ impl SpatialPointGrid {
         };
 
         let qk = bucket_key(query[0], query[1], query[2]);
+        if let Some(home) = self.get_bucket(qk) {
+            consider_bucket(home, &mut found, out_pts, out_d2);
+        }
+        if qk[0] <= self.min_key[0]
+            && qk[0] >= self.max_key[0]
+            && qk[1] <= self.min_key[1]
+            && qk[1] >= self.max_key[1]
+            && qk[2] <= self.min_key[2]
+            && qk[2] >= self.max_key[2]
+        {
+            return found;
+        }
+
         let max_r_by_dist = if max_dist.is_finite() {
-            (max_dist / BUCKET_SIZE as f64).ceil().min(MAX_SHELL_RADIUS as f64) as i32
+            (max_dist * (INV_BUCKET_SIZE as f64))
+                .ceil()
+                .min(MAX_SHELL_RADIUS as f64) as i32
         } else {
             MAX_SHELL_RADIUS
         };
 
         let mut completed_by_shell = false;
-        for r in 0..=max_r_by_dist {
+        for r in 1..=max_r_by_dist {
             let shell_min_d2 = if r <= 1 {
                 0.0_f64
             } else {
@@ -607,7 +711,7 @@ impl SpatialPointGrid {
                                 if b_d2 > cur_limit {
                                     continue;
                                 }
-                                if let Some(vec) = self.buckets.get(&[bx, by, bz]) {
+                                if let Some(vec) = self.get_bucket([bx, by, bz]) {
                                     consider_bucket(vec, &mut found, out_pts, out_d2);
                                     if found == k {
                                         cur_limit = (out_d2[k - 1] as f64).min(max_d2_f64);
@@ -616,9 +720,7 @@ impl SpatialPointGrid {
                             }
                         } else {
                             // Only the two Z faces (qk[2] - r, qk[2] + r) lie on shell `r`.
-                            let z_faces = [qk[2] - r, qk[2] + r];
-                            let n_faces = if r == 0 { 1 } else { 2 };
-                            for &bz in &z_faces[..n_faces] {
+                            for bz in [qk[2] - r, qk[2] + r] {
                                 if bz < z0 || bz > z1 {
                                     continue;
                                 }
@@ -626,7 +728,7 @@ impl SpatialPointGrid {
                                 if b_d2 > cur_limit {
                                     continue;
                                 }
-                                if let Some(vec) = self.buckets.get(&[bx, by, bz]) {
+                                if let Some(vec) = self.get_bucket([bx, by, bz]) {
                                     consider_bucket(vec, &mut found, out_pts, out_d2);
                                     if found == k {
                                         cur_limit = (out_d2[k - 1] as f64).min(max_d2_f64);
@@ -655,23 +757,29 @@ impl SpatialPointGrid {
             let need_fallback = next_shell_min_d2 <= max_d2_f64
                 && (found < k || next_shell_min_d2 <= out_d2[k - 1] as f64);
             if need_fallback {
-                for (&key, vec) in &self.buckets {
+                let mut visit_far = |key: [i32; 3], vec: &Bucket| {
                     if (key[0] - qk[0])
                         .abs()
                         .max((key[1] - qk[1]).abs())
                         .max((key[2] - qk[2]).abs())
                         <= max_r_by_dist
                     {
-                        continue;
+                        return;
                     }
                     let b_d2 = bucket_min_dist_sq(query, key) as f64;
                     if b_d2 > max_d2_f64 {
-                        continue;
+                        return;
                     }
                     if found == k && b_d2 > out_d2[k - 1] as f64 {
-                        continue;
+                        return;
                     }
                     consider_bucket(vec, &mut found, out_pts, out_d2);
+                };
+                for (&pk, vec) in &self.buckets {
+                    visit_far(unpack_bucket_key(pk), vec);
+                }
+                for (&key, vec) in &self.overflow {
+                    visit_far(key, vec);
                 }
             }
         }
@@ -679,10 +787,450 @@ impl SpatialPointGrid {
         found
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn nearest_search_small_k<'a>(
+        &'a self,
+        query: [f32; 3],
+        k: usize,
+        max_dist: f64,
+        max_d2_f64: f64,
+        max_d2_f32: f32,
+        out_pts: &mut [LtSlamPoint],
+        out_d2: &mut [f32],
+    ) -> usize {
+        let qx = query[0];
+        let qy = query[1];
+        let qz = query[2];
+        let last = k - 1;
+        let mut found = 0usize;
+        let mut top_d2 = [f32::INFINITY; 8];
+        let mut top_bkt: [Option<&Bucket>; 8] = [None; 8];
+        let mut top_idx = [0usize; 8];
+
+        #[inline(always)]
+        fn push_candidate<'a>(
+            bucket: &'a Bucket,
+            idx: usize,
+            d2: f32,
+            k: usize,
+            last: usize,
+            max_d2_f64: f64,
+            max_d2_f32: f32,
+            found: &mut usize,
+            full: &mut bool,
+            worst_d2: &mut f32,
+            limit_f32: &mut f32,
+            top_d2: &mut [f32; 8],
+            top_bkt: &mut [Option<&'a Bucket>; 8],
+            top_idx: &mut [usize; 8],
+        ) {
+            if (d2 as f64) > max_d2_f64 {
+                return;
+            }
+            if *full && d2 == *worst_d2 {
+                let pt = &bucket.points[idx];
+                let worst_pt = &top_bkt[last].unwrap().points[top_idx[last]];
+                if cmp_candidate(d2, pt, *worst_d2, worst_pt) != Ordering::Less {
+                    return;
+                }
+            }
+            let insert_at = if !*full {
+                let pos = *found;
+                *found += 1;
+                *full = *found == k;
+                pos
+            } else {
+                last
+            };
+            top_d2[insert_at] = d2;
+            top_bkt[insert_at] = Some(bucket);
+            top_idx[insert_at] = idx;
+            let mut cur = insert_at;
+            while cur > 0 {
+                let prev = cur - 1;
+                let swap = if top_d2[cur] < top_d2[prev] {
+                    true
+                } else if top_d2[cur] == top_d2[prev] {
+                    let cur_pt = &top_bkt[cur].unwrap().points[top_idx[cur]];
+                    let prev_pt = &top_bkt[prev].unwrap().points[top_idx[prev]];
+                    cmp_candidate(top_d2[cur], cur_pt, top_d2[prev], prev_pt) == Ordering::Less
+                } else {
+                    false
+                };
+                if !swap {
+                    break;
+                }
+                top_d2.swap(cur, prev);
+                top_bkt.swap(cur, prev);
+                top_idx.swap(cur, prev);
+                cur = prev;
+            }
+            if *full {
+                *worst_d2 = top_d2[last];
+                *limit_f32 = (*worst_d2).min(max_d2_f32);
+            }
+        }
+
+        let consider_bucket = |bucket: &'a Bucket,
+                               found: &mut usize,
+                               top_d2: &mut [f32; 8],
+                               top_bkt: &mut [Option<&'a Bucket>; 8],
+                               top_idx: &mut [usize; 8]| {
+            let mut full = *found == k;
+            let mut worst_d2 = if full { top_d2[last] } else { f32::INFINITY };
+            let mut limit_f32 = worst_d2.min(max_d2_f32);
+            if aabb_min_dist_sq(query, bucket.min_xyz, bucket.max_xyz) > limit_f32 {
+                return;
+            }
+            let coords = &bucket.coords;
+            let chunks = coords.chunks_exact(4);
+            let rem = chunks.remainder();
+            let mut base = 0usize;
+            for ch in chunks {
+                let dx0 = ch[0][0] - qx;
+                let dy0 = ch[0][1] - qy;
+                let dz0 = ch[0][2] - qz;
+                let d0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+
+                let dx1 = ch[1][0] - qx;
+                let dy1 = ch[1][1] - qy;
+                let dz1 = ch[1][2] - qz;
+                let d1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+
+                let dx2 = ch[2][0] - qx;
+                let dy2 = ch[2][1] - qy;
+                let dz2 = ch[2][2] - qz;
+                let d2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
+
+                let dx3 = ch[3][0] - qx;
+                let dy3 = ch[3][1] - qy;
+                let dz3 = ch[3][2] - qz;
+                let d3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+
+                if (d0 <= limit_f32) | (d1 <= limit_f32) | (d2 <= limit_f32) | (d3 <= limit_f32) {
+                    if d0 <= limit_f32 {
+                        push_candidate(
+                            bucket, base, d0, k, last, max_d2_f64, max_d2_f32, found, &mut full,
+                            &mut worst_d2, &mut limit_f32, top_d2, top_bkt, top_idx,
+                        );
+                    }
+                    if d1 <= limit_f32 {
+                        push_candidate(
+                            bucket, base + 1, d1, k, last, max_d2_f64, max_d2_f32, found,
+                            &mut full, &mut worst_d2, &mut limit_f32, top_d2, top_bkt, top_idx,
+                        );
+                    }
+                    if d2 <= limit_f32 {
+                        push_candidate(
+                            bucket, base + 2, d2, k, last, max_d2_f64, max_d2_f32, found,
+                            &mut full, &mut worst_d2, &mut limit_f32, top_d2, top_bkt, top_idx,
+                        );
+                    }
+                    if d3 <= limit_f32 {
+                        push_candidate(
+                            bucket, base + 3, d3, k, last, max_d2_f64, max_d2_f32, found,
+                            &mut full, &mut worst_d2, &mut limit_f32, top_d2, top_bkt, top_idx,
+                        );
+                    }
+                }
+                base += 4;
+            }
+            for (off, &[px, py, pz]) in rem.iter().enumerate() {
+                let dx = px - qx;
+                let dy = py - qy;
+                let dz = pz - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= limit_f32 {
+                    push_candidate(
+                        bucket, base + off, d2, k, last, max_d2_f64, max_d2_f32, found, &mut full,
+                        &mut worst_d2, &mut limit_f32, top_d2, top_bkt, top_idx,
+                    );
+                }
+            }
+        };
+
+        let qk = bucket_key(qx, qy, qz);
+        if let Some(home) = self.get_bucket(qk) {
+            consider_bucket(home, &mut found, &mut top_d2, &mut top_bkt, &mut top_idx);
+        }
+
+        let in_envelope = !(qk[0] <= self.min_key[0]
+            && qk[0] >= self.max_key[0]
+            && qk[1] <= self.min_key[1]
+            && qk[1] >= self.max_key[1]
+            && qk[2] <= self.min_key[2]
+            && qk[2] >= self.max_key[2]);
+
+        let mut handled_by_aabb = false;
+        if in_envelope && found == k {
+            let mut cur_limit = (top_d2[last] as f64).min(max_d2_f64);
+            if cur_limit < 1.0 {
+                // Exact 1-ring center-out fast path: sort each axis by distance to query face
+                // so the closest face neighbor shrinks `cur_limit` first and prunes edges/corners.
+                let r_bound = (cur_limit.sqrt() as f32) + 1.0e-4;
+                let x0 = fast_floor_i32(qx - r_bound).max(self.min_key[0]);
+                let x1 = fast_floor_i32(qx + r_bound).min(self.max_key[0]);
+                let y0 = fast_floor_i32(qy - r_bound).max(self.min_key[1]);
+                let y1 = fast_floor_i32(qy + r_bound).min(self.max_key[1]);
+                let z0 = fast_floor_i32(qz - r_bound).max(self.min_key[2]);
+                let z1 = fast_floor_i32(qz + r_bound).min(self.max_key[2]);
+                if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                    let order_axis = |q: f32, c: i32, lo: i32, hi: i32| -> ([(i32, f32); 3], usize) {
+                        let mut arr = [(0i32, 0.0f32); 3];
+                        let mut n = 0usize;
+                        if c >= lo && c <= hi {
+                            arr[n] = (c, 0.0);
+                            n += 1;
+                        }
+                        let neg_ok = (c - 1) >= lo && (c - 1) <= hi;
+                        let pos_ok = (c + 1) >= lo && (c + 1) <= hi;
+                        if neg_ok && pos_ok {
+                            let dn = axis_min_dist_sq(q, c - 1);
+                            let dp = axis_min_dist_sq(q, c + 1);
+                            if dn <= dp {
+                                arr[n] = (c - 1, dn);
+                                arr[n + 1] = (c + 1, dp);
+                            } else {
+                                arr[n] = (c + 1, dp);
+                                arr[n + 1] = (c - 1, dn);
+                            }
+                            n += 2;
+                        } else if neg_ok {
+                            arr[n] = (c - 1, axis_min_dist_sq(q, c - 1));
+                            n += 1;
+                        } else if pos_ok {
+                            arr[n] = (c + 1, axis_min_dist_sq(q, c + 1));
+                            n += 1;
+                        }
+                        (arr, n)
+                    };
+                    let (xs, nx) = order_axis(qx, qk[0], x0, x1);
+                    let (ys, ny) = order_axis(qy, qk[1], y0, y1);
+                    let (zs, nz) = order_axis(qz, qk[2], z0, z1);
+                    let all_packed = self.overflow.is_empty()
+                        && (x0 as i64 + KEY_BIAS) >= 0
+                        && (x1 as i64 + KEY_BIAS) < KEY_LIMIT
+                        && (y0 as i64 + KEY_BIAS) >= 0
+                        && (y1 as i64 + KEY_BIAS) < KEY_LIMIT
+                        && (z0 as i64 + KEY_BIAS) >= 0
+                        && (z1 as i64 + KEY_BIAS) < KEY_LIMIT;
+                    if all_packed {
+                        for &(bx, dx2) in &xs[..nx] {
+                            if (dx2 as f64) > cur_limit {
+                                break;
+                            }
+                            let pk_x = ((bx as i64 + KEY_BIAS) as u64) << 42;
+                            for &(by, dy2) in &ys[..ny] {
+                                let dxy2 = dx2 + dy2;
+                                if (dxy2 as f64) > cur_limit {
+                                    break;
+                                }
+                                let pk_xy = pk_x | (((by as i64 + KEY_BIAS) as u64) << 21);
+                                for &(bz, dz2) in &zs[..nz] {
+                                    if bx == qk[0] && by == qk[1] && bz == qk[2] {
+                                        continue;
+                                    }
+                                    if ((dxy2 + dz2) as f64) > cur_limit {
+                                        break;
+                                    }
+                                    let pk = pk_xy | ((bz as i64 + KEY_BIAS) as u64);
+                                    if let Some(vec) = self.buckets.get(&pk) {
+                                        consider_bucket(
+                                            vec,
+                                            &mut found,
+                                            &mut top_d2,
+                                            &mut top_bkt,
+                                            &mut top_idx,
+                                        );
+                                        cur_limit = (top_d2[last] as f64).min(max_d2_f64);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for &(bx, dx2) in &xs[..nx] {
+                            if (dx2 as f64) > cur_limit {
+                                break;
+                            }
+                            for &(by, dy2) in &ys[..ny] {
+                                let dxy2 = dx2 + dy2;
+                                if (dxy2 as f64) > cur_limit {
+                                    break;
+                                }
+                                for &(bz, dz2) in &zs[..nz] {
+                                    if bx == qk[0] && by == qk[1] && bz == qk[2] {
+                                        continue;
+                                    }
+                                    if ((dxy2 + dz2) as f64) > cur_limit {
+                                        break;
+                                    }
+                                    if let Some(vec) = self.get_bucket([bx, by, bz]) {
+                                        consider_bucket(
+                                            vec,
+                                            &mut found,
+                                            &mut top_d2,
+                                            &mut top_bkt,
+                                            &mut top_idx,
+                                        );
+                                        cur_limit = (top_d2[last] as f64).min(max_d2_f64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                handled_by_aabb = true;
+            }
+        }
+
+        if in_envelope && !handled_by_aabb {
+            let max_r_by_dist = if max_dist.is_finite() {
+                (max_dist * (INV_BUCKET_SIZE as f64))
+                    .ceil()
+                    .min(MAX_SHELL_RADIUS as f64) as i32
+            } else {
+                MAX_SHELL_RADIUS
+            };
+            let mut completed_by_shell = false;
+            for r in 1..=max_r_by_dist {
+                let shell_min_d2 = if r <= 1 {
+                    0.0_f64
+                } else {
+                    let s = (r - 1) as f64 * BUCKET_SIZE as f64;
+                    s * s
+                };
+                if shell_min_d2 > max_d2_f64 {
+                    completed_by_shell = true;
+                    break;
+                }
+                if found == k && shell_min_d2 > top_d2[last] as f64 {
+                    completed_by_shell = true;
+                    break;
+                }
+                let x0 = (qk[0] - r).max(self.min_key[0]);
+                let x1 = (qk[0] + r).min(self.max_key[0]);
+                let y0 = (qk[1] - r).max(self.min_key[1]);
+                let y1 = (qk[1] + r).min(self.max_key[1]);
+                let z0 = (qk[2] - r).max(self.min_key[2]);
+                let z1 = (qk[2] + r).min(self.max_key[2]);
+                if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                    let mut cur_limit = if found == k {
+                        (top_d2[last] as f64).min(max_d2_f64)
+                    } else {
+                        max_d2_f64
+                    };
+                    for bx in x0..=x1 {
+                        let dx2 = axis_min_dist_sq(qx, bx);
+                        if (dx2 as f64) > cur_limit {
+                            continue;
+                        }
+                        let on_x = (bx - qk[0]).abs() == r;
+                        for by in y0..=y1 {
+                            let dxy2 = dx2 + axis_min_dist_sq(qy, by);
+                            if (dxy2 as f64) > cur_limit {
+                                continue;
+                            }
+                            let on_xy = on_x || (by - qk[1]).abs() == r;
+                            if on_xy {
+                                for bz in z0..=z1 {
+                                    let b_d2 = (dxy2 + axis_min_dist_sq(qz, bz)) as f64;
+                                    if b_d2 > cur_limit {
+                                        continue;
+                                    }
+                                    if let Some(vec) = self.get_bucket([bx, by, bz]) {
+                                        consider_bucket(
+                                            vec,
+                                            &mut found,
+                                            &mut top_d2,
+                                            &mut top_bkt,
+                                            &mut top_idx,
+                                        );
+                                        if found == k {
+                                            cur_limit = (top_d2[last] as f64).min(max_d2_f64);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for bz in [qk[2] - r, qk[2] + r] {
+                                    if bz < z0 || bz > z1 {
+                                        continue;
+                                    }
+                                    let b_d2 = (dxy2 + axis_min_dist_sq(qz, bz)) as f64;
+                                    if b_d2 > cur_limit {
+                                        continue;
+                                    }
+                                    if let Some(vec) = self.get_bucket([bx, by, bz]) {
+                                        consider_bucket(
+                                            vec,
+                                            &mut found,
+                                            &mut top_d2,
+                                            &mut top_bkt,
+                                            &mut top_idx,
+                                        );
+                                        if found == k {
+                                            cur_limit = (top_d2[last] as f64).min(max_d2_f64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if qk[0] - r <= self.min_key[0]
+                    && qk[0] + r >= self.max_key[0]
+                    && qk[1] - r <= self.min_key[1]
+                    && qk[1] + r >= self.max_key[1]
+                    && qk[2] - r <= self.min_key[2]
+                    && qk[2] + r >= self.max_key[2]
+                {
+                    completed_by_shell = true;
+                    break;
+                }
+            }
+            if !completed_by_shell {
+                let next_shell_min_d2 = (max_r_by_dist as f64 * BUCKET_SIZE as f64).powi(2);
+                let need_fallback = next_shell_min_d2 <= max_d2_f64
+                    && (found < k || next_shell_min_d2 <= top_d2[last] as f64);
+                if need_fallback {
+                    let mut visit_far = |key: [i32; 3], vec: &'a Bucket| {
+                        if (key[0] - qk[0])
+                            .abs()
+                            .max((key[1] - qk[1]).abs())
+                            .max((key[2] - qk[2]).abs())
+                            <= max_r_by_dist
+                        {
+                            return;
+                        }
+                        let b_d2 = bucket_min_dist_sq(query, key) as f64;
+                        if b_d2 > max_d2_f64 {
+                            return;
+                        }
+                        if found == k && b_d2 > top_d2[last] as f64 {
+                            return;
+                        }
+                        consider_bucket(vec, &mut found, &mut top_d2, &mut top_bkt, &mut top_idx);
+                    };
+                    for (&pk, vec) in &self.buckets {
+                        visit_far(unpack_bucket_key(pk), vec);
+                    }
+                    for (&key, vec) in &self.overflow {
+                        visit_far(key, vec);
+                    }
+                }
+            }
+        }
+
+        for i in 0..found {
+            out_d2[i] = top_d2[i];
+            out_pts[i] = top_bkt[i].unwrap().points[top_idx[i]];
+        }
+        found
+    }
+
     /// Copies up to `out_buf.len()` live points into `out_buf` and returns `valid_num()`.
     pub fn snapshot_into(&self, out_buf: &mut [LtSlamPoint]) -> usize {
         let mut written = 0usize;
-        for bucket in self.buckets.values() {
+        for bucket in self.buckets.values().chain(self.overflow.values()) {
             for &pt in &bucket.points {
                 if written < out_buf.len() {
                     out_buf[written] = pt;
