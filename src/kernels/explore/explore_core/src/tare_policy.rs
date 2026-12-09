@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::frontier::{
-    analyze_frontiers, cell_to_world, has_free_line_of_sight, mix64, world_to_cell, GridView,
+    cell_to_world, has_free_line_of_sight, mix64, world_to_cell, FrontierCache, GridView,
     LtExploreCell, LtExplorePose2D, CELL_UNKNOWN,
 };
 use crate::keypose_graph::{KeyposeGraph, LtExploreKeyposeConfig};
@@ -552,9 +552,25 @@ struct CachedFrontierCell {
     covered: bool,
 }
 
+enum KeyposeWork<'a> {
+    Borrowed(&'a KeyposeGraph),
+    Owned(KeyposeGraph),
+}
+
+impl<'a> KeyposeWork<'a> {
+    #[inline]
+    fn as_ref(&self) -> &KeyposeGraph {
+        match self {
+            Self::Borrowed(g) => g,
+            Self::Owned(g) => g,
+        }
+    }
+}
+
 pub struct TarePolicy {
     config: LtExploreTareConfig,
     keyposes: KeyposeGraph,
+    frontier_cache: FrontierCache,
     identity: Option<ExploreMapIdentity>,
     coverage: FastU64Set,
     selected_goals: Vec<LtExplorePose2D>,
@@ -611,6 +627,7 @@ impl TarePolicy {
         Ok(Self {
             config,
             keyposes,
+            frontier_cache: FrontierCache::new(),
             identity: None,
             coverage: FastU64Set::default(),
             selected_goals: Vec::new(),
@@ -640,6 +657,7 @@ impl TarePolicy {
         self.coverage.clear();
         self.selected_goals.clear();
         self.keyposes.reset();
+        self.frontier_cache.clear();
         self.reset_count += 1;
         self.last = ExploreDiagnostics {
             reset_count: self.reset_count,
@@ -687,7 +705,9 @@ impl TarePolicy {
         if input.map_frame.is_empty() || input.map_frame != input.map.frame_id {
             return finish_without_commit(decision, "map_frame_mismatch");
         }
-        if !input.exploration_grid.contract_valid() {
+        if !self.frontier_cache.matches_validated_grid(&input.exploration_grid)
+            && !input.exploration_grid.contract_valid()
+        {
             return finish_without_commit(decision, "invalid_grid_contract");
         }
         if input.exploration_grid.cells.len() > self.config.max_grid_cells {
@@ -739,19 +759,24 @@ impl TarePolicy {
         }
 
         let mut keyposes = if reset {
-            KeyposeGraph::new(self.keyposes.config()).expect("validated keypose config")
+            KeyposeWork::Owned(
+                KeyposeGraph::new(self.keyposes.config()).expect("validated keypose config"),
+            )
+        } else if self.keyposes.would_add_node(input.robot_pose) {
+            KeyposeWork::Owned(self.keyposes.clone())
         } else {
-            self.keyposes.clone()
+            KeyposeWork::Borrowed(&self.keyposes)
         };
-        let mut selected_goals = if reset {
-            Vec::new()
+        let active_selected_goals: &[LtExplorePose2D] = if reset {
+            &[]
         } else {
-            self.selected_goals.clone()
+            &self.selected_goals
         };
+        let mut pushed_goal: Option<LtExplorePose2D> = None;
         let reset_count = self.reset_count + usize::from(reset);
         let mut coverage = CoverageChanges::new(&self.coverage, reset);
 
-        let analysis = analyze_frontiers(
+        let analysis = self.frontier_cache.analyze(
             &input.exploration_grid,
             input.robot_pose,
             self.config.min_frontier_size,
@@ -771,18 +796,22 @@ impl TarePolicy {
             return finish_without_commit(decision, reason);
         }
 
-        if let Err(keypose_reason) = keyposes.update(
-            input.robot_pose,
-            &input.exploration_grid,
-            input.map.generation,
-            &mut cancelled,
-        ) {
-            let reason = if keypose_reason.is_empty() {
-                "keypose_update_failed"
-            } else {
-                keypose_reason
-            };
-            return finish_without_commit(decision, reason);
+        if let KeyposeWork::Owned(ref mut kp) = keyposes {
+            if let Err(keypose_reason) = kp.update(
+                input.robot_pose,
+                &input.exploration_grid,
+                input.map.generation,
+                &mut cancelled,
+            ) {
+                let reason = if keypose_reason.is_empty() {
+                    "keypose_update_failed"
+                } else {
+                    keypose_reason
+                };
+                return finish_without_commit(decision, reason);
+            }
+        } else if cancelled() {
+            return finish_without_commit(decision, "cancelled");
         }
 
         let grid = &input.exploration_grid;
@@ -900,23 +929,46 @@ impl TarePolicy {
         let sensor_range_squared = self.config.sensor_range_m * self.config.sensor_range_m;
 
         if input.map.live {
+            let sensor_range = self.config.sensor_range_m;
+            let (robot_sin_yaw, robot_cos_yaw) = input.robot_pose.yaw.sin_cos();
             for cluster in &analysis.clusters {
                 cluster_cells.clear();
                 cluster_cells.reserve(cluster.cells.len());
+                let mut min_fx = f64::INFINITY;
+                let mut max_fx = f64::NEG_INFINITY;
+                let mut min_fy = f64::INFINITY;
+                let mut max_fy = f64::NEG_INFINITY;
+                let mut total_covered: i32 = 0;
                 for &frontier_cell in &cluster.cells {
                     let (frontier_x, frontier_y) =
                         cell_to_world(grid, frontier_cell.row, frontier_cell.col);
+                    min_fx = min_fx.min(frontier_x);
+                    max_fx = max_fx.max(frontier_x);
+                    min_fy = min_fy.min(frontier_y);
+                    max_fy = max_fy.max(frontier_y);
                     let covered = coverage.contains(coverage_key(
                         frontier_x,
                         frontier_y,
                         self.config.coverage_resolution_m,
                     ));
+                    if covered {
+                        total_covered += 1;
+                    }
                     cluster_cells.push(CachedFrontierCell {
                         x: frontier_x,
                         y: frontier_y,
                         covered,
                     });
                 }
+                // Sort cluster cells along their longer axis so each candidate only visits
+                // the slice within `+-sensor_range` on that axis.
+                let sort_by_x = (max_fx - min_fx) >= (max_fy - min_fy);
+                if sort_by_x {
+                    cluster_cells.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+                } else {
+                    cluster_cells.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+                }
+                let total_cluster_cells = cluster_cells.len() as i32;
                 let (centroid_x, centroid_y) =
                     cell_to_world(grid, cluster.centroid.row, cluster.centroid.col);
                 let mut found = false;
@@ -926,8 +978,27 @@ impl TarePolicy {
                 let min_col = (cluster.centroid.col - radius_cells).max(0);
                 let max_col = (cluster.centroid.col + radius_cells).min(grid.width - 1);
                 for row in min_row..=max_row {
+                    let (_, y) = cell_to_world(grid, row, min_col);
+                    let near_dy = (min_fy - y).max(0.0).max(y - max_fy);
+                    if near_dy * near_dy > sensor_range_squared {
+                        continue;
+                    }
+                    let y_slice = if !sort_by_x {
+                        let lo = cluster_cells.partition_point(|c| c.y < y - sensor_range);
+                        let hi = cluster_cells.partition_point(|c| c.y <= y + sensor_range);
+                        &cluster_cells[lo..hi]
+                    } else {
+                        &cluster_cells[..]
+                    };
+                    if y_slice.is_empty() {
+                        continue;
+                    }
+                    let far_dy = (y - min_fy).abs().max((max_fy - y).abs());
+                    let far_dy_sq = far_dy * far_dy;
+                    let near_dy_sq = near_dy * near_dy;
+                    let row_off = (row as usize) * (grid.width as usize);
                     for col in min_col..=max_col {
-                        let position = grid.index(row, col);
+                        let position = row_off + (col as usize);
                         let route_cost = analysis.travel_distance_m[position];
                         if analysis.reachable[position] == 0
                             || !route_cost.is_finite()
@@ -935,33 +1006,74 @@ impl TarePolicy {
                         {
                             continue;
                         }
-                        let (x, y) = cell_to_world(grid, row, col);
+                        let x = grid.origin_x + (col as f64 + 0.5) * grid.resolution;
                         if recently_visited(x, y, input.visited_goals, self.config.novelty_radius_m)
-                            || recently_visited(x, y, &selected_goals, self.config.novelty_radius_m)
+                            || recently_visited(
+                                x,
+                                y,
+                                active_selected_goals,
+                                self.config.novelty_radius_m,
+                            )
                         {
                             continue;
                         }
 
-                        let mut visible_frontier: i32 = 0;
-                        let mut already_covered: i32 = 0;
-                        for frontier_cell in &cluster_cells {
-                            let dx = frontier_cell.x - x;
-                            let dy = frontier_cell.y - y;
-                            if dx * dx + dy * dy > sensor_range_squared {
-                                continue;
-                            }
-                            visible_frontier += 1;
-                            if frontier_cell.covered {
-                                already_covered += 1;
-                            }
+                        // Exact O(1) AABB reject/accept against sensor circle before slice scan.
+                        let near_dx = (min_fx - x).max(0.0).max(x - max_fx);
+                        if near_dx * near_dx + near_dy_sq > sensor_range_squared {
+                            continue;
                         }
+                        let far_dx = (x - min_fx).abs().max((max_fx - x).abs());
+                        let (visible_frontier, already_covered) =
+                            if far_dx * far_dx + far_dy_sq <= sensor_range_squared {
+                                (total_cluster_cells, total_covered)
+                            } else {
+                                let slice = if sort_by_x {
+                                    let lo = y_slice.partition_point(|c| c.x < x - sensor_range);
+                                    let hi = y_slice.partition_point(|c| c.x <= x + sensor_range);
+                                    &y_slice[lo..hi]
+                                } else {
+                                    y_slice
+                                };
+                                if total_covered == 0 {
+                                    let mut vis: i32 = 0;
+                                    for frontier_cell in slice {
+                                        let dx = frontier_cell.x - x;
+                                        let dy = frontier_cell.y - y;
+                                        if dx * dx + dy * dy <= sensor_range_squared {
+                                            vis += 1;
+                                        }
+                                    }
+                                    (vis, 0)
+                                } else {
+                                    let mut vis: i32 = 0;
+                                    let mut cov: i32 = 0;
+                                    for frontier_cell in slice {
+                                        let dx = frontier_cell.x - x;
+                                        let dy = frontier_cell.y - y;
+                                        if dx * dx + dy * dy <= sensor_range_squared {
+                                            vis += 1;
+                                            if frontier_cell.covered {
+                                                cov += 1;
+                                            }
+                                        }
+                                    }
+                                    (vis, cov)
+                                }
+                            };
                         if visible_frontier <= 0 {
                             continue;
                         }
 
-                        let travel_heading = (y - input.robot_pose.y).atan2(x - input.robot_pose.x);
-                        let momentum =
-                            (1.0 + angle_delta(travel_heading, input.robot_pose.yaw).cos()) * 0.5;
+                        let rdx = x - input.robot_pose.x;
+                        let rdy = y - input.robot_pose.y;
+                        let dist_m = rdx.hypot(rdy);
+                        let cos_delta = if dist_m > 0.0 {
+                            ((rdx * robot_cos_yaw + rdy * robot_sin_yaw) / dist_m).clamp(-1.0, 1.0)
+                        } else {
+                            robot_cos_yaw
+                        };
+                        let momentum = (1.0 + cos_delta) * 0.5;
                         let revisit_penalty =
                             (already_covered as f64) / (visible_frontier as f64);
                         let gain = (visible_frontier - already_covered) as f64;
@@ -989,7 +1101,7 @@ impl TarePolicy {
                                 z: 0.0,
                                 yaw: (centroid_y - y).atan2(centroid_x - x),
                                 score,
-                                distance_m: (x - input.robot_pose.x).hypot(y - input.robot_pose.y),
+                                distance_m: dist_m,
                                 frontier_size: cluster.cells.len() as i32,
                                 covered_frontier_cells: visible_frontier,
                                 route_cost_m: route_cost,
@@ -1045,7 +1157,12 @@ impl TarePolicy {
                 let sample_position = grid.index(sample.row, sample.col);
                 let (x, y) = cell_to_world(grid, sample.row, sample.col);
                 if recently_visited(x, y, input.visited_goals, self.config.novelty_radius_m)
-                    || recently_visited(x, y, &selected_goals, self.config.novelty_radius_m)
+                    || recently_visited(
+                        x,
+                        y,
+                        active_selected_goals,
+                        self.config.novelty_radius_m,
+                    )
                 {
                     continue;
                 }
@@ -1141,7 +1258,7 @@ impl TarePolicy {
             known_coverage_complete
         };
         if exploration_complete {
-            let home = keyposes.home();
+            let home = keyposes.as_ref().home();
             if self.config.return_home_when_done == 0
                 || home.is_none()
                 || pose_distance(input.robot_pose, home.unwrap())
@@ -1151,7 +1268,7 @@ impl TarePolicy {
                 decision.reason = "exploration_complete";
                 decision.diagnostics.phase = "complete";
             } else {
-                decision.route = keyposes.route_home();
+                decision.route = keyposes.as_ref().route_home();
                 if decision.route.len() < 2 {
                     return finish_without_commit(decision, "return_route_unavailable");
                 }
@@ -1205,12 +1322,7 @@ impl TarePolicy {
             } else {
                 "global_route"
             };
-            selected_goals.push(decision.route[0]);
-            let max_history = self.config.max_route_targets.saturating_mul(8);
-            if selected_goals.len() > max_history {
-                let excess = selected_goals.len() - max_history;
-                selected_goals.drain(0..excess);
-            }
+            pushed_goal = Some(decision.route[0]);
         }
 
         if input.map.live {
@@ -1251,7 +1363,7 @@ impl TarePolicy {
             }
         }
 
-        let graph_stats = keyposes.stats();
+        let graph_stats = keyposes.as_ref().stats();
         decision.diagnostics.keypose_nodes = graph_stats.nodes;
         decision.diagnostics.keypose_edges = graph_stats.edges;
         decision.diagnostics.covered_cells = coverage.size();
@@ -1271,9 +1383,21 @@ impl TarePolicy {
         for key in added_cov {
             self.coverage.insert(key);
         }
-        self.keyposes = keyposes;
+        if let KeyposeWork::Owned(kp) = keyposes {
+            self.keyposes = kp;
+        }
         self.identity = Some(input.map.clone());
-        self.selected_goals = selected_goals;
+        if reset {
+            self.selected_goals.clear();
+        }
+        if let Some(goal) = pushed_goal {
+            self.selected_goals.push(goal);
+            let max_history = self.config.max_route_targets.saturating_mul(8);
+            if self.selected_goals.len() > max_history {
+                let excess = self.selected_goals.len() - max_history;
+                self.selected_goals.drain(0..excess);
+            }
+        }
         self.accepted_generation = input.map.generation;
         self.accepted_intent_revision = input.directed_intent_revision;
         self.reset_count = reset_count;

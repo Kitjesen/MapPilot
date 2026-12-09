@@ -121,6 +121,13 @@ impl KeyposeGraph {
         self.config
     }
 
+    #[inline]
+    pub(crate) fn would_add_node(&self, robot: LtExplorePose2D) -> bool {
+        self.nodes.is_empty()
+            || pose_distance(self.nodes[self.nodes.len() - 1].pose, robot)
+                >= self.config.min_node_distance_m
+    }
+
     pub fn reset(&mut self) {
         self.nodes.clear();
         self.adj.clear();
@@ -194,13 +201,20 @@ impl KeyposeGraph {
         }
 
         let previous = self.nodes.len() - 1;
+        let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
         let mut nearby =
             Vec::with_capacity(self.nodes.len().min(self.config.max_neighbor_links.saturating_mul(4)));
         for index in 0..self.nodes.len() {
             if index == previous {
                 continue;
             }
-            let distance = pose_distance(self.nodes[index].pose, robot);
+            let dx = self.nodes[index].pose.x - robot.x;
+            let dy = self.nodes[index].pose.y - robot.y;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= 1e-12 || dist_sq > connect_sq {
+                continue;
+            }
+            let distance = dx.hypot(dy);
             if distance <= 1e-6 || distance > self.config.connect_distance_m {
                 continue;
             }

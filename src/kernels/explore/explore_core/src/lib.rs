@@ -8,8 +8,8 @@ pub mod tare_policy;
 
 pub use frontier::{
     analyze_frontiers, cell_to_world, has_free_line_of_sight, world_to_cell, FrontierAnalysis,
-    FrontierCluster, GridView, LtExploreCell, LtExplorePose2D, CELL_FREE, CELL_OCCUPIED,
-    CELL_UNKNOWN,
+    FrontierCache, FrontierCluster, GridView, LtExploreCell, LtExplorePose2D, CELL_FREE,
+    CELL_OCCUPIED, CELL_UNKNOWN,
 };
 pub use keypose_graph::{KeyposeGraph, LtExploreKeyposeConfig, LtExploreKeyposeStats};
 pub use tare_policy::{
@@ -503,11 +503,147 @@ mod tests {
         }
         let tare_ms = t_tare.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
 
+        // 4. Incremental frontier cache parity & latency (1% live LiDAR expansion per tick).
+        let mut inc_cells = cells.clone();
+        let mut cache = FrontierCache::new();
+        let inc_grid0 = GridView {
+            width: w,
+            height: h,
+            resolution: 0.2,
+            origin_x: -20.0,
+            origin_y: -20.0,
+            cells: &inc_cells,
+        };
+        assert!(cache.analyze(&inc_grid0, robot, 3, 200_000, 4096, &mut never).valid);
+        let t_inc = Instant::now();
+        let inc_steps = 8usize;
+        for s in 0..inc_steps {
+            // Reveal a 1-cell band along the top unknown border + a small occupied patch.
+            let r = 9 - s as i32;
+            for c in 20..180 {
+                inc_cells[(r * w + c) as usize] = if c % 37 == 0 {
+                    CELL_OCCUPIED
+                } else {
+                    CELL_FREE
+                };
+            }
+            let g = GridView {
+                width: w,
+                height: h,
+                resolution: 0.2,
+                origin_x: -20.0,
+                origin_y: -20.0,
+                cells: &inc_cells,
+            };
+            let res = cache.analyze(&g, robot, 3, 200_000, 4096, &mut never);
+            assert!(res.valid);
+        }
+        let frontier_inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0 / (inc_steps as f64);
+
         println!(
-            "[BENCH explore_core] frontier_200x200={frontier_ms:.3}ms (clusters={last_clusters}) | \
+            "[BENCH explore_core] frontier_200x200={frontier_ms:.3}ms frontier_inc={frontier_inc_ms:.3}ms (clusters={last_clusters}) | \
              keypose_build({}n/{}e)={kp_build_ms:.3}ms route_home={kp_route_us:.2}us (hops={route_len}) | \
              tare_step_200x200={tare_ms:.3}ms",
             stats.nodes, stats.edges
+        );
+    }
+
+    #[test]
+    fn frontier_cache_matches_full_analysis_exact() {
+        let w = 48;
+        let h = 48;
+        let mut cells = make_cells(w, h, CELL_UNKNOWN);
+        for r in 12..36 {
+            for c in 12..36 {
+                cells[(r * w + c) as usize] = CELL_FREE;
+            }
+        }
+        // Internal dividing wall with a narrow doorway and diagonal corner block.
+        for r in 12..36 {
+            cells[(r * w + 24) as usize] = CELL_OCCUPIED;
+        }
+        cells[(24 * w + 24) as usize] = CELL_FREE;
+        cells[(23 * w + 25) as usize] = CELL_OCCUPIED;
+
+        let mut cache = FrontierCache::new();
+        let robot = LtExplorePose2D {
+            x: 16.5,
+            y: 24.5,
+            yaw: 0.0,
+        };
+        let mut never = || false;
+
+        let mut check_parity = |cache: &mut FrontierCache, cells: &[i8], pose: LtExplorePose2D| {
+            let g = GridView {
+                width: w,
+                height: h,
+                resolution: 1.0,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                cells,
+            };
+            let full = analyze_frontiers(&g, pose, 2, 10_000, 256, &mut never);
+            let cached = cache.analyze(&g, pose, 2, 10_000, 256, &mut never);
+            assert_eq!(cached.valid, full.valid);
+            assert_eq!(cached.reason, full.reason);
+            assert_eq!(cached.reachable_free_cells, full.reachable_free_cells);
+            assert_eq!(cached.frontier_cells, full.frontier_cells);
+            assert_eq!(cached.reachable, full.reachable);
+            for (i, (&a, &b)) in cached
+                .travel_distance_m
+                .iter()
+                .zip(full.travel_distance_m.iter())
+                .enumerate()
+            {
+                if a.is_infinite() || b.is_infinite() {
+                    assert_eq!(a.is_infinite(), b.is_infinite(), "inf mismatch at {i}");
+                } else {
+                    assert!(
+                        (a - b).abs() <= 1e-9,
+                        "dist mismatch at {i}: cached={a} full={b}"
+                    );
+                }
+            }
+            assert_eq!(cached.clusters.len(), full.clusters.len());
+            for (ca, cb) in cached.clusters.iter().zip(full.clusters.iter()) {
+                assert_eq!(ca.id, cb.id);
+                assert_eq!(ca.centroid, cb.centroid);
+                assert_eq!(ca.cells, cb.cells);
+            }
+        };
+
+        // 1. Cold build + exact cache hit.
+        check_parity(&mut cache, &cells, robot);
+        check_parity(&mut cache, &cells, robot);
+
+        // 2. Monotone frontier expansion + diagonal corner unlock (`(23, 25)` -> FREE).
+        for c in 12..36 {
+            cells[(11 * w + c) as usize] = CELL_FREE;
+            cells[(10 * w + c) as usize] = if c % 5 == 0 { CELL_OCCUPIED } else { CELL_FREE };
+        }
+        cells[(23 * w + 25) as usize] = CELL_FREE;
+        cells[(20 * w + 24) as usize] = CELL_FREE; // Opens a shortcut through the wall!
+        check_parity(&mut cache, &cells, robot);
+
+        // 3. Unknown -> occupied transition that removes frontier cells without adding free cells.
+        for r in 12..30 {
+            cells[(r * w + 36) as usize] = CELL_OCCUPIED;
+        }
+        check_parity(&mut cache, &cells, robot);
+
+        // 4. Non-monotone obstacle insertion (previously reachable FREE -> OCCUPIED) falls back cleanly.
+        cells[(24 * w + 24) as usize] = CELL_OCCUPIED;
+        check_parity(&mut cache, &cells, robot);
+
+        // 5. Robot cell movement triggers cold workspace reuse cleanly.
+        check_parity(
+            &mut cache,
+            &cells,
+            LtExplorePose2D {
+                x: 28.5,
+                y: 24.5,
+                yaw: 0.0,
+            },
         );
     }
 }

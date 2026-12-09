@@ -769,12 +769,38 @@ impl LevelAngularInfo {
     }
 }
 
+#[inline(always)]
+fn fast_floor_i64(v: f64) -> i64 {
+    let i = v as i64;
+    i - i64::from(v < i as f64)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WeightedVoxel {
     x: i32,
     y: i32,
     z: i32,
     weight: u32,
+}
+
+/// Compact 16-byte vertical Z-column bitmask for bit-parallel `count_ones` scoring when
+/// `DenseBitGrid::words_per_z == 1` and scan Z-span `< 64`. Preserves `(x, y)` spatial
+/// order within multi-point (`count >= 2`) and single-point (`count == 1`) buckets so
+/// `bits[rx * sy + ry]` streams sequentially through L1/L2 cache lines.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ZColumn {
+    z_mask: u64,
+    x: i16,
+    y: i16,
+    count: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RotatedCloud {
+    voxels: Vec<WeightedVoxel>,
+    z_cols: Vec<ZColumn>,
+    min_z: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -855,17 +881,25 @@ fn pack_rot_key(r: u32, p: u32, y: u32) -> u64 {
 }
 
 struct RotationCache {
-    per_level: Vec<HashMap<u64, Vec<WeightedVoxel>, FastU64BuildHasher>>,
+    per_level: Vec<HashMap<u64, RotatedCloud, FastU64BuildHasher>>,
+    use_z_cols: Vec<bool>,
     scratch_packed: Vec<u64>,
     scratch_fallback: Vec<[i64; 3]>,
 }
 
 impl RotationCache {
-    fn new(num_levels: usize, scan_len: usize) -> Self {
+    fn new(pyramid: &PyramidData, scan_len: usize) -> Self {
+        let num_levels = pyramid.levels.len();
+        let use_z_cols = pyramid
+            .levels
+            .iter()
+            .map(|g| matches!(g, VoxelGrid::Dense(d) if d.words_per_z == 1))
+            .collect();
         Self {
             per_level: (0..num_levels)
                 .map(|_| HashMap::with_hasher(FastU64BuildHasher))
                 .collect(),
+            use_z_cols,
             scratch_packed: Vec::with_capacity(scan_len),
             scratch_fallback: Vec::new(),
         }
@@ -878,24 +912,26 @@ impl RotationCache {
         ang_info: &LevelAngularInfo,
         res_level: f64,
         src_pts: &[[f64; 3]],
-    ) -> &[WeightedVoxel] {
+    ) -> &RotatedCloud {
         let packed_key = pack_rot_key(key.0, key.1, key.2);
         let map = &mut self.per_level[level];
-        if !map.contains_key(&packed_key) {
-            if map.len() >= MAX_ROT_CACHE_ENTRIES_PER_LEVEL {
-                map.clear();
-            }
-            let built = quantize_rotated_scan(
+        if map.len() >= MAX_ROT_CACHE_ENTRIES_PER_LEVEL && !map.contains_key(&packed_key) {
+            map.clear();
+        }
+        let build_z_cols = self.use_z_cols[level];
+        let scratch_packed = &mut self.scratch_packed;
+        let scratch_fallback = &mut self.scratch_fallback;
+        map.entry(packed_key).or_insert_with(|| {
+            quantize_rotated_scan(
                 level,
                 ang_info.angles(key.0, key.1, key.2),
                 res_level,
                 src_pts,
-                &mut self.scratch_packed,
-                &mut self.scratch_fallback,
-            );
-            map.insert(packed_key, built);
-        }
-        &map[&packed_key]
+                build_z_cols,
+                scratch_packed,
+                scratch_fallback,
+            )
+        })
     }
 }
 
@@ -904,9 +940,10 @@ fn quantize_rotated_scan(
     rpy: [f64; 3],
     res_level: f64,
     src_pts: &[[f64; 3]],
+    build_z_cols: bool,
     scratch_packed: &mut Vec<u64>,
     scratch_fallback: &mut Vec<[i64; 3]>,
-) -> Vec<WeightedVoxel> {
+) -> RotatedCloud {
     let rot = rpy_to_rot(rpy[0], rpy[1], rpy[2]);
     // Level 0 indexes `levels[0]` at `half_res = 0.5 * res_0` (`round` binning):
     //   floor((r + (tx + 0.5) * res_0) / (0.5 * res_0) + 0.5)
@@ -918,16 +955,33 @@ fn quantize_rotated_scan(
     } else {
         (1.0 / res_level, 0.5)
     };
+    let srot = [
+        [rot[0][0] * inv_res, rot[0][1] * inv_res, rot[0][2] * inv_res],
+        [rot[1][0] * inv_res, rot[1][1] * inv_res, rot[1][2] * inv_res],
+        [rot[2][0] * inv_res, rot[2][1] * inv_res, rot[2][2] * inv_res],
+    ];
 
     scratch_packed.clear();
     scratch_fallback.clear();
     scratch_packed.reserve(src_pts.len());
     let mut all_packed = true;
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    let mut min_z = i64::MAX;
+    let mut max_z = i64::MIN;
+
     for &p in src_pts {
-        let rp = mat3_vec(&rot, p);
-        let ix = (rp[0] * inv_res + bias).floor() as i64;
-        let iy = (rp[1] * inv_res + bias).floor() as i64;
-        let iz = (rp[2] * inv_res + bias).floor() as i64;
+        let ix = fast_floor_i64(srot[0][0] * p[0] + srot[0][1] * p[1] + srot[0][2] * p[2] + bias);
+        let iy = fast_floor_i64(srot[1][0] * p[0] + srot[1][1] * p[1] + srot[1][2] * p[2] + bias);
+        let iz = fast_floor_i64(srot[2][0] * p[0] + srot[2][1] * p[1] + srot[2][2] * p[2] + bias);
+        min_x = min_x.min(ix);
+        max_x = max_x.max(ix);
+        min_y = min_y.min(iy);
+        max_y = max_y.max(iy);
+        min_z = min_z.min(iz);
+        max_z = max_z.max(iz);
         if all_packed {
             if let Some(k) = pack_voxel_key(ix, iy, iz) {
                 scratch_packed.push(k);
@@ -943,11 +997,105 @@ fn quantize_rotated_scan(
         scratch_fallback.push([ix, iy, iz]);
     }
 
+    let can_z_cols = build_z_cols
+        && !src_pts.is_empty()
+        && (max_z - min_z) < 64
+        && min_x >= i16::MIN as i64
+        && max_x <= i16::MAX as i64
+        && min_y >= i16::MIN as i64
+        && max_y <= i16::MAX as i64;
+
     let init_cap = if level == 0 { src_pts.len() } else { 64 };
-    let mut collapsed = Vec::with_capacity(init_cap);
     let mut max_weight = 1u32;
+
     if all_packed {
         scratch_packed.sort_unstable();
+        if can_z_cols {
+            // Single-pass collapse into vertical `(x, y)` ZColumns with zero secondary Vecs.
+            // Only keep `z_cols` when vertical compression >= 20% (avoids popcnt overhead on
+            // flat single-point clouds while accelerating vertical wall/pillar levels).
+            let mut z_overflow = false;
+            let mut unique_voxels = 0usize;
+            let mut z_cols = Vec::with_capacity(init_cap / 2 + 1);
+            let mut cur_xy_key = u64::MAX;
+            let mut cur_x = 0i16;
+            let mut cur_y = 0i16;
+            let mut masks = [0u64; 4];
+            let mut iter = scratch_packed.iter();
+            if let Some(&first) = iter.next() {
+                let mut cur = first;
+                let mut weight = 1u32;
+                let flush_col = |x: i16, y: i16, masks: &mut [u64; 4], out: &mut Vec<ZColumn>| {
+                    for m in masks.iter_mut() {
+                        let mask = *m;
+                        if mask != 0 {
+                            out.push(ZColumn {
+                                z_mask: mask,
+                                x,
+                                y,
+                                count: mask.count_ones(),
+                            });
+                            *m = 0;
+                        }
+                    }
+                };
+                let mut push_voxel = |key: u64, w: u32| {
+                    unique_voxels += 1;
+                    if w > 4 {
+                        z_overflow = true;
+                        return;
+                    }
+                    let xy_key = key >> 21;
+                    let [x, y, z] = unpack_voxel_key(key);
+                    if xy_key != cur_xy_key {
+                        if cur_xy_key != u64::MAX {
+                            flush_col(cur_x, cur_y, &mut masks, &mut z_cols);
+                        }
+                        cur_xy_key = xy_key;
+                        cur_x = x as i16;
+                        cur_y = y as i16;
+                    }
+                    let bit = 1u64 << ((z - min_z) as u32);
+                    for layer in 0..(w as usize) {
+                        masks[layer] |= bit;
+                    }
+                };
+                for &next in iter {
+                    if next == cur {
+                        weight += 1;
+                    } else {
+                        push_voxel(cur, weight);
+                        cur = next;
+                        weight = 1;
+                    }
+                }
+                push_voxel(cur, weight);
+                if cur_xy_key != u64::MAX && !z_overflow {
+                    flush_col(cur_x, cur_y, &mut masks, &mut z_cols);
+                }
+            }
+            if !z_overflow && z_cols.len() * 5 <= unique_voxels * 4 {
+                // In-place partition `count >= 2` walls to front (zero allocations) and sort
+                // only that short prefix descending by column point count.
+                let mut split = 0usize;
+                for i in 0..z_cols.len() {
+                    if z_cols[i].count >= 2 {
+                        z_cols.swap(split, i);
+                        split += 1;
+                    }
+                }
+                if split > 1 {
+                    z_cols[..split].sort_unstable_by(|a, b| b.count.cmp(&a.count));
+                }
+                return RotatedCloud {
+                    voxels: Vec::new(),
+                    z_cols,
+                    min_z,
+                };
+            }
+        }
+
+        let mut collapsed = Vec::with_capacity(init_cap);
         let mut iter = scratch_packed.iter();
         if let Some(&first) = iter.next() {
             let mut cur = first;
@@ -977,47 +1125,204 @@ fn quantize_rotated_scan(
                 weight,
             });
         }
-    } else {
-        scratch_fallback.sort_unstable();
-        let mut iter = scratch_fallback.iter();
-        if let Some(&first) = iter.next() {
-            let mut cur = first;
-            let mut weight = 1u32;
-            for &next in iter {
-                if next == cur {
-                    weight += 1;
-                } else {
-                    max_weight = max_weight.max(weight);
-                    collapsed.push(WeightedVoxel {
-                        x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        weight,
-                    });
-                    cur = next;
-                    weight = 1;
-                }
-            }
-            max_weight = max_weight.max(weight);
-            collapsed.push(WeightedVoxel {
-                x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                weight,
-            });
+        if max_weight > 1 {
+            collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
         }
+        return RotatedCloud {
+            voxels: collapsed,
+            z_cols: Vec::new(),
+            min_z,
+        };
     }
-    // Descending weight order accelerates early-abort pruning when duplicate weights exist.
+
+    let mut collapsed = Vec::with_capacity(init_cap);
+    scratch_fallback.sort_unstable();
+    let mut iter = scratch_fallback.iter();
+    if let Some(&first) = iter.next() {
+        let mut cur = first;
+        let mut weight = 1u32;
+        for &next in iter {
+            if next == cur {
+                weight += 1;
+            } else {
+                max_weight = max_weight.max(weight);
+                collapsed.push(WeightedVoxel {
+                    x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    weight,
+                });
+                cur = next;
+                weight = 1;
+            }
+        }
+        max_weight = max_weight.max(weight);
+        collapsed.push(WeightedVoxel {
+            x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            weight,
+        });
+    }
     if max_weight > 1 {
         collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
     }
-    collapsed
+    RotatedCloud {
+        voxels: collapsed,
+        z_cols: Vec::new(),
+        min_z,
+    }
+}
+
+#[inline(always)]
+fn score_z_cols_single_dir<const NEG: bool>(
+    bits: &[u64],
+    sx: u64,
+    sy: u64,
+    cols: &[ZColumn],
+    rox: i64,
+    roy: i64,
+    sh: u32,
+    mut misses: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> u32 {
+    for col in cols {
+        let rx = (col.x as i64 + rox) as u64;
+        let ry = (col.y as i64 + roy) as u64;
+        if rx < sx && ry < sy {
+            let mw = bits[(rx * sy + ry) as usize];
+            let shifted = if NEG { mw << sh } else { mw >> sh };
+            misses += col.count - (col.z_mask & shifted).count_ones();
+        } else {
+            misses += col.count;
+        }
+        if misses > max_misses {
+            return 0;
+        }
+    }
+    total_weight - misses
+}
+
+#[inline(always)]
+fn score_z_cols_single(
+    bits: &[u64],
+    sx: u64,
+    sy: u64,
+    cols: &[ZColumn],
+    rox: i64,
+    roy: i64,
+    dz: i64,
+    misses: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> u32 {
+    if dz >= 64 || dz <= -64 {
+        return 0;
+    }
+    if dz >= 0 {
+        score_z_cols_single_dir::<false>(
+            bits, sx, sy, cols, rox, roy, dz as u32, misses, max_misses, total_weight,
+        )
+    } else {
+        score_z_cols_single_dir::<true>(
+            bits, sx, sy, cols, rox, roy, (-dz) as u32, misses, max_misses, total_weight,
+        )
+    }
+}
+
+#[inline(always)]
+fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
+    bits: &[u64],
+    sx: u64,
+    sy: u64,
+    cols: &[ZColumn],
+    rox: i64,
+    roy: i64,
+    sh0: u32,
+    sh1: u32,
+    mut m0: u32,
+    mut m1: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> (u32, u32) {
+    if m0 > max_misses {
+        if m1 > max_misses {
+            return (0, 0);
+        }
+        return (
+            0,
+            score_z_cols_single_dir::<NEG1>(
+                bits, sx, sy, cols, rox, roy, sh1, m1, max_misses, total_weight,
+            ),
+        );
+    }
+    if m1 > max_misses {
+        return (
+            score_z_cols_single_dir::<NEG0>(
+                bits, sx, sy, cols, rox, roy, sh0, m0, max_misses, total_weight,
+            ),
+            0,
+        );
+    }
+    for (idx, col) in cols.iter().enumerate() {
+        let rx = (col.x as i64 + rox) as u64;
+        let ry = (col.y as i64 + roy) as u64;
+        if rx < sx && ry < sy {
+            let mw = bits[(rx * sy + ry) as usize];
+            let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+            let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+            m0 += col.count - (col.z_mask & w0).count_ones();
+            m1 += col.count - (col.z_mask & w1).count_ones();
+        } else {
+            m0 += col.count;
+            m1 += col.count;
+        }
+        if m0 > max_misses {
+            if m1 > max_misses {
+                return (0, 0);
+            }
+            return (
+                0,
+                score_z_cols_single_dir::<NEG1>(
+                    bits,
+                    sx,
+                    sy,
+                    &cols[idx + 1..],
+                    rox,
+                    roy,
+                    sh1,
+                    m1,
+                    max_misses,
+                    total_weight,
+                ),
+            );
+        }
+        if m1 > max_misses {
+            return (
+                score_z_cols_single_dir::<NEG0>(
+                    bits,
+                    sx,
+                    sy,
+                    &cols[idx + 1..],
+                    rox,
+                    roy,
+                    sh0,
+                    m0,
+                    max_misses,
+                    total_weight,
+                ),
+                0,
+            );
+        }
+    }
+    (total_weight - m0, total_weight - m1)
 }
 
 #[inline]
 fn score_weighted_voxels(
     grid: &VoxelGrid,
-    voxels: &[WeightedVoxel],
+    cloud: &RotatedCloud,
     total_weight: u32,
     tx: i32,
     ty: i32,
@@ -1043,7 +1348,21 @@ fn score_weighted_voxels(
             let sz = d.sz;
             let bits = &d.bits;
             if d.words_per_z == 1 {
-                for v in voxels {
+                if !cloud.z_cols.is_empty() {
+                    return score_z_cols_single(
+                        bits,
+                        sx,
+                        sy,
+                        &cloud.z_cols,
+                        rox,
+                        roy,
+                        roz + cloud.min_z,
+                        0,
+                        max_misses,
+                        total_weight,
+                    );
+                }
+                for v in &cloud.voxels {
                     let rx = (v.x as i64 + rox) as u64;
                     let ry = (v.y as i64 + roy) as u64;
                     let rz = (v.z as i64 + roz) as u64;
@@ -1060,7 +1379,7 @@ fn score_weighted_voxels(
                 }
             } else {
                 let wpz = d.words_per_z;
-                for v in voxels {
+                for v in &cloud.voxels {
                     let rx = (v.x as i64 + rox) as u64;
                     let ry = (v.y as i64 + roy) as u64;
                     let rz = (v.z as i64 + roz) as u64;
@@ -1081,7 +1400,7 @@ fn score_weighted_voxels(
             }
         }
         VoxelGrid::Sparse(s) => {
-            for v in voxels {
+            for v in &cloud.voxels {
                 if !s.contains(v.x as i64 + ox, v.y as i64 + oy, v.z as i64 + oz) {
                     misses += v.weight;
                     if misses > max_misses {
@@ -1099,7 +1418,7 @@ fn score_weighted_voxels(
 #[inline]
 fn score_z_pair_dense_w1(
     d: &DenseBitGrid,
-    voxels: &[WeightedVoxel],
+    cloud: &RotatedCloud,
     total_weight: u32,
     base_t: [i32; 3],
     shift_scale: i64,
@@ -1118,6 +1437,39 @@ fn score_z_pair_dense_w1(
     let sz = d.sz;
     let bits = &d.bits;
 
+    if !cloud.z_cols.is_empty() {
+        let dz0 = roz0 + cloud.min_z;
+        let dz1 = roz1 + cloud.min_z;
+        let ok0 = dz0 > -64 && dz0 < 64;
+        let ok1 = dz1 > -64 && dz1 < 64;
+        return match (ok0, ok1) {
+            (false, false) => (0, 0),
+            (true, false) => (
+                score_z_cols_single(bits, sx, sy, &cloud.z_cols, rox, roy, dz0, 0, max_misses, total_weight),
+                0,
+            ),
+            (false, true) => (
+                0,
+                score_z_cols_single(bits, sx, sy, &cloud.z_cols, rox, roy, dz1, 0, max_misses, total_weight),
+            ),
+            (true, true) => match (dz0 < 0, dz1 < 0) {
+                (false, false) => score_z_cols_pair_dir::<false, false>(
+                    bits, sx, sy, &cloud.z_cols, rox, roy, dz0 as u32, dz1 as u32, 0, 0, max_misses, total_weight,
+                ),
+                (true, false) => score_z_cols_pair_dir::<true, false>(
+                    bits, sx, sy, &cloud.z_cols, rox, roy, (-dz0) as u32, dz1 as u32, 0, 0, max_misses, total_weight,
+                ),
+                (true, true) => score_z_cols_pair_dir::<true, true>(
+                    bits, sx, sy, &cloud.z_cols, rox, roy, (-dz0) as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
+                ),
+                (false, true) => score_z_cols_pair_dir::<false, true>(
+                    bits, sx, sy, &cloud.z_cols, rox, roy, dz0 as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
+                ),
+            },
+        };
+    }
+
+    let voxels = &cloud.voxels;
     let mut m0 = 0u32;
     let mut m1 = 0u32;
     for (idx, v) in voxels.iter().enumerate() {
@@ -1141,7 +1493,6 @@ fn score_z_pair_dense_w1(
             if m1 > max_misses {
                 return (0, 0);
             }
-            // Only child 1 remains alive; finish it without checking child 0.
             for v2 in &voxels[idx + 1..] {
                 let rx = (v2.x as i64 + rox) as u64;
                 let ry = (v2.y as i64 + roy) as u64;
@@ -1160,7 +1511,6 @@ fn score_z_pair_dense_w1(
             return (0, total_weight - m1);
         }
         if m1 > max_misses {
-            // Only child 0 remains alive; finish it without checking child 1.
             for v2 in &voxels[idx + 1..] {
                 let rx = (v2.x as i64 + rox) as u64;
                 let ry = (v2.y as i64 + roy) as u64;
@@ -1539,9 +1889,9 @@ fn filter_and_level_scan(
             continue;
         }
         if let Some(ref mut set) = seen {
-            let ix = (leveled[0] * inv_voxel).floor() as i64;
-            let iy = (leveled[1] * inv_voxel).floor() as i64;
-            let iz = (leveled[2] * inv_voxel).floor() as i64;
+            let ix = fast_floor_i64(leveled[0] * inv_voxel);
+            let iy = fast_floor_i64(leveled[1] * inv_voxel);
+            let iz = fast_floor_i64(leveled[2] * inv_voxel);
             if set.insert(ix, iy, iz) {
                 out.push(leveled);
             }
@@ -1577,9 +1927,9 @@ fn polish_leaf_pose(
         let mut s_v0 = 0u32;
         let mut s_raw = 0u32;
         for &rp in rot_pts {
-            let ix = ((rp[0] + t[0]) * inv_half + 0.5).floor() as i64;
-            let iy = ((rp[1] + t[1]) * inv_half + 0.5).floor() as i64;
-            let iz = ((rp[2] + t[2]) * inv_half + 0.5).floor() as i64;
+            let ix = fast_floor_i64((rp[0] + t[0]) * inv_half + 0.5);
+            let iy = fast_floor_i64((rp[1] + t[1]) * inv_half + 0.5);
+            let iz = fast_floor_i64((rp[2] + t[2]) * inv_half + 0.5);
             if v0.contains(ix, iy, iz) {
                 s_v0 += 1;
                 if raw_half.contains(ix, iy, iz) {
@@ -1880,14 +2230,14 @@ impl Bbs3dLocalizer {
                     let sy = p[1] - origin_xyz[1];
                     let sz = p[2] - origin_xyz[2];
                     dh.insert(
-                        (sx * inv_half + 0.5).floor() as i64,
-                        (sy * inv_half + 0.5).floor() as i64,
-                        (sz * inv_half + 0.5).floor() as i64,
+                        fast_floor_i64(sx * inv_half + 0.5),
+                        fast_floor_i64(sy * inv_half + 0.5),
+                        fast_floor_i64(sz * inv_half + 0.5),
                     );
                     dc.insert(
-                        (sx * inv_res0).floor() as i64,
-                        (sy * inv_res0).floor() as i64,
-                        (sz * inv_res0).floor() as i64,
+                        fast_floor_i64(sx * inv_res0),
+                        fast_floor_i64(sy * inv_res0),
+                        fast_floor_i64(sz * inv_res0),
                     );
                 }
             }
@@ -2098,6 +2448,7 @@ impl Bbs3dLocalizer {
             .saturating_mul(top_ang.num_div[1] as u64)
             .saturating_mul(top_ang.num_div[2] as u64)
             .max(1);
+        let top_use_z_cols = matches!(top_grid, VoxelGrid::Dense(d) if d.words_per_z == 1);
         let mut scratch_packed = Vec::with_capacity(src_pts.len());
         let mut scratch_fallback = Vec::new();
         for r_idx in 0..top_ang.num_div[0] {
@@ -2111,6 +2462,7 @@ impl Bbs3dLocalizer {
                         top_ang.angles(r_idx, p_idx, y_idx),
                         top_res,
                         &src_pts,
+                        top_use_z_cols,
                         &mut scratch_packed,
                         &mut scratch_fallback,
                     );
@@ -2181,7 +2533,7 @@ impl Bbs3dLocalizer {
         let mut best_leaf: Option<SearchNode> = None;
 
         if num_threads <= 1 {
-            let mut cache = RotationCache::new(num_levels, src_pts.len());
+            let mut cache = RotationCache::new(pyramid, src_pts.len());
             let worker_top = [AtomicU32::new(initial_upper)];
             let bnb_progress = progress.map(|p| BnbProgress {
                 progress: p,
@@ -2199,7 +2551,7 @@ impl Bbs3dLocalizer {
         } else {
             // Warm up sequentially until the frontier has enough nodes for balanced worker spread.
             let target_frontier = num_threads * 16;
-            let mut warmup_cache = RotationCache::new(num_levels, src_pts.len());
+            let mut warmup_cache = RotationCache::new(pyramid, src_pts.len());
             while queue.len() < target_frontier {
                 if ctx.check_stop() {
                     break;
@@ -2268,7 +2620,7 @@ impl Bbs3dLocalizer {
                             };
                             scope.spawn(move || {
                                 let mut cache = reused_cache
-                                    .unwrap_or_else(|| RotationCache::new(num_levels, scan_len));
+                                    .unwrap_or_else(|| RotationCache::new(pyramid, scan_len));
                                 run_bnb_worker(
                                     wq,
                                     ctx_ref,
@@ -2361,7 +2713,7 @@ impl Bbs3dLocalizer {
 
 fn score_root_grid(
     root_trans: &[[i32; 3]],
-    root_rots: &[((u32, u32, u32), Vec<WeightedVoxel>)],
+    root_rots: &[((u32, u32, u32), RotatedCloud)],
     top_grid: &VoxelGrid,
     top_level: u8,
     shift_scale: i64,
@@ -2421,7 +2773,7 @@ fn score_root_grid(
         out
     };
 
-    if num_threads <= 1 || root_trans.len() < 32 {
+    if num_threads <= 1 || root_trans.len().saturating_mul(root_rots.len()) < 4096 {
         return score_chunk(root_trans);
     }
 

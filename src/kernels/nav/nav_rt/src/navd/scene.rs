@@ -380,13 +380,10 @@ impl ObstacleScene3D {
         sensor_now_s: Option<f64>,
         mono_s: f64,
     ) {
-        let Some((ox, oy, oz)) = cloud_xyz_offsets(cloud) else {
+        let Some(layout) = cloud.xyz_layout(false, false) else {
             return;
         };
-        let step = cloud.point_step as usize;
-        if step < 12 || cloud.data.is_empty() {
-            return;
-        }
+        let (ox, oy, oz, step) = (layout.ox, layout.oy, layout.oz, layout.step);
         let (tf, add_sensor_offset): (Option<&RigidTransform>, bool) =
             match cloud.header.frame_id.as_str() {
                 "map" | "" => (None, false),
@@ -1041,21 +1038,6 @@ impl ObstacleScene3D {
             mono_s,
         )
     }
-}
-
-fn cloud_xyz_offsets(cloud: &msg::PointCloud2) -> Option<(usize, usize, usize)> {
-    let mut ox = None;
-    let mut oy = None;
-    let mut oz = None;
-    for f in &cloud.fields {
-        match f.name.as_str() {
-            "x" => ox = Some(f.offset as usize),
-            "y" => oy = Some(f.offset as usize),
-            "z" => oz = Some(f.offset as usize),
-            _ => {}
-        }
-    }
-    Some((ox?, oy?, oz?))
 }
 
 #[inline]

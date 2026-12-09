@@ -816,42 +816,10 @@ fn decode_transformed_xyz_soa(
     out_x.clear();
     out_y.clear();
     out_z.clear();
-    let step = cloud.point_step as usize;
-    if step < 12 || cloud.data.is_empty() {
+    let Some(layout) = cloud.xyz_layout(true, false) else {
         return Ok(());
-    }
-    let mut ox = 0usize;
-    let mut oy = 4usize;
-    let mut oz = 8usize;
-    if !cloud.fields.is_empty() {
-        let mut found = 0u8;
-        for f in &cloud.fields {
-            if f.datatype != POINT_FIELD_FLOAT32 {
-                continue;
-            }
-            match f.name.as_str() {
-                "x" => {
-                    ox = f.offset as usize;
-                    found |= 1;
-                }
-                "y" => {
-                    oy = f.offset as usize;
-                    found |= 2;
-                }
-                "z" => {
-                    oz = f.offset as usize;
-                    found |= 4;
-                }
-                _ => {}
-            }
-        }
-        if found != 7 {
-            return Ok(());
-        }
-    }
-    if ox + 4 > step || oy + 4 > step || oz + 4 > step {
-        return Ok(());
-    }
+    };
+    let (ox, oy, oz, step) = (layout.ox, layout.oy, layout.oz, layout.step);
     let total_points = ((cloud.width as usize) * (cloud.height as usize))
         .min(cloud.data.len() / step);
     out_x.reserve(total_points);

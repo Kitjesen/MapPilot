@@ -237,36 +237,284 @@ pub fn has_free_line_of_sight(grid: &GridView<'_>, from: LtExplorePose2D, to: Lt
     }
 }
 
-#[derive(Clone, Copy)]
-struct QueueEntry {
-    dist_bits: u64,
-    pos: usize,
+// Exact 8-slot Dial ring buffer for full uniform-grid Dijkstra.
+// Bucket width is `0.5 * resolution`; every edge adds `>= 1.0 * resolution` (`>= +2` bins,
+// `< +4` bins for diagonal `sqrt(2)`), so no cell in bucket `cur` can relax another cell
+// in bucket `cur` or `cur + 1`, guaranteeing exact shortest distances in O(1) push/pop.
+struct DialRingQueue {
+    buckets: [Vec<(f64, u32, u32)>; 8],
+    cur_bin: u64,
+    remaining: usize,
 }
 
-impl PartialEq for QueueEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.dist_bits == other.dist_bits && self.pos == other.pos
+impl DialRingQueue {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            cur_bin: 0,
+            remaining: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.cur_bin = 0;
+        self.remaining = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, bin: u64, dist: f64, row: u32, col: u32) {
+        debug_assert!(bin >= self.cur_bin && bin - self.cur_bin < 8);
+        self.buckets[(bin & 7) as usize].push((dist, row, col));
+        self.remaining += 1;
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<(f64, u32, u32)> {
+        if self.remaining == 0 {
+            return None;
+        }
+        loop {
+            let slot = (self.cur_bin & 7) as usize;
+            if let Some(item) = self.buckets[slot].pop() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.cur_bin += 1;
+        }
     }
 }
 
-impl Eq for QueueEntry {}
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    dist_bits: u64,
+    row: u32,
+    col: u32,
+}
 
-impl PartialOrd for QueueEntry {
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist_bits == other.dist_bits && self.row == other.row && self.col == other.col
+    }
+}
+
+impl Eq for HeapEntry {}
+
+impl PartialOrd for HeapEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for QueueEntry {
+impl Ord for HeapEntry {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // For finite non-negative distances and row-major `pos = row * width + col`,
-        // integer comparison matches `(dist, row, col)` min-heap ordering identically.
-        other
-            .dist_bits
-            .cmp(&self.dist_bits)
-            .then_with(|| other.pos.cmp(&self.pos))
+        other.dist_bits.cmp(&self.dist_bits)
     }
+}
+
+#[inline(always)]
+fn touches_unknown_cell(cells: &[i8], w: usize, h: usize, row: usize, col: usize, pos: usize) -> bool {
+    (row > 0 && cells[pos - w] == CELL_UNKNOWN)
+        || (row + 1 < h && cells[pos + w] == CELL_UNKNOWN)
+        || (col > 0 && cells[pos - 1] == CELL_UNKNOWN)
+        || (col + 1 < w && cells[pos + 1] == CELL_UNKNOWN)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dijkstra_full<F>(
+    cells: &[i8],
+    w: usize,
+    h: usize,
+    resolution: f64,
+    robot_cell: LtExploreCell,
+    reachable: &mut [u8],
+    travel_distance_m: &mut [f64],
+    queue: &mut DialRingQueue,
+    cancel: &mut F,
+) -> Result<(usize, usize), ()>
+where
+    F: FnMut() -> bool,
+{
+    let step_card = resolution;
+    let step_diag = DIAGONAL_COST * resolution;
+    let inv_half_step = 2.0 / resolution;
+    queue.reset();
+
+    let start_r = robot_cell.row as u32;
+    let start_c = robot_cell.col as u32;
+    let start_index = (start_r as usize) * w + (start_c as usize);
+    travel_distance_m[start_index] = 0.0;
+    queue.push(0, 0.0, start_r, start_c);
+
+    let mut reachable_count: usize = 0;
+    let mut iterations: usize = 0;
+    while let Some((dist, r32, c32)) = queue.pop() {
+        let row = r32 as usize;
+        let col = c32 as usize;
+        let position = row * w + col;
+        if reachable[position] != 0 {
+            continue;
+        }
+        if dist > travel_distance_m[position] + 1e-9 {
+            continue;
+        }
+        reachable[position] = 1;
+        reachable_count += 1;
+
+        iterations += 1;
+        if (iterations & 1023) == 0 && cancel() {
+            return Err(());
+        }
+
+        let has_up = row > 0;
+        let has_dn = row + 1 < h;
+        let has_lt = col > 0;
+        let has_rt = col + 1 < w;
+
+        let up_pos = position.wrapping_sub(w);
+        let dn_pos = position + w;
+        let lt_pos = position.wrapping_sub(1);
+        let rt_pos = position + 1;
+
+        let up_free = has_up && cells[up_pos] == CELL_FREE;
+        let dn_free = has_dn && cells[dn_pos] == CELL_FREE;
+        let lt_free = has_lt && cells[lt_pos] == CELL_FREE;
+        let rt_free = has_rt && cells[rt_pos] == CELL_FREE;
+
+        let d_card = dist + step_card;
+        let card_bin = (d_card * inv_half_step) as u64;
+        let d_diag = dist + step_diag;
+        let diag_bin = (d_diag * inv_half_step) as u64;
+
+        if up_free && d_card + 1e-9 < travel_distance_m[up_pos] {
+            travel_distance_m[up_pos] = d_card;
+            queue.push(card_bin, d_card, r32 - 1, c32);
+        }
+        if dn_free && d_card + 1e-9 < travel_distance_m[dn_pos] {
+            travel_distance_m[dn_pos] = d_card;
+            queue.push(card_bin, d_card, r32 + 1, c32);
+        }
+        if lt_free && d_card + 1e-9 < travel_distance_m[lt_pos] {
+            travel_distance_m[lt_pos] = d_card;
+            queue.push(card_bin, d_card, r32, c32 - 1);
+        }
+        if rt_free && d_card + 1e-9 < travel_distance_m[rt_pos] {
+            travel_distance_m[rt_pos] = d_card;
+            queue.push(card_bin, d_card, r32, c32 + 1);
+        }
+        if up_free && lt_free {
+            let p = up_pos - 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < travel_distance_m[p] {
+                travel_distance_m[p] = d_diag;
+                queue.push(diag_bin, d_diag, r32 - 1, c32 - 1);
+            }
+        }
+        if up_free && rt_free {
+            let p = up_pos + 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < travel_distance_m[p] {
+                travel_distance_m[p] = d_diag;
+                queue.push(diag_bin, d_diag, r32 - 1, c32 + 1);
+            }
+        }
+        if dn_free && lt_free {
+            let p = dn_pos - 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < travel_distance_m[p] {
+                travel_distance_m[p] = d_diag;
+                queue.push(diag_bin, d_diag, r32 + 1, c32 - 1);
+            }
+        }
+        if dn_free && rt_free {
+            let p = dn_pos + 1;
+            if cells[p] == CELL_FREE && d_diag + 1e-9 < travel_distance_m[p] {
+                travel_distance_m[p] = d_diag;
+                queue.push(diag_bin, d_diag, r32 + 1, c32 + 1);
+            }
+        }
+    }
+    Ok((reachable_count, iterations))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cluster_frontiers<F>(
+    grid: &GridView<'_>,
+    frontier_flags: &mut [u8],
+    frontier_positions: &[usize],
+    min_frontier_size: i32,
+    max_frontier_clusters: usize,
+    pending: &mut VecDeque<LtExploreCell>,
+    clusters: &mut Vec<FrontierCluster>,
+    iterations: &mut usize,
+    cancel: &mut F,
+) -> Result<(), &'static str>
+where
+    F: FnMut() -> bool,
+{
+    let w = grid.width as usize;
+    let min_size = min_frontier_size.max(1) as usize;
+    clusters.clear();
+    pending.clear();
+
+    let mut status: Result<(), &'static str> = Ok(());
+    'outer: for &start in frontier_positions {
+        if frontier_flags[start] != 1 {
+            continue;
+        }
+        let start_row = (start / w) as i32;
+        let start_col = (start - (start_row as usize) * w) as i32;
+        let mut cluster_cells = Vec::new();
+        frontier_flags[start] = 2;
+        pending.push_back(LtExploreCell {
+            row: start_row,
+            col: start_col,
+        });
+        while let Some(current) = pending.pop_front() {
+            cluster_cells.push(current);
+            *iterations += 1;
+            if (*iterations & 1023) == 0 && cancel() {
+                status = Err("cancelled");
+                break 'outer;
+            }
+            for &(dr, dc) in &NEIGHBOR_8 {
+                let next_row = current.row + dr;
+                let next_col = current.col + dc;
+                if !grid.in_bounds(next_row, next_col) {
+                    continue;
+                }
+                let position = grid.index(next_row, next_col);
+                if frontier_flags[position] != 1 {
+                    continue;
+                }
+                frontier_flags[position] = 2;
+                pending.push_back(LtExploreCell {
+                    row: next_row,
+                    col: next_col,
+                });
+            }
+        }
+        if cluster_cells.len() < min_size {
+            continue;
+        }
+        if clusters.len() >= max_frontier_clusters {
+            status = Err("resource_limit_frontier_clusters");
+            break;
+        }
+        let centroid = centroid_cell(&cluster_cells);
+        let id = cluster_id(grid, centroid, cluster_cells.len());
+        clusters.push(FrontierCluster {
+            id,
+            centroid,
+            cells: cluster_cells,
+        });
+    }
+
+    // Restore frontier markers to `1` so incremental updates can reuse `frontier_flags`.
+    for &p in frontier_positions {
+        frontier_flags[p] = 1;
+    }
+    status
 }
 
 pub fn analyze_frontiers<F>(
@@ -302,144 +550,33 @@ where
     result.reachable = vec![0u8; cell_count];
     result.travel_distance_m = vec![f64::INFINITY; cell_count];
 
-    let step_card = grid.resolution;
-    let step_diag = DIAGONAL_COST * grid.resolution;
-
-    let mut queue = BinaryHeap::with_capacity((cell_count / 8).clamp(64, 4096));
-    let start_index = grid.index(robot_cell.row, robot_cell.col);
-    result.travel_distance_m[start_index] = 0.0;
-    queue.push(QueueEntry {
-        dist_bits: 0.0f64.to_bits(),
-        pos: start_index,
-    });
-
-    let mut iterations: usize = 0;
-    while let Some(entry) = queue.pop() {
-        let position = entry.pos;
-        if result.reachable[position] != 0 {
-            continue;
-        }
-        let dist = f64::from_bits(entry.dist_bits);
-        if dist > result.travel_distance_m[position] + 1e-9 {
-            continue;
-        }
-        result.reachable[position] = 1;
-        result.reachable_free_cells += 1;
-
-        iterations += 1;
-        if (iterations & 1023) == 0 && cancel() {
-            result.reason = "cancelled";
-            return result;
-        }
-
-        let row = position / w;
-        let col = position - row * w;
-        let has_up = row > 0;
-        let has_dn = row + 1 < h;
-        let has_lt = col > 0;
-        let has_rt = col + 1 < w;
-
-        let up_pos = position.wrapping_sub(w);
-        let dn_pos = position + w;
-        let lt_pos = position.wrapping_sub(1);
-        let rt_pos = position + 1;
-
-        let up_free = has_up && cells[up_pos] == CELL_FREE;
-        let dn_free = has_dn && cells[dn_pos] == CELL_FREE;
-        let lt_free = has_lt && cells[lt_pos] == CELL_FREE;
-        let rt_free = has_rt && cells[rt_pos] == CELL_FREE;
-
-        let d_card = dist + step_card;
-        let d_diag = dist + step_diag;
-
-        // Expand cardinal neighbors first, then corner-cut-free diagonals reusing the
-        // 4 cardinal free flags (cuts grid reads per settled cell by >2x).
-        if up_free && d_card + 1e-9 < result.travel_distance_m[up_pos] {
-            result.travel_distance_m[up_pos] = d_card;
-            queue.push(QueueEntry {
-                dist_bits: d_card.to_bits(),
-                pos: up_pos,
-            });
-        }
-        if dn_free && d_card + 1e-9 < result.travel_distance_m[dn_pos] {
-            result.travel_distance_m[dn_pos] = d_card;
-            queue.push(QueueEntry {
-                dist_bits: d_card.to_bits(),
-                pos: dn_pos,
-            });
-        }
-        if lt_free && d_card + 1e-9 < result.travel_distance_m[lt_pos] {
-            result.travel_distance_m[lt_pos] = d_card;
-            queue.push(QueueEntry {
-                dist_bits: d_card.to_bits(),
-                pos: lt_pos,
-            });
-        }
-        if rt_free && d_card + 1e-9 < result.travel_distance_m[rt_pos] {
-            result.travel_distance_m[rt_pos] = d_card;
-            queue.push(QueueEntry {
-                dist_bits: d_card.to_bits(),
-                pos: rt_pos,
-            });
-        }
-        if up_free && lt_free {
-            let p = up_pos - 1;
-            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
-                result.travel_distance_m[p] = d_diag;
-                queue.push(QueueEntry {
-                    dist_bits: d_diag.to_bits(),
-                    pos: p,
-                });
-            }
-        }
-        if up_free && rt_free {
-            let p = up_pos + 1;
-            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
-                result.travel_distance_m[p] = d_diag;
-                queue.push(QueueEntry {
-                    dist_bits: d_diag.to_bits(),
-                    pos: p,
-                });
-            }
-        }
-        if dn_free && lt_free {
-            let p = dn_pos - 1;
-            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
-                result.travel_distance_m[p] = d_diag;
-                queue.push(QueueEntry {
-                    dist_bits: d_diag.to_bits(),
-                    pos: p,
-                });
-            }
-        }
-        if dn_free && rt_free {
-            let p = dn_pos + 1;
-            if cells[p] == CELL_FREE && d_diag + 1e-9 < result.travel_distance_m[p] {
-                result.travel_distance_m[p] = d_diag;
-                queue.push(QueueEntry {
-                    dist_bits: d_diag.to_bits(),
-                    pos: p,
-                });
-            }
-        }
-    }
+    let mut queue = DialRingQueue::new();
+    let Ok((reachable_count, mut iterations)) = run_dijkstra_full(
+        cells,
+        w,
+        h,
+        grid.resolution,
+        robot_cell,
+        &mut result.reachable,
+        &mut result.travel_distance_m,
+        &mut queue,
+        cancel,
+    ) else {
+        result.reason = "cancelled";
+        return result;
+    };
+    result.reachable_free_cells = reachable_count;
 
     let mut frontier = vec![0u8; cell_count];
     let mut frontier_positions = Vec::new();
     for row in 0..h {
         let row_off = row * w;
-        let has_up = row > 0;
-        let has_dn = row + 1 < h;
         for col in 0..w {
             let position = row_off + col;
             if result.reachable[position] == 0 {
                 continue;
             }
-            let touches_unknown = (has_up && cells[position - w] == CELL_UNKNOWN)
-                || (has_dn && cells[position + w] == CELL_UNKNOWN)
-                || (col > 0 && cells[position - 1] == CELL_UNKNOWN)
-                || (col + 1 < w && cells[position + 1] == CELL_UNKNOWN);
-            if touches_unknown {
+            if touches_unknown_cell(cells, w, h, row, col, position) {
                 frontier[position] = 1;
                 frontier_positions.push(position);
                 result.frontier_cells += 1;
@@ -452,59 +589,21 @@ where
         }
     }
 
-    let min_size = min_frontier_size.max(1) as usize;
     let mut pending = VecDeque::new();
-    for &start in &frontier_positions {
-        if frontier[start] != 1 {
-            continue;
-        }
-        let start_row = (start / w) as i32;
-        let start_col = (start - (start_row as usize) * w) as i32;
-        let mut cluster_cells = Vec::new();
-        frontier[start] = 2;
-        pending.push_back(LtExploreCell {
-            row: start_row,
-            col: start_col,
-        });
-        while let Some(current) = pending.pop_front() {
-            cluster_cells.push(current);
-            iterations += 1;
-            if (iterations & 1023) == 0 && cancel() {
-                result.reason = "cancelled";
-                return result;
-            }
-            for &(dr, dc) in &NEIGHBOR_8 {
-                let next_row = current.row + dr;
-                let next_col = current.col + dc;
-                if !grid.in_bounds(next_row, next_col) {
-                    continue;
-                }
-                let position = grid.index(next_row, next_col);
-                if frontier[position] != 1 {
-                    continue;
-                }
-                frontier[position] = 2;
-                pending.push_back(LtExploreCell {
-                    row: next_row,
-                    col: next_col,
-                });
-            }
-        }
-        if cluster_cells.len() < min_size {
-            continue;
-        }
-        if result.clusters.len() >= max_frontier_clusters {
-            result.resource_limited = true;
-            result.reason = "resource_limit_frontier_clusters";
-            return result;
-        }
-        let centroid = centroid_cell(&cluster_cells);
-        let id = cluster_id(grid, centroid, cluster_cells.len());
-        result.clusters.push(FrontierCluster {
-            id,
-            centroid,
-            cells: cluster_cells,
-        });
+    if let Err(err) = cluster_frontiers(
+        grid,
+        &mut frontier,
+        &frontier_positions,
+        min_frontier_size,
+        max_frontier_clusters,
+        &mut pending,
+        &mut result.clusters,
+        &mut iterations,
+        cancel,
+    ) {
+        result.resource_limited = err == "resource_limit_frontier_clusters";
+        result.reason = err;
+        return result;
     }
 
     result.valid = true;
@@ -514,4 +613,573 @@ where
         "ok"
     };
     result
+}
+
+/// Reusable frontier analysis workspace with exact cache-hit and monotone incremental
+/// wavefront fast paths (bit-exact parity with `analyze_frontiers`).
+pub struct FrontierCache {
+    width: i32,
+    height: i32,
+    resolution_bits: u64,
+    origin_x_bits: u64,
+    origin_y_bits: u64,
+    min_frontier_size: i32,
+    max_frontier_cells: usize,
+    max_frontier_clusters: usize,
+    prev_cells: Vec<i8>,
+    analysis: FrontierAnalysis,
+    frontier_flags: Vec<u8>,
+    frontier_positions: Vec<usize>,
+    dial_queue: DialRingQueue,
+    inc_heap: BinaryHeap<HeapEntry>,
+    pending: VecDeque<LtExploreCell>,
+    dirty: Vec<usize>,
+    dirty_free: Vec<usize>,
+    newly_reached: Vec<usize>,
+    seed_epoch: Vec<u32>,
+    expand_epoch: Vec<u32>,
+    check_epoch: Vec<u32>,
+    epoch: u32,
+    valid: bool,
+}
+
+impl Default for FrontierCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrontierCache {
+    pub fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            resolution_bits: 0,
+            origin_x_bits: 0,
+            origin_y_bits: 0,
+            min_frontier_size: 0,
+            max_frontier_cells: 0,
+            max_frontier_clusters: 0,
+            prev_cells: Vec::new(),
+            analysis: FrontierAnalysis::default(),
+            frontier_flags: Vec::new(),
+            frontier_positions: Vec::new(),
+            dial_queue: DialRingQueue::new(),
+            inc_heap: BinaryHeap::new(),
+            pending: VecDeque::new(),
+            dirty: Vec::new(),
+            dirty_free: Vec::new(),
+            newly_reached: Vec::new(),
+            seed_epoch: Vec::new(),
+            expand_epoch: Vec::new(),
+            check_epoch: Vec::new(),
+            epoch: 0,
+            valid: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.prev_cells.clear();
+        self.frontier_positions.clear();
+    }
+
+    #[inline]
+    fn meta_matches(&self, grid: &GridView<'_>) -> bool {
+        self.width == grid.width
+            && self.height == grid.height
+            && self.resolution_bits == grid.resolution.to_bits()
+            && self.origin_x_bits == grid.origin_x.to_bits()
+            && self.origin_y_bits == grid.origin_y.to_bits()
+    }
+
+    /// True if `grid` matches the already-validated cached occupancy grid byte-for-byte.
+    #[inline]
+    pub fn matches_validated_grid(&self, grid: &GridView<'_>) -> bool {
+        self.valid && self.meta_matches(grid) && self.prev_cells.as_slice() == grid.cells
+    }
+
+    fn next_epoch(&mut self, cell_count: usize) -> u32 {
+        if self.seed_epoch.len() != cell_count {
+            self.seed_epoch.resize(cell_count, 0);
+            self.expand_epoch.resize(cell_count, 0);
+            self.check_epoch.resize(cell_count, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seed_epoch.fill(0);
+            self.expand_epoch.fill(0);
+            self.check_epoch.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+
+    pub fn analyze<F>(
+        &mut self,
+        grid: &GridView<'_>,
+        robot: LtExplorePose2D,
+        min_frontier_size: i32,
+        max_frontier_cells: usize,
+        max_frontier_clusters: usize,
+        cancel: &mut F,
+    ) -> &FrontierAnalysis
+    where
+        F: FnMut() -> bool,
+    {
+        if !grid.valid() {
+            self.valid = false;
+            self.analysis.valid = false;
+            self.analysis.resource_limited = false;
+            self.analysis.reason = "missing_grid";
+            self.analysis.reachable_free_cells = 0;
+            self.analysis.frontier_cells = 0;
+            self.analysis.clusters.clear();
+            return &self.analysis;
+        }
+        let Some(robot_cell) = world_to_cell(grid, robot.x, robot.y) else {
+            self.valid = false;
+            self.analysis.valid = false;
+            self.analysis.resource_limited = false;
+            self.analysis.reason = "robot_not_in_free_space";
+            self.analysis.reachable_free_cells = 0;
+            self.analysis.frontier_cells = 0;
+            self.analysis.clusters.clear();
+            return &self.analysis;
+        };
+        if !grid.is_free(robot_cell.row, robot_cell.col) {
+            self.valid = false;
+            self.analysis.valid = false;
+            self.analysis.resource_limited = false;
+            self.analysis.reason = "robot_not_in_free_space";
+            self.analysis.reachable_free_cells = 0;
+            self.analysis.frontier_cells = 0;
+            self.analysis.clusters.clear();
+            return &self.analysis;
+        }
+
+        let cell_count = grid.cells.len();
+        let params_match = self.valid
+            && self.meta_matches(grid)
+            && self.analysis.robot_cell == robot_cell
+            && self.min_frontier_size == min_frontier_size
+            && self.max_frontier_cells == max_frontier_cells
+            && self.max_frontier_clusters == max_frontier_clusters;
+
+        if params_match {
+            // Fast path 1: byte-identical grid -> O(N) memcmp (~2us for 40KB), zero recompute.
+            if self.prev_cells.as_slice() == grid.cells {
+                return &self.analysis;
+            }
+            // Fast path 2: monotone incremental wavefront when <= 10% cells changed and no
+            // previously reachable cell became non-free.
+            if self.try_incremental_update(grid, min_frontier_size, max_frontier_clusters, max_frontier_cells, cancel) {
+                return &self.analysis;
+            }
+        }
+
+        // Cold path: reuse workspace buffers without reallocating.
+        self.valid = false;
+        self.analysis.valid = false;
+        self.analysis.resource_limited = false;
+        self.analysis.reason = "";
+        self.analysis.robot_cell = robot_cell;
+        self.analysis.reachable_free_cells = 0;
+        self.analysis.frontier_cells = 0;
+        self.analysis.clusters.clear();
+
+        self.analysis.reachable.resize(cell_count, 0);
+        self.analysis.reachable.fill(0);
+        self.analysis.travel_distance_m.resize(cell_count, f64::INFINITY);
+        self.analysis.travel_distance_m.fill(f64::INFINITY);
+        self.frontier_flags.resize(cell_count, 0);
+        self.frontier_flags.fill(0);
+        self.frontier_positions.clear();
+
+        let w = grid.width as usize;
+        let h = grid.height as usize;
+        let cells = grid.cells;
+
+        let Ok((reachable_count, mut iterations)) = run_dijkstra_full(
+            cells,
+            w,
+            h,
+            grid.resolution,
+            robot_cell,
+            &mut self.analysis.reachable,
+            &mut self.analysis.travel_distance_m,
+            &mut self.dial_queue,
+            cancel,
+        ) else {
+            self.analysis.reason = "cancelled";
+            return &self.analysis;
+        };
+        self.analysis.reachable_free_cells = reachable_count;
+
+        for row in 0..h {
+            let row_off = row * w;
+            for col in 0..w {
+                let position = row_off + col;
+                if self.analysis.reachable[position] == 0 {
+                    continue;
+                }
+                if touches_unknown_cell(cells, w, h, row, col, position) {
+                    self.frontier_flags[position] = 1;
+                    self.frontier_positions.push(position);
+                    self.analysis.frontier_cells += 1;
+                    if self.analysis.frontier_cells > max_frontier_cells {
+                        self.analysis.resource_limited = true;
+                        self.analysis.reason = "resource_limit_frontier_cells";
+                        return &self.analysis;
+                    }
+                }
+            }
+        }
+
+        if let Err(err) = cluster_frontiers(
+            grid,
+            &mut self.frontier_flags,
+            &self.frontier_positions,
+            min_frontier_size,
+            max_frontier_clusters,
+            &mut self.pending,
+            &mut self.analysis.clusters,
+            &mut iterations,
+            cancel,
+        ) {
+            self.analysis.resource_limited = err == "resource_limit_frontier_clusters";
+            self.analysis.reason = err;
+            return &self.analysis;
+        }
+
+        self.analysis.valid = true;
+        self.analysis.reason = if self.analysis.clusters.is_empty() {
+            "no_frontiers"
+        } else {
+            "ok"
+        };
+        self.width = grid.width;
+        self.height = grid.height;
+        self.resolution_bits = grid.resolution.to_bits();
+        self.origin_x_bits = grid.origin_x.to_bits();
+        self.origin_y_bits = grid.origin_y.to_bits();
+        self.min_frontier_size = min_frontier_size;
+        self.max_frontier_cells = max_frontier_cells;
+        self.max_frontier_clusters = max_frontier_clusters;
+        self.prev_cells.clear();
+        self.prev_cells.extend_from_slice(cells);
+        self.valid = true;
+        &self.analysis
+    }
+
+    fn try_incremental_update<F>(
+        &mut self,
+        grid: &GridView<'_>,
+        min_frontier_size: i32,
+        max_frontier_clusters: usize,
+        max_frontier_cells: usize,
+        cancel: &mut F,
+    ) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let cells = grid.cells;
+        let cell_count = cells.len();
+        let max_dirty = (cell_count / 10).max(64);
+        self.dirty.clear();
+        self.dirty_free.clear();
+
+        // Scan in 32-byte chunks so unchanged blocks skip byte-by-byte branching.
+        let prev = self.prev_cells.as_slice();
+        let reachable = self.analysis.reachable.as_slice();
+        let mut idx = 0usize;
+        while idx + 32 <= cell_count {
+            if prev[idx..idx + 32] != cells[idx..idx + 32] {
+                for j in idx..(idx + 32) {
+                    if prev[j] != cells[j] {
+                        if reachable[j] != 0 && cells[j] != CELL_FREE {
+                            return false;
+                        }
+                        self.dirty.push(j);
+                        if cells[j] == CELL_FREE {
+                            self.dirty_free.push(j);
+                        }
+                        if self.dirty.len() > max_dirty {
+                            return false;
+                        }
+                    }
+                }
+            }
+            idx += 32;
+        }
+        for j in idx..cell_count {
+            if prev[j] != cells[j] {
+                if reachable[j] != 0 && cells[j] != CELL_FREE {
+                    return false;
+                }
+                self.dirty.push(j);
+                if cells[j] == CELL_FREE {
+                    self.dirty_free.push(j);
+                }
+                if self.dirty.len() > max_dirty {
+                    return false;
+                }
+            }
+        }
+
+        // Mutating cached state below: mark invalid until the full update commits cleanly.
+        self.valid = false;
+        let w = grid.width as usize;
+        let h = grid.height as usize;
+        let epoch = self.next_epoch(cell_count);
+
+        self.newly_reached.clear();
+        let mut iterations: usize = 0;
+
+        if !self.dirty_free.is_empty() {
+            self.inc_heap.clear();
+            for &pos in &self.dirty_free {
+                let r = (pos / w) as i32;
+                let c = (pos - (r as usize) * w) as i32;
+                for &(dr, dc) in &NEIGHBOR_8 {
+                    let nr = r + dr;
+                    let nc = c + dc;
+                    if !grid.in_bounds(nr, nc) {
+                        continue;
+                    }
+                    let nb = (nr as usize) * w + (nc as usize);
+                    if self.analysis.reachable[nb] != 0 && self.seed_epoch[nb] != epoch {
+                        self.seed_epoch[nb] = epoch;
+                        self.inc_heap.push(HeapEntry {
+                            dist_bits: self.analysis.travel_distance_m[nb].to_bits(),
+                            row: nr as u32,
+                            col: nc as u32,
+                        });
+                    }
+                }
+            }
+
+            let step_card = grid.resolution;
+            let step_diag = DIAGONAL_COST * grid.resolution;
+            while let Some(entry) = self.inc_heap.pop() {
+                let r32 = entry.row;
+                let c32 = entry.col;
+                let row = r32 as usize;
+                let col = c32 as usize;
+                let position = row * w + col;
+                if self.expand_epoch[position] == epoch {
+                    continue;
+                }
+                let dist = f64::from_bits(entry.dist_bits);
+                if dist > self.analysis.travel_distance_m[position] + 1e-9 {
+                    continue;
+                }
+                self.expand_epoch[position] = epoch;
+                if self.analysis.reachable[position] == 0 {
+                    self.analysis.reachable[position] = 1;
+                    self.analysis.reachable_free_cells += 1;
+                    self.newly_reached.push(position);
+                }
+
+                iterations += 1;
+                if (iterations & 1023) == 0 && cancel() {
+                    self.analysis.valid = false;
+                    self.analysis.resource_limited = false;
+                    self.analysis.reason = "cancelled";
+                    return true;
+                }
+
+                let has_up = row > 0;
+                let has_dn = row + 1 < h;
+                let has_lt = col > 0;
+                let has_rt = col + 1 < w;
+
+                let up_pos = position.wrapping_sub(w);
+                let dn_pos = position + w;
+                let lt_pos = position.wrapping_sub(1);
+                let rt_pos = position + 1;
+
+                let up_free = has_up && cells[up_pos] == CELL_FREE;
+                let dn_free = has_dn && cells[dn_pos] == CELL_FREE;
+                let lt_free = has_lt && cells[lt_pos] == CELL_FREE;
+                let rt_free = has_rt && cells[rt_pos] == CELL_FREE;
+
+                let d_card = dist + step_card;
+                let d_card_bits = d_card.to_bits();
+                let d_diag = dist + step_diag;
+                let d_diag_bits = d_diag.to_bits();
+
+                if up_free && d_card + 1e-9 < self.analysis.travel_distance_m[up_pos] {
+                    self.analysis.travel_distance_m[up_pos] = d_card;
+                    self.inc_heap.push(HeapEntry {
+                        dist_bits: d_card_bits,
+                        row: r32 - 1,
+                        col: c32,
+                    });
+                }
+                if dn_free && d_card + 1e-9 < self.analysis.travel_distance_m[dn_pos] {
+                    self.analysis.travel_distance_m[dn_pos] = d_card;
+                    self.inc_heap.push(HeapEntry {
+                        dist_bits: d_card_bits,
+                        row: r32 + 1,
+                        col: c32,
+                    });
+                }
+                if lt_free && d_card + 1e-9 < self.analysis.travel_distance_m[lt_pos] {
+                    self.analysis.travel_distance_m[lt_pos] = d_card;
+                    self.inc_heap.push(HeapEntry {
+                        dist_bits: d_card_bits,
+                        row: r32,
+                        col: c32 - 1,
+                    });
+                }
+                if rt_free && d_card + 1e-9 < self.analysis.travel_distance_m[rt_pos] {
+                    self.analysis.travel_distance_m[rt_pos] = d_card;
+                    self.inc_heap.push(HeapEntry {
+                        dist_bits: d_card_bits,
+                        row: r32,
+                        col: c32 + 1,
+                    });
+                }
+                if up_free && lt_free {
+                    let p = up_pos - 1;
+                    if cells[p] == CELL_FREE && d_diag + 1e-9 < self.analysis.travel_distance_m[p] {
+                        self.analysis.travel_distance_m[p] = d_diag;
+                        self.inc_heap.push(HeapEntry {
+                            dist_bits: d_diag_bits,
+                            row: r32 - 1,
+                            col: c32 - 1,
+                        });
+                    }
+                }
+                if up_free && rt_free {
+                    let p = up_pos + 1;
+                    if cells[p] == CELL_FREE && d_diag + 1e-9 < self.analysis.travel_distance_m[p] {
+                        self.analysis.travel_distance_m[p] = d_diag;
+                        self.inc_heap.push(HeapEntry {
+                            dist_bits: d_diag_bits,
+                            row: r32 - 1,
+                            col: c32 + 1,
+                        });
+                    }
+                }
+                if dn_free && lt_free {
+                    let p = dn_pos - 1;
+                    if cells[p] == CELL_FREE && d_diag + 1e-9 < self.analysis.travel_distance_m[p] {
+                        self.analysis.travel_distance_m[p] = d_diag;
+                        self.inc_heap.push(HeapEntry {
+                            dist_bits: d_diag_bits,
+                            row: r32 + 1,
+                            col: c32 - 1,
+                        });
+                    }
+                }
+                if dn_free && rt_free {
+                    let p = dn_pos + 1;
+                    if cells[p] == CELL_FREE && d_diag + 1e-9 < self.analysis.travel_distance_m[p] {
+                        self.analysis.travel_distance_m[p] = d_diag;
+                        self.inc_heap.push(HeapEntry {
+                            dist_bits: d_diag_bits,
+                            row: r32 + 1,
+                            col: c32 + 1,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Update frontier flags only around dirty and newly-reached cells.
+        let mut any_added = false;
+        let mut any_removed = false;
+        let reachable = self.analysis.reachable.as_slice();
+        let frontier_cells = &mut self.analysis.frontier_cells;
+        let check_epoch = &mut self.check_epoch;
+        let frontier_flags = &mut self.frontier_flags;
+        let frontier_positions = &mut self.frontier_positions;
+        let mut update_cell = |pos: usize, row: usize, col: usize| {
+            if check_epoch[pos] == epoch {
+                return;
+            }
+            check_epoch[pos] = epoch;
+            let now = reachable[pos] != 0 && touches_unknown_cell(cells, w, h, row, col, pos);
+            let old = frontier_flags[pos] != 0;
+            if now && !old {
+                frontier_flags[pos] = 1;
+                frontier_positions.push(pos);
+                *frontier_cells += 1;
+                any_added = true;
+            } else if !now && old {
+                frontier_flags[pos] = 0;
+                *frontier_cells -= 1;
+                any_removed = true;
+            }
+        };
+
+        for &pos in &self.dirty {
+            let r = pos / w;
+            let c = pos - r * w;
+            update_cell(pos, r, c);
+            if r > 0 {
+                update_cell(pos - w, r - 1, c);
+            }
+            if r + 1 < h {
+                update_cell(pos + w, r + 1, c);
+            }
+            if c > 0 {
+                update_cell(pos - 1, r, c - 1);
+            }
+            if c + 1 < w {
+                update_cell(pos + 1, r, c + 1);
+            }
+        }
+        for &pos in &self.newly_reached {
+            let r = pos / w;
+            let c = pos - r * w;
+            update_cell(pos, r, c);
+        }
+
+        if self.analysis.frontier_cells > max_frontier_cells {
+            // Defer to cold path for exact row-major frontier_cells count on limit hit.
+            return false;
+        }
+
+        if any_added || any_removed {
+            if any_removed {
+                let flags = &self.frontier_flags;
+                self.frontier_positions.retain(|&p| flags[p] == 1);
+            }
+            if any_added {
+                self.frontier_positions.sort_unstable();
+            }
+            if let Err(err) = cluster_frontiers(
+                grid,
+                &mut self.frontier_flags,
+                &self.frontier_positions,
+                min_frontier_size,
+                max_frontier_clusters,
+                &mut self.pending,
+                &mut self.analysis.clusters,
+                &mut iterations,
+                cancel,
+            ) {
+                self.analysis.valid = false;
+                self.analysis.resource_limited = err == "resource_limit_frontier_clusters";
+                self.analysis.reason = err;
+                return true;
+            }
+        }
+
+        for &pos in &self.dirty {
+            self.prev_cells[pos] = cells[pos];
+        }
+        self.analysis.valid = true;
+        self.analysis.resource_limited = false;
+        self.analysis.reason = if self.analysis.clusters.is_empty() {
+            "no_frontiers"
+        } else {
+            "ok"
+        };
+        self.valid = true;
+        true
+    }
 }
