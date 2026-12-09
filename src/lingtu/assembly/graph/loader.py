@@ -47,6 +47,17 @@ PRODUCT_HOST_FIELDS = frozenset(
         "person_appearance_margin",
         "inspection_evidence_max_rgb_odom_skew_s",
         "map_artifact_gate_required",
+        "visual_search",
+        "allow_live_mapless",
+        "approach_distance",
+        "verification_timeout_s",
+        "visual_search_timeout_s",
+        "visual_search_recheck_s",
+        "streaming_visual_search",
+        "visual_search_prefetch_m",
+        "fast_vision_url",
+        "vla_policy_url",
+        "agent_timeout_sec",
     }
 )
 

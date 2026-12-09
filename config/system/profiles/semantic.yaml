@@ -24,3 +24,12 @@ host:
   detector: yolo_world
   llm: kimi
   default_classes: person . bottle . cup
+  visual_search: true
+  allow_live_mapless: true
+  approach_distance: 2.8
+  verification_timeout_s: 60.0
+  visual_search_timeout_s: 20.0
+  visual_search_recheck_s: 4.5
+  streaming_visual_search: true
+  visual_search_prefetch_m: 2.2
+  agent_timeout_sec: 240.0

@@ -33,6 +33,7 @@ class LLMClientBase(ABC):
     """L L M Client Base."""
 
     supports_vision = False
+    supports_reasoning_effort = False
 
     def __init__(self, config: LLMConfig):
         self.config = config
@@ -106,15 +107,19 @@ class OpenAIClient(LLMClientBase):
             except ImportError:
                 raise LLMError("openai package not installed. Run: pip install openai") from None
 
-    def _completion_options(self, temperature: float) -> dict:
+    def _completion_options(self, temperature: float, reasoning_effort: str = "") -> dict:
         return {"temperature": temperature, "max_tokens": 4096}
 
     async def chat(
         self,
         messages: list[dict],
         temperature: float | None = None,
+        *,
+        reasoning_effort: str = "",
     ) -> str:
-        message = await self._chat_completion(messages, temperature=temperature)
+        message = await self._chat_completion(
+            messages, temperature=temperature, reasoning_effort=reasoning_effort,
+        )
         return message.get("content") or ""
 
     async def chat_with_tools(self, messages: list[dict], tools: list[dict]) -> dict:
@@ -127,6 +132,7 @@ class OpenAIClient(LLMClientBase):
         *,
         temperature: float | None = None,
         tools: list[dict] | None = None,
+        reasoning_effort: str = "",
     ) -> dict:
         if not self.supports_vision and any(
             part.get("type") == "image_url"
@@ -140,11 +146,16 @@ class OpenAIClient(LLMClientBase):
 
         for attempt in range(self.config.max_retries + 1):
             try:
+                opts = (
+                    self._completion_options(temp, reasoning_effort=reasoning_effort)
+                    if reasoning_effort
+                    else self._completion_options(temp)
+                )
                 kwargs = dict(
                     model=self.config.model,
                     messages=messages,
                     stream=True,
-                    **self._completion_options(temp),
+                    **opts,
                 )
                 if tools is not None:
                     kwargs.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
@@ -557,15 +568,22 @@ class MoonshotClient(OpenAIClient):
             "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.6", "kimi-k2.5",
         }
 
-    def _completion_options(self, temperature: float) -> dict:
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        return self.config.model in {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"}
+
+    def _completion_options(self, temperature: float, reasoning_effort: str = "") -> dict:
         if self.config.model in {"kimi-k2.5", "kimi-k2.6"}:
             # K2.5/K2.6 fix temperature at 0.6 in non-thinking mode. Omit it as
             # documented instead of forwarding the caller's 0.0/0.2 value.
             return {"extra_body": {"thinking": {"type": "disabled"}}, "max_tokens": 4096}
         if self.config.model in {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"}:
             # K3 models reject the legacy thinking toggle and manage temperature internally.
-            return {"max_tokens": 4096}
-        return super()._completion_options(temperature)
+            opts: dict = {"max_tokens": 4096}
+            if reasoning_effort:
+                opts["extra_body"] = {"reasoning_effort": reasoning_effort}
+            return opts
+        return super()._completion_options(temperature, reasoning_effort=reasoning_effort)
 
 
 # ================================================================

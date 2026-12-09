@@ -84,7 +84,7 @@ class _Commands:
     def preview_plan(self, x, y, z):
         return {"feasible": True, "start_valid": True, "frame_id": "map", "path": [{"x": x, "y": y, "z": z}]}
 
-    def send_goal(self, x, y, z, yaw, *, task_id, request_id):
+    def send_goal(self, x, y, z, yaw, *, task_id, request_id, continue_motion=False):
         if self.on_send is not None:
             self.on_send(task_id, request_id)
         if self.mode == "timeout":

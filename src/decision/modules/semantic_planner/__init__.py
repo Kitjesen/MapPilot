@@ -43,10 +43,12 @@ from typing import Any
 from decision.backends import BackendManager
 from decision.modules.llm import LLMRequest, LLMResponse
 from decision.semantic_navigation.execution import GoalExecution
+from decision.semantic_navigation.execution_critic import ExecutionCritic
 from decision.semantic_navigation.intent import HybridSemanticIntentParser, SemanticAction, SemanticIntent, TravelMode
 from decision.semantic_navigation.intent import normalize_floor_id as normalize_semantic_floor_id
 from decision.semantic_navigation.observation import ObjectTarget, ObservationRequest, observation_candidates
 from decision.semantic_navigation.query import parse_object_query
+from decision.semantic_navigation.scene_memory import OnlineSceneMemory
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -55,6 +57,7 @@ from decision.semantic_navigation.verification import (
     parse_verdict,
     verification_messages,
 )
+from decision.semantic_navigation.visual_policy import FastVisionClient, HTTPVLAPolicyClient
 from memory.spatial.places import PlaceCatalog, PlaceCatalogError, PlaceRef
 from runtime.endpoints.mapd import MapClient
 from runtime.module import Module, skill
@@ -172,11 +175,30 @@ class SemanticPlannerModule(
         llm_base_url: str = "",
         llm_api_key_env: str = "OPENAI_API_KEY",
         llm_timeout_sec: float = 10.0,
+        visual_search: bool = False,
+        allow_live_mapless: bool = False,
+        visual_search_timeout_s: float = 20.0,
+        visual_search_recheck_s: float = 7.0,
+        visual_search_step_callback: Any | None = None,
+        streaming_visual_search: bool = False,
+        visual_search_prefetch_m: float = 2.2,
+        fast_vision_url: str = "",
+        vla_policy_url: str = "",
+        persist_scene_memory: bool = True,
         **kw,
     ):
         super().__init__(**kw)
         self._product_session_id = product_session_id or os.environ.get("LINGTU_PRODUCT_SESSION_ID", "")
         self._observation_boundary: tuple[int, str, int] | None = None
+        self._visual_search = bool(visual_search)
+        self._allow_live_mapless = bool(allow_live_mapless)
+        self._visual_search_timeout_s = max(1.0, float(visual_search_timeout_s))
+        self._visual_search_recheck_s = max(1.0, float(visual_search_recheck_s))
+        self._visual_search_step_callback = visual_search_step_callback
+        self._streaming_visual_search = bool(streaming_visual_search)
+        self._visual_search_prefetch_m = max(0.5, float(visual_search_prefetch_m))
+        self._fast_vision = FastVisionClient(fast_vision_url) if str(fast_vision_url or "").strip() else None
+        self._vla_policy = HTTPVLAPolicyClient(vla_policy_url) if str(vla_policy_url or "").strip() else None
         self._latest_observation_sequence = 0
         self._latest_observation_source_ts = 0.0
         self._latest_observation: SemanticObservation | None = None
@@ -271,12 +293,50 @@ class SemanticPlannerModule(
         self._last_vector_memory_query_only: bool = False
         self._latest_topo_summary: str = ""
         self._latest_room_graph: dict[str, Any] | None = None
+        self._visual_search_lock = threading.RLock()
+        self._visual_search_pending: dict[str, Any] | None = None
+        self._visual_search_timer: threading.Timer | None = None
+        self._visual_search_last_check_s: float = 0.0
+        self._visual_search_history: list[tuple[int, str, str]] = []
+        self._visual_search_actions: list[str] = []
+        self._visual_search_step_seq: int = 0
+        self._visual_grounded_targets: dict[str, ObjectTarget] = {}
+        self._visual_rejected_positions: list[tuple[float, float, float]] = []
+        self._visual_demoted_targets: list[tuple[tuple[float, float, float], float, float]] = []
+        self._visual_history_poses: list[tuple[float, float, float]] = []
+        self._visual_search_memory: list[str] = []
+        self._view_snapshots: list[Any] = []
+        self._scene_memory = OnlineSceneMemory()
+        self._persist_scene_memory = bool(persist_scene_memory)
+        self._active_target_standoff_m: float = float(self._approach_dist)
+        self._last_visual_search_reason: str = ""
+        self._fast_vision_lock = threading.RLock()
+        self._fast_vision_pending: bool = False
+        self._fast_vision_last_s: float = 0.0
+        self._fast_vision_hits: list[
+            tuple[float, tuple[float, float, float], float, tuple[float, float, float]]
+        ] = []
+        self._fast_vision_calls: int = 0
+        self._fast_vision_triggers: int = 0
+        self._fast_vision_verify_hits: int = 0
+        self._execution_critic = ExecutionCritic()
+        self._critic_notes: list[str] = []
+        self._critic_last_pose_key: tuple[float, float, float, float] | None = None
+        self._critic_wake_pending: bool = False
+        self._route_review_last_mono: float = -100.0
 
         # Stats
         self._resolve_count: int = 0
         self._frontier_count: int = 0
         self._lera_count: int = 0
         self._lera_recoveries: int = 0
+        self._route_review_count: int = 0
+        self._last_route_review: dict[str, Any] | None = None
+
+    @property
+    def world_memory(self) -> OnlineSceneMemory:
+        """Persistent map-bound 3D semantic landmark and snapshot store."""
+        return self._scene_memory
 
     def on_system_modules(self, modules: dict) -> None:
         self._backends = BackendManager(modules)
@@ -425,5 +485,8 @@ class SemanticPlannerModule(
         if resolver is not None and hasattr(resolver, "get_metrics"):
             info["semantic_planner"].update(resolver.get_metrics())
         info["semantic_planner"]["lera_recoveries"] = self._lera_recoveries
+        info["semantic_planner"]["route_reviews"] = self._route_review_count
+        info["semantic_planner"]["last_route_review"] = self._last_route_review
+        info["semantic_planner"]["execution_critic"] = self._execution_critic.stats()
 
         return info

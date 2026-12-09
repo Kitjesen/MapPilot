@@ -18,6 +18,8 @@ from decision.semantic_navigation.intent import (
     SemanticAction,
     SemanticIntent,
     TravelMode,
+)
+from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
 from decision.semantic_navigation.observation import (
@@ -225,7 +227,6 @@ class _OwnershipMixin:
                 return {**result, "state": "CANCELLED", "terminal": True, "stop_confirmed": True}
             if self._instruction_failure:
                 return {"owned": True, "terminal": True, "success": False, "state": self._instruction_failure}
-            verification = self._verification
             result = {"owned": True, "terminal": False, "success": False,
                       "state": "FOLLOW" if self._visual_handoff else "RESOLVING"}
             if self._visual_handoff and self._follow_ref is not None:
@@ -266,29 +267,31 @@ class _OwnershipMixin:
                     details=follow.get("details", {}),
                 )
                 return result
-            if task is not None:
-                result.update(task_id=task.task_id, request_id=task.request_id)
-                if task.reason:
-                    result["reason"] = task.reason
-            if self._pending_observation is not None or "waiting_path" in self._object_candidates.values():
-                result["state"] = "CHECKING_OBSERVATION_PATH"
-            elif (self._search is not None and self._search_is_current(self._search)
-                  and (task is None or task.purpose == "search")):
-                result.update(state="SEARCHING", search_moves=self._search.moves,
-                              observed_views=len(self._search.views), pending_query=self._search.pending)
-            elif verification is not None:
-                result.update(state=verification.status, terminal=verification.terminal,
-                              success=verification.state == "confirmed", confirmations=verification.confirmations)
-                if verification.reason:
-                    result["reason"] = verification.reason
-            elif task is not None:
-                result.update(state=task.state, task_id=task.task_id, request_id=task.request_id)
-                if task.state in {"rejected", "unconfirmed"} or task.terminal:
-                    result.update(
-                        terminal=True,
-                        success=task.state == "reached" and task.purpose == "place",
-                    )
-            return result
+            with self._verification_lock:
+                verification = self._verification
+                if task is not None:
+                    result.update(task_id=task.task_id, request_id=task.request_id)
+                    if task.reason:
+                        result["reason"] = task.reason
+                if self._pending_observation is not None or "waiting_path" in self._object_candidates.values():
+                    result["state"] = "CHECKING_OBSERVATION_PATH"
+                elif (self._search is not None and self._search_is_current(self._search)
+                      and (task is None or task.purpose == "search")):
+                    result.update(state="SEARCHING", search_moves=self._search.moves,
+                                  observed_views=len(self._search.views), pending_query=self._search.pending)
+                elif verification is not None:
+                    result.update(state=verification.status, terminal=verification.terminal,
+                                  success=verification.state == "confirmed", confirmations=verification.confirmations)
+                    if verification.reason:
+                        result["reason"] = verification.reason
+                elif task is not None:
+                    result.update(state=task.state, task_id=task.task_id, request_id=task.request_id)
+                    if task.state in {"rejected", "unconfirmed"} or task.terminal:
+                        result.update(
+                            terminal=True,
+                            success=task.state == "reached" and task.purpose == "place",
+                        )
+                return result
 
     def send_instruction(self, text: str) -> str:
         """Submit a direct domain instruction; public language tasks enter through Gateway/Agent.
@@ -320,6 +323,21 @@ class _OwnershipMixin:
                 "frontier_explores": self._frontier_count,
                 "lera_triggers": self._lera_count,
                 "failure_count": self._failure_count,
+                "visual_search": {
+                    "enabled": bool(self._visual_search),
+                    "streaming": bool(self._streaming_visual_search),
+                    "pending": self._visual_search_pending is not None,
+                    "steps": int(self._visual_search_step_seq),
+                    "rejected_positions": len(self._visual_rejected_positions),
+                    "demoted_targets": len(self._visual_demoted_targets),
+                    "grounded_targets": len(self._visual_grounded_targets),
+                    "memory_count": len(self._visual_search_memory),
+                    "last_reason": self._last_visual_search_reason[:120],
+                    "fast_vision_enabled": self._fast_vision is not None,
+                    "fast_vision_calls": int(self._fast_vision_calls),
+                    "fast_vision_triggers": int(self._fast_vision_triggers),
+                    "fast_vision_verify_hits": int(self._fast_vision_verify_hits),
+                },
                 "position": [
                     round(float(self._robot_pos[0]), 3),
                     round(float(self._robot_pos[1]), 3),

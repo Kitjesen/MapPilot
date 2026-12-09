@@ -30,6 +30,17 @@ def planner(
     person_appearance_cpu_threads: int = 4,
     person_appearance_min_similarity: float = 0.65,
     person_appearance_margin: float = 0.03,
+    visual_search: bool = False,
+    allow_live_mapless: bool = False,
+    approach_distance: float = 0.5,
+    verification_timeout_s: float = 20.0,
+    visual_search_timeout_s: float = 20.0,
+    visual_search_recheck_s: float = 7.0,
+    streaming_visual_search: bool = False,
+    visual_search_prefetch_m: float = 3.0,
+    fast_vision_url: str = "",
+    vla_policy_url: str = "",
+    agent_timeout_sec: float = 120.0,
     **config,
 ) -> HostBuilder:
     """Build visual following with optional semantic goal resolution."""
@@ -72,6 +83,17 @@ def planner(
                 llm_base_url=llm_base_url,
                 llm_api_key_env=llm_api_key_env,
                 llm_timeout_sec=llm_timeout_sec,
+                approach_distance=approach_distance,
+                verification_timeout_s=verification_timeout_s,
+                visual_search=visual_search,
+                allow_live_mapless=allow_live_mapless,
+                visual_search_timeout_s=visual_search_timeout_s,
+                visual_search_recheck_s=visual_search_recheck_s,
+                streaming_visual_search=streaming_visual_search,
+                visual_search_prefetch_m=visual_search_prefetch_m,
+                fast_vision_url=fast_vision_url,
+                vla_policy_url=vla_policy_url,
+                persist_scene_memory=bool(config.get("persist_scene_memory", True)),
                 product_session_id=str(config.get("product_session_id", "")),
             )
             bp.merge(conversation(
@@ -80,6 +102,7 @@ def planner(
                 llm_base_url=llm_base_url,
                 llm_api_key_env=llm_api_key_env,
                 llm_timeout_sec=llm_timeout_sec,
+                agent_timeout_sec=agent_timeout_sec,
             ))
         except ImportError as e:
             logger.warning("Semantic planner not available: %s", e)

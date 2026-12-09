@@ -33,6 +33,8 @@ from functools import partial
 from typing import Any
 
 from decision.backends import BackendManager
+from decision.semantic_navigation.clause_ledger import ClauseLedger
+from decision.tasks.world_tools import AgentWorldToolAdapter
 from runtime.module import Module, skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
 from runtime.msgs.nav import InspectionTaskEvent, NavigationGoalStatus, NavigationState
@@ -95,6 +97,9 @@ class AgentRun:
     state: str = "running"
     failure_reason: str = ""
     summary: str = ""
+    completed_targets: list[dict[str, Any]] = field(default_factory=list)
+    tool_audit: list[dict[str, Any]] = field(default_factory=list)
+    clause_ledger: ClauseLedger | None = None
 
 
 @register("agent_planner", "default", description="Multi-turn agent loop module")
@@ -188,6 +193,7 @@ class AgentPlannerModule(Module, layer=4):
         self._active_run: AgentRun | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
+        self._world_tools = AgentWorldToolAdapter(self)
 
     # ------------------------------------------------------------------
     # System integration
@@ -278,6 +284,8 @@ class AgentPlannerModule(Module, layer=4):
         self._current_robot_pose = pose if self._valid_map_pose(pose) else None
         if self._current_robot_pose is not None:
             self._robot_pos = np.array([pose.x, pose.y, pose.z])
+            if self._active_run is not None and self._active_run.clause_ledger is not None:
+                self._active_run.clause_ledger.seed_pose((float(pose.x), float(pose.y), float(pose.z)))
 
     def _on_observation_image(self, image: Image) -> None:
         self._observation_image = image
@@ -316,6 +324,7 @@ class AgentPlannerModule(Module, layer=4):
         )
         entered_estop = estop_active and not self._estop_active
         self._estop_active = estop_active
+        self._world_tools.bind_context(context)
         if self._navigation_context is not None and self._navigation_context != context:
             if self._cancel_active_run("navigation_context_changed"):
                 self.planner_status.publish("AGENT_CANCELLED")
@@ -445,6 +454,12 @@ class AgentPlannerModule(Module, layer=4):
             if planner is not None:
                 self._active_run.planner = planner
                 self._active_run.planner_revision = planner.instruction_revision()
+            start_pose = (
+                (float(self._current_robot_pose.x), float(self._current_robot_pose.y), float(self._current_robot_pose.z))
+                if self._valid_map_pose(self._current_robot_pose)
+                else None
+            )
+            self._active_run.clause_ledger = ClauseLedger.from_instruction(instruction, start_pose=start_pose)
             self._agent_count += 1
             return self._active_run
 
@@ -591,7 +606,11 @@ class AgentPlannerModule(Module, layer=4):
     def _cancel_active_run(self, reason: str) -> bool:
         with self._run_lock:
             run = self._active_run
-            if run is None or run.cancelled:
+            if (
+                run is None
+                or run.cancelled
+                or (run.state in {"done", "failed"} and not run.persistent_task)
+            ):
                 return False
             run.cancelled, run.state = True, "cancelled"
             run.failure_reason = reason
@@ -1036,6 +1055,7 @@ class AgentPlannerModule(Module, layer=4):
             "detect_object": self._tool_detect_object,
             "query_memory": self._tool_query_memory,
             "say": partial(self._tool_say, run=run),
+            **self._world_tools.handlers(run, navigate_fn=partial(self._tool_navigate_to_deg, run=run)),
         }
 
         agent = AgentLoop(
@@ -1049,8 +1069,12 @@ class AgentPlannerModule(Module, layer=4):
             llm_timeout=self._llm_timeout_sec,
             cancelled=lambda: not self._run_is_current(run) or self._motion_was_superseded(run),
             completion_check=lambda: self._completion_refusal(run),
+            audit_sink=run.tool_audit,
         )
-        return await agent.run(instruction)
+        try:
+            return await agent.run(instruction)
+        finally:
+            run.tool_audit[:] = list(agent._tool_call_audit)
 
     @staticmethod
     def _completion_refusal(run: AgentRun) -> str | None:
@@ -1065,6 +1089,12 @@ class AgentPlannerModule(Module, layer=4):
             return "The requested motion has not completed successfully."
         if run.requires_object_confirmation and not run.object_confirmed:
             return "The requested object has not been visually confirmed."
+        if run.clause_ledger is not None:
+            if run.clause_ledger.has_contradiction():
+                return "A route clause is marked contradicted; backtrack or re-verify before completing."
+            if run.clause_ledger.updates_count > 0 and not run.clause_ledger.all_completed():
+                pending = ", ".join(f"C{e.clause_id}" for e in run.clause_ledger.unverified_clauses())
+                return f"Multi-step route has unverified clauses: {pending}."
         return None
 
     def _sync_domain_task_status(self, status: dict[str, Any]) -> None:
@@ -1366,6 +1396,7 @@ class AgentPlannerModule(Module, layer=4):
                 "native_navigation_status": native_goal,
                 "native_task_status": domain_status,
                 "navigation_state": self._last_nav_state or "IDLE",
+                "clause_ledger": run.clause_ledger.to_dict() if run.clause_ledger is not None else None,
             })
 
     @skill
@@ -1417,6 +1448,7 @@ class AgentPlannerModule(Module, layer=4):
                 "native_navigation_status": native_goal,
                 "native_task_status": domain_status,
                 "navigation_state": self._last_nav_state or "IDLE",
+                "clause_ledger": run.clause_ledger.to_dict() if run.clause_ledger is not None else None,
             })
 
     def _agent_context(self) -> dict:
@@ -1435,6 +1467,15 @@ class AgentPlannerModule(Module, layer=4):
                 memory_context = f"vector_memory_entries={stats.get('entries', 0)}"
             except Exception:
                 memory_context = "vector_memory_available"
+        world_info = self._world_tools.world_state_block(self._active_run)
+        world_note = self._world_tools.world_summary()
+        if world_note:
+            memory_context = world_note if memory_context == "none" else f"{memory_context} | {world_note}"
+        with self._run_lock:
+            run = self._active_run
+            clause_note = run.clause_ledger.summary_line() if (run is not None and run.clause_ledger is not None) else ""
+        if clause_note:
+            memory_context = clause_note if memory_context == "none" else f"{memory_context} | {clause_note}"
         camera_image = None
         image, pose = self._observation_image, self._current_robot_pose
         if (image is not None and scene_graph is not None and self._valid_map_pose(pose)
@@ -1449,6 +1490,9 @@ class AgentPlannerModule(Module, layer=4):
             "visible_objects": visible or "none",
             "nav_status": self._last_nav_state or "IDLE",
             "memory_context": memory_context,
+            "map_revision": int(world_info.get("map_revision", 0)),
+            "world_state_block": str(world_info.get("block", "")),
+            "clause_summary": clause_note,
             "camera_image": camera_image,
             "camera_available": camera_image is not None,
             "scene_graph": scene_graph,
@@ -1482,16 +1526,51 @@ class AgentPlannerModule(Module, layer=4):
         )
         return await self._submit_motion(run, pose=pose)
 
+    @staticmethod
+    def _enrich_target_modifiers(label: str, instruction: str) -> str:
+        clean_lbl = " ".join(str(label or "").split()).strip()
+        if not clean_lbl or not instruction:
+            return clean_lbl
+        lbl_tokens = clean_lbl.lower().split()
+        stop_lead = {
+            "first", "then", "next", "after", "finally", "please", "and",
+            "find", "locate", "reach", "visit", "check", "inspect",
+            "go", "navigate", "head", "walk", "move", "return", "look",
+            "to", "for", "at", "toward", "towards", "near", "the", "a", "an",
+        }
+        stop_tail = {"report", "each", "room", "location", "status"}
+        chunks = re.split(r"[,;.]|\bthen\b|\band\b|\bafter\b", str(instruction), flags=re.IGNORECASE)
+        matches: list[str] = []
+        for chunk in chunks:
+            words = [w.strip(" \t\r\n\"'") for w in chunk.split() if w.strip(" \t\r\n\"'")]
+            while words and words[0].lower() in stop_lead:
+                words.pop(0)
+            while words and words[-1].lower() in stop_tail:
+                words.pop()
+            if not words:
+                continue
+            low_words = [w.lower() for w in words]
+            if all(tok in low_words for tok in lbl_tokens) and len(words) > len(lbl_tokens) and len(words) <= 6:
+                matches.append(" ".join(words))
+        if len(matches) == 1:
+            return matches[0]
+        return clean_lbl
+
     async def _tool_navigate_to_object(self, label: str, *, run: AgentRun | None = None) -> str:
         """Use the same observation preview and visual verification as other semantic requests."""
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
         run.motion_attempted, run.motion_success = True, False
-        instruction = run.object_query_instruction or f"find {label}"
+        enriched = self._enrich_target_modifiers(label, run.instruction) if not run.object_query_instruction else label
+        instruction = run.object_query_instruction or f"find {enriched}"
         result = await self._submit_motion(run, instruction=instruction)
         if run.motion_success:
             run.object_confirmed = True
+            run.completed_targets.append({
+                "label": enriched or label,
+                "position": [round(float(v), 3) for v in self._robot_pos],
+            })
         return result
 
     async def _submit_motion(self, run: AgentRun, *, pose: PoseStamped | None = None,

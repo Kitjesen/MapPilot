@@ -713,3 +713,55 @@ def test_native_reached_to_verification_uses_sdk_and_complete_instruction(harnes
             assert all(item["model"] == "kimi-k2.6" for item in h.module._verification.evidence)
     finally:
         module.stop()
+
+
+# Verify K3 models forward reasoning_effort when set, while K2.6 never sends it.
+@pytest.mark.parametrize("model", ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"])
+def test_k3_reasoning_effort_transport(transport, model):
+    module = LLMModule(backend="kimi", model=model)
+    received, replies = threading.Event(), []
+    module.response.subscribe(lambda response: (replies.append(response), received.set()))
+    module.setup()
+    try:
+        assert module.client.supports_vision is True
+        assert module.client.supports_reasoning_effort is True
+        for effort in ("", "none", "low"):
+            received.clear()
+            module.request._deliver(LLMRequest(
+                messages=image_messages(),
+                request_id=f"req-{effort or 'default'}",
+                temperature=0.0,
+                reasoning_effort=effort,
+            ))
+            assert received.wait(3.0)
+            assert replies[-1].ok is True
+        bodies = [json.loads(req.content) for req in transport.requests]
+        assert bodies[0]["model"] == model
+        assert "reasoning_effort" not in bodies[0]
+        assert "thinking" not in bodies[0]
+        assert bodies[1]["reasoning_effort"] == "none"
+        assert bodies[2]["reasoning_effort"] == "low"
+    finally:
+        module.stop()
+
+
+def test_k2_6_ignores_reasoning_effort(transport):
+    module = LLMModule(backend="kimi", model="kimi-k2.6")
+    received = threading.Event()
+    module.response.subscribe(lambda _response: received.set())
+    module.setup()
+    try:
+        assert module.client.supports_reasoning_effort is False
+        module.request._deliver(LLMRequest(
+            messages=image_messages(),
+            request_id="k26-effort",
+            temperature=0.0,
+            reasoning_effort="none",
+        ))
+        assert received.wait(3.0)
+        body = json.loads(transport.requests[0].content)
+        assert body["model"] == "kimi-k2.6"
+        assert body["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in body
+    finally:
+        module.stop()

@@ -330,3 +330,99 @@ def test_trilock_yolov8_onnx_pipeline():
     )
     assert any(a["type"] == "publish_goal" for a in acts)
     assert isinstance(dets_2d, list)
+
+
+def test_trilock_dino_onnx_tri_zone_reid():
+    model_path = Path("build/dino_vits14.onnx")
+    if not model_path.is_file():
+        pytest.skip("requires build/dino_vits14.onnx")
+
+    from sim.scripts.mujoco.rgbd_follow_detectors import OnnxDinoEncoder
+
+    mod = load_vision_core()
+    # Build two visually distinct textured BGR person crops plus a small crop shift/jitter.
+    yy, xx = np.mgrid[0:128, 0:64]
+    crop_a = np.zeros((128, 64, 3), dtype=np.uint8)
+    crop_a[..., 0] = np.where((yy // 8) % 2 == 0, 220, 30)
+    crop_a[..., 2] = np.where(yy < 64, 210, 40)
+    crop_a[..., 1] = ((xx * 3 + yy) % 180).astype(np.uint8)
+
+    crop_a2 = np.roll(crop_a, shift=2, axis=1)
+    crop_a2 = np.clip(crop_a2.astype(np.int16) + 5, 0, 255).astype(np.uint8)
+
+    crop_b = np.zeros((128, 64, 3), dtype=np.uint8)
+    crop_b[..., 1] = np.where(((xx + yy) // 10) % 2 == 0, 230, 20)
+    crop_b[..., 0] = np.where(yy > 64, 200, 35)
+    crop_b[..., 2] = 25
+
+    nchw = mod.preprocess_dino_crop(crop_a, 336)
+    assert nchw.shape == (1, 3, 336, 336)
+    assert nchw.dtype == np.float32
+    assert np.isfinite(nchw).all()
+
+    enc = OnnxDinoEncoder(model_path)
+    try:
+        feat_a = enc.extract(crop_a, [0.0, 0.0, 64.0, 128.0])
+        feat_a2 = enc.extract(crop_a2, [0.0, 0.0, 64.0, 128.0])
+        feat_b = enc.extract(crop_b, [0.0, 0.0, 64.0, 128.0])
+    finally:
+        enc.close()
+
+    assert feat_a is not None and feat_a2 is not None and feat_b is not None
+    assert len(feat_a) == 384
+    assert math.isclose(float(np.linalg.norm(feat_a)), 1.0, abs_tol=1e-4)
+    sim_same = float(np.dot(feat_a, feat_a2))
+    sim_diff = float(np.dot(feat_a, feat_b))
+    assert sim_same > sim_diff
+    assert sim_same > 0.85
+
+    # Feed DINO features into TriLockFollowEngine and confirm Green-zone lock vs stranger rejection.
+    eng = mod.TriLockFollowEngine("sess-dino-onnx")
+    eng.set_capabilities(True, False, True, False)
+    eng.start_follow("person", "track_1", "", "pytest", False, 1.0, 1.0)
+    bgr = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    det_target = {
+        "id": "track_1",
+        "label": "person",
+        "confidence": 0.92,
+        "bbox_2d": [80.0, 40.0, 144.0, 168.0],
+        "position": [2.0, 0.0, 0.9],
+        "dino_feature": feat_a,
+        "ts": 1.0,
+    }
+    acts1 = json.loads(
+        eng.on_observation(1, 1.0, "positive", "", 0, (0.0, 0.0, 0.0, 0.0), json.dumps([det_target]), bgr, 1.0, 1.0)
+    )
+    assert any(a["type"] == "publish_goal" for a in acts1)
+    st1 = json.loads(eng.get_servo_status(1.0, 1.0))
+    assert st1["person"]["identity_zone"] == "green"
+
+    feat_unrelated = [-x for x in feat_a]
+    det_target2 = {**det_target, "position": [2.1, 0.0, 0.9], "dino_feature": feat_a2, "ts": 1.2}
+    det_stranger = {
+        "id": "track_2",
+        "label": "person",
+        "confidence": 0.95,
+        "bbox_2d": [200.0, 40.0, 264.0, 168.0],
+        "position": [3.0, 0.5, 0.9],
+        "dino_feature": feat_unrelated,
+        "ts": 1.2,
+    }
+    eng.on_observation(
+        2, 1.2, "positive", "", 0, (0.0, 0.0, 0.0, 0.0), json.dumps([det_target2, det_stranger]), bgr, 1.2, 1.2
+    )
+    st2 = json.loads(eng.get_servo_status(1.2, 1.2))
+    assert st2["person"]["identity_zone"] == "green"
+    assert abs(st2["person"]["position"][0] - 2.1) < 0.3
+
+    # With only the orthogonal/inverted stranger present, target must stay rejected (Red/not visible).
+    acts3 = json.loads(
+        eng.on_observation(
+            3, 1.4, "positive", "", 0, (0.0, 0.0, 0.0, 0.0), json.dumps([{**det_stranger, "ts": 1.4}]), bgr, 1.4, 1.4
+        )
+    )
+    st3 = json.loads(eng.get_servo_status(1.4, 1.4))
+    assert st3["person"]["identity_zone"] == "red"
+    assert not st3["target_visible"]
+    assert not any(a["type"] == "publish_goal" and abs(a["x"] - 3.0) < 1.5 for a in acts3)

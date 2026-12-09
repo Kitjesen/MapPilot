@@ -5,7 +5,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lingtu.assembly.compile_plan import compile_run_plan, host_builder_from_run_plan
+from lingtu.assembly.compile_plan import (
+    compile_profile_run_plan,
+    compile_run_plan,
+    host_builder_from_run_plan,
+)
 from lingtu.assembly.host.stacks.calibration_check import run_calibration_check
 from runtime.config import load_config
 
@@ -143,3 +147,37 @@ def test_existing_nav_variants_and_sim_support_remain_unchanged(allow_unbuilt_pr
     assert sim_semantic.has_process("camera")
     assert not sim_semantic.has_process("video")
     assert {"PerceptionModule", "VisualServoModule", "InspectionEvidenceModule"} <= set(sim_semantic.modules)
+
+
+@pytest.mark.parametrize(
+    "compiler_kind,env,robot",
+    [
+        ("product", "real", "unitree/go2"),
+        ("profile", "sim", "doso/thunder_v4"),
+    ],
+)
+def test_semantic_wires_visual_search_config(
+    compiler_kind,
+    env,
+    robot,
+    allow_unbuilt_process_artifacts,
+):
+    env_cfg = {"backend": "mujoco"} if env == "sim" else None
+    if compiler_kind == "product":
+        plan = compile_run_plan("nav", env, robot=robot, product_variant="semantic", env_config=env_cfg)
+    else:
+        plan = compile_profile_run_plan("semantic", env, robot=robot, env_config=env_cfg)
+
+    builder = host_builder_from_run_plan(plan)
+    planner = next(entry for entry in builder._entries if entry.name == "SemanticPlannerModule")
+    agent = next(entry for entry in builder._entries if entry.name == "AgentPlannerModule")
+
+    assert planner.config["visual_search"] is True
+    assert planner.config["allow_live_mapless"] is True
+    assert planner.config["approach_distance"] == pytest.approx(2.8)
+    assert planner.config["verification_timeout_s"] == pytest.approx(60.0)
+    assert planner.config["visual_search_timeout_s"] == pytest.approx(20.0)
+    assert planner.config["visual_search_recheck_s"] == pytest.approx(4.5)
+    assert planner.config["streaming_visual_search"] is True
+    assert planner.config["visual_search_prefetch_m"] == pytest.approx(2.2)
+    assert agent.config["timeout"] == pytest.approx(240.0)

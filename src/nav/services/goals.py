@@ -831,6 +831,7 @@ class GoalService(Module, layer=6):
             action=action,
             max_speed_mps=target.get("max_speed_mps", cmd.get("max_speed_mps")),
             acceptance_radius_m=target.get("acceptance_radius_m", cmd.get("acceptance_radius_m")),
+            continue_motion=bool(target.get("continue_motion", cmd.get("continue_motion", False))),
         )
 
     def _dispatch_goal(

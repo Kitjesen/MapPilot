@@ -25,6 +25,7 @@ import time
 import uuid
 from typing import Any
 
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
 from runtime.backend_status import BackendStatus
 from runtime.encoder_protocol import EncoderProtocol
 from runtime.module import Module, skill
@@ -34,6 +35,9 @@ from runtime.msgs.numpy_compat import np
 from runtime.msgs.semantic import SceneGraph
 from runtime.registry import get, register
 from runtime.stream import In, Out
+
+_rust_vector_query = load_vision_fn("vector_query_top_k", None)
+_rust_cosine_top_k = load_vision_fn("cosine_top_k", None)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +90,10 @@ class VectorMemoryModule(Module, layer=3):
         from collections import deque
         self._np_embeddings: deque = deque(maxlen=self._max_np_entries)
         self._np_metadata: deque = deque(maxlen=self._max_np_entries)
+        self._np_cache_rev: int = 0
+        self._np_cache_sig: tuple[Any, ...] | None = None
+        self._np_matrix_cache: np.ndarray | None = None
+        self._np_matrix_metas: list[dict[str, Any]] = []
 
         self._robot_xy = (0.0, 0.0)
         self._robot_z = 0.0
@@ -309,6 +317,7 @@ class VectorMemoryModule(Module, layer=3):
 
         self._np_embeddings.append(embedding)
         self._np_metadata.append(meta)
+        self._np_cache_rev += 1
         # deque(maxlen) auto-evicts oldest entry automatically.
 
     def _encode_text(self, text: str) -> np.ndarray | None:
@@ -445,10 +454,59 @@ class VectorMemoryModule(Module, layer=3):
         else:
             return self._numpy_query(embedding, n)
 
+    def _get_np_matrix_cache(self, q_dim: int) -> tuple[np.ndarray, list[dict[str, Any]]]:
+        """Build or reuse contiguous float32 matrix for active-encoder vectors."""
+        n_emb = len(self._np_embeddings)
+        n_meta = len(self._np_metadata)
+        sig = (
+            self._np_cache_rev,
+            n_emb,
+            n_meta,
+            id(self._np_embeddings[0]) if n_emb else 0,
+            id(self._np_embeddings[-1]) if n_emb else 0,
+            id(self._np_metadata[-1]) if n_meta else 0,
+            self._encoder_type,
+            self._embedding_dim,
+            q_dim,
+        )
+        if sig == self._np_cache_sig and self._np_matrix_cache is not None:
+            return self._np_matrix_cache, self._np_matrix_metas
+
+        rows: list[np.ndarray] = []
+        metas: list[dict[str, Any]] = []
+        target_shape = (q_dim,)
+        for vec, meta in zip(list(self._np_embeddings), list(self._np_metadata)):
+            if not self._hit_matches_active_encoder(meta):
+                continue
+            arr = np.asarray(vec, dtype=np.float32).flatten()
+            if arr.shape != target_shape:
+                continue
+            rows.append(arr)
+            metas.append(meta)
+        mat = np.ascontiguousarray(np.stack(rows), dtype=np.float32) if rows else np.empty((0, q_dim), dtype=np.float32)
+        self._np_matrix_cache = mat
+        self._np_matrix_metas = metas
+        self._np_cache_sig = sig
+        return mat, metas
+
     def _numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
         if not self._np_embeddings:
             return []
 
+        q_flat = np.asarray(query_vec, dtype=np.float32).flatten()
+        if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
+            try:
+                mat, metas = self._get_np_matrix_cache(q_flat.shape[0])
+                if mat.shape[0] == 0:
+                    return []
+                hits = _rust_cosine_top_k(mat, q_flat, int(n), 0.1, False)
+                return [{**metas[idx], "score": float(score)} for idx, score in hits]
+            except Exception as exc:
+                logger.warning("VectorMemory: rust query failed (%s), falling back to numpy", exc)
+
+        return self._py_numpy_query(q_flat, n)
+
+    def _py_numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
         rows = []
         metas = []
         query_vec = np.asarray(query_vec, dtype=np.float32).flatten()

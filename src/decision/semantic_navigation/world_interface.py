@@ -1,0 +1,512 @@
+"""Lightweight 3DWorld-Nav interface over OnlineSceneMemory.
+
+Provides world-aligned semantic top-down rendering, pixel-to-world [u, v]
+unprojection, side-by-side live/historical view crop inspection, and query
+summaries without building a separate geometry engine or bypassing native
+navigation ownership.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+
+from decision.semantic_navigation import _rust_kernels as _rk
+from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+from runtime.msgs.geometry import PoseStamped
+from runtime.msgs.numpy_compat import np
+
+_LANDMARK_COLORS: dict[str, tuple[int, int, int]] = {
+    "doorway": (255, 220, 40),
+    "sofa": (80, 175, 255),
+    "couch": (80, 175, 255),
+    "bed": (210, 140, 255),
+    "toilet": (245, 245, 160),
+    "sink": (235, 210, 120),
+    "television": (120, 140, 255),
+    "chair": (140, 220, 140),
+    "armchair": (140, 220, 140),
+    "dining table": (110, 195, 235),
+    "desk": (135, 185, 235),
+    "refrigerator": (220, 220, 220),
+    "houseplant": (90, 225, 110),
+}
+
+
+def _pose_xy_z_yaw(robot_pose: PoseStamped | Sequence[float] | None) -> tuple[float, float, float, float]:
+    if robot_pose is None:
+        return 0.0, 0.0, 0.0, 0.0
+    if isinstance(robot_pose, PoseStamped):
+        return float(robot_pose.x), float(robot_pose.y), float(robot_pose.z), float(robot_pose.yaw)
+    if len(robot_pose) >= 4:
+        return float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), float(robot_pose[3])
+    if len(robot_pose) == 3:
+        return float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), 0.0
+    if len(robot_pose) >= 2:
+        return float(robot_pose[0]), float(robot_pose[1]), 0.0, 0.0
+    return 0.0, 0.0, 0.0, 0.0
+
+
+@dataclass(frozen=True)
+class WorldTopdownMeta:
+    """Metric calibration between a rendered semantic top-down map and world XY."""
+
+    center_x: float
+    center_y: float
+    range_m: float
+    size_px: int = 512
+    orientation: str = "north_up"
+
+    @property
+    def scale_px_per_m(self) -> float:
+        return (float(self.size_px) * 0.44) / max(1e-6, float(self.range_m))
+
+    def world_to_px_float(self, x: float, y: float) -> tuple[float, float]:
+        half = 0.5 * float(self.size_px)
+        scale = self.scale_px_per_m
+        # LingTu map frame: +X North (up), +Y West (left).
+        px = half - (float(y) - self.center_y) * scale
+        py = half - (float(x) - self.center_x) * scale
+        return px, py
+
+    def world_to_px(self, x: float, y: float) -> tuple[int, int]:
+        px, py = self.world_to_px_float(x, y)
+        return int(round(px)), int(round(py))
+
+    def world_to_norm(self, x: float, y: float) -> tuple[float, float]:
+        px, py = self.world_to_px_float(x, y)
+        denom = max(1.0, float(self.size_px))
+        return (px / denom) * 1000.0, (py / denom) * 1000.0
+
+    def unproject_norm(self, u_norm: float, v_norm: float) -> tuple[float, float]:
+        u = float(u_norm)
+        v = float(v_norm)
+        if not (math.isfinite(u) and math.isfinite(v)):
+            raise ValueError("top-down coordinates must be finite")
+        if not (0.0 <= u <= 1000.0 and 0.0 <= v <= 1000.0):
+            raise ValueError("top-down coordinates must lie within [0, 1000]")
+        half = 0.5 * float(self.size_px)
+        scale = self.scale_px_per_m
+        px = u * 0.001 * float(self.size_px)
+        py = v * 0.001 * float(self.size_px)
+        world_x = self.center_x - (py - half) / scale
+        world_y = self.center_y - (px - half) / scale
+        return world_x, world_y
+
+
+def _choose_topdown_viewport(
+    memory: OnlineSceneMemory,
+    rx: float,
+    ry: float,
+    focus_xy: tuple[float, float] | None,
+    range_m: float,
+) -> tuple[float, float, float]:
+    pts: list[tuple[float, float]] = [(rx, ry)]
+    for node in memory.nodes:
+        pts.append((node.x, node.y))
+    for snap in memory.snapshots:
+        pts.append((snap.x, snap.y))
+    for vnode in memory.visited_nodes:
+        pts.append((vnode.x, vnode.y))
+
+    if focus_xy is not None:
+        cx, cy = float(focus_xy[0]), float(focus_xy[1])
+    else:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        cx = 0.5 * (min(xs) + max(xs))
+        cy = 0.5 * (min(ys) + max(ys))
+
+    span = max(abs(px - cx) for px, _ in pts)
+    span = max(span, max(abs(py - cy) for _, py in pts))
+    eff_range = max(float(range_m), min(24.0, span * 1.18 + 1.5))
+    eff_range = float(max(6.0, min(24.0, eff_range)))
+    return cx, cy, eff_range
+
+
+def _to_xy2_array(pts: Sequence[Any] | np.ndarray | None) -> np.ndarray | None:
+    if pts is None:
+        return None
+    if isinstance(pts, np.ndarray):
+        if pts.size == 0:
+            return None
+        if pts.ndim == 2 and pts.shape[1] >= 2:
+            return np.ascontiguousarray(pts[:, :2], dtype=np.float64)
+        return np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    rows: list[tuple[float, float]] = []
+    for item in pts:
+        if isinstance(item, Mapping):
+            if "x" in item and "y" in item:
+                rows.append((float(item["x"]), float(item["y"])))
+        elif len(item) >= 2:
+            rows.append((float(item[0]), float(item[1])))
+    return np.asarray(rows, dtype=np.float64) if rows else None
+
+
+def _unpack_occupancy_overlay(
+    raw: Any,
+    origin_x: float,
+    origin_y: float,
+    res_m: float,
+) -> tuple[np.ndarray | None, float, float, float]:
+    if raw is None:
+        return None, origin_x, origin_y, res_m
+    if isinstance(raw, Mapping):
+        grid = raw.get("grid", raw.get("occ_grid"))
+        ox = float(raw.get("origin_x", raw.get("occ_origin_x", origin_x)))
+        oy = float(raw.get("origin_y", raw.get("occ_origin_y", origin_y)))
+        res = float(raw.get("res_m", raw.get("occ_res_m", res_m)))
+        return grid, ox, oy, res
+    if isinstance(raw, (tuple, list)) and len(raw) >= 4:
+        return raw[0], float(raw[1]), float(raw[2]), float(raw[3])
+    return raw, origin_x, origin_y, res_m
+
+
+def render_semantic_topdown(
+    memory: OnlineSceneMemory,
+    robot_pose: PoseStamped | Sequence[float] | None,
+    *,
+    focus_xy: tuple[float, float] | None = None,
+    range_m: float = 12.0,
+    size_px: int = 512,
+    occ_grid: np.ndarray | None = None,
+    occ_origin_x: float = 0.0,
+    occ_origin_y: float = 0.0,
+    occ_res_m: float = 0.20,
+    frontier_xy: Sequence[Any] | np.ndarray | None = None,
+    rejected_xy: Sequence[Any] | np.ndarray | None = None,
+) -> tuple[np.ndarray, WorldTopdownMeta]:
+    """Render a north-up (+X up, +Y left) metric top-down map over semantic memory."""
+    sz = max(256, int(size_px))
+    rx, ry, _rz, ryaw = _pose_xy_z_yaw(robot_pose)
+    cx, cy, eff_range = _choose_topdown_viewport(memory, rx, ry, focus_xy, range_m)
+    meta = WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=sz)
+
+    if occ_grid is None:
+        occ_hook = getattr(memory, "occupancy_overlay", None)
+        if occ_hook is not None:
+            raw_occ = occ_hook() if callable(occ_hook) else occ_hook
+            occ_grid, occ_origin_x, occ_origin_y, occ_res_m = _unpack_occupancy_overlay(
+                raw_occ, occ_origin_x, occ_origin_y, occ_res_m,
+            )
+    if frontier_xy is None:
+        f_hook = getattr(memory, "frontier_overlay", None)
+        if f_hook is not None:
+            frontier_xy = f_hook() if callable(f_hook) else f_hook
+    if rejected_xy is None:
+        r_hook = getattr(memory, "rejected_overlay", None)
+        if r_hook is not None:
+            rejected_xy = r_hook() if callable(r_hook) else r_hook
+
+    snapshots = memory.snapshots
+    snap_xyyaw = (
+        np.asarray([(s.x, s.y, s.yaw) for s in snapshots], dtype=np.float64)
+        if snapshots
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    snap_tags = [s.snapshot_id.replace("snap_", "S") for s in snapshots]
+
+    clusters = memory.room_clusters(anchor_xy=(rx, ry))[:6]
+    cluster_xy = (
+        np.asarray([(float(c["x"]), float(c["y"])) for c in clusters], dtype=np.float64)
+        if clusters
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    cluster_tags = [
+        str(c["room"]).upper() if c["room"] != "unknown" else "AREA"
+        for c in clusters
+    ]
+
+    nodes = sorted(memory.nodes, key=lambda n: (n.label == "doorway", n.hits, n.conf), reverse=True)[:32]
+    lm_xy = (
+        np.asarray([(n.x, n.y) for n in nodes], dtype=np.float64)
+        if nodes
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    lm_is_doorway = (
+        np.asarray([1 if n.label == "doorway" else 0 for n in nodes], dtype=np.uint8)
+        if nodes
+        else np.empty((0,), dtype=np.uint8)
+    )
+    lm_bgr = (
+        np.asarray([_LANDMARK_COLORS.get(n.label, (200, 185, 135)) for n in nodes], dtype=np.uint8)
+        if nodes
+        else np.empty((0, 3), dtype=np.uint8)
+    )
+    lm_tags = [f"{n.label[:10]}({n.x:.1f},{n.y:.1f})" for n in nodes]
+
+    vnodes = memory.visited_nodes[:32]
+    visited_xy = (
+        np.asarray([(v.x, v.y) for v in vnodes], dtype=np.float64)
+        if vnodes
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    visited_ids = (
+        np.asarray([int(v.node_id) for v in vnodes], dtype=np.int64)
+        if vnodes
+        else np.empty((0,), dtype=np.int64)
+    )
+
+    occ_arr: np.ndarray | None = None
+    if occ_grid is not None and float(occ_res_m) > 0.0:
+        cand_occ = np.asarray(occ_grid)
+        if cand_occ.ndim == 2 and cand_occ.shape[0] > 0 and cand_occ.shape[1] > 0:
+            occ_arr = cand_occ
+
+    canvas = _rk.render_semantic_topdown(
+        rx,
+        ry,
+        ryaw,
+        cx,
+        cy,
+        eff_range,
+        sz,
+        snap_xyyaw,
+        snap_tags,
+        cluster_xy,
+        cluster_tags,
+        lm_xy,
+        lm_is_doorway,
+        lm_bgr,
+        lm_tags,
+        visited_xy,
+        visited_ids,
+        occ_grid=occ_arr,
+        occ_origin_x=float(occ_origin_x),
+        occ_origin_y=float(occ_origin_y),
+        occ_res_m=float(occ_res_m),
+        frontier_xy=_to_xy2_array(frontier_xy),
+        rejected_xy=_to_xy2_array(rejected_xy),
+    )
+    return canvas, meta
+
+
+def _normalize_bbox_norm(bbox_norm: Sequence[float] | None) -> list[float]:
+    if bbox_norm is None or len(bbox_norm) < 4:
+        return [250.0, 200.0, 750.0, 800.0]
+    vals = [float(v) for v in bbox_norm[:4]]
+    if not all(math.isfinite(v) for v in vals):
+        return [250.0, 200.0, 750.0, 800.0]
+    if 0.0 < max(vals) <= 1.0 and min(vals) >= 0.0:
+        vals = [v * 1000.0 for v in vals]
+    x0, x1 = min(vals[0], vals[2]), max(vals[0], vals[2])
+    y0, y1 = min(vals[1], vals[3]), max(vals[1], vals[3])
+    pad_x = max(10.0, 0.05 * (x1 - x0))
+    pad_y = max(10.0, 0.05 * (y1 - y0))
+    x0, x1 = x0 - pad_x, x1 + pad_x
+    y0, y1 = y0 - pad_y, y1 + pad_y
+    if (x1 - x0) < 40.0:
+        mid_x = 0.5 * (x0 + x1)
+        x0, x1 = mid_x - 20.0, mid_x + 20.0
+    if (y1 - y0) < 40.0:
+        mid_y = 0.5 * (y0 + y1)
+        y0, y1 = mid_y - 20.0, mid_y + 20.0
+    x0 = max(0.0, min(960.0, x0))
+    y0 = max(0.0, min(960.0, y0))
+    x1 = max(x0 + 40.0, min(1000.0, x1))
+    y1 = max(y0 + 40.0, min(1000.0, y1))
+    return [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)]
+
+
+def render_snapshot_crop(
+    bgr: np.ndarray,
+    bbox_norm: Sequence[float] | None = None,
+    *,
+    title: str = "",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Render a 640x240 side-by-side context + zoomed crop inspection panel."""
+    if bgr is None or getattr(bgr, "size", 0) == 0:
+        raise ValueError("image cannot be empty for crop inspection")
+    h, w = bgr.shape[:2]
+    norm_box = _normalize_bbox_norm(bbox_norm)
+    px0 = max(0, min(w - 16, int(round(norm_box[0] * 0.001 * w))))
+    py0 = max(0, min(h - 16, int(round(norm_box[1] * 0.001 * h))))
+    px1 = max(px0 + 16, min(w, int(round(norm_box[2] * 0.001 * w))))
+    py1 = max(py0 + 16, min(h, int(round(norm_box[3] * 0.001 * h))))
+
+    tile_w, tile_h = 320, 240
+    hdr_h = 22
+    body_h = tile_h - hdr_h
+
+    # Left tile: full view with bbox overlay and 0..1000 edge ticks.
+    left = np.full((tile_h, tile_w, 3), 22, dtype=np.uint8)
+    left_body = cv2.resize(bgr, (tile_w, body_h), interpolation=cv2.INTER_AREA)
+    lx0 = int(round(px0 / max(1, w) * tile_w))
+    ly0 = int(round(py0 / max(1, h) * body_h))
+    lx1 = int(round(px1 / max(1, w) * tile_w))
+    ly1 = int(round(py1 / max(1, h) * body_h))
+    cv2.rectangle(left_body, (lx0, ly0), (min(tile_w - 1, lx1), min(body_h - 1, ly1)), (0, 220, 255), 2)
+    for tick in (250, 500, 750):
+        tx = int(round(tick * 0.001 * tile_w))
+        ty = int(round(tick * 0.001 * body_h))
+        cv2.line(left_body, (tx, body_h - 6), (tx, body_h), (185, 195, 210), 1)
+        cv2.line(left_body, (0, ty), (6, ty), (185, 195, 210), 1)
+    left[hdr_h:, :] = left_body
+    left_hdr = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in (title or "context"))[:38]
+    cv2.putText(left, left_hdr, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 246), 1)
+
+    # Right tile: zoomed aspect-preserving crop.
+    right = np.full((tile_h, tile_w, 3), 22, dtype=np.uint8)
+    crop = bgr[py0:py1, px0:px1]
+    ch, cw = crop.shape[:2]
+    scale = min(float(tile_w - 8) / max(1, cw), float(body_h - 8) / max(1, ch))
+    zw = max(8, min(tile_w - 4, int(round(cw * scale))))
+    zh = max(8, min(body_h - 4, int(round(ch * scale))))
+    zoomed = cv2.resize(crop, (zw, zh), interpolation=cv2.INTER_CUBIC)
+    ox = (tile_w - zw) // 2
+    oy = hdr_h + (body_h - zh) // 2
+    right[oy : oy + zh, ox : ox + zw] = zoomed
+    cv2.rectangle(right, (ox, oy), (ox + zw - 1, oy + zh - 1), (0, 220, 255), 1)
+    cv2.putText(right, "zoom crop", (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1)
+
+    panel = np.hstack([left, right])
+    return panel, {"bbox_norm": norm_box, "crop_px": [px0, py0, px1, py1]}
+
+
+class WorldInterface:
+    """Stateful helper exposing spatial queries, top-down pointing, and crop zoom."""
+
+    def __init__(
+        self,
+        memory_getter: Callable[[], OnlineSceneMemory],
+        *,
+        occupancy_getter: Callable[[], Any] | None = None,
+        frontier_getter: Callable[[], Any] | None = None,
+        rejected_getter: Callable[[], Any] | None = None,
+    ) -> None:
+        self._memory_getter = memory_getter
+        self._occupancy_getter = occupancy_getter
+        self._frontier_getter = frontier_getter
+        self._rejected_getter = rejected_getter
+        self._last_topdown_meta: WorldTopdownMeta | None = None
+
+    def clear_viewport(self) -> None:
+        self._last_topdown_meta = None
+
+    def query_world(
+        self,
+        robot_pose: PoseStamped | Sequence[float] | None,
+        *,
+        query: str = "",
+        room: str = "",
+    ) -> dict[str, Any]:
+        mem = self._memory_getter()
+        rx, ry, rz, ryaw = _pose_xy_z_yaw(robot_pose)
+        return {
+            "map_revision": mem.revision,
+            "robot": {
+                "x": round(rx, 3),
+                "y": round(ry, 3),
+                "z": round(rz, 3),
+                "yaw_deg": round(math.degrees(ryaw), 1),
+            },
+            "rooms": mem.room_clusters(anchor_xy=(rx, ry))[:8],
+            "landmarks": mem.query_landmarks(query, room=room, limit=12),
+            "snapshots": mem.list_snapshots(room=room, label=query, limit=10),
+            "visited_nodes": mem.visited_node_table((rx, ry, rz, ryaw), limit=10),
+            "summary": mem.summarize_for_prompt((rx, ry)),
+        }
+
+    def render_topdown(
+        self,
+        robot_pose: PoseStamped | Sequence[float] | None,
+        *,
+        focus_room: str = "",
+        range_m: float = 12.0,
+        size_px: int = 512,
+        occ_grid: np.ndarray | None = None,
+        occ_origin_x: float = 0.0,
+        occ_origin_y: float = 0.0,
+        occ_res_m: float = 0.20,
+        frontier_xy: Sequence[Any] | np.ndarray | None = None,
+        rejected_xy: Sequence[Any] | np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        mem = self._memory_getter()
+        rx, ry, _rz, _ryaw = _pose_xy_z_yaw(robot_pose)
+        focus_xy: tuple[float, float] | None = None
+        room_f = str(focus_room or "").strip().lower()
+        clusters = mem.room_clusters(anchor_xy=(rx, ry))
+        if room_f:
+            for cluster in clusters:
+                if cluster["room"].lower() == room_f:
+                    focus_xy = (float(cluster["x"]), float(cluster["y"]))
+                    break
+        if occ_grid is None and self._occupancy_getter is not None:
+            occ_grid, occ_origin_x, occ_origin_y, occ_res_m = _unpack_occupancy_overlay(
+                self._occupancy_getter(), occ_origin_x, occ_origin_y, occ_res_m,
+            )
+        if frontier_xy is None and self._frontier_getter is not None:
+            frontier_xy = self._frontier_getter()
+        if rejected_xy is None and self._rejected_getter is not None:
+            rejected_xy = self._rejected_getter()
+        bgr, meta = render_semantic_topdown(
+            mem,
+            robot_pose,
+            focus_xy=focus_xy,
+            range_m=range_m,
+            size_px=size_px,
+            occ_grid=occ_grid,
+            occ_origin_x=occ_origin_x,
+            occ_origin_y=occ_origin_y,
+            occ_res_m=occ_res_m,
+            frontier_xy=frontier_xy,
+            rejected_xy=rejected_xy,
+        )
+        self._last_topdown_meta = meta
+
+        visible_landmarks: list[dict[str, Any]] = []
+        for lm in mem.query_landmarks(room=focus_room, limit=12):
+            u, v = meta.world_to_norm(lm["x"], lm["y"])
+            visible_landmarks.append({
+                "label": lm["label"],
+                "room": lm["room"],
+                "world_xy": [lm["x"], lm["y"]],
+                "map_uv_norm": [round(u, 1), round(v, 1)],
+                "hits": lm["hits"],
+            })
+        ru, rv = meta.world_to_norm(rx, ry)
+        payload = {
+            "orientation": meta.orientation,
+            "center_xy": [round(meta.center_x, 3), round(meta.center_y, 3)],
+            "range_m": round(meta.range_m, 2),
+            "robot_uv_norm": [round(ru, 1), round(rv, 1)],
+            "rooms": clusters[:6],
+            "landmarks": visible_landmarks,
+        }
+        return bgr, payload
+
+    def resolve_topdown_point(self, u_norm: float, v_norm: float) -> tuple[float, float]:
+        if self._last_topdown_meta is None:
+            raise ValueError("render_topdown_map must be called before selecting a top-down point")
+        return self._last_topdown_meta.unproject_norm(u_norm, v_norm)
+
+    def inspect_view(
+        self,
+        live_bgr: np.ndarray | None,
+        *,
+        source: str = "live",
+        bbox_norm: Sequence[float] | None = None,
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        mem = self._memory_getter()
+        src_key = str(source or "live").strip() or "live"
+        target_bgr: np.ndarray | None = None
+        meta_out: dict[str, Any] = {"source": src_key}
+        if src_key.lower() == "live":
+            target_bgr = live_bgr
+            title = "live"
+        else:
+            snap = mem.get_snapshot(src_key)
+            if snap is None:
+                return None, {"ok": False, "error": f"snapshot '{src_key}' not found"}
+            target_bgr = snap.full_bgr if snap.full_bgr is not None else snap.bgr
+            meta_out.update(snap.to_meta())
+            title = f"{snap.snapshot_id} ({snap.room})"
+        if target_bgr is None or getattr(target_bgr, "size", 0) == 0:
+            return None, {"ok": False, "error": f"camera frame unavailable for '{src_key}'"}
+        panel, crop_meta = render_snapshot_crop(target_bgr, bbox_norm, title=title)
+        meta_out.update({"ok": True, **crop_meta})
+        return panel, meta_out

@@ -105,6 +105,17 @@ def compose_full_stack_modules(
                 config.get("person_appearance_min_similarity", 0.65)
             ),
             person_appearance_margin=float(config.get("person_appearance_margin", 0.03)),
+            visual_search=bool(config.get("visual_search", False)),
+            allow_live_mapless=bool(config.get("allow_live_mapless", False)),
+            approach_distance=float(config.get("approach_distance", 0.5)),
+            verification_timeout_s=float(config.get("verification_timeout_s", 20.0)),
+            visual_search_timeout_s=float(config.get("visual_search_timeout_s", 20.0)),
+            visual_search_recheck_s=float(config.get("visual_search_recheck_s", 7.0)),
+            streaming_visual_search=bool(config.get("streaming_visual_search", False)),
+            visual_search_prefetch_m=float(config.get("visual_search_prefetch_m", 3.0)),
+            fast_vision_url=str(config.get("fast_vision_url", "")),
+            vla_policy_url=str(config.get("vla_policy_url", "")),
+            agent_timeout_sec=float(config.get("agent_timeout_sec", 120.0)),
             enable_semantic_planning=enable_semantic_planning,
         )
         if enable_semantic

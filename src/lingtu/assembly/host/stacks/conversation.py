@@ -13,4 +13,5 @@ def conversation(llm: str = "kimi", **config) -> HostBuilder:
         llm_base_url=str(config.get("llm_base_url", "")),
         llm_api_key_env=str(config.get("llm_api_key_env", "")),
         llm_timeout_sec=float(config.get("llm_timeout_sec", 10.0)),
+        timeout=float(config.get("agent_timeout_sec", 120.0)),
     )

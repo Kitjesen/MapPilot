@@ -9,7 +9,10 @@ import os
 import re
 import sys
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+import cv2
 
 from decision.modules.llm import LLMRequest, LLMResponse
 from decision.semantic_navigation.execution import GoalExecution
@@ -18,14 +21,18 @@ from decision.semantic_navigation.intent import (
     SemanticAction,
     SemanticIntent,
     TravelMode,
+)
+from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
 from decision.semantic_navigation.observation import (
     ObjectTarget,
     ObservationRequest,
+    dynamic_standoff_radii,
     observation_candidates,
 )
 from decision.semantic_navigation.query import parse_object_query
+from decision.semantic_navigation.route_review import select_uniform_history
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -34,6 +41,20 @@ from decision.semantic_navigation.verification import (
     parse_verdict,
     verification_messages,
 )
+from decision.semantic_navigation.visual_grounding import (
+    VisualSearchCandidate,
+    VisualSearchDecision,
+    annotate_view_candidates_som,
+    parse_visual_search_decision,
+    project_bbox_to_target,
+    project_native_view_candidates,
+    project_visual_point_to_target,
+    rank_search_candidates,
+    render_frontier_snapshots,
+    render_topdown_minimap,
+    visual_search_messages,
+)
+from decision.vision.vlm_scene import encode_image_b64
 from memory.spatial.places import PlaceCatalog, PlaceCatalogError, PlaceRef
 from runtime.module import skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
@@ -107,6 +128,43 @@ class _GroundingMixin:
             # Native navigation still owns obstacle handling and task failure.
             self._queue_observation_goal(instruction, active.target.object_id)
             return
+        if self._visual_search:
+            visual_target = self._pending_visual_target()
+            if visual_target is not None:
+                self._queue_observation_goal(instruction, visual_target.object_id)
+                return
+            if self._search is None:
+                query_obj = parse_object_query(instruction)
+                query_text = query_obj.label.replace("_", " ") if query_obj is not None else instruction
+                mem_hits = self._scene_memory.query_landmarks(query_text, limit=3)
+                tried_positions = [
+                    t.position
+                    for oid, t in self._visual_grounded_targets.items()
+                    if oid in self._object_candidates
+                ]
+                for lm in mem_hits:
+                    if float(lm.get("conf", 0.0)) < 0.55 and int(lm.get("hits", 0)) < 2:
+                        continue
+                    pos = (float(lm["x"]), float(lm["y"]), float(lm["z"]))
+                    if self._visual_candidate_already_rejected(pos, self._current_robot_pose):
+                        continue
+                    if any(math.hypot(pos[0] - tp[0], pos[1] - tp[1]) <= 1.2 for tp in tried_positions):
+                        continue
+                    mem_id = f"memory-target-{self._symbolic_llm_instruction_epoch}-{len(self._visual_grounded_targets)}"
+                    mem_target = ObjectTarget(
+                        object_id=mem_id,
+                        label=str(lm.get("label") or query_text),
+                        position=pos,
+                    )
+                    self._visual_grounded_targets[mem_id] = mem_target
+                    self._last_visual_search_reason = f"memory_hit({mem_target.label}@{pos[0]:.1f},{pos[1]:.1f})"
+                    self._chat(
+                        "assistant",
+                        f"Recalling {mem_target.label} from spatial memory near ({pos[0]:.1f}, {pos[1]:.1f}); verifying.",
+                        phase="visual_search",
+                    )
+                    self._queue_observation_goal(instruction, mem_id)
+                    return
         if self._goal_resolver is None:
             # No GoalResolver -skip Fast Path, try remaining fallbacks
             if self._try_vector_memory(instruction):
@@ -181,6 +239,14 @@ class _GroundingMixin:
             return None
         obj = scene.get_object_by_id(object_id)
         if obj is None:
+            if self._visual_search:
+                target = self._visual_grounded_targets.get(object_id)
+                if (
+                    target is not None
+                    and not self._visual_candidate_already_rejected(target.position)
+                    and all(math.isfinite(v) for v in target.position)
+                ):
+                    return target
             return None
         # Scene graphs can retain a track after its last actual observation.
         if self._timestamp_is_stale(float(obj.ts)):
@@ -194,7 +260,13 @@ class _GroundingMixin:
         self, instruction: str, object_id: str, *, after_verification: TargetVerification | None = None,
     ) -> None:
         active = self._active_goal
-        if active is not None and active.purpose == "search" and not active.terminal and self._search is not None:
+        if (
+            active is not None
+            and active.purpose == "search"
+            and not active.terminal
+            and self._search is not None
+            and not self._streaming_visual_search
+        ):
             self._search.interrupting = True
             self._cancel_owned_goals("semantic_target_observed")
             self.planner_status.publish("TARGET_OBSERVED_WAITING_FOR_STOP")
@@ -209,8 +281,11 @@ class _GroundingMixin:
         if target is None:
             self.planner_status.publish("TARGET_NOT_OBSERVED")
             return
-        if object_id not in self._object_candidates and len(self._object_candidates) >= 3:
+        max_candidates = 6 if self._visual_search else 3
+        if object_id not in self._object_candidates and len(self._object_candidates) >= max_candidates:
             self.planner_status.publish("TARGET_SEARCH_EXHAUSTED")
+            if after_verification is None or after_verification.terminal:
+                self._fail_instruction("TARGET_SEARCH_EXHAUSTED")
             return
         if after_verification is not None and (
             self._verification is not after_verification
@@ -268,8 +343,45 @@ class _GroundingMixin:
         try:
             state = self._verification if request.verification_task_id else None
             changing_view = state is not None and state.target.object_id == request.target.object_id
-            candidates = observation_candidates(request.target, request.robot_pose, self._approach_dist)
-            for pose in candidates:
+            standoffs = dynamic_standoff_radii(request.target, request.robot_pose, self._approach_dist)
+            candidates = [
+                (dist_m, pose)
+                for dist_m in standoffs
+                for pose in observation_candidates(request.target, request.robot_pose, dist_m)
+            ]
+            if changing_view and self._visual_search and request.target.object_id in self._visual_grounded_targets:
+                tx, ty, _ = request.target.position
+                rx, ry, rz = float(request.robot_pose.x), float(request.robot_pose.y), float(request.robot_pose.z)
+                cur_dist = math.hypot(rx - tx, ry - ty)
+                to_target_yaw = math.atan2(ty - ry, tx - rx)
+                heading_err = abs(
+                    math.atan2(
+                        math.sin(float(request.robot_pose.yaw) - to_target_yaw),
+                        math.cos(float(request.robot_pose.yaw) - to_target_yaw),
+                    )
+                )
+                if heading_err > 0.45 and cur_dist >= 1.80:
+                    bearing = math.atan2(ry - ty, rx - tx)
+                    radial: list[tuple[float, PoseStamped]] = []
+                    last_rd: float | None = None
+                    for step_m in (0.95, 0.65):
+                        rd = round(max(1.15, cur_dist - step_m), 3)
+                        if cur_dist - rd < 0.45:
+                            continue
+                        if last_rd is not None and abs(rd - last_rd) < 0.15:
+                            continue
+                        last_rd = rd
+                        px, py = tx + rd * math.cos(bearing), ty + rd * math.sin(bearing)
+                        radial.append((
+                            rd,
+                            PoseStamped(
+                                Pose(Vector3(px, py, rz), Quaternion.from_yaw(math.atan2(ty - py, tx - px))),
+                                frame_id=request.robot_pose.frame_id,
+                            ),
+                        ))
+                    if radial:
+                        candidates = radial + candidates
+            for dist_m, pose in candidates:
                 if not self._observation_request_is_current(request):
                     return
                 if changing_view and any(math.hypot(pose.x - old[0], pose.y - old[1]) < 0.30
@@ -300,6 +412,7 @@ class _GroundingMixin:
                     # Retire the preview and register its task before another verification retry.
                     self._pending_observation = None
                     self._observation_retry_after = 0.0
+                    self._active_target_standoff_m = float(dist_m)
                     self._object_candidates[target.object_id] = "approaching"
                     if changing_view:
                         self._current_goal_pose = pose
@@ -312,6 +425,8 @@ class _GroundingMixin:
                 return
             self._pending_observation = None
             self._object_candidates[request.target.object_id] = "path_blocked"
+            if self._visual_search and request.target.object_id in self._visual_grounded_targets:
+                self._visual_rejected_positions.append(request.target.position)
             if changing_view:
                 self._finish_target_verification(state, "uncertain", "no_reachable_untried_viewpoint")
             elif state is not None:
@@ -467,9 +582,1202 @@ class _GroundingMixin:
             daemon=True, name="semantic-search",
         ).start()
 
+    def _reset_visual_search_state(self, *, clear_world: bool = False) -> None:
+        with self._visual_search_lock:
+            if self._visual_search_timer is not None:
+                self._visual_search_timer.cancel()
+                self._visual_search_timer = None
+            self._visual_search_pending = None
+            self._visual_search_last_check_s = 0.0
+            self._visual_search_history.clear()
+            self._visual_search_actions.clear()
+            self._visual_search_step_seq = 0
+            self._visual_grounded_targets.clear()
+            self._visual_rejected_positions.clear()
+            self._visual_demoted_targets.clear()
+            self._visual_history_poses.clear()
+            self._visual_search_memory.clear()
+            self._active_target_standoff_m = float(self._approach_dist)
+            if clear_world or not self._persist_scene_memory:
+                self._view_snapshots.clear()
+                self._scene_memory.reset()
+            self._last_visual_search_reason = ""
+        with self._fast_vision_lock:
+            self._fast_vision_pending = False
+            self._fast_vision_last_s = 0.0
+            self._fast_vision_hits.clear()
+            self._fast_vision_calls = 0
+            self._fast_vision_triggers = 0
+            self._fast_vision_verify_hits = 0
+        self._execution_critic.reset()
+        self._critic_notes.clear()
+        self._critic_last_pose_key = None
+        self._critic_wake_pending = False
+        self._route_review_last_mono = -100.0
+        self._last_route_review = None
+
+    def frontier_room_prior(self, x: float, y: float) -> float:
+        if not self._current_instruction:
+            return 0.0
+        return self._scene_memory.frontier_room_prior(x, y, self._current_instruction)
+
+    def record_view_snapshot(
+        self,
+        obs: SemanticObservation,
+        *,
+        landmarks: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        """Ingest landmark observations into 3D scene memory and retain sparse directional snapshots."""
+        robot = obs.robot_pose or self._current_robot_pose
+        if robot is None:
+            return
+        depth_f32 = self._extract_depth_f32(obs)
+        if landmarks and depth_f32 is not None and obs.camera_info is not None and obs.map_from_camera is not None:
+            for lm in landmarks:
+                lbl = str(lm.get("label") or "").strip().lower()
+                if not lbl:
+                    continue
+                bbox = lm.get("bbox")
+                pt_norm = lm.get("point_norm")
+                grounded = (
+                    project_bbox_to_target(
+                        bbox,
+                        depth_f32,
+                        obs.camera_info,
+                        obs.map_from_camera,
+                        object_id="lm",
+                        label=lbl,
+                        min_depth=0.25,
+                        max_depth=9.0,
+                        min_z=0.1,
+                        max_z=2.8,
+                    )
+                    if bbox is not None
+                    else None
+                )
+                if grounded is None and pt_norm is not None:
+                    grounded = project_visual_point_to_target(
+                        float(pt_norm[0]),
+                        float(pt_norm[1]),
+                        depth_f32,
+                        obs.camera_info,
+                        obs.map_from_camera,
+                        object_id="lm",
+                        label=lbl,
+                        min_depth=0.25,
+                        max_depth=9.0,
+                        min_z=0.1,
+                        max_z=2.8,
+                    )
+                if grounded is not None:
+                    self._scene_memory.observe_landmark(
+                        grounded[0].label,
+                        grounded[0].position,
+                        float(lm.get("conf", 0.5) or 0.5),
+                    )
+
+        if obs.image is None:
+            return
+        try:
+            bgr = obs.image.to_bgr().data
+        except Exception:
+            return
+        if bgr is None or bgr.size == 0:
+            return
+        rx, ry, ryaw = float(robot.x), float(robot.y), float(robot.yaw)
+        labels = tuple(dict.fromkeys(str(lm.get("label") or "") for lm in landmarks if lm.get("label")))
+        with self._visual_search_lock:
+            snap = self._scene_memory.record_snapshot(
+                bgr,
+                rx,
+                ry,
+                float(robot.z),
+                ryaw,
+                labels=labels,
+                ts=float(obs.source_ts or 0.0),
+            )
+            if snap is not None:
+                self._view_snapshots = self._scene_memory.snapshots
+
+    def _visual_candidate_already_rejected(
+        self,
+        xyz: tuple[float, float, float],
+        robot_pose: PoseStamped | None = None,
+    ) -> bool:
+        if any(math.hypot(xyz[0] - pos[0], xyz[1] - pos[1]) < 0.95 for pos in self._visual_rejected_positions):
+            return True
+        if not self._visual_demoted_targets:
+            return False
+        now_mono = _pkg().time.monotonic()
+        for pos, old_az, demoted_at in self._visual_demoted_targets:
+            if math.hypot(xyz[0] - pos[0], xyz[1] - pos[1]) >= 1.25 or now_mono - demoted_at >= 25.0:
+                continue
+            if robot_pose is None:
+                return True
+            cur_az = math.atan2(float(robot_pose.y) - float(xyz[1]), float(robot_pose.x) - float(xyz[0]))
+            if self._wrap_angle_delta_rad(cur_az, old_az) < math.radians(45.0):
+                return True
+        return False
+
+    def _duplicate_visual_target_id(self, xyz: tuple[float, float, float]) -> str | None:
+        for oid, existing in self._visual_grounded_targets.items():
+            if math.hypot(xyz[0] - existing.position[0], xyz[1] - existing.position[1]) <= 0.85:
+                return oid
+        return None
+
+    def _pending_visual_target(self) -> ObjectTarget | None:
+        if not self._visual_search:
+            return None
+        for target in reversed(list(self._visual_grounded_targets.values())):
+            stage = self._object_candidates.get(target.object_id, "")
+            if stage in {"mismatch", "uncertain", "path_blocked"}:
+                continue
+            if self._visual_candidate_already_rejected(target.position, self._current_robot_pose):
+                continue
+            return target
+        return None
+
+    @staticmethod
+    def _extract_depth_f32(obs: SemanticObservation) -> np.ndarray | None:
+        depth, info = obs.depth, obs.camera_info
+        if depth is None or info is None:
+            return None
+        arr = np.asarray(depth.data)
+        if arr.ndim != 2:
+            return None
+        depth_f32 = arr.astype(np.float32)
+        if arr.dtype.kind in "ui":
+            raw_scale = obs.depth_scale_m if obs.depth_scale_m is not None else info.depth_scale
+            scale = float(raw_scale) if raw_scale is not None else 0.0
+            if not math.isfinite(scale) or scale <= 0.0:
+                return None
+            depth_f32 *= scale
+        return depth_f32
+
+    @staticmethod
+    def _obs_depth_bounds(obs: SemanticObservation) -> tuple[float, float]:
+        min_d, max_d = 0.35, 20.0
+        if obs.depth_range_m is not None and len(obs.depth_range_m) == 2:
+            lo, hi = float(obs.depth_range_m[0]), float(obs.depth_range_m[1])
+            if math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi:
+                min_d, max_d = max(0.1, lo), hi
+        return min_d, max_d
+
+    @staticmethod
+    def _target_min_z(instruction: str) -> float | None:
+        lower = str(instruction or "").lower()
+        if any(tok in lower for tok in ("mat", "rug", "carpet", "pad", "floor", "mark", "line", "垫", "毯", "地标", "标线")):
+            return None
+        return 0.15
+
+    @staticmethod
+    def _target_max_z(instruction: str) -> float | None:
+        lower = str(instruction or "").lower()
+        if any(tok in lower for tok in ("ceiling", "roof", "lamp", "light", "beam", "pipe", "sign", "天花板", "顶", "灯", "牌", "管")):
+            return None
+        return 2.6
+
+    def _visual_llm_available(self) -> bool:
+        llm = self._backends.llm_module if self._backends else None
+        return getattr(getattr(llm, "client", None), "supports_vision", False) is True or self._vla_policy is not None
+
+    def _filter_search_candidates(self, search: SearchHistory, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        filtered: list[dict[str, Any]] = []
+        robot = self._current_robot_pose
+        robot_ok = robot is not None and not self._map_sample_is_stale(robot)
+        for candidate in candidates:
+            try:
+                coordinates = tuple(float(candidate[key]) for key in ("x", "y", "z", "yaw"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not all(math.isfinite(value) for value in coordinates) or search.excludes(coordinates):
+                continue
+            min_robot_m = 1.2 if self._streaming_visual_search else 0.8
+            visited_r = 2.5 if self._streaming_visual_search else 1.5
+            if robot_ok and math.hypot(coordinates[0] - robot.x, coordinates[1] - robot.y) < min_robot_m:
+                continue
+            if any(math.hypot(coordinates[0] - v[0], coordinates[1] - v[1]) < visited_r for v in search.visited_goals):
+                continue
+            filtered.append(candidate)
+        if not filtered and search.visited_goals:
+            fallback = [
+                c for c in candidates
+                if all(k in c for k in ("x", "y", "z", "yaw"))
+                and not search.excludes(tuple(float(c[k]) for k in ("x", "y", "z", "yaw")))
+            ]
+            fallback.sort(
+                key=lambda c: min(
+                    math.hypot(float(c["x"]) - v[0], float(c["y"]) - v[1])
+                    for v in search.visited_goals
+                ),
+                reverse=True,
+            )
+            return fallback
+        return filtered
+
+    def _notify_visual_search_step(
+        self,
+        pending: dict[str, Any],
+        decision: VisualSearchDecision,
+        target: ObjectTarget | None,
+        *,
+        latency_ms: float = 0.0,
+        model: str = "",
+    ) -> None:
+        cb = self._visual_search_step_callback
+        if not callable(cb):
+            return
+        try:
+            cb({
+                "step": int(pending["step_idx"]),
+                "midroute": bool(pending["midroute"]),
+                "instruction": pending["search"].instruction,
+                "robot_pose": pending["robot"],
+                "candidates": list(pending["projected"]),
+                "som_bgr": pending["som_bgr"],
+                "decision": decision,
+                "target": target,
+                "latency_ms": float(latency_ms),
+                "model": str(model or ""),
+                "critic_alerts": list(self._critic_notes[-3:]),
+            })
+        except Exception:
+            logger.debug("visual_search_step_callback failed", exc_info=True)
+
+    def _select_prompt_history(self, robot: PoseStamped) -> list[tuple[int, str, str]]:
+        snaps = self._scene_memory.select_history_snapshots(max_frames=5)
+        if snaps:
+            node_tags = {
+                node.snapshot_id: node
+                for node in self._scene_memory.visited_nodes
+                if node.snapshot_id
+            }
+            frames: list[tuple[int, str, str]] = []
+            for idx, snap in enumerate(snaps, 1):
+                if len(snaps) > 1 and snap is snaps[-1]:
+                    dist = math.hypot(snap.x - float(robot.x), snap.y - float(robot.y))
+                    ang = self._wrap_angle_delta_rad(snap.yaw, float(robot.yaw))
+                    if dist < 0.35 and ang < math.radians(12.0):
+                        continue
+                b64 = encode_image_b64(snap.bgr)
+                if not b64:
+                    continue
+                tail = snap.snapshot_id.rsplit("_", 1)[-1]
+                step_num = int(tail) if snap.snapshot_id.startswith("snap_") and tail.isdigit() else idx
+                tags = [snap.snapshot_id]
+                if snap.room and snap.room != "unknown":
+                    tags.append(snap.room)
+                vnode = node_tags.get(snap.snapshot_id)
+                if vnode is not None and vnode.rejected_branches:
+                    tags.append(f"rejected={','.join(vnode.rejected_branches[-2:])}")
+                elif vnode is not None and vnode.visits > 1:
+                    tags.append(f"junction(x{vnode.visits})")
+                if snap.note:
+                    tags.append(snap.note)
+                frames.append((step_num, b64, " ".join(tags)))
+            if frames:
+                return frames[:4]
+
+        history = list(self._visual_search_history)
+        if not history:
+            return []
+        anchor_coords = [
+            (node.x, node.y)
+            for node in self._scene_memory.visited_nodes
+            if node.visits > 1 or node.rejected_branches
+        ]
+        key_indices: list[int] = []
+        if anchor_coords and len(self._visual_history_poses) == len(history):
+            for idx, (hx, hy, _hyaw) in enumerate(self._visual_history_poses):
+                if any(math.hypot(hx - ax, hy - ay) <= 2.2 for ax, ay in anchor_coords):
+                    key_indices.append(idx)
+        return select_uniform_history(history, max_frames=4, key_indices=key_indices)
+
+    def _dispatch_visual_search_request(
+        self,
+        search: SearchHistory,
+        preview: Any,
+        obs: SemanticObservation,
+        robot: PoseStamped,
+        projected: list[VisualSearchCandidate],
+        raw_candidates: list[dict[str, Any]],
+        had_history: bool,
+        *,
+        midroute: bool,
+        prefetch: bool = False,
+    ) -> bool:
+        if not self._search_is_current(search):
+            return False
+        request_id = f"semantic-visual-search-{uuid.uuid4().hex}"
+        with self._visual_search_lock:
+            if self._visual_search_pending is not None:
+                return False
+            self._visual_search_step_seq += 1
+            step_idx = self._visual_search_step_seq
+            try:
+                som_bgr = annotate_view_candidates_som(
+                    obs.image.to_bgr().data.copy(),
+                    projected,
+                    step_idx=step_idx,
+                    instruction=search.instruction,
+                    status_text="midroute" if midroute else "search",
+                )
+                topdown_bgr = None
+                frontier_collage_bgr = None
+                if not midroute and projected:
+                    topdown_bgr = render_topdown_minimap(
+                        robot,
+                        projected,
+                        views=search.views,
+                        visited_goals=search.visited_goals,
+                        rejected_targets=self._visual_rejected_positions,
+                        demoted_targets=[pos for pos, _, _ in self._visual_demoted_targets],
+                    )
+                    frontier_collage_bgr = render_frontier_snapshots(projected, self._view_snapshots)
+                scene_note = self._scene_memory.summarize_for_prompt(
+                    (robot.x, robot.y),
+                    projected if not midroute else (),
+                )
+                combined_topo = " | ".join(p for p in (self._latest_topo_summary.strip(), scene_note.strip()) if p)
+                messages = visual_search_messages(
+                    search.instruction,
+                    som_bgr,
+                    projected,
+                    robot,
+                    recent_actions=self._visual_search_actions,
+                    history_frames=self._select_prompt_history(robot),
+                    rejected_targets=self._visual_rejected_positions,
+                    demoted_targets=[pos for pos, _, _ in self._visual_demoted_targets],
+                    scene_memory=self._visual_search_memory,
+                    topo_summary=combined_topo,
+                    critic_notes=self._critic_notes,
+                    topdown_bgr=topdown_bgr,
+                    frontier_collage_bgr=frontier_collage_bgr,
+                )
+            except Exception:
+                logger.exception("Visual search prompt preparation failed")
+                return False
+            self._visual_search_last_check_s = _pkg().time.monotonic()
+            self._visual_search_pending = {
+                "request_id": request_id,
+                "search": search,
+                "preview": preview,
+                "obs": obs,
+                "robot": robot,
+                "projected": projected,
+                "raw_candidates": list(raw_candidates),
+                "had_history": had_history,
+                "midroute": midroute,
+                "prefetch": prefetch,
+                "moves_at_dispatch": int(search.moves),
+                "active_task_id": self._active_goal.task_id if self._active_goal is not None else "",
+                "step_idx": step_idx,
+                "som_bgr": som_bgr,
+            }
+            if self._visual_search_timer is not None:
+                self._visual_search_timer.cancel()
+            timer = _pkg().threading.Timer(
+                self._visual_search_timeout_s,
+                self._on_visual_search_timeout,
+                args=(request_id,),
+            )
+            timer.daemon = True
+            self._visual_search_timer = timer
+            timer.start()
+        self.planner_status.publish("SEARCH_VISUAL_REASONING" if not midroute else "SEARCH_MOVING_TO_VIEW")
+        if self._vla_policy is not None and not prefetch:
+            _pkg().threading.Thread(
+                target=self._run_vla_policy_step,
+                args=(request_id, obs.image.to_bgr().data.copy(), search.instruction, robot, messages),
+                daemon=True,
+                name="semantic-vla-policy",
+            ).start()
+            return True
+        self.llm_request.publish(
+            LLMRequest(
+                messages=messages,
+                request_id=request_id,
+                temperature=0.1,
+                caller="SemanticPlannerModule.visual_search",
+                reasoning_effort="none",
+            )
+        )
+        return True
+
+    def _run_vla_policy_step(
+        self,
+        request_id: str,
+        bgr: np.ndarray,
+        instruction: str,
+        robot: PoseStamped,
+        fallback_messages: list[dict[str, Any]],
+    ) -> None:
+        vla = self._vla_policy
+        out = vla.predict(bgr, instruction, robot) if vla is not None else None
+        if out is not None:
+            payload = _json.dumps({
+                "target_visible": out.target_visible,
+                "object_point": list(out.object_point) if out.object_point is not None else None,
+                "affordance_point": list(out.affordance_point) if out.affordance_point is not None else None,
+                "candidate_id": out.candidate_id,
+                "reason": out.reason,
+            })
+            self._on_visual_search_response(LLMResponse(request_id=request_id, model="vla_policy", text=payload))
+            return
+        self.llm_request.publish(
+            LLMRequest(
+                messages=fallback_messages,
+                request_id=request_id,
+                temperature=0.1,
+                caller="SemanticPlannerModule.visual_search",
+                reasoning_effort="none",
+            )
+        )
+
+    def ingest_fast_vision_hit(
+        self,
+        obs: SemanticObservation,
+        out: Any,
+        *,
+        allow_lock: bool = True,
+    ) -> bool:
+        """Fuse fast-vision detections across views and lock multi-view 3D target consensus."""
+        search = self._search
+        if (
+            search is None
+            or not self._search_is_current(search)
+            or out is None
+            or not getattr(out, "target_visible", False)
+            or getattr(out, "object_point", None) is None
+        ):
+            return False
+        depth_f32 = self._extract_depth_f32(obs)
+        robot = obs.robot_pose or self._current_robot_pose
+        if depth_f32 is None or obs.camera_info is None or obs.map_from_camera is None or robot is None:
+            return False
+        min_d, max_d = self._obs_depth_bounds(obs)
+        query_obj = parse_object_query(search.instruction)
+        label = query_obj.label if query_obj is not None else search.instruction
+        bbox_out = getattr(out, "bbox", None)
+        grounded = (
+            project_bbox_to_target(
+                bbox_out,
+                depth_f32,
+                obs.camera_info,
+                obs.map_from_camera,
+                object_id=f"fast-target-{self._fast_vision_calls}",
+                label=label,
+                min_depth=min_d,
+                max_depth=min(max_d, 14.0),
+                min_z=self._target_min_z(search.instruction),
+                max_z=self._target_max_z(search.instruction),
+            )
+            if bbox_out is not None
+            else None
+        )
+        if grounded is None:
+            grounded = project_visual_point_to_target(
+                out.object_point[0],
+                out.object_point[1],
+                depth_f32,
+                obs.camera_info,
+                obs.map_from_camera,
+                object_id=f"fast-target-{self._fast_vision_calls}",
+                label=label,
+                min_depth=min_d,
+                max_depth=min(max_d, 14.0),
+                min_z=self._target_min_z(search.instruction),
+                max_z=self._target_max_z(search.instruction),
+            )
+        if grounded is None or self._visual_candidate_already_rejected(grounded[0].position, robot):
+            return False
+
+        target = grounded[0]
+        now_mono = _pkg().time.monotonic()
+        pose_key = (float(robot.x), float(robot.y), float(robot.yaw))
+        cluster_target: ObjectTarget | None = None
+        cluster_size = 0
+        with self._fast_vision_lock:
+            self._fast_vision_hits = [
+                hit for hit in self._fast_vision_hits if now_mono - hit[0] <= 45.0
+            ]
+            self._fast_vision_hits.append((now_mono, target.position, float(out.prob), pose_key))
+            self._fast_vision_triggers += 1
+            cluster = [
+                hit for hit in self._fast_vision_hits
+                if math.dist(hit[1], target.position) <= 0.9
+            ]
+            distinct_views = any(
+                math.hypot(h1[3][0] - h2[3][0], h1[3][1] - h2[3][1]) >= 0.45
+                or self._wrap_angle_delta_rad(h1[3][2], h2[3][2]) >= math.radians(18.0)
+                for i, h1 in enumerate(cluster)
+                for h2 in cluster[i + 1 :]
+            )
+            verifying = self._verification is not None and not self._verification.terminal
+            if (
+                allow_lock
+                and not verifying
+                and len(cluster) >= 2
+                and max(hit[2] for hit in cluster) >= 0.62
+                and (distinct_views or len(cluster) >= 3)
+            ):
+                cluster_size = len(cluster)
+                n_pts = float(cluster_size)
+                fused_pos = (
+                    sum(hit[1][0] for hit in cluster) / n_pts,
+                    sum(hit[1][1] for hit in cluster) / n_pts,
+                    sum(hit[1][2] for hit in cluster) / n_pts,
+                )
+                cluster_set = {id(hit) for hit in cluster}
+                self._fast_vision_hits = [hit for hit in self._fast_vision_hits if id(hit) not in cluster_set]
+                cluster_target = ObjectTarget(
+                    object_id=f"fast-fused-{self._fast_vision_calls}-{self._fast_vision_triggers}",
+                    label=label,
+                    position=fused_pos,
+                )
+
+        if cluster_target is not None:
+            with self._visual_search_lock:
+                if self._visual_search_timer is not None:
+                    self._visual_search_timer.cancel()
+                    self._visual_search_timer = None
+                self._visual_search_pending = None
+            if not self._search_is_current(search):
+                return False
+            dup_id = self._duplicate_visual_target_id(cluster_target.position)
+            target_id = dup_id or cluster_target.object_id
+            if dup_id is not None and self._object_candidates.get(dup_id) in {"approaching", "checking_path", "waiting_path"}:
+                return True
+            if dup_id is not None:
+                cluster_target = ObjectTarget(
+                    object_id=target_id,
+                    label=cluster_target.label,
+                    position=cluster_target.position,
+                )
+            self._visual_grounded_targets[target_id] = cluster_target
+            self._last_visual_search_reason = f"fast_vision_consensus({cluster_size} views)"
+            self._chat(
+                "assistant",
+                f"Spotted {cluster_target.label} across {cluster_size} views near "
+                f"({cluster_target.position[0]:.1f}, {cluster_target.position[1]:.1f}); verifying closer.",
+                phase="visual_search",
+            )
+            self._queue_observation_goal(search.instruction, target_id)
+            return True
+
+        if float(out.prob) >= 0.65:
+            with self._visual_search_lock:
+                if now_mono - self._visual_search_last_check_s >= 1.5:
+                    self._visual_search_last_check_s = now_mono - self._visual_search_recheck_s
+        return False
+
+    def _run_fast_vision_check(
+        self,
+        search: SearchHistory,
+        preview: Any,
+        obs: SemanticObservation,
+        robot: PoseStamped,
+    ) -> None:
+        del preview, robot
+        try:
+            fv = self._fast_vision
+            if fv is None or not self._search_is_current(search):
+                return
+            out = fv.detect(obs.image.to_bgr().data, search.instruction)
+            self._fast_vision_calls += 1
+            if out is None or not self._search_is_current(search):
+                return
+            self.record_view_snapshot(obs, landmarks=getattr(out, "landmarks", ()))
+            self.ingest_fast_vision_hit(obs, out, allow_lock=True)
+        except Exception:
+            logger.debug("Fast-vision check failed", exc_info=True)
+        finally:
+            with self._fast_vision_lock:
+                self._fast_vision_pending = False
+
+    def _run_prefetch_search_query(
+        self,
+        search: SearchHistory,
+        query: Any,
+        preview: Any,
+        obs: SemanticObservation,
+        robot: PoseStamped,
+    ) -> None:
+        try:
+            if not self._search_is_current(search):
+                return
+            view = camera_view(obs)
+            search.observe(view)
+            boot_id, map_id, content_epoch = search.navigation_context
+            result = query(
+                boot_id=boot_id,
+                map_id=map_id,
+                map_content_epoch=content_epoch,
+                frame_id=SEMANTIC_PLANNER_MAP_FRAME_ID,
+                frame_epoch=search.frame_epoch,
+                reference_z=search.reference_z,
+                camera_range_m=view["range_m"],
+                camera_horizontal_fov_rad=view["horizontal_fov_rad"],
+                views=[dict(old) for old in search.views],
+            )
+            if not self._search_is_current(search) or result.get("available") is not True:
+                return
+            filtered = self._filter_search_candidates(search, list(result.get("candidates", [])))
+            if not filtered:
+                return
+            forward_raw = [
+                cand for cand in filtered
+                if self._wrap_angle_delta_rad(
+                    math.atan2(float(cand["y"]) - robot.y, float(cand["x"]) - robot.x),
+                    robot.yaw,
+                ) <= math.radians(85.0)
+                and float(cand.get("score", 0.0)) >= 20.0
+            ]
+            if not forward_raw:
+                return
+            projected = project_native_view_candidates(
+                forward_raw, robot, obs.map_from_camera, obs.camera_info, max_candidates=6,
+            )
+            self._dispatch_visual_search_request(
+                search, preview, obs, robot, projected, forward_raw, True, midroute=False, prefetch=True,
+            )
+        except Exception:
+            logger.debug("Prefetch visual search failed", exc_info=True)
+
+    def _step_execution_critic(
+        self,
+        pose: PoseStamped,
+        *,
+        instruction: str = "",
+    ) -> list[Any]:
+        if not all(math.isfinite(float(v)) for v in (pose.x, pose.y, pose.z, pose.yaw)):
+            return []
+        pose_key = (
+            round(float(pose.x), 3),
+            round(float(pose.y), 3),
+            round(float(pose.yaw), 3),
+            round(float(getattr(pose, "ts", 0.0) or 0.0), 4),
+        )
+        if self._critic_last_pose_key == pose_key:
+            return []
+        self._critic_last_pose_key = pose_key
+        pose_t = (float(pose.x), float(pose.y), float(pose.z), float(pose.yaw))
+        self._scene_memory.record_pose(*pose_t)
+        doorways = [
+            (f"door_{i}", (node.x, node.y, node.z), True)
+            for i, node in enumerate(self._scene_memory.nodes)
+            if node.label == "doorway"
+        ]
+        self._execution_critic.update_entrances(doorways, pose_t)
+        active_instr = str(instruction or self._current_instruction or "").strip()
+        alerts = self._execution_critic.step(
+            pose_t,
+            instruction=active_instr,
+            progress_count=len(self._scene_memory.nodes),
+        )
+        if alerts:
+            for alert in alerts:
+                self._critic_notes.append(f"{alert.kind}: {alert.reason}")
+            del self._critic_notes[:-6]
+            self._critic_wake_pending = True
+            logger.info("[ExecutionCritic] %s", "; ".join(f"{a.kind}({a.reason})" for a in alerts))
+            if active_instr:
+                self._maybe_trigger_critic_route_review(alerts, active_instr)
+        return alerts
+
+    def _maybe_trigger_critic_route_review(self, alerts: Sequence[Any], instruction: str) -> None:
+        severe = {"loop_suspected", "climb_stalled", "climb_contradicted", "target_receding", "target_passed"}
+        trigger = next((a.kind for a in alerts if a.kind in severe), "")
+        if not trigger:
+            has_entrance = any(a.kind == "entrance_passed" for a in alerts)
+            active = self._active_goal
+            in_search_leg = (
+                self._visual_search
+                and active is not None
+                and active.purpose == "search"
+                and not active.terminal
+            )
+            entrance_hits = int(self._execution_critic.stats().get("entrance_passed", 0))
+            if has_entrance and (not in_search_leg or entrance_hits >= 2):
+                trigger = "entrance_passed"
+        if not trigger:
+            return
+        now_mono = _pkg().time.monotonic()
+        if now_mono - self._route_review_last_mono < 6.0:
+            return
+        self._route_review_last_mono = now_mono
+        epoch = self._symbolic_llm_instruction_epoch
+        _pkg().threading.Thread(
+            target=self._run_critic_route_review,
+            args=(instruction, trigger, epoch),
+            daemon=True,
+            name="semantic-critic-review",
+        ).start()
+
+    def _run_critic_route_review(self, instruction: str, trigger: str, epoch: int) -> None:
+        if not self._symbolic_llm_epoch_is_current(epoch):
+            return
+        llm_client = getattr(self._goal_resolver, "_primary", None) if self._goal_resolver else None
+        verdict = self._run_route_review(
+            instruction,
+            trigger,
+            self._failure_count,
+            llm_client,
+            close_client=False,
+        )
+        if verdict is None or not self._symbolic_llm_epoch_is_current(epoch):
+            return
+        if not (self._current_instruction or (self._search is not None and self._search_is_current(self._search))):
+            return
+        logger.info(
+            "[CriticRouteReview] trigger=%s decision=%s node=%s",
+            trigger,
+            verdict.decision,
+            verdict.return_node_id,
+        )
+        self._dispatch_route_review(verdict, from_nav_failure=False)
+
+    def _maybe_trigger_midroute_visual_check(self) -> None:
+        if not self._visual_search:
+            return
+        search = self._search
+        active = self._active_goal
+        obs = self._latest_observation
+        robot = self._current_robot_pose
+        if (
+            search is None
+            or search.pending
+            or search.interrupting
+            or not self._search_is_current(search)
+            or active is None
+            or active.purpose != "search"
+            or active.terminal
+            or self._pending_observation is not None
+            or (self._verification is not None and not self._verification.terminal)
+            or not self._visual_llm_available()
+            or obs is None
+            or obs.image is None
+            or self._extract_depth_f32(obs) is None
+            or obs.camera_info is None
+            or obs.map_from_camera is None
+            or robot is None
+            or self._map_sample_is_stale(robot)
+        ):
+            return
+        commands = self._backends.get("nav.commands") if self._backends else None
+        preview = getattr(commands, "preview_plan", None)
+        if not callable(preview):
+            return
+        if self._streaming_visual_search:
+            try:
+                search.observe(camera_view(obs))
+            except ValueError:
+                pass
+
+        now_mono = _pkg().time.monotonic()
+        self._step_execution_critic(robot, instruction=search.instruction)
+        critic_wake = bool(self._critic_wake_pending)
+        if critic_wake:
+            self._critic_wake_pending = False
+        trigger_fast = False
+        with self._fast_vision_lock:
+            if (
+                self._fast_vision is not None
+                and not self._fast_vision_pending
+                and now_mono - self._fast_vision_last_s >= 0.25
+            ):
+                self._fast_vision_pending = True
+                self._fast_vision_last_s = now_mono
+                trigger_fast = True
+        if trigger_fast:
+            _pkg().threading.Thread(
+                target=self._run_fast_vision_check,
+                args=(search, preview, obs, robot),
+                daemon=True,
+                name="semantic-fast-vision",
+            ).start()
+
+        with self._visual_search_lock:
+            if self._visual_search_pending is not None:
+                return
+
+        if self._streaming_visual_search and active.task_id not in search.prefetched_tasks:
+            query = getattr(commands, "query_semantic_views", None)
+            if callable(query) and math.hypot(active.pose.x - robot.x, active.pose.y - robot.y) <= self._visual_search_prefetch_m:
+                search.prefetched_tasks.add(active.task_id)
+                _pkg().threading.Thread(
+                    target=self._run_prefetch_search_query,
+                    args=(search, query, preview, obs, robot),
+                    daemon=True,
+                    name="semantic-search-prefetch",
+                ).start()
+                return
+
+        with self._visual_search_lock:
+            if self._visual_search_pending is not None:
+                return
+            min_gap_s = 1.5 if critic_wake else self._visual_search_recheck_s
+            if now_mono - self._visual_search_last_check_s < min_gap_s:
+                return
+        self._dispatch_visual_search_request(
+            search, preview, obs, robot, [], [], False, midroute=True,
+        )
+
+    def _on_visual_search_timeout(self, request_id: str) -> None:
+        with self._visual_search_lock:
+            pending = self._visual_search_pending
+            if pending is None or pending.get("request_id") != request_id:
+                return
+            self._visual_search_pending = None
+            self._visual_search_timer = None
+            self._visual_search_last_check_s = _pkg().time.monotonic()
+            self._visual_search_actions.append(f"s{pending['step_idx']}:timeout")
+            del self._visual_search_actions[:-12]
+        search = pending["search"]
+        if not self._search_is_current(search):
+            return
+        self._notify_visual_search_step(
+            pending,
+            VisualSearchDecision(False, None, None, "vlm_timeout"),
+            None,
+        )
+        if not pending["midroute"]:
+            ranked = rank_search_candidates(
+                pending["projected"],
+                VisualSearchDecision(False, None, None, "vlm_timeout"),
+            )
+            ordered: list[dict[str, Any]] = [
+                {"x": cand.x, "y": cand.y, "z": cand.z, "yaw": cand.yaw}
+                for cand in ranked
+            ]
+            for raw in pending["raw_candidates"]:
+                rx, ry, rz = float(raw["x"]), float(raw["y"]), float(raw["z"])
+                if not any(math.dist((rx, ry, rz), (o["x"], o["y"], o["z"])) < 0.05 for o in ordered):
+                    ordered.append(raw)
+            self._select_and_dispatch_search_candidate(
+                search,
+                pending["preview"],
+                ordered,
+                pending["had_history"],
+                manage_pending=True,
+                allow_replace_search=bool(pending.get("prefetch")),
+            )
+
+    def _on_visual_search_response(self, resp: LLMResponse) -> None:
+        with self._visual_search_lock:
+            pending = self._visual_search_pending
+            if pending is None or pending.get("request_id") != resp.request_id:
+                return
+            if self._visual_search_timer is not None:
+                self._visual_search_timer.cancel()
+                self._visual_search_timer = None
+            self._visual_search_pending = None
+            self._visual_search_last_check_s = _pkg().time.monotonic()
+        search = pending["search"]
+        if not self._search_is_current(search):
+            return
+        if resp.error:
+            decision = VisualSearchDecision(False, None, None, f"llm_error:{resp.error}")
+        else:
+            decision = parse_visual_search_decision(resp.text)
+
+        grounded_target: ObjectTarget | None = None
+        has_inview_cand = any(cand.pixel_uv is not None for cand in pending["projected"])
+        if decision.target_visible and decision.object_point is not None and (
+            decision.confidence == "high" or (decision.confidence == "medium" and not has_inview_cand)
+        ):
+            obs = pending["obs"]
+            depth_f32 = self._extract_depth_f32(obs)
+            query_obj = parse_object_query(search.instruction)
+            label = query_obj.label if query_obj is not None else search.instruction
+            grounded = None
+            if depth_f32 is not None and obs.camera_info is not None and obs.map_from_camera is not None:
+                min_d, max_d = self._obs_depth_bounds(obs)
+                grounded = project_visual_point_to_target(
+                    decision.object_point[0],
+                    decision.object_point[1],
+                    depth_f32,
+                    obs.camera_info,
+                    obs.map_from_camera,
+                    object_id=f"visual-target-{pending['step_idx']}",
+                    label=label,
+                    min_depth=min_d,
+                    max_depth=min(max_d, 14.0),
+                    min_z=self._target_min_z(search.instruction),
+                    max_z=self._target_max_z(search.instruction),
+                )
+                if grounded is not None and not self._visual_candidate_already_rejected(
+                    grounded[0].position, pending["robot"],
+                ):
+                    grounded_target = grounded[0]
+            if grounded_target is None:
+                tag = "[rejected_area]" if grounded is not None else "[unprojected_3d]"
+                downgraded_reason = f"{decision.reason} {tag}".strip()[:180]
+                decision = VisualSearchDecision(
+                    target_visible=False,
+                    object_point=None,
+                    candidate_id=decision.candidate_id,
+                    reason=downgraded_reason,
+                    raw_text=decision.raw_text,
+                    affordance_point=decision.affordance_point,
+                    scene=decision.scene,
+                    confidence="low",
+                    candidate_scores=decision.candidate_scores,
+                )
+
+        note = (
+            f"s{pending['step_idx']}:spotted"
+            if grounded_target is not None
+            else f"s{pending['step_idx']}:cand={decision.candidate_id or 'none'}"
+        )
+        self._visual_search_actions.append(note)
+        del self._visual_search_actions[:-12]
+        reason_text = (decision.reason or "").strip()
+        self._last_visual_search_reason = reason_text or note
+        mem_note = (decision.scene or reason_text).strip()
+        if mem_note:
+            robot_pose = pending["robot"]
+            self._visual_search_memory.append(
+                f"s{pending['step_idx']}@({robot_pose.x:.1f},{robot_pose.y:.1f}): {mem_note[:100]}"
+            )
+            del self._visual_search_memory[:-8]
+        thumb_b64 = encode_image_b64(pending["som_bgr"])
+        if thumb_b64:
+            rx_h = float(pending["robot"].x)
+            ry_h = float(pending["robot"].y)
+            ryaw_h = float(pending["robot"].yaw)
+            last_pose = self._visual_history_poses[-1] if self._visual_history_poses else None
+            if (
+                last_pose is None
+                or math.hypot(rx_h - last_pose[0], ry_h - last_pose[1]) >= 3.0
+                or self._wrap_angle_delta_rad(ryaw_h, last_pose[2]) >= math.radians(45.0)
+            ):
+                self._visual_search_history.append((int(pending["step_idx"]), thumb_b64, mem_note or note))
+                self._visual_history_poses.append((rx_h, ry_h, ryaw_h))
+                del self._visual_search_history[:-16]
+                del self._visual_history_poses[:-16]
+
+        self._notify_visual_search_step(
+            pending,
+            decision,
+            grounded_target,
+            latency_ms=float(getattr(resp, "latency_ms", 0.0) or 0.0),
+            model=str(getattr(resp, "model", "") or ""),
+        )
+        if grounded_target is not None:
+            self._execution_critic.clear_target()
+            dup_id = self._duplicate_visual_target_id(grounded_target.position)
+            target_id = dup_id or grounded_target.object_id
+            if dup_id is not None:
+                stage = self._object_candidates.get(dup_id)
+                if stage in {"approaching", "checking_path", "waiting_path"}:
+                    return
+                grounded_target = ObjectTarget(
+                    object_id=target_id,
+                    label=grounded_target.label,
+                    position=grounded_target.position,
+                )
+            self._visual_grounded_targets[target_id] = grounded_target
+            if not pending["midroute"]:
+                search.pending = False
+                search.retry_after = 0.0
+            self._chat(
+                "assistant",
+                f"Spotted {grounded_target.label} near ({grounded_target.position[0]:.1f}, {grounded_target.position[1]:.1f}).",
+                phase="visual_search",
+            )
+            self._queue_observation_goal(search.instruction, target_id)
+            return
+
+        if decision.target_visible and decision.confidence == "medium" and decision.object_point is not None:
+            obs_med = pending["obs"]
+            depth_med = self._extract_depth_f32(obs_med)
+            if depth_med is not None and obs_med.camera_info is not None and obs_med.map_from_camera is not None:
+                min_d, max_d = self._obs_depth_bounds(obs_med)
+                query_obj = parse_object_query(search.instruction)
+                label = query_obj.label if query_obj is not None else search.instruction
+                provisional = project_visual_point_to_target(
+                    decision.object_point[0],
+                    decision.object_point[1],
+                    depth_med,
+                    obs_med.camera_info,
+                    obs_med.map_from_camera,
+                    object_id=f"provisional-{pending['step_idx']}",
+                    label=label,
+                    min_depth=min_d,
+                    max_depth=min(max_d, 14.0),
+                    min_z=self._target_min_z(search.instruction),
+                    max_z=self._target_max_z(search.instruction),
+                    max_depth_iqr_m=0.6,
+                )
+                if provisional is not None and not self._visual_candidate_already_rejected(
+                    provisional[0].position, pending["robot"],
+                ):
+                    rp = pending["robot"]
+                    self._execution_critic.bind_target(
+                        provisional[0].object_id,
+                        label,
+                        provisional[0].position,
+                        (float(rp.x), float(rp.y), float(rp.z), float(rp.yaw)),
+                    )
+
+        if pending["midroute"]:
+            return
+
+        projected: list[VisualSearchCandidate] = list(pending["projected"])
+        if decision.candidate_scores:
+            best_score = max(decision.candidate_scores.values(), default=0.0)
+            if best_score >= 6.0:
+                for cand in projected:
+                    if decision.candidate_scores.get(cand.label, 5.0) <= 1.5:
+                        search.rejected.append((cand.x, cand.y, cand.z, cand.yaw))
+        obs = pending["obs"]
+        img_sz = (obs.camera_info.width, obs.camera_info.height) if obs.camera_info is not None else (640, 480)
+        ranked_cands = rank_search_candidates(projected, decision, image_size=img_sz)
+        ordered: list[dict[str, Any]] = [
+            {"x": cand.x, "y": cand.y, "z": cand.z, "yaw": cand.yaw}
+            for cand in ranked_cands
+        ]
+        if pending.get("prefetch"):
+            active = self._active_goal
+            cur_robot = self._current_robot_pose
+            moves_at_dispatch = int(pending.get("moves_at_dispatch", 0))
+            dispatch_tid = str(pending.get("active_task_id") or "")
+            stale_leg = search.moves > moves_at_dispatch + 1 or (
+                bool(dispatch_tid) and active is not None and active.task_id != dispatch_tid
+            )
+            top_already_served = False
+            if ordered:
+                tx, ty = float(ordered[0]["x"]), float(ordered[0]["y"])
+                if active is not None and not active.terminal and active.purpose == "search":
+                    if math.hypot(tx - active.pose.x, ty - active.pose.y) < 1.5:
+                        top_already_served = True
+                if cur_robot is not None and math.hypot(tx - cur_robot.x, ty - cur_robot.y) < 1.5:
+                    top_already_served = True
+            if stale_leg or top_already_served:
+                search.pending = False
+                return
+        if ranked_cands and (decision.candidate_id or decision.candidate_scores or decision.confidence == "medium"):
+            top_cand = ranked_cands[0]
+            self._chat(
+                "assistant",
+                f"Checking frontier {top_cand.label} near ({top_cand.x:.1f}, {top_cand.y:.1f}).",
+                phase="visual_search",
+            )
+        for raw in pending["raw_candidates"]:
+            rx, ry, rz = float(raw["x"]), float(raw["y"]), float(raw["z"])
+            if not any(math.dist((rx, ry, rz), (o["x"], o["y"], o["z"])) < 0.05 for o in ordered):
+                ordered.append(raw)
+
+        _pkg().threading.Thread(
+            target=self._select_and_dispatch_search_candidate,
+            args=(search, pending["preview"], ordered, pending["had_history"]),
+            kwargs={"manage_pending": True, "allow_replace_search": bool(pending.get("prefetch"))},
+            daemon=True,
+            name="semantic-search-dispatch",
+        ).start()
+
+    def _select_and_dispatch_search_candidate(
+        self,
+        search: SearchHistory,
+        preview: Any,
+        candidates: list[dict[str, Any]],
+        had_history: bool,
+        *,
+        manage_pending: bool = False,
+        allow_replace_search: bool = False,
+    ) -> None:
+        try:
+            for candidate in candidates:
+                coordinates = tuple(float(candidate[key]) for key in ("x", "y", "z", "yaw"))
+                if not all(math.isfinite(value) for value in coordinates) or search.excludes(coordinates):
+                    continue
+                robot = self._current_robot_pose
+                if robot is None or self._map_sample_is_stale(robot):
+                    return
+                if (
+                    math.dist(coordinates[:3], (robot.x, robot.y, robot.z)) < 0.15
+                    and self._wrap_angle_delta_rad(coordinates[3], robot.yaw) < 0.15
+                ):
+                    continue
+                plan = preview(*coordinates[:3])
+                if not self._search_is_current(search):
+                    return
+                if plan.get("reason") in {"navigation_busy", "planner_busy"}:
+                    if allow_replace_search:
+                        _pkg().time.sleep(0.25)
+                        if not self._search_is_current(search):
+                            return
+                        plan = preview(*coordinates[:3])
+                        if not self._search_is_current(search):
+                            return
+                    if plan.get("reason") in {"navigation_busy", "planner_busy"}:
+                        return
+                if (
+                    plan.get("feasible") is not True
+                    or plan.get("start_valid") is not True
+                    or plan.get("frame_id") != SEMANTIC_PLANNER_MAP_FRAME_ID
+                    or not plan.get("path")
+                ):
+                    search.rejected.append(coordinates)
+                    continue
+                with self._instruction_lock:
+                    if not self._search_is_current(search):
+                        return
+                    observation = self._latest_observation
+                    active = self._active_goal
+                    if (
+                        observation is None
+                        or self._timestamp_is_stale(observation.source_ts)
+                        or self._pending_observation is not None
+                        or (
+                            active is not None
+                            and not active.terminal
+                            and not (allow_replace_search and active.purpose == "search")
+                        )
+                    ):
+                        return
+                    if (
+                        allow_replace_search
+                        and active is not None
+                        and not active.terminal
+                        and active.purpose == "search"
+                        and math.hypot(coordinates[0] - active.pose.x, coordinates[1] - active.pose.y) < 1.5
+                    ):
+                        return
+                    pose = PoseStamped(
+                        Pose(Vector3(*coordinates[:3]), Quaternion.from_yaw(coordinates[3])),
+                        frame_id=SEMANTIC_PLANNER_MAP_FRAME_ID,
+                    )
+                    task = self._dispatch_navigation_goal(pose, instruction=search.instruction, purpose="search")
+                    search.visited_goals.append(coordinates)
+                    search.moves += 1
+                    self._frontier_count += 1
+                    if task.state == "rejected":
+                        search.rejected.append(coordinates)
+                        self._fail_instruction("SEARCH_GOAL_REJECTED", expected_epoch=search.instruction_epoch)
+                        return
+                    if task.state == "unconfirmed":
+                        self._cancel_owned_goals("semantic_search_admission_unconfirmed")
+                        self._fail_instruction("SEARCH_ADMISSION_UNCONFIRMED", expected_epoch=search.instruction_epoch)
+                        return
+                    self.planner_status.publish("SEARCH_MOVING_TO_VIEW")
+                return
+            if had_history:
+                self._fail_instruction("SEARCH_NO_REACHABLE_VIEW", expected_epoch=search.instruction_epoch)
+        except Exception:
+            logger.exception("Native semantic view dispatch failed")
+            if self._search_is_current(search):
+                self._fail_instruction("SEARCH_QUERY_UNAVAILABLE", expected_epoch=search.instruction_epoch)
+        finally:
+            if manage_pending:
+                search.pending = False
+                search.retry_after = _pkg().time.monotonic() + 1.0
+
     def _select_search_view(self, search: SearchHistory, query: Any, preview: Any, view: dict) -> None:
         """Native proposals and a native 3D preview precede every search goal."""
         had_history = bool(search.views)
+        handed_off = False
         try:
             boot_id, map_id, content_epoch = search.navigation_context
             result = query(
@@ -499,62 +1807,75 @@ class _GroundingMixin:
             if result.get("geometry_exhausted") is True:
                 self._fail_instruction("SEARCH_COVERAGE_EXHAUSTED", expected_epoch=search.instruction_epoch)
                 return
-            for candidate in result.get("candidates", []):
-                coordinates = tuple(float(candidate[key]) for key in ("x", "y", "z", "yaw"))
-                if not all(math.isfinite(value) for value in coordinates) or search.excludes(coordinates):
-                    continue
+            raw_candidates = list(result.get("candidates", []))
+            if self._visual_search and self._visual_llm_available():
+                obs = self._latest_observation
                 robot = self._current_robot_pose
-                if robot is None or self._map_sample_is_stale(robot):
-                    return
-                if (math.dist(coordinates[:3], (robot.x, robot.y, robot.z)) < 0.15
-                        and self._wrap_angle_delta_rad(coordinates[3], robot.yaw) < 0.15):
-                    continue
-                plan = preview(*coordinates[:3])
-                if not self._search_is_current(search):
-                    return
-                if plan.get("reason") in {"navigation_busy", "planner_busy"}:
-                    return
-                if (plan.get("feasible") is not True or plan.get("start_valid") is not True
-                        or plan.get("frame_id") != SEMANTIC_PLANNER_MAP_FRAME_ID or not plan.get("path")):
-                    search.rejected.append(coordinates)
-                    continue
-                with self._instruction_lock:
-                    if not self._search_is_current(search):
+                if (
+                    obs is not None
+                    and not self._timestamp_is_stale(obs.source_ts)
+                    and obs.image is not None
+                    and self._extract_depth_f32(obs) is not None
+                    and obs.camera_info is not None
+                    and obs.map_from_camera is not None
+                    and robot is not None
+                    and not self._map_sample_is_stale(robot)
+                ):
+                    if search.moves == 0 and not search.visited_goals:
+                        search.visited_goals.append((robot.x, robot.y, robot.z, robot.yaw))
+                    filtered = self._filter_search_candidates(search, raw_candidates)
+                    projected = project_native_view_candidates(
+                        filtered, robot, obs.map_from_camera, obs.camera_info, max_candidates=6,
+                    )
+                    if self._streaming_visual_search and search.moves == 0 and filtered:
+                        if self._dispatch_visual_search_request(
+                            search, preview, obs, robot, projected, filtered, had_history, midroute=False, prefetch=True,
+                        ):
+                            handed_off = True
+                            fov_cos_lim = math.radians(45.0)
+                            opt_cands = [
+                                c for c in filtered
+                                if self._wrap_angle_delta_rad(
+                                    math.atan2(float(c["y"]) - robot.y, float(c["x"]) - robot.x),
+                                    robot.yaw,
+                                ) <= fov_cos_lim
+                            ] + [
+                                c for c in filtered
+                                if self._wrap_angle_delta_rad(
+                                    math.atan2(float(c["y"]) - robot.y, float(c["x"]) - robot.x),
+                                    robot.yaw,
+                                ) > fov_cos_lim
+                            ]
+                            self._select_and_dispatch_search_candidate(
+                                search, preview, opt_cands, had_history, manage_pending=False,
+                            )
+                            return
+                    if self._dispatch_visual_search_request(
+                        search, preview, obs, robot, projected, filtered, had_history, midroute=False,
+                    ):
+                        handed_off = True
                         return
-                    observation = self._latest_observation
-                    active = self._active_goal
-                    if (observation is None or self._timestamp_is_stale(observation.source_ts)
-                            or self._pending_observation is not None or (active is not None and not active.terminal)):
-                        return
-                    pose = PoseStamped(Pose(Vector3(*coordinates[:3]), Quaternion.from_yaw(coordinates[3])),
-                                       frame_id=SEMANTIC_PLANNER_MAP_FRAME_ID)
-                    task = self._dispatch_navigation_goal(pose, instruction=search.instruction, purpose="search")
-                    search.moves += 1
-                    self._frontier_count += 1
-                    if task.state == "rejected":
-                        search.rejected.append(coordinates)
-                        self._fail_instruction("SEARCH_GOAL_REJECTED", expected_epoch=search.instruction_epoch)
-                        return
-                    if task.state == "unconfirmed":
-                        self._cancel_owned_goals("semantic_search_admission_unconfirmed")
-                        self._fail_instruction("SEARCH_ADMISSION_UNCONFIRMED", expected_epoch=search.instruction_epoch)
-                        return
-                    self.planner_status.publish("SEARCH_MOVING_TO_VIEW")
-                return
-            if had_history:
-                self._fail_instruction("SEARCH_NO_REACHABLE_VIEW", expected_epoch=search.instruction_epoch)
+            self._select_and_dispatch_search_candidate(search, preview, raw_candidates, had_history, manage_pending=False)
         except Exception:
             logger.exception("Native semantic view query failed")
             if self._search_is_current(search):
                 self._fail_instruction("SEARCH_QUERY_UNAVAILABLE", expected_epoch=search.instruction_epoch)
         finally:
-            search.pending = False
-            search.retry_after = _pkg().time.monotonic() + 1.0
+            if not handed_off:
+                search.pending = False
+                search.retry_after = _pkg().time.monotonic() + 1.0
 
     def _finish_search_move(self, task: GoalExecution, status: NavigationGoalStatus) -> None:
         search = self._search
         if search is None or not self._search_is_current(search):
             return
+        with self._visual_search_lock:
+            pending = self._visual_search_pending
+            if pending is not None and pending.get("midroute"):
+                if self._visual_search_timer is not None:
+                    self._visual_search_timer.cancel()
+                    self._visual_search_timer = None
+                self._visual_search_pending = None
         if int(status.state) == int(NavigationGoalState.CANCELLED) and not search.interrupting:
             self._fail_instruction("SEARCH_CANCELLED", expected_epoch=search.instruction_epoch)
             return

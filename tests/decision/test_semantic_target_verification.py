@@ -30,8 +30,8 @@ class _Commands:
     def preview_plan(self, x, y, z):
         return {"feasible": True, "start_valid": True, "frame_id": "map", "path": [{"x": x, "y": y, "z": z}]}
 
-    def send_goal(self, x, y, z, yaw, *, task_id, request_id, acceptance_radius_m=None):
-        self.goals.append({"task_id": task_id, "acceptance_radius_m": acceptance_radius_m})
+    def send_goal(self, x, y, z, yaw, *, task_id, request_id, acceptance_radius_m=None, continue_motion=False):
+        self.goals.append({"task_id": task_id, "acceptance_radius_m": acceptance_radius_m, "continue_motion": continue_motion})
         return NavigationCommandReceipt(accepted=True, kind=NavigationCommandKind.GOAL,
                                         task_id=task_id, request_id=request_id, reason="", endpoint_timestamp_s=100.0)
 

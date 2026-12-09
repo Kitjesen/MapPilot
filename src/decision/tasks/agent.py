@@ -10,6 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from decision.tasks.world_tools import WORLD_INTERFACE_TOOLS, ToolVisualOutput
+from decision.vision.vlm_scene import encode_image_b64
+
 logger = logging.getLogger(__name__)
 
 # Built-in tools (always available, not from @skill discovery)
@@ -179,8 +182,9 @@ _PLANNER_HANDLER_TOOLS.extend([
             "yaw_deg": {"type": "number", "default": 0.0}}, "required": ["x", "y"]}}},
     {"type": "function", "function": {
         "name": "find_object", "description": (
-            "Find and visually verify the described object. The result is a JSON execution record. "
-            "Navigation admission, arrival, and visual confirmation are separate states."
+            "Find and visually verify the described object. Pass the full structural, scale, tier, color, "
+            "and category modifiers from the task (e.g. 'orange warehouse storage rack', never drop 'warehouse' or 'tall'). "
+            "The result is a JSON execution record; admission, arrival, and visual confirmation are separate states."
         ),
         "parameters": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}}},
     {"type": "function", "function": {
@@ -204,6 +208,7 @@ _PLANNER_HANDLER_TOOLS.extend([
 ])
 
 # Public descriptor collection for the built-in planner tools.
+_PLANNER_HANDLER_TOOLS.extend(WORLD_INTERFACE_TOOLS)
 AGENT_TOOLS = _BUILTIN_TOOLS + _PLANNER_HANDLER_TOOLS
 
 
@@ -265,7 +270,7 @@ Rules:
 - Use detect_object to check if something is visible before navigating to it.
 - Use query_memory for fuzzy location requests ("the place where I left my backpack last time").
 - Use navigate_to_object for objects currently in view.
-- Use find_object(target) when the requested object is not currently visible.
+- Use find_object(target) when the requested object is not currently visible; preserve ALL structural, scale, tier, color, and category modifiers (e.g. "orange warehouse storage rack", never shorten to "storage rack").
   This tool explores using the map and verifies candidates visually; a detection miss is not search failure.
 - Use navigate_to for known coordinates.
 - Use follow_person(description) to continuously follow a specific person
@@ -275,6 +280,12 @@ Rules:
   Never invent clothing or select the nearest person to resolve the reference.
 - Use describe_scene() when you need to understand what the robot currently sees.
 - Use assess_situation(goal) when you are unsure whether the current view is helpful.
+- [WORLD_MEMORY], [VISITED_NODES], and [CLAUSE_LEDGER] are auto-injected with map_revision whenever state changes. NEVER repeat query_world_map or get_agent_status while map_revision and robot pose are unchanged; if memory is empty, act directly via find_object or navigation. Only call query_world_map when you need a filtered detail or map_revision changed.
+- Use render_topdown_map(focus_room) to inspect the semantic top-down layout, then select_topdown_point(u_norm, v_norm) when you know a specific room/landmark coordinate to revisit.
+- Use inspect_view(source, bbox_norm, question) to zoom into 'live' or a historical snapshot ('snap_XX') when distinguishing similar objects (e.g. armchair vs sofa).
+- Use backtrack_to_node(node_id, rejected_branch) to return safely to a recorded junction from query_world_map when a branch reaches a dead end.
+- When a multi-step route clause ledger is active in memory context, call update_clause_state(clause_id, state, evidence_snapshot_ids) after physically completing each clause with visual evidence.
+- For multi-step compound tasks (e.g. "find X, then find Y"), execute one subgoal at a time via find_object or navigate_to, verify each result, and reuse spatial memory across steps.
 - Detection, task admission and navigation arrival alone do not prove an object was found.
   Execution tools wait for domain feedback; report success only when that feedback confirms success.
 - Call done(success=true) when the task is complete.
@@ -294,6 +305,7 @@ class AgentState:
     failure_reason: str = ""
     summary: str = ""
     start_time: float = 0.0
+    last_world_sig: Any = None
 
 
 class AgentLoop:
@@ -312,6 +324,7 @@ class AgentLoop:
         tool_handlers: dict[str, Callable] | None = None,
         cancelled: Callable[[], bool] | None = None,
         completion_check: Callable[[], str | None] | None = None,
+        audit_sink: list[dict[str, Any]] | None = None,
     ):
         """Init."""
         self._llm = llm_client
@@ -342,7 +355,7 @@ class AgentLoop:
         # canonical agent tools. Each `run()` step that reaches `_execute_tool`
         # records one audit entry with result_summary (either the short tool
         # output or `VALIDATION_ERROR: ...`).
-        self._tool_call_audit: list[dict[str, Any]] = []
+        self._tool_call_audit: list[dict[str, Any]] = audit_sink if audit_sink is not None else []
         # Auto-generated from built-in and planner-handler definitions to keep
         # required-field schemas in sync with tool definitions (P0.3/P2.2).
         self._tool_schemas: dict[str, dict[str, Any]] = {}
@@ -380,6 +393,17 @@ class AgentLoop:
             {"role": "system", "content": system_msg},
             {"role": "user", "content": instruction},
         ]
+        world_block = str(ctx.get("world_state_block") or "").strip()
+        if world_block:
+            state.messages.append({"role": "system", "content": world_block})
+        state.last_world_sig = (
+            ctx.get("map_revision"),
+            round(float(ctx.get("robot_x", 0.0)), 1),
+            round(float(ctx.get("robot_y", 0.0)), 1),
+            ctx.get("nav_status"),
+            str(ctx.get("visible_objects", ""))[:60],
+            str(ctx.get("clause_summary", "")),
+        )
         deadline = time.monotonic() + self._timeout
 
         while state.step < state.max_steps and not state.completed:
@@ -598,6 +622,7 @@ class AgentLoop:
             return summary
 
         # Handle done() specially
+        visual_images: tuple[tuple[str, Any], ...] = ()
         if name == "done":
             refusal = self._completion_check() if args["success"] else None
             if refusal:
@@ -613,13 +638,16 @@ class AgentLoop:
             try:
                 handler = self._handlers[name]
                 if asyncio.iscoroutinefunction(handler):
-                    result = await handler(**args)
+                    raw_out = await handler(**args)
                 else:
-                    result = handler(**args)
-                if isinstance(result, (dict, list)):
-                    result = json.dumps(result, ensure_ascii=False)
-                elif result is not None:
-                    result = str(result)
+                    raw_out = handler(**args)
+                if isinstance(raw_out, ToolVisualOutput):
+                    result = raw_out.text
+                    visual_images = raw_out.images
+                elif isinstance(raw_out, (dict, list)):
+                    result = json.dumps(raw_out, ensure_ascii=False)
+                elif raw_out is not None:
+                    result = str(raw_out)
                 else:
                     result = "OK"
             except Exception as e:
@@ -628,7 +656,7 @@ class AgentLoop:
         else:
             result = f"Unknown tool: {name}"
 
-        # Append tool result
+        # Append tool result (always plain string JSON/text for protocol compatibility)
         state.messages.append(
             {
                 "role": "tool",
@@ -637,15 +665,71 @@ class AgentLoop:
             }
         )
 
-        # Update context for next step
+        # Attach rendered visual outputs in a bounded user message when the model supports vision.
+        if visual_images and getattr(self._llm, "supports_vision", False) is True:
+            content_parts: list[dict[str, Any]] = []
+            for caption, bgr in visual_images[:2]:
+                b64 = encode_image_b64(bgr)
+                if not b64:
+                    continue
+                content_parts.append({"type": "text", "text": f"[Visual tool output: {name}] {caption}"})
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
+                    }
+                )
+            if content_parts:
+                visual_indices = [
+                    idx
+                    for idx, msg in enumerate(state.messages)
+                    if msg.get("role") == "user"
+                    and isinstance(msg.get("content"), list)
+                    and any(
+                        isinstance(part, dict)
+                        and str(part.get("text", "")).startswith("[Visual tool output:")
+                        for part in msg["content"]
+                    )
+                ]
+                for idx in reversed(visual_indices[:-1]):
+                    del state.messages[idx]
+                state.messages.append({"role": "user", "content": content_parts})
+
+        # Update context for next step when world/robot/clause state actually changed.
         ctx = self._context_fn()
-        state.messages.append(
-            {
-                "role": "system",
-                "content": f"Updated state: position=({ctx['robot_x']:.1f},{ctx['robot_y']:.1f}), "
-                f"nav_status={ctx['nav_status']}, visible={ctx['visible_objects'][:100]}",
-            }
+        cur_sig = (
+            ctx.get("map_revision"),
+            round(float(ctx.get("robot_x", 0.0)), 1),
+            round(float(ctx.get("robot_y", 0.0)), 1),
+            ctx.get("nav_status"),
+            str(ctx.get("visible_objects", ""))[:60],
+            str(ctx.get("clause_summary", "")),
         )
+        state_indices = [
+            idx for idx, msg in enumerate(state.messages)
+            if msg.get("role") == "system" and str(msg.get("content", "")).startswith(("Updated state:", "State unchanged", "[WORLD_MEMORY]"))
+        ]
+        for idx in reversed(state_indices[:-1]):
+            del state.messages[idx]
+        if cur_sig != state.last_world_sig:
+            state.last_world_sig = cur_sig
+            rev = ctx.get("map_revision")
+            rev_note = f", map_revision={rev}" if rev is not None else ""
+            block = str(ctx.get("world_state_block") or "").strip()
+            line = (
+                f"Updated state: position=({ctx['robot_x']:.1f},{ctx['robot_y']:.1f}), "
+                f"nav_status={ctx['nav_status']}{rev_note}, visible={ctx['visible_objects'][:100]}"
+            )
+            if block:
+                line = f"{line}\n{block}"
+            state.messages.append({"role": "system", "content": line})
+        elif name in {"query_world_map", "get_agent_status", "describe_scene"}:
+            rev = ctx.get("map_revision")
+            rev_note = f"map_revision={rev}" if rev is not None else "unchanged pose"
+            state.messages.append({
+                "role": "system",
+                "content": f"State unchanged ({rev_note}); do not repeat {name}—execute navigation, search, or done().",
+            })
 
         # W2-12: audit log for every valid call that executed.
         self._tool_call_audit.append(

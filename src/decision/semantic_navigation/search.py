@@ -37,7 +37,11 @@ def camera_view(observation: SemanticObservation) -> dict[str, float]:
         raise ValueError("search_depth_unavailable")
     sample = data[::16, ::16].astype(float)
     if data.dtype.kind in "ui":
-        sample *= info.depth_scale
+        raw_scale = observation.depth_scale_m if observation.depth_scale_m is not None else info.depth_scale
+        scale = float(raw_scale) if raw_scale is not None else 0.0
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("search_depth_scale_invalid")
+        sample *= scale
     valid = sample[np.isfinite(sample) & (sample > 0)]
     if not valid.size:
         raise ValueError("search_depth_unavailable")
@@ -61,6 +65,8 @@ class SearchHistory:
     reference_z: float = 0.0
     views: list[dict[str, float]] = field(default_factory=list)
     rejected: list[tuple[float, float, float, float]] = field(default_factory=list)
+    visited_goals: list[tuple[float, float, float, float]] = field(default_factory=list)
+    prefetched_tasks: set[str] = field(default_factory=set)
     pending: bool = False
     moves: int = 0
     after_ts: float = 0.0

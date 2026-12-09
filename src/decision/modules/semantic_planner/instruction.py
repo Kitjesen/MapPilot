@@ -18,6 +18,8 @@ from decision.semantic_navigation.intent import (
     SemanticAction,
     SemanticIntent,
     TravelMode,
+)
+from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
 from decision.semantic_navigation.observation import (
@@ -231,6 +233,7 @@ class _InstructionMixin:
             self._pending_observation = None
             self._observation_retry_after = 0.0
         self._cancel_target_verification()
+        self._reset_visual_search_state()
         self._observation_image = None
         self._object_candidates.clear()
         self._object_verifications.clear()
@@ -272,6 +275,9 @@ class _InstructionMixin:
         request_id = str(getattr(resp, "request_id", "") or "")
         if request_id.startswith("semantic-verification-"):
             self._on_verification_response(resp)
+            return
+        if request_id.startswith("semantic-visual-search-"):
+            self._on_visual_search_response(resp)
             return
         with self._symbolic_llm_lock:
             pending = self._symbolic_llm_pending.get(request_id)

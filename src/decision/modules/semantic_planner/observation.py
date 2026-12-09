@@ -18,6 +18,8 @@ from decision.semantic_navigation.intent import (
     SemanticAction,
     SemanticIntent,
     TravelMode,
+)
+from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
 from decision.semantic_navigation.observation import (
@@ -76,7 +78,8 @@ class _ObservationMixin:
         scene, pose, image = observation.scene_graph, observation.robot_pose, observation.image
         if (
             observation.status not in {"positive", "negative"}
-            or not observation.map_id or scene is None or pose is None or image is None
+            or (not observation.map_id and not self._allow_live_mapless)
+            or scene is None or pose is None or image is None
             or (scene.map_id, scene.content_epoch) != boundary[1:]
             or scene.ts != observation.source_ts or pose.ts != scene.ts or image.ts != scene.ts
         ):
@@ -140,8 +143,14 @@ class _ObservationMixin:
         self._latest_sg = sg_json
         self._current_scene_graph = sg  # keep object for LERa label extraction
         self._try_verify_target()
+        if self._visual_search:
+            self._maybe_trigger_midroute_visual_check()
 
-        if self._current_instruction and self._goal_resolver and not self._has_symbolic_llm_pending():
+        if (
+            self._current_instruction
+            and (self._goal_resolver is not None or self._visual_search)
+            and not self._has_symbolic_llm_pending()
+        ):
             self._try_resolve(self._current_instruction, sg_json)
 
     def _on_robot_pose(self, pose: PoseStamped) -> None:
@@ -150,6 +159,10 @@ class _ObservationMixin:
             return
         self._current_robot_pose = pose
         self._robot_pos = np.array([pose.x, pose.y, pose.z])
+        self._step_execution_critic(
+            pose,
+            instruction=self._current_instruction or (self._search.instruction if self._search is not None else ""),
+        )
 
     def _map_sample_is_stale(self, sg: SceneGraph | PoseStamped) -> bool:
         frame_id = str(getattr(sg, "frame_id", "") or "")
@@ -252,6 +265,7 @@ class _ObservationMixin:
             "x": float(pose.x), "y": float(pose.y), "z": float(pose.z), "yaw": float(pose.yaw),
             # A new view must not be accepted inside the previous view's radius.
             **({"acceptance_radius_m": 0.15} if verification is not None else {}),
+            **({"continue_motion": True} if (verification is not None or purpose == "object" or (purpose == "search" and self._visual_search)) else {}),
         }))
         return task
 

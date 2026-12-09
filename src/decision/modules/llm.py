@@ -31,6 +31,7 @@ class LLMRequest:
     request_id: str = ""  # caller-assigned ID for routing responses
     temperature: float = 0.2
     caller: str = ""  # which module sent this
+    reasoning_effort: str = ""
 
     @staticmethod
     def simple(prompt: str, system: str = "", request_id: str = "", caller: str = ""):
@@ -231,10 +232,15 @@ class LLMModule(Module, layer=4):
 
     async def _async_chat(self, req: LLMRequest) -> str:
         """Run the actual LLM call with enforced timeout."""
-        return await asyncio.wait_for(
-            self._client.chat(req.messages, temperature=req.temperature),
-            timeout=self._timeout_sec,
-        )
+        if req.reasoning_effort and getattr(self._client, "supports_reasoning_effort", False):
+            coro = self._client.chat(
+                req.messages,
+                temperature=req.temperature,
+                reasoning_effort=req.reasoning_effort,
+            )
+        else:
+            coro = self._client.chat(req.messages, temperature=req.temperature)
+        return await asyncio.wait_for(coro, timeout=self._timeout_sec)
 
     def _handle_result(self, future, req: LLMRequest, started_at: float):
         """Callback when async LLM call completes."""
