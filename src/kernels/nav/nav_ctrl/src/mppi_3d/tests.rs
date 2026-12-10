@@ -4565,3 +4565,46 @@ fn brmppi_flat_grad_and_projection() {
     assert!(ev_proj.feasible, "BR-MPPI projection must repair wall-crab into feasible path");
     assert!(proj[0][1] < raw_wall_crab[0][1], "projected vy must deflect away from +Y wall");
 }
+
+// OA-MPPI pure-LiDAR 3D sightline cap must slow into an occluded 90-deg blind corner
+// while leaving straight open corridors at full cruise speed.
+#[test]
+fn oa_mppi_blind_corner_caps_speed() {
+    // 1) Blind 90-deg L-corner: inner wall at (x<=3.0, y=0.85) & (x=3.0, y>=0.85).
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, -0.95, 4.7, -0.95);
+    push_wall(&mut pts, -0.5, 0.85, 3.0, 0.85);
+    push_wall(&mut pts, 3.0, 0.85, 3.0, 4.5);
+    push_wall(&mut pts, 4.7, -0.95, 4.7, 4.5);
+    let pos = [2.4, 0.0, 0.45];
+    let (_grid, _inf, _meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let fp = esdf.flat_plane(pos);
+    let mut ctrl = Mppi3dController::new();
+    let corner_path = [
+        [0.0, 0.0, 0.45],
+        [2.8, 0.0, 0.45],
+        [3.45, 0.25, 0.45],
+        [3.70, 0.90, 0.45],
+        [3.85, 2.2, 0.45],
+        [3.85, 4.5, 0.45],
+    ];
+    let (start_s, _) = ctrl.extract_local_reference(pos, &corner_path, [3.85, 4.5, 0.45]);
+    let v_corner = ctrl.blind_corner_vis_speed(pos, start_s, 0.28, 0.15, 1.2, 1.20, fp, &esdf);
+    assert!(
+        v_corner < 0.80,
+        "occluded 90-deg corner must cap speed below 0.80 m/s, got {v_corner:.3}"
+    );
+
+    // 2) Open straight corridor -> zero speed reduction.
+    let mut open_pts = Vec::new();
+    push_wall(&mut open_pts, -0.5, 1.1, 6.0, 1.1);
+    push_wall(&mut open_pts, -0.5, -1.1, 6.0, -1.1);
+    let (_g2, _i2, _m2, esdf2) = build_scene(&open_pts, pos, 0.0, Vec::new(), 0.0);
+    let straight_path = [[0.0, 0.0, 0.45], [6.0, 0.0, 0.45]];
+    let (s2, _) = ctrl.extract_local_reference(pos, &straight_path, [6.0, 0.0, 0.45]);
+    let v_open = ctrl.blind_corner_vis_speed(pos, s2, 0.28, 0.15, 1.2, 1.20, esdf2.flat_plane(pos), &esdf2);
+    assert!(
+        (v_open - 1.20).abs() < 1e-6,
+        "open straight corridor must keep full v_max, got {v_open:.3}"
+    );
+}

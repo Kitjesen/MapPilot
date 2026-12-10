@@ -964,14 +964,12 @@ impl Mppi3dController {
                 cost += 1.5 * wz.abs() * DT;
             }
 
-            // Lossless softmax branch-and-bound pruning with admissible triangle-inequality bound.
+            // Lossless softmax branch-and-bound pruning with exact Euclidean triangle-inequality bound.
             if !EXACT_OCC && !ctx.reverse_yield {
                 let rem_dist = ((HORIZON_STEPS - 1 - t) as f64) * v_bound_dt;
-                let lb_target = ((target_pt[0] - x)
-                    .abs()
-                    .max((target_pt[1] - y).abs())
-                    - rem_dist)
-                    .max(0.0);
+                let dx_t = target_pt[0] - x;
+                let dy_t = target_pt[1] - y;
+                let lb_target = ((dx_t * dx_t + dy_t * dy_t).sqrt() - rem_dist).max(0.0);
                 if cost + target_w * lb_target > cost_cutoff {
                     return infeasible(last_s);
                 }

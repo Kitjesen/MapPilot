@@ -743,6 +743,29 @@ impl Mppi3dController {
         } else {
             None
         };
+        // OA-MPPI (arXiv:2609.28709) pure-LiDAR 3D line-of-sight blind-corner visibility cap:
+        // when the reference path bends sharply (> 26 deg) behind an occluding solid wall so
+        // upcoming path points lie inside the LiDAR shadow cone, cap forward speed to the
+        // physical stopping envelope of the occlusion boundary. Open corridors pay zero slowdown.
+        let v_max = if cfg.dial_anneal_enabled
+            && !in_stair_regime
+            && self.pred_cache_len == 0
+            && esdf.valid()
+        {
+            v_max.min(self.blind_corner_vis_speed(
+                pos,
+                start_s,
+                cyl_rad,
+                cyl_off,
+                acc_max,
+                v_max,
+                flat_plane,
+                esdf,
+            ))
+        } else {
+            v_max
+        };
+
         let goal_yaw_sc = goal_yaw.filter(|g| g.is_finite()).map(|g| g.sin_cos());
 
         // Target point along reference path at horizon reach.
@@ -868,7 +891,8 @@ impl Mppi3dController {
             lateral_bias: 0.0,
             escaped_margin: false,
         };
-        let prune_margin = 14.0 * temp + 1.5;
+        let init_eff_temp = if has_preds { (temp * 0.55).max(0.12) } else { temp };
+        let prune_margin = 14.0 * init_eff_temp + 0.5;
 
         self.eval_range(
             0..core_k,
@@ -949,15 +973,9 @@ impl Mppi3dController {
                     grid,
                     esdf,
                 );
-                // When the widest verified 3D C-free gap ahead has quantized clearance below
-                // `crit_margin` (e.g., 0.68-0.78 m doorways), scale down the soft repulsive
-                // potential so the penalty never exceeds progress and stops dead outside a
-                // collision-free doorway. Exact 3D voxel occupancy remains strictly hard.
                 if let Some(ridge_clr) = max_ridge_clr {
                     if ridge_clr < 0.085 {
                         ctx.esdf_soft_scale = (ridge_clr / 0.085).clamp(0.18, 1.0);
-                        // Re-evaluate existing seeds under the unified tight-gap objective so
-                        // Stage-1 compares all candidates on the exact same cost scale.
                         min_cost = INFEASIBLE_COST;
                         best_k = None;
                         feasible_count = 0;
@@ -2274,6 +2292,101 @@ impl Mppi3dController {
         };
         let frac = ((d_back - seg_start) / seg_ds).clamp(0.0, 1.0);
         Some(self.ref_back_z[idx] + frac * (self.ref_back_z[idx + 1] - self.ref_back_z[idx]))
+    }
+
+    /// OA-MPPI (arXiv:2609.28709) pure-LiDAR 3D line-of-sight blind-corner visibility speed cap.
+    /// Casts rays from the robot to upcoming reference & inner-turn shoulder points; if a solid
+    /// corner wall occludes LiDAR line-of-sight into a sharp turn (> 26 deg), caps forward speed
+    /// to the physical stopping envelope of the occluding corner distance.
+    #[allow(clippy::too_many_arguments)]
+    fn blind_corner_vis_speed(
+        &self,
+        pos: [f64; 3],
+        start_s: f64,
+        cyl_rad: f64,
+        cyl_off: f64,
+        acc_max: f64,
+        v_max: f64,
+        flat_plane: Option<EsdfFlatPlane<'_>>,
+        esdf: &LocalEsdf3d,
+    ) -> f64 {
+        if self.ref_len < 3 || self.ref_total_s <= start_s + 0.90 {
+            return v_max;
+        }
+        let s0 = self.ref_local[0].s;
+        let idx0 = (((start_s - s0) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize)
+            .clamp(0, (self.ref_len - 1) as isize) as usize;
+        let s_far = (start_s + 2.40).min(self.ref_total_s);
+        let idxf = (((s_far - s0) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize)
+            .clamp(idx0 as isize, (self.ref_len - 1) as isize) as usize;
+        let r0 = self.ref_local[idx0];
+        let rf = self.ref_local[idxf];
+        // Require a genuine monotonic L-corner turn (> 63 deg net heading change over 2.4 m)
+        // so staggered corridor slaloms (left-then-right S-weaves) are never falsely slowed.
+        if r0.tan_cos * rf.tan_cos + r0.tan_sin * rf.tan_sin >= 0.45 {
+            return v_max;
+        }
+        let cdx = rf.pos[0] - r0.pos[0];
+        let cdy = rf.pos[1] - r0.pos[1];
+        let clen = cdx.hypot(cdy);
+        if clen < 0.35 {
+            return v_max;
+        }
+        let sin_turn = (cdy * r0.tan_cos - cdx * r0.tan_sin) / clen;
+        let turn_sign = if sin_turn >= 0.0 { 1.0 } else { -1.0 };
+        let query_esdf = |px: f64, py: f64, pz: f64| -> f64 {
+            if let Some(fp) = flat_plane {
+                fp.distance_local((px - pos[0]) as f32, (py - pos[1]) as f32) as f64
+            } else {
+                esdf.distance_m([px, py, pz]) as f64
+            }
+        };
+
+        let mut min_corner_d = f64::INFINITY;
+        for &d_s in &[1.05_f64, 1.45, 1.85, 2.25, 2.65] {
+            let s_q = start_s + d_s;
+            if s_q > self.ref_total_s {
+                break;
+            }
+            let iq = (((s_q - s0) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize)
+                .clamp(0, (self.ref_len - 1) as isize) as usize;
+            let rq = self.ref_local[iq];
+            let p_ref = rq.pos;
+            let p_in = [
+                p_ref[0] - 0.38 * turn_sign * rq.tan_sin,
+                p_ref[1] + 0.38 * turn_sign * rq.tan_cos,
+                p_ref[2],
+            ];
+            for q in [p_ref, p_in] {
+                if query_esdf(q[0], q[1], q[2]) < cyl_rad * 0.65 {
+                    continue;
+                }
+                let rdx = q[0] - pos[0];
+                let rdy = q[1] - pos[1];
+                let rdz = q[2] - pos[2];
+                let rlen = rdx.hypot(rdy);
+                if rlen < 0.65 {
+                    continue;
+                }
+                for &u in &[0.22_f64, 0.36, 0.50, 0.64, 0.78, 0.88] {
+                    let rx = pos[0] + u * rdx;
+                    let ry = pos[1] + u * rdy;
+                    let rz = pos[2] + u * rdz;
+                    if query_esdf(rx, ry, rz) < 0.14 {
+                        min_corner_d = min_corner_d.min(u * rlen);
+                        break;
+                    }
+                }
+            }
+        }
+        if !min_corner_d.is_finite() {
+            return v_max;
+        }
+        let d_brake = (min_corner_d - cyl_off - cyl_rad - 0.25).max(0.06);
+        let a = acc_max.max(0.50);
+        let lag = 0.26 * a;
+        let v_vis = (lag * lag + 2.0 * a * d_brake).sqrt() - lag;
+        v_vis.clamp(0.42, v_max)
     }
 
     #[inline]
