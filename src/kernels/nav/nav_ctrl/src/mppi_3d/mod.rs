@@ -226,6 +226,7 @@ struct RolloutCtx<'a> {
     goal_yaw_sc: Option<(f64, f64)>,
     align_terminal_yaw: bool,
     v_max: f64,
+    vy_max: f64,
     acc_rad: f64,
     cyl_rad: f64,
     cyl_off: f64,
@@ -806,6 +807,7 @@ impl Mppi3dController {
             goal_yaw_sc,
             align_terminal_yaw,
             v_max,
+            vy_max,
             acc_rad,
             cyl_rad,
             cyl_off,
@@ -938,9 +940,12 @@ impl Mppi3dController {
                     start_s,
                     z_ref_offset,
                     cyl_rad,
+                    cyl_off,
                     v_max,
                     vy_max,
                     w_max,
+                    flat_plane,
+                    flat_occ_plane,
                     grid,
                     esdf,
                 );
@@ -1011,18 +1016,40 @@ impl Mppi3dController {
                     w_max,
                 )
             };
-            self.eval_range(
-                seed_end..after_noise,
-                &ctx,
-                flat_fast,
-                has_preds,
-                false,
-                prune_margin,
-                &mut min_cost,
-                &mut best_k,
-                &mut feasible_count,
-                &mut best_eval,
-            );
+            // BR-MPPI barrier-rate projection runs only on a bounded fine subset during lateral
+            // corridor/clutter traversal (`!ref_blocked_ahead`); frontal dead-end blockades stay
+            // unprojected so A* detour replanning triggers cleanly without wall-skimming stalls.
+            if cfg.dial_anneal_enabled
+                && flat_fast
+                && !has_preds
+                && !in_start_margin
+                && !ref_blocked_ahead
+                && best_eval.min_clearance_m < eff_esdf_margin
+            {
+                self.eval_range_cbf(
+                    seed_end..after_noise,
+                    8,
+                    &ctx,
+                    prune_margin,
+                    &mut min_cost,
+                    &mut best_k,
+                    &mut feasible_count,
+                    &mut best_eval,
+                );
+            } else {
+                self.eval_range(
+                    seed_end..after_noise,
+                    &ctx,
+                    flat_fast,
+                    has_preds,
+                    false,
+                    prune_margin,
+                    &mut min_cost,
+                    &mut best_k,
+                    &mut feasible_count,
+                    &mut best_eval,
+                );
+            }
             total_k = after_noise;
         } else {
             let noise_center = self.u_seq;
@@ -1649,18 +1676,36 @@ impl Mppi3dController {
             );
             let anneal_temp = (eff_temp * 0.65).max(0.10);
             let anneal_prune = (10.0 * anneal_temp + 1.0).min(prune_margin);
-            self.eval_range(
-                anneal_start..anneal_end,
-                &ctx,
-                flat_fast,
-                has_preds,
-                relaxed_dyn,
-                anneal_prune,
-                &mut min_cost,
-                &mut best_k,
-                &mut feasible_count,
-                &mut best_eval,
-            );
+            if flat_fast
+                && !has_preds
+                && !ctx.reverse_yield
+                && !in_start_margin
+                && !ref_blocked_ahead
+            {
+                self.eval_range_cbf(
+                    anneal_start..anneal_end,
+                    anneal_k / 2,
+                    &ctx,
+                    anneal_prune,
+                    &mut min_cost,
+                    &mut best_k,
+                    &mut feasible_count,
+                    &mut best_eval,
+                );
+            } else {
+                self.eval_range(
+                    anneal_start..anneal_end,
+                    &ctx,
+                    flat_fast,
+                    has_preds,
+                    relaxed_dyn,
+                    anneal_prune,
+                    &mut min_cost,
+                    &mut best_k,
+                    &mut feasible_count,
+                    &mut best_eval,
+                );
+            }
             if let Some(new_bk) = best_k {
                 best_idx = new_bk;
             }

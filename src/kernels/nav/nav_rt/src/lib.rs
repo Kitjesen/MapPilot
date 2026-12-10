@@ -7,6 +7,7 @@ pub mod depth_shm;
 pub mod depth_supplement;
 pub mod explore;
 pub mod geofence;
+pub mod glass_guard;
 pub mod navd;
 pub mod scan_local;
 pub mod specular_glass;

@@ -1,7 +1,7 @@
 # 3D 局部避障：参考论文、本地参数差异与消融记录
 
 核对日期：2026-12-10。
-对应分支：`feat/local-avoidance-p0-p1`（`src/kernels/nav/`）。
+对应分支：`feat/local-avoidance-p0-p1`（PR #88）+ `feat/local-avoidance-v2`（`src/kernels/nav/`）。
 验证边界：以下所有数据均来自 **x86-64 离线闭环仿真与 Rust 单元测试/fuzz 测试**，不替代 ARM64 实机无运动或监督运动验收。
 
 ---
@@ -18,10 +18,12 @@
 | 动态行人在线保形裕度 | [Online Conformal Prediction (`arXiv:2601.02948`)](https://arxiv.org/abs/2601.02948) | 根据历史预测残差在线更新分位数，给不确定动态目标加统计安全包络 | 仅放大 `t > 0` 的未来软斥力与扫掠管（`cp_pad <= 0.30 m`），绝不膨胀 `t = 0` 当前硬碰撞核，避免近距离行人触发瞬时误锁死 | `src/kernels/nav/nav_ctrl/src/mppi_3d/rollout.rs`, `src/kernels/nav/nav_core/src/motion_layer.rs` |
 | 接触前激光镜面/透射玻璃盾 | [TOPGN (`arXiv:2408.05608`)](https://arxiv.org/abs/2408.05608) + [Zhao et al. (`arXiv:2406.10494`)](https://arxiv.org/abs/2406.10494) | 利用激光正入射镜面强度尖峰 + 透射穿透验证 + 切向平面外推在接触前建墙 | 限制菲涅尔高光角宽 `<= 16°`（排除整面光亮墙）、要求后方透射扇区 `>= 4` 且 2 帧滑动确认（排除反光路牌/细立柱）；确认玻璃以**非破坏式 3D overlay** 叠加入位图打包，斜射穿透激光射线无法通过 log-odds 擦除已锁玻璃 | `src/kernels/nav/nav_rt/src/specular_glass.rs`, `src/kernels/nav/nav_rt/src/navd/scene.rs` |
 | 零回波玻璃本体触碰兜底 | [VP-Nav (`arXiv:2112.02094`)](https://arxiv.org/abs/2112.02094) | 当视觉/激光报空但本体控制指令与里程计位移持续失配时，注入虚拟障碍墙 | 响应窗口收紧至 `0.30 s`（`MIN_EXPECTED_DISP_M=0.095 m`, `MAX_ACTUAL_DISP_M=0.025 m`），新增门框急转抑制（`cmd_spd < 0.85 * cmd_w`），保持紧凑 `±0.06 m` 原始墙块（膨胀后约 `0.68 m`）防止擦碰门框误封 `1.00 m` 窄门 | `src/kernels/nav/nav_rt/src/navd/scene.rs` |
+| 障碍率引导控制投影（v2） | [BR-MPPI (`arXiv:2506.07325`, 2025)](https://arxiv.org/abs/2506.07325) + [Exact-Safe MPPI (`arXiv:2610.07369`, 2026)](https://arxiv.org/abs/2610.07369) | 在采样前向推演内沿精确最小 SDF 梯度把撞墙速度投影至 CBF 合规半空间 $h(x_{t+1}) \ge (1-\alpha)h(x_t)$，并多障碍率并行采样由 softmax 自动择优 | 复用 `EsdfFlatPlane::twin_cylinder_and_grad_local` 零额外访存解析梯度；仅在平面非受阻窄廊（`!ref_blocked_ahead`）对 Stage-1 细噪声前 8 条 + Stage-2 一半样本执行纯平动投影（`cbf_rate ∈ {2.6, 4.2}`，目标壳 `0.065 m`），投影后仍强制过精确 3D 体素硬检；同步把 `append_cfree_ridge_seeds` 切至 `EsdfFlatPlane` / `FlatOccPlane` 消除约 1,300 次/tick 的 3D 三线性查询 | `src/kernels/nav/nav_local/src/esdf_3d.rs`, `src/kernels/nav/nav_ctrl/src/mppi_3d/{mod,seeds,rollout}.rs` |
+| 视觉-激光无深度玻璃校验（v2） | [GlassGuard (`arXiv:2610.02110`, 2026)](https://arxiv.org/abs/2610.02110) | 2D 玻璃掩码 + 激光立柱/门框 3D 锚点无深度建面 + 2D 射影 IoU 校验 + 穿透一致性 + 地面/轨迹冲突剪枝 | 绝不采信单目/RGB-D 玻璃内部深度；增加 `is_continuous_side_wall` 排除空走廊平行侧墙在灭点处被幻觉掩码误配对，要求 `behind_hits >= 2` 且锚点 `<= 4.60 m`、`z_span >= 0.18 m`，2 帧确认后并入非破坏式 3D overlay | `src/kernels/nav/nav_rt/src/glass_guard.rs`, `src/kernels/nav/nav_rt/src/navd/scene.rs` |
 
 ---
 
-## 2. 16 场景离线 A/B 实测对比
+## 2. 18 场景离线 A/B 实测对比
 
 复现命令（在仓库根目录执行）：
 
@@ -29,22 +31,18 @@
 cargo run --release -p lingtu_nav_rt --example local_avoidance_ab_bench
 ```
 
-| 场景 | 升级前（BEFORE） | 升级后（AFTER） | 关键变化 |
-| --- | --- | --- | --- |
-| `S1a tight_slalom`（0.70 m 极窄穿柱） | `reached=false`, `blocked=916`, `35.98 s` | **`reached=true`**, `blocked=0`, `17.80 s`, `min_clr=0.055 m`, `p99=620.3 us` | 彻底消除卡死，ESS-DIAL 提升净空 +53%（`0.036→0.055 m`） |
-| `S1b cluttered_slalom` | `reached=true`, `16.66 s`, `min_clr=0.065 m` | **`reached=true`**, `16.60 s`, `min_clr=0.077 m`, `rms_wz_rate=1.01` | 更稳更顺（角加加速度 `-6.5%`，净空 `+18%`） |
-| `S2a juking_pedestrians` | `reached=true`, `actor_col=0`, `near_miss=0` | `reached=true`, `actor_col=0`, `near_miss=0`, `cp_q_max=0.240 m` | 零碰撞 |
-| `S2b steady_pedestrians_ctrl` | `actor_col=0`, `near_miss=15`, `min_actor_clr=0.106 m` | `actor_col=0`, **`near_miss=0`**, **`min_actor_clr=0.233 m`** | 险情清零，最小行人净空翻倍 |
-| `S2c sudden_juke_cutin` | `actor_col=0`, `near_miss=72`, `min_actor_clr=0.002 m` | `actor_col=0`, **`near_miss=11`**, **`min_actor_clr=0.119 m`** | 险情降 85%，安全距离放大 59× |
-| `S3a..S3e` 盲角与开阔对照 | `collisions=0`, `S3c=8.58 s` | `collisions=0`, `S3c=8.58 s`, `S3c step_mean=139.4 us` | 开阔场景零退化，单步更轻（`167→139 us`） |
-| `S4a ar_glass_125cm_door`（零回波玻璃） | `reached=false`, `glass_contact=18.02 s` | **`reached=true`**, `glass_contact=4.08 s`, `22.48 s`, `blocked=0` | 不可达→可达；相比首版 VP-Nav 触墙再降 -43% |
-| `S4c ar_glass_100cm_door`（1.00 m 窄门） | `reached=false`, `glass_contact=18.02 s` | **`reached=true`**, `glass_contact=2.56 s`, `22.00 s` | 1.00 m 极限窄门成功脱困 |
-| `S4b open_glass_ctrl` | `reached=true`, `barriers=0`, `7.96 s` | `reached=true`, `barriers=0`, `7.96 s` | 零误报 |
-| `S5a optical_glass_wide_door` | `reached=true`, `spec_planes=0` | **`reached=true`**, `glass_contact=0.00 s`, `spec_planes=1`, `blocked=0` | 接触前锁定玻璃 |
-| `S5b optical_glass_room_wall`（4.4 m 会议室） | `glass_contact=3.12 s`, `blocked=4` | **`reached=true`**, **`glass_contact=0.00 s`**, `spec_planes=1`, `proprio=0` | 触墙时长 `3.12 s → 0.00 s` |
-| `S5c optical_false_pos_ctrl`（反光诱饵对照） | `reached=true`, `7.96 s` | `reached=true`, `spec_planes=0`, `7.96 s` | 光亮墙/反光牌/细柱零误报 |
+| 场景 | 升级前（BEFORE） | 升级后 v1（PR #88） | 升级后 v2（`feat/local-avoidance-v2`） | 关键变化 |
+| --- | --- | --- | --- | --- |
+| `S1a tight_slalom`（0.70 m 极窄穿柱） | `reached=false`, `blocked=916`, `35.98 s` | `reached=true`, `min_clr=0.055 m`, `p99=620.3 us` | **`reached=true`**, **`min_clr=0.060 m`**, `blocked=0`, `18.22 s` | 净空相对首版 C-Free（`0.036 m`）再提 **+67%** |
+| `S1b cluttered_slalom` | `min_clr=0.065 m`, `rms_wz_rate=1.08` | `min_clr=0.077 m`, `rms_wz_rate=1.01` | **`min_clr=0.084 m`**, `16.66 s`, `blocked=0` | 最小净空相对 BEFORE 提升 **+29%** |
+| `S2a / S2b / S2c` 动态行人 | `S2b near_miss=15`; `S2c near_miss=72, clr=0.002 m` | `S2b near_miss=0, clr=0.233 m`; `S2c near_miss=11, clr=0.119 m` | 保持全零碰撞与同等安全裕度 | 动态敏捷性零退化 |
+| `S3a..S3e` 盲角与开阔对照 | `collisions=0`, `S3c=8.58 s` | `collisions=0`, `S3c=8.58 s` | `collisions=0`, `S3c=8.58 s` | 零退化 |
+| `S4a / S4c` 零回波玻璃纯雷达兜底 | `reached=false`, `glass_contact=18.02 s` | `S4a=4.08 s`; `S4c=2.56 s` | `S4a=4.08 s`; `S4c=2.56 s`（`S4b=0` 误报） | 纯雷达极限安全兜底 |
+| `S5a / S5b / S5c` 镜面/透射玻璃 | `S5b glass_contact=3.12 s` | `S5a/S5b=0.00 s`, `S5b=14.96 s` | `S5a/S5b=0.00 s`, **`S5b=14.24 s`**, `S5c=0` 误报 | 零触墙且绕行提速 `0.72 s` |
+| `S6a ar_glass_100cm_glassguard`（零回波+1m门+视觉） | `reached=false`, `glass_contact=25.48 s` | —（纯雷达 `2.56 s / 22.00 s`） | **`reached=true`**, **`glass_contact=0.00 s`**, **`8.82 s`**, `blocked=0` | 攻克零回波玻璃信息下界：触墙清零、耗时 `-60%` |
+| `S6b open_hallucinated_mask_ctrl`（空走廊幻觉掩码） | `reached=true`, `8.20 s`, `gg_planes=0` | — | **`reached=true`**, **`8.20 s`**, **`gg_planes=0`**, `blocked=0` | 平行侧墙+穿透校验实现 100% 抗幻觉 |
 
-全量单元测试与 fuzz 回归：`lingtu_nav_ctrl` `113/113`、`lingtu_nav_rt` `76/76`（1 ignored bench）、`nav_invariants_fuzz` `11/11`。
+全量单元测试与 fuzz 回归：`lingtu_nav_local` `71/71`、`lingtu_nav_ctrl` `114/114`、`lingtu_nav_rt` `77/77`（1 ignored bench）、`nav_invariants_fuzz` `11/11`（总计 `273/273` 零警告通过）。
 
 ---
 
@@ -53,6 +51,8 @@ cargo run --release -p lingtu_nav_rt --example local_avoidance_ab_bench
 1. **4 节点三次样条噪声库替代 `AR(1)`**：过度平滑了 `t = 0..3` 的起始转向激励，导致 `S2c sudden_juke_cutin` 由 `actor_col=0` 退化为 `61` 次碰撞，且 `S1a` 最小净空由 `0.036 m` 跌至 `0.004 m`。**决策：回退，保留 `AR(1)`（`ALPHA=0.78`）。**
 2. **加宽触碰虚拟墙块（`±0.16 m`）+ 共线桥接**：在 `S4c`（1.00 m 窄门）擦碰门框边缘时，膨胀叠加将门洞净宽压到 `< 0.56 m`，直接封死可行门洞（`reached=false`）。**决策：回退，保留紧凑 `±0.06 m` 块 + `0.30 s` 窗口 + 门框转向抑制。**
 3. **无条件 ESS 减半 Stage-2**：在 `ref_blocked_ahead == true` 时也减半 Stage-2 并收紧方差，导致 `S5a` 出现 `blocked=70`。**决策：增加 `!ref_blocked_ahead` 守卫后全绿。**
+4. **全量 BR-MPPI 投影 + 切向角速度踢脚（v2 消融）**：若在 `ref_blocked_ahead == true` 时对全部 44 条噪声做 CBF 投影并叠加强制切向 `wz` 转向，会将面对整面玻璃墙的样本“修成”贴墙滑向死角的可行轨迹，阻碍 A* 重规划（`S5a blocked=88`）且推高耗时至 `818 us`。**决策：仅在 `!ref_blocked_ahead` 时对 8 条细噪声 + Stage-2 一半样本做纯平动 CBF 投影，消除角抖动、恢复 `S5a=0` 卡顿并把 `clutter` 压低至 `~386 us`。**
+5. **GlassGuard 无结构门框判别（v2 消融）**：若仅按 2D 掩码左右像素列抓最近激光点，空走廊的平行侧墙在透视灭点处会落入幻觉掩码边缘并被误配对成玻璃墙（`S6b blocked=946`）。**决策：加入 `is_continuous_side_wall` 结构门框连续性判别 + `behind_hits >= 2` + 锚点距离上限 `4.60 m`，实现 `S6b` 零误报。**
 
 ---
 
@@ -60,7 +60,6 @@ cargo run --release -p lingtu_nav_rt --example local_avoidance_ab_bench
 
 | 优先级 | 方向与参考论文 | 必须把握的核心要素 | 拟定落点 |
 | --- | --- | --- | --- |
-| P1 | **障碍率引导采样投影**：[BR-MPPI (`arXiv:2506.07325`, 2025)](https://arxiv.org/abs/2506.07325) | 在 rollout 前向步进内沿 ESDF 梯度把撞墙速度投影回 CBF 合规半空间 $h(x_{t+1}) \ge (1-\alpha)h(x_t)$，把窄缝中 60% 被淘汰的噪声轨迹转化为合法贴墙滑行轨迹；投影后仍强制过精确 3D 体素硬检，且只作用于部分候选保留动态急避能力 | `mppi_3d/rollout.rs`, `mppi_3d/seeds.rs` |
-| P1 | **纯 Rust 热点加速（ESDF 证书剪枝 + SoA/SIMD 批量 rollout）** | 利用 3D ESDF 的三角不等式下界跳过远离障碍物处的冗余精确位图查询，并对 `eval_range` 消除每步重复三角函数与冷字段随机访问，不改变任何碰撞判定数学定义 | `mppi_3d/rollout.rs`, `esdf_3d.rs` |
-| P2 | **盲角遮挡速度约束**（Visibility-Aware / Shadow-Edge Braking） | 仅针对前方参考路径贴近未知体素/强遮挡折角时施加物理制动距离上限速度，开阔走廊零降速（`S3c` 保持 `8.58 s`） | `mppi_3d/mod.rs` |
-| P2 | **零回波玻璃视觉-激光融合**：[GlassGuard (`arXiv:2610.02110`, 2026)](https://arxiv.org/abs/2610.02110) / [Depth Prior (`arXiv:2604.18336`, 2026)](https://arxiv.org/abs/2604.18336) | 绝不直接信单目/RGB-D 深度填洞（会污染空走廊自由空间），而是用 2D 玻璃掩码 + 激光门框立柱 3D 锚点做无深度射影校验 + 多视角地面冲突剪枝，把 `S4a/S4c` 零回波玻璃也压到 `0.00 s` 触墙 | `nav_rt` 几何校验模块 + `camera`/`semantic` Profile |
+| P1 | **遮挡感知与盲角主视点**：[OA-MPPI (`arXiv:2609.28709`, 2026)](https://arxiv.org/abs/2609.28709) / [PA-MPPI (`arXiv:2509.14978`, RA-L 2026)](https://arxiv.org/abs/2509.14978) | 在占据图上在线提取 3D 遮挡阴影边界，估算盲角后方隐藏行人可达包络并限制入弯速度；开阔直道零降速（`S3c=8.58 s`） | `mppi_3d/mod.rs`, `local_map` |
+| P1 | **纯 Rust 4-wide/8-wide SoA SIMD 批量 rollout** | 将 18 步内层循环改为 4 候选并行 SIMD 打包推进，不改变碰撞数学语义，单核 `eval_range` 吞吐再提 2–3× | `mppi_3d/rollout.rs` |
+| P2 | **相机/语义 Profile 接入 GlassGuard + 深度先验**：[GlassGuard (`arXiv:2610.02110`)](https://arxiv.org/abs/2610.02110) / [Depth Prior (`arXiv:2604.18336`, 2026)](https://arxiv.org/abs/2604.18336) | 在 `camera` / `semantic` Profile 中把轻量 2D 玻璃分割输出（Slim SAM3 / SegFormer ONNX）通过 Zenoh 送入已就绪的 `ObstacleScene3D::ingest_glass_masks`，并在 ARM64 实机做无运动/监督运动闭环验收 | `perception` + `navd` Zenoh 订阅 |

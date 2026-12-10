@@ -3467,6 +3467,7 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         goal_yaw_sc: None,
         align_terminal_yaw: false,
         v_max: 0.8,
+        vy_max: 0.28,
         acc_rad: 0.25,
         cyl_rad: 0.31,
         cyl_off: 0.17,
@@ -3501,8 +3502,10 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
 
     // CW rotation while creeping forward swings front cylinder into no-go box while still in margin -> FLAT_FAST must reject.
     let seq_cw = [[0.08, 0.0, -0.45]; HORIZON_STEPS];
-    let eval_cw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+    let eval_cw = ctrl.evaluate_rollout_impl::<true, false, false, false, false>(
         &seq_cw,
+        None,
+        0.0,
         &ctx,
         INFEASIBLE_COST,
     );
@@ -3513,8 +3516,10 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
 
     // Symmetric CCW arc keeps both cylinders clear of no-go box and escapes the rear wall margin.
     let seq_ccw = [[0.08, 0.0, 0.45]; HORIZON_STEPS];
-    let eval_ccw = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+    let eval_ccw = ctrl.evaluate_rollout_impl::<true, false, false, false, false>(
         &seq_ccw,
+        None,
+        0.0,
         &ctx,
         INFEASIBLE_COST,
     );
@@ -4193,6 +4198,7 @@ fn margin_escape_blocks_ratchet() {
         goal_yaw_sc: None,
         align_terminal_yaw: false,
         v_max: 0.8,
+        vy_max: 0.28,
         acc_rad: 0.25,
         cyl_rad: 0.31,
         cyl_off: 0.17,
@@ -4227,8 +4233,10 @@ fn margin_escape_blocks_ratchet() {
     // Creep forward at 0.12 m/s toward the wall: t=0 moves within 4 cm slack,
     // t=1 moves deeper below start_esdf while still occ != 0 -> must be rejected.
     let creep_into_wall = [[0.12, 0.0, 0.0]; HORIZON_STEPS];
-    let eval = ctrl.evaluate_rollout_impl::<false, false, false, true>(
+    let eval = ctrl.evaluate_rollout_impl::<false, false, false, true, false>(
         &creep_into_wall,
+        None,
+        0.0,
         &ctx,
         INFEASIBLE_COST,
     );
@@ -4458,4 +4466,102 @@ fn cfree_ridge_threads_tight_chicane() {
         }
     }
     assert!(reached, "C-Free MPPI must thread 0.70 m chicane gap");
+}
+
+// Analytical EsdfFlatPlane gradient matches finite differences and BR-MPPI barrier projection
+// deflects a wall-approaching trajectory tangentially into a feasible rollout.
+#[test]
+fn brmppi_flat_grad_and_projection() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.0, 0.44, 4.0, 0.44);
+    push_wall(&mut pts, -1.0, -1.20, 4.0, -1.20);
+    let pos = [0.2, 0.0, 0.45];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let fp = esdf.flat_plane(pos).expect("flat ESDF plane available");
+    let focc = view.flat_occ_plane(pos).expect("flat occ plane available");
+
+    // 1) Analytical bilinear gradient must point away from the y=+0.44 wall (-Y direction).
+    let (d0, gx, gy) = fp.distance_and_grad_local(0.15, 0.0);
+    let eps = 0.01_f32;
+    let fd_y = (fp.distance_local(0.15, eps) - fp.distance_local(0.15, -eps)) / (2.0 * eps);
+    assert!(d0 > 0.20 && d0 < 0.55, "unexpected wall distance {d0}");
+    assert!(gy < -0.5, "gradient must point away from +Y wall, got ({gx}, {gy})");
+    assert!((gy - fd_y).abs() < 0.25, "analytical gy={gy} vs fd_y={fd_y}");
+
+    // 2) Candidate angling into the +Y wall collides raw, but BR-MPPI projection repairs it.
+    let ref_path = [[0.0, 0.0, 0.45], [3.5, 0.0, 0.45]];
+    let mut ctrl = Mppi3dController::new();
+    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, [3.5, 0.0, 0.45]);
+    let start_esdf = fp.twin_cylinder_local(0.0, 0.0, 0.17, 0.0) as f64;
+    let ctx = RolloutCtx {
+        start_pos: pos,
+        start_yaw: 0.0,
+        start_cy: 1.0,
+        start_sy: 0.0,
+        init_exec_u: [0.4, 0.0, 0.0],
+        inflight_u: [0.4, 0.0, 0.0],
+        delay_frac: 0.0,
+        start_s,
+        z_ref_offset: 0.0,
+        target_s: (start_s + 1.4).min(ctrl.ref_total_s),
+        target_pt: [1.6, 0.0, 0.45],
+        goal_xyz: [3.5, 0.0, 0.45],
+        goal_yaw_sc: None,
+        align_terminal_yaw: false,
+        v_max: 0.8,
+        vy_max: 0.28,
+        acc_rad: 0.25,
+        cyl_rad: 0.31,
+        cyl_off: 0.17,
+        in_start_margin: false,
+        on_stair_now: false,
+        in_stair_regime: false,
+        ref_blocked_ahead: false,
+        bypass_lat: 0.0,
+        reverse_yield: false,
+        start_esdf,
+        departure_floor: (start_esdf - 0.04).max(0.15),
+        esdf_valid: true,
+        esdf_safe_shell: 0.31 + 0.75 * 0.10 + 0.05 + 0.02,
+        esdf_hard_reject: (0.31_f64 - 0.10 - 0.02).max(0.05),
+        eff_esdf_margin: 0.36,
+        inv_margin: 1.0 / 0.36,
+        crit_margin: 0.10,
+        inv_crit: 10.0,
+        esdf_soft_scale: 1.0,
+        cross_w: 4.2,
+        inv_two_acc: 1.0 / 2.4,
+        end_goal_s_thr: ctrl.ref_total_s - 0.35,
+        v_bound_dt: 0.11,
+        flat_plane: Some(fp),
+        flat_z_slice: None,
+        flat_occ_plane: Some(focc),
+        flat_occ_z: None,
+        actuator: ActuatorModel::quadruped_default(),
+        grid: &view,
+        esdf: &esdf,
+    };
+    let raw_wall_crab = [[0.55, 0.24, 0.0]; HORIZON_STEPS];
+    let ev_raw = ctrl.evaluate_rollout_impl::<true, false, false, false, false>(
+        &raw_wall_crab,
+        None,
+        0.0,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    let mut proj = raw_wall_crab;
+    let ev_proj = ctrl.evaluate_rollout_impl::<true, false, false, false, true>(
+        &raw_wall_crab,
+        Some(&mut proj),
+        2.6,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    assert!(!ev_raw.feasible, "raw wall-crabbing rollout must collide");
+    assert!(ev_proj.feasible, "BR-MPPI projection must repair wall-crab into feasible path");
+    assert!(proj[0][1] < raw_wall_crab[0][1], "projected vy must deflect away from +Y wall");
 }

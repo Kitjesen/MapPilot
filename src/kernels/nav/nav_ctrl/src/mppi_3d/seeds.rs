@@ -386,9 +386,12 @@ impl Mppi3dController {
         start_s: f64,
         z_ref_offset: f64,
         cyl_rad: f64,
+        cyl_off: f64,
         v_max: f64,
         vy_max: f64,
         w_max: f64,
+        flat_plane: Option<EsdfFlatPlane<'_>>,
+        flat_occ_plane: Option<FlatOccPlane<'_>>,
         grid: &ScanGridView<'_>,
         esdf: &LocalEsdf3d,
     ) -> (usize, Option<f64>) {
@@ -417,6 +420,22 @@ impl Mppi3dController {
         let probe_z = pos[2];
         let esdf_min = (cyl_rad - 0.045).max(0.10);
         let robot_lat = -(pos[0] - base_a[0]) * ax_s + (pos[1] - base_a[1]) * ax_c;
+        let ox_f = (cyl_off * ax_c) as f32;
+        let oy_f = (cyl_off * ax_s) as f32;
+        let query_esdf = |px: f64, py: f64| -> f64 {
+            if let Some(fp) = flat_plane {
+                fp.distance_local((px - pos[0]) as f32, (py - pos[1]) as f32) as f64
+            } else {
+                esdf.distance_m([px, py, probe_z]) as f64
+            }
+        };
+        let query_occ = |px: f64, py: f64| -> i32 {
+            if let Some(focc) = flat_occ_plane {
+                focc.twin_cylinder_local((px - pos[0]) as f32, (py - pos[1]) as f32, ox_f, oy_f)
+            } else {
+                grid.cylinder_occupancy([px, py, probe_z], chan_yaw)
+            }
+        };
 
         // Scan C-free openings across lookahead depths (closest gap first if needed).
         let mut best_pos: Option<(f64, f64)> = None; // (lat_off_from_base_a, esdf_dist)
@@ -435,16 +454,14 @@ impl Mppi3dController {
                     if d > 0.06 {
                         let wx0 = pos[0] - (side * d) * ax_s;
                         let wy0 = pos[1] + (side * d) * ax_c;
-                        if (esdf.distance_m([wx0, wy0, probe_z]) as f64) < cyl_rad - 0.06 {
+                        if query_esdf(wx0, wy0) < cyl_rad - 0.06 {
                             break;
                         }
                     }
                     let px = bx - lat * ax_s;
                     let py = by + lat * ax_c;
-                    let clr = esdf.distance_m([px, py, probe_z]) as f64;
-                    if clr >= esdf_min
-                        && grid.cylinder_occupancy([px, py, probe_z], chan_yaw) == 0
-                    {
+                    let clr = query_esdf(px, py);
+                    if clr >= esdf_min && query_occ(px, py) == 0 {
                         let slot = if side > 0.0 { &mut best_pos } else { &mut best_neg };
                         let score = clr - 0.07 * (lat - robot_lat).abs();
                         let better = match *slot {
@@ -522,6 +539,7 @@ impl Mppi3dController {
                 vy_max,
                 w_max,
                 align_thread,
+                flat_plane,
                 esdf,
             );
             idx += 1;
@@ -545,6 +563,7 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
         align_thread: bool,
+        flat_plane: Option<EsdfFlatPlane<'_>>,
         esdf: &LocalEsdf3d,
     ) -> [[f64; 3]; HORIZON_STEPS] {
         let mut seq = [[0.0; 3]; HORIZON_STEPS];
@@ -562,9 +581,20 @@ impl Mppi3dController {
         };
 
         for step_u in &mut seq {
-            let (_, _, _, _, _, z_cur, _, next_hint) = self.project_local(sx, sy, hint);
-            hint = next_hint;
-            let qz = (z_cur + z_ref_offset).clamp(pos[2] - 0.35, pos[2] + 0.35);
+            let qz = if flat_plane.is_some() {
+                pos[2]
+            } else {
+                let (_, _, _, _, _, z_cur, _, next_hint) = self.project_local(sx, sy, hint);
+                hint = next_hint;
+                (z_cur + z_ref_offset).clamp(pos[2] - 0.35, pos[2] + 0.35)
+            };
+            let probe_esdf = |px: f64, py: f64| -> f64 {
+                if let Some(fp) = flat_plane {
+                    fp.distance_local((px - pos[0]) as f32, (py - pos[1]) as f32) as f64
+                } else {
+                    esdf.distance_m([px, py, qz]) as f64
+                }
+            };
 
             // Project current state onto the smooth passage axis `(ax_c, ax_s)` and track the
             // continuous local 3D ESDF medial-axis ridge ahead without jumping across walls.
@@ -579,34 +609,18 @@ impl Mppi3dController {
             // ahead so open vestibule space in front of a pillar never pulls `ridge_lat` off
             // the committed narrow doorway centerline back into the pillar face.
             let mut best_lat = ridge_lat;
-            let c_near = esdf.distance_m([
-                base_x - ridge_lat * ax_s,
-                base_y + ridge_lat * ax_c,
-                qz,
-            ]) as f64;
-            let c_far = esdf.distance_m([
-                far_x - ridge_lat * ax_s,
-                far_y + ridge_lat * ax_c,
-                qz,
-            ]) as f64;
+            let c_near = probe_esdf(base_x - ridge_lat * ax_s, base_y + ridge_lat * ax_c);
+            let c_far = probe_esdf(far_x - ridge_lat * ax_s, far_y + ridge_lat * ax_c);
             let mut best_score = c_near.min(c_far) - 0.04 * (ridge_lat - init_lat).abs();
             for &side in &[1.0_f64, -1.0] {
                 for step_i in 1..=4 {
                     let dlat = side * (step_i as f64) * 0.06;
                     let cand = (ridge_lat + dlat).clamp(-1.40, 1.40);
-                    let cn = esdf.distance_m([
-                        base_x - cand * ax_s,
-                        base_y + cand * ax_c,
-                        qz,
-                    ]) as f64;
+                    let cn = probe_esdf(base_x - cand * ax_s, base_y + cand * ax_c);
                     if cn < cyl_rad - 0.06 {
                         break;
                     }
-                    let cf = esdf.distance_m([
-                        far_x - cand * ax_s,
-                        far_y + cand * ax_c,
-                        qz,
-                    ]) as f64;
+                    let cf = probe_esdf(far_x - cand * ax_s, far_y + cand * ax_c);
                     let clr = cn.min(cf);
                     let score = clr - 0.04 * (cand - init_lat).abs() - 0.04 * dlat.abs();
                     if clr >= esdf_min && score > best_score {

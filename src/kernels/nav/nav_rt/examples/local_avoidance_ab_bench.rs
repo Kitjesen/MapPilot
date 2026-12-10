@@ -24,6 +24,7 @@ use lingtu_nav_core::mppi_3d::{Mppi3dConfig, Mppi3dController, Mppi3dStepOutcome
 use lingtu_nav_core::nav_gates::ActuatorModel;
 use lingtu_nav_core::scan_grid::{LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid};
 use lingtu_nav_rt::geofence::GeofenceStore;
+use lingtu_nav_rt::glass_guard::{CameraModel2d, GlassMask2d};
 use lingtu_nav_rt::navd::{NavdConfig, ObstacleScene3D};
 use lingtu_zenoh_bus::generated::messages as msg;
 
@@ -2111,6 +2112,183 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
     );
 }
 
+/// S6: GlassGuard (arXiv:2610.02110) depth-free 2D-mask + LiDAR jamb 3D glass verification
+/// on 100% zero-return AR glass + 1.00 m narrow door (`with_glass=true`) and an open corridor
+/// with a hallucinated 2D glass mask false positive (`with_glass=false`).
+fn run_s6_glass_guard(with_glass: bool, guard_enabled: bool, label: &str) {
+    let wall_half_y = 1.35; // 1.00 m doorway above y = 0.35
+    let mut visible_boxes = vec![
+        Box2d { x0: -0.5, y0: wall_half_y, x1: 9.0, y1: wall_half_y + 0.2 },
+        Box2d { x0: -0.5, y0: -(wall_half_y + 0.2), x1: 9.0, y1: -wall_half_y },
+        Box2d { x0: 8.8, y0: -(wall_half_y + 0.2), x1: 9.0, y1: wall_half_y + 0.2 },
+    ];
+    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.35 };
+    if with_glass {
+        // Architectural 6 cm aluminum door jamb at the open doorway edge (`y = 0.35`)
+        // plus wall-join jamb at `y = -1.35` — zero interior LiDAR returns on the AR glass!
+        visible_boxes.push(Box2d { x0: 3.20, y0: 0.29, x1: 3.30, y1: 0.35 });
+        visible_boxes.push(Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: -wall_half_y + 0.08 });
+    }
+
+    let mut ncfg = NavdConfig::default();
+    ncfg.obstacle_voxel_size_m = 0.05;
+    ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_offset_m = CYL_OFF;
+    let mut scene = ObstacleScene3D::new(&ncfg);
+    scene.set_proprioceptive_barrier_enabled(guard_enabled);
+    scene.set_specular_glass_enabled(false); // 100% zero-return AR glass
+    scene.set_glass_guard_enabled(guard_enabled);
+
+    let geofence = GeofenceStore::new(None);
+    let cam = CameraModel2d::default();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: guard_enabled,
+        cfree_sampling_enabled: guard_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [6.5, 0.0, 0.45];
+    let mut ref_path = vec![[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65, 0.85];
+    let mut last_replan_s = -10.0_f64;
+    let mut glass_contact_ticks = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+
+    for tick in 0..1500 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &visible_boxes, &[], 300, 6.0, &z_layers);
+            let cloud = make_cloud_from_xyzh(&pts, now_s + 1.0);
+            scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
+
+            // Simulate upstream 2D glass mask (real glass pane when `with_glass=true`,
+            // or a persistent hallucinated 2D mask floating across an empty corridor).
+            let mut masks = Vec::new();
+            if with_glass {
+                if let (Some((u1, v1, _)), Some((u2, v2, _))) = (
+                    cam.project_world([3.25, 0.35, 1.05], pos, yaw),
+                    cam.project_world([3.25, -wall_half_y, 0.15], pos, yaw),
+                ) {
+                    masks.push(GlassMask2d {
+                        u_min: u1.min(u2),
+                        u_max: u1.max(u2),
+                        v_min: v1.min(v2),
+                        v_max: v1.max(v2),
+                        confidence: 0.88,
+                    });
+                }
+            } else {
+                masks.push(GlassMask2d {
+                    u_min: 210.0,
+                    u_max: 430.0,
+                    v_min: 130.0,
+                    v_max: 350.0,
+                    confidence: 0.90,
+                });
+            }
+            let newly_confirmed =
+                scene.ingest_glass_masks(pos, yaw, &cam, &masks, &pts, 4, now_s + 1.0);
+            if newly_confirmed && now_s - last_replan_s >= 0.45 {
+                last_replan_s = now_s;
+                if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                    if detour.len() >= 2 {
+                        ref_path = detour;
+                        mppi.reset();
+                    }
+                }
+            }
+        }
+
+        let gen = scene.generation();
+        let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
+            let view = view_opt.expect("grid view available");
+            esdf.rebuild(&view, pos, gen, 0);
+            mppi.step(
+                pos,
+                yaw,
+                LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+                &ref_path,
+                goal,
+                None,
+                false,
+                now_s,
+                &cfg,
+                &view,
+                &esdf,
+            )
+        });
+        let (cmd, safety_stopped, need_replan) = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                (LtNavTwist::default(), true, true)
+            }
+        };
+        if need_replan && now_s - last_replan_s >= 0.45 {
+            last_replan_s = now_s;
+            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                if detour.len() >= 2 {
+                    ref_path = detour;
+                    mppi.reset();
+                }
+            }
+        }
+
+        let mut next_pos = pos;
+        let mut next_yaw = yaw;
+        let mut next_exec = exec;
+        step_quadruped(&mut next_pos, &mut next_yaw, &mut next_exec, cmd, &cfg.actuator, DT);
+        if with_glass {
+            let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
+            if nxt_clr < 0.0 {
+                glass_contact_ticks += 1;
+                let push_dir = if pos[0] <= 0.5 * (glass.x0 + glass.x1) { -1.0 } else { 1.0 };
+                let resolved = [next_pos[0] + push_dir * (-nxt_clr + 1e-4), next_pos[1], next_pos[2]];
+                if twin_cyl_clearance(resolved, next_yaw, &[glass]) >= -1e-6 {
+                    pos = resolved;
+                    yaw = next_yaw;
+                    exec = [0.0, next_exec[1], next_exec[2]];
+                } else {
+                    exec = [0.0, 0.0, 0.0];
+                }
+            } else {
+                pos = next_pos;
+                yaw = next_yaw;
+                exec = next_exec;
+            }
+        } else {
+            pos = next_pos;
+            yaw = next_yaw;
+            exec = next_exec;
+        }
+        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s glass_contact={:.2}s gg_planes={} proprio_barriers={} blocked={blocked_ticks}",
+        pos[0],
+        pos[1],
+        glass_contact_ticks as f64 * DT,
+        scene.glass_guard_plane_count(),
+        scene.virtual_barrier_inject_count()
+    );
+}
+
 fn main() {
     for &(upgraded, label) in &[(false, "BEFORE"), (true, "AFTER ")] {
         println!("\n=== LingTu Local Avoidance A/B Stress Benchmark ({label}) ===");
@@ -2130,5 +2308,7 @@ fn main() {
         run_s5_optical_glass(true, false, 1.60, upgraded, upgraded, &format!("{label} S5a optical_glass_wide_door"));
         run_s5b_glass_corridor_turn(upgraded, upgraded, &format!("{label} S5b optical_glass_room_wall"));
         run_s5_optical_glass(false, true, 1.45, upgraded, upgraded, &format!("{label} S5c optical_false_pos_ctrl"));
+        run_s6_glass_guard(true, upgraded, &format!("{label} S6a ar_glass_100cm_glassguard"));
+        run_s6_glass_guard(false, upgraded, &format!("{label} S6b open_hallucinated_mask_ctrl"));
     }
 }

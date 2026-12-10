@@ -144,6 +144,70 @@ impl Mppi3dController {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_range_cbf(
+        &mut self,
+        range: std::ops::Range<usize>,
+        max_projected: usize,
+        ctx: &RolloutCtx<'_>,
+        prune_margin: f64,
+        min_cost: &mut f64,
+        best_k: &mut Option<usize>,
+        feasible_count: &mut usize,
+        best_eval: &mut RolloutEval,
+    ) {
+        let base_k = range.start;
+        for k in range {
+            let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
+                *min_cost + prune_margin
+            } else {
+                INFEASIBLE_COST
+            };
+            // BR-MPPI (arXiv:2506.07325) multi-rate barrier schedule on a bounded fine subset:
+            // alternate conservative (3.2) and assertive tight-gap (5.8) barrier rates while
+            // keeping remaining rollouts unprojected for fast branch-and-bound pruning.
+            let off = k - base_k;
+            let cbf_rate = if off < max_projected {
+                if (off & 1) == 0 { 2.6 } else { 4.2 }
+            } else {
+                0.0
+            };
+            let eval = if cbf_rate > 0.0 {
+                let mut proj_seq = self.candidates[k];
+                let ev = self.evaluate_rollout_impl::<true, false, false, false, true>(
+                    &self.candidates[k],
+                    Some(&mut proj_seq),
+                    cbf_rate,
+                    ctx,
+                    cost_cutoff,
+                );
+                if ev.feasible {
+                    self.candidates[k] = proj_seq;
+                }
+                ev
+            } else {
+                self.evaluate_rollout_impl::<true, false, false, false, false>(
+                    &self.candidates[k],
+                    None,
+                    0.0,
+                    ctx,
+                    cost_cutoff,
+                )
+            };
+            self.feasible[k] = eval.feasible;
+            self.costs[k] = eval.cost;
+            self.lateral_bias[k] = eval.lateral_bias;
+            if eval.feasible {
+                *feasible_count += 1;
+                if eval.cost < *min_cost {
+                    *min_cost = eval.cost;
+                    *best_k = Some(k);
+                    *best_eval = eval;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn eval_range_spec<const FLAT_FAST: bool, const HAS_PREDS: bool, const RELAXED_DYN: bool>(
         &mut self,
         range: std::ops::Range<usize>,
@@ -160,8 +224,10 @@ impl Mppi3dController {
             } else {
                 INFEASIBLE_COST
             };
-            let eval = self.evaluate_rollout_impl::<FLAT_FAST, HAS_PREDS, false, RELAXED_DYN>(
+            let eval = self.evaluate_rollout_impl::<FLAT_FAST, HAS_PREDS, false, RELAXED_DYN, false>(
                 &self.candidates[k],
+                None,
+                0.0,
                 ctx,
                 cost_cutoff,
             );
@@ -188,15 +254,27 @@ impl Mppi3dController {
         relaxed_dyn: bool,
     ) -> RolloutEval {
         match (has_preds, relaxed_dyn) {
-            (false, _) => {
-                self.evaluate_rollout_impl::<false, false, true, false>(seq, ctx, INFEASIBLE_COST)
-            }
-            (true, false) => {
-                self.evaluate_rollout_impl::<false, true, true, false>(seq, ctx, INFEASIBLE_COST)
-            }
-            (true, true) => {
-                self.evaluate_rollout_impl::<false, true, true, true>(seq, ctx, INFEASIBLE_COST)
-            }
+            (false, _) => self.evaluate_rollout_impl::<false, false, true, false, false>(
+                seq,
+                None,
+                0.0,
+                ctx,
+                INFEASIBLE_COST,
+            ),
+            (true, false) => self.evaluate_rollout_impl::<false, true, true, false, false>(
+                seq,
+                None,
+                0.0,
+                ctx,
+                INFEASIBLE_COST,
+            ),
+            (true, true) => self.evaluate_rollout_impl::<false, true, true, true, false>(
+                seq,
+                None,
+                0.0,
+                ctx,
+                INFEASIBLE_COST,
+            ),
         }
     }
 
@@ -207,9 +285,12 @@ impl Mppi3dController {
         const HAS_PREDS: bool,
         const EXACT_OCC: bool,
         const RELAXED_DYN: bool,
+        const CBF_PROJECT: bool,
     >(
         &self,
         seq: &[[f64; 3]; HORIZON_STEPS],
+        mut seq_out: Option<&mut [[f64; 3]; HORIZON_STEPS]>,
+        cbf_rate: f64,
         ctx: &RolloutCtx<'_>,
         cost_cutoff: f64,
     ) -> RolloutEval {
@@ -292,10 +373,51 @@ impl Mppi3dController {
             escaped_margin: false,
         };
 
-        for (t, &u) in seq.iter().enumerate() {
-            let vx = u[0];
-            let vy = u[1];
-            let wz = u[2];
+        let mut cur_esdf_grad = if CBF_PROJECT {
+            fp_fast.unwrap().twin_cylinder_and_grad_local(
+                0.0,
+                0.0,
+                (cyl_off * cy) as f32,
+                (cyl_off * sy) as f32,
+            )
+        } else {
+            (0.0_f32, 0.0_f32, 0.0_f32)
+        };
+        let cbf_shell_f32 = (cyl_rad + 0.22) as f32;
+
+        for (t, &u_raw) in seq.iter().enumerate() {
+            let mut vx = u_raw[0];
+            let mut vy = u_raw[1];
+            let wz = u_raw[2];
+            // BR-MPPI (arXiv:2506.07325) closed-form barrier-rate translational projection:
+            // enforce `g^T v >= -cbf_rate * h(x)` along the exact 2D ESDF outward gradient
+            // without injecting extra yaw-rate jitter, keeping 3D voxel occupancy strictly hard.
+            if CBF_PROJECT && cur_esdf_grad.0 < cbf_shell_f32 {
+                let gn2 = cur_esdf_grad.1 * cur_esdf_grad.1 + cur_esdf_grad.2 * cur_esdf_grad.2;
+                if gn2 > 1e-4 {
+                    let inv_gn = 1.0 / (gn2 as f64).sqrt();
+                    let nx = (cur_esdf_grad.1 as f64) * inv_gn;
+                    let ny = (cur_esdf_grad.2 as f64) * inv_gn;
+                    let h = ((cur_esdf_grad.0 as f64) - cyl_rad - 0.065).max(0.0);
+                    let wx = vx * cy - vy * sy;
+                    let wy = vx * sy + vy * cy;
+                    let v_n = wx * nx + wy * ny;
+                    let v_n_min = -cbf_rate * h;
+                    if v_n < v_n_min {
+                        let dv = (v_n_min - v_n).min(0.55);
+                        let wx_p = wx + dv * nx;
+                        let wy_p = wy + dv * ny;
+                        vx = (wx_p * cy + wy_p * sy).clamp(0.0, v_max);
+                        vy = (-wx_p * sy + wy_p * cy).clamp(-ctx.vy_max, ctx.vy_max);
+                    }
+                }
+            }
+            let u = [vx, vy, wz];
+            if CBF_PROJECT {
+                if let Some(out) = seq_out.as_deref_mut() {
+                    out[t] = u;
+                }
+            }
             // Conservative command-pipeline dead-time at t=0: accounts for in-flight forward
             // coasting before a braking command reaches the motors, without falsely crippling
             // yaw agility or granting optimistic early-release credit on turns.
@@ -391,7 +513,16 @@ impl Mppi3dController {
             let ry_loc = (y - ctx.start_pos[1]) as f32;
 
             // 1. Fast ESDF-first 3D twin-cylinder screening; chosen sequence always checks exact voxels.
-            let step_esdf = if FLAT_FAST {
+            let step_esdf = if CBF_PROJECT {
+                let fp = fp_fast.unwrap();
+                let d_fast = fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32);
+                cur_esdf_grad = if d_fast < cbf_shell_f32 {
+                    fp.twin_cylinder_and_grad_local(rx_loc, ry_loc, ox as f32, oy as f32)
+                } else {
+                    (d_fast, 0.0, 0.0)
+                };
+                d_fast as f64
+            } else if FLAT_FAST {
                 fp_fast
                     .unwrap()
                     .twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64

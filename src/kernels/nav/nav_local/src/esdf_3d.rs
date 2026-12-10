@@ -71,6 +71,50 @@ impl<'a> EsdfFlatPlane<'a> {
         self.distance_local(rx + ox, ry + oy)
             .min(self.distance_local(rx - ox, ry - oy))
     }
+
+    /// Single-load bilinear distance and analytical 2D outward gradient `(d, gx, gy)`.
+    /// Reuses the exact 4 grid corners already fetched for interpolation (zero extra loads).
+    #[inline(always)]
+    pub fn distance_and_grad_local(&self, rx: f32, ry: f32) -> (f32, f32, f32) {
+        let fx = self.orig_x + rx * self.inv_res;
+        let fy = self.orig_y + ry * self.inv_res;
+        if fx < -1.0 || fy < -1.0 || fx > self.max_x_f32 + 1.0 || fy > self.max_y_f32 + 1.0 {
+            return (self.max_dist_m, 0.0, 0.0);
+        }
+        let cx = fx.clamp(0.0, self.max_x_f32);
+        let cy = fy.clamp(0.0, self.max_y_f32);
+        let x0 = (cx as usize).min(self.max_x_idx);
+        let y0 = (cy as usize).min(self.max_y_idx);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let nx = self.nx;
+        let r00 = y0 * nx + x0;
+        let s = &self.plane[r00..r00 + nx + 2];
+        let s00 = s[0];
+        let s10 = s[1];
+        let s01 = s[nx];
+        let s11 = s[nx + 1];
+        let a0 = s00 + tx * (s10 - s00);
+        let a1 = s01 + tx * (s11 - s01);
+        let d = a0 + ty * (a1 - a0);
+        let gx = ((s10 - s00) + ty * ((s11 - s01) - (s10 - s00))) * self.inv_res;
+        let gy = (a1 - a0) * self.inv_res;
+        (d, gx, gy)
+    }
+
+    /// Twin-cylinder minimum distance together with the closer cylinder's outward gradient.
+    #[inline(always)]
+    pub fn twin_cylinder_and_grad_local(
+        &self,
+        rx: f32,
+        ry: f32,
+        ox: f32,
+        oy: f32,
+    ) -> (f32, f32, f32) {
+        let f = self.distance_and_grad_local(rx + ox, ry + oy);
+        let r = self.distance_and_grad_local(rx - ox, ry - oy);
+        if f.0 <= r.0 { f } else { r }
+    }
 }
 
 #[inline(always)]

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::depth_supplement::DepthSupplementFilter;
+use crate::glass_guard::{CameraModel2d, GlassGuardDetector, GlassMask2d};
 use crate::specular_glass::SpecularGlassDetector;
 
 // ============================================================================
@@ -401,6 +402,7 @@ pub struct ObstacleScene3D {
     depth_rev: u64,
     proprio_guard: ProprioceptiveBarrierGuard,
     glass_detector: SpecularGlassDetector,
+    glass_guard: GlassGuardDetector,
     dynamic_cluster_count: usize,
     pub(super) grid: SceneGridCache,
     initialized: bool,
@@ -530,6 +532,7 @@ impl ObstacleScene3D {
             depth_rev: 0,
             proprio_guard: ProprioceptiveBarrierGuard::default(),
             glass_detector: SpecularGlassDetector::default(),
+            glass_guard: GlassGuardDetector::default(),
             dynamic_cluster_count: 0,
             grid,
             initialized: false,
@@ -597,6 +600,7 @@ impl ObstacleScene3D {
         self.depth_rev = self.depth_rev.wrapping_add(1);
         self.proprio_guard.clear();
         self.glass_detector.clear();
+        self.glass_guard.clear();
         self.dynamic_cluster_count = 0;
         self.grid.last_motion_stamp_s = -1.0;
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
@@ -917,6 +921,43 @@ impl ObstacleScene3D {
         self.glass_detector.points()
     }
 
+    pub fn set_glass_guard_enabled(&mut self, enabled: bool) {
+        self.glass_guard.set_enabled(enabled);
+    }
+
+    pub fn glass_guard_plane_count(&self) -> usize {
+        self.glass_guard.active_plane_count()
+    }
+
+    pub fn glass_guard_points(&self) -> &[[f64; 3]] {
+        self.glass_guard.points()
+    }
+
+    /// Ingest 2D camera glass masks together with the live world-frame LiDAR cloud into the
+    /// GlassGuard depth-free 3D plane verifier (`arXiv:2610.02110`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_glass_masks(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+        masks: &[GlassMask2d],
+        scan_points: &[f32],
+        point_stride: usize,
+        mono_s: f64,
+    ) -> bool {
+        self.glass_guard.ingest_masks_and_scan(
+            robot_pos,
+            robot_yaw,
+            self.last_ground_z,
+            camera,
+            masks,
+            scan_points,
+            point_stride,
+            mono_s,
+        )
+    }
+
     /// Feed proprioceptive control/odometry feedback into the VP-Nav virtual barrier guard.
     /// Injects a bounded TTL virtual wall patch only when sustained forward/lateral motion is
     /// physically blocked while forward 3D perception still reports clear (glass / thin barrier).
@@ -1048,10 +1089,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.plan_scan_spline(
             meta,
@@ -1092,10 +1135,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid
             .snapshot_scan_grid(meta, Some(pack), pos, yaw, geofence, now_s)
@@ -1121,10 +1166,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid
             .check_scan_spline_collision(meta, Some(pack), planner, pos, yaw, now_s, geofence)
@@ -1204,10 +1251,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.with_grid_view(
             meta,
@@ -1243,10 +1292,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.with_grid_view(
             meta,
@@ -1283,10 +1334,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.path_segment_blocked(
             meta,
@@ -1324,10 +1377,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.path_segment_blocked(
             meta,
@@ -1363,10 +1418,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.plan_local_detour(
             meta,
@@ -1400,10 +1457,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.plan_local_detour(
             meta,
@@ -1436,10 +1495,12 @@ impl ObstacleScene3D {
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
+            glass_guard_points: self.glass_guard.points(),
             depth_rev: self
                 .depth_rev
                 .wrapping_add(self.proprio_guard.rev())
-                .wrapping_add(self.glass_detector.rev()),
+                .wrapping_add(self.glass_detector.rev())
+                .wrapping_add(self.glass_guard.rev()),
         };
         self.grid.evaluate_safety(
             meta,
@@ -1878,6 +1939,7 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) depth_points: &'a [[f64; 3]],
     pub(crate) virtual_barrier_points: &'a [[f64; 3]],
     pub(crate) glass_points: &'a [[f64; 3]],
+    pub(crate) glass_guard_points: &'a [[f64; 3]],
     pub(crate) depth_rev: u64,
 }
 
@@ -1892,6 +1954,7 @@ fn pack_local_map_with_negatives(
     depth_points: &[[f64; 3]],
     virtual_barrier_points: &[[f64; 3]],
     glass_points: &[[f64; 3]],
+    glass_guard_points: &[[f64; 3]],
     inf: &mut [u8],
     meas: &mut [u8],
 ) {
@@ -1915,6 +1978,9 @@ fn pack_local_map_with_negatives(
     }
     if !glass_points.is_empty() {
         let _ = local_map.overlay_points(glass_points, inf, meas);
+    }
+    if !glass_guard_points.is_empty() {
+        let _ = local_map.overlay_points(glass_guard_points, inf, meas);
     }
 }
 
@@ -2048,6 +2114,7 @@ impl SceneGridCache {
                 src.depth_points,
                 src.virtual_barrier_points,
                 src.glass_points,
+                src.glass_guard_points,
                 inf,
                 meas,
             );
@@ -2804,6 +2871,7 @@ impl AsyncObstacleScene {
                         worker_scene.depth_filter.confirmed_points(),
                         worker_scene.proprio_guard.points(),
                         worker_scene.glass_detector.points(),
+                        worker_scene.glass_guard.points(),
                         &mut inf,
                         &mut meas,
                     );
