@@ -1405,7 +1405,8 @@ impl Mppi3dController {
 pub(super) fn build_noise_bank() -> Vec<[[f64; 3]; HORIZON_STEPS]> {
     let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
     let mut bank = vec![[[0.0; 3]; HORIZON_STEPS]; K_NOISE_TOTAL];
-    // AR(1) temporal correlation produces smooth physical trajectories rather than jitter.
+    // AR(1) temporal correlation produces smooth physical trajectories while preserving
+    // sharp t=0 evasive response for sudden dynamic cut-ins.
     const ALPHA: f64 = 0.78;
     const BETA: f64 = 0.6257795; // sqrt(1 - 0.78^2)
 

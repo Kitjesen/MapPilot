@@ -1564,6 +1564,7 @@ impl Mppi3dController {
         if need_dial_anneal {
             let mut s1_mean = [[0.0; 3]; HORIZON_STEPS];
             let mut s1_wsum = 0.0;
+            let mut s1_w2_sum = 0.0;
             let s1_side = self.lateral_bias[best_idx];
             let s1_wz0 = self.candidates[best_idx][0][2];
             let s1_inv_t = 1.0 / eff_temp;
@@ -1586,6 +1587,7 @@ impl Mppi3dController {
                 let w = (-diff).exp();
                 if w > 1e-6 {
                     s1_wsum += w;
+                    s1_w2_sum += w * w;
                     let cand = &self.candidates[k];
                     for t in 0..HORIZON_STEPS {
                         s1_mean[t][0] += w * cand[t][0];
@@ -1594,6 +1596,29 @@ impl Mppi3dController {
                     }
                 }
             }
+            // ESS-adaptive Stage-2 covariance & sample budget (Exploration-as-Feedback
+            // arXiv:2611.19252 / SOPPI arXiv:2511.02015): when Stage-1 effective sample size is
+            // already healthy (high confidence), tighten covariance and halve Stage-2 rollouts;
+            // when ESS collapses in tight pinches, keep full annealed exploration.
+            let ess = if s1_w2_sum > 1e-12 {
+                (s1_wsum * s1_wsum) / s1_w2_sum
+            } else {
+                1.0
+            };
+            let anneal_beta = if ref_blocked_ahead {
+                0.45
+            } else if ess <= 2.5 {
+                0.54
+            } else if ess >= 6.5 {
+                0.34
+            } else {
+                0.54 - (ess - 2.5) * (0.20 / 4.0)
+            };
+            let anneal_k = if !ref_blocked_ahead && ess >= 6.0 && feasible_count >= 18 {
+                K_ANNEAL_NOISE / 2
+            } else {
+                K_ANNEAL_NOISE
+            };
             let anneal_center = if s1_wsum > 1e-9 && feasible_count > 1 {
                 let inv_w = 1.0 / s1_wsum;
                 for u in &mut s1_mean {
@@ -1614,9 +1639,9 @@ impl Mppi3dController {
             let anneal_start = total_k;
             let anneal_end = self.append_annealed_candidates(
                 anneal_start,
-                K_ANNEAL_NOISE,
+                anneal_k,
                 &anneal_center,
-                0.45,
+                anneal_beta,
                 v_lo,
                 v_max,
                 vy_max,

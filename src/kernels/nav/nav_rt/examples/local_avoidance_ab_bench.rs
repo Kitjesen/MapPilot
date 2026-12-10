@@ -1253,6 +1253,7 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
     let mut blocked_ticks = 0usize;
     let mut last_replan_s = -10.0_f64;
     let mut backup_ticks = 0usize;
+    let mut replan_after_backup = false;
     let mut trace = if with_glass && (wall_half_y - 1.35).abs() < 0.05 {
         TraceWriter::open(if proprio_enabled { "s4c_after" } else { "s4c_before" })
     } else {
@@ -1269,7 +1270,11 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
         let mut tick_lp: Vec<[f64; 3]> = Vec::new();
         let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
             backup_ticks -= 1;
-            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+            let trigger_replan = backup_ticks == 0 && replan_after_backup;
+            if trigger_replan {
+                replan_after_backup = false;
+            }
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, trigger_replan)
         } else {
             let gen = scene.generation();
             let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
@@ -1309,13 +1314,18 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
             }
         };
         // Mirror navd's RecoveryController backup + local detour replan on Blocked (identical for BEFORE & AFTER).
-        if need_replan && now_s - last_replan_s >= 0.40 {
-            last_replan_s = now_s;
-            backup_ticks = 16;
-            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
-                if detour.len() >= 2 {
-                    ref_path = detour;
-                    mppi.reset();
+        if need_replan {
+            if backup_ticks == 0 && safety_stopped && now_s - last_replan_s >= 0.40 {
+                last_replan_s = now_s;
+                backup_ticks = 16;
+                replan_after_backup = true;
+            } else if !safety_stopped {
+                last_replan_s = now_s;
+                if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                    if detour.len() >= 2 {
+                        ref_path = detour;
+                        mppi.reset();
+                    }
                 }
             }
         }
@@ -1346,7 +1356,13 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
             yaw = next_yaw;
             exec = next_exec;
         }
-        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        let injected = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        // Immediate brief relief step-back on tactile virtual barrier injection, then replan
+        // once cleanly backed off the glass surface.
+        if injected && backup_ticks == 0 {
+            backup_ticks = 12;
+            replan_after_backup = true;
+        }
         if tick % 2 == 0 {
             if let Some(tw) = trace.as_mut() {
                 tw.write_frame(
@@ -1786,6 +1802,7 @@ fn run_s5_optical_glass(
     let mut blocked_ticks = 0usize;
     let mut last_replan_s = -10.0_f64;
     let mut backup_ticks = 0usize;
+    let mut replan_after_backup = false;
 
     for tick in 0..1500 {
         let now_s = tick as f64 * DT;
@@ -1796,7 +1813,11 @@ fn run_s5_optical_glass(
         }
         let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
             backup_ticks -= 1;
-            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+            let trigger_replan = backup_ticks == 0 && replan_after_backup;
+            if trigger_replan {
+                replan_after_backup = false;
+            }
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, trigger_replan)
         } else {
             let gen = scene.generation();
             let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
@@ -1954,6 +1975,7 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
     let mut blocked_ticks = 0usize;
     let mut last_replan_s = -10.0_f64;
     let mut backup_ticks = 0usize;
+    let mut replan_after_backup = false;
     let mut trace = TraceWriter::open(if specular_enabled { "s5b_after" } else { "s5b_before" });
 
     for tick in 0..1500 {
@@ -1966,7 +1988,11 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
         let mut tick_lp: Vec<[f64; 3]> = Vec::new();
         let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
             backup_ticks -= 1;
-            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
+            let trigger_replan = backup_ticks == 0 && replan_after_backup;
+            if trigger_replan {
+                replan_after_backup = false;
+            }
+            (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, trigger_replan)
         } else {
             let gen = scene.generation();
             let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {

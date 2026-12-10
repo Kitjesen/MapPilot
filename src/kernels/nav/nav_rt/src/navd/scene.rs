@@ -175,13 +175,13 @@ impl Default for ProprioceptiveBarrierGuard {
 }
 
 impl ProprioceptiveBarrierGuard {
-    const WINDOW_S: f64 = 0.45;
-    const MIN_CMD_SPEED: f64 = 0.22;
-    const MIN_EXPECTED_DISP_M: f64 = 0.13;
-    const MAX_ACTUAL_DISP_M: f64 = 0.035;
+    const WINDOW_S: f64 = 0.30;
+    const MIN_CMD_SPEED: f64 = 0.24;
+    const MIN_EXPECTED_DISP_M: f64 = 0.095;
+    const MAX_ACTUAL_DISP_M: f64 = 0.025;
     const MAX_PROGRESS_RATIO: f64 = 0.20;
-    const SAME_SPOT_COOLDOWN_S: f64 = 1.10;
-    const ADJACENT_COOLDOWN_S: f64 = 0.40;
+    const SAME_SPOT_COOLDOWN_S: f64 = 0.95;
+    const ADJACENT_COOLDOWN_S: f64 = 0.35;
     const PATCH_TTL_S: f64 = 25.0;
     const MAX_PATCHES: usize = 8;
 
@@ -279,7 +279,9 @@ impl ProprioceptiveBarrierGuard {
             0.0
         };
         let cmd_w = if cmd.wz.is_finite() { cmd.wz.abs() } else { 0.0 };
-        if safety_stopped || cmd_spd < Self::MIN_CMD_SPEED || cmd_spd < 0.35 * cmd_w {
+        // Suppress barrier injection during sharp doorway-corner pivots (`cmd_w` dominant)
+        // so grazing a glass jamb while turning into an open door never seals the doorway.
+        if safety_stopped || cmd_spd < Self::MIN_CMD_SPEED || cmd_spd < 0.85 * cmd_w {
             self.reset_window();
             return None;
         }
@@ -366,7 +368,7 @@ impl ProprioceptiveBarrierGuard {
         let mut pts = Vec::with_capacity(15);
         let z0 = (ground_z + 0.20).max(pos[2] - 0.25);
         // Compact tactile patch (+-0.06 m raw -> ~0.68 m inflated): blocks the contacted glass
-        // segment without sealing an adjacent doorway when an oblique detour grazes the edge.
+        // segment without sealing an adjacent 1.00 m doorway when a detour grazes the jamb.
         for lat_i in -1..=1 {
             let lat = (lat_i as f64) * 0.06;
             let x = center_xy[0] + lat * px;
