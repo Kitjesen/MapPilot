@@ -1054,6 +1054,15 @@ impl ObstacleScene3D {
         self.dynamic_cluster_count
     }
 
+    pub fn set_conformal_max_pad_m(&mut self, max_pad_m: f64) {
+        self.motion_layer.set_conformal_max_pad_m(max_pad_m);
+        self.grid.conformal_pad_m = self.motion_layer.conformal_quantile_m();
+    }
+
+    pub fn conformal_quantile_m(&self) -> f64 {
+        self.motion_layer.conformal_quantile_m()
+    }
+
     pub fn predicted_volume_count(&self) -> usize {
         self.grid.predictions.len()
     }

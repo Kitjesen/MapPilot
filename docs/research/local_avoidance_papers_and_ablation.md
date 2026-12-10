@@ -26,7 +26,7 @@
 
 ---
 
-## 2. 20 场景离线 A/B 实测对比
+## 2. 26 场景离线 A/B 实测对比（纯激光 + 可选相机扩展）
 
 复现命令（在仓库根目录执行）：
 
@@ -47,7 +47,13 @@ cargo test --release -p lingtu_nav_ctrl --lib bench_mppi_3d_latency -- --nocaptu
 | `S5e floor_curb_threshold_ctrl`（通墙 8 cm 路缘+2 cm 门槛） | `reached=true`, `8.20 s`, `lidar_planes=0` | — | **`reached=true`**, **`8.20 s`**, **`lidar_planes=0`**, `blocked=0` | 通墙路缘与门槛 100% 零误报 |
 | `S6a ar_glass_100cm_glassguard`（可选相机 GlassGuard） | `reached=false`, `glass_contact=25.48 s` | — | **`reached=true`**, **`glass_contact=0.00 s`**, **`8.82 s`**, `blocked=0` | 覆盖无地轨/无框全透明玻璃（`camera`/`semantic` Profile 可选） |
 | `S6b open_hallucinated_mask_ctrl`（空走廊幻觉掩码） | `reached=true`, `8.20 s`, `gg_planes=0` | — | **`reached=true`**, **`8.20 s`**, **`gg_planes=0`**, `blocked=0` | 平行侧墙+穿透校验实现 100% 抗幻觉 |
-| `bench_mppi_3d_latency`（单核 x86-64） | — | `open=148 / clutter=471 / dynamic=343 / stair=447 us` | 典型 **`open=84–89 / clutter=294–307 / dynamic=260–295 / stair=347–372 us`**（P 核满频 `47.1 / 152.1 / 136.0 / 191.2 us`） | 无损提速 **`-35% ~ -43%`**（满频 `-57% ~ -68%`，误差 `< 1e-10`） |
+| `S7a 3d_overhang_and_high_lintel`（悬空桌板 + 1.32 m 高门楣） | 2D 投影误拦：`reached=false`, `x=4.36`, `blocked=540` | — | **`reached=true`**, **`10.00 s`**, `0 col`, **`min_clr=0.100 m`**, `blocked=0` | 真 3D 体素分层校验：绕悬空桌并钻过高门楣 |
+| `S7b dense_crowd_bottleneck`（1.84 m 窄道 3 蛇形行人，`ObstacleScene3D`） | `actor_col=37`, **`min_actor_clr=-0.121 m`** | — | **`actor_col=11` (`-70%`)**, **`min_actor_clr=-0.017 m` (`+10.4 cm`)**, `wall_col=0` | 全链路动静分离+保形避让大幅压缩侵入深度 |
+| `S7c blind_corner_popout_ped`（90° 盲角突发窜出行人，`ObstacleScene3D`） | `actor_col=0`, `min_actor_clr=0.278 m`, `9.86 s`, `peak=0.921 m/s` | — | **`actor_col=0`**, **`min_actor_clr=0.321 m` (`+4.3 cm`)**, **`9.78 s`**, `peak=0.886 m/s` | 盲角前提前降速让行、更宽裕度且更快过弯 |
+| `S7d negative_obstacle_pit_edge`（未建图 `-0.60 m` 下沉地坑） | **`pit_falls=124`**, `min_pit_clr=-0.280 m`, `neg_cells=0` | — | **`pit_falls=0`**, **`min_pit_clr=+0.121 m` (`+40.1 cm`)**, **`neg_cells=204`**, `10.04 s` | 纯激光实时负障碍叠层实现零跌落安全绕坑 |
+| `S7e mixed_clutter_and_juke_gauntlet`（交错挡板 + 双急折行人） | `actor_col=0`, `near_miss=0`, `min_actor_clr=0.239 m` | — | **`actor_col=0`**, **`near_miss=0`**, `wall_col=0`, **`min_actor_clr=0.270 m` (`+3.1 cm`)** | 静动态复合极限走廊全程零碰撞且净距更优 |
+| `S7f 3d_sloped_ramp_obstacle`（20° 3D 斜坡爬升 `+1.53 m` + 坡中箱体） | — | — | **`reached=true`**, `end=(6.16,0.03,1.98)`, `0 col`, **`min_clr=0.118 m`**, `12.42 s` | 真 3D 坡面俯仰双圆柱安全绕障验证 |
+| `bench_mppi_3d_latency`（单核 x86-64） | — | `open=148 / clutter=471 / dynamic=343 / stair=447 us` | 典型 **`open=83–89 / clutter=277–307 / dynamic=251–295 / stair=336–372 us`**（P 核满频 `47.1 / 152.1 / 136.0 / 191.2 us`） | 无损提速 **`-35% ~ -43%`**（满频 `-57% ~ -68%`，误差 `< 1e-10`） |
 
 全量单元测试与 fuzz 回归：`lingtu_nav_local` `71/71`、`lingtu_nav_ctrl` `116/116`（含 `batch4_matches_scalar_rollout_exact`）、`lingtu_nav_rt` `78/78`（1 ignored bench，含 `frame_rail_detects_oblique_ar_glass_and_rejects_curbs`）、`nav_invariants_fuzz` `11/11`（总计 **`276/276`** 零警告通过）。
 
@@ -62,6 +68,8 @@ cargo test --release -p lingtu_nav_ctrl --lib bench_mppi_3d_latency -- --nocaptu
 5. **GlassGuard 无结构门框判别（v2 消融）**：若仅按 2D 掩码左右像素列抓最近激光点，空走廊的平行侧墙在透视灭点处会落入幻觉掩码边缘并被误配对成玻璃墙（`S6b blocked=946`）。**决策：加入 `is_continuous_side_wall` 结构门框连续性判别 + `behind_hits >= 2` + 锚点距离上限 `4.60 m`，实现 `S6b` 零误报。**
 6. **单帧 IMM 高增益速度 EMA（`0.50 -> 0.85`）+ 瞬时 `inst_boost`（v2.2 消融）**：体素量化（`0.08 m`）下的单帧质心微抖在 `dt=0.08 s` 上会放大成 `~1 m/s` 速度毛刺，导致正弦急折行人（`S2c`）的 1.2 s 预测射线剧烈摆动，`S2c near_miss` 由 `11` 退化至 `35`（`min_actor_clr: 0.119 -> 0.056 m`）。**决策：回退，保留平滑 `0.50` EMA + 在线保形预测。**
 7. **极窄缝扩充 Stage-2 非投影噪声至 20 条（`K_ANNEAL_PINCH=20`，v2.2 消融）**：额外 8 条未投影随机样本稀释了 BR-MPPI 精英权重，`S1a` 净空由 `0.060 m` 跌至 `0.055 m`，`S1b` 由 `0.084 m` 跌至 `0.073 m`。**决策：回退，保留 `12 / 6` 自适应预算。**
+8. **未来步硬碰撞核保形膨胀（`hard_r_t_sq`）与高系数软保形加权（v2.3 消融）**：即使只对 `t = 2..9` 膨胀硬核，也会在突然急折横穿（`S2c`）时把所有可行规避轨迹压入 `RELAXED_DYN` 退化分支（`S2c actor_col: 0 -> 47`）；放大 `near_r`/`stop_r` 系数同样使二次斥力压垮逃逸路径（`S2c actor_col: 0 -> 51`，`S2a near_miss: 0 -> 10`）。**决策：回退，严格维持 `12af00bc` 标定权重。**
+9. **扩大盲角前瞻（`s_far: 2.40 -> 2.85 / 3.20 m`）与放宽近距保形采样门槛（`sensor_dist >= 0.80 m`、`quant_floor: 0.13 -> 0.10 m`，v2.3 消融）**：拉长盲角前瞻会在 `S5b` 玻璃绕行折弯处提前限速（耗时 `13.56 -> 16.20 / 17.42 s`）；低于 `1.2 m` 的单侧激光弧面偏移或过低量化底噪会污染保形分位数，反而把 `S7b` 碰撞从 `11` 帧恶化至 `25 / 46` 帧、`S2c near_miss` 从 `11` 恶化至 `22`。**决策：全部回退，验证现有参数已处于 26 场景帕累托前沿。**
 
 ---
 
