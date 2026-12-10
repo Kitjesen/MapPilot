@@ -72,6 +72,92 @@ impl<'a> EsdfFlatPlane<'a> {
             .min(self.distance_local(rx - ox, ry - oy))
     }
 
+    /// 4-wide SoA bilinear ESDF lookup for SIMD-vectorized batch MPPI rollouts.
+    /// Mathematically identical to calling `distance_local` 4 times.
+    #[inline(always)]
+    pub fn distance_local_4(&self, rx: [f32; 4], ry: [f32; 4]) -> [f32; 4] {
+        let mut fx = [0.0_f32; 4];
+        let mut fy = [0.0_f32; 4];
+        for i in 0..4 {
+            fx[i] = self.orig_x + rx[i] * self.inv_res;
+            fy[i] = self.orig_y + ry[i] * self.inv_res;
+        }
+        let max_x_oob = self.max_x_f32 + 1.0;
+        let max_y_oob = self.max_y_f32 + 1.0;
+        let in0 = fx[0] >= -1.0 && fy[0] >= -1.0 && fx[0] <= max_x_oob && fy[0] <= max_y_oob;
+        let in1 = fx[1] >= -1.0 && fy[1] >= -1.0 && fx[1] <= max_x_oob && fy[1] <= max_y_oob;
+        let in2 = fx[2] >= -1.0 && fy[2] >= -1.0 && fx[2] <= max_x_oob && fy[2] <= max_y_oob;
+        let in3 = fx[3] >= -1.0 && fy[3] >= -1.0 && fx[3] <= max_x_oob && fy[3] <= max_y_oob;
+        if in0 & in1 & in2 & in3 {
+            let nx = self.nx;
+            let plane = self.plane;
+            let mut tx = [0.0_f32; 4];
+            let mut ty = [0.0_f32; 4];
+            let mut s00 = [0.0_f32; 4];
+            let mut s10 = [0.0_f32; 4];
+            let mut s01 = [0.0_f32; 4];
+            let mut s11 = [0.0_f32; 4];
+            for i in 0..4 {
+                let cx = fx[i].clamp(0.0, self.max_x_f32);
+                let cy = fy[i].clamp(0.0, self.max_y_f32);
+                let x0 = (cx as usize).min(self.max_x_idx);
+                let y0 = (cy as usize).min(self.max_y_idx);
+                tx[i] = cx - x0 as f32;
+                ty[i] = cy - y0 as f32;
+                let r00 = y0 * nx + x0;
+                let s = &plane[r00..r00 + nx + 2];
+                s00[i] = s[0];
+                s10[i] = s[1];
+                s01[i] = s[nx];
+                s11[i] = s[nx + 1];
+            }
+            let mut out = [0.0_f32; 4];
+            for i in 0..4 {
+                let a0 = s00[i] + tx[i] * (s10[i] - s00[i]);
+                let a1 = s01[i] + tx[i] * (s11[i] - s01[i]);
+                out[i] = a0 + ty[i] * (a1 - a0);
+            }
+            return out;
+        }
+        let mut out = [self.max_dist_m; 4];
+        let in_b = [in0, in1, in2, in3];
+        for i in 0..4 {
+            if in_b[i] {
+                out[i] = self.distance_local(rx[i], ry[i]);
+            }
+        }
+        out
+    }
+
+    /// 4-wide SoA twin-cylinder minimum ESDF distance matching `twin_cylinder_local`.
+    #[inline(always)]
+    pub fn twin_cylinder_local_4(
+        &self,
+        rx: [f32; 4],
+        ry: [f32; 4],
+        ox: [f32; 4],
+        oy: [f32; 4],
+    ) -> [f32; 4] {
+        let mut fx = [0.0_f32; 4];
+        let mut fy = [0.0_f32; 4];
+        let mut bx = [0.0_f32; 4];
+        let mut by = [0.0_f32; 4];
+        for i in 0..4 {
+            fx[i] = rx[i] + ox[i];
+            fy[i] = ry[i] + oy[i];
+            bx[i] = rx[i] - ox[i];
+            by[i] = ry[i] - oy[i];
+        }
+        let df = self.distance_local_4(fx, fy);
+        let db = self.distance_local_4(bx, by);
+        [
+            df[0].min(db[0]),
+            df[1].min(db[1]),
+            df[2].min(db[2]),
+            df[3].min(db[3]),
+        ]
+    }
+
     /// Single-load bilinear distance and analytical 2D outward gradient `(d, gx, gy)`.
     /// Reuses the exact 4 grid corners already fetched for interpolation (zero extra loads).
     #[inline(always)]

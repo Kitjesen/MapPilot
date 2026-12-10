@@ -4608,3 +4608,103 @@ fn oa_mppi_blind_corner_caps_speed() {
         "open straight corridor must keep full v_max, got {v_open:.3}"
     );
 }
+
+// 4-wide SoA SIMD flat-floor batch rollout must match scalar rollout bit-equivalently
+// (feasibility, cost, arc progress, clearance, lateral bias) on both straight and curved paths.
+#[test]
+fn batch4_matches_scalar_rollout_exact() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 0.72, 4.5, 0.72);
+    push_wall(&mut pts, -0.5, -0.72, 4.5, -0.72);
+    push_wall(&mut pts, 1.55, -0.15, 1.75, 0.15);
+    let pos = [0.2, 0.0, 0.45];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps {
+        inflated: &inf,
+        measured: &meas,
+    });
+    let fp = esdf.flat_plane(pos).expect("flat ESDF plane");
+    let focc = view.flat_occ_plane(pos).expect("flat occ plane");
+    let seqs: [[[f64; 3]; HORIZON_STEPS]; 4] = [
+        [[0.70, 0.0, 0.0]; HORIZON_STEPS],   // straight into pillar (infeasible)
+        [[0.65, 0.15, 0.35]; HORIZON_STEPS], // left dodge
+        [[0.65, -0.15, -0.35]; HORIZON_STEPS], // right dodge
+        [[0.40, 0.0, 0.85]; HORIZON_STEPS],  // sharp turn toward wall
+    ];
+    let paths: [&[[f64; 3]]; 2] = [
+        &[[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]],
+        &[[0.0, 0.0, 0.45], [1.4, 0.0, 0.45], [2.4, 0.35, 0.45], [4.0, 0.35, 0.45]],
+    ];
+    for path in paths {
+        let mut ctrl = Mppi3dController::new();
+        let (start_s, _) = ctrl.extract_local_reference(pos, path, *path.last().unwrap());
+        let start_esdf = esdf.twin_cylinder_distance_m(pos, 0.0, 0.17) as f64;
+        let ctx = RolloutCtx {
+            start_pos: pos,
+            start_yaw: 0.0,
+            start_cy: 1.0,
+            start_sy: 0.0,
+            init_exec_u: [0.4, 0.0, 0.0],
+            inflight_u: [0.4, 0.0, 0.0],
+            delay_frac: 0.0,
+            start_s,
+            z_ref_offset: 0.0,
+            target_s: (start_s + 1.4).min(ctrl.ref_total_s),
+            target_pt: ctrl.sample_ref_at_s((start_s + 1.4).min(ctrl.ref_total_s)),
+            goal_xyz: *path.last().unwrap(),
+            goal_yaw_sc: None,
+            align_terminal_yaw: false,
+            v_max: 0.8,
+            vy_max: 0.28,
+            acc_rad: 0.25,
+            cyl_rad: 0.31,
+            cyl_off: 0.17,
+            in_start_margin: false,
+            on_stair_now: false,
+            in_stair_regime: false,
+            ref_blocked_ahead: false,
+            bypass_lat: 0.0,
+            reverse_yield: false,
+            start_esdf,
+            departure_floor: (start_esdf - 0.04).max(0.15),
+            esdf_valid: true,
+            esdf_safe_shell: 0.31 + 0.75 * 0.10 + 0.05 + 0.02,
+            esdf_hard_reject: (0.31_f64 - 0.10 - 0.02).max(0.05),
+            eff_esdf_margin: 0.36,
+            inv_margin: 1.0 / 0.36,
+            crit_margin: 0.10,
+            inv_crit: 10.0,
+            esdf_soft_scale: 1.0,
+            cross_w: 4.2,
+            inv_two_acc: 1.0 / 2.4,
+            end_goal_s_thr: ctrl.ref_total_s - 0.35,
+            v_bound_dt: 0.11,
+            flat_plane: Some(fp),
+            flat_z_slice: None,
+            flat_occ_plane: Some(focc),
+            flat_occ_z: None,
+            actuator: ActuatorModel::quadruped_default(),
+            grid: &view,
+            esdf: &esdf,
+        };
+        let batch = ctrl.eval_batch4_flat([&seqs[0], &seqs[1], &seqs[2], &seqs[3]], &ctx, 25.0);
+        for l in 0..4 {
+            let scalar = ctrl.evaluate_rollout_impl::<true, false, false, false, false>(
+                &seqs[l], None, 0.0, &ctx, 25.0,
+            );
+            assert_eq!(batch[l].feasible, scalar.feasible, "lane {l} feasibility mismatch");
+            if scalar.feasible {
+                assert!((batch[l].cost - scalar.cost).abs() < 1e-10, "lane {l} cost diff");
+                assert!((batch[l].end_s - scalar.end_s).abs() < 1e-10, "lane {l} end_s diff");
+                assert!(
+                    (batch[l].min_clearance_m - scalar.min_clearance_m).abs() < 1e-10,
+                    "lane {l} min_clr diff"
+                );
+                assert!(
+                    (batch[l].lateral_bias - scalar.lateral_bias).abs() < 1e-10,
+                    "lane {l} lat_bias diff"
+                );
+            }
+        }
+    }
+}

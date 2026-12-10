@@ -2112,6 +2112,178 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
     );
 }
 
+/// S5d/S5e: Pure-LiDAR floor-track + torso-void glass shield on 100% zero-return AR glass +
+/// 1.00 m narrow door (`with_glass=true`, ZERO camera, ZERO specular glint) and a floor curb +
+/// flat 2 cm open-doorway threshold decoy control (`with_glass=false`).
+fn run_s5d_floor_rail_glass(with_glass: bool, shield_enabled: bool, label: &str) {
+    let wall_half_y = 1.35; // 1.00 m open doorway above y = 0.35
+    let mut visible_boxes = vec![
+        Box2d { x0: -0.5, y0: wall_half_y, x1: 9.0, y1: wall_half_y + 0.2 },
+        Box2d { x0: -0.5, y0: -(wall_half_y + 0.2), x1: 9.0, y1: -wall_half_y },
+        Box2d { x0: 8.8, y0: -(wall_half_y + 0.2), x1: 9.0, y1: wall_half_y + 0.2 },
+    ];
+    let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.35 };
+    if with_glass {
+        // Slim 6 cm architectural door jamb at y = 0.35 + wall-join jamb at y = -1.35.
+        visible_boxes.push(Box2d { x0: 3.20, y0: 0.29, x1: 3.30, y1: 0.35 });
+        visible_boxes.push(Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: -wall_half_y + 0.08 });
+    }
+
+    let mut ncfg = NavdConfig::default();
+    ncfg.obstacle_voxel_size_m = 0.05;
+    ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_radius_m = CYL_RAD;
+    ncfg.collision_cylinder_offset_m = CYL_OFF;
+    ncfg.sensor_offset_z_m = 0.45; // Matches pos[2] = 0.45 m above floor z = 0.0
+    let mut scene = ObstacleScene3D::new(&ncfg);
+    scene.set_proprioceptive_barrier_enabled(shield_enabled);
+    scene.set_specular_glass_enabled(shield_enabled);
+    scene.set_glass_guard_enabled(false); // 100% pure LiDAR — ZERO camera!
+
+    let geofence = GeofenceStore::new(None);
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: shield_enabled,
+        cfree_sampling_enabled: shield_enabled,
+        ..Mppi3dConfig::default()
+    };
+
+    let goal = [6.5, 0.0, 0.45];
+    let mut ref_path = vec![[0.0, 0.0, 0.45], goal];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65, 0.85];
+    let mut last_replan_s = -10.0_f64;
+    let mut prev_planes = 0u64;
+    let mut glass_contact_ticks = 0usize;
+    let mut blocked_ticks = 0usize;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+
+    for tick in 0..1500 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let mut pts = raycast_lidar_xyzh(pos, &visible_boxes, &[], 260, 6.0, &z_layers);
+            // Add pure-LiDAR architectural floor rail hits (h = 0.08..0.12 m, ZERO intensity):
+            // - with_glass=true : 8 cm aluminum floor track under the 100% zero-return AR glass
+            // - with_glass=false: standalone 8 cm floor curb across corridor (no jambs/header) +
+            //                     2 cm flat doorway threshold (must NOT trigger false glass!)
+            if (3.25 - pos[0]) > 0.45 && (3.25 - pos[0]) < 4.5 {
+                if with_glass {
+                    for iy in -26..=6 {
+                        let y = iy as f32 * 0.05;
+                        for &z in &[0.08_f32, 0.12_f32] {
+                            pts.extend_from_slice(&[3.25_f32, y, z, z]);
+                        }
+                    }
+                } else {
+                    // Wall-to-wall 8 cm corridor curb (hardest false-positive decoy!) + 2 cm threshold.
+                    for iy in -26..=26 {
+                        let y = iy as f32 * 0.05;
+                        pts.extend_from_slice(&[3.25_f32, y, 0.08_f32, 0.08_f32]);
+                        pts.extend_from_slice(&[4.20_f32, y, 0.02_f32, 0.02_f32]);
+                    }
+                }
+            }
+            let cloud = make_cloud_from_xyzh(&pts, now_s + 1.0);
+            scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
+            let cur_planes = scene.specular_glass_confirmed_total();
+            if cur_planes > prev_planes && now_s - last_replan_s >= 0.45 {
+                prev_planes = cur_planes;
+                last_replan_s = now_s;
+                if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                    if detour.len() >= 2 {
+                        ref_path = detour;
+                        mppi.reset();
+                    }
+                }
+            }
+        }
+
+        let gen = scene.generation();
+        let out = scene.with_grid_view(pos, yaw, &geofence, true, |view_opt| {
+            let view = view_opt.expect("grid view available");
+            esdf.rebuild(&view, pos, gen, 0);
+            mppi.step(
+                pos,
+                yaw,
+                LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+                &ref_path,
+                goal,
+                None,
+                false,
+                now_s,
+                &cfg,
+                &view,
+                &esdf,
+            )
+        });
+        let (cmd, safety_stopped, need_replan) = match out {
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                time_s = now_s;
+                break;
+            }
+            Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+                (LtNavTwist::default(), true, true)
+            }
+        };
+        if need_replan && now_s - last_replan_s >= 0.45 {
+            last_replan_s = now_s;
+            if let Some(detour) = scene.plan_local_detour(pos, yaw, goal, &geofence) {
+                if detour.len() >= 2 {
+                    ref_path = detour;
+                    mppi.reset();
+                }
+            }
+        }
+
+        let mut next_pos = pos;
+        let mut next_yaw = yaw;
+        let mut next_exec = exec;
+        step_quadruped(&mut next_pos, &mut next_yaw, &mut next_exec, cmd, &cfg.actuator, DT);
+        if with_glass {
+            let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
+            if nxt_clr < 0.0 {
+                glass_contact_ticks += 1;
+                let push_dir = if pos[0] <= 0.5 * (glass.x0 + glass.x1) { -1.0 } else { 1.0 };
+                let resolved = [next_pos[0] + push_dir * (-nxt_clr + 1e-4), next_pos[1], next_pos[2]];
+                if twin_cyl_clearance(resolved, next_yaw, &[glass]) >= -1e-6 {
+                    pos = resolved;
+                    yaw = next_yaw;
+                    exec = [0.0, next_exec[1], next_exec[2]];
+                } else {
+                    exec = [0.0, 0.0, 0.0];
+                }
+            } else {
+                pos = next_pos;
+                yaw = next_yaw;
+                exec = next_exec;
+            }
+        } else {
+            pos = next_pos;
+            yaw = next_yaw;
+            exec = next_exec;
+        }
+        let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        time_s = now_s;
+    }
+
+    println!(
+        "[{label}] reached={reached} end=({:.2},{:.2}) time={time_s:.2}s glass_contact={:.2}s lidar_planes={} proprio_barriers={} blocked={blocked_ticks}",
+        pos[0],
+        pos[1],
+        glass_contact_ticks as f64 * DT,
+        scene.specular_glass_confirmed_total(),
+        scene.virtual_barrier_inject_count()
+    );
+}
+
 /// S6: GlassGuard (arXiv:2610.02110) depth-free 2D-mask + LiDAR jamb 3D glass verification
 /// on 100% zero-return AR glass + 1.00 m narrow door (`with_glass=true`) and an open corridor
 /// with a hallucinated 2D glass mask false positive (`with_glass=false`).
@@ -2135,6 +2307,7 @@ fn run_s6_glass_guard(with_glass: bool, guard_enabled: bool, label: &str) {
     ncfg.live_obstacle_inflation_radius_m = CYL_RAD;
     ncfg.collision_cylinder_radius_m = CYL_RAD;
     ncfg.collision_cylinder_offset_m = CYL_OFF;
+    ncfg.sensor_offset_z_m = 0.45; // Matches pos[2] = 0.45 m above floor z = 0.0
     let mut scene = ObstacleScene3D::new(&ncfg);
     scene.set_proprioceptive_barrier_enabled(guard_enabled);
     scene.set_specular_glass_enabled(false); // 100% zero-return AR glass
@@ -2308,6 +2481,8 @@ fn main() {
         run_s5_optical_glass(true, false, 1.60, upgraded, upgraded, &format!("{label} S5a optical_glass_wide_door"));
         run_s5b_glass_corridor_turn(upgraded, upgraded, &format!("{label} S5b optical_glass_room_wall"));
         run_s5_optical_glass(false, true, 1.45, upgraded, upgraded, &format!("{label} S5c optical_false_pos_ctrl"));
+        run_s5d_floor_rail_glass(true, upgraded, &format!("{label} S5d ar_glass_floor_rail_100cm"));
+        run_s5d_floor_rail_glass(false, upgraded, &format!("{label} S5e floor_curb_threshold_ctrl"));
         run_s6_glass_guard(true, upgraded, &format!("{label} S6a ar_glass_100cm_glassguard"));
         run_s6_glass_guard(false, upgraded, &format!("{label} S6b open_hallucinated_mask_ctrl"));
     }

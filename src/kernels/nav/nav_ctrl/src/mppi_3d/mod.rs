@@ -287,6 +287,7 @@ pub struct Mppi3dController {
     ref_len: usize,
     ref_total_s: f64,
     ref_is_flat: bool,
+    ref_is_straight: bool,
     /// Trailing 3D reference Z elevations up to 1.5 m behind `start_s` for stair retreat clamping.
     ref_back_z: [f64; MAX_BACK_SAMPLES],
     ref_back_len: usize,
@@ -332,6 +333,7 @@ impl Mppi3dController {
             ref_len: 0,
             ref_total_s: 0.0,
             ref_is_flat: true,
+            ref_is_straight: false,
             ref_back_z: [0.0; MAX_BACK_SAMPLES],
             ref_back_len: 0,
             ref_back_max_d: 0.0,
@@ -358,6 +360,7 @@ impl Mppi3dController {
         self.ref_len = 0;
         self.ref_total_s = 0.0;
         self.ref_is_flat = true;
+        self.ref_is_straight = false;
         self.ref_back_len = 0;
         self.ref_back_max_d = 0.0;
         self.path_cursor = 0;
@@ -578,21 +581,25 @@ impl Mppi3dController {
 
         // 2. Build local 3D reference sub-polyline from global path (or direct goal segment).
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
-        let mut ref_pts = [[0.0; 3]; MAX_REF_SAMPLES];
-        for (dst, src) in ref_pts[..self.ref_len]
-            .iter_mut()
-            .zip(&self.ref_local[..self.ref_len])
-        {
-            *dst = src.pos;
-        }
-        let has_corridor_preds = CorridorDynamicFilter::count_blocking_predictions(
-            pos,
-            yaw,
-            &ref_pts[..self.ref_len],
-            grid.grid.predictions(),
-            DEFAULT_CORRIDOR_AHEAD_M,
-            DEFAULT_HALF_WIDTH_M,
-        ) > 0;
+        let has_corridor_preds = if !grid.grid.predictions().is_empty() {
+            let mut ref_pts = [[0.0; 3]; MAX_REF_SAMPLES];
+            for (dst, src) in ref_pts[..self.ref_len]
+                .iter_mut()
+                .zip(&self.ref_local[..self.ref_len])
+            {
+                *dst = src.pos;
+            }
+            CorridorDynamicFilter::count_blocking_predictions(
+                pos,
+                yaw,
+                &ref_pts[..self.ref_len],
+                grid.grid.predictions(),
+                DEFAULT_CORRIDOR_AHEAD_M,
+                DEFAULT_HALF_WIDTH_M,
+            ) > 0
+        } else {
+            false
+        };
         let mut near_stair_slope = 0.0_f64;
         let mut approach_stair_slope = 0.0_f64;
         if !self.ref_is_flat {
@@ -2221,6 +2228,26 @@ impl Mppi3dController {
 
         self.ref_len = count;
         self.ref_is_flat = is_flat;
+        let mut is_straight = count >= 2;
+        if is_straight {
+            let p0 = self.ref_local[0].pos;
+            let pe = self.ref_local[count - 1].pos;
+            let base_tc = self.ref_local[0].tan_cos;
+            let base_ts = self.ref_local[0].tan_sin;
+            let chord = (pe[0] - p0[0]).hypot(pe[1] - p0[1]);
+            let ds_tot = self.ref_local[count - 1].s - self.ref_local[0].s;
+            if ds_tot <= 1e-6 || (chord - ds_tot).abs() > 1e-4 {
+                is_straight = false;
+            } else {
+                for s in &self.ref_local[1..count] {
+                    if (s.tan_cos - base_tc).abs() > 1e-6 || (s.tan_sin - base_ts).abs() > 1e-6 {
+                        is_straight = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.ref_is_straight = is_straight;
         self.ref_total_s = if count > 0 {
             self.ref_local[count - 1].s
         } else {
@@ -2440,6 +2467,26 @@ impl Mppi3dController {
             let dy = y - p.pos[1];
             return (p.s, dx * dx + dy * dy, 0.0, p.tan_cos, p.tan_sin, p.pos[2], p.slope_sin, 0);
         }
+        if self.ref_is_straight && self.ref_is_flat {
+            let p0 = self.ref_local[0];
+            let len = self.ref_local[self.ref_len - 1].s - p0.s;
+            let rx = x - p0.pos[0];
+            let ry = y - p0.pos[1];
+            let proj = (rx * p0.tan_cos + ry * p0.tan_sin).clamp(0.0, len);
+            let ex = rx - proj * p0.tan_cos;
+            let ey = ry - proj * p0.tan_sin;
+            let signed_cross = p0.tan_cos * ey - p0.tan_sin * ex;
+            return (
+                p0.s + proj,
+                ex * ex + ey * ey,
+                signed_cross,
+                p0.tan_cos,
+                p0.tan_sin,
+                p0.pos[2],
+                0.0,
+                0,
+            );
+        }
         let last = self.ref_len - 1;
         let lo = hint_idx.saturating_sub(1).min(last - 1);
         let hi_fast = (hint_idx + 2).min(last - 1);
@@ -2486,18 +2533,110 @@ impl Mppi3dController {
         let py = a.pos[1] + best_t * a.seg_vy;
         // Positive signed cross = robot lies to the left of path direction.
         let signed_cross = (a.seg_vx * (y - py) - a.seg_vy * (x - px)) * a.seg_inv_len;
-        let tc = a.tan_cos + best_t * a.seg_dtan_cos;
-        let ts = a.tan_sin + best_t * a.seg_dtan_sin;
-        let t_l2 = tc * tc + ts * ts;
-        let (tan_cos, tan_sin) = if t_l2 > 0.999 {
-            (tc, ts)
-        } else if t_l2 > 1e-12 {
-            let inv = 1.0 / t_l2.sqrt();
-            (tc * inv, ts * inv)
-        } else {
+        let (tan_cos, tan_sin) = if a.seg_dtan_cos == 0.0 && a.seg_dtan_sin == 0.0 {
             (a.tan_cos, a.tan_sin)
+        } else {
+            let tc = a.tan_cos + best_t * a.seg_dtan_cos;
+            let ts = a.tan_sin + best_t * a.seg_dtan_sin;
+            let t_l2 = tc * tc + ts * ts;
+            if t_l2 > 0.999 {
+                (tc, ts)
+            } else if t_l2 > 1e-12 {
+                let inv = 1.0 / t_l2.sqrt();
+                (tc * inv, ts * inv)
+            } else {
+                (a.tan_cos, a.tan_sin)
+            }
         };
         (s, best_d2, signed_cross, tan_cos, tan_sin, z, slope_sin, best_i)
+    }
+
+    /// Flat-floor specialization of `project_local` omitting unused `z` / `slope_sin` terms.
+    #[inline(always)]
+    fn project_local_flat(
+        &self,
+        x: f64,
+        y: f64,
+        hint_idx: usize,
+    ) -> (f64, f64, f64, f64, f64, usize) {
+        if self.ref_len == 0 {
+            return (0.0, 0.0, 0.0, 1.0, 0.0, 0);
+        }
+        if self.ref_len == 1 {
+            let p = self.ref_local[0];
+            let dx = x - p.pos[0];
+            let dy = y - p.pos[1];
+            return (p.s, dx * dx + dy * dy, 0.0, p.tan_cos, p.tan_sin, 0);
+        }
+        if self.ref_is_straight {
+            let p0 = self.ref_local[0];
+            let len = self.ref_local[self.ref_len - 1].s - p0.s;
+            let rx = x - p0.pos[0];
+            let ry = y - p0.pos[1];
+            let proj = (rx * p0.tan_cos + ry * p0.tan_sin).clamp(0.0, len);
+            let ex = rx - proj * p0.tan_cos;
+            let ey = ry - proj * p0.tan_sin;
+            let signed_cross = p0.tan_cos * ey - p0.tan_sin * ex;
+            return (p0.s + proj, ex * ex + ey * ey, signed_cross, p0.tan_cos, p0.tan_sin, 0);
+        }
+        let last = self.ref_len - 1;
+        let lo = hint_idx.saturating_sub(1).min(last - 1);
+        let hi_fast = (hint_idx + 2).min(last - 1);
+        let mut best_i = lo;
+        let mut best_t = 0.0;
+        let mut best_d2 = f64::INFINITY;
+        for i in lo..=hi_fast {
+            let a = &self.ref_local[i];
+            let rx = x - a.pos[0];
+            let ry = y - a.pos[1];
+            let t = ((rx * a.seg_vx + ry * a.seg_vy) * a.seg_inv_l2).clamp(0.0, 1.0);
+            let ex = rx - t * a.seg_vx;
+            let ey = ry - t * a.seg_vy;
+            let d2 = ex * ex + ey * ey;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_i = i;
+                best_t = t;
+            }
+        }
+        if best_i == hi_fast && best_t > 0.99 && hi_fast + 1 < last {
+            let hi_ext = (hint_idx + 5).min(last - 1);
+            for i in (hi_fast + 1)..=hi_ext {
+                let a = &self.ref_local[i];
+                let rx = x - a.pos[0];
+                let ry = y - a.pos[1];
+                let t = ((rx * a.seg_vx + ry * a.seg_vy) * a.seg_inv_l2).clamp(0.0, 1.0);
+                let ex = rx - t * a.seg_vx;
+                let ey = ry - t * a.seg_vy;
+                let d2 = ex * ex + ey * ey;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_i = i;
+                    best_t = t;
+                }
+            }
+        }
+        let a = &self.ref_local[best_i];
+        let s = a.s + best_t * a.seg_ds;
+        let px = a.pos[0] + best_t * a.seg_vx;
+        let py = a.pos[1] + best_t * a.seg_vy;
+        let signed_cross = (a.seg_vx * (y - py) - a.seg_vy * (x - px)) * a.seg_inv_len;
+        let (tan_cos, tan_sin) = if a.seg_dtan_cos == 0.0 && a.seg_dtan_sin == 0.0 {
+            (a.tan_cos, a.tan_sin)
+        } else {
+            let tc = a.tan_cos + best_t * a.seg_dtan_cos;
+            let ts = a.tan_sin + best_t * a.seg_dtan_sin;
+            let t_l2 = tc * tc + ts * ts;
+            if t_l2 > 0.999 {
+                (tc, ts)
+            } else if t_l2 > 1e-12 {
+                let inv = 1.0 / t_l2.sqrt();
+                (tc * inv, ts * inv)
+            } else {
+                (a.tan_cos, a.tan_sin)
+            }
+        };
+        (s, best_d2, signed_cross, tan_cos, tan_sin, best_i)
     }
 
     // Time-weighted 60 ms ZOH command-delay feedforward over `cmd_hist`.

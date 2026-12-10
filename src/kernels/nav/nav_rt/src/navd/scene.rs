@@ -733,20 +733,19 @@ impl ObstacleScene3D {
                 self.scratch_xyzh.push(wy);
                 self.scratch_xyzh.push(wz);
                 self.scratch_xyzh.push(h);
-                if let Some(inten_off) = oi {
-                    if (0.16..=1.80).contains(&h) {
-                        let inten = read_f32_le(&cloud.data, base + inten_off);
-                        if inten.is_finite() {
-                            self.scratch_glass_xyzi.push([wx, wy, wz, inten]);
-                        }
-                    }
+                if (0.035..=2.55).contains(&h) {
+                    let inten = oi
+                        .map(|off| read_f32_le(&cloud.data, base + off))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    self.scratch_glass_xyzi.push([wx, wy, wz, inten]);
                 }
             }
         }
         if self.scratch_xyzh.is_empty() {
             return;
         }
-        if oi.is_some() {
+        if !self.scratch_glass_xyzi.is_empty() {
             let _ = self.glass_detector.ingest_scan(
                 sensor_origin,
                 ground_z as f64,

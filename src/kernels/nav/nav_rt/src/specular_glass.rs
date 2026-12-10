@@ -21,6 +21,10 @@ const MIN_RANGE_M: f64 = 0.22;
 const MAX_RANGE_M: f64 = 4.80;
 const MIN_HEIGHT_M: f64 = 0.18;
 const MAX_HEIGHT_M: f64 = 1.75;
+const RAIL_MIN_H_M: f64 = 0.04;
+const RAIL_MAX_H_M: f64 = 0.14;
+const HEADER_MIN_H_M: f64 = 1.85;
+const HEADER_MAX_H_M: f64 = 2.55;
 
 const MIN_SPEC_POINTS: u16 = 3;
 const MIN_Z_SPAN_M: f64 = 0.14;
@@ -51,6 +55,14 @@ struct AzBin {
     spec_sum_y: f64,
     spec_min_z: f64,
     spec_max_z: f64,
+    torso_min_z: f64,
+    torso_max_z: f64,
+    rail_count: u16,
+    rail_min_r: f64,
+    rail_sum_x: f64,
+    rail_sum_y: f64,
+    header_count: u16,
+    header_min_r: f64,
 }
 
 impl Default for AzBin {
@@ -66,6 +78,14 @@ impl Default for AzBin {
             spec_sum_y: 0.0,
             spec_min_z: f64::INFINITY,
             spec_max_z: f64::NEG_INFINITY,
+            torso_min_z: f64::INFINITY,
+            torso_max_z: f64::NEG_INFINITY,
+            rail_count: 0,
+            rail_min_r: f64::INFINITY,
+            rail_sum_x: 0.0,
+            rail_sum_y: 0.0,
+            header_count: 0,
+            header_min_r: f64::INFINITY,
         }
     }
 }
@@ -256,6 +276,7 @@ impl SpecularGlassDetector {
         // 2. Single-pass 2-degree azimuth histogram (zero heap allocation).
         let mut bins = [AzBin::default(); N_BINS];
         let mut any_specular = false;
+        let mut any_rail = false;
         let ox = sensor_origin[0];
         let oy = sensor_origin[1];
 
@@ -264,7 +285,10 @@ impl SpecularGlassDetector {
                 continue;
             }
             let h = (wz as f64) - ground_z;
-            if !(MIN_HEIGHT_M..=MAX_HEIGHT_M).contains(&h) {
+            let in_torso = (MIN_HEIGHT_M..=MAX_HEIGHT_M).contains(&h);
+            let in_rail = (RAIL_MIN_H_M..=RAIL_MAX_H_M).contains(&h);
+            let in_header = (HEADER_MIN_H_M..=HEADER_MAX_H_M).contains(&h);
+            if !in_torso && !in_rail && !in_header {
                 continue;
             }
             let dx = (wx as f64) - ox;
@@ -280,12 +304,42 @@ impl SpecularGlassDetector {
                 b = (N_BINS - 1) as isize;
             }
             let bin = &mut bins[b as usize];
+            if in_rail {
+                if (0.40..=MAX_RANGE_M).contains(&r) {
+                    any_rail = true;
+                    bin.rail_count = bin.rail_count.saturating_add(1);
+                    if r < bin.rail_min_r {
+                        bin.rail_min_r = r;
+                    }
+                    bin.rail_sum_x += wx as f64;
+                    bin.rail_sum_y += wy as f64;
+                }
+                continue;
+            }
+            if in_header {
+                if (0.40..=MAX_RANGE_M).contains(&r) {
+                    bin.header_count = bin.header_count.saturating_add(1);
+                    if r < bin.header_min_r {
+                        bin.header_min_r = r;
+                    }
+                }
+                continue;
+            }
             bin.count = bin.count.saturating_add(1);
             if r < bin.min_r {
                 bin.min_r = r;
             }
             if r > bin.max_r {
                 bin.max_r = r;
+            }
+            let z64 = wz as f64;
+            if (r - bin.min_r).abs() <= 0.25 {
+                if z64 < bin.torso_min_z {
+                    bin.torso_min_z = z64;
+                }
+                if z64 > bin.torso_max_z {
+                    bin.torso_max_z = z64;
+                }
             }
             if inten > bin.max_intensity {
                 bin.max_intensity = inten;
@@ -298,7 +352,6 @@ impl SpecularGlassDetector {
                 }
                 bin.spec_sum_x += wx as f64;
                 bin.spec_sum_y += wy as f64;
-                let z64 = wz as f64;
                 if z64 < bin.spec_min_z {
                     bin.spec_min_z = z64;
                 }
@@ -360,6 +413,181 @@ impl SpecularGlassDetector {
                 }
                 if (p.t_min_ext - prev.0).abs() > 0.03 || (p.t_max_ext - prev.1).abs() > 0.03 {
                     p.rasterize();
+                    changed = true;
+                }
+            }
+        }
+
+        if !any_specular && !any_rail {
+            if changed {
+                self.rebuild_flat();
+                self.rev = self.rev.wrapping_add(1);
+            }
+            return changed;
+        }
+
+        // 2c. Pure-LiDAR architectural floor-track / header-rail + torso-void glass detector:
+        // detects zero-return anti-reflective or oblique glass walls (no specular glint, no
+        // camera) from an elevated aluminum floor track (h in [0.04, 0.16 m]) with a verified
+        // torso-band transmission void above it, anchored by either a coplanar ceiling header
+        // rail or vertical structural jambs at both ends (rejects curbs, steps, and thresholds).
+        if any_rail {
+            let mut rail_vis = [false; N_BINS];
+            for start in 0..N_BINS {
+                if rail_vis[start] || bins[start].rail_count == 0 {
+                    continue;
+                }
+                let mut s = start;
+                let mut guard = 0usize;
+                while guard < N_BINS {
+                    let prev = (s + N_BINS - 1) % N_BINS;
+                    if !rail_vis[prev] && bins[prev].rail_count > 0 {
+                        s = prev;
+                    } else {
+                        break;
+                    }
+                    guard += 1;
+                }
+                let mut rbins = [0usize; 56];
+                let mut rlen = 0usize;
+                let mut cur = s;
+                let mut gap = 0usize;
+                for _ in 0..N_BINS {
+                    if bins[cur].rail_count > 0 {
+                        rail_vis[cur] = true;
+                        if rlen < rbins.len() {
+                            rbins[rlen] = cur;
+                            rlen += 1;
+                        }
+                        gap = 0;
+                    } else if gap == 0 {
+                        gap = 1;
+                    } else {
+                        break;
+                    }
+                    cur = (cur + 1) % N_BINS;
+                }
+                if rlen < 5 {
+                    continue;
+                }
+                let b0 = &bins[rbins[0]];
+                let b1 = &bins[rbins[rlen - 1]];
+                let p0 = [
+                    b0.rail_sum_x / (b0.rail_count as f64),
+                    b0.rail_sum_y / (b0.rail_count as f64),
+                ];
+                let p1 = [
+                    b1.rail_sum_x / (b1.rail_count as f64),
+                    b1.rail_sum_y / (b1.rail_count as f64),
+                ];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let span = dx.hypot(dy);
+                if !(0.48..=5.50).contains(&span) {
+                    continue;
+                }
+                let tx = dx / span;
+                let ty = dy / span;
+                let mut nx = -ty;
+                let mut ny = tx;
+                let cx = 0.5 * (p0[0] + p1[0]);
+                let cy = 0.5 * (p0[1] + p1[1]);
+                // Orient normal from sensor toward the glass rail (matches specular convention).
+                if (cx - ox) * nx + (cy - oy) * ny < 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                // Check linearity + torso-band transparency void + header coplanarity.
+                let mut max_dev = 0.0_f64;
+                let mut opaque_torso = 0usize;
+                let mut void_bins = 0usize;
+                let mut pen_bins = 0usize;
+                let mut header_bins = 0usize;
+                let mut interior_n = 0usize;
+                for (k, &bi) in rbins[..rlen].iter().enumerate() {
+                    let b = &bins[bi];
+                    let bx = b.rail_sum_x / (b.rail_count as f64);
+                    let by = b.rail_sum_y / (b.rail_count as f64);
+                    let dev = ((bx - p0[0]) * nx + (by - p0[1]) * ny).abs();
+                    max_dev = max_dev.max(dev);
+                    let r_rail = (bx - ox).hypot(by - oy);
+                    if b.header_count > 0 && (b.header_min_r - r_rail).abs() <= 0.24 {
+                        header_bins += 1;
+                    }
+                    if k > 0 && k + 1 < rlen {
+                        interior_n += 1;
+                        if b.count > 0 && (b.min_r - r_rail).abs() <= 0.20 {
+                            opaque_torso += 1;
+                        } else if b.count == 0 || b.min_r > r_rail + 0.35 {
+                            void_bins += 1;
+                        }
+                        if b.count > 0 && b.max_r > r_rail + 0.40 {
+                            pen_bins += 1;
+                        }
+                    }
+                }
+                if max_dev > 0.06 || interior_n < 3 || opaque_torso > 1 {
+                    continue;
+                }
+                if void_bins * 4 < interior_n * 3 || pen_bins < 2 {
+                    continue;
+                }
+                // Require either a coplanar ceiling header rail OR vertical structural jambs at
+                // both endpoints with at least one freestanding doorway/mullion edge (excludes
+                // standalone curbs, wall-to-wall corridor steps, and flat open doorways).
+                let has_jamb = |edge_bi: usize, ep: [f64; 2]| -> bool {
+                    let r_ep = (ep[0] - ox).hypot(ep[1] - oy);
+                    for off in -2..=2isize {
+                        let bi = ((edge_bi as isize + off).rem_euclid(N_BINS as isize)) as usize;
+                        let b = &bins[bi];
+                        if b.count >= 2
+                            && (b.min_r - r_ep).abs() <= 0.26
+                            && (b.torso_max_z - b.torso_min_z) >= 0.30
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                let is_freestanding_jamb =
+                    |edge_bi: usize, out_dir: isize, ep: [f64; 2]| -> bool {
+                        let r_ep = (ep[0] - ox).hypot(ep[1] - oy);
+                        let mut open_out = 0usize;
+                        for step in 2..=4isize {
+                            let bi = ((edge_bi as isize + out_dir * step)
+                                .rem_euclid(N_BINS as isize))
+                                as usize;
+                            let b = &bins[bi];
+                            if b.count == 0 || b.min_r > r_ep + 0.35 {
+                                open_out += 1;
+                            }
+                        }
+                        open_out >= 2
+                    };
+                let jamb_ok = has_jamb(rbins[0], p0)
+                    && has_jamb(rbins[rlen - 1], p1)
+                    && (is_freestanding_jamb(rbins[0], -1, p0)
+                        || is_freestanding_jamb(rbins[rlen - 1], 1, p1));
+                if header_bins < 3 && !jamb_ok {
+                    continue;
+                }
+                let half_span = (0.5 * span - 0.04).max(0.15);
+                let z_lo = ground_z + 0.22;
+                let z_hi = ground_z + 0.92;
+                if self.upsert_plane(
+                    robot_xy,
+                    [cx, cy],
+                    [nx, ny],
+                    -half_span,
+                    half_span,
+                    -half_span,
+                    half_span,
+                    z_lo,
+                    z_hi,
+                    true,
+                    false,
+                    mono_s,
+                ) {
                     changed = true;
                 }
             }
@@ -552,119 +780,156 @@ impl SpecularGlassDetector {
             let ext_hi = (obs_t_max + EXTRAP_HALF_M).min(clip_pos);
 
             // 5. Associate with existing glass plane track or spawn a new track.
-            let mut matched_idx = None;
-            for (pi, p) in self.planes.iter().enumerate() {
-                if single_bin_ext_only && !p.is_confirmed() {
-                    continue;
-                }
-                let ndot = p.normal[0] * nx + p.normal[1] * ny;
-                let min_ndot = if single_bin_ext_only { 0.94 } else { 0.90 };
-                if ndot.abs() < min_ndot {
-                    continue;
-                }
-                let pdist = p.signed_dist([cx, cy]).abs();
-                let max_pdist = if single_bin_ext_only { 0.14 } else { 0.18 };
-                if pdist > max_pdist {
-                    continue;
-                }
-                let tc = p.tangent_coord([cx, cy]);
-                let max_tc_gap = if single_bin_ext_only { 0.45 } else { 1.10 };
-                if tc >= p.t_min_ext - max_tc_gap && tc <= p.t_max_ext + max_tc_gap {
-                    matched_idx = Some(pi);
-                    break;
-                }
-            }
-
-            if let Some(pi) = matched_idx {
-                let p = &mut self.planes[pi];
-                let was_confirmed = p.is_confirmed();
-                let prev_ext = (p.t_min_ext, p.t_max_ext);
-                let tc = p.tangent_coord([cx, cy]);
-                // Align sign of observation tangent offset with the tracked plane's tangent axis.
-                let t_sign = if (p.normal[0] * nx + p.normal[1] * ny) >= 0.0 {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let (o_lo, o_hi) = if t_sign > 0.0 {
-                    (tc + obs_t_min, tc + obs_t_max)
-                } else {
-                    (tc - obs_t_max, tc - obs_t_min)
-                };
-                let (e_lo, e_hi) = if t_sign > 0.0 {
-                    (tc + ext_lo, tc + ext_hi)
-                } else {
-                    (tc - ext_hi, tc - ext_lo)
-                };
-                p.t_min_obs = p.t_min_obs.min(o_lo).max(-MAX_PLANE_HALF_SPAN_M);
-                p.t_max_obs = p.t_max_obs.max(o_hi).min(MAX_PLANE_HALF_SPAN_M);
-                p.t_min_ext = p.t_min_ext.min(e_lo).max(-MAX_PLANE_HALF_SPAN_M);
-                p.t_max_ext = p.t_max_ext.max(e_hi).min(MAX_PLANE_HALF_SPAN_M);
-                p.z_lo = p.z_lo.min(z_lo);
-                p.z_hi = p.z_hi.max(z_hi);
-                p.hits = p.hits.saturating_add(1);
-                p.dual_return |= has_dual;
-                p.expires_s = mono_s + PLANE_TTL_S;
-                let sd = p.signed_dist(robot_xy);
-                if sd.abs() > 0.12 {
-                    p.last_robot_side = sd;
-                }
-                let now_confirmed = p.is_confirmed();
-                if now_confirmed
-                    && (!was_confirmed
-                        || (p.t_min_ext - prev_ext.0).abs() > 0.04
-                        || (p.t_max_ext - prev_ext.1).abs() > 0.04)
-                {
-                    if !was_confirmed {
-                        self.confirmed_planes_total += 1;
-                    }
-                    p.rasterize();
-                    changed = true;
-                }
-            } else if !single_bin_ext_only {
-                if self.planes.len() >= MAX_PLANES {
-                    // Evict oldest unconfirmed track first, else earliest-expiring track.
-                    let evict = self
-                        .planes
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            a.is_confirmed()
-                                .cmp(&b.is_confirmed())
-                                .then_with(|| a.expires_s.total_cmp(&b.expires_s))
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    self.planes.remove(evict);
-                    changed = true;
-                }
-                let mut trk = GlassPlaneTrack {
-                    anchor: [cx, cy],
-                    normal: [nx, ny],
-                    t_min_obs: obs_t_min,
-                    t_max_obs: obs_t_max,
-                    t_min_ext: ext_lo,
-                    t_max_ext: ext_hi,
-                    z_lo,
-                    z_hi,
-                    hits: 1,
-                    dual_return: has_dual,
-                    last_robot_side: -r0,
-                    expires_s: mono_s + PLANE_TTL_S,
-                    points: Vec::new(),
-                };
-                if trk.is_confirmed() {
-                    trk.rasterize();
-                    self.confirmed_planes_total += 1;
-                    changed = true;
-                }
-                self.planes.push(trk);
+            if self.upsert_plane(
+                robot_xy,
+                [cx, cy],
+                [nx, ny],
+                obs_t_min,
+                obs_t_max,
+                ext_lo,
+                ext_hi,
+                z_lo,
+                z_hi,
+                has_dual,
+                single_bin_ext_only,
+                mono_s,
+            ) {
+                changed = true;
             }
         }
 
         if changed {
             self.rebuild_flat();
             self.rev = self.rev.wrapping_add(1);
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_plane(
+        &mut self,
+        robot_xy: [f64; 2],
+        center: [f64; 2],
+        normal: [f64; 2],
+        obs_t_min: f64,
+        obs_t_max: f64,
+        ext_lo: f64,
+        ext_hi: f64,
+        z_lo: f64,
+        z_hi: f64,
+        has_dual: bool,
+        single_bin_ext_only: bool,
+        mono_s: f64,
+    ) -> bool {
+        let [cx, cy] = center;
+        let [nx, ny] = normal;
+        let r0 = (cx - robot_xy[0]).hypot(cy - robot_xy[1]);
+        let mut changed = false;
+        let mut matched_idx = None;
+        for (pi, p) in self.planes.iter().enumerate() {
+            if single_bin_ext_only && !p.is_confirmed() {
+                continue;
+            }
+            let ndot = p.normal[0] * nx + p.normal[1] * ny;
+            let min_ndot = if single_bin_ext_only { 0.94 } else { 0.90 };
+            if ndot.abs() < min_ndot {
+                continue;
+            }
+            let pdist = p.signed_dist([cx, cy]).abs();
+            let max_pdist = if single_bin_ext_only { 0.14 } else { 0.18 };
+            if pdist > max_pdist {
+                continue;
+            }
+            let tc = p.tangent_coord([cx, cy]);
+            let max_tc_gap = if single_bin_ext_only { 0.45 } else { 1.10 };
+            if tc >= p.t_min_ext - max_tc_gap && tc <= p.t_max_ext + max_tc_gap {
+                matched_idx = Some(pi);
+                break;
+            }
+        }
+
+        if let Some(pi) = matched_idx {
+            let p = &mut self.planes[pi];
+            let was_confirmed = p.is_confirmed();
+            let prev_ext = (p.t_min_ext, p.t_max_ext);
+            let tc = p.tangent_coord([cx, cy]);
+            let t_sign = if (p.normal[0] * nx + p.normal[1] * ny) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let (o_lo, o_hi) = if t_sign > 0.0 {
+                (tc + obs_t_min, tc + obs_t_max)
+            } else {
+                (tc - obs_t_max, tc - obs_t_min)
+            };
+            let (e_lo, e_hi) = if t_sign > 0.0 {
+                (tc + ext_lo, tc + ext_hi)
+            } else {
+                (tc - ext_hi, tc - ext_lo)
+            };
+            p.t_min_obs = p.t_min_obs.min(o_lo).max(-MAX_PLANE_HALF_SPAN_M);
+            p.t_max_obs = p.t_max_obs.max(o_hi).min(MAX_PLANE_HALF_SPAN_M);
+            p.t_min_ext = p.t_min_ext.min(e_lo).max(-MAX_PLANE_HALF_SPAN_M);
+            p.t_max_ext = p.t_max_ext.max(e_hi).min(MAX_PLANE_HALF_SPAN_M);
+            p.z_lo = p.z_lo.min(z_lo);
+            p.z_hi = p.z_hi.max(z_hi);
+            p.hits = p.hits.saturating_add(1);
+            p.dual_return |= has_dual;
+            p.expires_s = mono_s + PLANE_TTL_S;
+            let sd = p.signed_dist(robot_xy);
+            if sd.abs() > 0.12 {
+                p.last_robot_side = sd;
+            }
+            let now_confirmed = p.is_confirmed();
+            if now_confirmed
+                && (!was_confirmed
+                    || (p.t_min_ext - prev_ext.0).abs() > 0.04
+                    || (p.t_max_ext - prev_ext.1).abs() > 0.04)
+            {
+                if !was_confirmed {
+                    self.confirmed_planes_total += 1;
+                }
+                p.rasterize();
+                changed = true;
+            }
+        } else if !single_bin_ext_only {
+            if self.planes.len() >= MAX_PLANES {
+                let evict = self
+                    .planes
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        a.is_confirmed()
+                            .cmp(&b.is_confirmed())
+                            .then_with(|| a.expires_s.total_cmp(&b.expires_s))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.planes.remove(evict);
+                changed = true;
+            }
+            let mut trk = GlassPlaneTrack {
+                anchor: [cx, cy],
+                normal: [nx, ny],
+                t_min_obs: obs_t_min,
+                t_max_obs: obs_t_max,
+                t_min_ext: ext_lo,
+                t_max_ext: ext_hi,
+                z_lo,
+                z_hi,
+                hits: 1,
+                dual_return: has_dual,
+                last_robot_side: -r0,
+                expires_s: mono_s + PLANE_TTL_S,
+                points: Vec::new(),
+            };
+            if trk.is_confirmed() {
+                trk.rasterize();
+                self.confirmed_planes_total += 1;
+                changed = true;
+            }
+            self.planes.push(trk);
         }
         changed
     }
@@ -766,5 +1031,104 @@ mod tests {
         assert!(det.ingest_scan([3.5, 0.0, 0.45], 0.0, &[], 2.5));
         assert_eq!(det.active_plane_count(), 0);
         assert!(det.points().is_empty());
+    }
+
+    // Pure-LiDAR floor-track + torso-void detector confirms 100% zero-return AR glass viewed
+    // obliquely (zero specular glint, zero camera) while rejecting standalone curbs, flat
+    // doorway thresholds, and solid walls with baseboards.
+    #[test]
+    fn frame_rail_detects_oblique_ar_glass_and_rejects_curbs() {
+        let mut det = SpecularGlassDetector::default();
+        let origin = [0.6, 0.4, 0.45];
+
+        // 1) Oblique 100% zero-return AR glass at x = 3.25, y in [-1.35, +0.35]:
+        //    8 cm aluminum floor track (h = 0.08 m), two vertical jambs, back wall at x = 6.2,
+        //    intensity = 0.0 everywhere (no specular glint).
+        let mut ar_scan = Vec::new();
+        for iy in -27..=7 {
+            let y = iy as f32 * 0.05;
+            ar_scan.push([3.25_f32, y, 0.08_f32, 0.0]);
+            ar_scan.push([3.25_f32, y, 0.12_f32, 0.0]);
+            // Penetrating back wall behind glass
+            ar_scan.push([6.20_f32, y, 0.55_f32, 0.0]);
+        }
+        for &jy in &[-1.35_f32, 0.35_f32] {
+            for iz in 0..6 {
+                ar_scan.push([3.25_f32, jy, 0.25 + iz as f32 * 0.16, 0.0]);
+            }
+        }
+        assert!(!det.ingest_scan(origin, 0.0, &ar_scan, 1.0));
+        assert_eq!(det.active_plane_count(), 0);
+        assert!(det.ingest_scan(origin, 0.0, &ar_scan, 1.15));
+        assert_eq!(det.active_plane_count(), 1);
+        assert!(
+            det.points().iter().all(|p| (p[0] - 3.25).abs() < 0.08 && p[1] <= 0.38),
+            "rail glass overlay must stay tightly on x=3.25 without spilling into open doorway"
+        );
+
+        // 2) Standalone floor curb (no vertical jambs, no ceiling header) -> 0 detections.
+        let mut curb_det = SpecularGlassDetector::default();
+        let mut curb_scan = Vec::new();
+        for iy in -20..=20 {
+            let y = iy as f32 * 0.05;
+            curb_scan.push([3.0_f32, y, 0.08_f32, 0.0]);
+            curb_scan.push([6.2_f32, y, 0.55_f32, 0.0]);
+        }
+        for k in 0..3 {
+            curb_det.ingest_scan(origin, 0.0, &curb_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(curb_det.active_plane_count(), 0, "standalone curb must not trigger glass wall");
+
+        // 3) Flat 2 cm open doorway threshold + jambs -> below 4 cm rail floor -> 0 detections.
+        let mut thresh_det = SpecularGlassDetector::default();
+        let mut thresh_scan = Vec::new();
+        for iy in -15..=15 {
+            let y = iy as f32 * 0.05;
+            thresh_scan.push([3.0_f32, y, 0.02_f32, 0.0]);
+            thresh_scan.push([6.2_f32, y, 0.55_f32, 0.0]);
+        }
+        for &jy in &[-0.75_f32, 0.75_f32] {
+            for iz in 0..6 {
+                thresh_scan.push([3.0_f32, jy, 0.25 + iz as f32 * 0.16, 0.0]);
+            }
+        }
+        for k in 0..3 {
+            thresh_det.ingest_scan(origin, 0.0, &thresh_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(thresh_det.active_plane_count(), 0, "flat 2 cm doorway threshold must stay open");
+
+        // 4) Solid matte wall with baseboard -> dense torso hits reject glass -> 0 detections.
+        let mut wall_det = SpecularGlassDetector::default();
+        let mut wall_scan = ar_scan.clone();
+        for iy in -27..=7 {
+            let y = iy as f32 * 0.05;
+            wall_scan.push([3.25_f32, y, 0.55_f32, 0.0]);
+        }
+        for k in 0..3 {
+            wall_det.ingest_scan(origin, 0.0, &wall_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(wall_det.active_plane_count(), 0, "solid wall with baseboard must not trigger glass");
+
+        // 5) Wall-to-wall 8 cm corridor step/curb meeting continuous corridor side walls (no
+        //    ceiling header, no freestanding doorway jamb) -> 0 false glass detections.
+        let mut step_det = SpecularGlassDetector::default();
+        let mut step_scan = Vec::new();
+        for iy in -26..=26 {
+            let y = iy as f32 * 0.05;
+            step_scan.push([3.25_f32, y, 0.08_f32, 0.0]);
+            step_scan.push([6.20_f32, y, 0.55_f32, 0.0]);
+        }
+        for ix in 10..=40 {
+            let x = ix as f32 * 0.10;
+            for &wy in &[-1.35_f32, 1.35_f32] {
+                for iz in 0..5 {
+                    step_scan.push([x, wy, 0.25 + iz as f32 * 0.16, 0.0]);
+                }
+            }
+        }
+        for k in 0..3 {
+            step_det.ingest_scan([0.6, 0.0, 0.45], 0.0, &step_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(step_det.active_plane_count(), 0, "wall-to-wall corridor curb must not trigger glass");
     }
 }

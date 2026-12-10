@@ -2,6 +2,63 @@
 
 use super::*;
 
+/// Precomputed branchless deadband-ramp parameters for zero-division 4-wide SIMD rollout kinematics.
+#[derive(Clone, Copy)]
+struct ActuatorFast {
+    vx_lo: f64,
+    vx_inv: f64,
+    vy_lo: f64,
+    vy_inv: f64,
+    wz_lo: f64,
+    wz_inv: f64,
+    vy_gain: f64,
+}
+
+impl ActuatorFast {
+    #[inline(always)]
+    fn from_model(m: ActuatorModel) -> Self {
+        let ramp = |db: f64| -> (f64, f64) {
+            if !db.is_finite() || db <= 1e-9 {
+                // `((|u| - (-1.0)) * 1.0).clamp(0.0, 1.0) == 1.0` branchlessly for any finite `u`.
+                (-1.0, 1.0)
+            } else {
+                let lo = 0.92 * db;
+                let hi = 1.16 * db;
+                (lo, 1.0 / (hi - lo))
+            }
+        };
+        let (vx_lo, vx_inv) = ramp(m.vx_deadband);
+        let (vy_lo, vy_inv) = ramp(m.vy_deadband);
+        let (wz_lo, wz_inv) = ramp(m.wz_deadband);
+        let vy_gain = if m.vy_gain.is_finite() {
+            m.vy_gain.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            vx_lo,
+            vx_inv,
+            vy_lo,
+            vy_inv,
+            wz_lo,
+            wz_inv,
+            vy_gain,
+        }
+    }
+
+    #[inline(always)]
+    fn effective_twist(&self, cmd: [f64; 3]) -> [f64; 3] {
+        let ux = ((cmd[0].abs() - self.vx_lo) * self.vx_inv).clamp(0.0, 1.0);
+        let vx_g = ux * ux * (3.0 - 2.0 * ux);
+        let uy = ((cmd[1].abs() - self.vy_lo) * self.vy_inv).clamp(0.0, 1.0);
+        let vy_g = uy * uy * (3.0 - 2.0 * uy);
+        let uw = ((cmd[2].abs() - self.wz_lo) * self.wz_inv).clamp(0.0, 1.0);
+        let wz_g = uw * uw * (3.0 - 2.0 * uw);
+        let eff_wz_g = wz_g + vx_g.max(vy_g) * (1.0 - wz_g);
+        [cmd[0] * vx_g, cmd[1] * vy_g * self.vy_gain, cmd[2] * eff_wz_g]
+    }
+}
+
 impl Mppi3dController {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_pred_cache(
@@ -156,43 +213,29 @@ impl Mppi3dController {
         best_eval: &mut RolloutEval,
     ) {
         let base_k = range.start;
-        for k in range {
+        let proj_end = (base_k + max_projected).min(range.end);
+        for k in base_k..proj_end {
             let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
                 *min_cost + prune_margin
             } else {
                 INFEASIBLE_COST
             };
             // BR-MPPI (arXiv:2506.07325) multi-rate barrier schedule on a bounded fine subset:
-            // alternate conservative (3.2) and assertive tight-gap (5.8) barrier rates while
-            // keeping remaining rollouts unprojected for fast branch-and-bound pruning.
+            // alternate conservative (2.6) and assertive tight-gap (4.2) barrier rates while
+            // dispatching remaining unprojected rollouts to the 4-wide SIMD batch evaluator.
             let off = k - base_k;
-            let cbf_rate = if off < max_projected {
-                if (off & 1) == 0 { 2.6 } else { 4.2 }
-            } else {
-                0.0
-            };
-            let eval = if cbf_rate > 0.0 {
-                let mut proj_seq = self.candidates[k];
-                let ev = self.evaluate_rollout_impl::<true, false, false, false, true>(
-                    &self.candidates[k],
-                    Some(&mut proj_seq),
-                    cbf_rate,
-                    ctx,
-                    cost_cutoff,
-                );
-                if ev.feasible {
-                    self.candidates[k] = proj_seq;
-                }
-                ev
-            } else {
-                self.evaluate_rollout_impl::<true, false, false, false, false>(
-                    &self.candidates[k],
-                    None,
-                    0.0,
-                    ctx,
-                    cost_cutoff,
-                )
-            };
+            let cbf_rate = if (off & 1) == 0 { 2.6 } else { 4.2 };
+            let mut proj_seq = self.candidates[k];
+            let eval = self.evaluate_rollout_impl::<true, false, false, false, true>(
+                &self.candidates[k],
+                Some(&mut proj_seq),
+                cbf_rate,
+                ctx,
+                cost_cutoff,
+            );
+            if eval.feasible {
+                self.candidates[k] = proj_seq;
+            }
             self.feasible[k] = eval.feasible;
             self.costs[k] = eval.cost;
             self.lateral_bias[k] = eval.lateral_bias;
@@ -204,6 +247,17 @@ impl Mppi3dController {
                     *best_eval = eval;
                 }
             }
+        }
+        if proj_end < range.end {
+            self.eval_range_spec::<true, false, false>(
+                proj_end..range.end,
+                ctx,
+                prune_margin,
+                min_cost,
+                best_k,
+                feasible_count,
+                best_eval,
+            );
         }
     }
 
@@ -218,31 +272,492 @@ impl Mppi3dController {
         feasible_count: &mut usize,
         best_eval: &mut RolloutEval,
     ) {
-        for k in range {
+        let mut k = range.start;
+        let end = range.end;
+        if FLAT_FAST
+            && !HAS_PREDS
+            && !RELAXED_DYN
+            && !ctx.in_start_margin
+            && !ctx.in_stair_regime
+            && !ctx.reverse_yield
+        {
+            while k + 4 <= end {
+                let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
+                    *min_cost + prune_margin
+                } else {
+                    INFEASIBLE_COST
+                };
+                let evals = self.eval_batch4_flat(
+                    [
+                        &self.candidates[k],
+                        &self.candidates[k + 1],
+                        &self.candidates[k + 2],
+                        &self.candidates[k + 3],
+                    ],
+                    ctx,
+                    cost_cutoff,
+                );
+                for (l, eval) in evals.into_iter().enumerate() {
+                    let idx = k + l;
+                    self.feasible[idx] = eval.feasible;
+                    self.costs[idx] = eval.cost;
+                    self.lateral_bias[idx] = eval.lateral_bias;
+                    if eval.feasible {
+                        *feasible_count += 1;
+                        if eval.cost < *min_cost {
+                            *min_cost = eval.cost;
+                            *best_k = Some(idx);
+                            *best_eval = eval;
+                        }
+                    }
+                }
+                k += 4;
+            }
+        }
+        for idx in k..end {
             let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
                 *min_cost + prune_margin
             } else {
                 INFEASIBLE_COST
             };
             let eval = self.evaluate_rollout_impl::<FLAT_FAST, HAS_PREDS, false, RELAXED_DYN, false>(
-                &self.candidates[k],
+                &self.candidates[idx],
                 None,
                 0.0,
                 ctx,
                 cost_cutoff,
             );
-            self.feasible[k] = eval.feasible;
-            self.costs[k] = eval.cost;
-            self.lateral_bias[k] = eval.lateral_bias;
+            self.feasible[idx] = eval.feasible;
+            self.costs[idx] = eval.cost;
+            self.lateral_bias[idx] = eval.lateral_bias;
             if eval.feasible {
                 *feasible_count += 1;
                 if eval.cost < *min_cost {
                     *min_cost = eval.cost;
-                    *best_k = Some(k);
+                    *best_k = Some(idx);
                     *best_eval = eval;
                 }
             }
         }
+    }
+
+    /// 4-wide SoA SIMD-vectorized flat-floor rollout evaluator.
+    /// Mathematically equivalent to `evaluate_rollout_impl::<true, false, false, false, false>`
+    /// (verified to `< 1e-10` by `batch4_matches_scalar_rollout_exact`).
+    pub(super) fn eval_batch4_flat(
+        &self,
+        seqs: [&[[f64; 3]; HORIZON_STEPS]; 4],
+        ctx: &RolloutCtx<'_>,
+        cost_cutoff: f64,
+    ) -> [RolloutEval; 4] {
+        const PROX_DIST: f64 = 0.28;
+        const INV_PROX: f64 = 1.0 / PROX_DIST;
+        const DT: f64 = HORIZON_DT_S;
+
+        let fp = ctx.flat_plane.unwrap();
+        let focc = ctx.flat_occ_plane.unwrap();
+        let act = ActuatorFast::from_model(ctx.actuator);
+        let lag_alpha = ctx.actuator.lag_alpha(DT);
+
+        let start_x = ctx.start_pos[0];
+        let start_y = ctx.start_pos[1];
+        let cyl_rad = ctx.cyl_rad;
+        let cyl_off = ctx.cyl_off;
+        let esdf_valid = ctx.esdf_valid;
+        let esdf_safe_shell = ctx.esdf_safe_shell;
+        let esdf_hard_reject = ctx.esdf_hard_reject;
+        let eff_esdf_margin = ctx.eff_esdf_margin;
+        let inv_margin = ctx.inv_margin;
+        let crit_margin = ctx.crit_margin;
+        let inv_crit = ctx.inv_crit;
+        let esdf_soft_scale = ctx.esdf_soft_scale;
+        let cross_w = ctx.cross_w;
+        let bypass_lat = ctx.bypass_lat;
+        let inv_two_acc = ctx.inv_two_acc;
+        let end_goal_s_thr = ctx.end_goal_s_thr;
+        let v_bound_dt = ctx.v_bound_dt;
+        let v_max = ctx.v_max;
+        let target_pt = ctx.target_pt;
+        let goal_xyz = ctx.goal_xyz;
+        let target_w = if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
+        let inv_target_w = 1.0 / target_w;
+        let ref_blocked = ctx.ref_blocked_ahead;
+        let aligning = self.aligning_heading;
+        let detour_side = self.detour_side;
+        let align_turn_dir = self.align_turn_dir;
+        let ref_straight = self.ref_is_straight && self.ref_len >= 2;
+        let (st_x0, st_y0, st_tc, st_ts, st_s0, st_len) = if ref_straight {
+            let p0 = self.ref_local[0];
+            (
+                p0.pos[0],
+                p0.pos[1],
+                p0.tan_cos,
+                p0.tan_sin,
+                p0.s,
+                self.ref_local[self.ref_len - 1].s - p0.s,
+            )
+        } else {
+            (0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+        };
+
+        let mut x = [start_x; 4];
+        let mut y = [start_y; 4];
+        let mut cy = [ctx.start_cy; 4];
+        let mut sy = [ctx.start_sy; 4];
+        let mut ex_vx = [ctx.init_exec_u[0]; 4];
+        let mut ex_vy = [ctx.init_exec_u[1]; 4];
+        let mut ex_wz = [ctx.init_exec_u[2]; 4];
+        let mut prev_vx = [self.last_cmd.vx; 4];
+        let mut prev_vy = [self.last_cmd.vy; 4];
+        let mut prev_wz = [self.last_cmd.wz; 4];
+        let mut cost = [0.0_f64; 4];
+        let mut min_clr = [f64::INFINITY; 4];
+        let mut lat_sum = [0.0_f64; 4];
+        let mut last_s = [ctx.start_s; 4];
+        let mut last_tc = [ctx.start_cy; 4];
+        let mut last_ts = [ctx.start_sy; 4];
+        let mut hint = [0usize; 4];
+        let mut alive = [true; 4];
+        let mut alive_count = 4usize;
+
+        for t in 0..HORIZON_STEPS {
+            let mut vx = [0.0_f64; 4];
+            let mut vy = [0.0_f64; 4];
+            let mut wz = [0.0_f64; 4];
+            let mut prev_x = [0.0_f64; 4];
+            let mut prev_y = [0.0_f64; 4];
+            let mut mc = [0.0_f64; 4];
+            let mut ms = [0.0_f64; 4];
+            let mut rx_loc = [0.0_f32; 4];
+            let mut ry_loc = [0.0_f32; 4];
+            let mut ox_f32 = [0.0_f32; 4];
+            let mut oy_f32 = [0.0_f32; 4];
+
+            // 1. 4-wide SIMD actuator lag + exact midpoint SE(2) kinematics (skip dead lanes once pruned).
+            if alive_count == 4 {
+                for l in 0..4 {
+                    let u = seqs[l][t];
+                    vx[l] = u[0];
+                    vy[l] = u[1];
+                    wz[l] = u[2];
+                    let tgt = act.effective_twist(u);
+                    ex_vx[l] += lag_alpha * (tgt[0] - ex_vx[l]);
+                    ex_vy[l] += lag_alpha * (tgt[1] - ex_vy[l]);
+                    ex_wz[l] += lag_alpha * (tgt[2] - ex_wz[l]);
+
+                    prev_x[l] = x[l];
+                    prev_y[l] = y[l];
+                    let half_d = 0.5 * ex_wz[l] * DT;
+                    let h2 = half_d * half_d;
+                    let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                    let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                    mc[l] = cy[l] * ch - sy[l] * sh;
+                    ms[l] = sy[l] * ch + cy[l] * sh;
+                    x[l] += (ex_vx[l] * mc[l] - ex_vy[l] * ms[l]) * DT;
+                    y[l] += (ex_vx[l] * ms[l] + ex_vy[l] * mc[l]) * DT;
+                    cy[l] = mc[l] * ch - ms[l] * sh;
+                    sy[l] = ms[l] * ch + mc[l] * sh;
+
+                    rx_loc[l] = (x[l] - start_x) as f32;
+                    ry_loc[l] = (y[l] - start_y) as f32;
+                    ox_f32[l] = (cyl_off * cy[l]) as f32;
+                    oy_f32[l] = (cyl_off * sy[l]) as f32;
+                }
+            } else {
+                for l in 0..4 {
+                    if !alive[l] {
+                        continue;
+                    }
+                    let u = seqs[l][t];
+                    vx[l] = u[0];
+                    vy[l] = u[1];
+                    wz[l] = u[2];
+                    let tgt = act.effective_twist(u);
+                    ex_vx[l] += lag_alpha * (tgt[0] - ex_vx[l]);
+                    ex_vy[l] += lag_alpha * (tgt[1] - ex_vy[l]);
+                    ex_wz[l] += lag_alpha * (tgt[2] - ex_wz[l]);
+
+                    prev_x[l] = x[l];
+                    prev_y[l] = y[l];
+                    let half_d = 0.5 * ex_wz[l] * DT;
+                    let h2 = half_d * half_d;
+                    let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                    let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                    mc[l] = cy[l] * ch - sy[l] * sh;
+                    ms[l] = sy[l] * ch + cy[l] * sh;
+                    x[l] += (ex_vx[l] * mc[l] - ex_vy[l] * ms[l]) * DT;
+                    y[l] += (ex_vx[l] * ms[l] + ex_vy[l] * mc[l]) * DT;
+                    cy[l] = mc[l] * ch - ms[l] * sh;
+                    sy[l] = ms[l] * ch + mc[l] * sh;
+
+                    rx_loc[l] = (x[l] - start_x) as f32;
+                    ry_loc[l] = (y[l] - start_y) as f32;
+                    ox_f32[l] = (cyl_off * cy[l]) as f32;
+                    oy_f32[l] = (cyl_off * sy[l]) as f32;
+                }
+            }
+
+            // 2. 4-wide ESDF twin-cylinder screening + exact 3D voxel occupancy gate.
+            let step_esdf_f32 = if alive_count == 4 {
+                fp.twin_cylinder_local_4(rx_loc, ry_loc, ox_f32, oy_f32)
+            } else {
+                let mut d4 = [0.0_f32; 4];
+                for l in 0..4 {
+                    if alive[l] {
+                        d4[l] = fp.twin_cylinder_local(rx_loc[l], ry_loc[l], ox_f32[l], oy_f32[l]);
+                    }
+                }
+                d4
+            };
+            let mut step_esdf = [0.0_f64; 4];
+            let mut speed_sq = [0.0_f64; 4];
+            for l in 0..4 {
+                step_esdf[l] = step_esdf_f32[l] as f64;
+                speed_sq[l] = ex_vx[l] * ex_vx[l] + ex_vy[l] * ex_vy[l];
+                if !alive[l] {
+                    continue;
+                }
+                if esdf_valid && step_esdf[l] < esdf_hard_reject {
+                    alive[l] = false;
+                    alive_count -= 1;
+                    continue;
+                }
+                if step_esdf[l] <= esdf_safe_shell {
+                    if focc.twin_cylinder_local(rx_loc[l], ry_loc[l], ox_f32[l], oy_f32[l]) != 0 {
+                        alive[l] = false;
+                        alive_count -= 1;
+                        continue;
+                    }
+                    if t < 6 && cyl_off >= 0.12 && speed_sq[l] > 0.30 {
+                        let mrx = (0.5 * (prev_x[l] + x[l]) - start_x) as f32;
+                        let mry = (0.5 * (prev_y[l] + y[l]) - start_y) as f32;
+                        let mox = (cyl_off * mc[l]) as f32;
+                        let moy = (cyl_off * ms[l]) as f32;
+                        if focc.twin_cylinder_local(mrx, mry, mox, moy) != 0 {
+                            alive[l] = false;
+                            alive_count -= 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if alive_count == 0 {
+                break;
+            }
+
+            // 3. Reference projection (O(1) 4-wide SIMD on straight corridors, flat polyline otherwise).
+            let mut s_cur = [0.0_f64; 4];
+            let mut cross_sq = [0.0_f64; 4];
+            let mut signed_cross = [0.0_f64; 4];
+            let mut raw_tc = [0.0_f64; 4];
+            let mut raw_ts = [0.0_f64; 4];
+            if ref_straight {
+                for l in 0..4 {
+                    let rx = x[l] - st_x0;
+                    let ry = y[l] - st_y0;
+                    let proj = (rx * st_tc + ry * st_ts).clamp(0.0, st_len);
+                    let ex = rx - proj * st_tc;
+                    let ey = ry - proj * st_ts;
+                    s_cur[l] = st_s0 + proj;
+                    cross_sq[l] = ex * ex + ey * ey;
+                    signed_cross[l] = st_tc * ey - st_ts * ex;
+                    raw_tc[l] = st_tc;
+                    raw_ts[l] = st_ts;
+                }
+            } else {
+                for l in 0..4 {
+                    if !alive[l] {
+                        continue;
+                    }
+                    let (sc, csq, sgn, tc, ts, nh) = self.project_local_flat(x[l], y[l], hint[l]);
+                    s_cur[l] = sc;
+                    cross_sq[l] = csq;
+                    signed_cross[l] = sgn;
+                    raw_tc[l] = tc;
+                    raw_ts[l] = ts;
+                    hint[l] = nh;
+                }
+            }
+
+            // 4. Stage critics + sqrt-free lossless Euclidean branch-and-bound pruning.
+            let step_w = if ref_blocked || aligning {
+                if t == 0 { 0.85 } else { 0.55 }
+            } else if t == 0 {
+                2.8
+            } else {
+                0.85
+            };
+            let wz_flip_pen = if t == 0 { 0.9 } else { 0.25 };
+            let rem_dist = ((HORIZON_STEPS - 1 - t) as f64) * v_bound_dt;
+
+            for l in 0..4 {
+                if !alive[l] {
+                    continue;
+                }
+                let clr = (step_esdf[l] - cyl_rad).max(0.0);
+                if clr < min_clr[l] {
+                    min_clr[l] = clr;
+                }
+                last_s[l] = s_cur[l];
+                let (tc, ts) = if s_cur[l] >= end_goal_s_thr {
+                    let gx = goal_xyz[0] - x[l];
+                    let gy = goal_xyz[1] - y[l];
+                    let g2 = gx * gx + gy * gy;
+                    if g2 > 0.0036 {
+                        let inv_g = 1.0 / g2.sqrt();
+                        (gx * inv_g, gy * inv_g)
+                    } else {
+                        (raw_tc[l], raw_ts[l])
+                    }
+                } else {
+                    (raw_tc[l], raw_ts[l])
+                };
+                last_tc[l] = tc;
+                last_ts[l] = ts;
+                lat_sum[l] += signed_cross[l];
+
+                let mut c = cost[l];
+                if clr < eff_esdf_margin {
+                    let pen = (eff_esdf_margin - clr) * inv_margin;
+                    c += esdf_soft_scale * 6.5 * pen * pen * DT;
+                    if clr < crit_margin {
+                        let cpen = (crit_margin - clr) * inv_crit;
+                        c += esdf_soft_scale * 22.0 * cpen * cpen * DT;
+                    }
+                }
+                if t < 5 && speed_sq[l] > 0.0225 {
+                    let speed = speed_sq[l].sqrt();
+                    let d_stop = (speed * 0.22 + speed_sq[l] * inv_two_acc).min(1.15);
+                    if clr <= d_stop + 0.08 {
+                        let ahead = cyl_off + d_stop;
+                        let d_stop_esdf = fp.distance_local(
+                            rx_loc[l] + (ahead * cy[l]) as f32,
+                            ry_loc[l] + (ahead * sy[l]) as f32,
+                        ) as f64;
+                        let d_stop_clear = d_stop_esdf - cyl_rad;
+                        if d_stop_clear < 0.08 {
+                            let bpen = (0.08 - d_stop_clear) * (1.0 / 0.16);
+                            c += esdf_soft_scale * 18.0 * bpen * bpen * DT;
+                        }
+                    }
+                    if clr < PROX_DIST {
+                        let v_allow = v_max * (0.48 + 0.52 * (clr * INV_PROX).clamp(0.0, 1.0));
+                        if speed > v_allow {
+                            let excess = speed - v_allow;
+                            c += 6.5 * excess * excess * DT;
+                        }
+                    }
+                } else if clr < PROX_DIST && speed_sq[l] > 0.0 {
+                    let v_allow = v_max * (0.48 + 0.52 * (clr * INV_PROX).clamp(0.0, 1.0));
+                    if speed_sq[l] > v_allow * v_allow {
+                        let excess = speed_sq[l].sqrt() - v_allow;
+                        c += 6.5 * excess * excess * DT;
+                    }
+                }
+
+                let cross_term = if bypass_lat != 0.0 {
+                    let d = signed_cross[l] - bypass_lat;
+                    d * d
+                } else {
+                    cross_sq[l]
+                };
+                c += cross_w * cross_term * DT;
+
+                let cos_yaw_diff = (cy[l] * tc + sy[l] * ts).clamp(-1.0, 1.0);
+                c += 2.2 * (1.0 - cos_yaw_diff) * DT;
+                if !ref_blocked && cos_yaw_diff < COS_MISALIGN_THR && vx[l] > 0.05 {
+                    let excess = cos_yaw_diff.acos() - 1.02;
+                    c += 8.0 * excess * vx[l] * DT;
+                }
+
+                c += (3.5 * (vy[l] * vy[l]) + 0.45 * (wz[l] * wz[l])) * DT;
+                let dvx = vx[l] - prev_vx[l];
+                let dvy = vy[l] - prev_vy[l];
+                let dwz = wz[l] - prev_wz[l];
+                c += step_w * (1.2 * (dvx * dvx + dvy * dvy) + 1.4 * (dwz * dwz));
+                if prev_wz[l].abs() > 0.10 && wz[l] * prev_wz[l] < -0.01 {
+                    c += wz_flip_pen;
+                }
+                prev_vx[l] = vx[l];
+                prev_vy[l] = vy[l];
+                prev_wz[l] = wz[l];
+
+                if detour_side != 0 && signed_cross[l].abs() > 0.06 {
+                    if signed_cross[l] * (detour_side as f64) < 0.0 {
+                        c += 0.9 * signed_cross[l].abs() * DT;
+                    }
+                }
+                if align_turn_dir != 0 && wz[l] * (align_turn_dir as f64) < -0.05 {
+                    c += 1.5 * wz[l].abs() * DT;
+                }
+                cost[l] = c;
+
+                let gap = cost_cutoff - c;
+                if gap < 0.0 {
+                    alive[l] = false;
+                    alive_count -= 1;
+                } else {
+                    let dx_t = target_pt[0] - x[l];
+                    let dy_t = target_pt[1] - y[l];
+                    let max_d = rem_dist + gap * inv_target_w;
+                    if dx_t * dx_t + dy_t * dy_t > max_d * max_d {
+                        alive[l] = false;
+                        alive_count -= 1;
+                    }
+                }
+            }
+            if alive_count == 0 {
+                break;
+            }
+        }
+
+        let s_w = if ref_blocked { 11.0 } else { 9.5 };
+        let mut out = [RolloutEval {
+            feasible: false,
+            cost: INFEASIBLE_COST,
+            end_s: ctx.start_s,
+            end_goal_dist: 0.0,
+            min_clearance_m: 0.0,
+            lateral_bias: 0.0,
+            escaped_margin: false,
+        }; 4];
+        for l in 0..4 {
+            if !alive[l] {
+                out[l].end_s = last_s[l];
+                continue;
+            }
+            let s_remaining = (ctx.target_s - last_s[l]).max(0.0);
+            let dtx = target_pt[0] - x[l];
+            let dty = target_pt[1] - y[l];
+            let d_target = (dtx * dtx + dty * dty).sqrt();
+            let dgx = goal_xyz[0] - x[l];
+            let dgy = goal_xyz[1] - y[l];
+            let d_goal_end = (dgx * dgx + dgy * dgy).sqrt();
+            let mut c = cost[l] + s_w * s_remaining + target_w * d_target;
+            if d_goal_end < 1.2 {
+                c += 5.0 * d_goal_end;
+            }
+            let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end <= 0.5 * ctx.acc_rad {
+                ctx.goal_yaw_sc.unwrap_or((last_ts[l], last_tc[l]))
+            } else {
+                (last_ts[l], last_tc[l])
+            };
+            let cos_end_err = (ty_cos * cy[l] + ty_sin * sy[l]).clamp(-1.0, 1.0);
+            c += 1.6 * (1.0 - cos_end_err);
+            if last_s[l] < ctx.start_s - 0.05 {
+                c += 15.0 * (ctx.start_s - last_s[l]);
+            }
+            out[l] = RolloutEval {
+                feasible: true,
+                cost: c,
+                end_s: last_s[l],
+                end_goal_dist: d_goal_end,
+                min_clearance_m: if min_clr[l].is_finite() { min_clr[l] } else { 0.0 },
+                lateral_bias: lat_sum[l] / (HORIZON_STEPS as f64),
+                escaped_margin: false,
+            };
+        }
+        out
     }
 
     #[inline]
@@ -310,12 +825,9 @@ impl Mppi3dController {
         let mut exec_u = ctx.init_exec_u;
 
         let actuator = ctx.actuator;
+        let act_fast = ActuatorFast::from_model(actuator);
         let lag_alpha = actuator.lag_alpha(DT);
-        let vy_gain = if actuator.vy_gain.is_finite() {
-            actuator.vy_gain.max(0.0)
-        } else {
-            0.0
-        };
+        let vy_gain = act_fast.vy_gain;
         const PROX_DIST: f64 = 0.28;
         const INV_PROX: f64 = 1.0 / PROX_DIST;
         const DT: f64 = HORIZON_DT_S;
@@ -360,6 +872,7 @@ impl Mppi3dController {
         let mut last_signed_cross = 0.0;
         let mut last_slope_sin = 0.0;
         let target_w = if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
+        let inv_target_w = 1.0 / target_w;
         let inflight_u = ctx.inflight_u;
         let delay_frac = ctx.delay_frac;
 
@@ -429,7 +942,7 @@ impl Mppi3dController {
             let target_u = if ctx.in_start_margin || ctx.in_stair_regime {
                 [act_vx, vy * vy_gain, wz]
             } else {
-                actuator.effective_twist([act_vx, vy, wz])
+                act_fast.effective_twist([act_vx, vy, wz])
             };
             exec_u[0] += lag_alpha * (target_u[0] - exec_u[0]);
             exec_u[1] += lag_alpha * (target_u[1] - exec_u[1]);
@@ -964,13 +1477,17 @@ impl Mppi3dController {
                 cost += 1.5 * wz.abs() * DT;
             }
 
-            // Lossless softmax branch-and-bound pruning with exact Euclidean triangle-inequality bound.
+            // Lossless softmax branch-and-bound pruning with sqrt-free Euclidean triangle bound.
             if !EXACT_OCC && !ctx.reverse_yield {
+                let gap = cost_cutoff - cost;
+                if gap < 0.0 {
+                    return infeasible(last_s);
+                }
                 let rem_dist = ((HORIZON_STEPS - 1 - t) as f64) * v_bound_dt;
+                let max_d = rem_dist + gap * inv_target_w;
                 let dx_t = target_pt[0] - x;
                 let dy_t = target_pt[1] - y;
-                let lb_target = ((dx_t * dx_t + dy_t * dy_t).sqrt() - rem_dist).max(0.0);
-                if cost + target_w * lb_target > cost_cutoff {
+                if dx_t * dx_t + dy_t * dy_t > max_d * max_d {
                     return infeasible(last_s);
                 }
             }
