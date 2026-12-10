@@ -895,6 +895,10 @@ impl ObstacleScene3D {
         self.proprio_guard.inject_count()
     }
 
+    pub fn virtual_barrier_points(&self) -> &[[f64; 3]] {
+        self.proprio_guard.points()
+    }
+
     pub fn set_specular_glass_enabled(&mut self, enabled: bool) {
         self.glass_detector.set_enabled(enabled);
     }
@@ -905,6 +909,10 @@ impl ObstacleScene3D {
 
     pub fn specular_glass_confirmed_total(&self) -> u64 {
         self.glass_detector.confirmed_planes_total()
+    }
+
+    pub fn specular_glass_points(&self) -> &[[f64; 3]] {
+        self.glass_detector.points()
     }
 
     /// Feed proprioceptive control/odometry feedback into the VP-Nav virtual barrier guard.

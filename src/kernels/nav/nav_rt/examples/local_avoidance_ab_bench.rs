@@ -9,6 +9,9 @@
 //! - S4a/S4b: Invisible glass partition with doorway + open control (VP-Nav proprioceptive barrier)
 
 use std::f64::consts::PI;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use lingtu_nav_core::control::LtNavTwist;
@@ -297,6 +300,81 @@ fn p99_us(samples: &mut [f64]) -> f64 {
     samples[idx.saturating_sub(1).min(samples.len() - 1)]
 }
 
+struct TraceWriter {
+    w: BufWriter<File>,
+}
+
+impl TraceWriter {
+    fn open(name: &str) -> Option<Self> {
+        let dir = std::env::var_os("LINGTU_AB_TRACE_DIR")?;
+        let mut p = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&p);
+        p.push(format!("{name}.jsonl"));
+        let f = File::create(p).ok()?;
+        Some(Self { w: BufWriter::new(f) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_frame(
+        &mut self,
+        t: f64,
+        pos: [f64; 3],
+        yaw: f64,
+        exec: [f64; 3],
+        blocked: bool,
+        contact: bool,
+        reached: bool,
+        spec_n: u64,
+        bar_n: u64,
+        local_path: &[[f64; 3]],
+        glass_pts: &[[f64; 3]],
+        bar_pts: &[[f64; 3]],
+    ) {
+        let _ = write!(
+            self.w,
+            "{{\"t\":{t:.3},\"x\":{:.4},\"y\":{:.4},\"yaw\":{yaw:.4},\"vx\":{:.3},\"vy\":{:.3},\"wz\":{:.3},\"blocked\":{blocked},\"contact\":{contact},\"reached\":{reached},\"spec_n\":{spec_n},\"bar_n\":{bar_n},\"lp\":[",
+            pos[0], pos[1], exec[0], exec[1], exec[2]
+        );
+        for (i, p) in local_path.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(self.w, ",");
+            }
+            let _ = write!(self.w, "[{:.3},{:.3}]", p[0], p[1]);
+        }
+        let _ = write!(self.w, "],\"glass_pts\":[");
+        let mut first = true;
+        let mut prev_xy: Option<(i32, i32)> = None;
+        for p in glass_pts {
+            let key = ((p[0] * 20.0).round() as i32, (p[1] * 20.0).round() as i32);
+            if prev_xy == Some(key) {
+                continue;
+            }
+            prev_xy = Some(key);
+            if !first {
+                let _ = write!(self.w, ",");
+            }
+            first = false;
+            let _ = write!(self.w, "[{:.3},{:.3}]", p[0], p[1]);
+        }
+        let _ = write!(self.w, "],\"bar_pts\":[");
+        let mut first = true;
+        let mut prev_xy: Option<(i32, i32)> = None;
+        for p in bar_pts {
+            let key = ((p[0] * 20.0).round() as i32, (p[1] * 20.0).round() as i32);
+            if prev_xy == Some(key) {
+                continue;
+            }
+            prev_xy = Some(key);
+            if !first {
+                let _ = write!(self.w, ",");
+            }
+            first = false;
+            let _ = write!(self.w, "[{:.3},{:.3}]", p[0], p[1]);
+        }
+        let _ = writeln!(self.w, "]}}");
+    }
+}
+
 /// S1: Tight staggered slalom / narrow offset doorways (tests DIAL-MPC / APC 2-stage annealing).
 fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
     let boxes = vec![
@@ -359,6 +437,7 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
     let mut jerk_sq_sum = 0.0_f64;
     let mut speed_sum = 0.0_f64;
     let mut step_us = Vec::with_capacity(1800);
+    let mut trace = TraceWriter::open(if dial_enabled { "s1a_after" } else { "s1a_before" });
 
     for tick in 0..1800 {
         let now_s = tick as f64 * DT;
@@ -395,15 +474,24 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
         );
         step_us.push(t0.elapsed().as_secs_f64() * 1e6);
 
+        let mut tick_lp: Vec<[f64; 3]> = Vec::new();
+        let mut tick_blocked = false;
         let cmd = match out {
             Mppi3dStepOutcome::Reached => {
                 reached = true;
                 time_s = now_s;
+                if let Some(tw) = trace.as_mut() {
+                    tw.write_frame(now_s, pos, yaw, exec, false, false, true, 0, 0, &[], &[], &[]);
+                }
                 break;
             }
-            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Command { twist, local_path, .. } => {
+                tick_lp = local_path;
+                twist
+            }
             Mppi3dStepOutcome::Blocked(_) => {
                 blocked_ticks += 1;
+                tick_blocked = true;
                 LtNavTwist::default()
             }
         };
@@ -417,6 +505,11 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
         min_clear = min_clear.min(clr);
         if clr < 0.0 {
             collisions += 1;
+        }
+        if tick % 2 == 0 {
+            if let Some(tw) = trace.as_mut() {
+                tw.write_frame(now_s, pos, yaw, exec, tick_blocked, clr < 0.0, false, 0, 0, &tick_lp, &[], &[]);
+            }
         }
         time_s = now_s;
     }
@@ -1160,6 +1253,11 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
     let mut blocked_ticks = 0usize;
     let mut last_replan_s = -10.0_f64;
     let mut backup_ticks = 0usize;
+    let mut trace = if with_glass && (wall_half_y - 1.35).abs() < 0.05 {
+        TraceWriter::open(if proprio_enabled { "s4c_after" } else { "s4c_before" })
+    } else {
+        None
+    };
 
     for tick in 0..1500 {
         let now_s = tick as f64 * DT;
@@ -1168,6 +1266,7 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
             let cloud = make_cloud_from_xyzh(&pts, now_s + 1.0);
             scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
         }
+        let mut tick_lp: Vec<[f64; 3]> = Vec::new();
         let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
             backup_ticks -= 1;
             (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
@@ -1194,9 +1293,15 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
                 Mppi3dStepOutcome::Reached => {
                     reached = true;
                     time_s = now_s;
+                    if let Some(tw) = trace.as_mut() {
+                        tw.write_frame(now_s, pos, yaw, exec, false, false, true, 0, scene.virtual_barrier_inject_count(), &[], &[], scene.virtual_barrier_points());
+                    }
                     break;
                 }
-                Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+                Mppi3dStepOutcome::Command { twist, local_path, .. } => {
+                    tick_lp = local_path;
+                    (twist, false, false)
+                }
                 Mppi3dStepOutcome::Blocked(_) => {
                     blocked_ticks += 1;
                     (LtNavTwist::default(), true, true)
@@ -1224,7 +1329,8 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
         // resolve penetration via normal pushback along -X so the body can never pass through
         // the glass while still allowing realistic pivoting/sliding along the glass surface.
         let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
-        if with_glass && nxt_clr < 0.0 {
+        let hit_glass = with_glass && nxt_clr < 0.0;
+        if hit_glass {
             glass_contact_ticks += 1;
             let push_dir = if pos[0] <= 0.5 * (glass.x0 + glass.x1) { -1.0 } else { 1.0 };
             let resolved = [next_pos[0] + push_dir * (-nxt_clr + 1e-4), next_pos[1], next_pos[2]];
@@ -1241,6 +1347,24 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
             exec = next_exec;
         }
         let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        if tick % 2 == 0 {
+            if let Some(tw) = trace.as_mut() {
+                tw.write_frame(
+                    now_s,
+                    pos,
+                    yaw,
+                    exec,
+                    safety_stopped,
+                    hit_glass,
+                    false,
+                    0,
+                    scene.virtual_barrier_inject_count(),
+                    &tick_lp,
+                    &[],
+                    scene.virtual_barrier_points(),
+                );
+            }
+        }
         time_s = now_s;
     }
 
@@ -1830,6 +1954,7 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
     let mut blocked_ticks = 0usize;
     let mut last_replan_s = -10.0_f64;
     let mut backup_ticks = 0usize;
+    let mut trace = TraceWriter::open(if specular_enabled { "s5b_after" } else { "s5b_before" });
 
     for tick in 0..1500 {
         let now_s = tick as f64 * DT;
@@ -1838,6 +1963,7 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
             let cloud = make_cloud_from_xyzi(&pts, now_s + 1.0);
             scene.ingest_cloud(pos, &cloud, now_s + 1.0, now_s + 1.0);
         }
+        let mut tick_lp: Vec<[f64; 3]> = Vec::new();
         let (cmd, safety_stopped, need_replan) = if backup_ticks > 0 {
             backup_ticks -= 1;
             (LtNavTwist { vx: -0.26, vy: 0.0, wz: 0.0 }, false, false)
@@ -1864,9 +1990,28 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
                 Mppi3dStepOutcome::Reached => {
                     reached = true;
                     time_s = now_s;
+                    if let Some(tw) = trace.as_mut() {
+                        tw.write_frame(
+                            now_s,
+                            pos,
+                            yaw,
+                            exec,
+                            false,
+                            false,
+                            true,
+                            scene.specular_glass_confirmed_total(),
+                            scene.virtual_barrier_inject_count(),
+                            &[],
+                            scene.specular_glass_points(),
+                            scene.virtual_barrier_points(),
+                        );
+                    }
                     break;
                 }
-                Mppi3dStepOutcome::Command { twist, .. } => (twist, false, false),
+                Mppi3dStepOutcome::Command { twist, local_path, .. } => {
+                    tick_lp = local_path;
+                    (twist, false, false)
+                }
                 Mppi3dStepOutcome::Blocked(_) => {
                     blocked_ticks += 1;
                     (LtNavTwist::default(), true, true)
@@ -1891,7 +2036,8 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
 
         // Enforce rigid glass wall contact along normal Y.
         let nxt_clr = twin_cyl_clearance(next_pos, next_yaw, &[glass]);
-        if nxt_clr < 0.0 {
+        let hit_glass = nxt_clr < 0.0;
+        if hit_glass {
             glass_contact_ticks += 1;
             let push_dir = if pos[1] <= 0.5 * (glass.y0 + glass.y1) { -1.0 } else { 1.0 };
             let resolved = [next_pos[0], next_pos[1] + push_dir * (-nxt_clr + 1e-4), next_pos[2]];
@@ -1908,6 +2054,24 @@ fn run_s5b_glass_corridor_turn(specular_enabled: bool, proprio_enabled: bool, la
             exec = next_exec;
         }
         let _ = scene.record_proprioceptive_feedback(pos, yaw, cmd, safety_stopped, now_s + 1.0);
+        if tick % 2 == 0 {
+            if let Some(tw) = trace.as_mut() {
+                tw.write_frame(
+                    now_s,
+                    pos,
+                    yaw,
+                    exec,
+                    safety_stopped,
+                    hit_glass,
+                    false,
+                    scene.specular_glass_confirmed_total(),
+                    scene.virtual_barrier_inject_count(),
+                    &tick_lp,
+                    scene.specular_glass_points(),
+                    scene.virtual_barrier_points(),
+                );
+            }
+        }
         time_s = now_s;
     }
 
