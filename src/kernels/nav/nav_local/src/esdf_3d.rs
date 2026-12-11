@@ -1859,6 +1859,141 @@ impl LocalEsdf3d {
         };
         df.min(dr)
     }
+
+    /// 4-wide SoA pitched twin-cylinder ESDF lookup for SIMD-vectorized 3D stair/ramp rollouts.
+    /// Mathematically identical to calling `twin_cylinder_distance_pitched` 4 times.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn twin_cylinder_distance_pitched_4(
+        &self,
+        x: [f64; 4],
+        y: [f64; 4],
+        z: [f64; 4],
+        ox: [f64; 4],
+        oy: [f64; 4],
+        z_half_delta: [f64; 4],
+    ) -> [f32; 4] {
+        if !self.valid {
+            return [self.max_dist_m; 4];
+        }
+        if !self.gfp_identity {
+            let mut out = [self.max_dist_m; 4];
+            for i in 0..4 {
+                let gp = self.to_grid_point([x[i], y[i], z[i]]);
+                let gox = self.gfp_cos * ox[i] - self.gfp_sin * oy[i];
+                let goy = self.gfp_sin * ox[i] + self.gfp_cos * oy[i];
+                let fz = gp[2] + z_half_delta[i];
+                let rz = gp[2] - z_half_delta[i];
+                let df = if self.gz_in_solved_band(fz) {
+                    let (z0, z1, tz) = self.z_interp_params(fz);
+                    self.distance_grid_xy(gp[0] + gox, gp[1] + goy, z0, z1, tz)
+                } else {
+                    self.out_of_band_dist_m
+                };
+                let dr = if self.gz_in_solved_band(rz) {
+                    let (z0, z1, tz) = self.z_interp_params(rz);
+                    self.distance_grid_xy(gp[0] - gox, gp[1] - goy, z0, z1, tz)
+                } else {
+                    self.out_of_band_dist_m
+                };
+                out[i] = df.min(dr);
+            }
+            return out;
+        }
+        let inv_res = self.inv_res;
+        let orig_x = self.origin_center[0];
+        let orig_y = self.origin_center[1];
+        let orig_z = self.origin_center[2];
+        let max_x_f32 = self.max_x_f32;
+        let max_y_f32 = self.max_y_f32;
+        let max_x_oob = max_x_f32 + 1.0;
+        let max_y_oob = max_y_f32 + 1.0;
+        let nx = self.nx;
+        let max_x_idx = nx - 2;
+        let max_y_idx = self.ny - 2;
+        let plane = nx * self.ny;
+        let lo = self.solved_z_lo;
+        let hi = self.solved_z_hi;
+        let lo_f = lo as f32;
+        let hi_f = hi as f32;
+        let same_mask = self.same_as_next_z_mask;
+        let dist = &self.dist;
+        let max_d = self.max_dist_m;
+        let oob_d = self.out_of_band_dist_m;
+
+        let eval_4 = |px: [f64; 4], py: [f64; 4], pz: [f64; 4]| -> [f32; 4] {
+            let mut out = [max_d; 4];
+            for i in 0..4 {
+                if !self.gz_in_solved_band(pz[i]) {
+                    out[i] = oob_d;
+                    continue;
+                }
+                let fx = ((px[i] - orig_x) as f32) * inv_res;
+                let fy = ((py[i] - orig_y) as f32) * inv_res;
+                if fx < -1.0 || fy < -1.0 || fx > max_x_oob || fy > max_y_oob {
+                    continue;
+                }
+                let cx = fx.clamp(0.0, max_x_f32);
+                let cy = fy.clamp(0.0, max_y_f32);
+                let x0 = (cx as usize).min(max_x_idx);
+                let y0 = (cy as usize).min(max_y_idx);
+                let tx = cx - x0 as f32;
+                let ty = cy - y0 as f32;
+
+                let fz = ((pz[i] - orig_z) as f32) * inv_res;
+                let cz = fz.clamp(lo_f, hi_f);
+                let z0 = (cz as usize).clamp(lo, hi);
+                let z1 = (z0 + 1).min(hi);
+                let z0_base = z0 * plane;
+                let r00 = z0_base + y0 * nx + x0;
+                let s0 = &dist[r00..r00 + nx + 2];
+                let a0 = s0[0] + tx * (s0[1] - s0[0]);
+                let a1 = s0[nx] + tx * (s0[nx + 1] - s0[nx]);
+                let c0 = a0 + ty * (a1 - a0);
+                if z0 == z1 || (same_mask & (1u32 << z0)) != 0 {
+                    out[i] = c0;
+                    continue;
+                }
+                let tz = cz - z0 as f32;
+                if tz <= 1e-5 {
+                    out[i] = c0;
+                    continue;
+                }
+                let r00_1 = z1 * plane + y0 * nx + x0;
+                let s1 = &dist[r00_1..r00_1 + nx + 2];
+                let b0 = s1[0] + tx * (s1[1] - s1[0]);
+                let b1 = s1[nx] + tx * (s1[nx + 1] - s1[nx]);
+                let c1 = b0 + ty * (b1 - b0);
+                let lin = c0 + tz * (c1 - c0);
+                let c_near = if tz < 0.5 { c0 } else { c1 };
+                out[i] = lin.min(c_near);
+            }
+            out
+        };
+
+        let mut fx = [0.0; 4];
+        let mut fy = [0.0; 4];
+        let mut fz = [0.0; 4];
+        let mut rx = [0.0; 4];
+        let mut ry = [0.0; 4];
+        let mut rz = [0.0; 4];
+        for i in 0..4 {
+            fx[i] = x[i] + ox[i];
+            fy[i] = y[i] + oy[i];
+            fz[i] = z[i] + z_half_delta[i];
+            rx[i] = x[i] - ox[i];
+            ry[i] = y[i] - oy[i];
+            rz[i] = z[i] - z_half_delta[i];
+        }
+        let df = eval_4(fx, fy, fz);
+        let dr = eval_4(rx, ry, rz);
+        [
+            df[0].min(dr[0]),
+            df[1].min(dr[1]),
+            df[2].min(dr[2]),
+            df[3].min(dr[3]),
+        ]
+    }
 }
 
 /// Exact O(n) 1D integer-squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012)

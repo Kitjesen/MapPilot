@@ -2,7 +2,23 @@
 
 use super::*;
 
-/// Precomputed branchless deadband-ramp parameters for zero-division 4-wide SIMD rollout kinematics.
+#[inline(always)]
+fn push_top3(top: &mut [f64; 3], v: f64) {
+    if v > top[2] {
+        if v > top[0] {
+            top[2] = top[1];
+            top[1] = top[0];
+            top[0] = v;
+        } else if v > top[1] {
+            top[2] = top[1];
+            top[1] = v;
+        } else {
+            top[2] = v;
+        }
+    }
+}
+
+/// Precomputed branchless deadband-ramp + FDC-MPPI disturbance-gain parameters for 4-wide SIMD.
 #[derive(Clone, Copy)]
 struct ActuatorFast {
     vx_lo: f64,
@@ -11,12 +27,14 @@ struct ActuatorFast {
     vy_inv: f64,
     wz_lo: f64,
     wz_inv: f64,
+    vx_gain: f64,
     vy_gain: f64,
+    wz_gain: f64,
 }
 
 impl ActuatorFast {
     #[inline(always)]
-    fn from_model(m: ActuatorModel) -> Self {
+    fn from_model(m: ActuatorModel, disturb_gain: [f64; 3]) -> Self {
         let ramp = |db: f64| -> (f64, f64) {
             if !db.is_finite() || db <= 1e-9 {
                 // `((|u| - (-1.0)) * 1.0).clamp(0.0, 1.0) == 1.0` branchlessly for any finite `u`.
@@ -30,11 +48,10 @@ impl ActuatorFast {
         let (vx_lo, vx_inv) = ramp(m.vx_deadband);
         let (vy_lo, vy_inv) = ramp(m.vy_deadband);
         let (wz_lo, wz_inv) = ramp(m.wz_deadband);
-        let vy_gain = if m.vy_gain.is_finite() {
-            m.vy_gain.max(0.0)
-        } else {
-            0.0
-        };
+        let gx = if disturb_gain[0].is_finite() { disturb_gain[0].clamp(0.5, 1.5) } else { 1.0 };
+        let gy_base = if m.vy_gain.is_finite() { m.vy_gain.max(0.0) } else { 0.0 };
+        let gy = gy_base * if disturb_gain[1].is_finite() { disturb_gain[1].clamp(0.5, 1.5) } else { 1.0 };
+        let gw = if disturb_gain[2].is_finite() { disturb_gain[2].clamp(0.5, 1.5) } else { 1.0 };
         Self {
             vx_lo,
             vx_inv,
@@ -42,7 +59,9 @@ impl ActuatorFast {
             vy_inv,
             wz_lo,
             wz_inv,
-            vy_gain,
+            vx_gain: gx,
+            vy_gain: gy,
+            wz_gain: gw,
         }
     }
 
@@ -55,7 +74,11 @@ impl ActuatorFast {
         let uw = ((cmd[2].abs() - self.wz_lo) * self.wz_inv).clamp(0.0, 1.0);
         let wz_g = uw * uw * (3.0 - 2.0 * uw);
         let eff_wz_g = wz_g + vx_g.max(vy_g) * (1.0 - wz_g);
-        [cmd[0] * vx_g, cmd[1] * vy_g * self.vy_gain, cmd[2] * eff_wz_g]
+        [
+            cmd[0] * vx_g * self.vx_gain,
+            cmd[1] * vy_g * self.vy_gain,
+            cmd[2] * eff_wz_g * self.wz_gain,
+        ]
     }
 }
 
@@ -275,11 +298,11 @@ impl Mppi3dController {
         let mut k = range.start;
         let end = range.end;
         if FLAT_FAST
-            && !HAS_PREDS
             && !RELAXED_DYN
             && !ctx.in_start_margin
             && !ctx.in_stair_regime
             && !ctx.reverse_yield
+            && (!HAS_PREDS || ctx.grid.grid.predictions().len() <= MAX_FAST_PREDS)
         {
             while k + 4 <= end {
                 let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
@@ -287,7 +310,49 @@ impl Mppi3dController {
                 } else {
                     INFEASIBLE_COST
                 };
-                let evals = self.eval_batch4_flat(
+                let evals = self.eval_batch4_flat::<HAS_PREDS>(
+                    [
+                        &self.candidates[k],
+                        &self.candidates[k + 1],
+                        &self.candidates[k + 2],
+                        &self.candidates[k + 3],
+                    ],
+                    ctx,
+                    cost_cutoff,
+                );
+                for (l, eval) in evals.into_iter().enumerate() {
+                    let idx = k + l;
+                    self.feasible[idx] = eval.feasible;
+                    self.costs[idx] = eval.cost;
+                    self.lateral_bias[idx] = eval.lateral_bias;
+                    if eval.feasible {
+                        *feasible_count += 1;
+                        if eval.cost < *min_cost {
+                            *min_cost = eval.cost;
+                            *best_k = Some(idx);
+                            *best_eval = eval;
+                        }
+                    }
+                }
+                k += 4;
+            }
+        } else if !FLAT_FAST
+            && !HAS_PREDS
+            && !RELAXED_DYN
+            && !ctx.in_start_margin
+            && !ctx.reverse_yield
+            && ctx.flat_plane.is_none()
+            && ctx.flat_z_slice.is_none()
+            && ctx.flat_occ_z.is_none()
+            && ctx.esdf_valid
+        {
+            while k + 4 <= end {
+                let cost_cutoff = if *min_cost < INFEASIBLE_COST * 0.5 {
+                    *min_cost + prune_margin
+                } else {
+                    INFEASIBLE_COST
+                };
+                let evals = self.eval_batch4_3d(
                     [
                         &self.candidates[k],
                         &self.candidates[k + 1],
@@ -341,10 +406,10 @@ impl Mppi3dController {
         }
     }
 
-    /// 4-wide SoA SIMD-vectorized flat-floor rollout evaluator.
-    /// Mathematically equivalent to `evaluate_rollout_impl::<true, false, false, false, false>`
-    /// (verified to `< 1e-10` by `batch4_matches_scalar_rollout_exact`).
-    pub(super) fn eval_batch4_flat(
+    /// 4-wide SoA SIMD-vectorized flat-floor rollout evaluator (both static and dynamic).
+    /// Mathematically equivalent to `evaluate_rollout_impl::<true, HAS_PREDS, false, false, false>`
+    /// (verified to `< 1e-10` by `batch4_matches_scalar_rollout_exact` and `batch4_dynamic_matches_scalar_rollout_exact`).
+    pub(super) fn eval_batch4_flat<const HAS_PREDS: bool>(
         &self,
         seqs: [&[[f64; 3]; HORIZON_STEPS]; 4],
         ctx: &RolloutCtx<'_>,
@@ -356,8 +421,12 @@ impl Mppi3dController {
 
         let fp = ctx.flat_plane.unwrap();
         let focc = ctx.flat_occ_plane.unwrap();
-        let act = ActuatorFast::from_model(ctx.actuator);
+        let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain);
         let lag_alpha = ctx.actuator.lag_alpha(DT);
+        let cached_preds = &self.pred_cache[..self.pred_cache_len];
+        let inflight_vx = ctx.inflight_u[0];
+        let delay_frac = ctx.delay_frac;
+        let start_z = ctx.start_pos[2];
 
         let start_x = ctx.start_pos[0];
         let start_y = ctx.start_pos[1];
@@ -412,6 +481,7 @@ impl Mppi3dController {
         let mut prev_wz = [self.last_cmd.wz; 4];
         let mut cost = [0.0_f64; 4];
         let mut min_clr = [f64::INFINITY; 4];
+        let mut risk_top = [[0.0_f64; 3]; 4];
         let mut lat_sum = [0.0_f64; 4];
         let mut last_s = [ctx.start_s; 4];
         let mut last_tc = [ctx.start_cy; 4];
@@ -440,7 +510,12 @@ impl Mppi3dController {
                     vx[l] = u[0];
                     vy[l] = u[1];
                     wz[l] = u[2];
-                    let tgt = act.effective_twist(u);
+                    let act_vx = if HAS_PREDS && t == 0 && delay_frac > 0.0 && inflight_vx > u[0] + 0.10 {
+                        delay_frac * inflight_vx + (1.0 - delay_frac) * u[0]
+                    } else {
+                        u[0]
+                    };
+                    let tgt = act.effective_twist([act_vx, u[1], u[2]]);
                     ex_vx[l] += lag_alpha * (tgt[0] - ex_vx[l]);
                     ex_vy[l] += lag_alpha * (tgt[1] - ex_vy[l]);
                     ex_wz[l] += lag_alpha * (tgt[2] - ex_wz[l]);
@@ -472,7 +547,12 @@ impl Mppi3dController {
                     vx[l] = u[0];
                     vy[l] = u[1];
                     wz[l] = u[2];
-                    let tgt = act.effective_twist(u);
+                    let act_vx = if HAS_PREDS && t == 0 && delay_frac > 0.0 && inflight_vx > u[0] + 0.10 {
+                        delay_frac * inflight_vx + (1.0 - delay_frac) * u[0]
+                    } else {
+                        u[0]
+                    };
+                    let tgt = act.effective_twist([act_vx, u[1], u[2]]);
                     ex_vx[l] += lag_alpha * (tgt[0] - ex_vx[l]);
                     ex_vy[l] += lag_alpha * (tgt[1] - ex_vy[l]);
                     ex_wz[l] += lag_alpha * (tgt[2] - ex_wz[l]);
@@ -528,7 +608,7 @@ impl Mppi3dController {
                         alive_count -= 1;
                         continue;
                     }
-                    if t < 6 && cyl_off >= 0.12 && speed_sq[l] > 0.30 {
+                    if !HAS_PREDS && t < 6 && cyl_off >= 0.12 && speed_sq[l] > 0.30 {
                         let mrx = (0.5 * (prev_x[l] + x[l]) - start_x) as f32;
                         let mry = (0.5 * (prev_y[l] + y[l]) - start_y) as f32;
                         let mox = (cyl_off * mc[l]) as f32;
@@ -579,15 +659,150 @@ impl Mppi3dController {
                 }
             }
 
+            // 3b. 4-wide shared-prediction dynamic obstacle gate & DRA-MPPI risk (compiled out when HAS_PREDS=false).
+            if HAS_PREDS {
+                let mut fx = [0.0_f64; 4];
+                let mut fy = [0.0_f64; 4];
+                let mut rx = [0.0_f64; 4];
+                let mut ry = [0.0_f64; 4];
+                for l in 0..4 {
+                    let ox = cyl_off * cy[l];
+                    let oy = cyl_off * sy[l];
+                    fx[l] = x[l] + ox;
+                    fy[l] = y[l] + oy;
+                    rx[l] = x[l] - ox;
+                    ry[l] = y[l] - oy;
+                }
+                let mut mid_ready = false;
+                let mut mfx = [0.0_f64; 4];
+                let mut mfy = [0.0_f64; 4];
+                let mut mrx = [0.0_f64; 4];
+                let mut mry = [0.0_f64; 4];
+                for pred in cached_preds {
+                    if start_z < pred.min_z || start_z > pred.max_z {
+                        continue;
+                    }
+                    let [px, py] = pred.end_xy[t];
+                    let cull_sq = if t < 4 {
+                        pred.broad_cull_early_sq
+                    } else {
+                        pred.broad_cull_sq
+                    };
+                    let mut hit_mask = 0u8;
+                    for l in 0..4 {
+                        if alive[l] {
+                            let dcx = x[l] - px;
+                            let dcy = y[l] - py;
+                            if dcx * dcx + dcy * dcy < cull_sq {
+                                hit_mask |= 1u8 << l;
+                            }
+                        }
+                    }
+                    if hit_mask == 0 {
+                        continue;
+                    }
+                    if !mid_ready {
+                        for l in 0..4 {
+                            let mx = 0.5 * (prev_x[l] + x[l]);
+                            let my = 0.5 * (prev_y[l] + y[l]);
+                            let mox = cyl_off * mc[l];
+                            let moy = cyl_off * ms[l];
+                            mfx[l] = mx + mox;
+                            mfy[l] = my + moy;
+                            mrx[l] = mx - mox;
+                            mry[l] = my - moy;
+                        }
+                        mid_ready = true;
+                    }
+                    let [px_m, py_m] = pred.mid_xy[t];
+                    for l in 0..4 {
+                        if (hit_mask & (1u8 << l)) == 0 {
+                            continue;
+                        }
+                        let d_mid_sq = ((mfx[l] - px_m) * (mfx[l] - px_m)
+                            + (mfy[l] - py_m) * (mfy[l] - py_m))
+                            .min(
+                                (mrx[l] - px_m) * (mrx[l] - px_m)
+                                    + (mry[l] - py_m) * (mry[l] - py_m),
+                            );
+                        let d_end_sq = ((fx[l] - px) * (fx[l] - px) + (fy[l] - py) * (fy[l] - py))
+                            .min((rx[l] - px) * (rx[l] - px) + (ry[l] - py) * (ry[l] - py));
+                        let d_dyn_sq = d_mid_sq.min(d_end_sq);
+                        if d_dyn_sq <= pred.hard_r_sq {
+                            if t < 10 {
+                                alive[l] = false;
+                                alive_count -= 1;
+                                continue;
+                            }
+                            let d_dyn = d_dyn_sq.sqrt();
+                            let pen = (pred.hard_r - d_dyn) * (1.0 / 0.25);
+                            cost[l] += (140.0 + 360.0 * pen * pen) * DT;
+                        } else if d_dyn_sq < pred.dyn_buf_sq {
+                            let d_dyn = d_dyn_sq.sqrt();
+                            let pen = (pred.dyn_buf - d_dyn) * (1.0 / 0.42);
+                            cost[l] += 22.0 * pen * pen * DT;
+                            if d_dyn < pred.near_r {
+                                let npen = (pred.near_r - d_dyn) * (1.0 / 0.08);
+                                cost[l] += 60.0 * npen * npen * DT;
+                            }
+                        }
+                        if t < 4 {
+                            let [sx0, sy0] = pred.start_xy;
+                            let d_stop0_sq = ((fx[l] - sx0) * (fx[l] - sx0)
+                                + (fy[l] - sy0) * (fy[l] - sy0))
+                                .min(
+                                    (rx[l] - sx0) * (rx[l] - sx0)
+                                        + (ry[l] - sy0) * (ry[l] - sy0),
+                                );
+                            if d_stop0_sq < pred.stop_r_sq {
+                                let spen = (pred.stop_r - d_stop0_sq.sqrt()) * (1.0 / 0.16);
+                                cost[l] += 45.0 * spen * spen * DT;
+                            }
+                        }
+                        if pred.has_tube && d_end_sq < pred.tube_cull_r_sq {
+                            let u_proj = (((x[l] - px) * pred.rdx + (y[l] - py) * pred.rdy)
+                                * pred.inv_rlen_sq)
+                                .clamp(0.0, 1.0);
+                            let qx = px + u_proj * pred.rdx;
+                            let qy = py + u_proj * pred.rdy;
+                            let d_tube_sq = ((fx[l] - qx) * (fx[l] - qx)
+                                + (fy[l] - qy) * (fy[l] - qy))
+                                .min(
+                                    (rx[l] - qx) * (rx[l] - qx) + (ry[l] - qy) * (ry[l] - qy),
+                                );
+                            if d_tube_sq < pred.tube_r_sq {
+                                let tpen = (pred.tube_r - d_tube_sq.sqrt()) * pred.inv_tube_r;
+                                cost[l] += 28.0 * tpen * tpen * DT;
+                            }
+                        }
+                    }
+                    if alive_count == 0 {
+                        break;
+                    }
+                }
+                if alive_count == 0 {
+                    break;
+                }
+            }
+
             // 4. Stage critics + sqrt-free lossless Euclidean branch-and-bound pruning.
-            let step_w = if ref_blocked || aligning {
+            let step_w = if HAS_PREDS {
+                if t == 0 { 0.65 } else { 0.35 }
+            } else if ref_blocked || aligning {
                 if t == 0 { 0.85 } else { 0.55 }
             } else if t == 0 {
                 2.8
             } else {
                 0.85
             };
-            let wz_flip_pen = if t == 0 { 0.9 } else { 0.25 };
+            let wz_flip_pen = if HAS_PREDS {
+                0.20
+            } else if t == 0 {
+                0.9
+            } else {
+                0.25
+            };
+            let side_w = if HAS_PREDS { 5.5 } else { 0.9 };
             let rem_dist = ((HORIZON_STEPS - 1 - t) as f64) * v_bound_dt;
 
             for l in 0..4 {
@@ -622,7 +837,9 @@ impl Mppi3dController {
                     c += esdf_soft_scale * 6.5 * pen * pen * DT;
                     if clr < crit_margin {
                         let cpen = (crit_margin - clr) * inv_crit;
-                        c += esdf_soft_scale * 22.0 * cpen * cpen * DT;
+                        let r_crit = cpen * cpen;
+                        push_top3(&mut risk_top[l], r_crit);
+                        c += esdf_soft_scale * 22.0 * r_crit * DT;
                     }
                 }
                 if t < 5 && speed_sq[l] > 0.0225 {
@@ -665,6 +882,409 @@ impl Mppi3dController {
 
                 let cos_yaw_diff = (cy[l] * tc + sy[l] * ts).clamp(-1.0, 1.0);
                 c += 2.2 * (1.0 - cos_yaw_diff) * DT;
+                if !HAS_PREDS && !ref_blocked && cos_yaw_diff < COS_MISALIGN_THR && vx[l] > 0.05 {
+                    let excess = cos_yaw_diff.acos() - 1.02;
+                    c += 8.0 * excess * vx[l] * DT;
+                }
+
+                c += (3.5 * (vy[l] * vy[l]) + 0.45 * (wz[l] * wz[l])) * DT;
+                let dvx = vx[l] - prev_vx[l];
+                let dvy = vy[l] - prev_vy[l];
+                let dwz = wz[l] - prev_wz[l];
+                c += step_w * (1.2 * (dvx * dvx + dvy * dvy) + 1.4 * (dwz * dwz));
+                if prev_wz[l].abs() > 0.10 && wz[l] * prev_wz[l] < -0.01 {
+                    c += wz_flip_pen;
+                }
+                prev_vx[l] = vx[l];
+                prev_vy[l] = vy[l];
+                prev_wz[l] = wz[l];
+
+                if detour_side != 0 && signed_cross[l].abs() > 0.06 {
+                    if signed_cross[l] * (detour_side as f64) < 0.0 {
+                        c += side_w * signed_cross[l].abs() * DT;
+                    }
+                }
+                if align_turn_dir != 0 && wz[l] * (align_turn_dir as f64) < -0.05 {
+                    c += 1.5 * wz[l].abs() * DT;
+                }
+                cost[l] = c;
+
+                let gap = cost_cutoff - c;
+                if gap < 0.0 {
+                    alive[l] = false;
+                    alive_count -= 1;
+                } else {
+                    let dx_t = target_pt[0] - x[l];
+                    let dy_t = target_pt[1] - y[l];
+                    let max_d = rem_dist + gap * inv_target_w;
+                    if dx_t * dx_t + dy_t * dy_t > max_d * max_d {
+                        alive[l] = false;
+                        alive_count -= 1;
+                    }
+                }
+            }
+            if alive_count == 0 {
+                break;
+            }
+        }
+
+        let s_w = if ref_blocked { 11.0 } else { 9.5 };
+        let mut out = [RolloutEval {
+            feasible: false,
+            cost: INFEASIBLE_COST,
+            end_s: ctx.start_s,
+            end_goal_dist: 0.0,
+            min_clearance_m: 0.0,
+            lateral_bias: 0.0,
+            escaped_margin: false,
+        }; 4];
+        for l in 0..4 {
+            if !alive[l] {
+                out[l].end_s = last_s[l];
+                continue;
+            }
+            let s_remaining = (ctx.target_s - last_s[l]).max(0.0);
+            let dtx = target_pt[0] - x[l];
+            let dty = target_pt[1] - y[l];
+            let d_target = (dtx * dtx + dty * dty).sqrt();
+            let dgx = goal_xyz[0] - x[l];
+            let dgy = goal_xyz[1] - y[l];
+            let d_goal_end = (dgx * dgx + dgy * dgy).sqrt();
+            let mut c = cost[l] + s_w * s_remaining + target_w * d_target;
+            if d_goal_end < 1.2 {
+                c += 5.0 * d_goal_end;
+            }
+            let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end <= 0.5 * ctx.acc_rad {
+                ctx.goal_yaw_sc.unwrap_or((last_ts[l], last_tc[l]))
+            } else {
+                (last_ts[l], last_tc[l])
+            };
+            let cos_end_err = (ty_cos * cy[l] + ty_sin * sy[l]).clamp(-1.0, 1.0);
+            c += 1.6 * (1.0 - cos_end_err);
+            if last_s[l] < ctx.start_s - 0.05 {
+                c += 15.0 * (ctx.start_s - last_s[l]);
+            }
+            if ctx.cvar_w > 0.0 && risk_top[l][0] > 0.0 {
+                let cvar_mean = (risk_top[l][0] + risk_top[l][1] + risk_top[l][2]) * (1.0 / 3.0);
+                c += ctx.cvar_w * esdf_soft_scale * (cvar_mean + ctx.wasserstein_eps * risk_top[l][0]);
+            }
+            out[l] = RolloutEval {
+                feasible: true,
+                cost: c,
+                end_s: last_s[l],
+                end_goal_dist: d_goal_end,
+                min_clearance_m: if min_clr[l].is_finite() { min_clr[l] } else { 0.0 },
+                lateral_bias: lat_sum[l] / (HORIZON_STEPS as f64),
+                escaped_margin: false,
+            };
+        }
+        out
+    }
+
+    /// 4-wide SoA SIMD-vectorized 3D sloped/stair rollout evaluator (`FLAT_FAST=false, HAS_PREDS=false`).
+    /// Mathematically equivalent to `evaluate_rollout_impl::<false, false, false, false, false>`
+    /// (verified to `< 1e-10` by `batch4_stair_matches_scalar_rollout_exact`).
+    pub(super) fn eval_batch4_3d(
+        &self,
+        seqs: [&[[f64; 3]; HORIZON_STEPS]; 4],
+        ctx: &RolloutCtx<'_>,
+        cost_cutoff: f64,
+    ) -> [RolloutEval; 4] {
+        const PROX_DIST: f64 = 0.28;
+        const INV_PROX: f64 = 1.0 / PROX_DIST;
+        const DT: f64 = HORIZON_DT_S;
+
+        let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain);
+        let lag_alpha = ctx.actuator.lag_alpha(DT);
+        let in_stair = ctx.in_stair_regime;
+        let on_stair = ctx.on_stair_now;
+        let cyl_rad = ctx.cyl_rad;
+        let cyl_off = ctx.cyl_off;
+        let esdf_safe_shell = ctx.esdf_safe_shell;
+        let esdf_hard_reject = ctx.esdf_hard_reject;
+        let eff_esdf_margin = ctx.eff_esdf_margin;
+        let inv_margin = ctx.inv_margin;
+        let crit_margin = ctx.crit_margin;
+        let inv_crit = ctx.inv_crit;
+        let esdf_soft_scale = ctx.esdf_soft_scale;
+        let cross_w = ctx.cross_w;
+        let bypass_lat = ctx.bypass_lat;
+        let inv_two_acc = ctx.inv_two_acc;
+        let end_goal_s_thr = ctx.end_goal_s_thr;
+        let v_bound_dt = ctx.v_bound_dt;
+        let v_max = ctx.v_max;
+        let target_pt = ctx.target_pt;
+        let goal_xyz = ctx.goal_xyz;
+        let target_w = if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
+        let inv_target_w = 1.0 / target_w;
+        let ref_blocked = ctx.ref_blocked_ahead;
+        let aligning = self.aligning_heading;
+        let detour_side = self.detour_side;
+        let align_turn_dir = self.align_turn_dir;
+        let z_ref_offset = ctx.z_ref_offset;
+        let yaw_w = if on_stair || in_stair { 3.2 } else { 2.2 };
+        let grid = ctx.grid;
+        let esdf = ctx.esdf;
+
+        let mut x = [ctx.start_pos[0]; 4];
+        let mut y = [ctx.start_pos[1]; 4];
+        let mut z = [ctx.start_pos[2]; 4];
+        let mut yaw = [ctx.start_yaw; 4];
+        let mut cy = [ctx.start_cy; 4];
+        let mut sy = [ctx.start_sy; 4];
+        let mut ex_vx = [ctx.init_exec_u[0]; 4];
+        let mut ex_vy = [ctx.init_exec_u[1]; 4];
+        let mut ex_wz = [ctx.init_exec_u[2]; 4];
+        let mut prev_vx = [self.last_cmd.vx; 4];
+        let mut prev_vy = [self.last_cmd.vy; 4];
+        let mut prev_wz = [self.last_cmd.wz; 4];
+        let mut cost = [0.0_f64; 4];
+        let mut min_clr = [f64::INFINITY; 4];
+        let mut risk_top = [[0.0_f64; 3]; 4];
+        let mut lat_sum = [0.0_f64; 4];
+        let mut last_s = [ctx.start_s; 4];
+        let mut last_tc = [ctx.start_cy; 4];
+        let mut last_ts = [ctx.start_sy; 4];
+        let mut hint = [0usize; 4];
+        let mut alive = [true; 4];
+        let mut alive_count = 4usize;
+
+        for t in 0..HORIZON_STEPS {
+            let mut vx = [0.0_f64; 4];
+            let mut vy = [0.0_f64; 4];
+            let mut wz = [0.0_f64; 4];
+            let mut prev_x = [0.0_f64; 4];
+            let mut prev_y = [0.0_f64; 4];
+            let mut prev_z = [0.0_f64; 4];
+            let mut dtheta = [0.0_f64; 4];
+            let mut mc = [0.0_f64; 4];
+            let mut ms = [0.0_f64; 4];
+            let mut ox = [0.0_f64; 4];
+            let mut oy = [0.0_f64; 4];
+            let mut z_half = [0.0_f64; 4];
+            let mut pitch_sin = [0.0_f64; 4];
+            let mut s_cur = [0.0_f64; 4];
+            let mut cross_sq = [0.0_f64; 4];
+            let mut signed_cross = [0.0_f64; 4];
+            let mut raw_tc = [0.0_f64; 4];
+            let mut raw_ts = [0.0_f64; 4];
+            let mut eff_slope = [0.0_f64; 4];
+
+            for l in 0..4 {
+                if !alive[l] {
+                    continue;
+                }
+                let u = seqs[l][t];
+                vx[l] = u[0];
+                vy[l] = u[1];
+                wz[l] = u[2];
+                let tgt = if in_stair {
+                    [u[0] * act.vx_gain, u[1] * act.vy_gain, u[2] * act.wz_gain]
+                } else {
+                    act.effective_twist(u)
+                };
+                ex_vx[l] += lag_alpha * (tgt[0] - ex_vx[l]);
+                ex_vy[l] += lag_alpha * (tgt[1] - ex_vy[l]);
+                ex_wz[l] += lag_alpha * (tgt[2] - ex_wz[l]);
+
+                prev_x[l] = x[l];
+                prev_y[l] = y[l];
+                prev_z[l] = z[l];
+                dtheta[l] = ex_wz[l] * DT;
+                let half_d = 0.5 * dtheta[l];
+                let h2 = half_d * half_d;
+                let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+                let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+                mc[l] = cy[l] * ch - sy[l] * sh;
+                ms[l] = sy[l] * ch + cy[l] * sh;
+                x[l] += (ex_vx[l] * mc[l] - ex_vy[l] * ms[l]) * DT;
+                y[l] += (ex_vx[l] * ms[l] + ex_vy[l] * mc[l]) * DT;
+                cy[l] = mc[l] * ch - ms[l] * sh;
+                sy[l] = ms[l] * ch + mc[l] * sh;
+                yaw[l] += dtheta[l];
+
+                let (sc, csq, sgn, tc, ts, z_ref, slope_s, nh) =
+                    self.project_local(x[l], y[l], hint[l]);
+                hint[l] = nh;
+                s_cur[l] = sc;
+                cross_sq[l] = csq;
+                signed_cross[l] = sgn;
+                raw_tc[l] = tc;
+                raw_ts[l] = ts;
+                eff_slope[l] = slope_s;
+
+                let z_decay = (1.0 - (sc - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                let z_target = z_ref + z_ref_offset * z_decay;
+                let step_xy = (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]);
+                let max_dz = (step_xy * 0.85).clamp(0.015, 0.10);
+                z[l] += (z_target - z[l]).clamp(-max_dz, max_dz);
+                let bp = if slope_s.abs() > 0.02 {
+                    let cos_align = cy[l] * tc + sy[l] * ts;
+                    (slope_s * cos_align).clamp(-0.65, 0.65)
+                } else {
+                    0.0
+                };
+                pitch_sin[l] = bp;
+                ox[l] = cyl_off * cy[l];
+                oy[l] = cyl_off * sy[l];
+                z_half[l] = cyl_off * bp;
+            }
+
+            let step_esdf_f32 = if alive_count == 4 {
+                esdf.twin_cylinder_distance_pitched_4(x, y, z, ox, oy, z_half)
+            } else {
+                let mut d4 = [0.0_f32; 4];
+                for l in 0..4 {
+                    if alive[l] {
+                        d4[l] = esdf.twin_cylinder_distance_pitched(
+                            [x[l], y[l], z[l]],
+                            cy[l],
+                            sy[l],
+                            cyl_off,
+                            z_half[l],
+                        );
+                    }
+                }
+                d4
+            };
+
+            let step_w = if ref_blocked || aligning {
+                if t == 0 { 0.85 } else { 0.55 }
+            } else if t == 0 {
+                2.8
+            } else {
+                0.85
+            };
+            let wz_flip_pen = if t == 0 { 0.9 } else { 0.25 };
+            let rem_dist = ((HORIZON_STEPS - 1 - t) as f64) * v_bound_dt;
+
+            for l in 0..4 {
+                if !alive[l] {
+                    continue;
+                }
+                let step_esdf = step_esdf_f32[l] as f64;
+                if step_esdf < esdf_hard_reject {
+                    alive[l] = false;
+                    alive_count -= 1;
+                    continue;
+                }
+                let speed_sq = ex_vx[l] * ex_vx[l] + ex_vy[l] * ex_vy[l];
+                if step_esdf <= esdf_safe_shell {
+                    if grid.cylinder_occupancy_pitched(
+                        [x[l], y[l], z[l]],
+                        yaw[l],
+                        cy[l],
+                        sy[l],
+                        z_half[l],
+                    ) != 0
+                    {
+                        alive[l] = false;
+                        alive_count -= 1;
+                        continue;
+                    }
+                    if t < 6 && cyl_off >= 0.12 && speed_sq > 0.30 {
+                        if grid.cylinder_occupancy_pitched(
+                            [
+                                0.5 * (prev_x[l] + x[l]),
+                                0.5 * (prev_y[l] + y[l]),
+                                0.5 * (prev_z[l] + z[l]),
+                            ],
+                            yaw[l] - 0.5 * dtheta[l],
+                            mc[l],
+                            ms[l],
+                            z_half[l],
+                        ) != 0
+                        {
+                            alive[l] = false;
+                            alive_count -= 1;
+                            continue;
+                        }
+                    }
+                }
+
+                let clr = (step_esdf - cyl_rad).max(0.0);
+                if clr < min_clr[l] {
+                    min_clr[l] = clr;
+                }
+                last_s[l] = s_cur[l];
+                let (tc, ts) = if s_cur[l] >= end_goal_s_thr {
+                    let gx = goal_xyz[0] - x[l];
+                    let gy = goal_xyz[1] - y[l];
+                    let g2 = gx * gx + gy * gy;
+                    if g2 > 0.0036 {
+                        let inv_g = 1.0 / g2.sqrt();
+                        (gx * inv_g, gy * inv_g)
+                    } else {
+                        (raw_tc[l], raw_ts[l])
+                    }
+                } else {
+                    (raw_tc[l], raw_ts[l])
+                };
+                last_tc[l] = tc;
+                last_ts[l] = ts;
+                lat_sum[l] += signed_cross[l];
+
+                let cos_yaw_diff = (cy[l] * tc + sy[l] * ts).clamp(-1.0, 1.0);
+                if in_stair
+                    && eff_slope[l].abs() > 0.20
+                    && (vx[l].abs() > 0.05 || vy[l].abs() > 0.05)
+                    && cos_yaw_diff < 0.60
+                {
+                    alive[l] = false;
+                    alive_count -= 1;
+                    continue;
+                }
+
+                let mut c = cost[l];
+                if clr < eff_esdf_margin {
+                    let pen = (eff_esdf_margin - clr) * inv_margin;
+                    c += esdf_soft_scale * 6.5 * pen * pen * DT;
+                    if clr < crit_margin {
+                        let cpen = (crit_margin - clr) * inv_crit;
+                        let r_crit = cpen * cpen;
+                        push_top3(&mut risk_top[l], r_crit);
+                        c += esdf_soft_scale * 22.0 * r_crit * DT;
+                    }
+                }
+                if t < 5 && speed_sq > 0.0225 {
+                    let speed = speed_sq.sqrt();
+                    let d_stop = (speed * 0.22 + speed_sq * inv_two_acc).min(1.15);
+                    if clr <= d_stop + 0.08 {
+                        let ahead = cyl_off + d_stop;
+                        let d_stop_esdf = esdf.distance_m([
+                            x[l] + ahead * cy[l],
+                            y[l] + ahead * sy[l],
+                            z[l] + ahead * pitch_sin[l],
+                        ]) as f64;
+                        let d_stop_clear = d_stop_esdf - cyl_rad;
+                        if d_stop_clear < 0.08 {
+                            let bpen = (0.08 - d_stop_clear) * (1.0 / 0.16);
+                            c += esdf_soft_scale * 18.0 * bpen * bpen * DT;
+                        }
+                    }
+                    if clr < PROX_DIST {
+                        let v_allow = v_max * (0.48 + 0.52 * (clr * INV_PROX).clamp(0.0, 1.0));
+                        if speed > v_allow {
+                            let excess = speed - v_allow;
+                            c += 6.5 * excess * excess * DT;
+                        }
+                    }
+                } else if clr < PROX_DIST && speed_sq > 0.0 {
+                    let v_allow = v_max * (0.48 + 0.52 * (clr * INV_PROX).clamp(0.0, 1.0));
+                    if speed_sq > v_allow * v_allow {
+                        let excess = speed_sq.sqrt() - v_allow;
+                        c += 6.5 * excess * excess * DT;
+                    }
+                }
+
+                let cross_term = if bypass_lat != 0.0 {
+                    let d = signed_cross[l] - bypass_lat;
+                    d * d
+                } else {
+                    cross_sq[l]
+                };
+                c += cross_w * cross_term * DT;
+                c += yaw_w * (1.0 - cos_yaw_diff) * DT;
                 if !ref_blocked && cos_yaw_diff < COS_MISALIGN_THR && vx[l] > 0.05 {
                     let excess = cos_yaw_diff.acos() - 1.02;
                     c += 8.0 * excess * vx[l] * DT;
@@ -747,6 +1367,10 @@ impl Mppi3dController {
             if last_s[l] < ctx.start_s - 0.05 {
                 c += 15.0 * (ctx.start_s - last_s[l]);
             }
+            if ctx.cvar_w > 0.0 && risk_top[l][0] > 0.0 {
+                let cvar_mean = (risk_top[l][0] + risk_top[l][1] + risk_top[l][2]) * (1.0 / 3.0);
+                c += ctx.cvar_w * esdf_soft_scale * (cvar_mean + ctx.wasserstein_eps * risk_top[l][0]);
+            }
             out[l] = RolloutEval {
                 feasible: true,
                 cost: c,
@@ -819,15 +1443,18 @@ impl Mppi3dController {
 
         let mut cost = 0.0;
         let mut min_clearance = f64::INFINITY;
+        let mut risk_top = [0.0_f64; 3];
         let mut lat_sum = 0.0;
         let mut departed_to_free = !ctx.in_start_margin;
         let mut prev_u = [self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz];
         let mut exec_u = ctx.init_exec_u;
 
         let actuator = ctx.actuator;
-        let act_fast = ActuatorFast::from_model(actuator);
+        let act_fast = ActuatorFast::from_model(actuator, ctx.disturb_gain);
         let lag_alpha = actuator.lag_alpha(DT);
+        let vx_gain = act_fast.vx_gain;
         let vy_gain = act_fast.vy_gain;
+        let wz_gain = act_fast.wz_gain;
         const PROX_DIST: f64 = 0.28;
         const INV_PROX: f64 = 1.0 / PROX_DIST;
         const DT: f64 = HORIZON_DT_S;
@@ -940,7 +1567,7 @@ impl Mppi3dController {
                 vx
             };
             let target_u = if ctx.in_start_margin || ctx.in_stair_regime {
-                [act_vx, vy * vy_gain, wz]
+                [act_vx * vx_gain, vy * vy_gain, wz * wz_gain]
             } else {
                 act_fast.effective_twist([act_vx, vy, wz])
             };
@@ -1345,7 +1972,9 @@ impl Mppi3dController {
                 cost += ctx.esdf_soft_scale * 6.5 * pen * pen * DT;
                 if clearance < crit_margin {
                     let cpen = (crit_margin - clearance) * inv_crit;
-                    cost += ctx.esdf_soft_scale * 22.0 * cpen * cpen * DT;
+                    let r_crit = cpen * cpen;
+                    push_top3(&mut risk_top, r_crit);
+                    cost += ctx.esdf_soft_scale * 22.0 * r_crit * DT;
                 }
             }
             let speed_sq = exec_u[0] * exec_u[0] + exec_u[1] * exec_u[1];
@@ -1563,6 +2192,10 @@ impl Mppi3dController {
 
         if !ctx.reverse_yield && last_s < ctx.start_s - 0.05 {
             cost += 15.0 * (ctx.start_s - last_s);
+        }
+        if !ctx.reverse_yield && ctx.cvar_w > 0.0 && risk_top[0] > 0.0 {
+            let cvar_mean = (risk_top[0] + risk_top[1] + risk_top[2]) * (1.0 / 3.0);
+            cost += ctx.cvar_w * ctx.esdf_soft_scale * (cvar_mean + ctx.wasserstein_eps * risk_top[0]);
         }
 
         // A margin-start rollout that never reaches collision-free space is not a valid escape.

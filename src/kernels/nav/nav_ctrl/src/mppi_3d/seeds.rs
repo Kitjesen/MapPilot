@@ -27,8 +27,9 @@ impl Mppi3dController {
         }
         idx += 1;
 
-        // Seeds 1..=2: spatial pure-pursuit seeds at 2 speed scales (fast cold-start convergence).
-        for &v_scale in &[1.0_f64, 0.55] {
+        // Seeds 1..=2: Biased-MPPI (RA-L 2024, arXiv:2401.09241) dual ancillary pursuit seeds:
+        // full-speed agile pursuit (1.0x) + curvature-pre-shaped smooth corner entry (0.55x).
+        for &(v_scale, curv_shape) in &[(1.0_f64, false), (0.55, true)] {
             self.candidates[idx] = self.build_pursuit_seed(
                 pos,
                 start_cy,
@@ -38,6 +39,7 @@ impl Mppi3dController {
                 v_max * v_scale,
                 vy_max,
                 w_max,
+                curv_shape,
             );
             idx += 1;
         }
@@ -75,6 +77,7 @@ impl Mppi3dController {
     /// Append tight-space, dynamic-yield, strafe, and in-place turn seeds (runs BEFORE noise in
     /// cluttered/dynamic scenes so branch-and-bound prunes noise rollouts aggressively).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn append_extra_seeds(
         &mut self,
         start_idx: usize,
@@ -87,6 +90,8 @@ impl Mppi3dController {
         in_stair_regime: bool,
         bypass_lat: f64,
         start_esdf: f64,
+        ref_here_esdf: f64,
+        cyl_rad: f64,
     ) -> usize {
         let mut idx = start_idx;
         let max_seeds = K_MAX_SEEDS;
@@ -295,30 +300,39 @@ impl Mppi3dController {
         }
 
         // Closed-loop laterally-shifted shoulder-tracking seeds along `ref_local` normals.
-        let shoulder_specs: &[(f64, f64, f64)] = if in_stair_regime {
-            &[
-                (0.22_f64, 0.85_f64, 0.45_f64),
-                (-0.22, 0.85, 0.45),
-                (0.45, 0.85, 0.45),
-                (-0.45, 0.85, 0.45),
-                (0.62, 0.65, 0.40),
-                (-0.62, 0.65, 0.40),
-            ]
+        // In tight dynamic corridors (< ~2.0 m), adapt the mid-shoulder target inside the walls
+        // so MPPI always has a wall-safe passing shoulder without adding extra rollouts.
+        let mid_lat = if self.pred_cache_len > 0 && ref_here_esdf < cyl_rad + 0.72 {
+            (ref_here_esdf - cyl_rad - 0.10).clamp(0.46, 0.64)
         } else {
-            &[
-                (0.36_f64, 0.82_f64, 0.35_f64),
-                (-0.36, 0.82, 0.35),
-                (0.64, 0.90, 0.45),
-                (-0.64, 0.90, 0.45),
-                (0.85, 0.88, 0.60),
-                (-0.85, 0.88, 0.60),
-                (1.08, 0.85, 0.72),
-                (-1.08, 0.85, 0.72),
-                (0.62, 0.45, 0.35),
-                (-0.62, 0.45, 0.35),
-            ]
+            0.64
         };
-        for &(lat_off, v_frac, la_cut) in shoulder_specs {
+        let shoulder_specs: [(f64, f64, f64); 10] = [
+            (0.36_f64, 0.82_f64, 0.35_f64),
+            (-0.36, 0.82, 0.35),
+            (mid_lat, 0.90, 0.45),
+            (-mid_lat, 0.90, 0.45),
+            (0.85, 0.88, 0.60),
+            (-0.85, 0.88, 0.60),
+            (1.08, 0.85, 0.72),
+            (-1.08, 0.85, 0.72),
+            (mid_lat.min(0.62), 0.45, 0.35),
+            (-mid_lat.min(0.62), 0.45, 0.35),
+        ];
+        let stair_specs: [(f64, f64, f64); 6] = [
+            (0.22_f64, 0.85_f64, 0.45_f64),
+            (-0.22, 0.85, 0.45),
+            (0.45, 0.85, 0.45),
+            (-0.45, 0.85, 0.45),
+            (0.62, 0.65, 0.40),
+            (-0.62, 0.65, 0.40),
+        ];
+        let active_shoulders: &[(f64, f64, f64)] = if in_stair_regime {
+            &stair_specs
+        } else {
+            &shoulder_specs
+        };
+        for &(lat_off, v_frac, la_cut) in active_shoulders {
             if idx >= max_seeds {
                 break;
             }
@@ -773,6 +787,43 @@ impl Mppi3dController {
     }
 
 
+    /// Estimate upcoming horizontal path curvature `kappa` (rad/m) over `[s_cur, s_cur + 1.0 m]`
+    /// directly from precomputed unit tangents on `ref_local` (zero trig, zero allocation).
+    #[inline]
+    pub(super) fn ref_lookahead_kappa(&self, s_cur: f64) -> f64 {
+        if self.ref_is_straight || self.ref_len < 4 {
+            return 0.0;
+        }
+        let last = self.ref_len - 1;
+        let s0 = self.ref_local[0].s;
+        let i0 = (((s_cur - s0) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize)
+            .clamp(0, last as isize) as usize;
+        if i0 >= last {
+            return 0.0;
+        }
+        let ra = self.ref_local[i0];
+        let mut max_kappa = 0.0_f64;
+        for step in [3usize, 5usize] {
+            let ib = (i0 + step).min(last);
+            if ib <= i0 {
+                continue;
+            }
+            let rb = self.ref_local[ib];
+            let ds = rb.s - ra.s;
+            if ds < 0.20 {
+                continue;
+            }
+            let cos_b = (ra.tan_cos * rb.tan_cos + ra.tan_sin * rb.tan_sin).clamp(-1.0, 1.0);
+            if cos_b < 0.96 {
+                let kappa = (2.0 * (1.0 - cos_b)).max(0.0).sqrt() / ds;
+                if kappa > max_kappa {
+                    max_kappa = kappa;
+                }
+            }
+        }
+        max_kappa
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_pursuit_seed(
         &self,
@@ -784,6 +835,7 @@ impl Mppi3dController {
         v_cap: f64,
         vy_max: f64,
         w_max: f64,
+        curv_shape: bool,
     ) -> [[f64; 3]; HORIZON_STEPS] {
         let mut seq = [[0.0; 3]; HORIZON_STEPS];
         let mut sx = pos[0];
@@ -823,7 +875,20 @@ impl Mppi3dController {
             } else {
                 1.0 - (ay - 0.30) * (1.0 / 0.80)
             };
-            let vx = (v_cap * align_scale * (dist * (1.0 / 0.45)).clamp(0.25, 1.0)).clamp(0.0, v_cap);
+            let v_curv = if curv_shape {
+                let kappa = self.ref_lookahead_kappa(s_cur);
+                if kappa > 0.35 {
+                    (0.88 * w_max / kappa)
+                        .min((0.80 / kappa).sqrt())
+                        .clamp(0.45 * v_cap, v_cap)
+                } else {
+                    v_cap
+                }
+            } else {
+                v_cap
+            };
+            let vx =
+                (v_curv * align_scale * (dist * (1.0 / 0.45)).clamp(0.25, 1.0)).clamp(0.0, v_cap);
             let vy = if align_scale > 0.25 {
                 (0.45 * err_lat).clamp(-vy_max * 0.5, vy_max * 0.5)
             } else {
@@ -1420,7 +1485,7 @@ pub(super) fn build_noise_bank() -> Vec<[[f64; 3]; HORIZON_STEPS]> {
     let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
     let mut bank = vec![[[0.0; 3]; HORIZON_STEPS]; K_NOISE_TOTAL];
     // AR(1) temporal correlation produces smooth physical trajectories while preserving
-    // sharp t=0 evasive response for sudden dynamic cut-ins.
+    // sharp t=0 evasive response for sudden dynamic cut-ins and full-horizon turn variance.
     const ALPHA: f64 = 0.78;
     const BETA: f64 = 0.6257795; // sqrt(1 - 0.78^2)
 

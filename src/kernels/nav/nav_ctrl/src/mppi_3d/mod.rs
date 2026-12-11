@@ -78,6 +78,12 @@ pub struct Mppi3dConfig {
     pub dial_anneal_enabled: bool,
     /// Enable ESDF-guided C-Free medial-axis sampling (CFU-MPPI, ICRA 2026 arXiv:2510.16905).
     pub cfree_sampling_enabled: bool,
+    /// Enable ITAC information-theoretic ESS-adaptive final softmax temperature (2025-2026).
+    pub adaptive_ess_temp_enabled: bool,
+    /// DR2-MPPI / DRA-MPPI tight-proximity tail-risk weight (`0.0` disables tail-risk term).
+    pub cvar_risk_weight: f64,
+    /// Enable FDC-MPPI (IROS 2026) online odometry disturbance-gain compensation in rollouts.
+    pub disturbance_comp_enabled: bool,
     /// Quadruped RL locomotion deadband, lateral gain, and first-order lag model.
     pub actuator: ActuatorModel,
 }
@@ -99,6 +105,9 @@ impl Default for Mppi3dConfig {
             temperature: 0.45,
             dial_anneal_enabled: true,
             cfree_sampling_enabled: true,
+            adaptive_ess_temp_enabled: false,
+            cvar_risk_weight: 0.0,
+            disturbance_comp_enabled: true,
             actuator: ActuatorModel::quadruped_default(),
         }
     }
@@ -246,6 +255,8 @@ struct RolloutCtx<'a> {
     crit_margin: f64,
     inv_crit: f64,
     esdf_soft_scale: f64,
+    cvar_w: f64,
+    wasserstein_eps: f64,
     cross_w: f64,
     inv_two_acc: f64,
     end_goal_s_thr: f64,
@@ -255,6 +266,7 @@ struct RolloutCtx<'a> {
     flat_occ_plane: Option<FlatOccPlane<'a>>,
     flat_occ_z: Option<usize>,
     actuator: ActuatorModel,
+    disturb_gain: [f64; 3],
     grid: &'a ScanGridView<'a>,
     esdf: &'a LocalEsdf3d,
 }
@@ -309,6 +321,12 @@ pub struct Mppi3dController {
     detour_side: i8,
     detour_hold_until_s: f64,
     consecutive_blocked: u32,
+    /// FDC-MPPI (IROS 2026) online body-frame tracking gain `[gx, gy, gwz]` adapting rollouts
+    /// to RL locomotion policy response, stair drag, payload, or floor slip.
+    disturb_gain: [f64; 3],
+    disturb_steady_s: [f64; 3],
+    /// Nominal lag-filtered velocity prediction for slip-vs-acceleration separation.
+    nom_vel: [f64; 3],
 }
 
 impl Default for Mppi3dController {
@@ -351,6 +369,9 @@ impl Mppi3dController {
             detour_side: 0,
             detour_hold_until_s: -1.0,
             consecutive_blocked: 0,
+            disturb_gain: [1.0, 1.0, 1.0],
+            disturb_steady_s: [0.0; 3],
+            nom_vel: [0.0; 3],
         }
     }
 
@@ -377,6 +398,9 @@ impl Mppi3dController {
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
+        self.disturb_gain = [1.0, 1.0, 1.0];
+        self.disturb_steady_s = [0.0; 3];
+        self.nom_vel = [0.0; 3];
     }
 
     pub fn reset_shaper(&mut self) {
@@ -409,6 +433,11 @@ impl Mppi3dController {
     #[inline]
     pub fn detour_side(&self) -> i8 {
         self.detour_side
+    }
+
+    #[inline]
+    pub fn disturbance_gain(&self) -> [f64; 3] {
+        self.disturb_gain
     }
 
     /// Compute the active local Z elevation bounds `[z_min, z_max]` for lazy Z-band ESDF updates.
@@ -497,6 +526,9 @@ impl Mppi3dController {
                 self.detour_hold_until_s = -1.0;
                 self.align_turn_dir = 0;
                 self.cmd_hist_len = 0;
+                self.disturb_gain = [1.0, 1.0, 1.0];
+                self.disturb_steady_s = [0.0; 3];
+                self.nom_vel = [0.0; 3];
             }
         }
         self.last_pos = Some(pos);
@@ -724,6 +756,11 @@ impl Mppi3dController {
         } else {
             (init_exec_u, 0.0)
         };
+        let disturb_gain = if cfg.disturbance_comp_enabled {
+            self.update_disturbance_gain(measured_vel, dt_ctrl, cfg.actuator)
+        } else {
+            [1.0, 1.0, 1.0]
+        };
 
         let max_step_disp = (v_max.max(init_exec_u[0].abs()).max(inflight_u[0].abs())
             + v_max.max(init_exec_u[1].abs()))
@@ -780,9 +817,56 @@ impl Mppi3dController {
         let target_s = (start_s + horizon_reach).min(self.ref_total_s);
         let target_pt = self.sample_ref_at_s(target_s);
 
-        // Clear detour-side commitment once hold expires and robot returns to centerline.
+        let has_preds = self.pred_cache_len > 0;
+        // Measure centerline ESDF once here so both dynamic homotopy switching, tight-corridor
+        // shoulder seeds, and reverse-yield choke checks share the same 3D wall distance.
+        let ref_here_pt = if self.ref_len > 0 {
+            self.sample_ref_at_s(start_s)
+        } else {
+            pos
+        };
+        let ref_here_esdf = if has_preds && self.ref_len > 0 {
+            esdf.distance_m(ref_here_pt) as f64
+        } else {
+            start_esdf
+        };
+
+        // Clear detour-side commitment once hold expires and robot returns to centerline, OR
+        // immediately when the nearest closing oncoming actor now occupies the previously latched
+        // passing side (consecutive opposing pedestrians in a narrow corridor).
         if self.detour_side != 0 && now_s >= self.detour_hold_until_s && start_cross.abs() < 0.10 {
             self.detour_side = 0;
+        }
+        if self.detour_side != 0 && has_preds {
+            let side_f = self.detour_side as f64;
+            let mut nearest_same = f64::INFINITY;
+            let mut nearest_opp = f64::INFINITY;
+            for p in &self.pred_cache[..self.pred_cache_len] {
+                let dx = p.end_xy[0][0] - pos[0];
+                let dy = p.end_xy[0][1] - pos[1];
+                let fwd = dx * start_tan_cos + dy * start_tan_sin;
+                if !(-0.10..=3.40).contains(&fwd) {
+                    continue;
+                }
+                let vx_p = (p.end_xy[3][0] - p.end_xy[0][0]) / (3.0 * HORIZON_DT_S);
+                let vy_p = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
+                if dx * vx_p + dy * vy_p >= -0.10 {
+                    continue;
+                }
+                let lat_ref = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
+                    + (p.end_xy[0][1] - ref_here_pt[1]) * start_tan_cos;
+                if lat_ref.abs() <= 1.35 {
+                    if lat_ref * side_f > 0.16 {
+                        nearest_same = nearest_same.min(fwd);
+                    } else if lat_ref * side_f < -0.16 {
+                        nearest_opp = nearest_opp.min(fwd);
+                    }
+                }
+            }
+            if nearest_same.is_finite() && nearest_opp > nearest_same + 0.60 {
+                self.detour_side = 0;
+                self.detour_hold_until_s = 0.0;
+            }
         }
 
         // 5. Two-phase candidate generation & specialized 3D evaluation with lossless branch-and-bound:
@@ -790,7 +874,6 @@ impl Mppi3dController {
         //    - In tight/cluttered/dynamic scenes, evaluate the remaining 24 emergency/yield seeds
         //      BEFORE noise so all 44 noise rollouts prune immediately against the tightest `min_cost`.
         //    - In open cruise, skip emergency seeds + broad noise and evaluate only 32 fine perturbations.
-        let has_preds = self.pred_cache_len > 0;
         // Exact 3D probe along `ref_local` ahead: when a static obstacle obstructs the centerline
         // itself (e.g. wide asymmetric overhang or blind pillar), scan outward inside the corridor
         // walls to locate the nearest 3D-passable lateral opening (`bypass_lat`).
@@ -857,6 +940,12 @@ impl Mppi3dController {
             crit_margin,
             inv_crit: 1.0 / crit_margin,
             esdf_soft_scale: 1.0,
+            cvar_w: if in_start_margin || ref_blocked_ahead || has_preds {
+                0.0
+            } else {
+                finite_clamp(cfg.cvar_risk_weight, 0.0, 2.0, 0.0)
+            },
+            wasserstein_eps: 0.15 + if in_stair_regime { 0.25 } else { 0.0 },
             cross_w: if in_stair_regime {
                 5.0
             } else if has_preds {
@@ -878,6 +967,7 @@ impl Mppi3dController {
             flat_occ_plane,
             flat_occ_z,
             actuator: cfg.actuator,
+            disturb_gain,
             grid,
             esdf,
         };
@@ -934,6 +1024,8 @@ impl Mppi3dController {
                 on_stair_now,
                 bypass_lat,
                 start_esdf,
+                ref_here_esdf,
+                cyl_rad,
             );
             self.eval_range(
                 total_k..after_extra,
@@ -983,6 +1075,9 @@ impl Mppi3dController {
                 if let Some(ridge_clr) = max_ridge_clr {
                     if ridge_clr < 0.085 {
                         ctx.esdf_soft_scale = (ridge_clr / 0.085).clamp(0.18, 1.0);
+                        if ctx.esdf_soft_scale < 0.70 {
+                            ctx.cvar_w = 0.0;
+                        }
                         min_cost = INFEASIBLE_COST;
                         best_k = None;
                         feasible_count = 0;
@@ -1111,18 +1206,8 @@ impl Mppi3dController {
         };
         let mut relaxed_dyn = false;
         let mut reverse_yielding = false;
-        // Measure bottleneck width along the reference centerline at and ahead of `start_s`
+        // Measure bottleneck width along the reference centerline ahead of `start_s`
         // (never along robot body yaw, which points at side walls during lateral dodges).
-        let ref_here_pt = if self.ref_len > 0 {
-            self.sample_ref_at_s(start_s)
-        } else {
-            pos
-        };
-        let ref_here_esdf = if has_preds && self.ref_len > 0 {
-            esdf.distance_m(ref_here_pt) as f64
-        } else {
-            start_esdf
-        };
         let ref_ahead_esdf = if has_preds && self.ref_total_s > start_s + 0.25 {
             let d1 = esdf.distance_m(self.sample_ref_at_s((start_s + 0.65).min(self.ref_total_s)))
                 as f64;
@@ -1738,12 +1823,14 @@ impl Mppi3dController {
             eff_temp = anneal_temp;
         }
 
-        // 6. Softmax-weighted control fusion + Savitzky-Golay filter with 3D collision re-check.
+        // 6. ITAC ESS-adaptive softmax control fusion + Savitzky-Golay filter with 3D collision re-check.
         let mut u_blend = [[0.0; 3]; HORIZON_STEPS];
         let mut w_sum = 0.0;
         let best_side = self.lateral_bias[best_idx];
         let best_wz0 = self.candidates[best_idx][0][2];
-        let inv_temp = 1.0 / eff_temp;
+        let mut mode_idx = [0usize; K_MAX_TOTAL];
+        let mut mode_delta = [0.0_f64; K_MAX_TOTAL];
+        let mut mode_n = 0usize;
         for k in 0..total_k {
             if !self.feasible[k] {
                 continue;
@@ -1764,11 +1851,32 @@ impl Mppi3dController {
             {
                 continue;
             }
-            let diff = ((self.costs[k] - min_cost) * inv_temp).min(40.0);
+            mode_idx[mode_n] = k;
+            mode_delta[mode_n] = (self.costs[k] - min_cost).max(0.0);
+            mode_n += 1;
+        }
+        // ITAC ESS-adaptive final temperature runs in moderate/open static motion; preserve sharp
+        // commitment under dynamic threats, blocked paths, tight pinches, and Stage-2 DIAL-MPC.
+        let blend_temp = if cfg.adaptive_ess_temp_enabled
+            && !has_preds
+            && !ref_blocked_ahead
+            && !need_dial_anneal
+            && best_eval.min_clearance_m >= eff_esdf_margin * 0.65
+            && mode_n >= 4
+        {
+            let target_ess = (0.18 * (mode_n as f64)).clamp(2.2, 4.5).min(mode_n as f64);
+            solve_ess_temp(&mode_delta[..mode_n], eff_temp, target_ess)
+                .clamp(0.70 * eff_temp, 1.35 * eff_temp)
+        } else {
+            eff_temp
+        };
+        let inv_temp = 1.0 / blend_temp;
+        for i in 0..mode_n {
+            let diff = (mode_delta[i] * inv_temp).min(40.0);
             let w = (-diff).exp();
             if w > 1e-6 {
                 w_sum += w;
-                let cand = &self.candidates[k];
+                let cand = &self.candidates[mode_idx[i]];
                 for t in 0..HORIZON_STEPS {
                     u_blend[t][0] += w * cand[t][0];
                     u_blend[t][1] += w * cand[t][1];
@@ -1787,25 +1895,18 @@ impl Mppi3dController {
             u_blend = self.candidates[best_idx];
         }
 
-        let u_sg = if has_preds
+        let sg_anchor = if has_preds
             && ((u_blend[0][2] - self.last_cmd.wz).abs() > 0.35 || reverse_yielding)
         {
-            // Skip t=0 lag toward stale `last_cmd` when initiating a decisive dynamic evasion.
-            savitzky_golay_smooth(
-                &u_blend,
-                LtNavTwist {
-                    vx: u_blend[0][0],
-                    vy: u_blend[0][1],
-                    wz: u_blend[0][2],
-                },
-                v_lo,
-                v_max,
-                vy_max,
-                w_max,
-            )
+            LtNavTwist {
+                vx: u_blend[0][0],
+                vy: u_blend[0][1],
+                wz: u_blend[0][2],
+            }
         } else {
-            savitzky_golay_smooth(&u_blend, self.last_cmd, v_lo, v_max, vy_max, w_max)
+            self.last_cmd
         };
+        let u_sg = savitzky_golay_smooth(&u_blend, sg_anchor, v_lo, v_max, vy_max, w_max);
         let mut u_star = u_sg;
         let mut star_eval = self.eval_exact(&u_star, &ctx, has_preds, relaxed_dyn);
 
@@ -1873,7 +1974,7 @@ impl Mppi3dController {
         // Require a strong opposite bias before reversing an active hold so noisy tracker
         // predictions never flip-flop a committed shoulder dodge.
         let lock_thr = if self.pred_cache_len > 0 { 0.08 } else { 0.18 };
-        if star_eval.lateral_bias.abs() > lock_thr {
+        if !reverse_yielding && star_eval.lateral_bias.abs() > lock_thr {
             let cand_side = if star_eval.lateral_bias > 0.0 { 1 } else { -1 };
             let reversing_hold = self.detour_side != 0
                 && now_s.is_finite()
@@ -2670,6 +2771,64 @@ impl Mppi3dController {
         }
     }
 
+    /// FDC-MPPI (IROS 2026) lightweight moving-horizon disturbance-gain estimator:
+    /// propagates nominal first-order lag velocity `nom_vel` from `last_cmd` and compares it
+    /// against measured odometry velocity under steady same-sign motion, separating true slip /
+    /// policy-gain mismatch from normal acceleration lag.
+    fn update_disturbance_gain(
+        &mut self,
+        measured_vel: LtNavTwist,
+        dt_ctrl: f64,
+        actuator: ActuatorModel,
+    ) -> [f64; 3] {
+        if dt_ctrl <= 0.0
+            || !measured_vel.vx.is_finite()
+            || !measured_vel.vy.is_finite()
+            || !measured_vel.wz.is_finite()
+        {
+            return self.disturb_gain;
+        }
+        let target = actuator.effective_twist([
+            self.last_cmd.vx,
+            self.last_cmd.vy,
+            self.last_cmd.wz,
+        ]);
+        let lag = actuator.lag_alpha(dt_ctrl);
+        for ax in 0..3 {
+            self.nom_vel[ax] += lag * (target[ax] - self.nom_vel[ax]);
+        }
+        if self.cmd_hist_len < 3 {
+            return self.disturb_gain;
+        }
+        let meas = [measured_vel.vx, measured_vel.vy, measured_vel.wz];
+        const MIN_EXP: [f64; 3] = [0.22, 0.08, 0.25];
+        const MIN_MEAS: [f64; 3] = [0.08, 0.04, 0.08];
+        const LO: [f64; 3] = [0.72, 0.65, 0.75];
+        const HI: [f64; 3] = [1.20, 1.35, 1.20];
+        const STEADY_REQ_S: f64 = 0.14;
+        const EMA_ALPHA: f64 = 0.08;
+
+        for ax in 0..3 {
+            let e = self.nom_vel[ax];
+            let m = meas[ax];
+            // Only adapt when nominal model itself is near steady-state (`|target - nom_vel|` small).
+            let quasi_steady = (target[ax] - e).abs() <= 0.18 * e.abs().max(0.25);
+            if quasi_steady && e.abs() >= MIN_EXP[ax] && m.abs() >= MIN_MEAS[ax] && e * m > 0.0 {
+                self.disturb_steady_s[ax] = (self.disturb_steady_s[ax] + dt_ctrl).min(1.0);
+                if self.disturb_steady_s[ax] >= STEADY_REQ_S {
+                    let ratio = (m / e).clamp(LO[ax], HI[ax]);
+                    self.disturb_gain[ax] =
+                        (self.disturb_gain[ax] + EMA_ALPHA * (ratio - self.disturb_gain[ax]))
+                            .clamp(LO[ax], HI[ax]);
+                }
+            } else {
+                self.disturb_steady_s[ax] = 0.0;
+                self.disturb_gain[ax] += 0.01 * (1.0 - self.disturb_gain[ax]);
+            }
+        }
+        self.disturb_gain
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn shape_command(
         &mut self,
@@ -2910,4 +3069,44 @@ fn closest_segment(pos: [f64; 3], pts: &[[f64; 3]], lo: usize, hi: usize) -> (us
     }
     (best_seg, best_t, best_d2)
 }
+
+/// ITAC (2025-2026) ESS-adaptive temperature bisection: regulates the effective sample size
+/// `ESS(lambda) = (sum w)^2 / sum(w^2)` toward `target_ess` within `[0.10, 1.80]`, preventing
+/// weight collapse in tight clutter and over-averaging in open corridors (`O(5 * n)` scalar ops).
+pub(super) fn solve_ess_temp(deltas: &[f64], base_temp: f64, target_ess: f64) -> f64 {
+    let n = deltas.len();
+    if n < 3 || !base_temp.is_finite() || base_temp <= 0.0 {
+        return base_temp;
+    }
+    let ess_at = |temp: f64| -> f64 {
+        let inv = 1.0 / temp;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        for &d in deltas {
+            let w = (-(d * inv).min(40.0)).exp();
+            s1 += w;
+            s2 += w * w;
+        }
+        if s2 > 1e-18 { (s1 * s1) / s2 } else { 1.0 }
+    };
+    let e0 = ess_at(base_temp);
+    if e0 >= 0.80 * target_ess {
+        return base_temp;
+    }
+    let mut lo = base_temp;
+    let mut hi = 1.80_f64.max(base_temp);
+    if (hi - lo) < 1e-4 {
+        return base_temp;
+    }
+    for _ in 0..5 {
+        let mid = (lo * hi).sqrt();
+        if ess_at(mid) < target_ess {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo * hi).sqrt()
+}
+
 
