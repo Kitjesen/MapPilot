@@ -352,6 +352,27 @@ impl LocalizationGate {
         !self.seen || self.state == "TRACKING"
     }
 
+    /// DUCCT-MPPI (arXiv:2605.28330): derive conservative 1-sigma horizontal pose uncertainty (m)
+    /// from `/slam/localization_health` degradation age and quality score.
+    /// Returns `0.0` when SLAM health is absent or healthy `TRACKING` (`quality >= 0.75`).
+    pub fn pose_uncertainty_m(&self, mono_s: f64) -> f64 {
+        if !self.seen {
+            return 0.0;
+        }
+        let mut u = 0.0_f64;
+        if self.state == "DEGRADED" {
+            let age = self.map_track_age_s.unwrap_or(0.0).clamp(0.0, 35.0);
+            u = (0.05 + 0.004 * age).min(0.18);
+        }
+        if let Some(q) = self.quality {
+            if q.is_finite() && (mono_s - self.quality_at_s) <= 3.0 && q < 0.75 {
+                let q_pen = ((0.75 - q as f64) * 0.24).clamp(0.0, 0.14);
+                u = (u + q_pen).min(0.20);
+            }
+        }
+        u.clamp(0.0, 0.20)
+    }
+
     /// Evaluate the input gate. Returns `(ready, reason, require_localization_health)`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(

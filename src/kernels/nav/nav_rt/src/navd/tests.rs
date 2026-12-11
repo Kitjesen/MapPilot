@@ -962,6 +962,11 @@ fn loc_gate_tiers_degraded_reasons() {
         r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":25.0,"stale_after_s":15.0}}"#,
         10.7,
     );
+    assert!(
+        gate.pose_uncertainty_m(10.8) >= 0.14 && gate.pose_uncertainty_m(10.8) <= 0.18,
+        "25s DEGRADED stale tracking must raise DUCCT pose uncertainty, got {:.3}",
+        gate.pose_uncertainty_m(10.8)
+    );
     assert_eq!(
         gate.evaluate(
             enums::NavigationControlMode::AUTONOMY,

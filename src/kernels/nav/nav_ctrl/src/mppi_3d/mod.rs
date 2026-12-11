@@ -84,6 +84,10 @@ pub struct Mppi3dConfig {
     pub cvar_risk_weight: f64,
     /// Enable FDC-MPPI (IROS 2026) online odometry disturbance-gain compensation in rollouts.
     pub disturbance_comp_enabled: bool,
+    /// DUCCT-MPPI (arXiv:2605.28330) localization pose uncertainty standard deviation (m).
+    /// `0.0` under healthy SLAM tracking; >0 during DEGRADED drift or low quality expands
+    /// soft static/dynamic clearance tubes and scales speed conservatively.
+    pub loc_uncertainty_m: f64,
     /// Quadruped RL locomotion deadband, lateral gain, and first-order lag model.
     pub actuator: ActuatorModel,
 }
@@ -108,6 +112,7 @@ impl Default for Mppi3dConfig {
             adaptive_ess_temp_enabled: false,
             cvar_risk_weight: 0.0,
             disturbance_comp_enabled: true,
+            loc_uncertainty_m: 0.0,
             actuator: ActuatorModel::quadruped_default(),
         }
     }
@@ -267,6 +272,7 @@ struct RolloutCtx<'a> {
     flat_occ_z: Option<usize>,
     actuator: ActuatorModel,
     disturb_gain: [f64; 3],
+    disturb_bias_y: f64,
     grid: &'a ScanGridView<'a>,
     esdf: &'a LocalEsdf3d,
 }
@@ -325,6 +331,12 @@ pub struct Mppi3dController {
     /// to RL locomotion policy response, stair drag, payload, or floor slip.
     disturb_gain: [f64; 3],
     disturb_steady_s: [f64; 3],
+    /// Lag-compensated disturbance residual RMS (`arXiv:2607.08942`) & additive lateral slip
+    /// bias (`FDC-MPPI`, IROS 2026) folded directly into 3D rollout dynamics.
+    disturb_rms: [f64; 3],
+    disturb_bias_y: f64,
+    disturb_bias_steady_s: f64,
+    disturb_bias_sign: i8,
     /// Nominal lag-filtered velocity prediction for slip-vs-acceleration separation.
     nom_vel: [f64; 3],
 }
@@ -371,6 +383,10 @@ impl Mppi3dController {
             consecutive_blocked: 0,
             disturb_gain: [1.0, 1.0, 1.0],
             disturb_steady_s: [0.0; 3],
+            disturb_rms: [0.0; 3],
+            disturb_bias_y: 0.0,
+            disturb_bias_steady_s: 0.0,
+            disturb_bias_sign: 0,
             nom_vel: [0.0; 3],
         }
     }
@@ -400,6 +416,10 @@ impl Mppi3dController {
         self.consecutive_blocked = 0;
         self.disturb_gain = [1.0, 1.0, 1.0];
         self.disturb_steady_s = [0.0; 3];
+        self.disturb_rms = [0.0; 3];
+        self.disturb_bias_y = 0.0;
+        self.disturb_bias_steady_s = 0.0;
+        self.disturb_bias_sign = 0;
         self.nom_vel = [0.0; 3];
     }
 
@@ -438,6 +458,16 @@ impl Mppi3dController {
     #[inline]
     pub fn disturbance_gain(&self) -> [f64; 3] {
         self.disturb_gain
+    }
+
+    #[inline]
+    pub fn disturbance_rms(&self) -> [f64; 3] {
+        self.disturb_rms
+    }
+
+    #[inline]
+    pub fn disturbance_bias_y(&self) -> f64 {
+        self.disturb_bias_y
     }
 
     /// Compute the active local Z elevation bounds `[z_min, z_max]` for lazy Z-band ESDF updates.
@@ -528,13 +558,24 @@ impl Mppi3dController {
                 self.cmd_hist_len = 0;
                 self.disturb_gain = [1.0, 1.0, 1.0];
                 self.disturb_steady_s = [0.0; 3];
+                self.disturb_rms = [0.0; 3];
+                self.disturb_bias_y = 0.0;
+                self.disturb_bias_steady_s = 0.0;
+                self.disturb_bias_sign = 0;
                 self.nom_vel = [0.0; 3];
             }
         }
         self.last_pos = Some(pos);
 
+        let loc_u = finite_clamp(cfg.loc_uncertainty_m, 0.0, 0.25, 0.0);
         let cfg_v_max = finite_clamp(cfg.max_speed_mps, 0.10, 2.5, 0.8);
-        let v_max = cfg_v_max;
+        // DUCCT-MPPI (arXiv:2605.28330): preserve braking safety margin under degraded SLAM pose
+        // uncertainty without changing speed when `loc_u == 0.0`.
+        let v_max = if loc_u > 1e-4 {
+            (cfg_v_max / (1.0 + 2.8 * loc_u)).max(0.25_f64.min(cfg_v_max))
+        } else {
+            cfg_v_max
+        };
         let vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28).min(0.45 * v_max);
         let w_max = finite_clamp(cfg.max_yaw_rate_rad_s, 0.20, 2.5, 1.2);
         let v_min = finite_clamp(cfg.min_speed_mps, 0.02, v_max, 0.05);
@@ -756,17 +797,28 @@ impl Mppi3dController {
         } else {
             (init_exec_u, 0.0)
         };
-        let disturb_gain = if cfg.disturbance_comp_enabled {
-            self.update_disturbance_gain(measured_vel, dt_ctrl, cfg.actuator)
+        let (disturb_gain, disturb_bias_y) = if cfg.disturbance_comp_enabled {
+            let g = self.update_disturbance_gain(measured_vel, dt_ctrl, cfg.actuator);
+            // Suppress lateral slip bias on stairs where riser impacts create transient sway.
+            let by = if in_stair_regime { 0.0 } else { self.disturb_bias_y };
+            (g, by)
         } else {
-            [1.0, 1.0, 1.0]
+            ([1.0, 1.0, 1.0], 0.0)
         };
 
         let max_step_disp = (v_max.max(init_exec_u[0].abs()).max(inflight_u[0].abs())
             + v_max.max(init_exec_u[1].abs()))
             * HORIZON_DT_S
             + 0.05;
-        self.prepare_pred_cache(grid, pos, start_cy, start_sy, cyl_off, max_step_disp);
+        self.prepare_pred_cache(
+            grid,
+            pos,
+            start_cy,
+            start_sy,
+            cyl_off,
+            max_step_disp,
+            loc_u,
+        );
         let flat_plane = if self.ref_is_flat {
             esdf.flat_plane(pos)
         } else {
@@ -788,7 +840,7 @@ impl Mppi3dController {
             None
         };
         // OA-MPPI (arXiv:2609.28709) pure-LiDAR 3D line-of-sight blind-corner visibility cap:
-        // when the reference path bends sharply (> 26 deg) behind an occluding solid wall so
+        // when the reference path bends sharply (> 63 deg) behind an occluding solid wall so
         // upcoming path points lie inside the LiDAR shadow cone, cap forward speed to the
         // physical stopping envelope of the occlusion boundary. Open corridors pay zero slowdown.
         let v_max = if cfg.dial_anneal_enabled
@@ -898,12 +950,15 @@ impl Mppi3dController {
             target_pt
         };
         let esdf_res_m = esdf.resolution_m() as f64;
-        let eff_esdf_margin = if has_preds {
+        // DUCCT-MPPI (arXiv:2605.28330): expand soft static ESDF margins by localization pose
+        // uncertainty (zero change when `loc_u == 0.0`).
+        let base_esdf_margin = if has_preds {
             esdf_margin.min(0.20)
         } else {
             esdf_margin
         };
-        let crit_margin = if has_preds { 0.05 } else { 0.10 };
+        let eff_esdf_margin = (base_esdf_margin + 1.2 * loc_u).min(1.5);
+        let crit_margin = (if has_preds { 0.05 } else { 0.10 } + 0.75 * loc_u).min(eff_esdf_margin);
         let mut ctx = RolloutCtx {
             start_pos: pos,
             start_yaw: yaw,
@@ -968,6 +1023,7 @@ impl Mppi3dController {
             flat_occ_z,
             actuator: cfg.actuator,
             disturb_gain,
+            disturb_bias_y,
             grid,
             esdf,
         };
@@ -1004,12 +1060,18 @@ impl Mppi3dController {
             &mut best_eval,
         );
 
+        let cp_pad = if grid.conformal_pad_m.is_finite() {
+            grid.conformal_pad_m.clamp(0.0, 0.30)
+        } else {
+            0.0
+        };
+
         let need_phase2 = has_preds
             || ref_blocked_ahead
             || in_start_margin
             || self.aligning_heading
             || best_k.is_none()
-            || best_eval.min_clearance_m < esdf_margin * 0.75
+            || best_eval.min_clearance_m < eff_esdf_margin * 0.75
             || (best_eval.end_s - start_s) < 0.65 * horizon_reach.min(self.ref_total_s - start_s);
         let mut total_k = core_k;
         if need_phase2 {
@@ -1018,6 +1080,10 @@ impl Mppi3dController {
                 pos,
                 start_cy,
                 start_sy,
+                init_exec_u,
+                start_cross,
+                start_tan_cos,
+                start_tan_sin,
                 v_max,
                 vy_max,
                 w_max,
@@ -1026,6 +1092,8 @@ impl Mppi3dController {
                 start_esdf,
                 ref_here_esdf,
                 cyl_rad,
+                cp_pad,
+                loc_u,
             );
             self.eval_range(
                 total_k..after_extra,
@@ -2424,7 +2492,7 @@ impl Mppi3dController {
 
     /// OA-MPPI (arXiv:2609.28709) pure-LiDAR 3D line-of-sight blind-corner visibility speed cap.
     /// Casts rays from the robot to upcoming reference & inner-turn shoulder points; if a solid
-    /// corner wall occludes LiDAR line-of-sight into a sharp turn (> 26 deg), caps forward speed
+    /// corner wall occludes LiDAR line-of-sight into a sharp turn (> 63 deg), caps forward speed
     /// to the physical stopping envelope of the occluding corner distance.
     #[allow(clippy::too_many_arguments)]
     fn blind_corner_vis_speed(
@@ -2808,12 +2876,64 @@ impl Mppi3dController {
         const STEADY_REQ_S: f64 = 0.14;
         const EMA_ALPHA: f64 = 0.08;
 
+        // Track additive lateral cross-slope slip bias directly inside MPPI rollout dynamics
+        // whenever actively walking STRAIGHT (`|vx| >= 0.20`, `|wz| <= 0.20`) with quasi-steady
+        // command AND persistent same-sign lateral drift (`>= 0.24 s`, `>= 0.045 m/s`). Requiring
+        // straight-line motion and persistence > 1 trot half-stride separates genuine cross-slope
+        // slip from curved-turn centripetal body slip and 2-3 Hz trotting gait sway.
+        let vx_quasi =
+            (target[0] - self.nom_vel[0]).abs() <= 0.18 * self.nom_vel[0].abs().max(0.25);
+        let vy_quasi = (target[1] - self.nom_vel[1]).abs() <= 0.06;
+        let straight_walk = target[2].abs() <= 0.18 && meas[2].abs() <= 0.22;
+        if vx_quasi && vy_quasi && straight_walk && meas[0].abs() >= 0.20 {
+            let drift_y = meas[1] - self.nom_vel[1];
+            let res_y = drift_y.abs();
+            self.disturb_rms[1] =
+                (self.disturb_rms[1] + 0.12 * (res_y - self.disturb_rms[1])).clamp(0.0, 0.45);
+            if res_y >= 0.045 {
+                let sgn = if drift_y > 0.0 { 1 } else { -1 };
+                if sgn == self.disturb_bias_sign {
+                    self.disturb_bias_steady_s = (self.disturb_bias_steady_s + dt_ctrl).min(1.0);
+                } else {
+                    self.disturb_bias_sign = sgn;
+                    self.disturb_bias_steady_s = dt_ctrl;
+                }
+                if self.disturb_bias_steady_s >= 0.24 {
+                    self.disturb_bias_y = (self.disturb_bias_y
+                        + 0.12 * (drift_y.clamp(-0.18, 0.18) - self.disturb_bias_y))
+                        .clamp(-0.18, 0.18);
+                }
+            } else {
+                self.disturb_bias_steady_s = 0.0;
+                self.disturb_bias_sign = 0;
+                self.disturb_bias_y *= 0.90;
+            }
+        } else if meas[0].abs() >= 0.15 {
+            // Turning or accelerating while moving: freeze estimator so curved-turn centripetal
+            // body slip cannot hallucinate a cross-slope on dry ground, while preserving an
+            // already-observed wet cross-slope bias through the turn.
+            self.disturb_rms[1] *= 0.97;
+            self.disturb_bias_steady_s = 0.0;
+            self.disturb_bias_sign = 0;
+            self.disturb_bias_y *= 0.995;
+        } else {
+            self.disturb_rms[1] *= 0.94;
+            self.disturb_bias_steady_s = 0.0;
+            self.disturb_bias_sign = 0;
+            self.disturb_bias_y *= 0.94;
+        }
+
         for ax in 0..3 {
             let e = self.nom_vel[ax];
             let m = meas[ax];
             // Only adapt when nominal model itself is near steady-state (`|target - nom_vel|` small).
             let quasi_steady = (target[ax] - e).abs() <= 0.18 * e.abs().max(0.25);
             if quasi_steady && e.abs() >= MIN_EXP[ax] && m.abs() >= MIN_MEAS[ax] && e * m > 0.0 {
+                let res = (m - e * self.disturb_gain[ax]).abs();
+                if ax != 1 {
+                    self.disturb_rms[ax] =
+                        (self.disturb_rms[ax] + 0.15 * (res - self.disturb_rms[ax])).clamp(0.0, 0.45);
+                }
                 self.disturb_steady_s[ax] = (self.disturb_steady_s[ax] + dt_ctrl).min(1.0);
                 if self.disturb_steady_s[ax] >= STEADY_REQ_S {
                     let ratio = (m / e).clamp(LO[ax], HI[ax]);
@@ -2824,6 +2944,9 @@ impl Mppi3dController {
             } else {
                 self.disturb_steady_s[ax] = 0.0;
                 self.disturb_gain[ax] += 0.01 * (1.0 - self.disturb_gain[ax]);
+                if ax != 1 {
+                    self.disturb_rms[ax] *= 0.94;
+                }
             }
         }
         self.disturb_gain

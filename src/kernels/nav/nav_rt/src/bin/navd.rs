@@ -2699,6 +2699,7 @@ impl NavdRuntime {
                 "source_epoch": self.loc_gate.source_epoch,
                 "map_frame_jump_sequence": self.loc_gate.jump_seq,
                 "quality": self.loc_gate.quality,
+                "pose_uncertainty_m": self.loc_gate.pose_uncertainty_m(mono_s),
             },
             "ready": gate_ready,
             "navigation_ready": gate_ready && !self.estop && !self.geofence.corrupt_on_load() && !resume_required,
@@ -2726,6 +2727,8 @@ impl NavdRuntime {
             },
             "mppi_local_enabled": self.cfg.mppi_local_enabled,
             "mppi_disturb_gain": self.mppi_local.disturbance_gain(),
+            "mppi_disturb_rms": self.mppi_local.disturbance_rms(),
+            "mppi_disturb_bias_y": self.mppi_local.disturbance_bias_y(),
             "glass_shield": {
                 "glass_guard_enabled": self.cfg.glass_guard_enabled,
                 "specular_planes": self.scene.specular_glass_plane_count(),

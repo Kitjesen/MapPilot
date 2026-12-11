@@ -74,9 +74,9 @@ impl Mppi3dController {
         idx
     }
 
-    /// Append tight-space, dynamic-yield, strafe, and in-place turn seeds (runs BEFORE noise in
-    /// cluttered/dynamic scenes so branch-and-bound prunes noise rollouts aggressively).
-    #[allow(clippy::too_many_arguments)]
+    /// Append tight-space, dynamic-yield, ORCA reciprocal avoidance, strafe, and in-place turn
+    /// seeds (runs BEFORE noise in cluttered/dynamic scenes so branch-and-bound prunes noise
+    /// rollouts aggressively).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_extra_seeds(
         &mut self,
@@ -84,6 +84,10 @@ impl Mppi3dController {
         pos: [f64; 3],
         start_cy: f64,
         start_sy: f64,
+        init_exec_u: [f64; 3],
+        start_cross: f64,
+        start_tan_cos: f64,
+        start_tan_sin: f64,
         v_max: f64,
         vy_max: f64,
         w_max: f64,
@@ -92,6 +96,8 @@ impl Mppi3dController {
         start_esdf: f64,
         ref_here_esdf: f64,
         cyl_rad: f64,
+        cp_pad: f64,
+        loc_u: f64,
     ) -> usize {
         let mut idx = start_idx;
         let max_seeds = K_MAX_SEEDS;
@@ -347,6 +353,34 @@ impl Mppi3dController {
                 w_max,
             );
             idx += 1;
+        }
+        // MPPI-ORCA (arXiv:2507.20293) probabilistic reciprocal avoidance seeds:
+        // active in corridors with geometric turning room (`ref_here_esdf >= cyl_rad + 0.72`,
+        // >= ~2.0 m wide) where 2D velocity-cone evasion widens actor standoff without turning
+        // the elongated twin-cylinder body broadside inside sub-1.9 m narrow pinches.
+        if !in_stair_regime
+            && self.pred_cache_len > 0
+            && ref_here_esdf >= cyl_rad + 0.72
+            && idx < max_seeds
+        {
+            idx = self.append_orca_seeds(
+                idx,
+                max_seeds,
+                pos,
+                start_cy,
+                start_sy,
+                init_exec_u,
+                start_cross,
+                start_tan_cos,
+                start_tan_sin,
+                v_max,
+                vy_max,
+                w_max,
+                ref_here_esdf,
+                cyl_rad,
+                cp_pad,
+                loc_u,
+            );
         }
         idx
     }
@@ -1478,6 +1512,387 @@ impl Mppi3dController {
         seq
     }
 
+    /// MPPI-ORCA (arXiv:2507.20293): synthesize up to 2 probabilistic reciprocal collision
+    /// avoidance seeds (proactive evasion and close cut-in evasion) constrained jointly by
+    /// all tracked dynamic velocity obstacles and corridor wall clearance.
+    #[allow(clippy::too_many_arguments)]
+    fn append_orca_seeds(
+        &mut self,
+        start_idx: usize,
+        max_seeds: usize,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        init_exec_u: [f64; 3],
+        start_cross: f64,
+        start_tan_cos: f64,
+        start_tan_sin: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        ref_here_esdf: f64,
+        cyl_rad: f64,
+        cp_pad: f64,
+        loc_u: f64,
+    ) -> usize {
+        // World-frame current robot velocity.
+        let v_cur = [
+            init_exec_u[0] * start_cy - init_exec_u[1] * start_sy,
+            init_exec_u[0] * start_sy + init_exec_u[1] * start_cy,
+        ];
+        // Safe lateral room along the local corridor normals `(-tan_sin, tan_cos)` (left) and
+        // `(tan_sin, -tan_cos)` (right).
+        let wall_half = (ref_here_esdf - cyl_rad - 0.08).max(0.18);
+        let extra_r = (0.14 + 0.35 * cp_pad + loc_u).clamp(0.10, 0.28);
+
+        let mut idx = start_idx;
+        // Two crisp full-responsibility ORCA seeds (proactive & close cut-in evasion).
+        // Avoid slow stalling yield seeds that allow non-yielding adversarial pedestrians to overrun.
+        let specs: [(f64, f64, f64, usize); 2] = [
+            (1.50, 1.0, 0.92, 8),
+            (0.95, 1.0, 0.95, 6),
+        ];
+        for &(tau, resp, v_scale, hold_steps) in &specs {
+            if idx >= max_seeds {
+                break;
+            }
+            let v_pref_mag = (v_scale * v_max).clamp(0.15, v_max);
+            let lat_pull = (-0.45 * start_cross).clamp(-0.35 * v_pref_mag, 0.35 * v_pref_mag);
+            let mut v_pref = [
+                v_pref_mag * start_tan_cos - lat_pull * start_tan_sin,
+                v_pref_mag * start_tan_sin + lat_pull * start_tan_cos,
+            ];
+            let vp_n = v_pref[0].hypot(v_pref[1]);
+            if vp_n > v_max && vp_n > 1e-6 {
+                let s = v_max / vp_n;
+                v_pref[0] *= s;
+                v_pref[1] *= s;
+            }
+            if let Some(v_orca) = self.solve_orca_velocity(
+                pos,
+                v_cur,
+                v_pref,
+                v_max,
+                tau,
+                resp,
+                extra_r,
+                start_cross,
+                start_tan_cos,
+                start_tan_sin,
+                wall_half,
+            ) {
+                self.candidates[idx] = self.build_orca_seed(
+                    pos,
+                    start_cy,
+                    start_sy,
+                    v_orca,
+                    hold_steps,
+                    v_max,
+                    vy_max,
+                    w_max,
+                );
+                idx += 1;
+            }
+        }
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn solve_orca_velocity(
+        &self,
+        pos: [f64; 3],
+        v_cur: [f64; 2],
+        v_pref: [f64; 2],
+        v_max: f64,
+        tau: f64,
+        resp: f64,
+        extra_r: f64,
+        start_cross: f64,
+        tan_cos: f64,
+        tan_sin: f64,
+        wall_half: f64,
+    ) -> Option<[f64; 2]> {
+        let mut lines = [OrcaLine::default(); MAX_FAST_PREDS + 2];
+        let mut n_lines = 0usize;
+        let mut has_threat = false;
+        let inv_tau = 1.0 / tau.max(0.25);
+
+        for p in &self.pred_cache[..self.pred_cache_len] {
+            if pos[2] < p.min_z || pos[2] > p.max_z {
+                continue;
+            }
+            let rx = p.curr_xy[0] - pos[0];
+            let ry = p.curr_xy[1] - pos[1];
+            let dist_sq = rx * rx + ry * ry;
+            let comb_r = p.hard_r + extra_r;
+            let max_range = comb_r + 3.6;
+            if dist_sq > max_range * max_range {
+                continue;
+            }
+            let obs_vx = (p.end_xy[3][0] - p.end_xy[0][0]) / (3.0 * HORIZON_DT_S);
+            let obs_vy = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
+            let rel_vx = v_cur[0] - obs_vx;
+            let rel_vy = v_cur[1] - obs_vy;
+            let comb_r_sq = comb_r * comb_r;
+
+            let (u, normal) = if dist_sq > comb_r_sq {
+                let wx = rel_vx - rx * inv_tau;
+                let wy = rel_vy - ry * inv_tau;
+                let w_sq = wx * wx + wy * wy;
+                let dot = wx * rx + wy * ry;
+                if dot < 0.0 && dot * dot > comb_r_sq * w_sq {
+                    let w_len = w_sq.sqrt();
+                    let (nx, ny) = if w_len > 1e-6 {
+                        (wx / w_len, wy / w_len)
+                    } else {
+                        let d = dist_sq.sqrt().max(1e-6);
+                        (-rx / d, -ry / d)
+                    };
+                    let mag = comb_r * inv_tau - w_len;
+                    ([mag * nx, mag * ny], [nx, ny])
+                } else {
+                    let leg = (dist_sq - comb_r_sq).sqrt();
+                    let inv_d2 = 1.0 / dist_sq;
+                    let cross = rx * wy - ry * wx;
+                    let (dx, dy, nx, ny) = if cross > 0.0 {
+                        // Left tangent leg (CCW from r); outward normal points CCW from leg.
+                        let lx = (rx * leg - ry * comb_r) * inv_d2;
+                        let ly = (ry * leg + rx * comb_r) * inv_d2;
+                        (lx, ly, -ly, lx)
+                    } else {
+                        // Right tangent leg (CW from r); outward normal points CW from leg.
+                        let lx = (rx * leg + ry * comb_r) * inv_d2;
+                        let ly = (ry * leg - rx * comb_r) * inv_d2;
+                        (lx, ly, ly, -lx)
+                    };
+                    let proj = rel_vx * dx + rel_vy * dy;
+                    ([proj * dx - rel_vx, proj * dy - rel_vy], [nx, ny])
+                }
+            } else {
+                // Already inside the padded safety disk: separate smoothly over 0.25 s.
+                let inv_em = 4.0;
+                let wx = rel_vx - rx * inv_em;
+                let wy = rel_vy - ry * inv_em;
+                let w_len = wx.hypot(wy);
+                let (nx, ny) = if w_len > 1e-6 {
+                    (wx / w_len, wy / w_len)
+                } else {
+                    let d = dist_sq.sqrt();
+                    if d > 1e-6 { (-rx / d, -ry / d) } else { (-tan_cos, -tan_sin) }
+                };
+                let mag = comb_r * inv_em - w_len;
+                ([mag * nx, mag * ny], [nx, ny])
+            };
+
+            has_threat = true;
+            lines[n_lines] = OrcaLine {
+                point: [v_cur[0] + resp * u[0], v_cur[1] + resp * u[1]],
+                normal,
+            };
+            n_lines += 1;
+        }
+        if !has_threat {
+            return None;
+        }
+
+        // Add soft corridor wall half-planes so ORCA chooses a wall-feasible passing velocity.
+        let wall_tau = 0.85_f64;
+        let left_margin = (wall_half - start_cross).max(-0.15);
+        let right_margin = (wall_half + start_cross).max(-0.15);
+        // Left wall normal points right `(tan_sin, -tan_cos)`: v_lat <= left_margin / wall_tau.
+        let left_cap = left_margin / wall_tau;
+        lines[n_lines] = OrcaLine {
+            point: [-left_cap * tan_sin, left_cap * tan_cos],
+            normal: [tan_sin, -tan_cos],
+        };
+        n_lines += 1;
+        // Right wall normal points left `(-tan_sin, tan_cos)`: -v_lat <= right_margin / wall_tau.
+        let right_cap = right_margin / wall_tau;
+        lines[n_lines] = OrcaLine {
+            point: [right_cap * tan_sin, -right_cap * tan_cos],
+            normal: [-tan_sin, tan_cos],
+        };
+        n_lines += 1;
+
+        Some(solve_orca_lp(&lines[..n_lines], v_pref, v_max))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_orca_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_orca: [f64; 2],
+        hold_steps: usize,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let mut sx = pos[0];
+        let mut sy = pos[1];
+        let mut cy = start_cy;
+        let mut s_y = start_sy;
+        let mut hint = 0usize;
+        let v_orca_mag = v_orca[0].hypot(v_orca[1]);
+        let mut target_lat = 0.0_f64;
+
+        for (t, step_u) in seq.iter_mut().enumerate() {
+            let (s_cur, _, signed_cross, tan_cos, tan_sin, _, _, next_hint) =
+                self.project_local(sx, sy, hint);
+            hint = next_hint;
+            let (vx, vy, wz) = if t < hold_steps {
+                target_lat = signed_cross;
+                if v_orca_mag < 0.04 {
+                    // Hold & align gently parallel to the corridor while letting the actor pass.
+                    let cos_e = cy * tan_cos + s_y * tan_sin;
+                    let sin_e = cy * tan_sin - s_y * tan_cos;
+                    let wz = (2.0 * sin_e.atan2(cos_e)).clamp(-w_max, w_max);
+                    (0.0, 0.0, wz)
+                } else {
+                    let body_vx = cy * v_orca[0] + s_y * v_orca[1];
+                    let body_vy = -s_y * v_orca[0] + cy * v_orca[1];
+                    // Steer smoothly toward the ORCA velocity heading while using lateral strafe
+                    // immediately at t=0 so the robot enters the safe half-plane without lag.
+                    let heading_err = body_vy.atan2(body_vx.max(0.05));
+                    let wz = (2.2 * heading_err).clamp(-w_max, w_max);
+                    let vx = body_vx.clamp(0.0, v_max);
+                    let vy = (body_vy * 1.6).clamp(-vy_max, vy_max);
+                    (vx, vy, wz)
+                }
+            } else {
+                // Rejoin parallel to the corridor along the achieved safe passing lane.
+                let base = self.sample_ref_at_s((s_cur + 0.45).min(self.ref_total_s));
+                let tx = base[0] - target_lat * tan_sin;
+                let ty = base[1] + target_lat * tan_cos;
+                let dx = tx - sx;
+                let dy = ty - sy;
+                let err_fwd = cy * dx + s_y * dy;
+                let err_lat = -s_y * dx + cy * dy;
+                let yaw_err = err_lat.atan2(err_fwd.max(0.05));
+                let wz = (2.4 * yaw_err).clamp(-w_max, w_max);
+                let align_scale = (1.0 - (yaw_err.abs() - 0.35).max(0.0) * 0.9).clamp(0.25, 1.0);
+                let vx = (v_max * 0.85 * align_scale).clamp(0.0, v_max);
+                let vy = (0.75 * err_lat).clamp(-vy_max, vy_max);
+                (vx, vy, wz)
+            };
+            *step_u = [vx, vy, wz];
+            let half_d = 0.5 * wz * HORIZON_DT_S;
+            let h2 = half_d * half_d;
+            let sh = half_d * (1.0 - h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0)));
+            let ch = 1.0 - h2 * (0.5 - h2 * (1.0 / 24.0));
+            let mc = cy * ch - s_y * sh;
+            let ms = s_y * ch + cy * sh;
+            sx += (vx * mc - 0.35 * vy * ms) * HORIZON_DT_S;
+            sy += (vx * ms + 0.35 * vy * mc) * HORIZON_DT_S;
+            cy = mc * ch - ms * sh;
+            s_y = ms * ch + mc * sh;
+        }
+        seq
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct OrcaLine {
+    pub(super) point: [f64; 2],
+    pub(super) normal: [f64; 2],
+}
+
+/// Exact 1D projection onto boundary line `i` subject to prior half-planes `0..i` and speed disk.
+fn orca_lp1(
+    lines: &[OrcaLine],
+    line_no: usize,
+    v_pref: [f64; 2],
+    v_max: f64,
+    out: &mut [f64; 2],
+) -> bool {
+    let q = lines[line_no].point;
+    let n = lines[line_no].normal;
+    let t = [-n[1], n[0]];
+    let qt = q[0] * t[0] + q[1] * t[1];
+    let disc = qt * qt - (q[0] * q[0] + q[1] * q[1] - v_max * v_max);
+    if disc < 0.0 {
+        return false;
+    }
+    let sqrt_d = disc.sqrt();
+    let mut t_left = -qt - sqrt_d;
+    let mut t_right = -qt + sqrt_d;
+
+    for prev in &lines[..line_no] {
+        let a = t[0] * prev.normal[0] + t[1] * prev.normal[1];
+        let b = (prev.point[0] - q[0]) * prev.normal[0] + (prev.point[1] - q[1]) * prev.normal[1];
+        if a.abs() <= 1e-8 {
+            if b > 1e-8 {
+                return false;
+            }
+            continue;
+        }
+        let s = b / a;
+        if a > 0.0 {
+            if s > t_left {
+                t_left = s;
+            }
+        } else if s < t_right {
+            t_right = s;
+        }
+        if t_left > t_right + 1e-9 {
+            return false;
+        }
+    }
+    let s_opt = ((v_pref[0] - q[0]) * t[0] + (v_pref[1] - q[1]) * t[1]).clamp(t_left, t_right);
+    *out = [q[0] + s_opt * t[0], q[1] + s_opt * t[1]];
+    true
+}
+
+/// Exact 2D half-plane linear program inside `||v|| <= v_max` with smooth infeasibility relaxation.
+pub(super) fn solve_orca_lp(lines: &[OrcaLine], v_pref: [f64; 2], v_max: f64) -> [f64; 2] {
+    let mut res = v_pref;
+    let r_len = res[0].hypot(res[1]);
+    if r_len > v_max && r_len > 1e-9 {
+        let s = v_max / r_len;
+        res[0] *= s;
+        res[1] *= s;
+    }
+    let mut feasible = true;
+    for i in 0..lines.len() {
+        let l = lines[i];
+        let signed = (res[0] - l.point[0]) * l.normal[0] + (res[1] - l.point[1]) * l.normal[1];
+        if signed < -1e-9 {
+            let saved = res;
+            if !orca_lp1(lines, i, v_pref, v_max, &mut res) {
+                res = saved;
+                feasible = false;
+                break;
+            }
+        }
+    }
+    if !feasible {
+        // Minimize worst-case half-plane penetration inside the speed disk via bounded relaxation.
+        for _ in 0..10 {
+            let mut worst_pen = 0.0_f64;
+            let mut worst_n = [0.0_f64; 2];
+            for l in lines {
+                let pen = (l.point[0] - res[0]) * l.normal[0] + (l.point[1] - res[1]) * l.normal[1];
+                if pen > worst_pen {
+                    worst_pen = pen;
+                    worst_n = l.normal;
+                }
+            }
+            if worst_pen <= 1e-4 {
+                break;
+            }
+            res[0] += 0.65 * worst_pen * worst_n[0];
+            res[1] += 0.65 * worst_pen * worst_n[1];
+            let n = res[0].hypot(res[1]);
+            if n > v_max && n > 1e-9 {
+                let s = v_max / n;
+                res[0] *= s;
+                res[1] *= s;
+            }
+        }
+    }
+    res
 }
 
 /// Pre-compute fixed temporally-correlated Gaussian noise bank (Nav2 MPPI `regenerate_noises=false`).

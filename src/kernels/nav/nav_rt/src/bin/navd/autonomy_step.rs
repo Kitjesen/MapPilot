@@ -243,7 +243,8 @@ impl NavdRuntime {
                                 g.acceptance_radius_m,
                             )
                         };
-                        let mppi_cfg = self.cfg.mppi_config(radius, self.task_speed_limit);
+                        let mut mppi_cfg = self.cfg.mppi_config(radius, self.task_speed_limit);
+                        mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
                         let prev_detour_side = self.mppi_local.detour_side();
                         let mppi_outcome = {
                             let mppi_local = &mut self.mppi_local;

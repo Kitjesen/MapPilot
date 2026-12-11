@@ -3320,6 +3320,213 @@ fn run_s7f_3d_sloped_ramp(upgraded: bool, label: &str) {
     );
 }
 
+/// S7g: Degraded SLAM pose-drift corridor (`DUCCT-MPPI`, arXiv:2605.28330):
+/// simulated lateral localization drift (`+-0.09 m`) between perceived map pose and true physical
+/// pose while threading staggered pillars. BEFORE (`loc_uncertainty_m=0.0`) hugs tight corners
+/// and collides; AFTER (`loc_uncertainty_m=0.14`) widens static standoff and paces safely.
+fn run_s7g_slam_degraded(upgraded: bool, label: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: 1.25, x1: 11.2, y1: 1.45 },
+        Box2d { x0: -0.5, y0: -1.45, x1: 11.2, y1: -1.25 },
+        Box2d { x0: 11.0, y0: -1.45, x1: 11.2, y1: 1.45 },
+        // Staggered pillars leaving ~1.05 m clearance so naive corner-hugging scrapes under 9 cm drift.
+        Box2d { x0: 2.8, y0: -1.25, x1: 3.15, y1: 0.12 },
+        Box2d { x0: 5.8, y0: -0.12, x1: 6.15, y1: 1.25 },
+        Box2d { x0: 8.6, y0: -1.25, x1: 8.95, y1: 0.08 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.08,
+        size_x: 140,
+        size_y: 70,
+        size_z: 24,
+        max_ray_range_m: 5.5,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.85,
+        dial_anneal_enabled: upgraded,
+        cfree_sampling_enabled: upgraded,
+        loc_uncertainty_m: if upgraded { 0.14 } else { 0.0 },
+        ..Mppi3dConfig::default()
+    };
+    let goal = [10.0, 0.0, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [2.95, 0.52, 0.45],
+        [5.95, -0.52, 0.45],
+        [8.75, 0.48, 0.45],
+        goal,
+    ];
+    let mut true_pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut true_collisions = 0usize;
+    let mut min_true_clr = f64::INFINITY;
+    let mut peak_v = 0.0_f64;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+
+    for tick in 0..1400 {
+        let now_s = tick as f64 * DT;
+        // Slow-varying SLAM map-frame drift (up to +-0.09 m lateral, +-0.05 m longitudinal).
+        let drift_x = 0.05 * (now_s * 0.55).sin();
+        let drift_y = 0.09 * (now_s * 0.70 + 0.4).sin();
+        let est_pos = [true_pos[0] + drift_x, true_pos[1] + drift_y, true_pos[2]];
+
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(true_pos, &boxes, &[], 220, 5.5, &z_layers);
+            let meta = lm.update(est_pos, &pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, est_pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.rebuild(&view, est_pos, meta.generation, 0);
+        let out = mppi.step(
+            est_pos, yaw, LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path, goal, None, false, now_s, &cfg, &view, &esdf,
+        );
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => { reached = true; time_s = now_s; break; }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => LtNavTwist::default(),
+        };
+        step_quadruped(&mut true_pos, &mut yaw, &mut exec, cmd, &cfg.actuator, DT);
+        peak_v = peak_v.max(exec[0].hypot(exec[1]));
+        let clr = twin_cyl_clearance(true_pos, yaw, &boxes);
+        min_true_clr = min_true_clr.min(clr);
+        if clr < 0.0 { true_collisions += 1; }
+        time_s = now_s;
+    }
+    println!(
+        "[{label}] reached={reached} time={time_s:.2}s true_col={true_collisions} min_true_clr={min_true_clr:.3}m peak_v={peak_v:.3}m/s"
+    );
+}
+
+/// S7h: Sudden slippery wet-tile + cross-slope traction loss (`FDC-MPPI` gain + lateral slip bias):
+/// inside `x in [2.0, 6.2]`, longitudinal traction drops to 0.65x, yaw traction drops to 0.72x,
+/// and walking induces a speed-proportional `-0.16 * |vx|` lateral cross-slope slip toward a side
+/// pillar (stops when the robot stops; measured consistently by LIO odometry).
+fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
+    let boxes = vec![
+        Box2d { x0: -0.5, y0: 1.15, x1: 9.6, y1: 1.35 },
+        Box2d { x0: -0.5, y0: -1.35, x1: 9.6, y1: -1.15 },
+        Box2d { x0: 9.4, y0: -1.35, x1: 9.6, y1: 1.35 },
+        Box2d { x0: 4.1, y0: -1.15, x1: 4.55, y1: -0.30 },
+        Box2d { x0: 6.4, y0: 0.30, x1: 6.85, y1: 1.15 },
+    ];
+    let lm_cfg = LocalMapConfig {
+        resolution_m: 0.08,
+        size_x: 130,
+        size_y: 64,
+        size_z: 24,
+        max_ray_range_m: 5.5,
+        min_range_m: 0.15,
+        inflation_radius_m: CYL_RAD,
+        inflate_z_min_m: -0.65,
+        inflate_z_max_m: 0.20,
+        roll_slide_m: 0.25,
+    };
+    let mut lm = LocalObstacleMap::new(lm_cfg).unwrap();
+    let mut esdf = LocalEsdf3d::default();
+    let mut mppi = Mppi3dController::new();
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        dial_anneal_enabled: upgraded,
+        cfree_sampling_enabled: upgraded,
+        disturbance_comp_enabled: upgraded,
+        ..Mppi3dConfig::default()
+    };
+    let goal = [8.5, 0.0, 0.45];
+    let ref_path = [
+        [0.0, 0.0, 0.45],
+        [4.3, 0.25, 0.45],
+        [6.6, -0.25, 0.45],
+        goal,
+    ];
+    let mut pos = [0.2, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let mut exec = [0.0_f64; 3];
+    let z_layers = [0.25_f32, 0.45, 0.65];
+    let mut inf = Vec::new();
+    let mut meas = Vec::new();
+    let mut collisions = 0usize;
+    let mut min_clr = f64::INFINITY;
+    let mut peak_bias = 0.0_f64;
+    let mut min_gx = 1.0_f64;
+    let mut reached = false;
+    let mut time_s = 0.0_f64;
+
+    for tick in 0..1200 {
+        let now_s = tick as f64 * DT;
+        if tick % 5 == 0 {
+            let pts = raycast_lidar_xyzh(pos, &boxes, &[], 220, 5.5, &z_layers);
+            let meta = lm.update(pos, &pts);
+            inf.resize(meta.bitmap_bytes, 0);
+            meas.resize(meta.bitmap_bytes, 0);
+            lm.pack_inflated(&mut inf);
+            lm.pack_measured(&mut meas);
+        }
+        let meta = lm.meta();
+        let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.rebuild(&view, pos, meta.generation, 0);
+        let out = mppi.step(
+            pos, yaw, LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            &ref_path, goal, None, false, now_s, &cfg, &view, &esdf,
+        );
+        let cmd = match out {
+            Mppi3dStepOutcome::Reached => { reached = true; time_s = now_s; break; }
+            Mppi3dStepOutcome::Command { twist, .. } => twist,
+            Mppi3dStepOutcome::Blocked(_) => LtNavTwist::default(),
+        };
+        let on_wet = pos[0] >= 2.0 && pos[0] <= 6.2;
+        let eff_cmd = if on_wet {
+            LtNavTwist { vx: cmd.vx * 0.65, vy: cmd.vy, wz: cmd.wz * 0.72 }
+        } else {
+            cmd
+        };
+        let prev_pos = pos;
+        step_quadruped(&mut pos, &mut yaw, &mut exec, eff_cmd, &cfg.actuator, DT);
+        if on_wet && exec[0].abs() > 0.05 {
+            // Physically consistent walking-induced cross-slope slip toward -Y pillar.
+            let slide_y = -0.16 * exec[0].abs();
+            pos[1] += slide_y * DT;
+            let wvx = (pos[0] - prev_pos[0]) / DT;
+            let wvy = (pos[1] - prev_pos[1]) / DT;
+            let (sy, cy) = yaw.sin_cos();
+            exec[0] = cy * wvx + sy * wvy;
+            exec[1] = -sy * wvx + cy * wvy;
+        }
+        min_gx = min_gx.min(mppi.disturbance_gain()[0]);
+        if mppi.disturbance_bias_y().abs() > peak_bias.abs() {
+            peak_bias = mppi.disturbance_bias_y();
+        }
+        let clr = twin_cyl_clearance(pos, yaw, &boxes);
+        min_clr = min_clr.min(clr);
+        if clr < 0.0 { collisions += 1; }
+        time_s = now_s;
+    }
+    println!(
+        "[{label}] reached={reached} time={time_s:.2}s collisions={collisions} min_clr={min_clr:.3}m min_gx={min_gx:.2} peak_bias_y={peak_bias:+.3}"
+    );
+}
+
 fn main() {
     for &(upgraded, label) in &[(false, "BEFORE"), (true, "AFTER ")] {
         println!("\n=== LingTu Local Avoidance A/B Stress Benchmark ({label}) ===");
@@ -3349,5 +3556,7 @@ fn main() {
         run_s7d_negative_obstacle_pit(upgraded, &format!("{label} S7d negative_obstacle_pit_edge"));
         run_s7e_mixed_gauntlet(upgraded, &format!("{label} S7e mixed_clutter_and_juke_gauntlet"));
         run_s7f_3d_sloped_ramp(upgraded, &format!("{label} S7f 3d_sloped_ramp_obstacle"));
+        run_s7g_slam_degraded(upgraded, &format!("{label} S7g slam_degraded_corridor"));
+        run_s7h_slippery_patch(upgraded, &format!("{label} S7h slippery_patch_disturbance"));
     }
 }

@@ -986,6 +986,7 @@ fn nan_config_sanitized() {
         adaptive_ess_temp_enabled: true,
         cvar_risk_weight: f64::NAN,
         disturbance_comp_enabled: true,
+        loc_uncertainty_m: f64::NAN,
         actuator: ActuatorModel {
             vx_deadband: f64::NAN,
             vy_deadband: f64::NAN,
@@ -3502,6 +3503,7 @@ fn flat_fast_start_margin_no_go_uses_rotated_yaw() {
         flat_occ_z: None,
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [1.0, 1.0, 1.0],
+        disturb_bias_y: 0.0,
         grid: &view_nogo,
         esdf: &esdf,
     };
@@ -4236,6 +4238,7 @@ fn margin_escape_blocks_ratchet() {
         flat_occ_z: None,
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [1.0, 1.0, 1.0],
+        disturb_bias_y: 0.0,
         grid: &view,
         esdf: &esdf,
     };
@@ -4340,8 +4343,8 @@ fn dial_anneal_and_conformal_margin() {
     let view_cp = view_base.with_conformal_pad(0.20);
     let mut c_base = Mppi3dController::new();
     let mut c_cp = Mppi3dController::new();
-    c_base.prepare_pred_cache(&view_base, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12);
-    c_cp.prepare_pred_cache(&view_cp, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12);
+    c_base.prepare_pred_cache(&view_base, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12, 0.0);
+    c_cp.prepare_pred_cache(&view_cp, [0.0, 0.0, 0.45], 1.0, 0.0, 0.15, 0.12, 0.0);
     assert!((c_cp.pred_cache[0].hard_r - c_base.pred_cache[0].hard_r).abs() < 1e-9);
     assert!(c_cp.pred_cache[0].dyn_buf >= c_base.pred_cache[0].dyn_buf + 0.19);
     assert!(c_cp.pred_cache[0].tube_r >= c_base.pred_cache[0].tube_r + 0.16);
@@ -4554,6 +4557,7 @@ fn brmppi_flat_grad_and_projection() {
         flat_occ_z: None,
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [1.0, 1.0, 1.0],
+        disturb_bias_y: 0.0,
         grid: &view,
         esdf: &esdf,
     };
@@ -4699,6 +4703,7 @@ fn batch4_matches_scalar_rollout_exact() {
             flat_occ_z: None,
             actuator: ActuatorModel::quadruped_default(),
             disturb_gain: [1.0, 1.0, 1.0],
+        disturb_bias_y: 0.0,
             grid: &view,
             esdf: &esdf,
         };
@@ -4811,7 +4816,7 @@ fn batch4_dynamic_matches_scalar_rollout_exact() {
     let path = [[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
     let mut ctrl = Mppi3dController::new();
     let (start_s, _) = ctrl.extract_local_reference(pos, &path, path[1]);
-    ctrl.prepare_pred_cache(&view, pos, 1.0, 0.0, 0.17, 0.14);
+    ctrl.prepare_pred_cache(&view, pos, 1.0, 0.0, 0.17, 0.14, 0.0);
     let start_esdf = esdf.twin_cylinder_distance_m(pos, 0.0, 0.17) as f64;
     let ctx = RolloutCtx {
         start_pos: pos,
@@ -4861,6 +4866,7 @@ fn batch4_dynamic_matches_scalar_rollout_exact() {
         flat_occ_z: None,
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [0.92, 1.05, 0.96],
+        disturb_bias_y: -0.04,
         grid: &view,
         esdf: &esdf,
     };
@@ -4954,6 +4960,7 @@ fn batch4_stair_matches_scalar_rollout_exact() {
         flat_occ_z: None,
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [0.95, 1.0, 1.0],
+        disturb_bias_y: 0.03,
         grid: &view,
         esdf: &esdf,
     };
@@ -5057,4 +5064,132 @@ fn stale_detour_side_clears_on_opposing_oncoming_actor() {
     );
     assert!(matches!(out2, Mppi3dStepOutcome::Command { .. }));
     assert_eq!(ctrl2.detour_side(), -1, "compatible -1 detour side must stay latched when actor is on +Y");
+}
+
+// MPPI-ORCA (arXiv:2507.20293) half-plane LP steers clear of an oncoming actor while respecting
+// speed disk and corridor wall half-planes.
+#[test]
+fn orca_lp_separates_head_on_actor_within_corridor() {
+    let pred = LtScanPrediction {
+        start_x: 2.0,
+        start_y: 0.08,
+        end_x: 0.8,
+        end_y: 0.08,
+        radius: 0.50,
+        min_z: 0.0,
+        max_z: 1.8,
+    };
+    let (grid, inf, meas, _esdf) = build_scene(&[], [0.0, 0.0, 0.45], 0.0, vec![pred], 1.2);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let mut ctrl = Mppi3dController::new();
+    ctrl.prepare_pred_cache(&view, [0.0, 0.0, 0.45], 1.0, 0.0, 0.17, 0.12, 0.0);
+    let v_orca = ctrl
+        .solve_orca_velocity(
+            [0.0, 0.0, 0.45],
+            [0.7, 0.0],
+            [0.8, 0.0],
+            0.8,
+            1.5,
+            1.0,
+            0.14,
+            0.0,
+            1.0,
+            0.0,
+            1.1,
+        )
+        .expect("head-on actor must produce an ORCA velocity");
+    assert!(v_orca[0].hypot(v_orca[1]) <= 0.8 + 1e-6, "must respect v_max disk");
+    assert!(
+        v_orca[1] < -0.10,
+        "actor offset at +Y must induce -Y evasive lateral component, got {:?}",
+        v_orca
+    );
+}
+
+// DUCCT-MPPI (arXiv:2605.28330): nonzero localization uncertainty scales cruise speed down and
+// widens dynamic soft/tube buffers while keeping t=0 physical hard_r unchanged.
+#[test]
+fn ducct_loc_uncertainty_caps_speed_and_expands_tube() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 1.20, 4.5, 1.20);
+    push_wall(&mut pts, -0.5, -1.20, 4.5, -1.20);
+    let pos = [0.2, 0.0, 0.45];
+    let pred = LtScanPrediction {
+        start_x: 2.5,
+        start_y: 0.3,
+        end_x: 1.5,
+        end_y: 0.3,
+        radius: 0.50,
+        min_z: -0.2,
+        max_z: 1.6,
+    };
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, vec![pred], 1.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let mut c0 = Mppi3dController::new();
+    let mut c1 = Mppi3dController::new();
+    c0.prepare_pred_cache(&view, pos, 1.0, 0.0, 0.17, 0.12, 0.0);
+    c1.prepare_pred_cache(&view, pos, 1.0, 0.0, 0.17, 0.12, 0.15);
+    assert!((c1.pred_cache[0].hard_r - c0.pred_cache[0].hard_r).abs() < 1e-9);
+    assert!(c1.pred_cache[0].dyn_buf >= c0.pred_cache[0].dyn_buf + 0.14);
+    assert!(c1.pred_cache[0].tube_r >= c0.pred_cache[0].tube_r + 0.10);
+
+    let (grid_s, inf_s, meas_s, esdf_s) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view_s = grid_s.view(ScanBitmaps { inflated: &inf_s, measured: &meas_s });
+    let path = [[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
+    let cfg0 = Mppi3dConfig { max_speed_mps: 0.85, loc_uncertainty_m: 0.0, ..Mppi3dConfig::default() };
+    let cfg1 = Mppi3dConfig { max_speed_mps: 0.85, loc_uncertainty_m: 0.18, ..Mppi3dConfig::default() };
+    let mut m0 = Mppi3dController::new();
+    let mut m1 = Mppi3dController::new();
+    let mut v0 = 0.0;
+    let mut v1 = 0.0;
+    for i in 0..45 {
+        let t = (i + 1) as f64 * 0.02;
+        if let Mppi3dStepOutcome::Command { twist, .. } = m0.step(pos, 0.0, LtNavTwist { vx: v0, vy: 0.0, wz: 0.0 }, &path, path[1], None, false, t, &cfg0, &view_s, &esdf_s) {
+            v0 = twist.vx;
+        }
+        if let Mppi3dStepOutcome::Command { twist, .. } = m1.step(pos, 0.0, LtNavTwist { vx: v1, vy: 0.0, wz: 0.0 }, &path, path[1], None, false, t, &cfg1, &view_s, &esdf_s) {
+            v1 = twist.vx;
+        }
+    }
+    let _ = esdf;
+    assert!(v0 > 0.78 && v1 < v0 * 0.75, "degraded localization must cap cruise speed: v0={v0:.3}, v1={v1:.3}");
+}
+
+// FDC-MPPI additive lateral cross-slope slip bias rejects 2.5 Hz trotting sway and dry ground,
+// while tracking persistent same-sign cross-slope side-slip.
+#[test]
+fn fdc_lateral_slip_bias_tracks_cross_slope_and_zero_on_dry() {
+    let mut ctrl = Mppi3dController::new();
+    let act = ActuatorModel::quadruped_default();
+    for _ in 0..6 {
+        ctrl.shape_command(
+            LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 },
+            0.02, 0.0, 0.80, 0.28, 1.2, 0.05, 10.0, 10.0, false,
+        );
+    }
+    for _ in 0..25 {
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 }, 0.02, act);
+    }
+    assert!(ctrl.disturbance_bias_y().abs() < 1e-6, "dry motion must keep zero bias");
+    // Periodic 2.8 Hz trotting torso sway (+-0.08 m/s flipping every 0.18 s) must stay rejected.
+    for i in 0..45 {
+        let sway = if (i / 9) % 2 == 0 { 0.08 } else { -0.08 };
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: sway, wz: 0.0 }, 0.02, act);
+    }
+    assert!(
+        ctrl.disturbance_bias_y().abs() < 1e-6,
+        "alternating trotting gait sway must not trigger lateral slip bias, got {:.3}",
+        ctrl.disturbance_bias_y()
+    );
+    // Persistent same-sign cross-slope drift (-0.09 m/s for 1.2 s) must lock on smoothly.
+    for _ in 0..60 {
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.55, vy: -0.09, wz: 0.0 }, 0.02, act);
+    }
+    assert!(
+        ctrl.disturbance_bias_y() < -0.06 && ctrl.disturbance_bias_y() > -0.12,
+        "expected cross-slope bias near -0.09, got {:.3}",
+        ctrl.disturbance_bias_y()
+    );
+    ctrl.reset();
+    assert_eq!(ctrl.disturbance_bias_y(), 0.0);
 }
