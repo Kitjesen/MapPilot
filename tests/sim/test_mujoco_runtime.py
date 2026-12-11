@@ -560,7 +560,7 @@ def test_default_thunder_v4_resolves_current_robot_and_controller():
 
     assert Path(cfg.robot_xml).as_posix().endswith("robots/doso/thunder_v4/mjcf/thunderv4.xml")
     assert Path(cfg.robot_xml).exists()
-    assert Path(cfg.policy_onnx).name == "policy_cts_moe_v39_61128.onnx"
+    assert Path(cfg.policy_onnx).name == "policy_locomotion_v0_0_13v_m1001.onnx"
     assert cfg.base_body_name == "base_link"
     assert cfg.lidar_body_name == "lidar_link"
     assert cfg.leg_act_offset == 0
@@ -4082,7 +4082,7 @@ def test_mujoco_driver_uses_scene_placeholder_start_pose(monkeypatch):
 
     assert driver._engine is not None
     assert driver._engine.robot_config.init_position == [2.0, 3.0, 0.5]
-    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_cts_moe_v39_61128.onnx"
+    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_locomotion_v0_0_13v_m1001.onnx"
 
 
 def test_root_operation_entrypoint_is_unique_and_uses_current_release_paths():

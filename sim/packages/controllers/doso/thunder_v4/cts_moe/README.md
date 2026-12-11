@@ -1,18 +1,21 @@
-# Thunder V4 CTS MoE v39
+# Thunder V4 Locomotion Policy (`v0.0.13v m1001`, CTS MoE package)
 
 `thunderv4_cts_moe@1.0.0` is the only current Thunder controller package. The
 robot package's `defaults.controller` selects it; ordinary and stair sessions
-inherit that default. All use `policy/policy_cts_moe_v39_61128.onnx` with
-`policy/policy_v39_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
+inherit that default. All use `policy/policy_locomotion_v0_0_13v_m1001.onnx` with
+`policy/policy_v0_0_13v_m1001_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
 The `stairs_up` and `stairs_down` profile names are aliases of that same model
 for navigation requests. A YAML anchor declares the artifact and manifest once;
 these names do not select a different locomotion policy.
 
-The student accepts `history: N x 530` and `single_obs: N x 53`, and returns
-`actions: N x 16`. Its ten-frame history is grouped by observation term, oldest
-frame first. The MuJoCo engine selects the runner using the ONNX metadata tag
-`policy_contract=thunder_cts_moe_v1`, then reads the embedded runtime and actuator
-contracts. Do not substitute the older 53-value or 285-value policy runner.
+The default model (`v0.0.13v m1001`) accepts `obs: N x 530` (ten 53-dim frames
+stacked frame-major, oldest first) and returns `actions: N x 16` (`position_scale=0.25`
+on legs, `velocity_scale=5.0` on wheels, `kp=[80,80,80,0]`, `kd=[2,2,2,0.5]`, symmetric
+joint torque limits `[120,120,120,25]` Nm). `CtsPolicy` selects the layout from the
+embedded `policy_contract=thunder_cts_moe_v1` metadata and stays compatible with the
+previous dual-input `policy/policy_cts_moe_v39_61128.onnx` (`history: N x 530` +
+`single_obs: N x 53`, term-major). Do not substitute the older 53-value or 285-value
+policy runner.
 
 The compatibility MuJoCo feeder and plan-driven controller provider both use
 the CTS observation/runtime contract. Input compatibility alone does not
