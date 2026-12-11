@@ -12,6 +12,13 @@
 //! 3. Multi-view consolidation (>= 2 views) and trajectory/floor-conflict pruning prevent
 //!    free-space contamination across open corridors and adjacent narrow doorways.
 
+use std::collections::HashMap;
+
+use lingtu_zenoh_bus::generated::messages as msg;
+use serde_json::Value;
+
+use crate::depth_supplement::{transform_from_xyz_rpy, DepthIntrinsics};
+
 /// Pinhole camera intrinsics and rigid base-link mount (optical Z forward, X right, Y down).
 #[derive(Clone, Copy, Debug)]
 pub struct CameraModel2d {
@@ -43,6 +50,39 @@ impl Default for CameraModel2d {
 }
 
 impl CameraModel2d {
+    /// Build a 2D pinhole model from `CameraInfo` intrinsics and `LINGTU_NAV_CAMERA_TO_BODY`.
+    pub fn from_intrinsics_and_extrinsic(
+        intr: &DepthIntrinsics,
+        camera_to_body: [f64; 6],
+        extrinsic_set: bool,
+    ) -> Self {
+        let def = Self::default();
+        let (mount_xyz, mount_yaw) = if extrinsic_set {
+            let tf = transform_from_xyz_rpy(camera_to_body);
+            let p_fwd = tf.transform_point([0.0, 0.0, 1.0]);
+            let fx = p_fwd[0] - tf.tx;
+            let fy = p_fwd[1] - tf.ty;
+            let yaw = if fx.hypot(fy) > 1e-6 {
+                fy.atan2(fx)
+            } else {
+                0.0
+            };
+            ([tf.tx, tf.ty, tf.tz], yaw)
+        } else {
+            (def.mount_xyz, def.mount_yaw)
+        };
+        Self {
+            fx: intr.fx,
+            fy: intr.fy,
+            cx: intr.cx,
+            cy: intr.cy,
+            width: intr.width as f64,
+            height: intr.height as f64,
+            mount_xyz,
+            mount_yaw,
+        }
+    }
+
     /// Project a world-frame 3D point into `(u, v, z_cam)` given robot base pose.
     #[inline]
     pub fn project_world(
@@ -81,6 +121,187 @@ pub struct GlassMask2d {
     pub v_min: f64,
     pub v_max: f64,
     pub confidence: f32,
+}
+
+const MAX_SEMANTIC_MASKS: usize = 16;
+
+fn is_glass_label(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "glass"
+            | "glass_wall"
+            | "glass_door"
+            | "glass_partition"
+            | "glass_panel"
+            | "window"
+            | "windowpane"
+            | "transparent_barrier"
+    ) || (low.contains("glass") && !low.contains("wine") && !low.contains("eyeglass") && !low.contains("sunglass"))
+}
+
+fn parse_bbox_entry(item: &Value, max_w: f64, max_h: f64) -> Option<GlassMask2d> {
+    let conf = item
+        .get("confidence")
+        .or_else(|| item.get("score"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.90);
+    if !conf.is_finite() || conf <= 0.0 {
+        return None;
+    }
+    let bbox = item.get("bbox").or_else(|| item.get("box")).and_then(Value::as_array)?;
+    if bbox.len() != 4 {
+        return None;
+    }
+    let x0 = bbox[0].as_f64()?;
+    let y0 = bbox[1].as_f64()?;
+    let x1 = bbox[2].as_f64()?;
+    let y1 = bbox[3].as_f64()?;
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    let u_min = x0.min(x1).clamp(0.0, max_w);
+    let u_max = x0.max(x1).clamp(0.0, max_w);
+    let v_min = y0.min(y1).clamp(0.0, max_h);
+    let v_max = y0.max(y1).clamp(0.0, max_h);
+    if (u_max - u_min) < 8.0 || (v_max - v_min) < 8.0 {
+        return None;
+    }
+    Some(GlassMask2d {
+        u_min,
+        u_max,
+        v_min,
+        v_max,
+        confidence: conf.clamp(0.0, 1.0) as f32,
+    })
+}
+
+/// Extract bounded 2D glass instance masks from a `SemanticImage` message.
+/// Supports structured `metadata_json` (`glass_masks` / `detections`) and dense pixel
+/// `class_ids` / `instance_ids` / `valid_mask` grids (subsampled at stride 2).
+pub fn extract_glass_masks_from_semantic(
+    img: &msg::SemanticImage,
+    default_glass_class_id: u32,
+) -> Vec<GlassMask2d> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w < 3 || h < 3 {
+        return Vec::new();
+    }
+    let max_w = w as f64;
+    let max_h = h as f64;
+    let mut masks = Vec::new();
+    let mut glass_class_ids: Vec<u32> = Vec::new();
+    if default_glass_class_id > 0 {
+        glass_class_ids.push(default_glass_class_id);
+    }
+
+    if !img.metadata_json.trim().is_empty() {
+        if let Ok(meta) = serde_json::from_str::<Value>(&img.metadata_json) {
+            if let Some(arr) = meta.get("glass_masks").and_then(Value::as_array) {
+                for item in arr {
+                    if masks.len() >= MAX_SEMANTIC_MASKS {
+                        break;
+                    }
+                    if let Some(m) = parse_bbox_entry(item, max_w, max_h) {
+                        masks.push(m);
+                    }
+                }
+            }
+            if let Some(arr) = meta.get("detections").and_then(Value::as_array) {
+                for item in arr {
+                    if masks.len() >= MAX_SEMANTIC_MASKS {
+                        break;
+                    }
+                    let label = item
+                        .get("label")
+                        .or_else(|| item.get("class"))
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if is_glass_label(label) {
+                        if let Some(m) = parse_bbox_entry(item, max_w, max_h) {
+                            masks.push(m);
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = meta.get("glass_class_ids").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(cid) = v.as_u64().and_then(|u| u32::try_from(u).ok()) {
+                        if cid > 0 && !glass_class_ids.contains(&cid) {
+                            glass_class_ids.push(cid);
+                        }
+                    }
+                }
+            }
+            for key in ["classes", "class_names", "id_to_label"] {
+                if let Some(map) = meta.get(key).and_then(Value::as_object) {
+                    for (k, v) in map {
+                        let Ok(cid) = k.parse::<u32>() else {
+                            continue;
+                        };
+                        if cid > 0 && v.as_str().is_some_and(is_glass_label) && !glass_class_ids.contains(&cid) {
+                            glass_class_ids.push(cid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !masks.is_empty() || glass_class_ids.is_empty() {
+        return masks;
+    }
+
+    let n_pix = w.saturating_mul(h);
+    if img.class_ids.len() < n_pix {
+        return masks;
+    }
+    let has_inst = img.instance_ids.len() >= n_pix;
+    let has_valid = img.valid_mask.len() >= n_pix;
+    let stride = if w >= 160 && h >= 120 { 2usize } else { 1usize };
+    // Map `(class_id, instance_id)` -> `(u_min, u_max, v_min, v_max, hit_count)`.
+    let mut boxes: HashMap<(u32, u32), (usize, usize, usize, usize, usize)> = HashMap::new();
+    for v in (0..h).step_by(stride) {
+        let row = v * w;
+        for u in (0..w).step_by(stride) {
+            let idx = row + u;
+            if has_valid && img.valid_mask[idx] == 0 {
+                continue;
+            }
+            let cid = img.class_ids[idx];
+            if !glass_class_ids.contains(&cid) {
+                continue;
+            }
+            let inst = if has_inst { img.instance_ids[idx] } else { 0 };
+            boxes
+                .entry((cid, inst))
+                .and_modify(|b| {
+                    b.0 = b.0.min(u);
+                    b.1 = b.1.max(u);
+                    b.2 = b.2.min(v);
+                    b.3 = b.3.max(v);
+                    b.4 += 1;
+                })
+                .or_insert((u, u, v, v, 1));
+        }
+    }
+    let mut entries: Vec<_> = boxes.into_values().collect();
+    entries.sort_by(|a, b| b.4.cmp(&a.4));
+    for (u0, u1, v0, v1, count) in entries.into_iter().take(MAX_SEMANTIC_MASKS) {
+        if count < 12 {
+            continue;
+        }
+        masks.push(GlassMask2d {
+            u_min: u0 as f64,
+            u_max: (u1 + stride).min(w) as f64,
+            v_min: v0 as f64,
+            v_max: (v1 + stride).min(h) as f64,
+            confidence: 0.90,
+        });
+    }
+    masks
 }
 
 #[derive(Clone, Copy)]
@@ -739,5 +960,64 @@ mod tests {
             );
         }
         assert_eq!(gg_opaque.active_plane_count(), 0);
+    }
+
+    // SemanticImage parser must extract glass boxes from both metadata_json and pixel class grids,
+    // ignore non-glass labels like "wine glass", and derive camera mount yaw from extrinsics.
+    #[test]
+    fn semantic_image_extracts_glass_masks_and_camera_model() {
+        let intr = DepthIntrinsics {
+            width: 640,
+            height: 480,
+            fx: 510.0,
+            fy: 510.0,
+            cx: 320.0,
+            cy: 240.0,
+            depth_scale: 0.001,
+        };
+        // Standard optical-to-body (-pi/2 roll, -pi/2 yaw) points optical +Z along body +X (yaw = 0).
+        let cam = CameraModel2d::from_intrinsics_and_extrinsic(
+            &intr,
+            [0.24, 0.02, 0.15, -std::f64::consts::FRAC_PI_2, 0.0, -std::f64::consts::FRAC_PI_2],
+            true,
+        );
+        assert!((cam.mount_xyz[0] - 0.24).abs() < 1e-6);
+        assert!(cam.mount_yaw.abs() < 1e-6);
+
+        let sem_json = msg::SemanticImage {
+            width: 640,
+            height: 480,
+            metadata_json: r#"{"detections":[{"label":"wine glass","bbox":[10,10,60,80],"confidence":0.95},{"label":"glass_wall","bbox":[120,80,380,410],"confidence":0.86}]}"#.to_owned(),
+            ..Default::default()
+        };
+        let m_json = extract_glass_masks_from_semantic(&sem_json, 0);
+        assert_eq!(m_json.len(), 1);
+        assert!((m_json[0].u_min - 120.0).abs() < 1e-6);
+        assert!((m_json[0].u_max - 380.0).abs() < 1e-6);
+
+        let (w, h) = (64u32, 48u32);
+        let mut class_ids = vec![0u32; (w * h) as usize];
+        let mut instance_ids = vec![0u32; (w * h) as usize];
+        let valid_mask = vec![1u8; (w * h) as usize];
+        for v in 10..34 {
+            for u in 16..48 {
+                let idx = (v * w + u) as usize;
+                class_ids[idx] = 7;
+                instance_ids[idx] = 2;
+            }
+        }
+        let sem_pix = msg::SemanticImage {
+            width: w,
+            height: h,
+            class_ids,
+            instance_ids,
+            valid_mask,
+            metadata_json: r#"{"class_names":{"7":"glass"}}"#.to_owned(),
+            ..Default::default()
+        };
+        let m_pix = extract_glass_masks_from_semantic(&sem_pix, 0);
+        assert_eq!(m_pix.len(), 1);
+        assert!((m_pix[0].u_min - 16.0).abs() <= 2.0);
+        assert!((m_pix[0].u_max - 48.0).abs() <= 2.0);
     }
 }

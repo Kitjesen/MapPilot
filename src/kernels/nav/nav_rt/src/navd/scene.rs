@@ -524,6 +524,8 @@ impl ObstacleScene3D {
         motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
         let depth_filter = DepthSupplementFilter::new(cfg.depth_supplement.clone(), res);
+        let mut glass_guard = GlassGuardDetector::default();
+        glass_guard.set_enabled(cfg.glass_guard_enabled);
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
         Self {
             local_map,
@@ -532,7 +534,7 @@ impl ObstacleScene3D {
             depth_rev: 0,
             proprio_guard: ProprioceptiveBarrierGuard::default(),
             glass_detector: SpecularGlassDetector::default(),
-            glass_guard: GlassGuardDetector::default(),
+            glass_guard,
             dynamic_cluster_count: 0,
             grid,
             initialized: false,
@@ -953,6 +955,27 @@ impl ObstacleScene3D {
             masks,
             scan_points,
             point_stride,
+            mono_s,
+        )
+    }
+
+    /// Ingest 2D camera glass masks using the most recently ingested world-frame LiDAR scan.
+    pub fn ingest_glass_masks_latest_scan(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+        masks: &[GlassMask2d],
+        mono_s: f64,
+    ) -> bool {
+        self.glass_guard.ingest_masks_and_scan(
+            robot_pos,
+            robot_yaw,
+            self.last_ground_z,
+            camera,
+            masks,
+            &self.scratch_xyzh,
+            4,
             mono_s,
         )
     }
@@ -2660,6 +2683,14 @@ struct ProprioFeedbackJob {
     mono_s: f64,
 }
 
+struct GlassMasksJob {
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    camera: CameraModel2d,
+    masks: Vec<GlassMask2d>,
+    mono_s: f64,
+}
+
 struct SceneWorkerInput {
     shutdown: bool,
     clear_epoch: u64,
@@ -2667,6 +2698,7 @@ struct SceneWorkerInput {
     latest_cloud: Option<CloudIngestJob>,
     latest_depth: Option<DepthIngestJob>,
     latest_proprio: Option<ProprioFeedbackJob>,
+    latest_glass_masks: Option<GlassMasksJob>,
     prune_depth_mono_s: Option<f64>,
     mapped_support_path: Option<Arc<Vec<[f64; 3]>>>,
     want_clear_columns: bool,
@@ -2681,6 +2713,9 @@ struct LiveSceneSnapshot {
     cloud_count: u64,
     last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
+    specular_glass_planes: usize,
+    glass_guard_planes: usize,
+    proprio_barrier_injects: u64,
     predictions: Vec<LtScanPrediction>,
     conformal_pad_m: f64,
     last_prediction_mono_s: f64,
@@ -2709,6 +2744,9 @@ pub struct AsyncObstacleScene {
     cloud_count: u64,
     last_cloud_mono_s: Option<f64>,
     dynamic_cluster_count: usize,
+    specular_glass_planes: usize,
+    glass_guard_planes: usize,
+    proprio_barrier_injects: u64,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
     debug_points: Vec<[f32; 4]>,
@@ -2733,6 +2771,7 @@ impl AsyncObstacleScene {
                 latest_cloud: None,
                 latest_depth: None,
                 latest_proprio: None,
+                latest_glass_masks: None,
                 prune_depth_mono_s: None,
                 mapped_support_path: None,
                 want_clear_columns: false,
@@ -2760,6 +2799,7 @@ impl AsyncObstacleScene {
                     cloud_job,
                     depth_job,
                     proprio_job,
+                    glass_masks_job,
                     prune_depth_mono_s,
                     mapped_path,
                     want_clear,
@@ -2775,6 +2815,7 @@ impl AsyncObstacleScene {
                         && slot.latest_cloud.is_none()
                         && slot.latest_depth.is_none()
                         && slot.latest_proprio.is_none()
+                        && slot.latest_glass_masks.is_none()
                         && slot.prune_depth_mono_s.is_none()
                         && slot.mapped_support_path.is_none()
                         && !slot.want_clear_columns
@@ -2790,6 +2831,7 @@ impl AsyncObstacleScene {
                     let cj = slot.latest_cloud.take();
                     let dj = slot.latest_depth.take();
                     let pj = slot.latest_proprio.take();
+                    let gj = slot.latest_glass_masks.take();
                     let pd = slot.prune_depth_mono_s.take();
                     let mp = slot.mapped_support_path.take();
                     let wc = slot.want_clear_columns;
@@ -2797,7 +2839,7 @@ impl AsyncObstacleScene {
                     let co = slot.clear_sensor_origin;
                     let cg = slot.clear_ground_z;
                     let sr = slot.sync_plan_req.take();
-                    (ce, ip, cj, dj, pj, pd, mp, wc, co, cg, sr)
+                    (ce, ip, cj, dj, pj, gj, pd, mp, wc, co, cg, sr)
                 };
 
                 if clear_ep > worker_clear_epoch {
@@ -2851,10 +2893,21 @@ impl AsyncObstacleScene {
                         job.mono_s,
                     );
                 }
+                let mut glass_changed = false;
+                if let Some(job) = glass_masks_job {
+                    glass_changed = worker_scene.ingest_glass_masks_latest_scan(
+                        job.robot_pos,
+                        job.robot_yaw,
+                        &job.camera,
+                        &job.masks,
+                        job.mono_s,
+                    );
+                }
 
                 let snap = if (cloud_updated
                     || depth_changed
                     || proprio_changed
+                    || glass_changed
                     || init_pos.is_some()
                     || path_updated)
                     && worker_scene.initialized
@@ -2897,6 +2950,9 @@ impl AsyncObstacleScene {
                         cloud_count: worker_scene.cloud_count,
                         last_cloud_mono_s: worker_scene.last_cloud_mono_s,
                         dynamic_cluster_count: worker_scene.dynamic_cluster_count,
+                        specular_glass_planes: worker_scene.glass_detector.active_plane_count(),
+                        glass_guard_planes: worker_scene.glass_guard.active_plane_count(),
+                        proprio_barrier_injects: worker_scene.proprio_guard.inject_count(),
                         predictions: worker_scene.grid.predictions.clone(),
                         conformal_pad_m: worker_scene.grid.conformal_pad_m,
                         last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
@@ -2976,6 +3032,9 @@ impl AsyncObstacleScene {
             cloud_count: 0,
             last_cloud_mono_s: None,
             dynamic_cluster_count: 0,
+            specular_glass_planes: 0,
+            glass_guard_planes: 0,
+            proprio_barrier_injects: 0,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
             debug_points: Vec::new(),
@@ -3030,6 +3089,9 @@ impl AsyncObstacleScene {
         self.cloud_count = 0;
         self.last_cloud_mono_s = None;
         self.dynamic_cluster_count = 0;
+        self.specular_glass_planes = 0;
+        self.glass_guard_planes = 0;
+        self.proprio_barrier_injects = 0;
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
         self.meta.generation = self.snapshot_gen;
@@ -3049,6 +3111,8 @@ impl AsyncObstacleScene {
             slot.init_pos = None;
             slot.latest_cloud = None;
             slot.latest_depth = None;
+            slot.latest_proprio = None;
+            slot.latest_glass_masks = None;
             slot.prune_depth_mono_s = None;
             slot.mapped_support_path = None;
             slot.want_clear_columns = false;
@@ -3142,6 +3206,26 @@ impl AsyncObstacleScene {
             yaw,
             cmd,
             safety_stopped,
+            mono_s,
+        });
+        cvar.notify_one();
+    }
+
+    pub fn submit_glass_masks(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: CameraModel2d,
+        masks: Vec<GlassMask2d>,
+        mono_s: f64,
+    ) {
+        let (lock, cvar) = &*self.input;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest_glass_masks = Some(GlassMasksJob {
+            robot_pos,
+            robot_yaw,
+            camera,
+            masks,
             mono_s,
         });
         cvar.notify_one();
@@ -3263,6 +3347,9 @@ impl AsyncObstacleScene {
         self.cloud_count = snap.cloud_count;
         self.last_cloud_mono_s = snap.last_cloud_mono_s;
         self.dynamic_cluster_count = snap.dynamic_cluster_count;
+        self.specular_glass_planes = snap.specular_glass_planes;
+        self.glass_guard_planes = snap.glass_guard_planes;
+        self.proprio_barrier_injects = snap.proprio_barrier_injects;
         let old_inf = std::mem::replace(&mut self.grid.inflated_bits, snap.inflated_bits);
         let old_meas = std::mem::replace(&mut self.grid.measured_bits, snap.measured_bits);
         let rec_inf = Arc::try_unwrap(old_inf).ok();
@@ -3347,6 +3434,22 @@ impl AsyncObstacleScene {
 
     pub fn predicted_volume_count(&self) -> usize {
         self.grid.predictions.len()
+    }
+
+    pub fn specular_glass_plane_count(&self) -> usize {
+        self.specular_glass_planes
+    }
+
+    pub fn glass_guard_plane_count(&self) -> usize {
+        self.glass_guard_planes
+    }
+
+    pub fn virtual_barrier_inject_count(&self) -> u64 {
+        self.proprio_barrier_injects
+    }
+
+    pub fn conformal_quantile_m(&self) -> f64 {
+        self.grid.conformal_pad_m
     }
 
     pub fn with_grid_view<R>(

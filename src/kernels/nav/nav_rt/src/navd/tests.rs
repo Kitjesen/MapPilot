@@ -1601,3 +1601,72 @@ fn specular_glass_blocks_before_contact() {
     }
     assert_eq!(decoy_scene.specular_glass_confirmed_total(), 0, "decoys must trigger zero glass planes");
 }
+
+// End-to-end AsyncObstacleScene wiring: SemanticImage -> extract_glass_masks_from_semantic ->
+// submit_glass_masks -> 2-view depth-free confirmation blocks 3D pose_clear on the AR glass pane.
+#[test]
+fn async_scene_glass_guard_wiring() {
+    use crate::glass_guard::{extract_glass_masks_from_semantic, CameraModel2d};
+    use std::time::Instant;
+
+    let mut cfg = NavdConfig::default();
+    cfg.glass_guard_enabled = true;
+    cfg.obstacle_voxel_size_m = 0.08;
+    cfg.sensor_offset_z_m = 0.45;
+    let mut scene = AsyncObstacleScene::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let cam = CameraModel2d::default();
+    let robot_pos = [0.6, 0.0, 0.45];
+    let robot_yaw = 0.0;
+
+    let mut pts = Vec::new();
+    for iz in 0..6 {
+        let z = 0.22 + iz as f32 * 0.14;
+        pts.push([3.25_f32, -1.25_f32, z]);
+        pts.push([3.25_f32, 0.35_f32, z]);
+    }
+    for iy in -12..=4 {
+        pts.push([6.0_f32, iy as f32 * 0.10, 0.55_f32]);
+    }
+    let cloud = make_test_cloud(&pts, 1.0);
+    scene.submit_cloud_transformed(robot_pos, cloud, None, None, 1.0, 1.0);
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl && !scene.poll_snapshot() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(scene.glass_guard_plane_count(), 0);
+
+    let (u_l, v_t, _) = cam.project_world([3.25, 0.35, 1.05], robot_pos, robot_yaw).unwrap();
+    let (u_r, v_b, _) = cam.project_world([3.25, -1.25, 0.18], robot_pos, robot_yaw).unwrap();
+    let sem = msg::SemanticImage {
+        width: 640,
+        height: 480,
+        metadata_json: format!(
+            r#"{{"detections":[{{"label":"glass_wall","bbox":[{:.1},{:.1},{:.1},{:.1}],"confidence":0.91}}]}}"#,
+            u_l.min(u_r),
+            v_t.min(v_b),
+            u_l.max(u_r),
+            v_t.max(v_b),
+        ),
+        ..Default::default()
+    };
+    let masks = extract_glass_masks_from_semantic(&sem, 0);
+    assert_eq!(masks.len(), 1);
+
+    scene.submit_glass_masks(robot_pos, robot_yaw, cam, masks.clone(), 1.05);
+    thread::sleep(Duration::from_millis(30));
+    scene.poll_snapshot();
+    assert_eq!(scene.glass_guard_plane_count(), 0, "single view must stay tentative");
+
+    scene.submit_glass_masks(robot_pos, robot_yaw, cam, masks, 1.25);
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl2 && scene.glass_guard_plane_count() == 0 {
+        scene.poll_snapshot();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(scene.glass_guard_plane_count(), 1, "second view must confirm AR glass plane");
+    let blocked = scene.with_grid_view(robot_pos, robot_yaw, &geofence, true, |v| {
+        !v.unwrap().pose_clear([3.25, -0.45, 0.45], 0.0)
+    });
+    assert!(blocked, "confirmed GlassGuard plane must block 3D pose_clear");
+}

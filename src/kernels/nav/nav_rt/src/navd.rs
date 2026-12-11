@@ -145,6 +145,8 @@ pub struct NavdConfig {
     pub control_loop_p95_utilization_limit: f64,
     pub local_map_debug_points: usize,
     pub depth_supplement: DepthConfig,
+    pub glass_guard_enabled: bool,
+    pub glass_guard_class_id: u32,
     pub octo_options: LtMlsPlannerConfig,
 }
 
@@ -226,6 +228,8 @@ impl Default for NavdConfig {
             control_loop_p95_utilization_limit: 0.85,
             local_map_debug_points: 0,
             depth_supplement: DepthConfig::default(),
+            glass_guard_enabled: false,
+            glass_guard_class_id: 0,
             octo_options: default_planner_config(),
         }
     }
@@ -531,6 +535,14 @@ impl NavdConfig {
             cfg.depth_supplement.enabled =
                 parse_bool(&v, "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED")?;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_ENABLED") {
+            cfg.glass_guard_enabled = parse_bool(&v, "LINGTU_NAV_GLASS_GUARD_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_CLASS_ID") {
+            cfg.glass_guard_class_id = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_GLASS_GUARD_CLASS_ID")?;
+        }
         if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
             cfg.depth_supplement.camera_to_body =
                 parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
@@ -761,6 +773,14 @@ impl NavdConfig {
                 }
                 "--depth-supplement" => {
                     cfg.depth_supplement.enabled = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--glass-guard" => {
+                    cfg.glass_guard_enabled = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--glass-guard-class-id" => {
+                    cfg.glass_guard_class_id = next(&mut i)?
+                        .parse()
+                        .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
                 }
                 "--mppi-local" => {
                     cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;

@@ -51,6 +51,7 @@ use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::depth_shm::DepthShmReader;
 use lingtu_nav_rt::depth_supplement::{DepthFrame, DepthIntrinsics};
 use lingtu_nav_rt::geofence::GeofenceStore;
+use lingtu_nav_rt::glass_guard::{extract_glass_masks_from_semantic, CameraModel2d};
 use lingtu_nav_rt::navd::{
     build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
     is_tf_jump_at_body,
@@ -410,6 +411,7 @@ struct Counters {
     odom_rx: u64,
     cloud_rx: u64,
     depth_rx: u64,
+    semantic_rx: u64,
     nav_cmd_rx: u64,
     command_acks: u64,
     op_ctrl_rx: u64,
@@ -2514,6 +2516,7 @@ impl NavdRuntime {
             "odom_rx": self.counters.odom_rx,
             "cloud_rx": self.counters.cloud_rx,
             "depth_rx": self.counters.depth_rx,
+            "semantic_rx": self.counters.semantic_rx,
             "nav_cmd_rx": self.counters.nav_cmd_rx,
             "command_acks": self.counters.command_acks,
             "op_ctrl_rx": self.counters.op_ctrl_rx,
@@ -2722,6 +2725,14 @@ impl NavdRuntime {
                 "scan"
             },
             "mppi_local_enabled": self.cfg.mppi_local_enabled,
+            "mppi_disturb_gain": self.mppi_local.disturbance_gain(),
+            "glass_shield": {
+                "glass_guard_enabled": self.cfg.glass_guard_enabled,
+                "specular_planes": self.scene.specular_glass_plane_count(),
+                "glass_guard_planes": self.scene.glass_guard_plane_count(),
+                "proprio_barriers": self.scene.virtual_barrier_inject_count(),
+                "conformal_pad_m": self.scene.conformal_quantile_m(),
+            },
             "estop": self.estop,
             "zero_output": zero_output,
             "driver_zero_output": driver_zero_confirmed,
@@ -2871,6 +2882,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::REGISTERED_CLOUD.qos,
     )?;
     let depth_enabled = cfg.depth_supplement.enabled;
+    let glass_guard_enabled = cfg.glass_guard_enabled;
     if depth_enabled && !cfg.depth_supplement.extrinsic_set {
         eprintln!(
             "lingtu_navd: depth supplement enabled without LINGTU_NAV_CAMERA_TO_BODY; using default optical extrinsics"
@@ -2884,7 +2896,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             )
         })
         .transpose()?;
-    let cam_info_sub = depth_enabled
+    let cam_info_sub = (depth_enabled || glass_guard_enabled)
         .then(|| {
             session.declare_typed_subscriber::<msg::CameraInfo>(
                 topics::CAMERA_INFO.wire_key,
@@ -2892,6 +2904,15 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             )
         })
         .transpose()?;
+    let semantic_sub = glass_guard_enabled
+        .then(|| {
+            session.declare_typed_subscriber::<msg::SemanticImage>(
+                topics::SENSOR_SEMANTIC.wire_key,
+                topics::SENSOR_SEMANTIC.qos,
+            )
+        })
+        .transpose()?;
+    let mut last_glass_ingest_s = f64::NEG_INFINITY;
     let mut depth_shm = if depth_enabled {
         let shm_name = cfg
             .depth_supplement
@@ -3342,7 +3363,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 );
             }
         }
-        if rt.cfg.depth_supplement.enabled {
+        if rt.cfg.depth_supplement.enabled || rt.cfg.glass_guard_enabled {
             if let Some(ref sub) = cam_info_sub {
                 if let Ok(Some((info, _, _))) = sub.take_latest() {
                     if let Some(intr) = DepthIntrinsics::from_camera_info(&info) {
@@ -3350,6 +3371,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     }
                 }
             }
+        }
+        if rt.cfg.depth_supplement.enabled {
             let min_depth_period_s = 1.0 / rt.cfg.depth_supplement.max_hz.clamp(1.0, 30.0);
             let due = (mono_s - last_depth_ingest_s) >= min_depth_period_s;
             let mut pending_depth: Option<DepthFrame> = None;
@@ -3411,6 +3434,42 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 }
             }
             rt.scene.maybe_prune_depth(mono_s);
+        }
+        if rt.cfg.glass_guard_enabled {
+            if let Some(ref sub) = semantic_sub {
+                if let Ok(Some((sem, _, drained))) = sub.take_latest() {
+                    rt.counters.semantic_rx += drained as u64;
+                    if (mono_s - last_glass_ingest_s) >= 0.08 {
+                        if let Some((pos, yaw)) = rt.pose {
+                            let masks =
+                                extract_glass_masks_from_semantic(&sem, rt.cfg.glass_guard_class_id);
+                            let cam = if let Some(intr) = cached_cam_info {
+                                CameraModel2d::from_intrinsics_and_extrinsic(
+                                    &intr,
+                                    rt.cfg.depth_supplement.camera_to_body,
+                                    rt.cfg.depth_supplement.extrinsic_set,
+                                )
+                            } else {
+                                let mut c = CameraModel2d::default();
+                                if sem.width >= 3 && sem.height >= 3 {
+                                    let scale = sem.width as f64 / 640.0;
+                                    c.width = sem.width as f64;
+                                    c.height = sem.height as f64;
+                                    c.cx = 0.5 * c.width;
+                                    c.cy = 0.5 * c.height;
+                                    c.fx = 520.0 * scale;
+                                    c.fy = 520.0 * scale;
+                                }
+                                c
+                            };
+                            let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                            rt.scene
+                                .submit_glass_masks(pos, yaw, cam, masks, glass_mono_s);
+                            last_glass_ingest_s = mono_s;
+                        }
+                    }
+                }
+            }
         }
         rt.scene.poll_snapshot();
 
