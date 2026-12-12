@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lingtu_camera_rt::shm::{unix_time_ns, ColorFrame, ColorReader};
 use lingtu_nav_client::client::{
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::http_util::unix_now_s;
 use crate::state::{
     CommandOutcome, GatewayState, GoalDispatch, ImuSample, LiveTelemetry, MapActivationOp,
-    PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome,
+    PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome, DEFAULT_FRESHNESS_SECS,
 };
 
 /// Recorded teleop sample for deterministic offline verification.
@@ -1256,6 +1256,86 @@ pub fn apply_nav_goal_status(state: &GatewayState, status: &msg::NavigationGoalS
     );
 }
 
+fn file_stat_signature(meta: &std::fs::Metadata) -> Option<(SystemTime, u64, u64)> {
+    let mtime = meta.modified().ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((mtime, meta.len(), ino))
+}
+
+/// Extract scan XYZ points from a `MapObservation` in its target map frame.
+pub fn extract_map_observation_scan_xyz_into<'a>(
+    obs: &'a msg::MapObservation,
+    flat: &mut Vec<f32>,
+    out: &mut Vec<[f32; 3]>,
+) -> Option<&'a str> {
+    let map_frame = if obs.header.frame_id.is_empty() {
+        "map"
+    } else {
+        obs.header.frame_id.as_str()
+    };
+    extract_pointcloud2_xyz_into(&obs.scan, flat, out);
+    if out.is_empty() {
+        return None;
+    }
+    let scan_in_map = !obs.scan.header.frame_id.is_empty() && obs.scan.header.frame_id == map_frame;
+    if !scan_in_map {
+        let tf = &obs.map_sensor;
+        let (tx, ty, tz) = (tf.translation.x, tf.translation.y, tf.translation.z);
+        let (qx, qy, qz, qw) = (tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w);
+        if !(tx.is_finite()
+            && ty.is_finite()
+            && tz.is_finite()
+            && qx.is_finite()
+            && qy.is_finite()
+            && qz.is_finite()
+            && qw.is_finite())
+        {
+            out.clear();
+            return None;
+        }
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+        // Treat an uninitialized zero quaternion as identity (matching map live_engine).
+        let (qx, qy, qz, qw) = if norm <= 1.0e-12 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            (qx / norm, qy / norm, qz / norm, qw / norm)
+        };
+        let r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+        let r01 = 2.0 * (qx * qy - qz * qw);
+        let r02 = 2.0 * (qx * qz + qy * qw);
+        let r10 = 2.0 * (qx * qy + qz * qw);
+        let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+        let r12 = 2.0 * (qy * qz - qx * qw);
+        let r20 = 2.0 * (qx * qz - qy * qw);
+        let r21 = 2.0 * (qy * qz + qx * qw);
+        let r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+        out.retain_mut(|pt| {
+            let px = pt[0] as f64;
+            let py = pt[1] as f64;
+            let pz = pt[2] as f64;
+            let mx = (r00 * px + r01 * py + r02 * pz + tx) as f32;
+            let my = (r10 * px + r11 * py + r12 * pz + ty) as f32;
+            let mz = (r20 * px + r21 * py + r22 * pz + tz) as f32;
+            if mx.is_finite() && my.is_finite() && mz.is_finite() {
+                *pt = [mx, my, mz];
+                true
+            } else {
+                false
+            }
+        });
+        if out.is_empty() {
+            return None;
+        }
+    }
+    Some(map_frame)
+}
+
 fn extract_pointcloud2_xyz_into(
     cloud: &msg::PointCloud2,
     flat: &mut Vec<f32>,
@@ -1360,11 +1440,19 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             topics::MAP_CLOUD.qos,
         )
         .ok();
-    // Subscribe to high-rate live scans (`REGISTERED_CLOUD`) on demand only while
-    // WebSocket cloud viewers are attached, avoiding 10 Hz point-cloud decode overhead when idle.
-    let mut reg_cloud_sub: Option<lingtu_zenoh_bus::TypedSubscriber<msg::PointCloud2>> = None;
-    let mut reg_cloud_idle_since: Option<Instant> = None;
-    const REG_CLOUD_IDLE_GRACE: Duration = Duration::from_secs(5);
+    // Subscribe to high-rate live scans (`MAP_OBSERVATION`) on demand only while
+    // WebSocket cloud viewers are attached, avoiding 10 Hz transform overhead when idle.
+    let mut map_obs_sub: Option<lingtu_zenoh_bus::TypedSubscriber<msg::MapObservation>> = None;
+    let mut map_obs_idle_since: Option<Instant> = None;
+    const MAP_OBS_IDLE_GRACE: Duration = Duration::from_secs(5);
+    let slam_status_path = state
+        .config
+        .slam_status_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/lingtu_slam_status.json"));
+    let mut last_slam_status_poll: Option<Instant> = None;
+    let mut last_slam_status_sig: Option<(SystemTime, u64, u64)> = None;
+    let mut last_slam_diag_emit: Option<Instant> = None;
     let mut scratch_flat: Vec<f32> = Vec::new();
     let mut scratch_pts: Vec<[f32; 3]> = Vec::new();
     let imu_body_sub = session
@@ -1458,23 +1546,37 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             if let Ok(Some((txt, _, _))) = sub.take_latest() {
                 let mut tel = state.telemetry.write();
                 if let Ok(v) = serde_json::from_str::<Value>(&txt.data) {
-                    if let Some(s) = v.get("state").and_then(Value::as_str) {
-                        tel.localization.state = s.to_owned();
-                    }
-                    if let Some(q) = v.get("quality").and_then(Value::as_f64) {
-                        tel.localization.quality = q;
-                    }
-                    if let Some(m) = v.get("message").and_then(Value::as_str) {
-                        tel.localization.message = m.to_owned();
-                    }
-                    if let Some(l) = v.get("map_loaded").and_then(Value::as_bool) {
-                        tel.localization.map_loaded = l;
-                    }
+                    tel.localization.apply_health_json(&v);
                 } else if !txt.data.is_empty() {
                     tel.localization.state = txt.data;
+                    tel.localization.updated_at = Some(Instant::now());
                 }
-                tel.localization.updated_at = Some(Instant::now());
                 dirty = true;
+            }
+        }
+
+        if last_slam_status_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+            last_slam_status_poll = Some(Instant::now());
+            let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+            if let Ok(meta) = std::fs::metadata(&slam_status_path) {
+                if let Some(sig) = file_stat_signature(&meta) {
+                    let is_fresh = sig.0.elapsed().is_ok_and(|age| age <= freshness);
+                    if is_fresh && Some(sig) != last_slam_status_sig {
+                        if let Ok(raw) = std::fs::read_to_string(&slam_status_path) {
+                            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                                state.apply_slam_status_json(&v);
+                                last_slam_status_sig = Some(sig);
+                                dirty = true;
+                                if last_slam_diag_emit
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                                {
+                                    state.emit_event("slam_diag", v);
+                                    last_slam_diag_emit = Some(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1576,33 +1678,29 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         let has_cloud_viewers = state.cloud_tx.receiver_count() > 0;
         if has_cloud_viewers {
-            reg_cloud_idle_since = None;
-            if reg_cloud_sub.is_none() {
-                reg_cloud_sub = session
-                    .declare_typed_subscriber::<msg::PointCloud2>(
-                        topics::REGISTERED_CLOUD.wire_key,
-                        topics::REGISTERED_CLOUD.qos,
+            map_obs_idle_since = None;
+            if map_obs_sub.is_none() {
+                map_obs_sub = session
+                    .declare_typed_subscriber::<msg::MapObservation>(
+                        topics::MAP_OBSERVATION.wire_key,
+                        topics::MAP_OBSERVATION.qos,
                     )
                     .ok();
             }
-            if let Some(sub) = &reg_cloud_sub {
-                if let Ok(Some((cloud, _, _))) = sub.take_latest() {
-                    extract_pointcloud2_xyz_into(&cloud, &mut scratch_flat, &mut scratch_pts);
-                    if !scratch_pts.is_empty() {
-                        let fid = if cloud.header.frame_id.is_empty() {
-                            "map"
-                        } else {
-                            &cloud.header.frame_id
-                        };
+            if let Some(sub) = &map_obs_sub {
+                if let Ok(Some((obs, _, _))) = sub.take_latest() {
+                    if let Some(fid) =
+                        extract_map_observation_scan_xyz_into(&obs, &mut scratch_flat, &mut scratch_pts)
+                    {
                         let _ = state.ingest_points_lazy(2, fid, &scratch_pts, true);
                     }
                 }
             }
-        } else if reg_cloud_sub.is_some() {
-            let idle_start = *reg_cloud_idle_since.get_or_insert_with(Instant::now);
-            if idle_start.elapsed() >= REG_CLOUD_IDLE_GRACE {
-                reg_cloud_sub = None;
-                reg_cloud_idle_since = None;
+        } else if map_obs_sub.is_some() {
+            let idle_start = *map_obs_idle_since.get_or_insert_with(Instant::now);
+            if idle_start.elapsed() >= MAP_OBS_IDLE_GRACE {
+                map_obs_sub = None;
+                map_obs_idle_since = None;
                 state.cloud.lock().latest_scan_frame = None;
             }
         }

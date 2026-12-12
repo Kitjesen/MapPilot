@@ -314,6 +314,7 @@ pub async fn get_robot_capabilities(State(state): State<Arc<GatewayState>>) -> R
     let gnss_available = gnss_state == "ready";
     let gnss_configured = matches!(gnss_state, "ready" | "no_fix" | "stale");
 
+    let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let tel = state.telemetry.read();
     let joints_configured = !tel.joints.names.is_empty();
     let imu_configured = tel.imu.latest.is_some() || state.backend.is_live_zenoh();
@@ -335,7 +336,7 @@ pub async fn get_robot_capabilities(State(state): State<Arc<GatewayState>>) -> R
         json!({"configured": false})
     };
     let camera_available = tel.camera.latest_jpeg.is_some();
-    let lidar_points = state.cloud.lock().scan_point_count;
+    let (lidar_points, _, _, _, _) = state.lidar_point_summary(&tel, freshness);
 
     json_response(
         StatusCode::OK,
@@ -519,7 +520,10 @@ pub async fn get_robot_sensor(
             )
         }
         "lidar" => {
-            let guard = state.cloud.lock();
+            let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+            let tel = state.telemetry.read();
+            let (scan_point_count, map_point_count, epoch, scan_sequence, _) =
+                state.lidar_point_summary(&tel, freshness);
             json_no_store(
                 StatusCode::OK,
                 json!({
@@ -528,10 +532,10 @@ pub async fn get_robot_sensor(
                     "provider": "cloud_stream",
                     "received_at_s": now,
                     "values": {
-                        "scan_point_count": guard.scan_point_count,
-                        "map_point_count": guard.map_point_count,
-                        "epoch": guard.epoch,
-                        "scan_sequence": guard.scan_sequence,
+                        "scan_point_count": scan_point_count,
+                        "map_point_count": map_point_count,
+                        "epoch": epoch,
+                        "scan_sequence": scan_sequence,
                     },
                 }),
             )
@@ -1370,12 +1374,7 @@ fn build_measurement_entries(state: &GatewayState) -> Vec<Value> {
     let max_age = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let imu_fresh = tel.imu.updated_at.is_some_and(|t| t.elapsed() <= max_age);
     let joints_fresh = tel.joints.updated_at.is_some_and(|t| t.elapsed() <= max_age);
-    let scan_points = state.cloud.lock().scan_point_count;
-    let scan_fresh = state
-        .cloud
-        .lock()
-        .updated_at
-        .is_some_and(|t| t.elapsed() <= max_age);
+    let (scan_points, _, _, _, scan_fresh) = state.lidar_point_summary(&tel, max_age);
 
     vec![
         json!({

@@ -25,6 +25,7 @@ use lingtu_gateway::ws::{
 };
 use lingtu_gateway::zenoh_bridge::{
     apply_nav_state_to_telemetry, check_recording_catalog_active, extract_active_save_map_job,
+    extract_map_observation_scan_xyz_into,
 };
 use lingtu_gateway::state::{
     CommandOutcome, GoalDispatch, MapActivationOp, RuntimeBackend, SlamRelocOutcome,
@@ -109,6 +110,7 @@ async fn spawn_server(
         brainstem_admin_url: None,
         robot_model: String::new(),
         no_zenoh: true,
+        slam_status_path: None,
         domain_id: 0,
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
@@ -2898,6 +2900,7 @@ async fn spawn_custom_server(
         brainstem_admin_url: None,
         robot_model: String::new(),
         no_zenoh: true,
+        slam_status_path: None,
         domain_id: 0,
         api_key: None,
         camera_shm_name: "/lingtu_test_unused".to_owned(),
@@ -5201,4 +5204,151 @@ fn robot_camera_extrinsics_loaded_from_yaml() {
     let intr = th_intr.expect("thunder_v4 camera intrinsics");
     assert_eq!((intr.width, intr.height), (640, 480));
     assert!((intr.fx - 615.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn localization_status_snapshot_and_lidar_points_telemetry() {
+    let srv = spawn_server("loc_snap", |_, _| {}).await;
+
+    let snap = json!({
+        "schema_version": "lingtu.slam.status_snapshot.v1",
+        "runtime_instance_id": "slam-test-1",
+        "backend": "ltlio",
+        "mode": "odometry",
+        "state": "TRACKING",
+        "reason": "odometry_only",
+        "alive": true,
+        "has_odom": true,
+        "snapshot_written_at_s": 1797078535.0,
+        "stamp_s": 1797078535.0,
+        "confidence": 0.98,
+        "localization_quality": 0.98,
+        "status_target_hz": 10.0,
+        "imu_input_hz": 200.0,
+        "lidar_input_hz": 10.0,
+        "slam_tick_hz": 50.0,
+        "processed_scan_hz": 9.9,
+        "registered_points": 4560,
+        "map_points": 4560,
+        "observation_sequence": 42,
+        "source_epoch": 1,
+        "imu_buffer": 4000,
+        "lidar_buffer": 0,
+        "imu_batch": 20,
+        "dropped_lidar_frames": 0,
+        "dropped_imu_frames": 0,
+        "map_loaded": false,
+        "map_odom_tf": {
+            "valid": true,
+            "frame_id": "map",
+            "child_frame_id": "odom",
+            "tx": 0.0, "ty": 0.0, "tz": 0.0,
+            "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0,
+            "ts": 1797078535.0
+        }
+    });
+    srv.state.apply_slam_status_json(&snap);
+
+    let (st, loc) =
+        http_json(srv.addr, Method::GET, "/api/v1/localization/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(loc["state"], "TRACKING");
+    assert_eq!(loc["reported_state"], "TRACKING");
+    assert_eq!(loc["lidar_input_hz"], 10.0);
+    assert_eq!(loc["processed_scan_hz"], 9.9);
+    assert_eq!(loc["imu_input_hz"], 200.0);
+    assert_eq!(loc["registered_points"], 4560);
+    assert_eq!(loc["map_points"], 4560);
+    assert_eq!(loc["observation_sequence"], 42);
+    assert_eq!(loc["has_odometry"], true);
+    assert_eq!(loc["pose_fresh"], true);
+    assert_eq!(loc["algorithm_healthy"], true);
+    assert_eq!(loc["has_map_odom_tf"], true);
+    assert_eq!(loc["backend"], "native_dds");
+    assert_eq!(loc["algorithm_profile"], "ltlio");
+
+    let (st, state_v) = http_json(srv.addr, Method::GET, "/api/v1/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state_v["localization"]["lidar_input_hz"], 10.0);
+    assert_eq!(state_v["localization"]["registered_points"], 4560);
+    assert_eq!(state_v["localization"]["has_map_odom_tf"], true);
+
+    let (st, lidar) =
+        http_json(srv.addr, Method::GET, "/api/v1/robot/sensors/lidar", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lidar["values"]["scan_point_count"], 4560);
+    assert_eq!(lidar["values"]["map_point_count"], 4560);
+    assert_eq!(lidar["values"]["scan_sequence"], 42);
+}
+
+#[test]
+fn map_observation_scan_transform_to_map_frame() {
+    let field = |name: &str, offset: u32| msg::PointField {
+        name: name.to_owned(),
+        offset,
+        datatype: 7,
+        count: 1,
+    };
+    let make_scan = |frame_id: &str, pt: [f32; 3]| -> msg::PointCloud2 {
+        let mut data = Vec::with_capacity(12);
+        for coord in pt {
+            data.extend_from_slice(&coord.to_le_bytes());
+        }
+        msg::PointCloud2 {
+            header: msg::Header {
+                frame_id: frame_id.to_owned(),
+                ..Default::default()
+            },
+            height: 1,
+            width: 1,
+            fields: vec![field("x", 0), field("y", 4), field("z", 8)],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: 12,
+            data,
+            is_dense: true,
+        }
+    };
+
+    let half_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let body_obs = msg::MapObservation {
+        header: msg::Header {
+            frame_id: "map".to_owned(),
+            ..Default::default()
+        },
+        sensor_frame: "body".to_owned(),
+        map_sensor: msg::Transform {
+            translation: msg::Vector3 { x: 10.0, y: 2.0, z: 0.5 },
+            rotation: msg::Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: half_sqrt2,
+                w: half_sqrt2,
+            },
+        },
+        scan: make_scan("body", [1.0, 0.0, 0.0]),
+        ..Default::default()
+    };
+
+    let mut flat = Vec::new();
+    let mut pts = Vec::new();
+    let fid = extract_map_observation_scan_xyz_into(&body_obs, &mut flat, &mut pts);
+    assert_eq!(fid, Some("map"));
+    assert_eq!(pts.len(), 1);
+    assert!((pts[0][0] - 10.0).abs() < 1e-4, "got x={}", pts[0][0]);
+    assert!((pts[0][1] - 3.0).abs() < 1e-4, "got y={}", pts[0][1]);
+    assert!((pts[0][2] - 0.5).abs() < 1e-4, "got z={}", pts[0][2]);
+
+    let map_obs = msg::MapObservation {
+        header: msg::Header {
+            frame_id: "map".to_owned(),
+            ..Default::default()
+        },
+        map_sensor: body_obs.map_sensor,
+        scan: make_scan("map", [1.0, 2.0, 3.0]),
+        ..Default::default()
+    };
+    let fid = extract_map_observation_scan_xyz_into(&map_obs, &mut flat, &mut pts);
+    assert_eq!(fid, Some("map"));
+    assert_eq!(pts, vec![[1.0, 2.0, 3.0]]);
 }
