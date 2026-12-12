@@ -765,6 +765,12 @@ impl GlassGuardDetector {
             if hi < -0.60 || lo > pl.len_m + 0.60 {
                 continue;
             }
+            // If this plane is already at `MAX_SPAN_M` and a new panel lies mostly beyond it
+            // (e.g. > 7.5 m lobby glass wall), let it form an adjacent plane instead of dropping it.
+            let overlap = (hi.min(pl.len_m) - lo.max(0.0)).max(0.0);
+            if pl.len_m >= Self::MAX_SPAN_M - 0.05 && overlap < 0.5 * len {
+                continue;
+            }
             if mono_s - pl.last_obs_s >= Self::MIN_VIEW_GAP_S {
                 pl.obs_count = pl.obs_count.saturating_add(1);
                 pl.last_obs_s = mono_s;
@@ -1116,16 +1122,28 @@ mod tests {
         assert!(gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 3.2, 1.8));
         assert_eq!(gg.active_plane_count(), 2);
 
-        // Repeated outward noisy endpoints must never creep past MAX_SPAN_M.
+        // Repeated outward noisy endpoints (within valid single-mask span) must never creep
+        // past MAX_SPAN_M.
         for k in 0..30 {
             let t = 2.0 + k as f64 * 0.2;
-            let ext = 1.0 + (k + 1) as f64 * 0.18;
+            let ext = (1.0 + (k + 1) as f64 * 0.18).min(3.75);
             let _ = gg.consolidate_plane([3.0, -ext], [3.0, ext], 0.0, t);
         }
+        assert_eq!(gg.active_plane_count(), 2, "same-wall jitter must not spawn duplicate planes");
         assert!(
             gg.planes[0].len_m <= GlassGuardDetector::MAX_SPAN_M + 1e-6,
             "glass span crept past MAX_SPAN_M: {:.2}",
             gg.planes[0].len_m
+        );
+        // A continuation glass panel on a > 7.5 m lobby wall must spawn an adjacent plane rather
+        // than being swallowed by the capped first plane.
+        let p0_end = gg.planes[0].p1[1];
+        assert!(!gg.consolidate_plane([3.0, p0_end - 0.4], [3.0, p0_end + 1.8], 0.0, 9.0));
+        assert!(gg.consolidate_plane([3.0, p0_end - 0.4], [3.0, p0_end + 1.8], 0.0, 9.2));
+        assert_eq!(
+            gg.active_plane_count(),
+            3,
+            "continuation past MAX_SPAN_M must confirm as a separate adjacent plane"
         );
     }
 }
