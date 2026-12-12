@@ -919,7 +919,7 @@ fn conformal_quantile_tracks_juke() {
     }
     let juke_q = layer.conformal_quantile_m();
     assert!(
-        juke_q >= 0.08 && juke_q <= 0.24,
+        (0.08..=0.24).contains(&juke_q),
         "abrupt lateral juke must raise bounded conformal quantile (got {juke_q:.3}m)"
     );
 

@@ -18,6 +18,7 @@ use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::Value;
 
 use crate::depth_supplement::{transform_from_xyz_rpy, DepthIntrinsics};
+use crate::traversability::RigidTransform;
 
 /// Pinhole camera intrinsics and rigid base-link mount (optical Z forward, X right, Y down).
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +33,8 @@ pub struct CameraModel2d {
     pub mount_xyz: [f64; 3],
     /// Camera yaw offset relative to robot base `+X` (radians).
     pub mount_yaw: f64,
+    /// Optional exact 6-DoF body-to-optical-camera transform (preserves camera pitch & roll).
+    pub cam_from_body: Option<RigidTransform>,
 }
 
 impl Default for CameraModel2d {
@@ -45,6 +48,7 @@ impl Default for CameraModel2d {
             height: 480.0,
             mount_xyz: [0.22, 0.0, 0.12],
             mount_yaw: 0.0,
+            cam_from_body: None,
         }
     }
 }
@@ -57,7 +61,7 @@ impl CameraModel2d {
         extrinsic_set: bool,
     ) -> Self {
         let def = Self::default();
-        let (mount_xyz, mount_yaw) = if extrinsic_set {
+        let (mount_xyz, mount_yaw, cam_from_body) = if extrinsic_set {
             let tf = transform_from_xyz_rpy(camera_to_body);
             let p_fwd = tf.transform_point([0.0, 0.0, 1.0]);
             let fx = p_fwd[0] - tf.tx;
@@ -67,9 +71,9 @@ impl CameraModel2d {
             } else {
                 0.0
             };
-            ([tf.tx, tf.ty, tf.tz], yaw)
+            ([tf.tx, tf.ty, tf.tz], yaw, Some(tf.inverse()))
         } else {
-            (def.mount_xyz, def.mount_yaw)
+            (def.mount_xyz, def.mount_yaw, None)
         };
         Self {
             fx: intr.fx,
@@ -80,6 +84,7 @@ impl CameraModel2d {
             height: intr.height as f64,
             mount_xyz,
             mount_yaw,
+            cam_from_body,
         }
     }
 
@@ -92,6 +97,22 @@ impl CameraModel2d {
         robot_yaw: f64,
     ) -> Option<(f64, f64, f64)> {
         let (sy, cy) = robot_yaw.sin_cos();
+        if let Some(cfb) = self.cam_from_body {
+            let dx = pt[0] - robot_pos[0];
+            let dy = pt[1] - robot_pos[1];
+            let dz = pt[2] - robot_pos[2];
+            let body_pt = [dx * cy + dy * sy, -dx * sy + dy * cy, dz];
+            let cam_pt = cfb.transform_point(body_pt);
+            if cam_pt[2] <= 0.20 {
+                return None;
+            }
+            let u = self.cx + self.fx * (cam_pt[0] / cam_pt[2]);
+            let v = self.cy + self.fy * (cam_pt[1] / cam_pt[2]);
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            return Some((u, v, cam_pt[2]));
+        }
         let cam_wx = robot_pos[0] + self.mount_xyz[0] * cy - self.mount_xyz[1] * sy;
         let cam_wy = robot_pos[1] + self.mount_xyz[0] * sy + self.mount_xyz[1] * cy;
         let cam_wz = robot_pos[2] + self.mount_xyz[2];
@@ -452,8 +473,7 @@ impl GlassGuardDetector {
             else {
                 continue;
             };
-            if z_cam < Self::MIN_RANGE_M
-                || z_cam > Self::MAX_PROJ_RANGE_M
+            if !(Self::MIN_RANGE_M..=Self::MAX_PROJ_RANGE_M).contains(&z_cam)
                 || u < -40.0
                 || u > camera.width + 40.0
                 || v < -40.0
@@ -746,7 +766,7 @@ impl GlassGuardDetector {
                 pl.last_obs_s = mono_s;
             }
             // Gently refine endpoints without over-extending past verified jamb anchors.
-            let new_lo = lo.min(0.0).max(-0.20);
+            let new_lo = lo.clamp(-0.20, 0.0);
             let new_hi = hi.max(pl.len_m).min(pl.len_m + 0.20);
             let base = pl.p0;
             pl.p0 = [base[0] + new_lo * pl.tx, base[1] + new_lo * pl.ty];
@@ -983,6 +1003,31 @@ mod tests {
         );
         assert!((cam.mount_xyz[0] - 0.24).abs() < 1e-6);
         assert!(cam.mount_yaw.abs() < 1e-6);
+        // Verify 6-DoF projection matches level optical frame and handles downward camera pitch.
+        let (u0, v0, z0) = cam
+            .project_world([2.24, 0.52, 0.65], [0.0, 0.0, 0.0], 0.0)
+            .expect("front-left-up point must project");
+        assert!((z0 - 2.0).abs() < 1e-6);
+        assert!((u0 - (320.0 - 510.0 * 0.25)).abs() < 1e-5);
+        assert!((v0 - (240.0 - 510.0 * 0.25)).abs() < 1e-5);
+        let tilted = CameraModel2d::from_intrinsics_and_extrinsic(
+            &intr,
+            [
+                0.24,
+                0.0,
+                0.15,
+                -std::f64::consts::FRAC_PI_2 - 0.25,
+                0.0,
+                -std::f64::consts::FRAC_PI_2,
+            ],
+            true,
+        );
+        let (_, v_level, _) = cam.project_world([2.24, 0.0, 0.15], [0.0, 0.0, 0.0], 0.0).unwrap();
+        let (_, v_tilt, _) = tilted.project_world([2.24, 0.0, 0.15], [0.0, 0.0, 0.0], 0.0).unwrap();
+        assert!(
+            v_tilt < v_level - 100.0,
+            "downward-pitched camera must project horizon points higher in image: v_tilt={v_tilt:.1}, v_level={v_level:.1}"
+        );
 
         let sem_json = msg::SemanticImage {
             width: 640,

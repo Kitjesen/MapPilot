@@ -2526,7 +2526,7 @@ fn stalled_resumes_after_clear_hold() {
     }
     let dt_resume = resumed_t.expect("must resume after sustained clear opening");
     assert!(
-        dt_resume >= 0.30 - 1e-6 && dt_resume <= 0.45,
+        (0.30 - 1e-6..=0.45).contains(&dt_resume),
         "resume should wait ~0.30 s clear_hold_s, got {dt_resume:.2} s"
     );
     assert!(reached, "must reach goal after debounced resume, ended at {pos:?}");

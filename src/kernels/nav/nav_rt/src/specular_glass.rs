@@ -294,7 +294,7 @@ impl SpecularGlassDetector {
             let dx = (wx as f64) - ox;
             let dy = (wy as f64) - oy;
             let r = dx.hypot(dy);
-            if r < MIN_RANGE_M || r > 8.0 {
+            if !(MIN_RANGE_M..=8.0).contains(&r) {
                 continue;
             }
             let mut b = ((dy.atan2(dx) + PI) * INV_BIN_RAD).floor() as isize;
@@ -326,13 +326,19 @@ impl SpecularGlassDetector {
                 continue;
             }
             bin.count = bin.count.saturating_add(1);
+            let z64 = wz as f64;
             if r < bin.min_r {
+                // Strictly closer foreground return replaces any earlier far-background Z span
+                // so a low foreground box + far background wall cannot masquerade as a tall jamb.
+                if r < bin.min_r - 0.25 {
+                    bin.torso_min_z = z64;
+                    bin.torso_max_z = z64;
+                }
                 bin.min_r = r;
             }
             if r > bin.max_r {
                 bin.max_r = r;
             }
-            let z64 = wz as f64;
             if (r - bin.min_r).abs() <= 0.25 {
                 if z64 < bin.torso_min_z {
                     bin.torso_min_z = z64;
@@ -1130,5 +1136,29 @@ mod tests {
             step_det.ingest_scan([0.6, 0.0, 0.45], 0.0, &step_scan, 1.0 + k as f64 * 0.15);
         }
         assert_eq!(step_det.active_plane_count(), 0, "wall-to-wall corridor curb must not trigger glass");
+
+        // 6) Curb flanked by low 0.28 m boxes where far background wall points arrive FIRST in the
+        //    same azimuth bin must not inherit background Z to fake tall structural door jambs.
+        let mut bg_det = SpecularGlassDetector::default();
+        let mut bg_scan = Vec::new();
+        for &jy in &[-0.85_f32, 0.85_f32] {
+            // Far background wall arrives first at z = 1.10 m, followed by a low 0.28 m box at x = 3.0 m.
+            bg_scan.push([6.2_f32, jy * 2.07, 1.10_f32, 0.0]);
+            bg_scan.push([3.0_f32, jy, 0.26_f32, 0.0]);
+            bg_scan.push([3.0_f32, jy, 0.28_f32, 0.0]);
+        }
+        for iy in -16..=16 {
+            let y = iy as f32 * 0.05;
+            bg_scan.push([3.0_f32, y, 0.08_f32, 0.0]);
+            bg_scan.push([6.2_f32, y, 0.55_f32, 0.0]);
+        }
+        for k in 0..3 {
+            bg_det.ingest_scan(origin, 0.0, &bg_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(
+            bg_det.active_plane_count(),
+            0,
+            "far background Z must not merge with low foreground box into a false jamb"
+        );
     }
 }

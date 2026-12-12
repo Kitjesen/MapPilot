@@ -1708,4 +1708,16 @@ fn async_scene_glass_guard_wiring() {
         !v.unwrap().pose_clear([3.25, -0.45, 0.45], 0.0)
     });
     assert!(blocked, "confirmed GlassGuard plane must block 3D pose_clear");
+
+    // Stale LiDAR (> 0.50 s old) or post-clear empty scan must not confirm a glass plane.
+    scene.clear();
+    scene.submit_glass_masks(robot_pos, robot_yaw, cam, extract_glass_masks_from_semantic(&sem, 0), 5.00);
+    scene.submit_glass_masks(robot_pos, robot_yaw, cam, extract_glass_masks_from_semantic(&sem, 0), 5.20);
+    thread::sleep(Duration::from_millis(40));
+    scene.poll_snapshot();
+    assert_eq!(
+        scene.glass_guard_plane_count(),
+        0,
+        "post-clear masks without a fresh LiDAR scan must not reuse stale scratch_xyzh"
+    );
 }

@@ -910,10 +910,11 @@ impl Mppi3dController {
                 prev_vy[l] = vy[l];
                 prev_wz[l] = wz[l];
 
-                if detour_side != 0 && signed_cross[l].abs() > 0.06 {
-                    if signed_cross[l] * (detour_side as f64) < 0.0 {
-                        c += side_w * signed_cross[l].abs() * DT;
-                    }
+                if detour_side != 0
+                    && signed_cross[l].abs() > 0.06
+                    && signed_cross[l] * (detour_side as f64) < 0.0
+                {
+                    c += side_w * signed_cross[l].abs() * DT;
                 }
                 if align_turn_dir != 0 && wz[l] * (align_turn_dir as f64) < -0.05 {
                     c += 1.5 * wz[l].abs() * DT;
@@ -1193,8 +1194,10 @@ impl Mppi3dController {
                         alive_count -= 1;
                         continue;
                     }
-                    if t < 6 && cyl_off >= 0.12 && speed_sq > 0.30 {
-                        if grid.cylinder_occupancy_pitched(
+                    if t < 6
+                        && cyl_off >= 0.12
+                        && speed_sq > 0.30
+                        && grid.cylinder_occupancy_pitched(
                             [
                                 0.5 * (prev_x[l] + x[l]),
                                 0.5 * (prev_y[l] + y[l]),
@@ -1205,11 +1208,10 @@ impl Mppi3dController {
                             ms[l],
                             z_half[l],
                         ) != 0
-                        {
-                            alive[l] = false;
-                            alive_count -= 1;
-                            continue;
-                        }
+                    {
+                        alive[l] = false;
+                        alive_count -= 1;
+                        continue;
                     }
                 }
 
@@ -1313,10 +1315,11 @@ impl Mppi3dController {
                 prev_vy[l] = vy[l];
                 prev_wz[l] = wz[l];
 
-                if detour_side != 0 && signed_cross[l].abs() > 0.06 {
-                    if signed_cross[l] * (detour_side as f64) < 0.0 {
-                        c += 0.9 * signed_cross[l].abs() * DT;
-                    }
+                if detour_side != 0
+                    && signed_cross[l].abs() > 0.06
+                    && signed_cross[l] * (detour_side as f64) < 0.0
+                {
+                    c += 0.9 * signed_cross[l].abs() * DT;
                 }
                 if align_turn_dir != 0 && wz[l] * (align_turn_dir as f64) < -0.05 {
                     c += 1.5 * wz[l].abs() * DT;

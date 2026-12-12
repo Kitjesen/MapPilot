@@ -3446,25 +3446,28 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         if let Some((pos, yaw)) = rt.pose {
                             let masks =
                                 extract_glass_masks_from_semantic(&sem, rt.cfg.glass_guard_class_id);
-                            let cam = if let Some(intr) = cached_cam_info {
-                                CameraModel2d::from_intrinsics_and_extrinsic(
-                                    &intr,
-                                    rt.cfg.depth_supplement.camera_to_body,
-                                    rt.cfg.depth_supplement.extrinsic_set,
-                                )
-                            } else {
-                                let mut c = CameraModel2d::default();
-                                if sem.width >= 3 && sem.height >= 3 {
-                                    let scale = sem.width as f64 / 640.0;
-                                    c.width = sem.width as f64;
-                                    c.height = sem.height as f64;
-                                    c.cx = 0.5 * c.width;
-                                    c.cy = 0.5 * c.height;
-                                    c.fx = 520.0 * scale;
-                                    c.fy = 520.0 * scale;
+                            let intr_eff = cached_cam_info.unwrap_or_else(|| {
+                                let (w, h) = if sem.width >= 3 && sem.height >= 3 {
+                                    (sem.width, sem.height)
+                                } else {
+                                    (640, 480)
+                                };
+                                let scale = w as f64 / 640.0;
+                                DepthIntrinsics {
+                                    width: w,
+                                    height: h,
+                                    fx: 520.0 * scale,
+                                    fy: 520.0 * scale,
+                                    cx: 0.5 * w as f64,
+                                    cy: 0.5 * h as f64,
+                                    depth_scale: 0.001,
                                 }
-                                c
-                            };
+                            });
+                            let cam = CameraModel2d::from_intrinsics_and_extrinsic(
+                                &intr_eff,
+                                rt.cfg.depth_supplement.camera_to_body,
+                                rt.cfg.depth_supplement.extrinsic_set,
+                            );
                             let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
                             rt.scene
                                 .submit_glass_masks(pos, yaw, cam, masks, glass_mono_s);

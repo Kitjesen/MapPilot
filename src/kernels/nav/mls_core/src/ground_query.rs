@@ -505,7 +505,7 @@ fn torso_clear_checked_spec(
                 let mut best: Option<(i32, i32)> = None;
                 for &(z, _) in levels {
                     let d = (z - floor_cz).abs();
-                    if d <= step_cells && best.map_or(true, |(_, bd)| d < bd) {
+                    if d <= step_cells && best.is_none_or(|(_, bd)| d < bd) {
                         best = Some((z, d));
                     }
                 }

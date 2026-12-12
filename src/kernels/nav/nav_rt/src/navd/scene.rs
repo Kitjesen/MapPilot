@@ -614,6 +614,8 @@ impl ObstacleScene3D {
         self.prev_dynamic_until_s = -10.0;
         self.last_ground_z = 0.0;
         self.last_robot_xy = [0.0, 0.0];
+        self.scratch_xyzh.clear();
+        self.scratch_glass_xyzi.clear();
         self.mapped_support_path.clear();
     }
 
@@ -960,6 +962,7 @@ impl ObstacleScene3D {
     }
 
     /// Ingest 2D camera glass masks using the most recently ingested world-frame LiDAR scan.
+    /// Rejects stale scans (> 0.50 s old or cleared) so post-jump/dropout masks never match old LiDAR.
     pub fn ingest_glass_masks_latest_scan(
         &mut self,
         robot_pos: [f64; 3],
@@ -968,13 +971,21 @@ impl ObstacleScene3D {
         masks: &[GlassMask2d],
         mono_s: f64,
     ) -> bool {
+        let fresh_scan: &[f32] = if self
+            .last_cloud_mono_s
+            .is_some_and(|t| (mono_s - t).abs() <= 0.50)
+        {
+            &self.scratch_xyzh
+        } else {
+            &[]
+        };
         self.glass_guard.ingest_masks_and_scan(
             robot_pos,
             robot_yaw,
             self.last_ground_z,
             camera,
             masks,
-            &self.scratch_xyzh,
+            fresh_scan,
             4,
             mono_s,
         )

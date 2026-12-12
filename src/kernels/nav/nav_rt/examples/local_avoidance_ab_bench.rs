@@ -1689,7 +1689,7 @@ fn raycast_lidar_xyzi_optical(
             if let Some((t, n)) = obj.intersect_ray_normal(ox, oy, dx, dy, max_r) {
                 match obj.kind {
                     OpticalKind::Glass => {
-                        if best_glass.map_or(true, |(bt, _)| t < bt) {
+                        if best_glass.is_none_or(|(bt, _)| t < bt) {
                             best_glass = Some((t, n));
                         }
                     }
@@ -1701,7 +1701,7 @@ fn raycast_lidar_xyzi_optical(
                             OpticalKind::ShinyPole => 215.0_f32,
                             OpticalKind::Glass => 215.0_f32,
                         };
-                        if best_solid.map_or(true, |(bt, _)| t < bt) {
+                        if best_solid.is_none_or(|(bt, _)| t < bt) {
                             best_solid = Some((t, inten));
                         }
                     }
@@ -2982,7 +2982,7 @@ fn run_s7d_negative_obstacle_pit(neg_enabled: bool, label: &str) {
             let gx1 = ((pos[0] + 4.4) * 10.0).ceil() as i32;
             for ix in gx0..=gx1 {
                 let wx = ix as f64 * 0.10;
-                if wx < -0.3 || wx > 8.2 { continue; }
+                if !(-0.3..=8.2).contains(&wx) { continue; }
                 for iy in -15..=15 {
                     let wy = iy as f64 * 0.10;
                     let r = (wx - pos[0]).hypot(wy - pos[1]);
