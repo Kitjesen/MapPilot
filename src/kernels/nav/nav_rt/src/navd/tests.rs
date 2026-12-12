@@ -1709,6 +1709,21 @@ fn async_scene_glass_guard_wiring() {
     });
     assert!(blocked, "confirmed GlassGuard plane must block 3D pose_clear");
 
+    // Once SemanticImage stops publishing, a subsequent LiDAR cloud past TTL must prune the
+    // expired GlassGuard plane back to zero.
+    let cloud_late = make_test_cloud(&pts, 30.0);
+    scene.submit_cloud_transformed(robot_pos, cloud_late, None, None, 30.0, 30.0);
+    let dl3 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl3 && scene.glass_guard_plane_count() > 0 {
+        scene.poll_snapshot();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        scene.glass_guard_plane_count(),
+        0,
+        "expired GlassGuard plane must prune on LiDAR clouds even when semantic_sub is silent"
+    );
+
     // Stale LiDAR (> 0.50 s old) or post-clear empty scan must not confirm a glass plane.
     scene.clear();
     scene.submit_glass_masks(robot_pos, robot_yaw, cam, extract_glass_masks_from_semantic(&sem, 0), 5.00);
@@ -1720,4 +1735,111 @@ fn async_scene_glass_guard_wiring() {
         0,
         "post-clear masks without a fresh LiDAR scan must not reuse stale scratch_xyzh"
     );
+}
+
+// AsyncObstacleScene worker never populates `worker_scene.grid.cached_grid`: VP-Nav must still
+// suppress false virtual-barrier injection against visible LiDAR walls via `local_map`, while
+// injecting on invisible barriers and republishing immediately when a patch expires.
+#[test]
+fn async_proprio_skips_visible_wall() {
+    use std::time::Instant;
+
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.08;
+    cfg.sensor_offset_z_m = 0.45;
+    let geofence = GeofenceStore::new(None);
+    let fwd = LtNavTwist {
+        vx: 0.45,
+        vy: 0.0,
+        wz: 0.0,
+    };
+
+    // 1. Visible solid LiDAR wall right ahead of the robot (`x = 0.68`, blocking `probe = 0.32`
+    //    since front cylinder reaches `0.32 + 0.15 + 0.28 = 0.75`): stalling must NOT inject.
+    let mut wall_scene = AsyncObstacleScene::new(&cfg);
+    let mut wall_pts = Vec::new();
+    for iy in -8..=8 {
+        for iz in 0..6 {
+            wall_pts.push([0.68_f32, iy as f32 * 0.08, 0.20 + iz as f32 * 0.12]);
+        }
+    }
+    let wall_cloud = make_test_cloud(&wall_pts, 1.0);
+    wall_scene.submit_cloud_transformed([0.20, 0.0, 0.45], wall_cloud, None, None, 1.0, 1.0);
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl && !wall_scene.poll_snapshot() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    for k in 0..16 {
+        wall_scene.submit_proprioceptive_feedback(
+            [0.20, 0.0, 0.45],
+            0.0,
+            fwd,
+            false,
+            1.10 + k as f64 * 0.05,
+        );
+        thread::sleep(Duration::from_millis(8));
+        wall_scene.poll_snapshot();
+    }
+    let wall_blocks_probe = wall_scene.with_grid_view([0.20, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        !v.unwrap().pose_clear([0.32, 0.0, 0.45], 0.0)
+    });
+    assert!(wall_blocks_probe, "test setup sanity: solid wall must block 12 cm ahead probe");
+    assert_eq!(
+        wall_scene.virtual_barrier_inject_count(),
+        0,
+        "VP-Nav in AsyncObstacleScene must not inject phantom patches against visible LiDAR walls"
+    );
+
+    // 2. Invisible AR glass (empty LiDAR ahead): stalling must inject a patch and TTL expiry must
+    //    republish a cleared snapshot without needing a new cloud.
+    let mut open_scene = AsyncObstacleScene::new(&cfg);
+    let far_pts = vec![[4.5_f32, 0.0, 0.50]];
+    open_scene.submit_cloud_transformed(
+        [0.20, 0.0, 0.45],
+        make_test_cloud(&far_pts, 1.0),
+        None,
+        None,
+        1.0,
+        1.0,
+    );
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl2 && !open_scene.poll_snapshot() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    for k in 0..16 {
+        open_scene.submit_proprioceptive_feedback(
+            [0.20, 0.0, 0.45],
+            0.0,
+            fwd,
+            false,
+            1.10 + k as f64 * 0.05,
+        );
+        thread::sleep(Duration::from_millis(8));
+        open_scene.poll_snapshot();
+        if open_scene.virtual_barrier_inject_count() > 0 {
+            break;
+        }
+    }
+    assert_eq!(open_scene.virtual_barrier_inject_count(), 1);
+    let blocked = open_scene.with_grid_view([0.20, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        !v.unwrap().pose_clear([0.45, 0.0, 0.45], 0.0)
+    });
+    assert!(blocked, "injected VP-Nav barrier must block forward pose_clear");
+
+    // Advance past PATCH_TTL_S (25 s) with zero command: prune must republish a cleared snapshot.
+    open_scene.submit_proprioceptive_feedback(
+        [0.20, 0.0, 0.45],
+        0.0,
+        LtNavTwist::default(),
+        false,
+        30.0,
+    );
+    let dl3 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl3 && !open_scene.poll_snapshot() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let cleared = open_scene.with_grid_view([0.20, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        v.unwrap().pose_clear([0.45, 0.0, 0.45], 0.0)
+    });
+    assert!(cleared, "expired VP-Nav patch must clear snapshot immediately on prune");
 }

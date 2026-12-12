@@ -13,6 +13,7 @@
 //!    free-space contamination across open corridors and adjacent narrow doorways.
 
 use std::collections::HashMap;
+use std::f64::consts::FRAC_PI_2;
 
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub struct CameraModel2d {
     pub mount_yaw: f64,
     /// Optional exact 6-DoF body-to-optical-camera transform (preserves camera pitch & roll).
     pub cam_from_body: Option<RigidTransform>,
+    /// Optional precomputed 6-DoF world-to-optical-camera transform (preserves body pitch/roll).
+    pub cam_from_world: Option<RigidTransform>,
 }
 
 impl Default for CameraModel2d {
@@ -49,6 +52,7 @@ impl Default for CameraModel2d {
             mount_xyz: [0.22, 0.0, 0.12],
             mount_yaw: 0.0,
             cam_from_body: None,
+            cam_from_world: None,
         }
     }
 }
@@ -85,7 +89,44 @@ impl CameraModel2d {
             mount_xyz,
             mount_yaw,
             cam_from_body,
+            cam_from_world: None,
         }
+    }
+
+    /// Rescale intrinsics when a semantic mask image is published at a different resolution than `CameraInfo`.
+    pub fn scaled_to(mut self, width: u32, height: u32) -> Self {
+        if width >= 3 && height >= 3 && self.width > 0.0 && self.height > 0.0 {
+            let w = width as f64;
+            let h = height as f64;
+            if (self.width - w).abs() > 1e-6 || (self.height - h).abs() > 1e-6 {
+                let sx = w / self.width;
+                let sy = h / self.height;
+                self.fx *= sx;
+                self.cx *= sx;
+                self.fy *= sy;
+                self.cy *= sy;
+                self.width = w;
+                self.height = h;
+            }
+        }
+        self
+    }
+
+    /// Bind a 6-DoF world-to-body pose so projections account for robot pitch/roll and capture timestamp.
+    pub fn with_map_body(mut self, map_body: RigidTransform) -> Self {
+        let cfb = self.cam_from_body.unwrap_or_else(|| {
+            transform_from_xyz_rpy([
+                self.mount_xyz[0],
+                self.mount_xyz[1],
+                self.mount_xyz[2],
+                -FRAC_PI_2,
+                0.0,
+                -FRAC_PI_2 + self.mount_yaw,
+            ])
+            .inverse()
+        });
+        self.cam_from_world = Some(cfb.compose(&map_body.inverse()));
+        self
     }
 
     /// Project a world-frame 3D point into `(u, v, z_cam)` given robot base pose.
@@ -96,6 +137,18 @@ impl CameraModel2d {
         robot_pos: [f64; 3],
         robot_yaw: f64,
     ) -> Option<(f64, f64, f64)> {
+        if let Some(cfw) = self.cam_from_world {
+            let cam_pt = cfw.transform_point(pt);
+            if cam_pt[2] <= 0.20 {
+                return None;
+            }
+            let u = self.cx + self.fx * (cam_pt[0] / cam_pt[2]);
+            let v = self.cy + self.fy * (cam_pt[1] / cam_pt[2]);
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            return Some((u, v, cam_pt[2]));
+        }
         let (sy, cy) = robot_yaw.sin_cos();
         if let Some(cfb) = self.cam_from_body {
             let dx = pt[0] - robot_pos[0];
@@ -423,6 +476,20 @@ impl GlassGuardDetector {
     #[inline]
     pub fn confirmed_total(&self) -> u64 {
         self.confirmed_total
+    }
+
+    /// Prune expired or robot-traversed glass planes without requiring a new semantic frame.
+    pub fn prune(&mut self, robot_pos: [f64; 3], mono_s: f64) -> bool {
+        if !self.enabled || self.planes.is_empty() || !mono_s.is_finite() {
+            return false;
+        }
+        if self.prune_expired_and_traversed(robot_pos, mono_s) {
+            self.rebuild_flat();
+            self.rev = self.rev.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Ingest 2D camera glass masks together with a world-frame LiDAR scan (`xyzh` stride 4 or
@@ -1145,5 +1212,56 @@ mod tests {
             3,
             "continuation past MAX_SPAN_M must confirm as a separate adjacent plane"
         );
+    }
+
+    // CameraModel2d::scaled_to must align CameraInfo intrinsics to downsampled SemanticImage
+    // masks, with_map_body must honor 6-DoF body pitch on ramps, and prune() must expire planes
+    // without requiring new semantic frames.
+    #[test]
+    fn camera_scale_pitch_and_prune() {
+        let intr_hd = DepthIntrinsics {
+            width: 1280,
+            height: 720,
+            fx: 920.0,
+            fy: 920.0,
+            cx: 640.0,
+            cy: 360.0,
+            depth_scale: 0.001,
+        };
+        let cam_hd = CameraModel2d::from_intrinsics_and_extrinsic(
+            &intr_hd,
+            [0.25, 0.0, 0.12, -FRAC_PI_2, 0.0, -FRAC_PI_2],
+            true,
+        );
+        let cam_q = cam_hd.scaled_to(320, 180);
+        let pt = [3.25, 0.60, 0.90];
+        let (u_hd, v_hd, z_hd) = cam_hd.project_world(pt, [0.0, 0.0, 0.45], 0.0).unwrap();
+        let (u_q, v_q, z_q) = cam_q.project_world(pt, [0.0, 0.0, 0.45], 0.0).unwrap();
+        assert!((u_q - 0.25 * u_hd).abs() < 1e-6);
+        assert!((v_q - 0.25 * v_hd).abs() < 1e-6);
+        assert!((z_q - z_hd).abs() < 1e-6);
+
+        // 15-deg nose-up ramp tilt (REP-103 negative +Y Euler pitch) lowers a level target's
+        // image coordinate significantly (larger v).
+        let map_body_pitched = transform_from_xyz_rpy([0.0, 0.0, 0.45, 0.0, -15.0_f64.to_radians(), 0.0]);
+        let cam_pitched = cam_hd.with_map_body(map_body_pitched);
+        let (_, v_flat, _) = cam_hd.project_world([3.25, 0.0, 0.57], [0.0, 0.0, 0.45], 0.0).unwrap();
+        let (_, v_ramp, _) = cam_pitched
+            .project_world([3.25, 0.0, 0.57], [0.0, 0.0, 0.45], 0.0)
+            .unwrap();
+        assert!(
+            v_ramp - v_flat > 200.0,
+            "15-deg nose-up body pitch must shift v downward by >200 px at fx=920: flat={v_flat:.1} ramp={v_ramp:.1}"
+        );
+
+        let mut gg = GlassGuardDetector::default();
+        assert!(!gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, 1.0));
+        assert!(gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, 1.2));
+        gg.rebuild_flat();
+        assert_eq!(gg.active_plane_count(), 1);
+        assert!(!gg.points().is_empty());
+        assert!(gg.prune([0.0, 0.0, 0.45], 30.0));
+        assert_eq!(gg.active_plane_count(), 0);
+        assert!(gg.points().is_empty());
     }
 }

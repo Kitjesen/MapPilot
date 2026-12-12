@@ -852,6 +852,10 @@ impl ObstacleScene3D {
             );
         }
         let _ = self.prune_depth(mono_s);
+        let glass_robot_pos = map_body
+            .map(|t| [t.tx, t.ty, t.tz])
+            .unwrap_or([sensor_origin[0], sensor_origin[1], ground_z as f64 + self.support_height_m]);
+        let _ = self.glass_guard.prune(glass_robot_pos, mono_s);
 
         self.initialized = true;
         self.last_cloud_at_s = now_s;
@@ -991,6 +995,48 @@ impl ObstacleScene3D {
         )
     }
 
+    fn probe_pose_clear_local(&self, probe: [f64; 3], yaw: f64) -> bool {
+        if !self.grid.check_obstacle {
+            return true;
+        }
+        let (sy, cy) = yaw.sin_cos();
+        let off = self.grid.cylinder_offset_m;
+        let centers = [
+            [probe[0] + off * cy, probe[1] + off * sy],
+            [probe[0] - off * cy, probe[1] - off * sy],
+        ];
+        for [cx, cy_p] in centers {
+            if self.local_map.is_inflated_at(cx, cy_p, probe[2]) {
+                return false;
+            }
+        }
+        let r_lim = self.grid.cylinder_radius_m + self.local_map.meta().resolution_m.max(0.05);
+        let r_lim_sq = r_lim * r_lim;
+        let z_lo = probe[2] - self.grid.clearance_below_m;
+        let z_hi = probe[2] + self.grid.clearance_above_m;
+        let overlays = [
+            self.depth_filter.confirmed_points(),
+            self.proprio_guard.points(),
+            self.glass_detector.points(),
+            self.glass_guard.points(),
+        ];
+        for pts in overlays {
+            for &[px, py, pz] in pts {
+                if pz < z_lo || pz > z_hi {
+                    continue;
+                }
+                for [cx, cy_p] in centers {
+                    let dx = px - cx;
+                    let dy = py - cy_p;
+                    if dx * dx + dy * dy <= r_lim_sq {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Feed proprioceptive control/odometry feedback into the VP-Nav virtual barrier guard.
     /// Injects a bounded TTL virtual wall patch only when sustained forward/lateral motion is
     /// physically blocked while forward 3D perception still reports clear (glass / thin barrier).
@@ -1002,36 +1048,38 @@ impl ObstacleScene3D {
         safety_stopped: bool,
         mono_s: f64,
     ) -> bool {
-        let _ = self.proprio_guard.prune(mono_s);
+        let pruned = self.proprio_guard.prune(mono_s);
         let Some(dir) = self
             .proprio_guard
             .update_detector(pos, yaw, cmd, safety_stopped, mono_s)
         else {
-            return false;
+            return pruned;
         };
         // Only inject if perception currently reports clear 12 cm ahead along the blocked
         // command direction (never double-inject against visible LiDAR walls).
+        let probe = [pos[0] + 0.12 * dir[0], pos[1] + 0.12 * dir[1], pos[2]];
         let clear_ahead = match self.grid.cached_grid.as_ref() {
             Some(g) => {
                 let bits = ScanBitmaps {
                     inflated: self.grid.inflated_bits.as_slice(),
                     measured: self.grid.measured_bits.as_slice(),
                 };
-                g.view(bits)
-                    .pose_clear([pos[0] + 0.12 * dir[0], pos[1] + 0.12 * dir[1], pos[2]], yaw)
+                g.view(bits).pose_clear(probe, yaw)
             }
-            None => true,
+            None => self.probe_pose_clear_local(probe, yaw),
         };
         if !clear_ahead {
-            return false;
+            return pruned;
         }
         // Place virtual barrier strictly outside the front cylinder's inflated + voxel-quantized
         // footprint (`cyl_off + cyl_rad + voxel_res + 0.04`) so injection NEVER traps the robot
         // in `start_in_collision` on any voxel resolution.
         let vox = self.local_map.meta().resolution_m.max(0.05);
         let reach = self.grid.cylinder_offset_m + self.grid.cylinder_radius_m + vox + 0.04;
-        self.proprio_guard
-            .inject_patch(pos, dir, self.last_ground_z, reach, mono_s)
+        pruned
+            | self
+                .proprio_guard
+                .inject_patch(pos, dir, self.last_ground_z, reach, mono_s)
     }
 
     pub fn extract_observed_clear_columns(

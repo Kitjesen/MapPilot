@@ -2854,6 +2854,43 @@ fn summarize_loop_periods(periods: &[f64]) -> (f64, f64, f64) {
     (last_ms, sorted[idx], max_ms)
 }
 
+fn sample_camera_body_pose(
+    rt: &NavdRuntime,
+    stamp_s: f64,
+    now_s: f64,
+    mono_s: f64,
+) -> Option<RigidTransform> {
+    if stamp_s.is_finite() && stamp_s > 0.0 {
+        rt.pose_buf
+            .sample(stamp_s, 0.35)
+            .map(|(t, _)| t)
+            .or_else(|| {
+                // Depth/semantic publishers may use OS wall clock while pose_buf uses SLAM sensor
+                // clock; map wall-clock frame age onto the SLAM timeline before sampling.
+                if (now_s - stamp_s).abs() <= 0.50 {
+                    let frame_age_s = (now_s - stamp_s).clamp(0.0, 0.35);
+                    let odom_age_s = if rt.last_odom_mono_s >= 0.0 {
+                        (mono_s - rt.last_odom_mono_s).clamp(0.0, 0.35)
+                    } else {
+                        0.0
+                    };
+                    rt.pose_buf.latest_stamp().and_then(|latest_s| {
+                        let target_s = latest_s + odom_age_s - frame_age_s;
+                        rt.pose_buf.sample(target_s, 0.35).map(|(t, _)| t)
+                    })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                rt.pose_tf
+                    .filter(|tf| tf.stamp_s <= 0.0 || (stamp_s - tf.stamp_s).abs() <= 0.35)
+            })
+    } else {
+        rt.pose_tf
+    }
+}
+
 fn sample_straight_line(start: [f64; 3], goal: [f64; 3], step_m: f64) -> Vec<[f64; 3]> {
     let dx = goal[0] - start[0];
     let dy = goal[1] - start[1];
@@ -3398,36 +3435,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             if let Some(frame) = pending_depth {
                 if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
                     let intr = frame.inline_intrinsics.or(cached_cam_info);
-                    let map_body = if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
-                        rt.pose_buf
-                            .sample(frame.stamp_s, 0.35)
-                            .map(|(t, _)| t)
-                            .or_else(|| {
-                                // Depth SHM uses OS wall clock while pose_buf uses SLAM sensor clock;
-                                // map wall-clock frame age onto the SLAM timeline before sampling.
-                                if (now_s - frame.stamp_s).abs() <= 0.50 {
-                                    let depth_age_s = (now_s - frame.stamp_s).clamp(0.0, 0.35);
-                                    let odom_age_s = if rt.last_odom_mono_s >= 0.0 {
-                                        (mono_s - rt.last_odom_mono_s).clamp(0.0, 0.35)
-                                    } else {
-                                        0.0
-                                    };
-                                    rt.pose_buf.latest_stamp().and_then(|latest_s| {
-                                        let target_s = latest_s + odom_age_s - depth_age_s;
-                                        rt.pose_buf.sample(target_s, 0.35).map(|(t, _)| t)
-                                    })
-                                } else {
-                                    None
-                                }
-                            })
-                            .or_else(|| {
-                                rt.pose_tf.filter(|tf| {
-                                    tf.stamp_s <= 0.0 || (frame.stamp_s - tf.stamp_s).abs() <= 0.35
-                                })
-                            })
-                    } else {
-                        rt.pose_tf
-                    };
+                    let map_body = sample_camera_body_pose(&rt, frame.stamp_s, now_s, mono_s);
                     if let (Some(intr), Some(map_body)) = (intr, map_body) {
                         let depth_mono_s = rt.start_instant.elapsed().as_secs_f64();
                         rt.scene
@@ -3443,7 +3451,17 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 if let Ok(Some((sem, _, drained))) = sub.take_latest() {
                     rt.counters.semantic_rx += drained as u64;
                     if (mono_s - last_glass_ingest_s) >= 0.08 {
-                        if let Some((pos, yaw)) = rt.pose {
+                        let sem_stamp_s = (sem.header.stamp.sec as f64)
+                            + (sem.header.stamp.nanosec as f64) * 1e-9;
+                        let map_body = sample_camera_body_pose(&rt, sem_stamp_s, now_s, mono_s);
+                        let pose_2d = map_body
+                            .map(|tf| ([tf.tx, tf.ty, tf.tz], tf.to_pose6d().yaw))
+                            .or_else(|| {
+                                (!(sem_stamp_s.is_finite() && sem_stamp_s > 0.0))
+                                    .then_some(rt.pose)
+                                    .flatten()
+                            });
+                        if let Some((pos, yaw)) = pose_2d {
                             let masks =
                                 extract_glass_masks_from_semantic(&sem, rt.cfg.glass_guard_class_id);
                             let intr_eff = cached_cam_info.unwrap_or_else(|| {
@@ -3463,11 +3481,15 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                                     depth_scale: 0.001,
                                 }
                             });
-                            let cam = CameraModel2d::from_intrinsics_and_extrinsic(
+                            let mut cam = CameraModel2d::from_intrinsics_and_extrinsic(
                                 &intr_eff,
                                 rt.cfg.depth_supplement.camera_to_body,
                                 rt.cfg.depth_supplement.extrinsic_set,
-                            );
+                            )
+                            .scaled_to(sem.width, sem.height);
+                            if let Some(tf) = map_body {
+                                cam = cam.with_map_body(tf);
+                            }
                             let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
                             rt.scene
                                 .submit_glass_masks(pos, yaw, cam, masks, glass_mono_s);
