@@ -798,8 +798,12 @@ impl Mppi3dController {
             (init_exec_u, 0.0)
         };
         let (disturb_gain, disturb_bias_y) = if cfg.disturbance_comp_enabled {
-            let g = self.update_disturbance_gain(measured_vel, dt_ctrl, cfg.actuator);
-            // Suppress lateral slip bias on stairs where riser impacts create transient sway.
+            let g = self.update_disturbance_gain(
+                measured_vel,
+                dt_ctrl,
+                cfg.actuator,
+                in_stair_regime,
+            );
             let by = if in_stair_regime { 0.0 } else { self.disturb_bias_y };
             (g, by)
         } else {
@@ -2848,6 +2852,7 @@ impl Mppi3dController {
         measured_vel: LtNavTwist,
         dt_ctrl: f64,
         actuator: ActuatorModel,
+        in_stair_regime: bool,
     ) -> [f64; 3] {
         if dt_ctrl <= 0.0
             || !measured_vel.vx.is_finite()
@@ -2885,7 +2890,13 @@ impl Mppi3dController {
             (target[0] - self.nom_vel[0]).abs() <= 0.18 * self.nom_vel[0].abs().max(0.25);
         let vy_quasi = (target[1] - self.nom_vel[1]).abs() <= 0.06;
         let straight_walk = target[2].abs() <= 0.18 && meas[2].abs() <= 0.22;
-        if vx_quasi && vy_quasi && straight_walk && meas[0].abs() >= 0.20 {
+        if in_stair_regime {
+            // Never accumulate stair riser impacts into lateral bias so stair exit stays neutral.
+            self.disturb_rms[1] *= 0.94;
+            self.disturb_bias_steady_s = 0.0;
+            self.disturb_bias_sign = 0;
+            self.disturb_bias_y *= 0.90;
+        } else if vx_quasi && vy_quasi && straight_walk && meas[0].abs() >= 0.20 {
             let drift_y = meas[1] - self.nom_vel[1];
             let res_y = drift_y.abs();
             self.disturb_rms[1] =
@@ -2937,9 +2948,15 @@ impl Mppi3dController {
                 self.disturb_steady_s[ax] = (self.disturb_steady_s[ax] + dt_ctrl).min(1.0);
                 if self.disturb_steady_s[ax] >= STEADY_REQ_S {
                     let ratio = (m / e).clamp(LO[ax], HI[ax]);
-                    self.disturb_gain[ax] =
-                        (self.disturb_gain[ax] + EMA_ALPHA * (ratio - self.disturb_gain[ax]))
-                            .clamp(LO[ax], HI[ax]);
+                    // Ignore minor (< 8%) nominal lag/gait tracking jitter on dry ground so
+                    // steady dry-floor cruising never chases tiny actuator-tau differences.
+                    if (ratio - 1.0).abs() >= 0.08 {
+                        self.disturb_gain[ax] =
+                            (self.disturb_gain[ax] + EMA_ALPHA * (ratio - self.disturb_gain[ax]))
+                                .clamp(LO[ax], HI[ax]);
+                    } else {
+                        self.disturb_gain[ax] += 0.04 * (1.0 - self.disturb_gain[ax]);
+                    }
                 }
             } else {
                 self.disturb_steady_s[ax] = 0.0;

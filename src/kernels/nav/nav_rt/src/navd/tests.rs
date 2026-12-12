@@ -959,6 +959,19 @@ fn loc_gate_tiers_degraded_reasons() {
     );
 
     gate.on_health_json(
+        r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":1.0,"stale_after_s":15.0}}"#,
+        10.65,
+    );
+    // `slamd` forces localization_quality=0.0 whenever DEGRADED; must ramp from age (~0.054 m),
+    // not jump straight to ~0.19 m by double-counting quality.
+    gate.on_quality(0.0, 10.65);
+    let u_early = gate.pose_uncertainty_m(10.68);
+    assert!(
+        (0.050..=0.065).contains(&u_early),
+        "1s DEGRADED with forced quality=0.0 must stay on smooth ramp, got {u_early:.3}"
+    );
+
+    gate.on_health_json(
         r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1,"track_against_map":{"last_success_age_s":25.0,"stale_after_s":15.0}}"#,
         10.7,
     );
@@ -967,6 +980,27 @@ fn loc_gate_tiers_degraded_reasons() {
         "25s DEGRADED stale tracking must raise DUCCT pose uncertainty, got {:.3}",
         gate.pose_uncertainty_m(10.8)
     );
+    // Healthy MAPPING (`explore`/`map`) publishes LIO effective_ratio (~0.55) -> zero slowdown.
+    let mut map_gate = LocalizationGate::default();
+    map_gate.on_health_json(
+        r#"{"state":"MAPPING","reason":"tracking","mode":"mapping","map_loaded":false,"source_epoch":1}"#,
+        1.0,
+    );
+    map_gate.on_quality(0.55, 1.0);
+    assert_eq!(map_gate.pose_uncertainty_m(1.1), 0.0);
+    map_gate.on_quality(0.15, 1.2);
+    assert!(
+        map_gate.pose_uncertainty_m(1.25) >= 0.06,
+        "degenerate MAPPING effective_ratio must raise pose uncertainty"
+    );
+    // TRACKING with IMU-only bridge must enforce uncertainty floor even if cached quality is high.
+    let mut imu_gate = LocalizationGate::default();
+    imu_gate.on_health_json(
+        r#"{"state":"TRACKING","reason":"tracking_imu_bridge","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+        2.0,
+    );
+    imu_gate.on_quality(0.95, 2.0);
+    assert!((imu_gate.pose_uncertainty_m(2.1) - 0.08).abs() < 1e-6);
     assert_eq!(
         gate.evaluate(
             enums::NavigationControlMode::AUTONOMY,

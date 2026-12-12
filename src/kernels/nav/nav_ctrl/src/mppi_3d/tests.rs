@@ -4997,13 +4997,18 @@ fn fdc_mppi_disturbance_gain_adapts_and_ignores_zero_vel() {
     }
     // Dummy zero measured velocity must never drag gain down.
     for _ in 0..20 {
-        let g = ctrl.update_disturbance_gain(LtNavTwist::default(), 0.02, act);
+        let g = ctrl.update_disturbance_gain(LtNavTwist::default(), 0.02, act, false);
         assert!((g[0] - 1.0).abs() < 1e-9, "zero vel must keep nominal gain, got {}", g[0]);
+    }
+    // Minor (+-5%) dry-ground lag/gait tracking jitter must keep nominal gain at 1.0.
+    for _ in 0..30 {
+        let g = ctrl.update_disturbance_gain(LtNavTwist { vx: 0.73, vy: 0.0, wz: 0.0 }, 0.02, act, false);
+        assert!((g[0] - 1.0).abs() < 1e-9, "minor dry jitter must keep gain=1.0, got {}", g[0]);
     }
     // Persistent 0.80x floor slip / stair drag smoothly adapts vx gain below 0.90.
     let mut g = [1.0; 3];
     for _ in 0..60 {
-        g = ctrl.update_disturbance_gain(LtNavTwist { vx: 0.56, vy: 0.0, wz: 0.0 }, 0.02, act);
+        g = ctrl.update_disturbance_gain(LtNavTwist { vx: 0.56, vy: 0.0, wz: 0.0 }, 0.02, act, false);
     }
     assert!(g[0] < 0.88 && g[0] > 0.76, "expected vx gain near 0.80, got {:.3}", g[0]);
     ctrl.reset();
@@ -5168,26 +5173,44 @@ fn fdc_lateral_slip_bias_tracks_cross_slope_and_zero_on_dry() {
         );
     }
     for _ in 0..25 {
-        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 }, 0.02, act);
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 }, 0.02, act, false);
     }
     assert!(ctrl.disturbance_bias_y().abs() < 1e-6, "dry motion must keep zero bias");
     // Periodic 2.8 Hz trotting torso sway (+-0.08 m/s flipping every 0.18 s) must stay rejected.
     for i in 0..45 {
         let sway = if (i / 9) % 2 == 0 { 0.08 } else { -0.08 };
-        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: sway, wz: 0.0 }, 0.02, act);
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.65, vy: sway, wz: 0.0 }, 0.02, act, false);
     }
     assert!(
         ctrl.disturbance_bias_y().abs() < 1e-6,
         "alternating trotting gait sway must not trigger lateral slip bias, got {:.3}",
         ctrl.disturbance_bias_y()
     );
+    // Stair regime must never accumulate riser sway into lateral bias (prevents landing-exit kick).
+    for _ in 0..40 {
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.50, vy: -0.10, wz: 0.0 }, 0.02, act, true);
+    }
+    assert!(
+        ctrl.disturbance_bias_y().abs() < 1e-6,
+        "stair regime must keep zero lateral slip bias, got {:.3}",
+        ctrl.disturbance_bias_y()
+    );
     // Persistent same-sign cross-slope drift (-0.09 m/s for 1.2 s) must lock on smoothly.
     for _ in 0..60 {
-        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.55, vy: -0.09, wz: 0.0 }, 0.02, act);
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.55, vy: -0.09, wz: 0.0 }, 0.02, act, false);
     }
     assert!(
         ctrl.disturbance_bias_y() < -0.06 && ctrl.disturbance_bias_y() > -0.12,
         "expected cross-slope bias near -0.09, got {:.3}",
+        ctrl.disturbance_bias_y()
+    );
+    // Entering stairs decays any prior lateral slip bias back toward zero before landing exit.
+    for _ in 0..40 {
+        ctrl.update_disturbance_gain(LtNavTwist { vx: 0.50, vy: -0.09, wz: 0.0 }, 0.02, act, true);
+    }
+    assert!(
+        ctrl.disturbance_bias_y().abs() < 0.005,
+        "stair regime must decay residual lateral bias, got {:.4}",
         ctrl.disturbance_bias_y()
     );
     ctrl.reset();
