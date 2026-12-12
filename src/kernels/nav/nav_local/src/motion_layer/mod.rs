@@ -530,6 +530,7 @@ pub struct MotionLayer {
     cp_head: usize,
     cp_quantile_m: f64,
     cp_max_pad_m: f64,
+    last_cp_score_s: f64,
 }
 
 impl MotionLayer {
@@ -595,6 +596,7 @@ impl MotionLayer {
             cp_head: 0,
             cp_quantile_m: 0.0,
             cp_max_pad_m: DEFAULT_CONFORMAL_MAX_PAD_M,
+            last_cp_score_s: -1.0,
         };
         layer.configure(config);
         layer
@@ -2199,6 +2201,7 @@ impl MotionLayer {
         self.cp_len = 0;
         self.cp_head = 0;
         self.cp_quantile_m = 0.0;
+        self.last_cp_score_s = -1.0;
         self.last_ray_clearing_s = -1.0;
         self.last_prune_s = -1.0;
         self.current_stamp_s = -1.0;
@@ -2264,9 +2267,12 @@ impl MotionLayer {
 
     /// Record one nonconformity residual into the rolling conformal window and recompute the
     /// finite-sample 90% quantile `q_{1-alpha}` with zero heap allocations.
-    pub(super) fn push_conformal_score(&mut self, score_m: f64) {
+    pub(super) fn push_conformal_score(&mut self, score_m: f64, stamp_s: f64) {
         if self.cp_max_pad_m <= 0.0 || !score_m.is_finite() {
             return;
+        }
+        if stamp_s.is_finite() {
+            self.last_cp_score_s = stamp_s;
         }
         let s = score_m.clamp(0.0, self.cp_max_pad_m * 1.5);
         self.cp_scores[self.cp_head] = s;

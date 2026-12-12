@@ -923,6 +923,16 @@ fn conformal_quantile_tracks_juke() {
         "abrupt lateral juke must raise bounded conformal quantile (got {juke_q:.3}m)"
     );
 
+    // Once dynamic tracks vanish for > 8 s, stale conformal inflation must reset cleanly to 0.
+    let quiet_t = t + 10.0;
+    layer.update_from_scan(origin, &[], quiet_t, None);
+    let _ = layer.prepare_predicted_volumes(quiet_t);
+    assert_eq!(
+        layer.conformal_quantile_m(),
+        0.0,
+        "stale conformal quantile must expire after > 8 s without dynamic tracks"
+    );
+
     layer.set_conformal_max_pad_m(0.0);
     assert_eq!(layer.conformal_quantile_m(), 0.0);
 }

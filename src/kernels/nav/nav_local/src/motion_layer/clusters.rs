@@ -608,6 +608,18 @@ impl MotionLayer {
 
     pub fn prepare_predicted_volumes(&mut self, now_s: f64) -> usize {
         let cluster_count = self.prepare_dynamic_clusters(MAX_PREDICTED_CLUSTERS, now_s);
+        // Expire stale conformal inflation once all dynamic tracks have cleared for > 8 s so a
+        // past juking actor never permanently over-pads later calm corridor encounters.
+        if self.cluster_tracks.is_empty()
+            && self.cp_len > 0
+            && self.last_cp_score_s >= 0.0
+            && now_s.is_finite()
+            && (now_s - self.last_cp_score_s) > 8.0
+        {
+            self.cp_len = 0;
+            self.cp_head = 0;
+            self.cp_quantile_m = 0.0;
+        }
         self.last_volumes_scratch.clear();
         let min_speed = self.config.dynamic_min_speed_mps;
         let max_speed = self.config.dynamic_max_speed_mps;
@@ -1936,7 +1948,7 @@ impl MotionLayer {
         }
 
         for &sc in &new_cp_scores[..new_cp_count] {
-            self.push_conformal_score(sc);
+            self.push_conformal_score(sc, cur_stamp);
         }
         self.cluster_tracks = next_tracks;
         self.last_dynamic_clusters

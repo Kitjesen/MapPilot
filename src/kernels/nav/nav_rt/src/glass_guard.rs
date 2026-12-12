@@ -744,6 +744,10 @@ impl GlassGuardDetector {
         let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
 
         for pl in &mut self.planes {
+            // Preserve stacked multi-floor glass walls as independent 3D planes.
+            if (ground_z - pl.ground_z).abs() > 0.80 {
+                continue;
+            }
             let dot = (pl.tx * tx + pl.ty * ty).abs();
             if dot < 0.90 {
                 continue;
@@ -765,38 +769,61 @@ impl GlassGuardDetector {
                 pl.obs_count = pl.obs_count.saturating_add(1);
                 pl.last_obs_s = mono_s;
             }
-            // Gently refine endpoints without over-extending past verified jamb anchors.
-            let new_lo = lo.clamp(-0.20, 0.0);
-            let new_hi = hi.max(pl.len_m).min(pl.len_m + 0.20);
-            let base = pl.p0;
-            pl.p0 = [base[0] + new_lo * pl.tx, base[1] + new_lo * pl.ty];
-            pl.p1 = [base[0] + new_hi * pl.tx, base[1] + new_hi * pl.ty];
-            pl.len_m = (new_hi - new_lo).max(Self::MIN_SPAN_M);
-            pl.ground_z = ground_z;
+            // Gently refine endpoints within `MAX_SPAN_M` so noisy jambs cannot creep across doors.
+            let prev_len = pl.len_m;
+            let prev_gz = pl.ground_z;
+            let mut new_lo = lo.clamp(-0.20, 0.0);
+            let mut new_hi = hi.max(pl.len_m).min(pl.len_m + 0.20);
+            if new_hi - new_lo > Self::MAX_SPAN_M {
+                let excess = (new_hi - new_lo) - Self::MAX_SPAN_M;
+                let lo_grow = -new_lo;
+                let hi_grow = new_hi - pl.len_m;
+                let total_grow = (lo_grow + hi_grow).max(1e-6);
+                new_lo += excess * (lo_grow / total_grow);
+                new_hi -= excess * (hi_grow / total_grow);
+            }
+            let geom_changed = new_lo.abs() > 0.02
+                || (new_hi - prev_len).abs() > 0.02
+                || (ground_z - prev_gz).abs() > 0.03;
+            if geom_changed {
+                let base = pl.p0;
+                pl.p0 = [base[0] + new_lo * pl.tx, base[1] + new_lo * pl.ty];
+                pl.p1 = [base[0] + new_hi * pl.tx, base[1] + new_hi * pl.ty];
+                pl.len_m = (new_hi - new_lo).clamp(Self::MIN_SPAN_M, Self::MAX_SPAN_M);
+                pl.ground_z = ground_z;
+            }
 
             let was_confirmed = pl.confirmed;
             if pl.obs_count >= Self::MIN_CONFIRM_OBS {
                 pl.confirmed = true;
                 pl.expires_s = mono_s + Self::CONFIRMED_TTL_S;
-                pl.points = sample_glass_segment(pl.p0, pl.p1, pl.tx, pl.ty, pl.len_m, ground_z);
-                if !was_confirmed {
-                    self.confirmed_total = self.confirmed_total.saturating_add(1);
+                if !was_confirmed || geom_changed {
+                    pl.points =
+                        sample_glass_segment(pl.p0, pl.p1, pl.tx, pl.ty, pl.len_m, pl.ground_z);
+                    if !was_confirmed {
+                        self.confirmed_total = self.confirmed_total.saturating_add(1);
+                    }
                     return true;
                 }
-                return true;
+                return false;
             }
             pl.expires_s = mono_s + Self::TENTATIVE_TTL_S;
             return false;
         }
 
+        let mut evicted_confirmed = false;
         if self.planes.len() >= Self::MAX_PLANES {
-            if let Some((oldest_i, _)) = self
+            if let Some((evict_i, _)) = self
                 .planes
                 .iter()
                 .enumerate()
-                .min_by(|a, b| a.1.last_obs_s.total_cmp(&b.1.last_obs_s))
+                .min_by(|(_, a), (_, b)| {
+                    a.confirmed
+                        .cmp(&b.confirmed)
+                        .then_with(|| a.last_obs_s.total_cmp(&b.last_obs_s))
+                })
             {
-                self.planes.remove(oldest_i);
+                evicted_confirmed = self.planes.remove(evict_i).confirmed;
             }
         }
         self.planes.push(TrackedGlassPlane {
@@ -812,7 +839,7 @@ impl GlassGuardDetector {
             expires_s: mono_s + Self::TENTATIVE_TTL_S,
             points: Vec::new(),
         });
-        false
+        evicted_confirmed
     }
 
     /// Prune expired planes and any stale hypothesis contradicted by verified robot traversal
@@ -824,15 +851,17 @@ impl GlassGuardDetector {
             if mono_s > pl.expires_s {
                 return false;
             }
-            // If the robot's physical body center passes directly across the plane footprint,
-            // it was a false hypothesis and must be evicted immediately.
-            let rx = robot_pos[0] - pl.p0[0];
-            let ry = robot_pos[1] - pl.p0[1];
-            let s = rx * pl.tx + ry * pl.ty;
-            if s > 0.12 && s < pl.len_m - 0.12 {
-                let perp = (rx * (-pl.ty) + ry * pl.tx).abs();
-                if perp < 0.24 {
-                    return false;
+            // If the robot's physical body center passes directly across the plane footprint
+            // on the same floor, it was a false hypothesis and must be evicted immediately.
+            if (robot_pos[2] - (pl.ground_z + 0.45)).abs() <= 0.90 {
+                let rx = robot_pos[0] - pl.p0[0];
+                let ry = robot_pos[1] - pl.p0[1];
+                let s = rx * pl.tx + ry * pl.ty;
+                if s > 0.12 && s < pl.len_m - 0.12 {
+                    let perp = (rx * (-pl.ty) + ry * pl.tx).abs();
+                    if perp < 0.24 {
+                        return false;
+                    }
                 }
             }
             true
@@ -1064,5 +1093,39 @@ mod tests {
         assert_eq!(m_pix.len(), 1);
         assert!((m_pix[0].u_min - 16.0).abs() <= 2.0);
         assert!((m_pix[0].u_max - 48.0).abs() <= 2.0);
+    }
+
+    // GlassGuard must keep stacked multi-floor planes distinct, bound consolidated span to
+    // MAX_SPAN_M, and skip redundant flat-point rebuilds when a confirmed plane has not moved.
+    #[test]
+    fn glass_guard_multifloor_and_span_cap() {
+        let mut gg = GlassGuardDetector::default();
+        assert!(!gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, 1.0));
+        assert!(gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, 1.2));
+        gg.rebuild_flat();
+        assert_eq!(gg.active_plane_count(), 1);
+        // Re-observing the same unchanged plane refreshes TTL without forcing a rebuild.
+        assert!(!gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, 1.4));
+
+        // Walking across x = 3.0 on Floor 2 (z = 3.65 m) must NOT evict Floor 1's plane.
+        assert!(!gg.prune_expired_and_traversed([3.0, 0.0, 3.65], 1.5));
+        assert_eq!(gg.active_plane_count(), 1);
+
+        // Floor 2 glass directly above Floor 1 must track independently without merging.
+        assert!(!gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 3.2, 1.6));
+        assert!(gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 3.2, 1.8));
+        assert_eq!(gg.active_plane_count(), 2);
+
+        // Repeated outward noisy endpoints must never creep past MAX_SPAN_M.
+        for k in 0..30 {
+            let t = 2.0 + k as f64 * 0.2;
+            let ext = 1.0 + (k + 1) as f64 * 0.18;
+            let _ = gg.consolidate_plane([3.0, -ext], [3.0, ext], 0.0, t);
+        }
+        assert!(
+            gg.planes[0].len_m <= GlassGuardDetector::MAX_SPAN_M + 1e-6,
+            "glass span crept past MAX_SPAN_M: {:.2}",
+            gg.planes[0].len_m
+        );
     }
 }

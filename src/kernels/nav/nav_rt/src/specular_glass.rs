@@ -243,12 +243,17 @@ impl SpecularGlassDetector {
         }
         let mut changed = false;
 
-        // 1. Prune expired planes and self-heal if the robot physically walked through a plane.
+        // 1. Prune expired planes and self-heal if the robot physically walked through a plane
+        //    on the same vertical floor (never evict a lower-floor glass wall from a mezzanine).
         let robot_xy = [sensor_origin[0], sensor_origin[1]];
+        let robot_z = sensor_origin[2];
         let before_n = self.planes.len();
         self.planes.retain_mut(|p| {
             if mono_s > p.expires_s {
                 return false;
+            }
+            if robot_z < p.z_lo - 0.55 || robot_z > p.z_hi + 0.55 {
+                return true;
             }
             let sd = p.signed_dist(robot_xy);
             let tc = p.tangent_coord(robot_xy);
@@ -373,7 +378,7 @@ impl SpecularGlassDetector {
         // back to the observed glass edge so open doorways stay full width. Never erases the
         // directly observed specular core `[t_min_obs, t_max_obs]`.
         for p in &mut self.planes {
-            if !p.is_confirmed() {
+            if !p.is_confirmed() || robot_z < p.z_lo - 0.55 || robot_z > p.z_hi + 0.55 {
                 continue;
             }
             let sd = p.signed_dist(robot_xy);
@@ -836,6 +841,10 @@ impl SpecularGlassDetector {
             if single_bin_ext_only && !p.is_confirmed() {
                 continue;
             }
+            // Keep stacked multi-floor glass walls strictly separated by Z band.
+            if p.z_hi < z_lo - 0.55 || p.z_lo > z_hi + 0.55 {
+                continue;
+            }
             let ndot = p.normal[0] * nx + p.normal[1] * ny;
             let min_ndot = if single_bin_ext_only { 0.94 } else { 0.90 };
             if ndot.abs() < min_ndot {
@@ -1160,5 +1169,38 @@ mod tests {
             0,
             "far background Z must not merge with low foreground box into a false jamb"
         );
+    }
+
+    // Stacked multi-floor glass walls at identical XY must stay distinct by Z band, and walking
+    // on Floor 2 directly above Floor 1's glass must neither merge nor evict Floor 1's plane.
+    #[test]
+    fn multifloor_glass_planes_stay_isolated() {
+        let mut det = SpecularGlassDetector::default();
+        let make_floor_scan = |ground_z: f64| {
+            let mut pts = synth_glass_scan([0.8, 0.0, ground_z + 0.45], 2.5, -1.5, 1.5, 5.5);
+            for p in &mut pts {
+                p[2] += ground_z as f32;
+            }
+            pts
+        };
+        let scan_f1 = make_floor_scan(0.0);
+        det.ingest_scan([0.8, 0.0, 0.45], 0.0, &scan_f1, 1.0);
+        det.ingest_scan([0.85, 0.0, 0.45], 0.0, &scan_f1, 1.2);
+        assert_eq!(det.active_plane_count(), 1);
+
+        // Floor 2 glass directly above (ground_z = 3.2 m) must confirm as a second distinct plane.
+        let scan_f2 = make_floor_scan(3.2);
+        det.ingest_scan([0.8, 0.0, 3.65], 3.2, &scan_f2, 1.4);
+        det.ingest_scan([0.85, 0.0, 3.65], 3.2, &scan_f2, 1.6);
+        assert_eq!(det.active_plane_count(), 2, "Floor 1 and Floor 2 planes must not merge");
+        assert!(
+            det.points().iter().all(|p| p[2] < 1.30 || p[2] > 3.10),
+            "no points may bridge the empty inter-floor ceiling band"
+        );
+
+        // Walking across x = 2.5 on Floor 2 (z = 3.65) may evict Floor 2's plane, never Floor 1's.
+        det.ingest_scan([3.2, 0.0, 3.65], 3.2, &[], 1.8);
+        assert_eq!(det.active_plane_count(), 1, "Floor 2 traversal must preserve Floor 1 glass");
+        assert!(det.points().iter().all(|p| p[2] < 1.30));
     }
 }
