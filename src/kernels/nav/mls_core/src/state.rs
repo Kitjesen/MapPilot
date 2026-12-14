@@ -209,6 +209,10 @@ pub(crate) struct WallPatchBase {
 /// rebuild from a different occupied/free snapshot.
 pub struct PlannerState {
     pub(crate) occupied: Vec<SurfaceCell>,
+    /// Per-voxel top elevation (`max_z`, meters) aligned 1:1 with `occupied` for PCD maps.
+    pub(crate) occupied_z: Vec<f32>,
+    /// Metric step limit (meters) used when building the prepared graph (`0.0` = integer-cell mode).
+    pub(crate) metric_step_limit_m: f32,
     pub(crate) known_free: Vec<SurfaceCell>,
     pub(crate) surface_config: SurfaceConfig,
     pub(crate) graph_config: GraphConfig,
@@ -223,8 +227,11 @@ pub struct PlannerState {
 }
 
 impl PlannerState {
+    #[allow(clippy::too_many_arguments)]
     fn from_sorted_evidence(
         occupied: Vec<SurfaceCell>,
+        occupied_z: Vec<f32>,
+        metric_step_limit_m: f32,
         known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
@@ -234,8 +241,17 @@ impl PlannerState {
         let (surface, occupied_grid) =
             surfaces::extract_surfaces_from_sorted(&occupied, &[], surface_config);
         let all_cells = sorted_graph_cells(&surface);
-        let (graph, cache) = edges::build_graph_with_cache_occupied(
+        let res = resolution.unwrap_or(0.20);
+        let surface_z = if !occupied_z.is_empty() && occupied_z.len() == occupied.len() {
+            compute_surface_z_for_slice(&all_cells, &occupied, &occupied_z, res)
+        } else {
+            None
+        };
+        let (graph, cache) = edges::build_graph_with_cache_occupied_metric(
             all_cells,
+            surface_z,
+            metric_step_limit_m,
+            res,
             graph_config,
             &[],
             Some((&occupied_grid, surface_config.clearance_cells)),
@@ -249,6 +265,8 @@ impl PlannerState {
         let _ = geometry_index.set(built_index);
         Self {
             occupied,
+            occupied_z,
+            metric_step_limit_m,
             known_free,
             surface_config,
             graph_config,
@@ -271,7 +289,16 @@ impl PlannerState {
     ) -> Self {
         let occupied = sort_dedup_cells(occupied);
         let known_free = sort_dedup_cells(known_free);
-        Self::from_sorted_evidence(occupied, known_free, surface_config, graph_config, None, None)
+        Self::from_sorted_evidence(
+            occupied,
+            Vec::new(),
+            0.0,
+            known_free,
+            surface_config,
+            graph_config,
+            None,
+            None,
+        )
     }
 
     /// Build a complete planner state directly from PCD bytes without OctoMap.
@@ -281,11 +308,23 @@ impl PlannerState {
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Result<Self, PcdError> {
+        Self::from_pcd_bytes_with_step_limit(bytes, resolution, surface_config, graph_config, 0.0)
+    }
+
+    pub(crate) fn from_pcd_bytes_with_step_limit(
+        bytes: &[u8],
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        metric_step_limit_m: f32,
+    ) -> Result<Self, PcdError> {
         let voxel_map = pcd::load_pcd_voxels_from_bytes(bytes, resolution)?;
         let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
         // `load_pcd_voxels_from_bytes` returns strictly sorted unique cells.
         Ok(Self::from_sorted_evidence(
             voxel_map.occupied,
+            voxel_map.occupied_z,
+            metric_step_limit_m,
             Vec::new(),
             surface_config,
             graph_config,
@@ -301,9 +340,25 @@ impl PlannerState {
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Result<Self, PcdError> {
+        Self::from_pcd_path_with_step_limit(path, resolution, surface_config, graph_config, 0.0)
+    }
+
+    pub(crate) fn from_pcd_path_with_step_limit(
+        path: impl AsRef<std::path::Path>,
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        metric_step_limit_m: f32,
+    ) -> Result<Self, PcdError> {
         let bytes = std::fs::read(path.as_ref())
             .map_err(|e| PcdError(format!("failed to read PCD {:?}: {e}", path.as_ref())))?;
-        Self::from_pcd_bytes(&bytes, resolution, surface_config, graph_config)
+        Self::from_pcd_bytes_with_step_limit(
+            &bytes,
+            resolution,
+            surface_config,
+            graph_config,
+            metric_step_limit_m,
+        )
     }
 
     /// Metric bounds of the finite points when constructed from a PCD source.
@@ -373,6 +428,8 @@ impl PlannerState {
         let _ = query_surface.set(built_query);
         Self {
             occupied: Vec::new(),
+            occupied_z: Vec::new(),
+            metric_step_limit_m: 0.0,
             known_free: Vec::new(),
             surface_config: SurfaceConfig::default(),
             graph_config,
@@ -401,6 +458,8 @@ impl PlannerState {
         surface.inferred.dedup();
         Self {
             occupied: Vec::new(),
+            occupied_z: Vec::new(),
+            metric_step_limit_m: 0.0,
             known_free: Vec::new(),
             surface_config: SurfaceConfig::default(),
             graph_config,
@@ -436,6 +495,8 @@ impl PlannerState {
         let occupied = sort_dedup_cells(occupied);
         let known_free = sort_dedup_cells(known_free);
         self.occupied = occupied;
+        self.occupied_z.clear();
+        self.metric_step_limit_m = 0.0;
         self.known_free = known_free;
         self.surface_config = surface_config;
         self.surface_source = false;
@@ -449,6 +510,16 @@ impl PlannerState {
         &mut self,
         region: RegionBounds,
         replacement_occupied: &[SurfaceCell],
+        replacement_known_free: &[SurfaceCell],
+    ) -> Result<RegionUpdateReport, &'static str> {
+        self.update_region_with_z(region, replacement_occupied, None, replacement_known_free)
+    }
+
+    pub(crate) fn update_region_with_z(
+        &mut self,
+        region: RegionBounds,
+        replacement_occupied: &[SurfaceCell],
+        replacement_z: Option<&[f32]>,
         replacement_known_free: &[SurfaceCell],
     ) -> Result<RegionUpdateReport, &'static str> {
         if self.surface_source {
@@ -478,12 +549,17 @@ impl PlannerState {
             self.wall_patch_base.as_mut().map(WallSeedSource::PatchBase)
         };
 
+        let res = self.resolution.unwrap_or(0.20);
         let (report, patch_info) = update_region_sorted(
             &mut self.artifact,
             &mut self.occupied,
+            &mut self.occupied_z,
+            self.metric_step_limit_m,
+            res,
             &mut self.known_free,
             region,
             replacement_occupied,
+            replacement_z,
             replacement_known_free,
             self.surface_config,
             self.graph_config,
@@ -510,10 +586,14 @@ impl PlannerState {
             } else if let (Some(ref wall_upd), Some(ref slot_ops)) =
                 (&patch_info.wall_update, &patch_info.slot_ops)
             {
+                let z_dirty = union_bounds(patch_info.surface_dirty, patch_info.occ_dirty);
                 qs.apply_incremental_patch(
                     &self.artifact.surface,
                     &self.artifact.graph,
-                    patch_info.surface_dirty,
+                    &self.occupied,
+                    &self.occupied_z,
+                    res,
+                    z_dirty,
                     wall_upd,
                     slot_ops,
                 )
@@ -587,6 +667,17 @@ impl PlannerState {
         &mut self,
         columns: &[(i32, i32, i32, i32, i32)],
     ) -> Result<(usize, Option<RegionUpdateReport>), &'static str> {
+        let with_z: Vec<(i32, i32, i32, f32, i32, i32)> = columns
+            .iter()
+            .map(|&(x, y, fz, cmin, cmax)| (x, y, fz, f32::NAN, cmin, cmax))
+            .collect();
+        self.clear_observed_columns_with_z(&with_z)
+    }
+
+    pub(crate) fn clear_observed_columns_with_z(
+        &mut self,
+        columns: &[(i32, i32, i32, f32, i32, i32)],
+    ) -> Result<(usize, Option<RegionUpdateReport>), &'static str> {
         if self.surface_source {
             return Err("source updates require an occupied/free artifact");
         }
@@ -594,8 +685,9 @@ impl PlannerState {
             return Ok((0, None));
         }
 
-        let mut by_xy: HashMap<(i32, i32), (i32, i32, i32)> = HashMap::with_capacity(columns.len());
-        for &(x, y, floor_z, clear_min_z, clear_max_z) in columns {
+        let mut by_xy: HashMap<(i32, i32), (i32, f32, i32, i32)> =
+            HashMap::with_capacity(columns.len());
+        for &(x, y, floor_z, floor_z_m, clear_min_z, clear_max_z) in columns {
             if clear_min_z > clear_max_z {
                 continue;
             }
@@ -604,11 +696,14 @@ impl PlannerState {
                 .and_modify(|e| {
                     if floor_z != i32::MIN {
                         e.0 = floor_z;
+                        if floor_z_m.is_finite() {
+                            e.1 = floor_z_m;
+                        }
                     }
-                    e.1 = e.1.min(clear_min_z);
-                    e.2 = e.2.max(clear_max_z);
+                    e.2 = e.2.min(clear_min_z);
+                    e.3 = e.3.max(clear_max_z);
                 })
-                .or_insert((floor_z, clear_min_z, clear_max_z));
+                .or_insert((floor_z, floor_z_m, clear_min_z, clear_max_z));
         }
         if by_xy.is_empty() {
             return Ok((0, None));
@@ -618,9 +713,9 @@ impl PlannerState {
         let xy_bounds = self.bounds.zip(self.resolution).filter(|(_, r)| *r > 0.0);
 
         let mut removed_cells = 0usize;
-        // (x, y, eff_clear_min_z, clear_max_z, optional floor_z to insert when static floor is absent)
-        let mut modified_xy: Vec<(i32, i32, i32, i32, Option<i32>)> = Vec::new();
-        for (&(x, y), &(floor_z, clear_min_z, clear_max_z)) in &by_xy {
+        // (x, y, eff_clear_min_z, clear_max_z, optional (floor_gz, floor_z_m) when static floor is absent)
+        let mut modified_xy: Vec<(i32, i32, i32, i32, Option<(i32, f32)>)> = Vec::new();
+        for (&(x, y), &(floor_z, floor_z_m, clear_min_z, clear_max_z)) in &by_xy {
             if x < map_min_x || x > map_max_x {
                 continue;
             }
@@ -670,7 +765,7 @@ impl PlannerState {
             }
             removed_cells += col_removed;
             let insert_floor = if !has_surviving_floor {
-                Some(floor_z)
+                Some((floor_z, floor_z_m))
             } else {
                 None
             };
@@ -694,7 +789,7 @@ impl PlannerState {
             max_y = max_y.max(y);
             min_z = min_z.min(cmin);
             max_z = max_z.max(cmax);
-            if let Some(fz) = insert_floor {
+            if let Some((fz, _)) = insert_floor {
                 min_z = min_z.min(fz);
                 max_z = max_z.max(fz);
             }
@@ -710,8 +805,10 @@ impl PlannerState {
         }
 
         let region = RegionBounds::new(min_x, max_x, min_y, max_y, min_z, max_z);
-        let mut replacement = Vec::with_capacity((x_end - x_start).min(4096) + modified_xy.len());
-        let mut cleared_set: HashMap<(i32, i32), (i32, i32)> = HashMap::with_capacity(modified_xy.len());
+        let cap = (x_end - x_start).min(4096) + modified_xy.len();
+        let mut pairs: Vec<(SurfaceCell, f32)> = Vec::with_capacity(cap);
+        let mut cleared_set: HashMap<(i32, i32), (i32, i32)> =
+            HashMap::with_capacity(modified_xy.len());
         for &(x, y, cmin, cmax, _) in &modified_xy {
             cleared_set.insert((x, y), (cmin, cmax));
         }
@@ -724,17 +821,32 @@ impl PlannerState {
                     continue;
                 }
             }
-            replacement.push(c);
+            pairs.push((c, f32::NAN));
         }
         for &(x, y, _, _, insert_floor) in &modified_xy {
-            if let Some(fz) = insert_floor {
-                replacement.push(SurfaceCell::new(x, y, fz));
+            if let Some((fz, fz_m)) = insert_floor {
+                pairs.push((SurfaceCell::new(x, y, fz), fz_m));
             }
         }
-        replacement.sort_unstable();
-        replacement.dedup();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut replacement = Vec::with_capacity(pairs.len());
+        let mut replacement_z: Vec<f32> = Vec::with_capacity(pairs.len());
+        for (cell, z_m) in pairs {
+            if replacement.last() == Some(&cell) {
+                if z_m.is_finite() {
+                    let prev = replacement_z.last_mut().unwrap();
+                    if !prev.is_finite() || z_m > *prev {
+                        *prev = z_m;
+                    }
+                }
+            } else {
+                replacement.push(cell);
+                replacement_z.push(z_m);
+            }
+        }
 
-        let report = self.update_region(region, &replacement, &[])?;
+        let report =
+            self.update_region_with_z(region, &replacement, Some(&replacement_z), &[])?;
         Ok((removed_cells, Some(report)))
     }
 }
@@ -764,6 +876,101 @@ pub(crate) fn graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
 /// Linear-time sorted, deduplicated merge of `observed` and `inferred`.
 pub(crate) fn sorted_graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
     merge_sorted_dedup(&surface.observed, &surface.inferred)
+}
+
+/// Align per-voxel top elevation (`max_z`) from `occupied`/`occupied_z` onto sorted
+/// surface cells, interpolating inferred hole-closed cells from same-layer neighbors.
+pub(crate) fn compute_surface_z(
+    all_cells: &[SurfaceCell],
+    occupied: &[SurfaceCell],
+    occupied_z: &[f32],
+    columns: &ColumnGrid<(i32, u32)>,
+    res: f64,
+) -> Option<Vec<f32>> {
+    if occupied_z.is_empty() || occupied_z.len() != occupied.len() {
+        return None;
+    }
+    let mut sz = vec![f32::NAN; all_cells.len()];
+    let mut j = 0usize;
+    let mut has_inferred = false;
+    for (i, &c) in all_cells.iter().enumerate() {
+        if j < occupied.len() && occupied[j] < c {
+            let skip = occupied[j..].partition_point(|o| *o < c);
+            j += skip;
+        }
+        if j < occupied.len() && occupied[j] == c {
+            sz[i] = occupied_z[j];
+            j += 1;
+        } else {
+            has_inferred = true;
+        }
+    }
+    if has_inferred {
+        for (i, &c) in all_cells.iter().enumerate() {
+            if !sz[i].is_nan() {
+                continue;
+            }
+            let mut sum = 0.0_f32;
+            let mut cnt = 0u32;
+            for (nx, ny) in [
+                (c.x - 1, c.y),
+                (c.x + 1, c.y),
+                (c.x, c.y - 1),
+                (c.x, c.y + 1),
+            ] {
+                if let Some(levels) = columns.get(nx, ny) {
+                    for &(tz, nb_idx) in levels {
+                        if tz == c.z {
+                            let v = sz[nb_idx as usize];
+                            if !v.is_nan() {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if cnt == 0 {
+                for (nx, ny) in [
+                    (c.x - 1, c.y - 1),
+                    (c.x + 1, c.y - 1),
+                    (c.x - 1, c.y + 1),
+                    (c.x + 1, c.y + 1),
+                ] {
+                    if let Some(levels) = columns.get(nx, ny) {
+                        for &(tz, nb_idx) in levels {
+                            if tz == c.z {
+                                let v = sz[nb_idx as usize];
+                                if !v.is_nan() {
+                                    sum += v;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sz[i] = if cnt > 0 {
+                sum / cnt as f32
+            } else {
+                ((c.z as f64 + 1.0) * res) as f32
+            };
+        }
+    }
+    Some(sz)
+}
+
+pub(crate) fn compute_surface_z_for_slice(
+    cells: &[SurfaceCell],
+    occupied: &[SurfaceCell],
+    occupied_z: &[f32],
+    res: f64,
+) -> Option<Vec<f32>> {
+    if occupied_z.is_empty() || occupied_z.len() != occupied.len() {
+        return None;
+    }
+    let columns = ColumnGrid::from_sorted_indexed(cells);
+    compute_surface_z(cells, occupied, occupied_z, &columns, res)
 }
 
 /// Extract cells in `[min_x..=max_x] x [min_y..=max_y]` from a `(x, y, z)`-sorted
@@ -1229,6 +1436,159 @@ struct RegionPatchInfo {
     slot_ops: Option<SurfaceGraphSlotOps>,
 }
 
+fn splice_region_with_z(
+    cells: &mut Vec<SurfaceCell>,
+    cell_z: &mut Vec<f32>,
+    region: RegionBounds,
+    replacement: &[SurfaceCell],
+    replacement_z: Option<&[f32]>,
+    res: f64,
+) -> Option<RegionBounds> {
+    if cell_z.len() != cells.len() || cell_z.is_empty() {
+        return splice_region(cells, region, replacement);
+    }
+    let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
+    let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
+    if lo == hi && replacement.is_empty() {
+        return None;
+    }
+    let replacement_z = replacement_z.filter(|rz| rz.len() == replacement.len());
+    let mut rep_owned: Vec<SurfaceCell>;
+    let mut rep_z_owned: Vec<f32>;
+    let (rep, rep_z): (&[SurfaceCell], Option<&[f32]>) =
+        if replacement.windows(2).all(|w| w[0] < w[1]) {
+            (replacement, replacement_z)
+        } else {
+            let mut pairs: Vec<(SurfaceCell, f32)> = replacement
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| (c, replacement_z.map_or(f32::NAN, |rz| rz[k])))
+                .collect();
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            rep_owned = Vec::with_capacity(pairs.len());
+            rep_z_owned = Vec::with_capacity(pairs.len());
+            for (c, z_m) in pairs {
+                if rep_owned.last() == Some(&c) {
+                    if z_m.is_finite() {
+                        let prev = rep_z_owned.last_mut().unwrap();
+                        if !prev.is_finite() || z_m > *prev {
+                            *prev = z_m;
+                        }
+                    }
+                } else {
+                    rep_owned.push(c);
+                    rep_z_owned.push(z_m);
+                }
+            }
+            (
+                &rep_owned,
+                replacement_z.map(|_| rep_z_owned.as_slice()),
+            )
+        };
+    if rep.is_empty() && !cells[lo..hi].iter().any(|c| region.contains(*c)) {
+        return None;
+    }
+    let old_slice = &cells[lo..hi];
+    let old_z = &cell_z[lo..hi];
+    let mut band = Vec::with_capacity(old_slice.len() + rep.len());
+    let mut band_z = Vec::with_capacity(old_slice.len() + rep.len());
+    let mut dirty: Option<RegionBounds> = None;
+    let rep_z_at = |j: usize, c: SurfaceCell| -> f32 {
+        rep_z
+            .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+            .unwrap_or(((c.z as f64 + 1.0) * res) as f32)
+    };
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_slice.len() || j < rep.len() {
+        match (i < old_slice.len(), j < rep.len()) {
+            (true, true) => {
+                let a = old_slice[i];
+                let b = rep[j];
+                if a < b {
+                    if region.contains(a) {
+                        extend_bounds(&mut dirty, a);
+                    } else if band.last() != Some(&a) {
+                        band.push(a);
+                        band_z.push(old_z[i]);
+                    }
+                    i += 1;
+                } else if b < a {
+                    extend_bounds(&mut dirty, b);
+                    if band.last() != Some(&b) {
+                        band.push(b);
+                        band_z.push(rep_z_at(j, b));
+                    }
+                    j += 1;
+                } else {
+                    let new_z = rep_z
+                        .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                        .unwrap_or(old_z[i]);
+                    if (new_z - old_z[i]).abs() > 1e-6 {
+                        extend_bounds(&mut dirty, a);
+                    }
+                    if band.last() != Some(&a) {
+                        band.push(a);
+                        band_z.push(new_z);
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+            (true, false) => {
+                let a = old_slice[i];
+                if region.contains(a) {
+                    extend_bounds(&mut dirty, a);
+                } else if band.last() != Some(&a) {
+                    band.push(a);
+                    band_z.push(old_z[i]);
+                }
+                i += 1;
+            }
+            (false, true) => {
+                let b = rep[j];
+                extend_bounds(&mut dirty, b);
+                if band.last() != Some(&b) {
+                    band.push(b);
+                    band_z.push(rep_z_at(j, b));
+                }
+                j += 1;
+            }
+            (false, false) => break,
+        }
+    }
+    let dirty = dirty?;
+    let mut prefix = 0usize;
+    let common_min = old_slice.len().min(band.len());
+    while prefix < common_min
+        && old_slice[prefix] == band[prefix]
+        && old_z[prefix].to_bits() == band_z[prefix].to_bits()
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < common_min
+        && old_slice[old_slice.len() - 1 - suffix] == band[band.len() - 1 - suffix]
+        && old_z[old_z.len() - 1 - suffix].to_bits() == band_z[band_z.len() - 1 - suffix].to_bits()
+    {
+        suffix += 1;
+    }
+    let dst_lo = lo + prefix;
+    let dst_hi = hi - suffix;
+    let src_lo = prefix;
+    let src_hi = band.len() - suffix;
+    if dst_lo == dst_hi && src_lo == src_hi {
+        return Some(dirty);
+    }
+    if dst_hi - dst_lo == src_hi - src_lo {
+        cells[dst_lo..dst_hi].copy_from_slice(&band[src_lo..src_hi]);
+        cell_z[dst_lo..dst_hi].copy_from_slice(&band_z[src_lo..src_hi]);
+    } else {
+        cells.splice(dst_lo..dst_hi, band[src_lo..src_hi].iter().copied());
+        cell_z.splice(dst_lo..dst_hi, band_z[src_lo..src_hi].iter().copied());
+    }
+    Some(dirty)
+}
+
 pub fn update_region(
     artifact: &mut PlannerArtifact,
     occupied: &mut Vec<SurfaceCell>,
@@ -1244,12 +1604,17 @@ pub fn update_region(
     ensure_strictly_sorted(known_free);
     ensure_strictly_sorted(&mut artifact.surface.observed);
     ensure_strictly_sorted(&mut artifact.surface.inferred);
+    let mut empty_z = Vec::new();
     update_region_sorted(
         artifact,
         occupied,
+        &mut empty_z,
+        0.0,
+        0.20,
         known_free,
         region,
         replacement_occupied,
+        None,
         replacement_known_free,
         surface_config,
         graph_config,
@@ -1263,9 +1628,13 @@ pub fn update_region(
 fn update_region_sorted(
     artifact: &mut PlannerArtifact,
     occupied: &mut Vec<SurfaceCell>,
+    occupied_z: &mut Vec<f32>,
+    metric_step_limit_m: f32,
+    resolution: f64,
     known_free: &mut Vec<SurfaceCell>,
     region: RegionBounds,
     replacement_occupied: &[SurfaceCell],
+    replacement_z: Option<&[f32]>,
     replacement_known_free: &[SurfaceCell],
     surface_config: SurfaceConfig,
     graph_config: GraphConfig,
@@ -1279,7 +1648,14 @@ fn update_region_sorted(
         .iter()
         .all(|cell| region.contains(*cell)));
 
-    let occ_dirty = splice_region(occupied, region, replacement_occupied);
+    let occ_dirty = splice_region_with_z(
+        occupied,
+        occupied_z,
+        region,
+        replacement_occupied,
+        replacement_z,
+        resolution,
+    );
     let free_dirty = splice_region(known_free, region, replacement_known_free);
 
     let Some(src_dirty) = union_bounds(occ_dirty, free_dirty) else {
@@ -1404,6 +1780,9 @@ fn update_region_sorted(
         repair_region,
         graph_config,
         occupied,
+        occupied_z,
+        metric_step_limit_m,
+        resolution,
         surface_config.clearance_cells,
         wall_source,
     );

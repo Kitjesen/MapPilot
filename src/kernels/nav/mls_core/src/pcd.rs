@@ -65,8 +65,34 @@ pub struct MetricBounds {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PcdVoxelMap {
     pub occupied: Vec<SurfaceCell>,
+    /// Maximum observed point Z (meters) inside each voxel, 1:1 aligned with `occupied`.
+    pub occupied_z: Vec<f32>,
     pub bounds: MetricBounds,
     pub point_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VoxelStats {
+    count: u32,
+    max_z: f32,
+}
+
+impl VoxelStats {
+    #[inline]
+    fn add_point(&mut self, z: f32) {
+        self.count = self.count.saturating_add(1);
+        if z > self.max_z {
+            self.max_z = z;
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        if other.max_z > self.max_z {
+            self.max_z = other.max_z;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -109,9 +135,9 @@ struct ScalarLayout {
 
 struct PackedVoxelAccumulator {
     resolution: f64,
-    counts: FastHashMap<u64, u32>,
+    counts: FastHashMap<u64, VoxelStats>,
     last_key: u64,
-    last_count: u32,
+    last_stats: VoxelStats,
     min: [f64; 3],
     max: [f64; 3],
     point_count: usize,
@@ -123,7 +149,10 @@ impl PackedVoxelAccumulator {
             resolution,
             counts: fast_map_with_capacity((capacity_hint / 8).clamp(64, 4_000_000)),
             last_key: u64::MAX,
-            last_count: 0,
+            last_stats: VoxelStats {
+                count: 0,
+                max_z: f32::NEG_INFINITY,
+            },
             min: [f64::INFINITY; 3],
             max: [f64::NEG_INFINITY; 3],
             point_count: 0,
@@ -153,24 +182,35 @@ impl PackedVoxelAccumulator {
         let cy = (y / self.resolution).floor() as i32;
         let cz = (z / self.resolution - 0.5).floor() as i32;
         let key = pack_cell(cx, cy, cz);
+        let zf = z as f32;
         if key == self.last_key {
-            self.last_count = self.last_count.saturating_add(1);
+            self.last_stats.add_point(zf);
         } else {
             if self.last_key != u64::MAX {
-                let entry = self.counts.entry(self.last_key).or_insert(0);
-                *entry = entry.saturating_add(self.last_count);
+                self.counts
+                    .entry(self.last_key)
+                    .and_modify(|e| e.merge(self.last_stats))
+                    .or_insert(self.last_stats);
             }
             self.last_key = key;
-            self.last_count = 1;
+            self.last_stats = VoxelStats {
+                count: 1,
+                max_z: zf,
+            };
         }
     }
 
     fn flush(&mut self) {
         if self.last_key != u64::MAX {
-            let entry = self.counts.entry(self.last_key).or_insert(0);
-            *entry = entry.saturating_add(self.last_count);
+            self.counts
+                .entry(self.last_key)
+                .and_modify(|e| e.merge(self.last_stats))
+                .or_insert(self.last_stats);
             self.last_key = u64::MAX;
-            self.last_count = 0;
+            self.last_stats = VoxelStats {
+                count: 0,
+                max_z: f32::NEG_INFINITY,
+            };
         }
     }
 
@@ -188,28 +228,32 @@ impl PackedVoxelAccumulator {
         if other.counts.len() > self.counts.len() {
             std::mem::swap(&mut self.counts, &mut other.counts);
         }
-        for (key, count) in other.counts {
-            let entry = self.counts.entry(key).or_insert(0);
-            *entry = entry.saturating_add(count);
+        for (key, stats) in other.counts {
+            self.counts
+                .entry(key)
+                .and_modify(|e| e.merge(stats))
+                .or_insert(stats);
         }
     }
 
     fn finish(mut self) -> PcdVoxelMap {
         self.flush();
-        let mut runs: Vec<(u64, u32)> = self.counts.into_iter().collect();
+        let mut runs: Vec<(u64, VoxelStats)> = self.counts.into_iter().collect();
         runs.sort_unstable_by_key(|&(key, _)| key);
         // `uz` stays inside `[2, 2^21 - 2]`, so `key ± 1` stays in the same `(cx, cy)` column.
         let mut occupied = Vec::with_capacity(runs.len());
+        let mut occupied_z = Vec::with_capacity(runs.len());
         for i in 0..runs.len() {
-            let (key, count) = runs[i];
+            let (key, stats) = runs[i];
+            let count = stats.count;
             let col = key >> 21;
             let has_below = i > 0 && runs[i - 1].0 + 1 == key;
             let has_above = i + 1 < runs.len() && runs[i + 1].0 == key + 1;
             let has_dense_below = has_below
-                && (u64::from(count) * 20 < u64::from(runs[i - 1].1)
+                && (u64::from(count) * 20 < u64::from(runs[i - 1].1.count)
                     || (count <= 3
-                        && runs[i - 1].1 >= 12
-                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1)));
+                        && runs[i - 1].1.count >= 12
+                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1.count)));
             if has_dense_below && !has_above {
                 continue;
             }
@@ -220,47 +264,54 @@ impl PackedVoxelAccumulator {
                 let mut j = i;
                 while j > 0 {
                     j -= 1;
-                    let (pk, pc) = runs[j];
+                    let (pk, ps) = runs[j];
                     if (pk >> 21) != col || key - pk > 5 {
                         break;
                     }
-                    if pc >= 10 && u64::from(count) * 8 <= u64::from(pc) {
+                    if ps.count >= 10 && u64::from(count) * 8 <= u64::from(ps.count) {
                         sparse_noise = true;
                         break;
                     }
                 }
             } else if count <= 2 {
                 // Floating 2-cell sparse streak disconnected from both floor below and ceiling/wall above.
-                if !has_below && has_above && runs[i + 1].1 <= 2 && count + runs[i + 1].1 <= 3 {
+                if !has_below
+                    && has_above
+                    && runs[i + 1].1.count <= 2
+                    && count + runs[i + 1].1.count <= 3
+                {
                     let has_above2 = i + 2 < runs.len() && runs[i + 2].0 == key + 2;
                     if !has_above2 {
-                        let pair_pts = u64::from(count + runs[i + 1].1);
+                        let pair_pts = u64::from(count + runs[i + 1].1.count);
                         let mut j = i;
                         while j > 0 {
                             j -= 1;
-                            let (pk, pc) = runs[j];
+                            let (pk, ps) = runs[j];
                             if (pk >> 21) != col || key - pk > 5 {
                                 break;
                             }
-                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                            if ps.count >= 15 && pair_pts * 10 <= u64::from(ps.count) {
                                 sparse_noise = true;
                                 break;
                             }
                         }
                     }
-                } else if has_below && !has_above && runs[i - 1].1 <= 2 && count + runs[i - 1].1 <= 3
+                } else if has_below
+                    && !has_above
+                    && runs[i - 1].1.count <= 2
+                    && count + runs[i - 1].1.count <= 3
                 {
                     let has_below2 = i >= 2 && runs[i - 2].0 + 1 == runs[i - 1].0;
                     if !has_below2 {
-                        let pair_pts = u64::from(count + runs[i - 1].1);
+                        let pair_pts = u64::from(count + runs[i - 1].1.count);
                         let mut j = i - 1;
                         while j > 0 {
                             j -= 1;
-                            let (pk, pc) = runs[j];
+                            let (pk, ps) = runs[j];
                             if (pk >> 21) != col || key - pk > 5 {
                                 break;
                             }
-                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                            if ps.count >= 15 && pair_pts * 10 <= u64::from(ps.count) {
                                 sparse_noise = true;
                                 break;
                             }
@@ -272,6 +323,7 @@ impl PackedVoxelAccumulator {
                 continue;
             }
             occupied.push(unpack_cell(key));
+            occupied_z.push(stats.max_z);
         }
         let bounds = if self.point_count == 0 {
             MetricBounds::default()
@@ -291,6 +343,7 @@ impl PackedVoxelAccumulator {
         };
         PcdVoxelMap {
             occupied,
+            occupied_z,
             bounds,
             point_count: self.point_count,
         }
@@ -299,7 +352,7 @@ impl PackedVoxelAccumulator {
 
 struct VoxelAccumulator {
     resolution: f64,
-    counts: FastHashMap<SurfaceCell, u32>,
+    counts: FastHashMap<SurfaceCell, VoxelStats>,
     min: [f64; 3],
     max: [f64; 3],
     point_count: usize,
@@ -344,20 +397,28 @@ impl VoxelAccumulator {
             // `ground_z = k * resolution` and zero upward bias.
             (z / self.resolution - 0.5).floor() as i32,
         );
-        let entry = self.counts.entry(cell).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let zf = z as f32;
+        self.counts
+            .entry(cell)
+            .and_modify(|e| e.add_point(zf))
+            .or_insert(VoxelStats {
+                count: 1,
+                max_z: zf,
+            });
     }
 
     fn finish(self) -> PcdVoxelMap {
-        let mut runs: Vec<(SurfaceCell, u32)> = self.counts.into_iter().collect();
+        let mut runs: Vec<(SurfaceCell, VoxelStats)> = self.counts.into_iter().collect();
         runs.sort_unstable_by_key(|&(cell, _)| cell);
         // Drop lone Gaussian-tail cap voxels one layer above a dense surface
         // (< 5% of the hits directly below, with nothing occupied above them).
         // Vertical walls continue into `cz + 2`, and sparse/synthetic clouds
         // (< 21 hits per voxel) are untouched.
         let mut occupied = Vec::with_capacity(runs.len());
+        let mut occupied_z = Vec::with_capacity(runs.len());
         for i in 0..runs.len() {
-            let (cell, count) = runs[i];
+            let (cell, stats) = runs[i];
+            let count = stats.count;
             let has_below = i > 0
                 && runs[i - 1].0.x == cell.x
                 && runs[i - 1].0.y == cell.y
@@ -367,10 +428,10 @@ impl VoxelAccumulator {
                 && runs[i + 1].0.y == cell.y
                 && runs[i + 1].0.z == cell.z + 1;
             let has_dense_below = has_below
-                && (u64::from(count) * 20 < u64::from(runs[i - 1].1)
+                && (u64::from(count) * 20 < u64::from(runs[i - 1].1.count)
                     || (count <= 3
-                        && runs[i - 1].1 >= 12
-                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1)));
+                        && runs[i - 1].1.count >= 12
+                        && u64::from(count) * 10 <= u64::from(runs[i - 1].1.count)));
             if has_dense_below && !has_above {
                 continue;
             }
@@ -379,54 +440,61 @@ impl VoxelAccumulator {
                 let mut j = i;
                 while j > 0 {
                     j -= 1;
-                    let (pc_cell, pc) = runs[j];
+                    let (pc_cell, ps) = runs[j];
                     if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5 {
                         break;
                     }
-                    if pc >= 10 && u64::from(count) * 8 <= u64::from(pc) {
+                    if ps.count >= 10 && u64::from(count) * 8 <= u64::from(ps.count) {
                         sparse_noise = true;
                         break;
                     }
                 }
             } else if count <= 2 {
-                if !has_below && has_above && runs[i + 1].1 <= 2 && count + runs[i + 1].1 <= 3 {
+                if !has_below
+                    && has_above
+                    && runs[i + 1].1.count <= 2
+                    && count + runs[i + 1].1.count <= 3
+                {
                     let has_above2 = i + 2 < runs.len()
                         && runs[i + 2].0.x == cell.x
                         && runs[i + 2].0.y == cell.y
                         && runs[i + 2].0.z == cell.z + 2;
                     if !has_above2 {
-                        let pair_pts = u64::from(count + runs[i + 1].1);
+                        let pair_pts = u64::from(count + runs[i + 1].1.count);
                         let mut j = i;
                         while j > 0 {
                             j -= 1;
-                            let (pc_cell, pc) = runs[j];
+                            let (pc_cell, ps) = runs[j];
                             if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5
                             {
                                 break;
                             }
-                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                            if ps.count >= 15 && pair_pts * 10 <= u64::from(ps.count) {
                                 sparse_noise = true;
                                 break;
                             }
                         }
                     }
-                } else if has_below && !has_above && runs[i - 1].1 <= 2 && count + runs[i - 1].1 <= 3
+                } else if has_below
+                    && !has_above
+                    && runs[i - 1].1.count <= 2
+                    && count + runs[i - 1].1.count <= 3
                 {
                     let has_below2 = i >= 2
                         && runs[i - 2].0.x == cell.x
                         && runs[i - 2].0.y == cell.y
                         && runs[i - 2].0.z + 1 == runs[i - 1].0.z;
                     if !has_below2 {
-                        let pair_pts = u64::from(count + runs[i - 1].1);
+                        let pair_pts = u64::from(count + runs[i - 1].1.count);
                         let mut j = i - 1;
                         while j > 0 {
                             j -= 1;
-                            let (pc_cell, pc) = runs[j];
+                            let (pc_cell, ps) = runs[j];
                             if pc_cell.x != cell.x || pc_cell.y != cell.y || cell.z - pc_cell.z > 5
                             {
                                 break;
                             }
-                            if pc >= 15 && pair_pts * 10 <= u64::from(pc) {
+                            if ps.count >= 15 && pair_pts * 10 <= u64::from(ps.count) {
                                 sparse_noise = true;
                                 break;
                             }
@@ -438,6 +506,7 @@ impl VoxelAccumulator {
                 continue;
             }
             occupied.push(cell);
+            occupied_z.push(stats.max_z);
         }
         let bounds = if self.point_count == 0 {
             MetricBounds::default()
@@ -457,6 +526,7 @@ impl VoxelAccumulator {
         };
         PcdVoxelMap {
             occupied,
+            occupied_z,
             bounds,
             point_count: self.point_count,
         }

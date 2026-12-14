@@ -17,6 +17,7 @@ use crate::{
 
 fn surface_height_at(
     index: &route_check::Index,
+    surface: Option<&crate::query::Surface>,
     x: i32,
     y: i32,
     expected_z: f64,
@@ -25,10 +26,19 @@ fn surface_height_at(
 ) -> Option<f64> {
     let entries = index.surface_entries(x, y)?;
     let mut best = None;
-    for &(cz, _) in entries {
-        let bottom = f64::from(cz) * resolution;
-        let value = f64::from(cz + 1) * resolution;
-        let distance = (bottom - expected_z).max(0.0).max(expected_z - value);
+    let use_metric = surface.is_some_and(|s| s.surface_z().is_some());
+    for &(cz, idx) in entries {
+        let value = if use_metric {
+            surface.unwrap().cell_z_m(idx as usize, resolution)
+        } else {
+            f64::from(cz + 1) * resolution
+        };
+        let distance = if use_metric {
+            (expected_z - value).abs()
+        } else {
+            let bottom = f64::from(cz) * resolution;
+            (bottom - expected_z).max(0.0).max(expected_z - value)
+        };
         if distance > tolerance + 1e-7 {
             continue;
         }
@@ -396,10 +406,57 @@ pub(crate) fn is_inside_metric_bounds(
         && p.z <= bounds.max.z + METRIC_EPS
 }
 
+/// Metric step height tolerance. For PCD-backed surfaces carrying per-voxel
+/// top elevations (`has_metric_z == true`), absorb up to 3 cm (capped at 0.15 * res)
+/// of LiDAR vertical noise while strictly rejecting >= 0.30-0.40 m curbs/boxes.
+#[inline]
+pub(crate) fn metric_step_limit(max_step: f64, resolution: f64, has_metric_z: bool) -> f64 {
+    if !max_step.is_finite() || max_step <= 0.0 {
+        return 0.0;
+    }
+    if has_metric_z && resolution.is_finite() && resolution > 0.0 {
+        max_step + (0.03_f64).min(0.15 * resolution)
+    } else {
+        max_step
+    }
+}
+
+/// Integer vertical cell span needed so a step of height `max_step` cannot be
+/// severed by `resolution` voxel quantization. With per-voxel metric Z, two voxels
+/// differing by `dz` cells can have metric gap as small as `(dz - 1) * resolution`,
+/// so `dz <= floor(limit / resolution) + 1` is exact and gated by `metric_step_limit`.
+#[inline]
+pub(crate) fn step_cells_for_surface(max_step: f64, resolution: f64, has_metric_z: bool) -> i32 {
+    if !max_step.is_finite() || max_step <= 0.0 || !resolution.is_finite() || resolution <= 0.0 {
+        return 0;
+    }
+    if has_metric_z {
+        let limit = metric_step_limit(max_step, resolution, true);
+        ((limit / resolution + 1e-9).floor() as i32 + 1).max(1)
+    } else {
+        ((max_step / resolution + 1e-9).floor() as i32).max(1)
+    }
+}
+
 pub(crate) fn derive_surface_and_graph_config(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
 ) -> Result<(LtMlsConfig, LtMlsGraphConfig), i32> {
+    derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _)| (s, g))
+}
+
+pub(crate) fn derive_pcd_surface_and_graph_config(
+    cfg: &LtMlsPlannerConfig,
+    resolution: f64,
+) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32), i32> {
+    derive_surface_and_graph_config_inner(cfg, resolution, true)
+}
+
+fn derive_surface_and_graph_config_inner(
+    cfg: &LtMlsPlannerConfig,
+    resolution: f64,
+    has_metric_z: bool,
+) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32), i32> {
     if !resolution.is_finite() || resolution <= 0.0 {
         return Err(-2);
     }
@@ -421,12 +478,8 @@ pub(crate) fn derive_surface_and_graph_config(
     } else {
         stride
     };
-    // Match ground_query::step_limits (.floor()) so graph edges never exceed max_step_height.
-    let step_cells = if cfg.max_step_height > 0.0 {
-        ((cfg.max_step_height / resolution + 1e-9).floor() as i32).max(1)
-    } else {
-        0
-    };
+    let step_cells = step_cells_for_surface(cfg.max_step_height, resolution, has_metric_z);
+    let step_limit_m = metric_step_limit(cfg.max_step_height, resolution, has_metric_z) as f32;
     let wall_clearance_cells = if resolution > 0.0 && cfg.robot_radius > 0.0 {
         ((cfg.robot_radius / resolution + 1e-9).floor() as i32).max(0)
     } else {
@@ -443,7 +496,7 @@ pub(crate) fn derive_surface_and_graph_config(
         max_step_cells: step_cells,
         horizontal_hop_cells: height_stride,
     };
-    Ok((surface, graph))
+    Ok((surface, graph, step_limit_m))
 }
 
 pub(crate) fn compute_metric_bounds(
@@ -518,10 +571,11 @@ pub(crate) fn query_column_surface(
     }
     let cell_x = (point.x / resolution).floor() as i32;
     let cell_y = (point.y / resolution).floor() as i32;
+    let surface = state.query_surface.get();
     let index = state
         .geometry_index
         .get_or_init(|| route_check::Index::new(state));
-    let ground = surface_height_at(index, cell_x, cell_y, expected_z, window, resolution)?;
+    let ground = surface_height_at(index, surface, cell_x, cell_y, expected_z, window, resolution)?;
     if cfg.support_height_m > 0.0 {
         if ground >= point.z - METRIC_EPS {
             return None;

@@ -2825,3 +2825,818 @@ fn box_blocks_two_hop_disk() {
         );
     }
 }
+
+fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
+    let mut cfg = crate::session::default_planner_config();
+    if thunder_v4 {
+        cfg.robot_radius = 0.31;
+        cfg.support_height_m = 0.56;
+        cfg.body_clearance_below_m = 0.50;
+        cfg.body_clearance_above_m = 0.24;
+    } else {
+        cfg.robot_radius = 0.25;
+        cfg.support_height_m = 0.36;
+        cfg.body_clearance_below_m = 0.32;
+        cfg.body_clearance_above_m = 0.27;
+    }
+    cfg.max_step_height = 0.23;
+    cfg.max_slope = 0.0;
+    cfg.search_resolution_m = 0.20;
+    cfg.surface_closing_radius_m = 0.20;
+    cfg.snap_search_radius_cells = 4;
+    crate::session::sanitize_planner_config(&cfg)
+}
+
+fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64) -> PlannerState {
+    let (sc, gc, step_limit_m) =
+        crate::planner::derive_pcd_surface_and_graph_config(cfg, res).expect("pcd config");
+    PlannerState::from_pcd_bytes_with_step_limit(
+        pcd.as_bytes(),
+        res,
+        SurfaceConfig {
+            clearance_cells: sc.clearance_cells,
+            closing_passes: sc.closing_passes,
+            closing_radius_cells: sc.closing_radius_cells,
+        },
+        GraphConfig {
+            node_spacing_cells: gc.node_spacing_cells,
+            max_link_cells: gc.max_link_cells,
+            wall_clearance_cells: gc.wall_clearance_cells,
+            wall_buffer_cells: gc.wall_buffer_cells,
+            wall_buffer_weight: gc.wall_buffer_weight,
+            step_penalty_weight: gc.step_penalty_weight,
+            max_slope: gc.max_slope,
+            max_step_cells: gc.max_step_cells,
+            horizontal_hop_cells: gc.horizontal_hop_cells,
+        },
+        step_limit_m,
+    )
+    .expect("build pcd state")
+}
+
+fn ascii_pcd_from_points(pts: &[(f64, f64, f64)]) -> String {
+    let mut s = String::from(
+        "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+    );
+    for &(x, y, z) in pts {
+        use std::fmt::Write;
+        let _ = writeln!(s, "{x:.4} {y:.4} {z:.4}");
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_stair_points(
+    rise: f64,
+    run: f64,
+    n_steps: usize,
+    width: f64,
+    z_offset: f64,
+    yaw_deg: f64,
+    wall_offset: f64,
+    noise_sigma: f64,
+) -> (Vec<(f64, f64, f64)>, (f64, f64, f64), (f64, f64, f64)) {
+    let spacing = 0.05;
+    let hw = width * 0.5;
+    let stair_len = n_steps as f64 * run;
+    let top_z = z_offset + n_steps as f64 * rise;
+    let mut raw = Vec::new();
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_noise = || -> f64 {
+        if noise_sigma <= 0.0 {
+            return 0.0;
+        }
+        // Deterministic Box-Muller-free triangular approx clamped to +-1.2*sigma (~3 cm at 2.5 cm).
+        let mut sum = 0.0;
+        for _ in 0..3 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 33) as f64) / ((1u64 << 31) as f64) - 0.5;
+            sum += u;
+        }
+        (sum * 2.0 * noise_sigma).clamp(-0.03, 0.03)
+    };
+    let mut add_rect = |raw: &mut Vec<(f64, f64, f64)>, x0: f64, x1: f64, y0: f64, y1: f64, z: f64| {
+        let nx = (((x1 - x0) / spacing).round() as usize).max(1);
+        let ny = (((y1 - y0) / spacing).round() as usize).max(1);
+        for ix in 0..=nx {
+            let x = x0 + (x1 - x0) * ix as f64 / nx as f64;
+            for iy in 0..=ny {
+                let y = y0 + (y1 - y0) * iy as f64 / ny as f64;
+                raw.push((x, y, z + next_noise()));
+            }
+        }
+    };
+    add_rect(&mut raw, -2.0, 0.0, -hw - 0.5, hw + 0.5, z_offset);
+    add_rect(&mut raw, stair_len, stair_len + 2.0, -hw - 0.5, hw + 0.5, top_z);
+    for i in 0..n_steps {
+        let x0 = i as f64 * run;
+        let x1 = (i + 1) as f64 * run;
+        let z_prev = z_offset + i as f64 * rise;
+        let z_top = z_offset + (i + 1) as f64 * rise;
+        add_rect(&mut raw, x0, x1, -hw, hw, z_top);
+        let ny = ((width / spacing).round() as usize).max(1);
+        let nz = ((rise / spacing).round() as usize).max(2);
+        for iy in 0..=ny {
+            let y = -hw + width * iy as f64 / ny as f64;
+            for iz in 1..nz {
+                raw.push((x0, y, z_prev + rise * iz as f64 / nz as f64));
+            }
+        }
+    }
+    let nx = ((stair_len / spacing).round() as usize).max(1);
+    for side in [-1.0_f64, 1.0] {
+        let wy = side * (hw + wall_offset);
+        for ix in 0..=nx {
+            let x = stair_len * ix as f64 / nx as f64;
+            let base_z = z_offset + (x / stair_len) * (top_z - z_offset);
+            for iz in 0..=20 {
+                raw.push((x, wy, base_z + iz as f64 * spacing));
+            }
+        }
+    }
+    let rad = yaw_deg.to_radians();
+    let (c, s) = (rad.cos(), rad.sin());
+    let rot = |(x, y, z): (f64, f64, f64)| (x * c - y * s, x * s + y * c, z);
+    let pts = raw.into_iter().map(rot).collect();
+    (pts, rot((-1.2, 0.0, z_offset)), rot((stair_len + 1.2, 0.0, top_z)))
+}
+
+// Z-datum phase sweep (0.00..0.18 m) across 0.20..0.23 m risers must pass 100% at res=0.20.
+#[test]
+fn pcd_stair_z_phase_sweep() {
+    let cfg = prod_planner_cfg(true);
+    let res = 0.20;
+    for rise in [0.20, 0.21, 0.22, 0.23] {
+        for phase_cm in [0, 3, 6, 9, 12, 15, 18] {
+            let z_off = phase_cm as f64 * 0.01;
+            let (pts, sf, gf) = synth_stair_points(rise, 0.28, 10, 1.5, z_off, 0.0, 0.05, 0.0);
+            let pcd = ascii_pcd_from_points(&pts);
+            let state = build_pcd_state(&pcd, &cfg, res);
+            let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+            let start = LtMlsPose {
+                point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
+                yaw: 0.0,
+                has_yaw: 0,
+            };
+            let goal = LtMlsPose {
+                point: LtMlsPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
+                yaw: 0.0,
+                has_yaw: 0,
+            };
+            let (path, meta) =
+                crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                    .expect("plan_route");
+            assert_eq!(
+                meta.outcome,
+                crate::planner::LT_MLS_OUTCOME_FOUND,
+                "rise={rise:.2} z_off={z_off:.2} failed: stage={}",
+                meta.failure_stage
+            );
+            assert!(path.len() >= 2);
+            assert!((path.last().unwrap().point.z - goal.point.z).abs() <= 0.25);
+        }
+    }
+}
+
+// Rotated 30/45 deg CN indoor stair (0.175/0.26, w=1.2 m, handrail, 2.5 cm noise) passes
+// under both Thunder V4 (r=0.31) and Go2 (r=0.25) production options.
+#[test]
+fn pcd_rotated_noisy_stair_plans() {
+    let res = 0.20;
+    for yaw_deg in [30.0, 45.0] {
+        let (pts, sf, gf) = synth_stair_points(0.175, 0.26, 10, 1.2, 0.0, yaw_deg, 0.08, 0.025);
+        let pcd = ascii_pcd_from_points(&pts);
+        for thunder_v4 in [true, false] {
+            let cfg = prod_planner_cfg(thunder_v4);
+            let state = build_pcd_state(&pcd, &cfg, res);
+            let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+            let start = LtMlsPose {
+                point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
+                yaw: 0.0,
+                has_yaw: 0,
+            };
+            let goal = LtMlsPose {
+                point: LtMlsPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
+                yaw: 0.0,
+                has_yaw: 0,
+            };
+            let (path, meta) =
+                crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                    .expect("plan_route");
+            assert_eq!(
+                meta.outcome,
+                crate::planner::LT_MLS_OUTCOME_FOUND,
+                "yaw={yaw_deg} thunder_v4={thunder_v4} failed: stage={}",
+                meta.failure_stage
+            );
+            assert!(path.len() >= 2);
+        }
+    }
+}
+
+// Wall-adjacent and off-edge raw-PCD/body-Z goals snap cleanly while cross-floor Z is rejected.
+#[test]
+fn endpoint_z_snap_and_cross_floor() {
+    let cfg = prod_planner_cfg(true);
+    let res = 0.20;
+    let (pts, sf, gf) = synth_stair_points(0.15, 0.30, 10, 2.0, 0.0, 0.0, 0.05, 0.0);
+    let pcd = ascii_pcd_from_points(&pts);
+    let state = build_pcd_state(&pcd, &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+    let sh = cfg.support_height_m;
+    let start = LtMlsPose {
+        point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + sh },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let ok_goals = [
+        ("edge raw PCD Z", LtMlsPoint { x: gf.0, y: 1.45, z: gf.2 }),
+        ("mid-stair wall raw Z", LtMlsPoint { x: 1.65, y: 0.85, z: 0.90 }),
+        ("mid-stair wall body Z", LtMlsPoint { x: 1.65, y: 0.85, z: 0.90 + sh }),
+        ("slightly off-edge body Z", LtMlsPoint { x: gf.0, y: 1.55, z: gf.2 + sh }),
+    ];
+    for (label, gp) in ok_goals {
+        let goal = LtMlsPose { point: gp, yaw: 0.0, has_yaw: 0 };
+        let (path, meta) =
+            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                .expect("plan_route");
+        assert_eq!(
+            meta.outcome,
+            crate::planner::LT_MLS_OUTCOME_FOUND,
+            "{label} must attach cleanly, got stage={}",
+            meta.failure_stage
+        );
+        assert!(path.len() >= 2);
+    }
+    // Cross-floor Z (1F Z at 2F XY) must still be rejected.
+    for bad_z in [0.0, sh] {
+        let bad_goal = LtMlsPose {
+            point: LtMlsPoint { x: gf.0, y: gf.1, z: bad_z },
+            yaw: 0.0,
+            has_yaw: 0,
+        };
+        let (_, meta) =
+            crate::planner::plan_route(&state, &cfg, res, bounds, start, bad_goal, &[], &[], || false)
+                .expect("plan_route");
+        assert_eq!(
+            meta.outcome,
+            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            "cross-floor z={bad_z} must be rejected"
+        );
+        assert_eq!(meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_GOAL_SNAP);
+    }
+}
+
+// Negative motion-safety + v5 cache parity: 0.35 m and 0.40 m PCD boxes/curbs must never be
+// climbed or clipped, goals atop a 0.40 m box must fail, and v5 cache preserves exact parity.
+#[test]
+fn pcd_high_box_rejected_and_cached() {
+    let cfg = prod_planner_cfg(true);
+    let res = 0.20;
+    let sh = cfg.support_height_m;
+
+    // A) Full-width 0.35 m and 0.40 m curbs across a corridor must block traversal.
+    for curb_h in [0.35_f64, 0.40] {
+        let mut pts = Vec::new();
+        for ix in 0..=80 {
+            let x = ix as f64 * 0.05;
+            for iy in 0..=40 {
+                let y = iy as f64 * 0.05;
+                pts.push((x, y, 0.0));
+                if (1.80..=2.20).contains(&x) {
+                    for iz in 1..=8 {
+                        let z = curb_h * iz as f64 / 8.0;
+                        pts.push((x, y, z));
+                    }
+                }
+            }
+        }
+        let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
+        let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+        let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
+        let goal = LtMlsPose { point: LtMlsPoint { x: 3.2, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
+        let (_, meta) =
+            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                .expect("plan_route");
+        assert_eq!(
+            meta.outcome,
+            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            "full-width {curb_h:.2} m curb must not be climbed"
+        );
+    }
+
+    // B) Mid-corridor 0.40 m PCD box [1.80, 2.40] x [1.00, 1.60]: must route around with clearance.
+    let mut box_pts = Vec::new();
+    for ix in 0..=84 {
+        let x = ix as f64 * 0.05;
+        for iy in 0..=52 {
+            let y = iy as f64 * 0.05;
+            box_pts.push((x, y, 0.0));
+            if (1.80..=2.40).contains(&x) && (1.00..=1.60).contains(&y) {
+                for iz in 1..=8 {
+                    box_pts.push((x, y, 0.40 * iz as f64 / 8.0));
+                }
+            }
+        }
+    }
+    let state = build_pcd_state(&ascii_pcd_from_points(&box_pts), &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+    let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
+    let (route, meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("detour plan");
+    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    for p in &route {
+        let dx = (1.80 - p.point.x).max(0.0).max(p.point.x - 2.40);
+        let dy = (1.00 - p.point.y).max(0.0).max(p.point.y - 1.60);
+        let dist = dx.hypot(dy);
+        assert!(
+            dist >= 0.25,
+            "route clipped 0.40 m PCD box at {:?} (dist={dist:.3} m)",
+            p.point
+        );
+        assert!(
+            (p.point.z - sh).abs() <= 0.05,
+            "route climbed onto 0.40 m box: z={:.3}",
+            p.point.z
+        );
+    }
+    // Goal placed on top of the 0.40 m box must fail instead of snapping to the floor.
+    let top_goal =
+        LtMlsPose { point: LtMlsPoint { x: 2.10, y: 1.30, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
+    let (_, top_meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, top_goal, &[], &[], || false)
+            .expect("box top plan");
+    assert_eq!(
+        top_meta.outcome,
+        crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+        "goal atop 0.40 m box must be rejected"
+    );
+
+    // C) v5 cache round-trip preserves occupied_z, metric_step_limit_m, and exact route parity.
+    let cache_path = std::env::temp_dir().join(format!(
+        "lingtu_mls_v5_box_{}.bin",
+        std::process::id()
+    ));
+    let profile = crate::session::preparation_profile(&cfg);
+    let cmeta = crate::CacheMeta {
+        map_id: "box_v5",
+        content_epoch: 1,
+        frame_id: "map",
+        source_file_size: 42,
+        source_mtime_ns: 99,
+        profile: &profile,
+    };
+    crate::cache::save_to_file(&state, 3, &cache_path, &cmeta).expect("save v5 cache");
+    let (restored, rev) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load v5 cache");
+    let _ = std::fs::remove_file(&cache_path);
+    assert_eq!(rev, 3);
+    assert_eq!(restored.occupied_z, state.occupied_z);
+    assert_eq!(restored.metric_step_limit_m, state.metric_step_limit_m);
+    assert!(!restored.query_surface.get().unwrap().has_materialized_adjacency());
+    let (r_route, r_meta) =
+        crate::planner::plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("cached detour");
+    assert_eq!(r_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(r_route.len(), route.len());
+    let (_, r_top_meta) =
+        crate::planner::plan_route(&restored, &cfg, res, bounds, start, top_goal, &[], &[], || false)
+            .expect("cached box top");
+    assert_eq!(r_top_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
+}
+
+// Flat-floor voxel max_z jitter with max_slope enabled must not reject wall-adjacent hops.
+#[test]
+fn flat_jitter_with_slope_limit() {
+    let res = 0.20;
+    let mut cfg = prod_planner_cfg(false);
+    cfg.max_slope = 0.577;
+    let mut pts = Vec::new();
+    for ix in 0..=20 {
+        for iy in 0..=10 {
+            let x = ix as f64 * 0.20 + 0.10;
+            let y = iy as f64 * 0.20 + 0.10;
+            // Alternate 0.00 m and -0.10 m within the same cz = -1 floor layer.
+            let z = if (ix + iy) % 2 == 0 { -0.02 } else { -0.12 };
+            pts.push((x, y, z));
+        }
+    }
+    let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+    let start = LtMlsPose { point: LtMlsPoint { x: 0.45, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtMlsPose { point: LtMlsPoint { x: 3.65, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let (route, meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("plan flat jitter");
+    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert!(route.len() >= 2);
+}
+
+// Incremental patch invalidates stale alt/flat_tiles, interpolates inferred surface_z, and round-trips cache.
+#[test]
+fn patch_invalidates_and_saves() {
+    let res = 0.20;
+    let cfg = prod_planner_cfg(false);
+    let mut pts = Vec::new();
+    for ix in 0..=20 {
+        for iy in 0..=10 {
+            pts.push((ix as f64 * 0.20 + 0.10, iy as f64 * 0.20 + 0.10, -0.02));
+        }
+    }
+    let mut state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+    let start = LtMlsPose { point: LtMlsPoint { x: 0.45, y: 1.05, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtMlsPose { point: LtMlsPoint { x: 3.65, y: 1.05, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let (_, m0) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("initial plan");
+    assert_eq!(m0.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+
+    // Punch a 1-cell hole that closing fills as inferred, forcing an incremental patch.
+    let region = RegionBounds::new(10, 10, 5, 5, -2, 2);
+    let rep = state.update_region(region, &[], &[]).expect("patch hole");
+    assert!(!rep.graph_rebuilt_globally);
+    let (route_p, mp) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("patched plan");
+    assert_eq!(mp.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+
+    let qs = state.query_surface.get().expect("query surface");
+    let hole_cell = SurfaceCell::new(10, 5, -1);
+    if let Some(hz) = qs.surface_z_for_cell(hole_cell) {
+        assert!((hz - (-0.02)).abs() < 0.03, "expected interpolated surface_z near -0.02, got {hz}");
+    }
+
+    let cache_path = std::env::temp_dir().join(format!("lingtu_mls_patch_{}.bin", std::process::id()));
+    let profile = crate::session::preparation_profile(&cfg);
+    let cmeta = crate::CacheMeta {
+        map_id: "patch_rt",
+        content_epoch: 2,
+        frame_id: "map",
+        source_file_size: 11,
+        source_mtime_ns: 22,
+        profile: &profile,
+    };
+    crate::cache::save_to_file(&state, 4, &cache_path, &cmeta).expect("save patched cache");
+    let (restored, rev) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load patched cache");
+    let _ = std::fs::remove_file(&cache_path);
+    assert_eq!(rev, 4);
+    let (r_route, rm) =
+        crate::planner::plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("reloaded plan");
+    assert_eq!(rm.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(r_route.len(), route_p.len());
+}
+
+// P1-5: 0.09 m -> 0.31 m (0.22 m real step across cz=-1 -> cz=+1) must output real metric Z,
+// not quantized 0.00 m -> 0.40 m (0.40 m phantom jump).
+#[test]
+fn metric_waypoint_z_no_phantom_jump() {
+    let res = 0.20;
+    let cfg = prod_planner_cfg(true);
+    let sh = cfg.support_height_m;
+    let mut pts = Vec::new();
+    for ix in 0..=80 {
+        let x = ix as f64 * 0.05;
+        let z = if x < 2.0 { 0.09 } else { 0.31 };
+        for iy in 0..=40 {
+            let y = iy as f64 * 0.05;
+            pts.push((x, y, z));
+        }
+    }
+    let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+
+    // Unsmoothed ground query outputs real metric elevations (~0.09 -> ~0.31), never 0.00 -> 0.40.
+    let gcfg = LtMlsGroundConfig {
+        resolution: res,
+        robot_radius: cfg.robot_radius,
+        body_height: 0.70,
+        max_step: cfg.max_step_height,
+        max_slope: cfg.max_slope,
+        z_tolerance: cfg.same_floor_z_tolerance,
+        max_snap_cells: 6,
+        max_iterations: 50_000,
+        smooth: 0,
+    };
+    let raw = state
+        .query_ground(
+            LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.09 }, yaw: 0.0, has_yaw: 0 },
+            LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.31 }, yaw: 0.0, has_yaw: 0 },
+            gcfg,
+            &[],
+            || false,
+        )
+        .expect("0.22 m metric step must be traversable");
+    assert!((raw.first().unwrap().point.z - 0.09).abs() < 0.02);
+    assert!((raw.last().unwrap().point.z - 0.31).abs() < 0.02);
+    for w in raw.windows(2) {
+        let dz = (w[1].point.z - w[0].point.z).abs();
+        assert!(dz <= 0.235, "raw waypoint phantom jump dz={dz:.3} ({:?} -> {:?})", w[0].point, w[1].point);
+    }
+
+    // Smoothed lifted plan_route keeps exact metric elevation + support_height_m.
+    let start = LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.09 + sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.31 + sh }, yaw: 0.0, has_yaw: 0 };
+    let (route, meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("plan_route");
+    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert!((route.first().unwrap().point.z - (0.09 + sh)).abs() < 0.02);
+    assert!((route.last().unwrap().point.z - (0.31 + sh)).abs() < 0.02);
+    for w in route.windows(2) {
+        let dz = (w[1].point.z - w[0].point.z).abs();
+        assert!(dz <= 0.235, "smoothed waypoint phantom jump dz={dz:.3} ({:?} -> {:?})", w[0].point, w[1].point);
+    }
+}
+
+// P1-2: clear_observed preserves real metric floor_z (0.125 m vs 0.425 m curb stays rejected),
+// and apply_incremental_patch refreshes surface_z when an inferred cell receives observed Z.
+#[test]
+fn clear_observed_keeps_metric_floor_z() {
+    let cfg = prod_planner_cfg(true);
+    let sh = cfg.support_height_m;
+    let res = 0.20;
+    let mut pts = Vec::new();
+    for ix in 0..=80 {
+        let x = ix as f64 * 0.05;
+        for iy in 0..=40 {
+            let y = iy as f64 * 0.05;
+            if x < 1.6 {
+                pts.push((x, y, 0.125));
+            } else if x < 2.0 {
+                // Transient obstacle occluded the static floor in [1.6, 2.0).
+                for iz in 0..=8 {
+                    pts.push((x, y, 0.40 + iz as f64 * 0.08));
+                }
+            } else {
+                // 0.425 m curb: 0.425 - 0.125 = 0.300 m > 0.26 m limit (must stay rejected).
+                pts.push((x, y, 0.425));
+            }
+        }
+    }
+    let pcd_path = std::env::temp_dir().join(format!(
+        "lingtu_mls_p12_clear_{}.pcd",
+        std::process::id()
+    ));
+    std::fs::write(&pcd_path, ascii_pcd_from_points(&pts)).expect("write temp pcd");
+    let id = crate::session::MapIdentity {
+        map_id: "p12_clear".to_string(),
+        content_epoch: 1,
+        frame_id: "map".to_string(),
+    };
+    let session = crate::session::PlannerSession::new(None);
+    let mut req = crate::session::PlanRequest {
+        start: LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.125 + sh }, yaw: 0.0, has_yaw: 0 },
+        goal: LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.425 + sh }, yaw: 0.0, has_yaw: 0 },
+        options: cfg,
+        temporary_overlay: Default::default(),
+    };
+    let before = session.run(&pcd_path, &id, &req, &[], || false).expect("before plan");
+    assert!(!before.ok, "blocked curb corridor must fail before clearing");
+
+    let mut clear_cols = Vec::new();
+    for ix in 8..=9 {
+        for iy in 0..=10 {
+            clear_cols.push(crate::session::ObservedClearColumn {
+                x: ix as f64 * res + 0.5 * res,
+                y: iy as f64 * res + 0.5 * res,
+                floor_z: 0.125,
+                clear_min_z: 0.35,
+                clear_max_z: 1.15,
+            });
+        }
+    }
+    let cleared = session.clear_observed(&id.map_id, id.content_epoch, &clear_cols);
+    assert!(cleared.applied && cleared.cleared_cells > 0);
+    // Goal across the 0.300 m curb must still be rejected (floor kept 0.125 m, not quantized 0.200 m).
+    let after = session.run(&pcd_path, &id, &req, &[], || false).expect("after curb plan");
+    assert!(!after.ok, "0.300 m curb must remain rejected after clear_observed");
+    // Cleared 0.125 m region itself must now be reachable.
+    req.goal.point = LtMlsPoint { x: 1.70, y: 1.0, z: 0.125 + sh };
+    let cleared_ok = session.run(&pcd_path, &id, &req, &[], || false).expect("cleared floor plan");
+    assert!(cleared_ok.ok, "cleared floor must be reachable");
+    let _ = std::fs::remove_file(&pcd_path);
+
+    // Part B: existing inferred surface cell transitioning to observed updates surface_z in-place.
+    let mut hole_pts = Vec::new();
+    for ix in 0..=20 {
+        for iy in 0..=10 {
+            if ix == 10 && iy == 5 {
+                continue;
+            }
+            hole_pts.push((ix as f64 * res + 0.10, iy as f64 * res + 0.10, 0.18));
+        }
+    }
+    let mut state = build_pcd_state(&ascii_pcd_from_points(&hole_pts), &prod_planner_cfg(false), res);
+    let hole = SurfaceCell::new(10, 5, 0);
+    let before_z = state.query_surface.get().unwrap().surface_z_for_cell(hole).expect("inferred cell");
+    assert!((before_z - 0.18).abs() < 0.02);
+    let rep = state
+        .update_region_with_z(
+            RegionBounds::new(10, 10, 5, 5, 0, 0),
+            &[hole],
+            Some(&[0.115_f32]),
+            &[],
+        )
+        .expect("refresh inferred cell");
+    assert!(!rep.graph_rebuilt_globally);
+    let after_z = state
+        .query_surface
+        .get_or_init(|| crate::query::Surface::new(&state))
+        .surface_z_for_cell(hole)
+        .expect("observed cell");
+    assert!((after_z - 0.115).abs() < 1e-4, "expected refreshed observed z=0.115, got {after_z}");
+}
+
+// P1-3: unsupported lower-floor clicks must never snap upward +0.40 m onto a raised platform,
+// and PlannerSession::run reached_goal must enforce terminal_goal_z_tolerance_m.
+#[test]
+fn off_surface_rejects_upward_platform() {
+    let cfg = prod_planner_cfg(true);
+    let sh = cfg.support_height_m;
+    let res = 0.20;
+    let mut pts = Vec::new();
+    for ix in 40..=80 {
+        let x = ix as f64 * 0.05; // raised 0.40 m platform at x in [2.0, 4.0]
+        for iy in 0..=40 {
+            let y = iy as f64 * 0.05;
+            pts.push((x, y, 0.40));
+        }
+    }
+    let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+
+    // Goal in unsupported void at z = 0.00 + sh, 0.15 m off the 0.40 m platform edge -> rejected.
+    let plat_pose = LtMlsPose { point: LtMlsPoint { x: 3.0, y: 1.0, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
+    let void_low = LtMlsPose { point: LtMlsPoint { x: 1.85, y: 1.0, z: 0.00 + sh }, yaw: 0.0, has_yaw: 0 };
+    let (_, g_meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, plat_pose, void_low, &[], &[], || false)
+            .expect("void goal plan");
+    assert_eq!(g_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
+    assert_eq!(g_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_GOAL_SNAP);
+
+    // Symmetric unsupported start 0.40 m below the platform edge -> rejected.
+    let (_, s_meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, void_low, plat_pose, &[], &[], || false)
+            .expect("void start plan");
+    assert_eq!(s_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
+    assert_eq!(s_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP);
+
+    // Session reached_goal must enforce terminal_goal_z_tolerance_m alongside XY tolerance.
+    let mut floor_pts = Vec::new();
+    for ix in 0..=40 {
+        for iy in 0..=20 {
+            floor_pts.push((ix as f64 * 0.05, iy as f64 * 0.05, 0.0));
+        }
+    }
+    let pcd_path = std::env::temp_dir().join(format!(
+        "lingtu_mls_p13_ztol_{}.pcd",
+        std::process::id()
+    ));
+    std::fs::write(&pcd_path, ascii_pcd_from_points(&floor_pts)).expect("write floor pcd");
+    let id = crate::session::MapIdentity {
+        map_id: "p13_ztol".to_string(),
+        content_epoch: 1,
+        frame_id: "map".to_string(),
+    };
+    let session = crate::session::PlannerSession::new(None);
+    let mut loose_cfg = cfg;
+    loose_cfg.terminal_goal_z_tolerance_m = 0.75;
+    let mut req = crate::session::PlanRequest {
+        start: LtMlsPose { point: LtMlsPoint { x: 0.5, y: 0.5, z: sh }, yaw: 0.0, has_yaw: 0 },
+        // Wall-adjacent raw-PCD goal at z=0.0 lifts to z=sh (0.35 m Z error).
+        goal: LtMlsPose { point: LtMlsPoint { x: 1.95, y: 0.5, z: 0.0 }, yaw: 0.0, has_yaw: 0 },
+        options: loose_cfg,
+        temporary_overlay: Default::default(),
+    };
+    let loose_res = session.run(&pcd_path, &id, &req, &[], || false).expect("loose z plan");
+    assert!(loose_res.ok && loose_res.reached_goal, "z_err={:.3} should fit 0.75 tol", loose_res.goal_z_error_m);
+
+    req.options.terminal_goal_z_tolerance_m = 0.20;
+    let tight_res = session.run(&pcd_path, &id, &req, &[], || false).expect("tight z plan");
+    assert!(tight_res.ok, "plan still succeeds");
+    assert!(tight_res.goal_z_error_m > 0.20, "expected z_err > 0.20, got {:.3}", tight_res.goal_z_error_m);
+    assert!(!tight_res.reached_goal, "reached_goal must be false when goal_z_error_m > terminal_goal_z_tolerance_m");
+    let _ = std::fs::remove_file(&pcd_path);
+}
+
+// P1-4: at coarse resolution (0.40 m > 0.26 m metric step limit), 0.21 m and 0.56 m surfaces
+// share cz=0 (dz==0) yet differ by 0.35 m and must be rejected in graph, detour, and smoothing.
+#[test]
+fn coarse_res_rejects_same_layer_curb() {
+    let res = 0.40;
+    let cfg = prod_planner_cfg(true);
+    let sh = cfg.support_height_m;
+
+    // A) Full-width same-layer 0.35 m curb (0.21 m -> 0.56 m, both cz=0 at res=0.40 m).
+    let mut pts = Vec::new();
+    for ix in 0..=48 {
+        let x = ix as f64 * 0.10;
+        let z = if x < 2.4 { 0.21 } else { 0.56 };
+        for iy in 0..=24 {
+            let y = iy as f64 * 0.10;
+            pts.push((x, y, z));
+        }
+    }
+    let pcd = ascii_pcd_from_points(&pts);
+    let state = build_pcd_state(&pcd, &cfg, res);
+    assert!(
+        state.query_surface.get().unwrap().checked_flat_metric_edges(),
+        "coarse res=0.40 > limit=0.26 must activate flat metric edge checks"
+    );
+    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+    let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.2, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtMlsPose { point: LtMlsPoint { x: 4.0, y: 1.2, z: 0.56 + sh }, yaw: 0.0, has_yaw: 0 };
+    let (_, meta) =
+        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            .expect("coarse curb plan");
+    assert_eq!(
+        meta.outcome,
+        crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+        "same-layer 0.35 m curb at res=0.40 must not be traversed"
+    );
+
+    // Also verify direct from_pcd_bytes (metric_step_limit_m=0) + query_ground rejects it.
+    let (sc, gc, _) =
+        crate::planner::derive_pcd_surface_and_graph_config(&cfg, res).expect("derive cfg");
+    let raw_state = PlannerState::from_pcd_bytes(
+        pcd.as_bytes(),
+        res,
+        SurfaceConfig {
+            clearance_cells: sc.clearance_cells,
+            closing_passes: sc.closing_passes,
+            closing_radius_cells: sc.closing_radius_cells,
+        },
+        GraphConfig {
+            node_spacing_cells: gc.node_spacing_cells,
+            max_link_cells: gc.max_link_cells,
+            wall_clearance_cells: gc.wall_clearance_cells,
+            wall_buffer_cells: gc.wall_buffer_cells,
+            wall_buffer_weight: gc.wall_buffer_weight,
+            step_penalty_weight: gc.step_penalty_weight,
+            max_slope: gc.max_slope,
+            max_step_cells: gc.max_step_cells,
+            horizontal_hop_cells: gc.horizontal_hop_cells,
+        },
+    )
+    .expect("raw pcd state");
+    let qcfg = LtMlsGroundConfig {
+        resolution: res,
+        robot_radius: cfg.robot_radius,
+        body_height: 0.70,
+        max_step: cfg.max_step_height,
+        max_slope: cfg.max_slope,
+        z_tolerance: cfg.same_floor_z_tolerance,
+        max_snap_cells: 6,
+        max_iterations: 50_000,
+        smooth: 1,
+    };
+    assert!(
+        raw_state
+            .query_ground(
+                LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.2, z: 0.21 }, yaw: 0.0, has_yaw: 0 },
+                LtMlsPose { point: LtMlsPoint { x: 4.0, y: 1.2, z: 0.56 }, yaw: 0.0, has_yaw: 0 },
+                qcfg,
+                &[],
+                || false,
+            )
+            .is_err(),
+        "from_pcd_bytes + query_ground must also reject same-layer 0.35 m curb at res=0.40"
+    );
+
+    // B) Mid-corridor partial 0.56 m island on 0.21 m floor at res=0.40: detour around, never smooth across.
+    let mut box_pts = Vec::new();
+    for ix in 0..=64 {
+        let x = ix as f64 * 0.10;
+        for iy in 0..=48 {
+            let y = iy as f64 * 0.10;
+            let on_island = (2.4..=3.6).contains(&x) && (1.6..=3.2).contains(&y);
+            box_pts.push((x, y, if on_island { 0.56 } else { 0.21 }));
+        }
+    }
+    let box_state = build_pcd_state(&ascii_pcd_from_points(&box_pts), &cfg, res);
+    let box_bounds = crate::planner::compute_metric_bounds(&box_state, &cfg, res);
+    let b_start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let b_goal = LtMlsPose { point: LtMlsPoint { x: 5.6, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let (detour, d_meta) = crate::planner::plan_route(
+        &box_state,
+        &cfg,
+        res,
+        box_bounds,
+        b_start,
+        b_goal,
+        &[],
+        &[],
+        || false,
+    )
+    .expect("coarse island detour");
+    assert_eq!(d_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert!(detour.len() > 2, "must detour around same-layer 0.35 m island");
+    for wp in &detour {
+        let on_island = (2.4..=3.6).contains(&wp.point.x) && (1.6..=3.2).contains(&wp.point.y);
+        assert!(!on_island, "smoothed detour crossed same-layer 0.35 m island at {:?}", wp.point);
+        assert!((wp.point.z - (0.21 + sh)).abs() < 0.05, "unexpected elevation {:?}", wp.point);
+    }
+}

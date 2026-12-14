@@ -19,7 +19,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 5] = b"LTMLS";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
 const MAX_PROFILE_LEN: usize = 256;
@@ -206,11 +206,16 @@ fn write_state_payload(
 
     write_u64(w, revision)?;
     write_u8(w, u8::from(state.surface_source))?;
+    write_f32(w, state.metric_step_limit_m)?;
 
     // Flat arrays.
     let surface = &state.artifact.surface;
     let graph = &state.artifact.graph;
     write_cells(w, &state.occupied)?;
+    write_u64(w, state.occupied_z.len() as u64)?;
+    for &z in &state.occupied_z {
+        write_f32(w, z)?;
+    }
     write_cells(w, &surface.observed)?;
     write_cells(w, &surface.inferred)?;
 
@@ -256,6 +261,18 @@ fn write_state_payload(
     write_u64(w, all_cells.len() as u64)?;
     for cell in &all_cells {
         write_f32(w, qs.wall_dist(*cell).unwrap_or(0.0))?;
+    }
+    if qs.surface_z().is_some() {
+        let res = state.resolution.unwrap_or(0.20);
+        write_u64(w, all_cells.len() as u64)?;
+        for cell in &all_cells {
+            let z = qs
+                .surface_z_for_cell(*cell)
+                .unwrap_or(((cell.z as f64 + 1.0) * res) as f32);
+            write_f32(w, z)?;
+        }
+    } else {
+        write_u64(w, 0)?;
     }
 
     Ok(())
@@ -547,8 +564,25 @@ pub(crate) fn load_from_file(
         1 => true,
         _ => return Err(CacheError::Corrupt),
     };
+    let metric_step_limit_m = r.f32()?;
+    if !metric_step_limit_m.is_finite() || metric_step_limit_m < 0.0 {
+        return Err(CacheError::Corrupt);
+    }
 
     let occupied = r.sorted_cells()?;
+    let occupied_z_count = r.count(4)?;
+    let occupied_z_bytes = r.take(occupied_z_count * 4)?;
+    if occupied_z_count != 0 && occupied_z_count != occupied.len() {
+        return Err(CacheError::Corrupt);
+    }
+    let mut occupied_z = Vec::with_capacity(occupied_z_count);
+    for chunk in occupied_z_bytes.chunks_exact(4) {
+        let z = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !z.is_finite() {
+            return Err(CacheError::Corrupt);
+        }
+        occupied_z.push(z);
+    }
     let observed = r.sorted_cells()?;
     let inferred = r.sorted_cells()?;
 
@@ -618,12 +652,26 @@ pub(crate) fn load_from_file(
         wall.push(w);
     }
 
+    let surface_z_count = r.count(4)?;
+    let surface_z_bytes = r.take(surface_z_count * 4)?;
+    let mut surface_z = Vec::with_capacity(surface_z_count);
+    for chunk in surface_z_bytes.chunks_exact(4) {
+        let z = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !z.is_finite() {
+            return Err(CacheError::Corrupt);
+        }
+        surface_z.push(z);
+    }
+
     if r.remaining() != 0 {
         return Err(CacheError::Corrupt);
     }
 
     let all_cells = merge_sorted_unique(&observed, &inferred);
     if wall.len() != all_cells.len() {
+        return Err(CacheError::Corrupt);
+    }
+    if !surface_z.is_empty() && surface_z.len() != all_cells.len() {
         return Err(CacheError::Corrupt);
     }
 
@@ -634,6 +682,9 @@ pub(crate) fn load_from_file(
     };
     let occupied_grid = ColumnGrid::from_sorted_z(&occupied);
     let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
+    let check_flat_metric = !surface_z.is_empty()
+        && metric_step_limit_m > 0.0
+        && resolution.is_some_and(|r| r.is_finite() && r > f64::from(metric_step_limit_m) - 1e-6);
     let built_query = query::Surface::from_built(
         edges::BuiltGraphCache {
             cells: all_cells,
@@ -642,6 +693,9 @@ pub(crate) fn load_from_file(
             // exact neighbors on-the-fly from `columns`.
             adjacency: None,
             wall,
+            surface_z: (!surface_z.is_empty()).then_some(surface_z),
+            metric_step_limit_m,
+            check_flat_metric,
         },
         &graph,
         graph_config,
@@ -655,6 +709,8 @@ pub(crate) fn load_from_file(
 
     let state = PlannerState {
         occupied,
+        occupied_z,
+        metric_step_limit_m,
         known_free: Vec::new(),
         surface_config,
         graph_config,

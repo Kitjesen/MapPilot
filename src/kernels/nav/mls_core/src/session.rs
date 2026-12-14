@@ -587,9 +587,10 @@ pub(crate) fn build_state_from_pcd(
     sanitized_cfg: &LtMlsPlannerConfig,
     resolution: f64,
 ) -> Result<PlannerState, SessionError> {
-    let (sc, gc) = planner::derive_surface_and_graph_config(sanitized_cfg, resolution)
-        .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
-    PlannerState::from_pcd_path(
+    let (sc, gc, step_limit_m) =
+        planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
+            .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
+    PlannerState::from_pcd_path_with_step_limit(
         map_path,
         resolution,
         SurfaceConfig {
@@ -608,6 +609,7 @@ pub(crate) fn build_state_from_pcd(
             max_step_cells: gc.max_step_cells,
             horizontal_hop_cells: gc.horizontal_hop_cells,
         },
+        step_limit_m,
     )
     .map_err(|e| SessionError(e.0))
 }
@@ -706,8 +708,11 @@ fn execute_prepared_plan(
                         req.options.terminal_goal_xy_tolerance_m,
                         nonnegative_or_default(req.options.terminal_goal_tolerance_m, 0.5),
                     );
+                    let terminal_z_tol =
+                        nonnegative_or_default(req.options.terminal_goal_z_tolerance_m, 0.75);
                     result.reached_goal =
-                        result.goal_xy_error_m <= terminal_xy_tol + METRIC_TOLERANCE_EPSILON_M;
+                        result.goal_xy_error_m <= terminal_xy_tol + METRIC_TOLERANCE_EPSILON_M
+                            && result.goal_z_error_m <= terminal_z_tol + METRIC_TOLERANCE_EPSILON_M;
                     result.path = poses;
                     result.ok = true;
                 }
@@ -1376,13 +1381,18 @@ impl PlannerSession {
             if min_gz > max_gz {
                 continue;
             }
-            cells.push((gx, gy, floor_gz, min_gz, max_gz));
+            let floor_z_m = if has_live_floor {
+                c.floor_z as f32
+            } else {
+                f32::NAN
+            };
+            cells.push((gx, gy, floor_gz, floor_z_m, min_gz, max_gz));
         }
         let cleared_cells = if cells.is_empty() {
             0
         } else {
             prep.state
-                .clear_observed_columns(&cells)
+                .clear_observed_columns_with_z(&cells)
                 .map(|(cleared, _)| cleared as u64)
                 .unwrap_or(0)
         };

@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
-use crate::adjacency::{self, AdjacencySpec, CsrAdjacency};
+use crate::adjacency::{self, AdjacencySpec, CsrAdjacency, MetricStep};
 use crate::alt::AltLandmarks as SparseAltLandmarks;
 use crate::corridor::{OrderedF32, RadixAStarHeap};
 use crate::fast_grid::{
@@ -67,6 +67,7 @@ struct EdgeInspection {
     corridor_matches: bool,
     metric_ok: bool,
     max_step_cells: i32,
+    max_step_m: f64,
     max_slope_ratio: f64,
 }
 
@@ -75,6 +76,9 @@ fn inspect_edge(
     a_cell: SurfaceCell,
     b_cell: SurfaceCell,
     corridor: &[SurfaceCell],
+    columns: &ColumnGrid<(i32, u32)>,
+    surface_z: Option<&[f32]>,
+    check_flat_metric: bool,
 ) -> EdgeInspection {
     let unit_edge = corridor.len() == 2;
     let corridor_matches =
@@ -96,9 +100,21 @@ fn inspect_edge(
         max_z = max_z.max(c.z);
     }
     let mut max_step_cells = 0i32;
+    let mut max_step_m = 0.0f64;
     let mut max_slope_ratio = 0.0f64;
     for pair in corridor.windows(2) {
         let dz = (pair[1].z - pair[0].z).abs();
+        if let Some(sz) = surface_z {
+            if dz > 0 || check_flat_metric {
+                let step_m = match (columns.find_index(pair[0]), columns.find_index(pair[1])) {
+                    (Some(ia), Some(ib)) => f64::from((sz[ib] - sz[ia]).abs()),
+                    _ => f64::INFINITY,
+                };
+                if step_m > max_step_m {
+                    max_step_m = step_m;
+                }
+            }
+        }
         if dz > 0 {
             max_step_cells = max_step_cells.max(dz);
             let run = ((pair[1].x - pair[0].x) as f64).hypot((pair[1].y - pair[0].y) as f64);
@@ -118,6 +134,7 @@ fn inspect_edge(
         corridor_matches,
         metric_ok,
         max_step_cells,
+        max_step_m,
         max_slope_ratio,
     }
 }
@@ -850,6 +867,9 @@ pub(crate) struct Surface {
     sparse_alt: OnceLock<SparseAltLandmarks>,
     flat_tiles: OnceLock<Option<FlatSurfaceTiles>>,
     wall: Vec<f32>,
+    surface_z: Option<Vec<f32>>,
+    metric_step_limit_m: f32,
+    check_flat_metric: bool,
     has_any_wall: bool,
     config: GraphConfig,
     detour_offsets: Vec<(SurfaceCell, f32)>,
@@ -861,6 +881,7 @@ pub(crate) struct Surface {
     next_comp_id: u32,
     edge_aabbs: Vec<[i32; 6]>,
     graph_max_step_cells: i32,
+    graph_max_step_m: f64,
     graph_max_slope_ratio: f64,
     trusted_source: bool,
     corridors_match_endpoints: bool,
@@ -881,6 +902,9 @@ impl Surface {
             columns,
             adjacency: built_adjacency,
             wall,
+            surface_z,
+            metric_step_limit_m,
+            check_flat_metric,
         } = cache;
         let live_cells = cells.len();
         let has_any_wall = wall.iter().any(|&w| w > 0.0 && w.is_finite());
@@ -943,7 +967,10 @@ impl Surface {
         let mut all_unit_edges = true;
         let mut corridors_match_endpoints = true;
         let mut graph_max_step_cells = 0i32;
+        let mut graph_max_step_m = 0.0f64;
         let mut graph_max_slope_ratio = 0.0f64;
+        let sz_ref = surface_z.as_deref();
+        let cols_ref = columns.as_ref();
 
         let inspect_threads = if graph.edges.len() >= 131_072 {
             std::thread::available_parallelism()
@@ -967,11 +994,17 @@ impl Surface {
                     graph.nodes[a].cell,
                     graph.nodes[b].cell,
                     graph.edge_corridor(edge),
+                    cols_ref,
+                    sz_ref,
+                    check_flat_metric,
                 );
                 all_unit_edges &= info.unit_edge;
                 corridors_match_endpoints &= info.corridor_matches;
                 metric_costs &= info.metric_ok;
                 graph_max_step_cells = graph_max_step_cells.max(info.max_step_cells);
+                if info.max_step_m > graph_max_step_m {
+                    graph_max_step_m = info.max_step_m;
+                }
                 if info.max_slope_ratio > graph_max_slope_ratio {
                     graph_max_slope_ratio = info.max_slope_ratio;
                 }
@@ -995,6 +1028,7 @@ impl Surface {
                         let mut l_match = true;
                         let mut l_metric = true;
                         let mut l_step = 0i32;
+                        let mut l_step_m = 0.0f64;
                         let mut l_slope = 0.0f64;
                         let lookup = |id: u32| -> Option<u32> {
                             if let Some(lut) = id_lut_ref {
@@ -1021,18 +1055,33 @@ impl Surface {
                                 graph.nodes[a_u32 as usize].cell,
                                 graph.nodes[b_u32 as usize].cell,
                                 graph.edge_corridor(edge),
+                                cols_ref,
+                                sz_ref,
+                                check_flat_metric,
                             );
                             l_unit &= info.unit_edge;
                             l_match &= info.corridor_matches;
                             l_metric &= info.metric_ok;
                             l_step = l_step.max(info.max_step_cells);
+                            if info.max_step_m > l_step_m {
+                                l_step_m = info.max_step_m;
+                            }
                             if info.max_slope_ratio > l_slope {
                                 l_slope = info.max_slope_ratio;
                             }
                             local_aabbs.push(info.aabb);
                             local_res.push((a_u32, b_u32, (base_i + off) as u32));
                         }
-                        (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope)
+                        (
+                            local_aabbs,
+                            local_res,
+                            l_unit,
+                            l_match,
+                            l_metric,
+                            l_step,
+                            l_step_m,
+                            l_slope,
+                        )
                     }));
                 }
                 handles
@@ -1040,11 +1089,16 @@ impl Surface {
                     .map(|h| h.join().expect("edge inspect worker panicked"))
                     .collect()
             });
-            for (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope) in parts {
+            for (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_step_m, l_slope) in
+                parts
+            {
                 all_unit_edges &= l_unit;
                 corridors_match_endpoints &= l_match;
                 metric_costs &= l_metric;
                 graph_max_step_cells = graph_max_step_cells.max(l_step);
+                if l_step_m > graph_max_step_m {
+                    graph_max_step_m = l_step_m;
+                }
                 if l_slope > graph_max_slope_ratio {
                     graph_max_slope_ratio = l_slope;
                 }
@@ -1087,6 +1141,9 @@ impl Surface {
             sparse_alt: OnceLock::new(),
             flat_tiles: OnceLock::new(),
             wall,
+            surface_z,
+            metric_step_limit_m,
+            check_flat_metric,
             has_any_wall,
             config,
             detour_offsets: Vec::new(),
@@ -1098,6 +1155,7 @@ impl Surface {
             next_comp_id,
             edge_aabbs,
             graph_max_step_cells,
+            graph_max_step_m,
             graph_max_slope_ratio,
             trusted_source,
             corridors_match_endpoints,
@@ -1112,6 +1170,22 @@ impl Surface {
     pub(crate) fn new(state: &PlannerState) -> Self {
         let cells = crate::state::sorted_graph_cells(&state.artifact.surface);
         let columns = Arc::new(ColumnGrid::from_sorted_indexed(&cells));
+        let res = state.resolution.unwrap_or(0.20);
+        let surface_z = crate::state::compute_surface_z(
+            &cells,
+            &state.occupied,
+            &state.occupied_z,
+            &columns,
+            res,
+        );
+        let metric_step = surface_z
+            .as_deref()
+            .filter(|_| state.metric_step_limit_m > 0.0)
+            .map(|sz| (sz, state.metric_step_limit_m));
+        let check_flat_metric = surface_z.is_some()
+            && state.metric_step_limit_m > 0.0
+            && res.is_finite()
+            && res > f64::from(state.metric_step_limit_m) - 1e-6;
         if let Some(base) = &state.wall_patch_base {
             let patched_wall = if base.dirty.is_empty() {
                 let has_overlay = !base.overlay.is_empty();
@@ -1144,6 +1218,8 @@ impl Surface {
                     state.graph_config,
                     &state.occupied,
                     state.surface_config.clearance_cells,
+                    metric_step,
+                    res,
                 )
             };
             if let Some(wall) = patched_wall {
@@ -1153,6 +1229,9 @@ impl Surface {
                         columns,
                         adjacency: None,
                         wall,
+                        surface_z,
+                        metric_step_limit_m: state.metric_step_limit_m,
+                        check_flat_metric,
                     },
                     &state.artifact.graph,
                     state.graph_config,
@@ -1160,8 +1239,15 @@ impl Surface {
                 );
             }
         }
-        let adjacency =
-            adjacency::build_adjacency_with_columns(&cells, &columns, state.graph_config);
+        let adj_metric = surface_z
+            .as_deref()
+            .and_then(|sz| MetricStep::from_flag(sz, state.metric_step_limit_m, check_flat_metric));
+        let adjacency = adjacency::build_adjacency_with_columns_metric(
+            &cells,
+            &columns,
+            state.graph_config,
+            adj_metric,
+        );
         let occupied_grid =
             (!state.occupied.is_empty()).then(|| ColumnGrid::from_sorted_z(&state.occupied));
         let wall = nodes::wall_distances_grid_with_occupied(
@@ -1172,6 +1258,7 @@ impl Surface {
             occupied_grid
                 .as_ref()
                 .map(|grid| (grid, state.surface_config.clearance_cells)),
+            metric_step,
         );
         Self::from_built(
             edges::BuiltGraphCache {
@@ -1179,6 +1266,9 @@ impl Surface {
                 columns,
                 adjacency: Some(adjacency),
                 wall,
+                surface_z,
+                metric_step_limit_m: state.metric_step_limit_m,
+                check_flat_metric,
             },
             &state.artifact.graph,
             state.graph_config,
@@ -1204,10 +1294,14 @@ impl Surface {
     /// subsequent queries avoid rebuilding `ColumnGrid`, wall distances, and edge AABBs.
     /// Returns `false` if the update requires a full rebuild (out-of-bbox growth,
     /// unresolved outer wall halo, global graph fallback, or dead-slot compaction).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_incremental_patch(
         &mut self,
         surface: &SurfaceMap,
         graph: &SurfaceGraph,
+        occupied: &[SurfaceCell],
+        occupied_z: &[f32],
+        resolution: f64,
         surface_dirty: Option<RegionBounds>,
         wall_update: &LocalWallUpdate,
         slot_ops: &SurfaceGraphSlotOps,
@@ -1239,6 +1333,8 @@ impl Surface {
             let mut cursor = 0usize;
             let mut new_col = Vec::<(i32, u32)>::with_capacity(16);
             let mut old_col = Vec::<(i32, u32)>::with_capacity(16);
+            let mut inferred_to_refresh = Vec::<(usize, SurfaceCell)>::new();
+            let mut changed_observed = Vec::<SurfaceCell>::new();
             for x in dirty.min_x..=dirty.max_x {
                 for y in dirty.min_y..=dirty.max_y {
                     while cursor < local_surf.len()
@@ -1263,6 +1359,30 @@ impl Surface {
                     while oi < old_col.len() || ni < new_cells.len() {
                         match (oi < old_col.len(), ni < new_cells.len()) {
                             (true, true) if old_col[oi].0 == new_cells[ni].z => {
+                                let existing_idx = old_col[oi].1 as usize;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    let cell = new_cells[ni];
+                                    let z_m = if occupied_z.len() == occupied.len() {
+                                        occupied
+                                            .binary_search(&cell)
+                                            .ok()
+                                            .map(|j| occupied_z[j])
+                                    } else {
+                                        None
+                                    };
+                                    match z_m {
+                                        Some(z) => {
+                                            if sz[existing_idx].to_bits() != z.to_bits() {
+                                                sz[existing_idx] = z;
+                                                changed_observed.push(cell);
+                                            }
+                                        }
+                                        None => {
+                                            sz[existing_idx] = f32::NAN;
+                                            inferred_to_refresh.push((existing_idx, cell));
+                                        }
+                                    }
+                                }
                                 new_col.push(old_col[oi]);
                                 oi += 1;
                                 ni += 1;
@@ -1271,6 +1391,9 @@ impl Surface {
                                 let dead_idx = old_col[oi].1 as usize;
                                 self.cells[dead_idx] = DEAD_CELL;
                                 self.wall[dead_idx] = f32::NAN;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    sz[dead_idx] = f32::NAN;
+                                }
                                 self.cell_to_node[dead_idx] = u32::MAX;
                                 self.live_cells = self.live_cells.saturating_sub(1);
                                 oi += 1;
@@ -1279,6 +1402,9 @@ impl Surface {
                                 let dead_idx = old_col[oi].1 as usize;
                                 self.cells[dead_idx] = DEAD_CELL;
                                 self.wall[dead_idx] = f32::NAN;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    sz[dead_idx] = f32::NAN;
+                                }
                                 self.cell_to_node[dead_idx] = u32::MAX;
                                 self.live_cells = self.live_cells.saturating_sub(1);
                                 oi += 1;
@@ -1291,6 +1417,26 @@ impl Surface {
                                 let idx = self.cells.len() as u32;
                                 self.cells.push(cell);
                                 self.wall.push(f32::INFINITY);
+                                if let Some(ref mut sz) = self.surface_z {
+                                    let z_m = if occupied_z.len() == occupied.len() {
+                                        occupied
+                                            .binary_search(&cell)
+                                            .ok()
+                                            .map(|j| occupied_z[j])
+                                    } else {
+                                        None
+                                    };
+                                    match z_m {
+                                        Some(z) => {
+                                            sz.push(z);
+                                            changed_observed.push(cell);
+                                        }
+                                        None => {
+                                            sz.push(f32::NAN);
+                                            inferred_to_refresh.push((idx as usize, cell));
+                                        }
+                                    }
+                                }
                                 self.cell_to_node.push(u32::MAX);
                                 self.live_cells += 1;
                                 new_col.push((cell.z, idx));
@@ -1301,6 +1447,78 @@ impl Surface {
                     }
                     if !columns_mut.patch_column(x, y, &new_col) {
                         return false;
+                    }
+                }
+            }
+            if !changed_observed.is_empty() && occupied_z.len() == occupied.len() {
+                if let Some(ref mut sz) = self.surface_z {
+                    for &c in &changed_observed {
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nb = SurfaceCell::new(c.x + dx, c.y + dy, c.z);
+                                if let Some(nb_idx) = columns_mut.find_index(nb) {
+                                    if sz[nb_idx].is_finite() && occupied.binary_search(&nb).is_err()
+                                    {
+                                        sz[nb_idx] = f32::NAN;
+                                        inferred_to_refresh.push((nb_idx, nb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !inferred_to_refresh.is_empty() {
+                if let Some(ref mut sz) = self.surface_z {
+                    for (idx, c) in inferred_to_refresh {
+                        let mut sum = 0.0_f32;
+                        let mut cnt = 0u32;
+                        for (nx, ny) in [
+                            (c.x - 1, c.y),
+                            (c.x + 1, c.y),
+                            (c.x, c.y - 1),
+                            (c.x, c.y + 1),
+                        ] {
+                            if let Some(levels) = columns_mut.get(nx, ny) {
+                                for &(tz, nb_idx) in levels {
+                                    if tz == c.z {
+                                        let v = sz[nb_idx as usize];
+                                        if v.is_finite() {
+                                            sum += v;
+                                            cnt += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cnt == 0 {
+                            for (nx, ny) in [
+                                (c.x - 1, c.y - 1),
+                                (c.x + 1, c.y - 1),
+                                (c.x - 1, c.y + 1),
+                                (c.x + 1, c.y + 1),
+                            ] {
+                                if let Some(levels) = columns_mut.get(nx, ny) {
+                                    for &(tz, nb_idx) in levels {
+                                        if tz == c.z {
+                                            let v = sz[nb_idx as usize];
+                                            if v.is_finite() {
+                                                sum += v;
+                                                cnt += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sz[idx] = if cnt > 0 {
+                            sum / cnt as f32
+                        } else {
+                            ((c.z as f64 + 1.0) * resolution) as f32
+                        };
                     }
                 }
             }
@@ -1524,10 +1742,16 @@ impl Surface {
                 graph.nodes[a_u32 as usize].cell,
                 graph.nodes[b_u32 as usize].cell,
                 graph.edge_corridor(edge),
+                columns_mut,
+                self.surface_z.as_deref(),
+                self.check_flat_metric,
             );
             self.corridors_match_endpoints &= info.corridor_matches;
             self.metric_costs &= info.metric_ok;
             self.graph_max_step_cells = self.graph_max_step_cells.max(info.max_step_cells);
+            if info.max_step_m > self.graph_max_step_m {
+                self.graph_max_step_m = info.max_step_m;
+            }
             if info.max_slope_ratio > self.graph_max_slope_ratio {
                 self.graph_max_slope_ratio = info.max_slope_ratio;
             }
@@ -1710,6 +1934,8 @@ impl Surface {
             }
         }
         self.adjacency.take();
+        self.alt.take();
+        self.flat_tiles.take();
         self.full_surface_graph = false;
         self.trusted_graph = self.trusted_source
             && self.corridors_match_endpoints
@@ -1719,8 +1945,14 @@ impl Surface {
 
     #[inline]
     pub(crate) fn adjacency(&self) -> &CsrAdjacency {
-        self.adjacency
-            .get_or_init(|| adjacency::build_adjacency_with_spec(&self.cells, &self.columns, &self.adj_spec))
+        self.adjacency.get_or_init(|| {
+            adjacency::build_adjacency_with_spec_metric(
+                &self.cells,
+                &self.columns,
+                &self.adj_spec,
+                self.metric_step(),
+            )
+        })
     }
 
     #[inline]
@@ -1751,8 +1983,67 @@ impl Surface {
         if let Some(csr) = self.adjacency.get() {
             csr.has_edge(a, b as u32)
         } else {
-            self.adj_spec
-                .are_adjacent(self.cells[a], self.cells[b], &self.columns)
+            self.adj_spec.are_adjacent_metric(
+                a,
+                b,
+                self.cells[a],
+                self.cells[b],
+                &self.columns,
+                self.metric_step(),
+            )
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_metric_z(&self) -> bool {
+        self.surface_z.is_some() && self.metric_step_limit_m > 0.0
+    }
+
+    #[inline]
+    pub(crate) fn checked_flat_metric_edges(&self) -> bool {
+        self.check_flat_metric
+    }
+
+    #[inline]
+    pub(crate) fn surface_z(&self) -> Option<&[f32]> {
+        self.surface_z.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn surface_z_for_cell(&self, cell: SurfaceCell) -> Option<f32> {
+        let idx = self.columns.find_index(cell)?;
+        self.surface_z.as_deref()?.get(idx).copied().filter(|v| v.is_finite())
+    }
+
+    #[inline]
+    pub(crate) fn metric_step(&self) -> Option<MetricStep<'_>> {
+        self.surface_z.as_deref().and_then(|sz| {
+            MetricStep::from_flag(sz, self.metric_step_limit_m, self.check_flat_metric)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn cell_z_m(&self, index: usize, res: f64) -> f64 {
+        self.surface_z
+            .as_deref()
+            .and_then(|sz| sz.get(index).copied())
+            .filter(|v| v.is_finite())
+            .map_or_else(|| (self.cells[index].z as f64 + 1.0) * res, f64::from)
+    }
+
+    #[inline]
+    pub(crate) fn cell_z_m_by_cell(&self, cell: SurfaceCell, res: f64) -> f64 {
+        self.columns
+            .find_index(cell)
+            .map_or_else(|| (cell.z as f64 + 1.0) * res, |idx| self.cell_z_m(idx, res))
+    }
+
+    #[inline]
+    pub(crate) fn graph_max_step_m(&self, res: f64) -> f64 {
+        if self.surface_z.is_some() {
+            self.graph_max_step_m
+        } else {
+            (self.graph_max_step_cells as f64) * res
         }
     }
 
@@ -1784,11 +2075,6 @@ impl Surface {
     #[inline]
     pub(crate) fn trusted_graph(&self) -> bool {
         self.trusted_graph
-    }
-
-    #[inline]
-    pub(crate) fn graph_max_step_cells(&self) -> i32 {
-        self.graph_max_step_cells
     }
 
     #[inline]
@@ -1853,11 +2139,18 @@ impl Surface {
     fn detour_links(&self, index: usize, links: &mut Vec<(u32, f32)>) {
         links.clear();
         let from = self.cells[index];
+        let metric = self.metric_step();
         links.extend(self.detour_offsets.iter().filter_map(|&(offset, cost)| {
             let cell = SurfaceCell::new(from.x + offset.x, from.y + offset.y, from.z + offset.z);
-            self.columns
-                .find_index(cell)
-                .map(|next| (next as u32, cost))
+            let next = self.columns.find_index(cell)?;
+            if let Some(m) = metric {
+                if (offset.z != 0 || m.check_flat)
+                    && (m.surface_z[next] - m.surface_z[index]).abs() > m.limit + 1e-4
+                {
+                    return None;
+                }
+            }
+            Some((next as u32, cost))
         }));
     }
 }
@@ -2734,9 +3027,11 @@ fn surface_search_with_scratch(
         } else if let Some(csr) = csr_adj {
             csr.neighbors(current)
         } else {
-            surface.adj_spec.neighbors_for_cell(
+            surface.adj_spec.neighbors_for_cell_metric(
+                current,
                 surface.cells[current],
                 &surface.columns,
+                surface.metric_step(),
                 scratch_links,
             );
             scratch_links.as_slice()

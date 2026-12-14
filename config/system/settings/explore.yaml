@@ -23,8 +23,8 @@ parameters:
 standalone:
   parameters:
     map_input.max_cells: 262144
-    # Covers more than three traversability frames at the real Env's 10 Hz.
-    map_input.max_age_s: 0.35
+    # Tolerates transient LiDAR/TF jitter (15 frames at 10 Hz) without aborting active tasks.
+    map_input.max_age_s: 1.5
     map_input.future_tolerance_s: 0.25
 
 # Native exploration endpoint and TARE policy.

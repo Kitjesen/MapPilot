@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::adjacency::{self, AdjacencySpec, CsrAdjacency};
+use crate::adjacency::{self, AdjacencySpec, CsrAdjacency, MetricStep};
 use crate::corridor::RadixMinHeap;
 use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap};
 use crate::nodes;
@@ -11,6 +11,9 @@ pub(crate) struct BuiltGraphCache {
     pub(crate) columns: Arc<ColumnGrid<(i32, u32)>>,
     pub(crate) adjacency: Option<CsrAdjacency>,
     pub(crate) wall: Vec<f32>,
+    pub(crate) surface_z: Option<Vec<f32>>,
+    pub(crate) metric_step_limit_m: f32,
+    pub(crate) check_flat_metric: bool,
 }
 
 pub(crate) fn build_graph(cells: &[SurfaceCell], config: GraphConfig) -> SurfaceGraph {
@@ -27,6 +30,7 @@ pub(crate) struct LocalWallSeed<'a> {
     pub(crate) shell_bounds: Vec<RegionBounds>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_graph_with_wall_context(
     cells: &[SurfaceCell],
     config: GraphConfig,
@@ -35,9 +39,17 @@ pub(crate) fn build_graph_with_wall_context(
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
     adj_spec: Option<&AdjacencySpec>,
     wall_seed: Option<&LocalWallSeed<'_>>,
+    surface_z: Option<&[f32]>,
+    wall_context_z: Option<&[f32]>,
+    metric_step_limit_m: f32,
+    resolution: f64,
 ) -> (SurfaceGraph, Vec<f32>) {
     let (graph, cache) = build_graph_core(
         cells.to_vec(),
+        surface_z.map(|z| z.to_vec()),
+        wall_context_z,
+        metric_step_limit_m,
+        resolution,
         config,
         forced_nodes,
         wall_context_cells,
@@ -62,8 +74,32 @@ pub(crate) fn build_graph_with_cache_occupied(
     forced_nodes: &[SurfaceCell],
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
+    build_graph_with_cache_occupied_metric(
+        cells,
+        None,
+        0.0,
+        0.20,
+        config,
+        forced_nodes,
+        occupied_clearance,
+    )
+}
+
+pub(crate) fn build_graph_with_cache_occupied_metric(
+    cells: Vec<SurfaceCell>,
+    surface_z: Option<Vec<f32>>,
+    metric_step_limit_m: f32,
+    resolution: f64,
+    config: GraphConfig,
+    forced_nodes: &[SurfaceCell],
+    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+) -> (SurfaceGraph, BuiltGraphCache) {
     build_graph_core(
         cells,
+        surface_z,
+        None,
+        metric_step_limit_m,
+        resolution,
         config,
         forced_nodes,
         None,
@@ -76,8 +112,13 @@ pub(crate) fn build_graph_with_cache_occupied(
 const PARALLEL_BOUNDARY_CELLS: usize = 131_072;
 const MAX_BOUNDARY_THREADS: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 fn build_graph_core(
     mut sorted: Vec<SurfaceCell>,
+    mut surface_z: Option<Vec<f32>>,
+    wall_context_z: Option<&[f32]>,
+    metric_step_limit_m: f32,
+    resolution: f64,
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
     wall_context_cells: Option<&[SurfaceCell]>,
@@ -88,7 +129,15 @@ fn build_graph_core(
     if !sorted.windows(2).all(|w| w[0] < w[1]) {
         sorted.sort_unstable();
         sorted.dedup();
+        surface_z = None;
     }
+    if surface_z.as_ref().is_some_and(|sz| sz.len() != sorted.len()) {
+        surface_z = None;
+    }
+    let check_flat_metric = surface_z.is_some()
+        && metric_step_limit_m > 0.0
+        && resolution.is_finite()
+        && resolution > f64::from(metric_step_limit_m) - 1e-6;
     if sorted.is_empty() {
         return (
             SurfaceGraph::default(),
@@ -97,19 +146,30 @@ fn build_graph_core(
                 columns: Arc::new(ColumnGrid::Empty),
                 adjacency: Some(CsrAdjacency::empty(0)),
                 wall: Vec::new(),
+                surface_z: None,
+                metric_step_limit_m,
+                check_flat_metric,
             },
         );
     }
 
     let step = config.max_link_cells.max(1);
     let columns = Arc::new(ColumnGrid::from_sorted_indexed(&sorted));
+    let local_metric = surface_z
+        .as_deref()
+        .filter(|_| metric_step_limit_m > 0.0)
+        .map(|sz| (sz, metric_step_limit_m));
+    let local_adj_metric = surface_z
+        .as_deref()
+        .and_then(|sz| MetricStep::new(sz, metric_step_limit_m, resolution));
     // When repairing a local window, compute adjacency + wall distances ONCE on
     // the clearance-padded context, then project the induced subgraph onto `sorted`
     // (valid because `graph_window` is a convex AABB, so every intermediate stencil
     // cell between two `sorted` cells lies inside `sorted`).
     let (adjacency, wall) = if let Some(ctx_cells) = wall_context_cells {
         let ctx_owned;
-        let ctx_sorted: &[SurfaceCell] = if ctx_cells.windows(2).all(|w| w[0] < w[1]) {
+        let ctx_was_sorted = ctx_cells.windows(2).all(|w| w[0] < w[1]);
+        let ctx_sorted: &[SurfaceCell] = if ctx_was_sorted {
             ctx_cells
         } else {
             ctx_owned = {
@@ -120,11 +180,30 @@ fn build_graph_core(
             };
             &ctx_owned
         };
+        let ctx_metric = if ctx_was_sorted && metric_step_limit_m > 0.0 {
+            wall_context_z
+                .filter(|sz| sz.len() == ctx_sorted.len())
+                .map(|sz| (sz, metric_step_limit_m))
+        } else {
+            None
+        };
+        let ctx_adj_metric = ctx_metric
+            .and_then(|(sz, lim)| MetricStep::new(sz, lim, resolution));
         let ctx_columns = ColumnGrid::from_sorted_indexed(ctx_sorted);
         if let Some(seed) = wall_seed {
             let local_adj = match adj_spec {
-                Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
-                None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+                Some(spec) => adjacency::build_adjacency_with_spec_metric(
+                    &sorted,
+                    &columns,
+                    spec,
+                    local_adj_metric,
+                ),
+                None => adjacency::build_adjacency_with_columns_metric(
+                    &sorted,
+                    &columns,
+                    config,
+                    local_adj_metric,
+                ),
             };
             let local_wall = nodes::wall_distances_local_seeded(
                 &sorted,
@@ -132,13 +211,24 @@ fn build_graph_core(
                 &ctx_columns,
                 step,
                 occupied_clearance,
+                ctx_metric,
                 seed,
             );
             (local_adj, local_wall)
         } else {
             let ctx_adj = match adj_spec {
-                Some(spec) => adjacency::build_adjacency_with_spec(ctx_sorted, &ctx_columns, spec),
-                None => adjacency::build_adjacency_with_columns(ctx_sorted, &ctx_columns, config),
+                Some(spec) => adjacency::build_adjacency_with_spec_metric(
+                    ctx_sorted,
+                    &ctx_columns,
+                    spec,
+                    ctx_adj_metric,
+                ),
+                None => adjacency::build_adjacency_with_columns_metric(
+                    ctx_sorted,
+                    &ctx_columns,
+                    config,
+                    ctx_adj_metric,
+                ),
             };
             let ctx_wall = nodes::wall_distances_grid_with_occupied(
                 ctx_sorted,
@@ -146,6 +236,7 @@ fn build_graph_core(
                 &ctx_columns,
                 step,
                 occupied_clearance,
+                ctx_metric,
             );
             let mut ctx_to_local = vec![u32::MAX; ctx_sorted.len()];
             let mut local_to_ctx = Vec::with_capacity(sorted.len());
@@ -178,8 +269,18 @@ fn build_graph_core(
         }
     } else if let Some(seed) = wall_seed {
         let local_adj = match adj_spec {
-            Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
-            None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+            Some(spec) => adjacency::build_adjacency_with_spec_metric(
+                &sorted,
+                &columns,
+                spec,
+                local_adj_metric,
+            ),
+            None => adjacency::build_adjacency_with_columns_metric(
+                &sorted,
+                &columns,
+                config,
+                local_adj_metric,
+            ),
         };
         let local_wall = nodes::wall_distances_local_seeded(
             &sorted,
@@ -187,13 +288,24 @@ fn build_graph_core(
             &columns,
             step,
             occupied_clearance,
+            local_metric,
             seed,
         );
         (local_adj, local_wall)
     } else {
         let adjacency = match adj_spec {
-            Some(spec) => adjacency::build_adjacency_with_spec(&sorted, &columns, spec),
-            None => adjacency::build_adjacency_with_columns(&sorted, &columns, config),
+            Some(spec) => adjacency::build_adjacency_with_spec_metric(
+                &sorted,
+                &columns,
+                spec,
+                local_adj_metric,
+            ),
+            None => adjacency::build_adjacency_with_columns_metric(
+                &sorted,
+                &columns,
+                config,
+                local_adj_metric,
+            ),
         };
         let wall = nodes::wall_distances_grid_with_occupied(
             &sorted,
@@ -201,6 +313,7 @@ fn build_graph_core(
             &columns,
             step,
             occupied_clearance,
+            local_metric,
         );
         (adjacency, wall)
     };
@@ -227,6 +340,9 @@ fn build_graph_core(
                 columns,
                 adjacency: Some(adjacency),
                 wall,
+                surface_z,
+                metric_step_limit_m,
+                check_flat_metric,
             },
         );
     }
@@ -289,6 +405,9 @@ fn build_graph_core(
                 columns,
                 adjacency: Some(adjacency),
                 wall,
+                surface_z,
+                metric_step_limit_m,
+                check_flat_metric,
             },
         );
     }
@@ -619,6 +738,9 @@ fn build_graph_core(
             columns,
             adjacency: Some(adjacency),
             wall,
+            surface_z,
+            metric_step_limit_m,
+            check_flat_metric,
         },
     )
 }
