@@ -1959,11 +1959,12 @@ fn pack_local_map_with_negatives(
         ok
     };
     if cloud_count > 0
-        && local_map.overlay_negative_obstacles_live_with_path(
+        && local_map.overlay_negative_obstacles_live_with_support(
             ground_z,
             robot_xy,
             mapped_path,
             support_height_m,
+            has_surface.then_some(sup.as_slice()),
             inf,
             meas,
         ) > 0

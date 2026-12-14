@@ -4205,6 +4205,28 @@ impl LocalObstacleMap {
         inflated_out: &mut [u8],
         measured_out: &mut [u8],
     ) -> usize {
+        self.overlay_negative_obstacles_live_with_support(
+            ground_z,
+            robot_xy,
+            mapped_path,
+            support_height_m,
+            None,
+            inflated_out,
+            measured_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay_negative_obstacles_live_with_support(
+        &mut self,
+        ground_z: f64,
+        robot_xy: [f64; 2],
+        mapped_path: &[[f64; 3]],
+        support_height_m: f64,
+        support_bits: Option<&[u8]>,
+        inflated_out: &mut [u8],
+        measured_out: &mut [u8],
+    ) -> usize {
         if !self.initialized
             || !ground_z.is_finite()
             || !robot_xy[0].is_finite()
@@ -4371,6 +4393,63 @@ impl LocalObstacleMap {
         }
         // 0.50 m^2 physical floor threshold (200 cells at 5 cm, 50 cells at 10 cm).
         let has_near_floor = (near_deck_cells as f64) * res * res >= 0.50;
+
+        // Incorporate BFS-verified 3D walkable support above `ground_z - 0.25` (within climbable
+        // slope envelope) so intact ascending stairs over a lower floor slab never trigger phantom
+        // cliffs, while disconnected ceilings, missing treads, and side drops remain protected.
+        if let Some(sup) = support_bits.filter(|s| s.len() >= self.bitmap_bytes) {
+            let sup_lo = z_idx(ground_z - 0.25).clamp(0, sz as i32 - 1) as usize;
+            let sup_hi = z_idx(ground_z + 2.20).clamp(0, sz as i32 - 1) as usize;
+            for lz in sup_lo..=sup_hi {
+                let z_w = min_z + (lz as f64 + 0.5) * res;
+                let excess = (z_w - ground_z - 0.25).max(0.0);
+                let min_d2 = excess * excess * (1.0 / (0.85 * 0.85));
+                let z_val = lz as i16;
+                let z_off = lz * plane;
+                for ly in by0..=by1 {
+                    let cy = min_y + (ly as f64 + 0.5) * res;
+                    let dy = cy - robot_xy[1];
+                    let dy2 = dy * dy;
+                    let row_lin = z_off + ly * sx;
+                    let sub_row = (ly - by0) * bw;
+                    let first_bit = row_lin + bx0;
+                    let last_bit = row_lin + bx1;
+                    let first_byte = first_bit >> 3;
+                    let last_byte = last_bit >> 3;
+                    for byte_i in first_byte..=last_byte {
+                        let mut b = sup[byte_i];
+                        if b == 0 {
+                            continue;
+                        }
+                        if byte_i == first_byte {
+                            b &= 0xFFu8 << (first_bit & 7);
+                        }
+                        if byte_i == last_byte {
+                            let end_off = last_bit & 7;
+                            if end_off < 7 {
+                                b &= (1u8 << (end_off + 1)) - 1;
+                            }
+                        }
+                        while b != 0 {
+                            let tz = b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            let lx = (byte_i << 3) + tz - row_lin;
+                            if min_d2 > 0.0 {
+                                let cx = min_x + (lx as f64 + 0.5) * res;
+                                let dx = cx - robot_xy[0];
+                                if dx * dx + dy2 < min_d2 {
+                                    continue;
+                                }
+                            }
+                            let slot = &mut floor_z[sub_row + (lx - bx0)];
+                            if z_val > *slot {
+                                *slot = z_val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Pass 2: separable 3x3 (1-cell) max dilation so sparse LiDAR floor rings
         // on bridges/elevated decks suppress under-slab rays without hiding pits.
@@ -8221,5 +8300,135 @@ mod tests {
         assert_eq!(cleared, 1, "only transient ghost cell should clear");
         assert!(map.is_measured_at(1.05, 0.55, 0.45), "saturated static wall must survive wake clear");
         assert!(!map.is_measured_at(1.05, 0.25, 0.45), "transient ghost must be cleared");
+    }
+
+    // Intact ascending stairs over a lower floor slab stay clear when 3D support is supplied,
+    // while an open side drop and a pit under an overhead ceiling still raise negative barriers.
+    #[test]
+    fn ascending_stair_over_lower_floor_stays_clear() {
+        use crate::surface_classify::{LocalSurfaceClassifier, LocalSurfaceConfig};
+
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 120,
+            size_y: 80,
+            size_z: 64,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        // Scan 1 (on 1F): observe lower floor slab at z=0.0 beneath the open staircase.
+        let mut floor1_cloud = Vec::new();
+        for ix in -10..=64 {
+            for iy in -28..=28 {
+                push_pt(&mut floor1_cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+            }
+        }
+        map.update([-0.30, 0.0, 0.48], &floor1_cloud);
+
+        // Scan 2 (mid-stair on step 4): observe intact ascending 10-step staircase + side floor.
+        let mut stair_cloud = Vec::new();
+        for ix in -10..=64 {
+            for iy in -28..=28 {
+                let wy = iy as f64 * 0.05;
+                if wy.abs() > 0.72 {
+                    push_pt(&mut stair_cloud, ix as f64 * 0.05, wy, 0.0);
+                }
+            }
+        }
+        for s in 1..=10usize {
+            let x0 = (s - 1) as f64 * 0.30;
+            let z = s as f64 * 0.1125;
+            for kx in 0..6 {
+                let wx = x0 + kx as f64 * 0.05;
+                for iy in -14..=14 {
+                    push_pt(&mut stair_cloud, wx, iy as f64 * 0.05, z);
+                }
+            }
+        }
+        let robot_pos = [1.05, 0.0, 0.93]; // standing on step 4 (ground_z = 0.45 m)
+        let meta = map.update(robot_pos, &stair_cloud);
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        let mut kf = vec![0u8; meta.bitmap_bytes];
+        let mut sup = vec![0u8; meta.bitmap_bytes];
+        let mut obs = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        map.pack_known_free(&mut kf);
+        let mut clf = LocalSurfaceClassifier::default();
+        let scfg = LocalSurfaceConfig {
+            support_height_m: 0.48,
+            headroom_m: 0.80,
+            max_step_height_m: 0.23,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            max_occluded_bridge_m: 0.40,
+        };
+        assert!(clf.classify(
+            meta.size_x, meta.size_y, meta.size_z, meta.resolution_m, meta.min_xyz,
+            &meas, &kf, robot_pos, scfg, &mut sup, &mut obs,
+        ));
+        let raw_meas = meas.clone();
+        let _ = map.overlay_negative_obstacles_live_with_support(
+            0.45,
+            [robot_pos[0], robot_pos[1]],
+            &[],
+            0.48,
+            Some(&sup),
+            &mut inf,
+            &mut meas,
+        );
+        let added_at = |wx: f64, wy: f64, wz: f64| -> bool {
+            let Some((lx, ly, lz)) = map.world_to_logical(wx, wy, wz) else { return false; };
+            let lin = (lz * map.sy + ly) * map.sx + lx;
+            let bit = 1u8 << (lin & 7);
+            (meas[lin >> 3] & bit) != 0 && (raw_meas[lin >> 3] & bit) == 0
+        };
+        for ix in 28..=56 {
+            let wx = ix as f64 * 0.05;
+            assert!(
+                !added_at(wx, 0.0, 0.80),
+                "ascending stair tread at x={wx:.2} must not receive phantom cliff barrier"
+            );
+        }
+        // Open side drop directly off the unrailed stair edge (y=0.90, dist=0.90 m, z=0.00) stays guarded.
+        assert!(added_at(1.05, 0.90, 0.80), "open side drop outside stair must stay blocked");
+
+        // Overhead ceiling directly above a real pit must NOT suppress the pit barrier.
+        let mut pit_map = LocalObstacleMap::new(cfg).unwrap();
+        let mut pit_cloud = Vec::new();
+        for ix in -12..=36 {
+            for iy in -16..=16 {
+                let wx = ix as f64 * 0.05;
+                let wy = iy as f64 * 0.05;
+                let z = if (1.00..=1.60).contains(&wx) && wy.abs() <= 0.60 { -0.55 } else { 0.0 };
+                push_pt(&mut pit_cloud, wx, wy, z);
+                if (0.80..=1.80).contains(&wx) {
+                    push_pt(&mut pit_cloud, wx, wy, 1.80); // overhead ceiling
+                }
+            }
+        }
+        let pmeta = pit_map.update([0.0, 0.0, 0.48], &pit_cloud);
+        let mut pinf = vec![0u8; pmeta.bitmap_bytes];
+        let mut pmeas = vec![0u8; pmeta.bitmap_bytes];
+        let mut pkf = vec![0u8; pmeta.bitmap_bytes];
+        let mut psup = vec![0u8; pmeta.bitmap_bytes];
+        let mut pobs = vec![0u8; pmeta.bitmap_bytes];
+        pit_map.pack_inflated(&mut pinf);
+        pit_map.pack_measured(&mut pmeas);
+        pit_map.pack_known_free(&mut pkf);
+        assert!(clf.classify(
+            pmeta.size_x, pmeta.size_y, pmeta.size_z, pmeta.resolution_m, pmeta.min_xyz,
+            &pmeas, &pkf, [0.0, 0.0, 0.48], scfg, &mut psup, &mut pobs,
+        ));
+        let pit_cnt = pit_map.overlay_negative_obstacles_live_with_support(
+            0.0, [0.0, 0.0], &[], 0.48, Some(&psup), &mut pinf, &mut pmeas,
+        );
+        assert!(pit_cnt > 10, "real pit under ceiling must still raise negative barrier, got {pit_cnt}");
     }
 }
