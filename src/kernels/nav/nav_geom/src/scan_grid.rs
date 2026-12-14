@@ -891,18 +891,39 @@ impl<'a> ScanGridView<'a> {
 
         let best_in_col = |ix: usize, iy: usize, target_z: f64| -> Option<f64> {
             let col = iy * sx_u + ix;
-            let mut best: Option<(f64, f64)> = None;
-            for iz in iz_lo..=iz_hi {
+            let f_iz = (target_z - g.aabb_min[2]) / res - 0.5;
+            let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
+            let check_iz = |iz: usize| -> Option<f64> {
                 let lin = iz * plane + col;
                 if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                    let z_w = g.aabb_min[2] + (iz as f64 + 0.5) * res;
-                    let dz = (z_w - target_z).abs();
-                    if best.is_none_or(|b| dz < b.0) {
-                        best = Some((dz, z_w));
+                    Some(g.aabb_min[2] + (iz as f64 + 0.5) * res)
+                } else {
+                    None
+                }
+            };
+            if let Some(z_w) = check_iz(iz_c) {
+                return Some(z_w);
+            }
+            let prefer_up = f_iz >= iz_c as f64;
+            let max_step = (iz_c - iz_lo).max(iz_hi - iz_c);
+            for step in 1..=max_step {
+                let (a_ok, a_iz, b_ok, b_iz) = if prefer_up {
+                    (iz_c + step <= iz_hi, iz_c + step, iz_c >= iz_lo + step, iz_c - step)
+                } else {
+                    (iz_c >= iz_lo + step, iz_c - step, iz_c + step <= iz_hi, iz_c + step)
+                };
+                if a_ok {
+                    if let Some(z_w) = check_iz(a_iz) {
+                        return Some(z_w);
+                    }
+                }
+                if b_ok {
+                    if let Some(z_w) = check_iz(b_iz) {
+                        return Some(z_w);
                     }
                 }
             }
-            best.map(|b| b.1)
+            None
         };
 
         for (wi, &(ox, oy)) in offsets.iter().enumerate() {
@@ -1117,25 +1138,43 @@ impl<'a> ScanGridView<'a> {
             let hx_lim = x_hl + half_res;
             let hy_lim = y_hw + half_res;
             let hz_lim = hz_b + half_res;
-            let x_start_w = g.aabb_min[0] + (ix0 as f64 + 0.5) * res - cg[0];
+            let x_base_w = g.aabb_min[0] + 0.5 * res - cg[0];
             for iz in iz0..=iz1 {
                 let vz = g.aabb_min[2] + (iz as f64 + 0.5) * res - cg[2];
+                let (vzx, vzy, vzz) = (vz * ex[2], vz * ey[2], vz * ez[2]);
                 let z_off = iz * plane;
                 for iy in iy0..=iy1 {
                     let vy = g.aabb_min[1] + (iy as f64 + 0.5) * res - cg[1];
+                    let (yz_x, yz_y, yz_z) = (vy * ex[1] + vzx, vy * ey[1] + vzy, vy * ez[1] + vzz);
                     let row_off = z_off + iy * sx;
-                    let mut vx = x_start_w;
-                    for ix in ix0..=ix1 {
-                        let lin = row_off + ix;
-                        if (bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                            let bx = (vx * ex[0] + vy * ex[1] + vz * ex[2]).abs();
-                            let by = (vx * ey[0] + vy * ey[1] + vz * ey[2]).abs();
-                            let bz = (vx * ez[0] + vy * ez[1] + vz * ez[2]).abs();
+                    let start_bit = row_off + ix0;
+                    let end_bit = row_off + ix1;
+                    let b0 = start_bit >> 3;
+                    let b1 = end_bit >> 3;
+                    for (b, &raw_byte) in bits[b0..=b1].iter().enumerate() {
+                        if raw_byte == 0 {
+                            continue;
+                        }
+                        let mut byte = raw_byte;
+                        let bi = b0 + b;
+                        if bi == b0 {
+                            byte &= 0xFFu8 << (start_bit & 7);
+                        }
+                        if bi == b1 {
+                            byte &= 0xFFu8 >> (7 - (end_bit & 7));
+                        }
+                        while byte != 0 {
+                            let tz = byte.trailing_zeros() as usize;
+                            byte &= byte - 1;
+                            let ix = (bi << 3) + tz - row_off;
+                            let vx = x_base_w + (ix as f64) * res;
+                            let bx = (vx * ex[0] + yz_x).abs();
+                            let by = (vx * ey[0] + yz_y).abs();
+                            let bz = (vx * ez[0] + yz_z).abs();
                             if bx <= hx_lim && by <= hy_lim && bz <= hz_lim {
                                 return 1;
                             }
                         }
-                        vx += res;
                     }
                 }
             }
