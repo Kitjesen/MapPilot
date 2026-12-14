@@ -14,6 +14,7 @@ from runtime.msgs.geometry import Vector3
 from runtime.msgs.nav import NavigationState
 from runtime.msgs.semantic import Detection3D
 from tests.decision.test_agent_world_harness import _obs_msg
+from tests.decision.test_agent_world_harness import replay_now as replay_now
 
 
 @pytest.fixture
@@ -292,10 +293,10 @@ def test_old_evidence_lookup(tmp_path, cleared_early):
         writer.stop()
 
 
-def test_pinned_review(tmp_path):
+def test_pinned_review(tmp_path, replay_now):
     planner, writer = reopen(tmp_path, "test-session")
     try:
-        t = time.time() - 0.35
+        t = replay_now - 0.35
         planner.observation._deliver(desk(t, 1, 130))
         planner.observation._deliver(desk(t + 0.01, 2))
         # 49 later photos with the same label push both original views out of the recent results.
@@ -346,8 +347,8 @@ def test_storage_budget():
         store.close()
 
 
-def test_review_survives_page_limit(planner):
-    t = time.time() - 0.5
+def test_review_survives_page_limit(planner, replay_now):
+    t = replay_now - 0.5
     for i in range(8):
         view = desk(t + i * 0.02, i + 1, 130)
         view = replace(view, robot_pose=_obs_msg(t + i * 0.02, i + 1, ry=float(i)).robot_pose)
@@ -644,8 +645,8 @@ def test_old_vector_is_read_only(planner):
         agent.stop()
 
 
-def test_review_matches_one_site(planner):
-    t = time.time() - 0.3
+def test_review_matches_one_site(planner, replay_now):
+    t = replay_now - 0.3
     planner.observation._deliver(desk(t, 1, 130, 180))
     original = planner.world_memory.snapshots[0]
     planner.observation._deliver(desk(t + 0.1, 2, 180))
@@ -843,7 +844,7 @@ def test_saved_view_revisit(tmp_path):
 
 
 # Opposite-viewpoint self-occlusion merges a stationary 3D cup, rejects foreground/distant cups, and respects Lab hist.
-def test_opposite_view_self_occlusion(planner):
+def test_opposite_view_self_occlusion(planner, replay_now):
     from runtime.msgs.geometry import Pose, PoseStamped, Quaternion
 
     def cam_view(ts: float, seq: int, rx: float, forward_x: float, obj_x: float, depth_val: float, crop_bgr):
@@ -881,7 +882,7 @@ def test_opposite_view_self_occlusion(planner):
         )
 
     memory = planner.world_memory
-    t = time.time() - 0.5
+    t = replay_now - 0.5
 
     # Multi-color cup: 60% red/blue halves flip dominant BGR channel slightly across sides with compatible Lab hist.
     south_crop = np.empty((60, 32, 3), dtype=np.uint8)

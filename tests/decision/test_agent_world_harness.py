@@ -50,6 +50,16 @@ def _cam_matrix(rx: float = 0.0, ry: float = 0.0, rz: float = 0.87) -> np.ndarra
     )
 
 
+@pytest.fixture
+def replay_now(monkeypatch):
+    # The burst was captured before replay. Encoding and SQLite I/O must not age its frames.
+    now = time.time()
+    clock = Mock(wraps=time)
+    clock.time.return_value = now
+    monkeypatch.setattr("decision.modules.semantic_planner.time", clock)
+    return now
+
+
 def _obs_msg(
     ts: float,
     seq: int,

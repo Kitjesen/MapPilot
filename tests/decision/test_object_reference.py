@@ -16,6 +16,7 @@ from runtime.msgs.geometry import Vector3
 from runtime.msgs.nav import NavigationGoalState, NavigationGoalStatus, NavigationState
 from runtime.msgs.semantic import Detection3D
 from tests.decision.test_agent_world_harness import _obs_msg
+from tests.decision.test_agent_world_harness import replay_now as replay_now
 from tests.decision.test_incidental_memory import session as session
 from tests.decision.test_region_recall import blue, record, red
 
@@ -57,12 +58,12 @@ def test_missing_reference(session, bad):
 
 
 @pytest.mark.asyncio
-async def test_reference_to_verification(session):
+async def test_reference_to_verification(session, replay_now):
     planner, agent, commands = session
     goals, requests = queue.Queue(), queue.Queue()
     planner.nav_command.subscribe(lambda raw: goals.put(json.loads(raw)))
     planner.llm_request.subscribe(requests.put)
-    t = time.time() - 0.55
+    t = replay_now - 0.55
     record(planner.world_memory, 1, ("first", blue), ("second", red), ts=t)
     wanted = agent._tool_query_memory("cup", **RIGHT, detail=True)["image_data_url"]
     other = agent._tool_query_memory("cup", snapshot_id="snap_01", site="first", detail=True)["image_data_url"]
