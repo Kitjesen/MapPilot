@@ -432,7 +432,12 @@ def assess_site_identity(
     # 3. Appearance mismatch (colour histogram, explicit colour tag, or low patch correspondence).
     tags_a = {c.colour_tag for c in cues_a if c.colour_tag}
     tags_b = {c.colour_tag for c in cues_b if c.colour_tag}
-    tag_mismatch = bool(tags_a and tags_b and not (tags_a & tags_b))
+    # A single-word hue tag can flip across viewpoints on multi-colored objects;
+    # only enforce tag mismatch when no strongly compatible Lab histogram exists.
+    tag_mismatch = bool(
+        tags_a and tags_b and not (tags_a & tags_b)
+        and (color_sim is None or color_sim < 0.72)
+    )
     color_mismatch = color_sim is not None and color_sim < 0.50
     patch_mismatch = mnn_frac is not None and mnn_sim is not None and (mnn_frac < 0.20 or mnn_sim < 0.45)
     if tag_mismatch or color_mismatch or patch_mismatch:

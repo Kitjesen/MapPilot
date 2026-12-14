@@ -293,3 +293,39 @@ def test_assess_site_identity_multiview_gallery():
         gallery_b=[AppearanceCue(patches=p_front, extent_m=(0.09, 0.09, 0.13), colour_tag="red")],
     )
     assert v_close_distractor.state == "uncertain_lookalike" and v_close_distractor.needs_disambiguation
+
+
+# Coarse single-hue tag flips across viewpoints must not override a strongly compatible Lab histogram.
+def test_multicolor_tag_flip_defers_to_lab_hist():
+    rng = np.random.default_rng(73)
+    patches = rng.normal(size=(16, 32)).astype(np.float32)
+    fg = np.ones((32, 32), dtype=bool)
+    red_blue = np.full((32, 32, 3), (20, 25, 210), dtype=np.uint8)
+    red_blue[:, :14] = (210, 40, 20)
+    plain_blue = np.full((32, 32, 3), (220, 30, 20), dtype=np.uint8)
+    hist_rb = extract_lab_hist(red_blue, fg)
+    hist_blue = extract_lab_hist(plain_blue, fg)
+
+    ev_a = [_event("snap_1", 10.0, "site_A", seq=1), _event("snap_2", 20.0, "site_A", state="clear", seq=2)]
+    ev_b = [_event("snap_3", 30.0, "site_B", seq=3)]
+
+    v_compat = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.45,
+        cue_a=AppearanceCue(lab_hist=hist_rb, patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="blue"),
+        cue_b=AppearanceCue(lab_hist=hist_rb, patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="red"),
+    )
+    assert v_compat.state == "relocated_candidate" and not v_compat.needs_disambiguation
+
+    v_no_hist = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.45,
+        cue_a=AppearanceCue(patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="blue"),
+        cue_b=AppearanceCue(patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="red"),
+    )
+    assert v_no_hist.state == "distinct_appearance" and "colour_tag_mismatch" in v_no_hist.reasons
+
+    v_low_sim = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.45,
+        cue_a=AppearanceCue(lab_hist=hist_rb, patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="red"),
+        cue_b=AppearanceCue(lab_hist=hist_blue, patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="blue"),
+    )
+    assert v_low_sim.state == "distinct_appearance" and "colour_tag_mismatch" in v_low_sim.reasons
