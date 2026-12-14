@@ -1017,9 +1017,9 @@ pub fn evaluate_final_safety_with_grid_pitched(
     } else {
         0.05
     };
-    // Separate inner emergency momentum veto from outer deadman command scaling so
-    // quadruped deceleration lag does not trip brake_blocked zero-drop sawtooths.
-    let measured_reaction = (2.0 * tick_dt).clamp(0.05, 0.10).min(reaction);
+    // Current physical momentum only needs one control step of reaction margin (not the 0.35 s
+    // teleop packet-loss timeout), letting `braking_scale` decelerate smoothly without sawtooth stops.
+    let measured_reaction = tick_dt.clamp(0.02, 0.08).min(reaction);
     let measured_non_finite = input.measured_velocity_valid != 0
         && (!input.measured.vx.is_finite()
             || !input.measured.vy.is_finite()

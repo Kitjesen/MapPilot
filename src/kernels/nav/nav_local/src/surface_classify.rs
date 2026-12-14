@@ -582,11 +582,12 @@ impl LocalSurfaceClassifier {
                 }
 
                 // Bridge occluded gaps when immediate neighbor has no candidate:
-                // 1) short flat tread/floor speckles (<= 2 cells, |dz| <= 1)
-                // 2) uphill stair riser shadows (0 < dz <= max_step_cells) never crossing known_free
+                // 1) flat tread/floor ring gaps up to `max_occluded_bridge_m` (<= 0.36 m, |dz| <= 1)
+                // 2) uphill/downhill stair riser shadows never crossing known_free
                 if direct_connected || bridge_cells < 2 {
                     continue;
                 }
+                let flat_bridge_m = cfg.max_occluded_bridge_m.min(0.36) + 1e-6;
                 let dir_step_len = if dx != 0 && dy != 0 { 1.41421356 * res } else { res };
                 let mut riser_air_blocked = false;
                 for k in 2..=bridge_cells {
@@ -619,7 +620,7 @@ impl LocalSurfaceClassifier {
                             let z2 = self.cand_z[nc];
                             let bot2 = self.cand_bot[nc];
                             let dz = z2 as isize - z1_isize;
-                            let flat_speckle = k <= 4 && dz.abs() <= 1;
+                            let flat_speckle = span_xy <= flat_bridge_m && dz.abs() <= 1;
                             let uphill_riser = !riser_air_blocked
                                 && dz > 0
                                 && (dz as usize) <= max_step_cells
@@ -1218,6 +1219,49 @@ mod tests {
         assert!(
             !has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
             "confirmed air below lip must prevent downhill bridging"
+        );
+    }
+
+    // Sparse flat LiDAR rings (0.25 m apart at 5 cm voxels) stay connected as floor support
+    // instead of becoming obstacle voxels, while confirmed known_free underneath still blocks.
+    #[test]
+    fn bridges_sparse_floor_rings() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 24usize, 0.05_f64);
+        let aabb_min = [-0.5, -1.0, -0.30];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+
+        for ix in (0..sx).step_by(5) {
+            for iy in (2..sy - 2).step_by(5) {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let far_ix = 50usize; // x = 2.0 m, well outside the 0.65 m underbody seed disc
+        let cy = 22usize;
+        assert!(has_voxel(&sup, sx, sy, far_ix, cy, fz), "sparse 0.25 m floor ring must reach support");
+        assert!(obs.iter().all(|&b| b == 0), "sparse flat floor must emit zero obstacle voxels");
+
+        // Confirmed known_free trench below floor level stops flat ring bridging across the trench.
+        for iy in 0..sy {
+            for iz in (fz - 4)..=(fz - 2) {
+                mark_voxel(&mut kf, sx, sy, 32, iy, iz);
+            }
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, far_ix, cy, fz),
+            "known_free trench below floor must stop flat bridging"
         );
     }
 }

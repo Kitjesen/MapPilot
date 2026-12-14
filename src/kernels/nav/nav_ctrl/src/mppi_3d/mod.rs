@@ -1356,7 +1356,6 @@ impl Mppi3dController {
             return Mppi3dStepOutcome::Blocked("non_finite_state");
         }
 
-        let had_prev_step = self.last_step_s.is_some();
         let dt_ctrl = match self.last_step_s {
             Some(prev) if now_s.is_finite() && now_s > prev => (now_s - prev).clamp(0.005, 0.10),
             Some(prev) if now_s.is_finite() && now_s <= prev => {
@@ -1883,17 +1882,8 @@ impl Mppi3dController {
             return self.fail_blocked(if stalled { "mppi_local_minima_stall" } else { "mppi_no_progress" });
         }
 
-        // 8. Shift warm-start horizon proportionally to actual control dt & shape final command.
-        let shift_frac = if had_prev_step {
-            (dt_ctrl / HORIZON_DT_S).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        for t in 0..(HORIZON_STEPS - 1) {
-            for j in 0..3 {
-                self.u_seq[t][j] = u_star[t][j] + shift_frac * (u_star[t + 1][j] - u_star[t][j]);
-            }
-        }
+        // 8. Shift warm-start horizon & shape final command.
+        self.u_seq[..(HORIZON_STEPS - 1)].copy_from_slice(&u_star[1..HORIZON_STEPS]);
         self.u_seq[HORIZON_STEPS - 1] = u_star[HORIZON_STEPS - 1];
 
         let mut raw_cmd = LtNavTwist { vx: u_star[0][0], vy: u_star[0][1], wz: u_star[0][2] };

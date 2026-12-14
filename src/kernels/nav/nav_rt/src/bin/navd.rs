@@ -2330,6 +2330,7 @@ impl NavdRuntime {
         let mut recovery_active = false;
         let mut teleop_shaped = false;
         let mut using_teleop_assist = false;
+        let mut teleop_assist_stopped = false;
         let mut using_mppi = false;
         let mut mppi_margin_escaping = false;
         let mut scan_blocked = false;
@@ -2387,6 +2388,10 @@ impl NavdRuntime {
                             recovery_escaping = assist.margin_escaping;
                             teleop_shaped = assist.using_spline;
                             using_teleop_assist = assist.active;
+                            teleop_assist_stopped = (linear_speed(twist) > 1e-4
+                                || twist.wz.abs() > 1e-4)
+                                && linear_speed(assist.cmd) <= 1e-4
+                                && assist.cmd.wz.abs() <= 1e-4;
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
@@ -2584,11 +2589,21 @@ impl NavdRuntime {
             && !scan_blocked
             && !turn_blocked_stop;
         let was_safety_stopped = self.last_safety_stopped;
-        let safety_stopped = !is_ramp_below_min
+        let eval_safety_stopped = !is_ramp_below_min
             && decision.stopped != 0
             && (linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4);
-        self.last_safety_stopped = !is_ramp_below_min && decision.stopped != 0;
-        self.last_safety_reason = cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned();
+        let safety_stopped = eval_safety_stopped || teleop_assist_stopped;
+        self.last_safety_stopped =
+            (!is_ramp_below_min && decision.stopped != 0) || teleop_assist_stopped;
+        self.last_safety_reason = if teleop_assist_stopped && decision.stopped == 0 {
+            if self.last_local_reason.is_empty() {
+                "teleop_blocked_stick".to_owned()
+            } else {
+                self.last_local_reason.clone()
+            }
+        } else {
+            cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned()
+        };
         self.last_raw_cmd = raw_cmd;
         self.last_near_field_stop = scan_blocked || safety_stopped || turn_blocked_stop;
         if turn_blocked_stop {
