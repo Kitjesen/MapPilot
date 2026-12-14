@@ -335,8 +335,30 @@ def score_frontiers_with_memory(
                 max_u = relocation_r + 1.5
                 if dist <= max_u:
                     decay = max(0.25, 1.0 - dist / max(1e-6, max_u))
-                    stale_boost = max(stale_boost, stale_bonus * decay)
-                    reasons.append(f"uncertain_{state}_site")
+                    blocked_az = (
+                        [
+                            math.atan2(float(oy) - hint.position[1], float(ox) - hint.position[0])
+                            for ox, oy in hint.blocked_observer_poses
+                            if math.hypot(float(ox) - hint.position[0], float(oy) - hint.position[1]) > 1e-4
+                        ]
+                        if state in {"blocked", "partial"} and hint.blocked_observer_poses
+                        else []
+                    )
+                    if blocked_az and dist > 1e-4:
+                        f_az = math.atan2(fy - hint.position[1], fx - hint.position[0])
+                        occ_esc = min(0.5 * (1.0 - math.cos(f_az - b_az)) for b_az in blocked_az)
+                        if occ_esc < 0.15:
+                            suppress_pen = max(suppress_pen, 0.25)
+                            reasons.append("blocked_view_direction")
+                        elif occ_esc >= 0.45:
+                            stale_boost = max(stale_boost, stale_bonus * decay * (0.65 + 0.70 * occ_esc))
+                            reasons.append("occlusion_escape_frontier")
+                        else:
+                            stale_boost = max(stale_boost, stale_bonus * decay * 0.50)
+                            reasons.append(f"uncertain_{state}_site")
+                    else:
+                        stale_boost = max(stale_boost, stale_bonus * decay)
+                        reasons.append(f"uncertain_{state}_site")
 
         # Keep refuted-site penalty dominant if a frontier sits directly on an invalidated clear site.
         delta = (-suppress_pen + stale_boost) if suppress_pen > 0.0 else (reloc_boost + stale_boost)

@@ -108,3 +108,28 @@ def test_frontier_memory_ranking():
     )
     assert prioritized[0]["id"] == "f_desk"
     assert "relocation_near_support" in prioritized[0]["memory_reason"]
+
+
+# Frontiers aligned with an earlier blocked ray are suppressed in favor of opposite escape rays.
+def test_frontier_blocked_ray_suppression_and_escape():
+    ranked = score_frontiers_with_memory(
+        [
+            {"id": "f_south_blocked", "x": 0.0, "y": -1.2, "score": 0.80},
+            {"id": "f_north_escape", "x": 0.0, "y": 1.2, "score": 0.65},
+        ],
+        [
+            MemorySiteHint(
+                "s_blk",
+                "cup",
+                (0.0, 0.0, 0.8),
+                "blocked",
+                20.0,
+                blocked_observer_poses=((0.0, -1.5),),
+            )
+        ],
+        "cup",
+    )
+    assert [r["id"] for r in ranked] == ["f_north_escape", "f_south_blocked"]
+    assert "occlusion_escape_frontier" in ranked[0]["memory_reason"]
+    assert "blocked_view_direction" in ranked[1]["memory_reason"]
+    assert ranked[0]["memory_delta"] > 0.0 and ranked[1]["memory_delta"] < 0.0

@@ -2518,6 +2518,11 @@ class OnlineSceneMemory:
         ref_ts = float(now_ts) if now_ts is not None else float(latest_ts)
         for site, events in grouped.items():
             summary, _ = summarize_episode(events)
+            blocked_poses = tuple(
+                e.observer[:2]
+                for e in events
+                if e.state in {"blocked", "partial"} and e.observer is not None
+            )
             hints.append(
                 MemorySiteHint(
                     site=site,
@@ -2525,6 +2530,7 @@ class OnlineSceneMemory:
                     position=events[-1].position,
                     state=str(summary.get("state", "unknown")),
                     age_s=max(0.0, ref_ts - float(summary.get("last_seen_ts", events[-1].ts))),
+                    blocked_observer_poses=blocked_poses,
                 )
             )
 

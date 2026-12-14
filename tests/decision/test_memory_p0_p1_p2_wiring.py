@@ -692,3 +692,119 @@ def test_multiview_gallery_recovers_earlier_mark():
     assert verdict_plain["needs_disambiguation"] is True
 
 
+# Closed-loop integration: occlusion -> inspect_alternate_view -> occlusion-escape GoalService dispatch -> clear relation.
+def test_closed_loop_occlusion_escape_approval_to_recheck(tmp_path):
+    from types import SimpleNamespace
+
+    from decision.modules.agent_planner import AgentPlannerModule
+    from decision.modules.semantic_planner import SemanticPlannerModule
+    from decision.semantic_navigation.search import SearchHistory
+    from nav.services.goals import GoalService
+    from runtime.msgs.nav import NavigationState
+    from tests.decision.test_agent_world_harness import _HarnessCommands, _obs_msg
+
+    commands = _HarnessCommands()
+    goals = GoalService(command_module="nav.commands", product_session_id="test-session")
+    goals.on_system_modules({"nav.commands": commands})
+    goals.setup()
+    planner = SemanticPlannerModule(
+        map_query=SimpleNamespace(),
+        product_session_id="test-session",
+        approach_distance=0.72,
+        visual_search=False,
+        scene_graph_max_age_s=0.0,
+        persist_scene_memory=False,
+        llm_backend="mock",
+    )
+    planner.on_system_modules({"nav.commands": commands, "nav.goals": goals})
+    planner.setup()
+    import json
+
+    planner.nav_command.subscribe(goals.goal_command._deliver)
+    dispatched: list[dict] = []
+    planner.nav_command.subscribe(lambda raw: dispatched.append(json.loads(raw)))
+    goals.goal_status.subscribe(planner.goal_status._deliver)
+    nav_state = NavigationState(boot_id="local", map_id="map-a", map_content_epoch=1, sequence=1)
+    goals.navigation_state._deliver(nav_state)
+    planner.navigation_state._deliver(nav_state)
+    agent = AgentPlannerModule(llm_backend="mock", conversation_db_path=str(tmp_path / "chat.db"))
+    agent.on_system_modules({"SemanticPlannerModule": planner})
+    agent.setup()
+
+    mem = planner.world_memory
+    desk = _obj("site_desk", "desk", (0.0, 0.0, 0.71), box=(10, 120, 300, 220))
+    cup = _obj("site_cup", "cup", (0.0, 0.0, 0.81), colour="red", box=(130, 80, 190, 140))
+
+    # 1. South sighting records active 'on' relation and zero motion commands.
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -1.5, 1.1, math.pi / 2.0, labels=("desk", "cup"),
+        ts=100.0, sequence=1, objects=(desk.target, cup.target), regions=(desk, cup), changed=True,
+    )
+    rel_before = agent._tool_query_memory("cup", relations=True)
+    assert any(r["predicate"] == "on" and r["status"] == "active" for r in rel_before["relations"])
+    assert not commands.goals
+
+    # 2. South blocked review -> inspect_alternate_view requiring authorization, zero nav commands.
+    mem.record_snapshot(
+        _solid_frame((80, 80, 80)), 0.0, -1.5, 1.1, math.pi / 2.0, labels=(),
+        ts=110.0, sequence=2,
+        reviews=({"label": "cup", "object_position": [0.0, 0.0, 0.81],
+                  "observed_ts": 100.0, "observed_sequence": 1, "state": "blocked",
+                  "samples": {"blocked": 25}, "site": "site_cup", "colour": "red",
+                  "box": [130, 80, 190, 140]},),
+        changed=True,
+    )
+    plan = agent.plan_search("cup", snapshot_id="snap_01", site="site_cup")
+    assert plan["decision"]["action"] == "inspect_alternate_view"
+    assert plan["decision"]["requires_authorization"] is True
+    assert not commands.goals
+
+    # 3. Search view selection suppresses blocked south ray (0, -1.2) and dispatches north escape (0, 1.2) via GoalService.
+    obs = _obs_msg(120.0, 3, rx=-2.0)
+    obs.depth.data.fill(2.5)
+    planner.observation._deliver(obs)
+    planner._current_instruction = "find cup"
+    planner._instruction_owner = "test-owner"
+    search = SearchHistory(
+        "find cup",
+        planner._symbolic_llm_instruction_epoch,
+        planner._navigation_context,
+        planner._observation_boundary,
+    )
+    planner._search = search
+    planner._select_search_view(
+        search,
+        lambda **_: {
+            "available": True,
+            "boot_id": "local",
+            "map_id": "map-a",
+            "map_content_epoch": 1,
+            "frame_id": "map",
+            "frame_epoch": 1,
+            "reference_z": 0.0,
+            "candidates": [
+                {"x": 0.0, "y": -1.2, "z": 0.0, "yaw": math.pi / 2.0, "score": 0.90},
+                {"x": 0.0, "y": 1.2, "z": 0.0, "yaw": -math.pi / 2.0, "score": 0.70},
+            ],
+        },
+        lambda x, y, z: {"feasible": True, "start_valid": True, "frame_id": "map", "path": [[0.0, 0.0], [x, y]]},
+        {"range_m": 4.0, "horizontal_fov_rad": 1.2},
+    )
+    assert len(commands.goals) == 1
+    assert len(dispatched) == 1 and abs(dispatched[0]["y"] - 1.2) < 1e-6
+    assert abs(planner._active_goal.pose.y - 1.2) < 1e-6
+
+    # 4. North clear review retracts the 'on' relation cleanly.
+    mem.record_snapshot(
+        _solid_frame((95, 95, 95)), 0.0, 1.2, 1.1, -math.pi / 2.0, labels=(),
+        ts=130.0, sequence=4,
+        reviews=({"label": "cup", "object_position": [0.0, 0.0, 0.81],
+                  "observed_ts": 100.0, "observed_sequence": 1, "state": "clear",
+                  "samples": {"through": 25}, "site": "site_cup", "colour": "red",
+                  "box": [130, 80, 190, 140]},),
+        changed=True,
+    )
+    rel_after = agent._tool_query_memory("cup", relations=True)
+    assert any(r["predicate"] == "on" and r["status"] == "ended" for r in rel_after["relations"])
+
+
