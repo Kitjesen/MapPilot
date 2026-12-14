@@ -166,7 +166,7 @@ test('terminal task queries preserve run identity instruction and generation', a
 test('only an explicitly accepted start creates a task and increments its generation', async () => {
   let reply: Record<string, unknown> = { ok: false, accepted: false, operation: 'pause', reason: 'unsupported_control' }
   const h = harness({ sendInstruction: async () => reply }, false)
-  await assert.rejects(h.render().submit('暂停'), /unsupported_control/)
+  await assert.rejects(h.render().submit('暂停'), /不支持这项控制/)
   assert.equal(h.render().task, null)
   reply = { ok: true, operation: 'start', run_id: 'unconfirmed-run' }
   await assert.rejects(h.render().submit('跟随我'), /未明确接受/)
@@ -297,7 +297,7 @@ test('unsupported control and stale run responses cannot clear or replace the ac
   const h = harness({ sendInstruction: async (_text: string, runId?: string) => runId ? reply : { ok: true, accepted: true, operation: 'start', run_id: 'run-1' } })
   await h.render().submit('跟随我')
   const original = h.render().task!
-  await assert.rejects(h.render(false).submit('暂停'), /unsupported_control/)
+  await assert.rejects(h.render(false).submit('暂停'), /不支持这项控制/)
   assert.equal(h.render().task, original)
   reply = { ok: true, accepted: true, operation: 'query', run_id: 'old-run', task_status: status({ run_id: 'old-run' }) }
   await assert.rejects(h.render().submit('状态'), /不匹配/)

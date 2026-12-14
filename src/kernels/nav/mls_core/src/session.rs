@@ -941,7 +941,7 @@ fn merge_live_cells_to_aabbs(
     let mut runs: Vec<(i32, i32, i32, f64, f64)> = Vec::new();
     for (cy, cx, min_z, max_z) in cells {
         if let Some(last) = runs.last_mut() {
-            if last.2 == cy && cx == last.1 + 1 {
+            if last.2 == cy && cx == last.1 + 1 && last.3 <= max_z + res && min_z <= last.4 + res {
                 last.1 = cx;
                 last.3 = last.3.min(min_z);
                 last.4 = last.4.max(max_z);
@@ -955,7 +955,12 @@ fn merge_live_cells_to_aabbs(
     let mut rects: Vec<(i32, i32, i32, i32, f64, f64)> = Vec::new();
     for (x0, x1, cy, min_z, max_z) in runs {
         if let Some(last) = rects.last_mut() {
-            if last.0 == x0 && last.1 == x1 && cy == last.3 + 1 {
+            if last.0 == x0
+                && last.1 == x1
+                && cy == last.3 + 1
+                && last.4 <= max_z + res
+                && min_z <= last.5 + res
+            {
                 last.3 = cy;
                 last.4 = last.4.min(min_z);
                 last.5 = last.5.max(max_z);
@@ -988,9 +993,15 @@ fn trim_aabb_clear_of_start(
     reg: LtMlsMetricRegion,
     start: LtMlsPoint,
     reach: f64,
+    body_below: f64,
+    body_above: f64,
     res: f64,
     out: &mut Vec<LtMlsMetricRegion>,
 ) {
+    if start.z - body_below > reg.max.z || start.z + body_above < reg.min.z {
+        out.push(reg);
+        return;
+    }
     let pad = reach + 0.02;
     let overlaps = |r: LtMlsMetricRegion| {
         start.x >= r.min.x - pad
@@ -1577,9 +1588,15 @@ impl PlannerSession {
         }
 
         let merged = merge_live_cells_to_aabbs(&filtered, res);
+        let (body_below, body_above) = planner::body_vertical_extent(&sanitized, res);
+        let z_below = if sanitized.support_height_m > 0.0 {
+            sanitized.support_height_m.max(body_below)
+        } else {
+            body_below
+        };
         let mut trimmed = Vec::with_capacity(merged.len() + 4);
         for reg in merged {
-            trim_aabb_clear_of_start(reg, start, reach, res, &mut trimmed);
+            trim_aabb_clear_of_start(reg, start, reach, z_below, body_above, res, &mut trimmed);
         }
         trimmed.sort_unstable_by(|a, b| {
             aabb_dist_sq_xy(*a, start).total_cmp(&aabb_dist_sq_xy(*b, start))

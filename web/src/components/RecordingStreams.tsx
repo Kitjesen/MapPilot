@@ -96,14 +96,15 @@ export function RecordingStreams({ topics, selected, disabled, locale, onChange,
         setSnapshot(next)
         setError(null)
         if (next.available && next.state === 'observing') {
+          const liveTopics = Array.isArray(next.topics) ? next.topics : []
           setTraces(previous => {
             const updated = { ...previous }
-            for (const item of next.topics) updated[item.topic] = appendLiveTrace(previous[item.topic], item, next)
+            for (const item of liveTopics) updated[item.topic] = appendLiveTrace(previous[item.topic], item, next)
             return updated
           })
           setHistory(previous => {
             const updated = { ...previous }
-            for (const item of next.topics) {
+            for (const item of liveTopics) {
               if (item.message_count > 0) updated[item.topic] = [...(previous[item.topic] ?? []), item.rate_hz].slice(-30)
             }
             return updated
@@ -122,9 +123,10 @@ export function RecordingStreams({ topics, selected, disabled, locale, onChange,
     || (snapshot.snapshot_age_ms !== null && snapshot.snapshot_age_ms > 3000)
   const filtered = filterRecordingTopics(topics, query, group)
   const focusedTopic = filtered.find(topic => topic.topic === focused) ?? filtered[0]
-  const activeCount = stale ? null : snapshot?.topics.filter(item => item.rate_hz > 0).length
+  const liveTopics = Array.isArray(snapshot?.topics) ? snapshot.topics : []
+  const activeCount = stale ? null : liveTopics.filter(item => item.rate_hz > 0).length
   const groups = [...new Set(topics.map(topic => topic.group))]
-  const usage = summarizeStreamUsage(topics, stale ? [] : snapshot?.topics ?? [])
+  const usage = summarizeStreamUsage(topics, stale ? [] : liveTopics)
   const activeGroup = hoveredGroup ?? focusGroup ?? (group !== 'all' ? group : focused === focusedTopic?.topic ? focusedTopic.group : undefined)
   const highlighted = usage.groups.find(item => item.group === activeGroup)
   const [totalValue, totalUnit] = formatStreamBytes(usage.bytesPerSecond ?? undefined).split(' ')
@@ -171,7 +173,7 @@ export function RecordingStreams({ topics, selected, disabled, locale, onChange,
           {highlighted ? <div className={styles.usageFocus} style={{ '--usage-color': GROUP_COLORS[highlighted.group] ?? '#8b96a8' } as CSSProperties}>
             <span><i />{groupLabel(highlighted.group)}</span>
             <strong>{formatStreamBytes(highlighted.bytesPerSecond ?? undefined)}{usage.bytesPerSecond && highlighted.bytesPerSecond !== null ? ` · ${(highlighted.bytesPerSecond / usage.bytesPerSecond * 100).toFixed(1)}%` : ''}</strong>
-          </div> : <span>{usage.topicCount ? <>{text(locale, 'Observed', '已观测')} <strong>{usage.observedCount}</strong> / {usage.topicCount} {text(locale, 'streams', '路')}</> : text(locale, 'Stream catalog unavailable', '目录暂不可用')}</span>}
+          </div> : <span>{usage.topicCount ? <>{text(locale, 'Observed', '已观测')} <strong>{usage.observedCount}</strong> / {usage.topicCount} {text(locale, 'streams', '路')}</> : text(locale, 'No catalog', '无目录')}</span>}
           <button type="button" disabled={group === 'all' && !focused} onClick={() => { setGroup('all'); setFocused(''); setHoveredGroup(null); setFocusGroup(null) }}>{text(locale, 'View all', '查看全部')}</button>
         </footer>
       </section>}
@@ -183,20 +185,21 @@ export function RecordingStreams({ topics, selected, disabled, locale, onChange,
         </select>
       </div>
       <div className={styles.observerStatus} role="status">
-        <span><Activity size={13} />{error || snapshot?.state === 'unavailable' ? text(locale, 'Monitor unavailable', '监测暂不可用') : stale ? text(locale, 'Connecting…', '连接中…') : `${activeCount} ${text(locale, 'active', '路接收中')}`}</span>
+        <span><Activity size={13} />{error || snapshot?.state === 'unavailable' ? text(locale, 'Offline', '未连接') : stale ? text(locale, 'Connecting…', '连接中…') : `${activeCount} ${text(locale, 'active', '路接收中')}`}</span>
         <span><ArrowDownToLine size={12} />{selected.length} {text(locale, 'selected', '项已选')}</span>
       </div>
       <div className={styles.streamList} role="list" aria-label={text(locale, 'Live data streams', '实时数据流')}>
-        <div className={styles.listHeading}><span>{text(locale, 'Stream', '数据项')}</span><span>Hz</span><span>{text(locale, 'Rate', '流量')}</span></div>
+        <div className={styles.listHeading}><span>{text(locale, 'Stream', '数据项')}</span><span>{debugMode ? 'Hz' : text(locale, 'Rate', '速率')}</span><span>{text(locale, 'Traffic', '流量')}</span></div>
         {filtered.map(topic => {
-          const observation = snapshot?.topics.find(item => item.topic === topic.topic)
+          const observation = liveTopics.find(item => item.topic === topic.topic)
+          const displayLabel = topic.label || topic.topic
           return <div key={topic.topic} className={styles.streamRow} data-selected={focusedTopic?.topic === topic.topic}
             data-usage-active={activeGroup === topic.group} data-dimmed={!!activeGroup && activeGroup !== topic.group} role="listitem"
             onMouseEnter={() => setHoveredGroup(topic.group)} onMouseLeave={() => setHoveredGroup(null)}
             onFocusCapture={() => setFocusGroup(topic.group)} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusGroup(null) }}>
-            <input type="checkbox" aria-label={`${text(locale, 'Record', '录制')} ${topic.label}`} checked={selected.includes(topic.topic)} disabled={disabled} onChange={event => toggle(topic.topic, event.target.checked)} />
+            <input type="checkbox" aria-label={`${text(locale, 'Record', '录制')} ${displayLabel}`} checked={selected.includes(topic.topic)} disabled={disabled} onChange={event => toggle(topic.topic, event.target.checked)} />
             <button type="button" onClick={() => setFocused(topic.topic)} aria-pressed={focusedTopic?.topic === topic.topic}>
-              <span className={styles.streamName}><strong><i data-live={!stale && !!observation?.rate_hz} />{topic.label}</strong>{debugMode && <code>{topic.topic}</code>}</span>
+              <span className={styles.streamName}><strong><i data-live={!stale && !!observation?.rate_hz} />{displayLabel}</strong>{debugMode && <code>{topic.topic}</code>}</span>
               <span className={styles.rate}>{stale || !observation ? '—' : observation.rate_hz.toFixed(observation.rate_hz < 10 ? 1 : 0)}</span>
               <span className={styles.throughput}>{stale ? '—' : formatStreamBytes(observation?.bytes_per_second)}</span>
               <ChevronRight size={13} />
@@ -208,7 +211,7 @@ export function RecordingStreams({ topics, selected, disabled, locale, onChange,
     </div>
     <div className={styles.detailsColumn}>
       {children}
-      {focusedTopic && <RecordingStreamInspector key={focusedTopic.topic} topic={focusedTopic} observation={snapshot?.topics.find(item => item.topic === focusedTopic.topic)} rates={history[focusedTopic.topic] ?? []} trace={traces[focusedTopic.topic]} stale={stale} locale={locale} />}
+      {focusedTopic && <RecordingStreamInspector key={focusedTopic.topic} topic={focusedTopic} observation={liveTopics.find(item => item.topic === focusedTopic.topic)} rates={history[focusedTopic.topic] ?? []} trace={traces[focusedTopic.topic]} stale={stale} locale={locale} />}
     </div>
   </div>
 }

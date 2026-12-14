@@ -1103,6 +1103,100 @@ fn clear_observed_preserves_floor_voxel() {
     assert!(route.len() >= 2);
 }
 
+// Regression: live ray clearing on a lower floor must unlock removed vertical doors
+// while never erasing overhanging upper-floor slabs or open-riser stair treads above it.
+#[test]
+fn clear_observed_preserves_multifloor_and_stairs() {
+    let mut occupied = Vec::new();
+    // 1F floor at z = 0 (x in 0..=20, y in 0..=8).
+    for x in 0..=20 {
+        for y in 0..=8 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    // 2F overhanging floor slab at z = 6 (x in 10..=20, y in 0..=8).
+    for x in 10..=20 {
+        for y in 0..=8 {
+            occupied.push(SurfaceCell::new(x, y, 6));
+        }
+    }
+    // Open-riser staircase ascending from 1F (x=4, z=1) to 2F (x=9, z=6), y in 2..=6.
+    // Step 1 touches 1F directly; step 2 has a riser touching step 1; steps 3..6 overhang 1F.
+    for (i, z) in (1..=6).enumerate() {
+        let x = 4 + i as i32;
+        for y in 2..=6 {
+            occupied.push(SurfaceCell::new(x, y, z));
+            if z == 2 {
+                occupied.push(SurfaceCell::new(x, y, 1));
+            }
+        }
+    }
+    // Removed static door on 1F at x = 2, y in 0..=8, z in 1..=5.
+    for y in 0..=8 {
+        for z in 1..=5 {
+            occupied.push(SurfaceCell::new(2, y, z));
+        }
+    }
+
+    let surface_cfg = SurfaceConfig {
+        clearance_cells: 4,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let graph_cfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 2,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 1,
+        wall_buffer_weight: 0.0,
+        step_penalty_weight: 0.0,
+        max_slope: 1.5,
+        max_step_cells: 1,
+        horizontal_hop_cells: 1,
+    };
+    let mut state = PlannerState::new(occupied, Vec::new(), surface_cfg, graph_cfg);
+
+    // Clear 1F rays z = 1..=6 across the closed door, under the entire staircase, and under 2F.
+    let mut cols = Vec::new();
+    for x in 2..=15 {
+        for y in 2..=6 {
+            cols.push((x, y, 0, 1, 6));
+        }
+    }
+    let (cleared, report) = state.clear_observed_columns(&cols).expect("clear multifloor");
+    assert!(cleared >= 25, "closed 1F door must still clear, cleared={cleared}");
+    assert!(report.is_some());
+
+    let q_cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.20,
+        body_height: 0.80,
+        max_step: 0.25,
+        max_slope: 1.5,
+        z_tolerance: 0.40,
+        max_snap_cells: 2,
+        max_iterations: 50_000,
+        smooth: 0,
+    };
+    let p1 = LtMlsPose {
+        point: LtMlsPoint { x: 0.3, y: 0.9, z: 0.20 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let p2 = LtMlsPose {
+        point: LtMlsPoint { x: 3.1, y: 0.9, z: 1.40 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let up = state
+        .query_ground(p1, p2, q_cfg, &[], || false)
+        .expect("1F -> 2F route must survive live clearing under stairs and 2F slab");
+    let down = state
+        .query_ground(p2, p1, q_cfg, &[], || false)
+        .expect("2F -> 1F route must survive live clearing under stairs and 2F slab");
+    assert!(up.len() >= 2 && down.len() >= 2);
+}
+
 // --- Regression suites migrated from retired C++ test_mls_backend,
 //     test_grid_and_geometry, and test_route_smoothing ---
 

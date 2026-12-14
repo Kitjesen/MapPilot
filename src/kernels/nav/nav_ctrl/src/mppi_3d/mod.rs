@@ -1431,17 +1431,41 @@ impl Mppi3dController {
         let esdf_margin = finite_clamp(cfg.esdf_margin_m, 0.10, 1.5, 0.36);
         let temp = finite_clamp(cfg.temperature, 0.05, 5.0, 0.45);
         let d_goal_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
+        let d_goal_z = (goal_xyz[2] - pos[2]).abs();
+        let d_goal_3d = (d_goal_xy * d_goal_xy + d_goal_z * d_goal_z).sqrt();
 
-        // 1. Terminal goal arrival & yaw alignment.
+        // 1. Local 3D reference polyline first so terminal arrival knows stair vs landing regime.
+        let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
+        let terminal_flat =
+            self.ref_len == 0 || self.ref_local[self.ref_len - 1].slope_sin.abs() < 0.12;
+        let still_on_stair = (!self.ref_is_flat
+            && self.ref_len > 0
+            && self.ref_local[0].slope_sin.abs() >= 0.14)
+            || (grid.has_surface_layers()
+                && grid.grid.body_profile().is_some()
+                && matches!(
+                    grid.query_4wheel_support_pitched(
+                        [pos[0], pos[1]],
+                        yaw,
+                        pos[2],
+                        0.0,
+                    ),
+                    SupportQuery::Supported(sp) if sp.pitch.abs() > 0.10
+                ));
+        let (term_acc_rad, term_h_tol) = if terminal_flat && still_on_stair {
+            (acc_rad.min(0.18), h_tol.min(0.10))
+        } else {
+            (acc_rad, h_tol)
+        };
+
+        // 2. Terminal goal arrival & yaw alignment.
         if let Some(outcome) = self.check_terminal_goal(
             pos, yaw, measured_vel, goal_xyz, goal_yaw, align_terminal_yaw, now_s, dt_ctrl,
-            d_goal_xy, v_max, vy_max, w_max, v_min, acc_max, w_acc_max, acc_rad, h_tol, cfg, grid, esdf,
+            d_goal_xy, v_max, vy_max, w_max, v_min, acc_max, w_acc_max, term_acc_rad, term_h_tol,
+            cfg, grid, esdf,
         ) {
             return outcome;
         }
-
-        // 2. Local 3D reference polyline, stair regime, and heading-alignment hysteresis.
-        let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
         let has_corridor_preds = if !grid.grid.predictions().is_empty() {
             let mut ref_pts = [[0.0; 3]; MAX_REF_SAMPLES];
             for (dst, src) in ref_pts[..self.ref_len].iter_mut().zip(&self.ref_local[..self.ref_len]) {
@@ -1498,13 +1522,13 @@ impl Mppi3dController {
             vy_max
         };
         let w_max = if in_stair_regime { w_max.min(0.85) } else { w_max };
-        let lookahead_pt = self.sample_ref_at_s(start_s + 0.45_f64.min(d_goal_xy.max(0.15)));
+        let lookahead_pt = self.sample_ref_at_s(start_s + 0.45_f64.min(d_goal_3d.max(0.15)));
         let start_yaw_err = normalize_angle((lookahead_pt[1] - pos[1]).atan2(lookahead_pt[0] - pos[0]) - yaw);
         self.last_yaw_error_rad = start_yaw_err;
 
         let has_live_preds = !grid.grid.predictions().is_empty();
         self.update_heading_align(
-            start_yaw_err, d_goal_xy, acc_rad, on_stair_now, has_corridor_preds, now_s, cfg,
+            start_yaw_err, d_goal_3d, acc_rad, on_stair_now, has_corridor_preds, now_s, cfg,
         );
 
         // 3. Starting 3D clearance & monotonic-ESDF margin departure check.
@@ -1649,9 +1673,9 @@ impl Mppi3dController {
             start_pos: pos, start_yaw: yaw, start_cy, start_sy,
             init_exec_u, inflight_u, delay_frac, start_s, z_ref_offset, target_s, target_pt,
             goal_xyz, goal_yaw_sc,
-            // Gate goal-yaw cost on the robot's distance (Nav2 MPPI GoalAngleCritic) so entering
-            // the goal disc is never costlier than stopping just outside it.
-            align_terminal_yaw: align_terminal_yaw && d_goal_xy <= 2.0 * acc_rad,
+            // Gate goal-yaw cost on 3D goal distance (Nav2 MPPI GoalAngleCritic) so walking
+            // beneath an upper-floor goal never activates terminal yaw cost early.
+            align_terminal_yaw: align_terminal_yaw && d_goal_3d <= 2.0 * acc_rad,
             v_max, vy_max, cyl_rad, cyl_off, rect_corner_guard, esdf_exact_rect,
             in_start_margin, on_stair_now, in_stair_regime, ref_blocked_ahead, bypass_lat,
             reverse_yield: false, start_esdf, departure_floor,
@@ -1927,8 +1951,8 @@ impl Mppi3dController {
         self.u_seq[HORIZON_STEPS - 1] = u_star[HORIZON_STEPS - 1];
 
         let mut raw_cmd = LtNavTwist { vx: u_star[0][0], vy: u_star[0][1], wz: u_star[0][2] };
-        if d_goal_xy < 0.55 {
-            let cap = (0.35 + (d_goal_xy / 0.55) * (v_max - 0.35)).min(v_max);
+        if d_goal_3d < 0.55 {
+            let cap = (0.35 + (d_goal_3d / 0.55) * (v_max - 0.35)).min(v_max);
             let lin = raw_cmd.vx.hypot(raw_cmd.vy);
             if lin > cap && lin > 1e-6 {
                 let sc = cap / lin;

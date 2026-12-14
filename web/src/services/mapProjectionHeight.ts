@@ -67,11 +67,9 @@ export function trajectoryZShift(
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || typeof p.z !== 'number' || !Number.isFinite(p.z)) continue
       const dx = p.x - robotX
       const dy = p.y - robotY
-      const distSq = dx * dx + dy * dy
-      if (
-        distSq < bestDistSq - 1e-4
-        || (Math.abs(distSq - bestDistSq) <= 1e-4 && Math.abs(p.z - robotZ) < Math.abs((refZ ?? Infinity) - robotZ))
-      ) {
+      const dz = p.z - robotZ
+      const distSq = dx * dx + dy * dy + 4.0 * dz * dz
+      if (distSq < bestDistSq - 1e-4) {
         bestDistSq = distSq
         refZ = p.z
       }

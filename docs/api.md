@@ -615,6 +615,7 @@ _AgentPlannerModule - multi-turn agent loop for complex instructions._
 | `run_agent_task` | `AgentPlannerModule` | `instruction: str` | `str` | Admit one task only after the previous task has relinquished motion. |
 | `cancel_agent_task` | `AgentPlannerModule` | `run_id: str` | `str` | Cancel only the specified Agent task; the result does not prove physical stopping. |
 | `get_agent_status` | `AgentPlannerModule` | — | `str` | Report loop state separately from verified motion and its native task. |
+| `plan_search` | `AgentPlannerModule` | `target: str`, `snapshot_id: str`, `site: str`, `run_id: str`, `other_snapshot_id: str`, `other_site: str` | `dict` | Plan a search from recorded visits and past attempts without moving or confirming a target. |
 
 ## src/decision/modules/semantic_planner/ownership.py
 _SemanticPlannerModule mixin: ownership._
@@ -652,7 +653,7 @@ _LingTu MCP Server -Model Context Protocol for AI agent control._
 | `get_robot_position` | `MCPServerModule` | — | `str` | Return the robot's current position (x, y, z) and yaw in map frame. |
 | `get_scene_graph` | `MCPServerModule` | — | `str` | Return the current flat or hierarchical scene graph snapshot. |
 | `detect_objects` | `MCPServerModule` | `query: str` | `str` | Search the current scene for objects matching *query* (case-insensitive). |
-| `query_memory` | `MCPServerModule` | `query: str` | `str` | Search episodic, spatial, and vector memory for past observations. |
+| `query_memory` | `MCPServerModule` | `query: str`, `snapshot_id: str`, `after: str`, `as_of: float \| None`, `similar_to: str`, `timeline: bool`, `since: float \| None`, `site: str`, `relative: str`, `detail: bool`, `exclude_sites: list[str] \| None`, `all_frames: bool`, `relations: bool` | `str` | Read photos or use timeline to trace changes, optionally by site or snapshot_id. |
 | `list_tagged_locations` | `MCPServerModule` | — | `str` | List all named locations tagged by the robot or user. |
 | `tag_location` | `MCPServerModule` | `name: str` | `str` | Save the robot's current position under *name* for future navigation. |
 | `navigate_to_object` | `MCPServerModule` | `instruction: str` | `str` | Navigate to a described object or place using semantic understanding. |
@@ -803,10 +804,12 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/agent/conversations/{conversation_id}/share` | — | `—` | `share_conversation` |
 | `GET /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}` | — | `—` | `get_conversation_turn` |
 | `POST /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel` | — | `—` | `cancel_conversation_turn` |
+| `GET /api/v1/agent/memory` | — | `—` | `review_memory` |
 | `GET /api/v1/agent/options` | — | `—` | `get_conversation_options` |
 | `GET /api/v1/agent/providers` | — | `—` | `get_agent_providers` |
 | `GET /api/v1/agent/runs/{run_id}` | Read the current Agent run by identity | `—` | `get_agent_run` |
 | `POST /api/v1/agent/runs/{run_id}/cancel` | Cancel only the referenced Agent run | `ControlCommandResponse` | `cancel_agent_run` |
+| `GET /api/v1/agent/search-plan` | — | `—` | `plan_search` |
 | `GET /api/v1/agent/shares/{token}` | — | `—` | `get_shared_conversation` |
 | `POST /api/v1/estop/reset` | Explicitly release the native software emergency-stop latch | `ControlCommandResponse` | `post_estop_reset` |
 | `POST /api/v1/follow/stop_active` | Stop whichever Follow execution is currently active (mobile reconnect safe) | `ControlCommandResponse` | `stop_active_follow` |
@@ -1056,7 +1059,7 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/slam/status` | — | `—` | `localization::get_localization_status` |
 | `GET /api/v1/state` | — | `—` | `health::get_status` |
 | `GET /api/v1/status` | — | `—` | `health::get_status` |
-| `POST /api/v1/stop` | — | `—` | `safety::post_stop` |
+| `POST /api/v1/stop` | — | `—` | `safety::post_estop` |
 | `GET /api/v1/teleop/ws` | — | `—` | `commands::ws_teleop` |
 | `GET /api/v1/video/status` | — | `—` | `realtime::get_video_status` |
 | `POST /api/v1/video/whep` | — | `—` | `realtime::proxy_whep_offer` |

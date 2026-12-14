@@ -528,18 +528,45 @@ pub trait RuntimeBackend: Send + Sync {
     fn shutdown(&self) {}
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OdomSnapshot {
     pub x: f64,
     pub y: f64,
     pub z: f64,
     pub yaw: f64,
+    pub orientation: [f64; 4],
     pub vx: f64,
     pub vy: f64,
     pub wz: f64,
     pub frame_id: String,
+    pub child_frame_id: String,
     pub stamp_s: f64,
+    pub session_distance_m: f64,
+    pub session_distance_source: Option<String>,
+    pub last_dist_pos: Option<[f64; 3]>,
     pub updated_at: Option<Instant>,
+}
+
+impl Default for OdomSnapshot {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            vx: 0.0,
+            vy: 0.0,
+            wz: 0.0,
+            frame_id: String::new(),
+            child_frame_id: String::new(),
+            stamp_s: 0.0,
+            session_distance_m: 0.0,
+            session_distance_source: None,
+            last_dist_pos: None,
+            updated_at: None,
+        }
+    }
 }
 
 impl OdomSnapshot {
@@ -628,6 +655,9 @@ pub struct LocalizationSnapshot {
     pub ltlio_velocity: Option<Value>,
     pub ltlio_degeneracy: Option<Value>,
     pub gnss_fusion_health: Option<Value>,
+    pub source_data_age_s: Option<f64>,
+    pub map_odom_distance_m: Option<f64>,
+    pub map_odom_distance_source: Option<String>,
     pub snapshot_updated_at: Option<Instant>,
 }
 
@@ -688,6 +718,9 @@ impl Default for LocalizationSnapshot {
             ltlio_velocity: None,
             ltlio_degeneracy: None,
             gnss_fusion_health: None,
+            source_data_age_s: None,
+            map_odom_distance_m: None,
+            map_odom_distance_source: None,
             snapshot_updated_at: None,
         }
     }
@@ -873,6 +906,17 @@ impl LocalizationSnapshot {
         if let Some(val) = v.get("gnss_fusion_health") {
             if !val.is_null() {
                 self.gnss_fusion_health = Some(val.clone());
+            }
+        }
+        if let Some(age) = json_f64(v, "source_data_age_s") {
+            self.source_data_age_s = Some(age);
+        }
+        if let Some(mo) = v.get("map_odometry").filter(|m| m.is_object()) {
+            if let Some(d) = json_f64(mo, "session_distance_m") {
+                self.map_odom_distance_m = Some(d);
+            }
+            if let Some(src) = json_str(mo, "session_distance_source") {
+                self.map_odom_distance_source = Some(src);
             }
         }
         self.snapshot_updated_at = Some(Instant::now());
@@ -1904,8 +1948,18 @@ impl GatewayState {
 
     pub fn mode_status_json(&self) -> Value {
         let mut payload = self.mode_controller.status_json();
+        let env_name = std::env::var("LINGTU_ENV")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "real".to_owned());
+        let explore_route = self.telemetry.read().exploration.route.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("available".to_owned(), Value::Bool(true));
+            obj.insert("env".to_owned(), json!(env_name));
+            obj.insert("profile".to_owned(), json!(self.config.profile));
+            obj.insert("session_id".to_owned(), json!(self.session_id));
+            obj.insert("explore_route".to_owned(), json!(explore_route));
             obj.insert("control_state".to_owned(), self.control_state_json());
             obj.insert("yunzhuo".to_owned(), self.yunzhuo_snapshot_json());
         }
@@ -1988,7 +2042,7 @@ impl GatewayState {
             } else if operator_takeover_latched {
                 ("BLOCKED", "operator_takeover".to_owned())
             } else if tel.nav.control_mode != enums::NavigationControlMode::AUTONOMY {
-                ("BLOCKED", format!("control_mode_{control_mode}"))
+                ("BLOCKED", "navigation_session_inactive".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("BLOCKED", "driver_critical_fault".to_owned())
             } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
@@ -1998,6 +2052,26 @@ impl GatewayState {
             };
 
         let task_state_str = if nav_fresh { nav_state_str } else { "UNKNOWN" };
+        let task_reason = if !tel.nav.failure_code.is_empty() {
+            tel.nav.failure_code.clone()
+        } else if !tel.nav.hold_reason.is_empty() {
+            tel.nav.hold_reason.clone()
+        } else {
+            String::new()
+        };
+        let odom_fresh = tel.odom.is_fresh(freshness);
+        let motion_observation = if !odom_fresh {
+            "UNKNOWN"
+        } else if tel.odom.vx.hypot(tel.odom.vy) > 0.03 || tel.odom.wz.abs() > 0.05 {
+            "MOVING"
+        } else {
+            "QUIET"
+        };
+        let stop_confirmation = if tel.safety.zero_output {
+            "CONFIRMED"
+        } else {
+            "NOT_REQUESTED"
+        };
         let goal_val = tel
             .nav
             .goal
@@ -2029,6 +2103,7 @@ impl GatewayState {
                 "task_id": tel.nav.active_task_id,
                 "request_id": tel.nav.active_request_id,
                 "progress": tel.nav.progress,
+                "reason": task_reason,
                 "failure_code": tel.nav.failure_code,
             },
             "control": {
@@ -2041,6 +2116,8 @@ impl GatewayState {
             "motion": {
                 "permission": motion_permission,
                 "reason": motion_reason,
+                "observation": motion_observation,
+                "stop_confirmation": stop_confirmation,
                 "zero_output": tel.safety.zero_output,
                 "motors_enabled": tel.safety.motors_enabled,
             },
@@ -2106,21 +2183,117 @@ impl GatewayState {
         (scan_pts, map_pts, epoch, seq, fresh)
     }
 
-    fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
-        let frame_id = if tel.odom.frame_id.is_empty() {
-            "map"
+    fn parse_map_odom_tf(v: &Value) -> Option<([f64; 3], [f64; 4])> {
+        if v.is_null() || v.get("valid").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let pose = v.get("pose").filter(|p| p.is_object());
+        let tx = json_f64(v, "tx").or_else(|| pose.and_then(|p| json_f64(p, "x")))?;
+        let ty = json_f64(v, "ty").or_else(|| pose.and_then(|p| json_f64(p, "y")))?;
+        let tz = json_f64(v, "tz").or_else(|| pose.and_then(|p| json_f64(p, "z")))?;
+        let qx = json_f64(v, "qx")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qx")))
+            .unwrap_or(0.0);
+        let qy = json_f64(v, "qy")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qy")))
+            .unwrap_or(0.0);
+        let qz = json_f64(v, "qz")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qz")))
+            .unwrap_or(0.0);
+        let qw = json_f64(v, "qw")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qw")))
+            .unwrap_or(1.0);
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+        if !norm.is_finite() || norm < 1e-9 {
+            return None;
+        }
+        Some(([tx, ty, tz], [qx / norm, qy / norm, qz / norm, qw / norm]))
+    }
+
+    fn rotate_vec3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+        let [qx, qy, qz, qw] = q;
+        let [vx, vy, vz] = v;
+        let tx = 2.0 * (qy * vz - qz * vy);
+        let ty = 2.0 * (qz * vx - qx * vz);
+        let tz = 2.0 * (qx * vy - qy * vx);
+        [
+            vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx),
+        ]
+    }
+
+    fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        let [ax, ay, az, aw] = a;
+        let [bx, by, bz, bw] = b;
+        let out = [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ];
+        let n = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+        if n.is_finite() && n > 1e-9 {
+            [out[0] / n, out[1] / n, out[2] / n, out[3] / n]
         } else {
-            &tel.odom.frame_id
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+
+    /// Resolve odometry into `map` frame using `map_odom_tf` when incoming odometry is in `odom`.
+    fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
+        let raw_fid = tel.odom.frame_id.trim();
+        let raw_q = tel.odom.orientation;
+        if raw_fid.is_empty() || raw_fid == "map" {
+            return (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_q, "map");
+        }
+        if raw_fid == "odom" {
+            if let Some(([tx, ty, tz], q)) = tel
+                .localization
+                .map_odom_tf
+                .as_ref()
+                .and_then(Self::parse_map_odom_tf)
+            {
+                let p = Self::rotate_vec3(q, [tel.odom.x, tel.odom.y, tel.odom.z]);
+                let fwd = Self::rotate_vec3(q, [tel.odom.yaw.cos(), tel.odom.yaw.sin(), 0.0]);
+                let yaw = fwd[1].atan2(fwd[0]);
+                let ori = Self::quat_mul(q, raw_q);
+                return (tx + p[0], ty + p[1], tz + p[2], yaw, ori, "map");
+            }
+        }
+        (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_q, raw_fid)
+    }
+
+    fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
+        let (x, y, z, yaw, orientation, frame_id) = Self::resolved_odom_pose(tel);
+        let child_frame_id = if tel.odom.child_frame_id.is_empty() {
+            "base_link"
+        } else {
+            tel.odom.child_frame_id.as_str()
         };
+        let session_distance_m = tel
+            .localization
+            .map_odom_distance_m
+            .unwrap_or(tel.odom.session_distance_m);
+        let session_distance_source = tel
+            .localization
+            .map_odom_distance_source
+            .as_deref()
+            .or(tel.odom.session_distance_source.as_deref());
         json!({
-            "x": tel.odom.x,
-            "y": tel.odom.y,
-            "z": tel.odom.z,
-            "yaw": tel.odom.yaw,
+            "x": x,
+            "y": y,
+            "z": z,
+            "yaw": yaw,
+            "orientation": orientation,
             "vx": tel.odom.vx,
             "vy": tel.odom.vy,
             "wz": tel.odom.wz,
             "frame_id": frame_id,
+            "child_frame_id": child_frame_id,
+            "session_distance_m": session_distance_m,
+            "session_distance_source": session_distance_source,
+            "ts": tel.odom.stamp_s,
             "stamp_s": tel.odom.stamp_s,
             "fresh": tel.odom.is_fresh(freshness),
             "age_ms": tel.odom.age_ms(),
@@ -2221,9 +2394,38 @@ impl GatewayState {
         let can_relocalize =
             loc.saved_map_relocalization_supported.unwrap_or(false) && has_odometry;
 
+        let reloc_active = loc
+            .relocalization_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("RELOCALIZING"))
+            || upper_state == "RELOCALIZING";
+        let normalized_state = if reloc_active {
+            "relocalizing"
+        } else if ready {
+            "ready"
+        } else if is_tracking && pose_fresh {
+            "tracking"
+        } else if matches!(
+            upper_state.as_str(),
+            "LOST" | "DIVERGED" | "FAILED" | "ERROR"
+        ) {
+            "lost"
+        } else if matches!(upper_state.as_str(), "DEGRADED" | "WARN" | "WARNING") {
+            "degraded"
+        } else if !has_odometry {
+            "no_odometry"
+        } else if matches!(
+            upper_state.as_str(),
+            "UNINIT" | "UNINITIALIZED" | "INIT" | "INITIALIZING"
+        ) {
+            "initializing"
+        } else {
+            "unknown"
+        };
+
         let mut payload = json!({
             "schema_version": 1,
-            "state": loc.state,
+            "state": normalized_state,
             "reported_state": loc.state,
             "ready": ready,
             "has_odometry": has_odometry,
@@ -2246,10 +2448,10 @@ impl GatewayState {
             "track_against_map_supported": loc.track_against_map_supported,
             "track_against_map_enabled": loc.track_against_map_enabled,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "fresh": loc_fresh,
             "pose_fresh": pose_fresh,
@@ -2306,6 +2508,12 @@ impl GatewayState {
                 dst.insert(k.to_owned(), v);
             }
             dst.insert("diag_age_ms".to_owned(), json!(diag_age_ms));
+            dst.insert(
+                "raw".to_owned(),
+                json!({
+                    "source_data_age_s": loc.source_data_age_s.unwrap_or(0.0),
+                }),
+            );
         }
         payload
     }
@@ -2337,6 +2545,7 @@ impl GatewayState {
             freshness,
             cloud_fresh,
         );
+        let session = self.session_json_locked(&tel, &mode_status, &localization);
         json!({
             "ts": now_s,
             "timestamp": now_s,
@@ -2349,16 +2558,17 @@ impl GatewayState {
             "robot_model": self.config.robot_model,
             "session_id": self.session_id,
             "zenoh_live": self.backend.is_live_zenoh(),
+            "session": session,
             "mode": mode,
             "lease": lease,
             "control_state": control_state,
             "yunzhuo": yunzhuo,
             "robot": odom_json,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "localization": localization,
             "navigation": navigation,
@@ -2442,20 +2652,83 @@ impl GatewayState {
 
     pub fn session_json(&self) -> Value {
         let mode = self.mode_controller.current_status();
+        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let cloud_fresh = {
+            let guard = self.cloud.lock();
+            guard.updated_at.is_some_and(|t| t.elapsed() <= freshness)
+        };
         let tel = self.telemetry.read();
+        let odom_json = Self::odom_json_locked(&tel, freshness);
+        let loc = self.localization_status_json_locked(&tel, &mode, &odom_json, freshness, cloud_fresh);
+        self.session_json_locked(&tel, &mode, &loc)
+    }
+
+    fn session_json_locked(
+        &self,
+        tel: &LiveTelemetry,
+        mode: &ModeStatus,
+        localization: &Value,
+    ) -> Value {
+        let env_name = std::env::var("LINGTU_ENV")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "real".to_owned());
+        let active_map = mode
+            .map_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(tel.localization.map_name.as_deref())
+            .or(tel.map_runtime.active_map_id.as_deref());
+        let loc_ready = localization
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pose_fresh = localization
+            .get("pose_fresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let loc_state = localization
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reloc_sup = tel.localization.relocalization_supported.unwrap_or(false);
+        let saved_reloc_sup = tel
+            .localization
+            .saved_map_relocalization_supported
+            .unwrap_or(reloc_sup);
+        let global_reloc_sup = tel
+            .localization
+            .global_relocalization_supported
+            .unwrap_or(false);
         json!({
             "session_id": self.session_id,
+            "product_session_id": self.product_session_id,
+            "env": env_name,
             "profile": self.config.profile,
             "robot_name": self.config.robot_name,
+            "product": mode.mode,
+            "runtime_mode": mode.mode,
             "mode": mode.mode,
             "session_mode": mode.session_mode,
             "slam_mode": mode.slam_mode,
             "control_mode": mode.control_mode,
-            "map_name": mode.map_name,
+            "teleop_avoid": mode.teleop_local_planner,
+            "explore_route": tel.exploration.route,
+            "map_name": active_map,
+            "active_map": active_map,
+            "saved_active_map": active_map,
+            "map_has_pcd": active_map.is_some(),
             "map_save_allowed": mode.map_save_allowed,
+            "map_save_supported": mode.map_save_allowed || tel.map_runtime.live,
+            "relocalization_supported": reloc_sup,
+            "saved_map_relocalization_supported": saved_reloc_sup,
+            "global_relocalization_supported": global_reloc_sup,
+            "localizer_ready": loc_ready,
+            "pose_fresh": pose_fresh,
             "estop": tel.safety.estop_latched,
             "nav_state": Self::nav_lifecycle_name(tel.nav.lifecycle_state),
-            "localization_state": tel.localization.state,
+            "localization_state": loc_state,
             "exploration_active": tel.exploration.active,
             "recording_active": tel.recording.active,
             "uptime_s": self.uptime_s(),
@@ -2764,4 +3037,51 @@ fn build_follow_runtime(
         FollowRuntime::new(follow_cfg, detector, appearance, vlm, sink),
         remote,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odom_transforms_into_map_frame_with_valid_tf() {
+        let mut tel = LiveTelemetry::default();
+        tel.odom.x = 1.0;
+        tel.odom.y = 0.0;
+        tel.odom.z = 0.44;
+        tel.odom.yaw = 0.25;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.stamp_s = 1234.5;
+
+        // Without TF, frame stays "odom" so callers do not treat raw odom as map.
+        let raw = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(raw["frame_id"], "odom");
+        assert_eq!(raw["ts"], 1234.5);
+
+        // With 90 deg CCW map->odom TF at (10, 20, 2), (1, 0, 0.44) -> (10, 21, 2.44).
+        let half = std::f64::consts::FRAC_PI_4;
+        tel.localization.map_odom_tf = Some(json!({
+            "valid": true,
+            "tx": 10.0,
+            "ty": 20.0,
+            "tz": 2.0,
+            "qx": 0.0,
+            "qy": 0.0,
+            "qz": half.sin(),
+            "qw": half.cos(),
+        }));
+        let mapped = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(mapped["frame_id"], "map");
+        assert!((mapped["x"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        assert!((mapped["y"].as_f64().unwrap() - 21.0).abs() < 1e-6);
+        assert!((mapped["z"].as_f64().unwrap() - 2.44).abs() < 1e-6);
+        assert!(
+            (mapped["yaw"].as_f64().unwrap() - (std::f64::consts::FRAC_PI_2 + 0.25)).abs() < 1e-6
+        );
+
+        // Invalid TF falls back to raw odom frame.
+        tel.localization.map_odom_tf = Some(json!({"valid": false, "tx": 0.0, "ty": 0.0, "tz": 0.0}));
+        let fallback = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(fallback["frame_id"], "odom");
+    }
 }

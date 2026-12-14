@@ -32,6 +32,7 @@ interface Props {
   onRename: (name: string) => void
   onDelete: (name: string) => void
   onRefresh: () => void
+  refreshToken?: number
   editing?: {
     tool: MapEditorTool
     onClose(): void
@@ -84,7 +85,7 @@ function MapChoice({ entry, thumbnail, active, unavailable, disabled, onSelect, 
 }
 
 export function MapGallery({ open, entries, selectedMap, saves, loading, error, readOnly,
-  onSelect, actions, onRename, onDelete, onRefresh, editing }: Props) {
+  onSelect, actions, onRename, onDelete, onRefresh, refreshToken = 0, editing }: Props) {
   const mapSettings = useMapSettings()
   const [edit, setEdit] = useState<MapEditScene | null>(null)
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null)
@@ -128,7 +129,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const thumbnail = thumbnails[key]
   const ready = thumbnail?.state === 'ready' ? thumbnail : null
   const status = current ? mapLibraryStatus(current.map, current.operations[0], Boolean(saves.error)) : null
-  const fullCloud = useSavedCloud(current?.name, current?.map?.content_epoch, open && Boolean(current?.map?.has_pcd))
+  const fullCloud = useSavedCloud(current?.name, current?.map?.content_epoch, open && Boolean(current?.map?.has_pcd), refreshToken ? { lod: 'full', refreshToken } : 'full')
   const cloud = fullCloud.status === 'ready' ? fullCloud.cloud : undefined
   const noGo = useNoGo(current?.name, current?.map?.content_epoch)
   const previewStatus = fullCloud.status
@@ -145,8 +146,10 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const maxHeight = bounds ? Math.ceil(bounds.max * 20) / 20 : 0
   useEffect(() => { if (open && current) load(current) }, [open, current, load])
   useEffect(() => {
-    if (open && current && current.name !== selectedMap) onSelect(current.name)
-  }, [open, current, selectedMap, onSelect])
+    if (open && !loading && current && current.name !== selectedMap && !entries.some(e => e.name === selectedMap)) {
+      onSelect(current.name)
+    }
+  }, [open, loading, current, selectedMap, entries, onSelect])
   if (!open) return null
 
   const previewMessage = error || (!current ? loading ? '正在读取地图…' : '选择一张地图'

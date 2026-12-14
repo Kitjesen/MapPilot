@@ -126,9 +126,11 @@ pub async fn post_nav_goal(
             let now = unix_now_s();
             {
                 let mut tel = state.telemetry.write();
-                tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                tel.nav.lifecycle_state = enums::NavigationLifecycle::PLANNING;
                 tel.nav.active_task_id = outcome.task_id.clone();
                 tel.nav.active_request_id = outcome.request_id.clone();
+                tel.nav.progress = 0.0;
+                tel.nav.failure_code.clear();
                 tel.nav.goal = Some([req.x, req.y, req.z, req.yaw.unwrap_or(0.0)]);
                 tel.nav.updated_at = Some(Instant::now());
             }
@@ -137,7 +139,7 @@ pub async fn post_nav_goal(
                 NavTaskRecord {
                     task_id: outcome.task_id.clone(),
                     request_id: outcome.request_id.clone(),
-                    state: "EXECUTING".to_owned(),
+                    state: "PLANNING".to_owned(),
                     goal: [req.x, req.y, req.z, req.yaw.unwrap_or(0.0)],
                     acceptance_radius_m: dispatch.acceptance_radius_m,
                     max_speed_mps: dispatch.max_speed_mps,
@@ -153,11 +155,22 @@ pub async fn post_nav_goal(
                 &format!("({:.2}, {:.2}, {:.2})", req.x, req.y, req.z),
                 "navigation",
             );
+            let nav_status = {
+                let tel = state.telemetry.read();
+                state.navigation_status_json_locked(&tel, now)
+            };
+            state.emit_event("navigation_status", nav_status);
             let payload = json!({
                 "ok": true,
                 "accepted": true,
                 "task_id": outcome.task_id,
                 "request_id": outcome.request_id,
+                "command": {
+                    "accepted": true,
+                    "task_id": outcome.task_id,
+                    "request_id": outcome.request_id,
+                    "reason": outcome.reason,
+                },
                 "goal": {"x": req.x, "y": req.y, "z": req.z, "yaw": req.yaw.unwrap_or(0.0)},
                 "reason": outcome.reason,
             });
@@ -417,12 +430,19 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
     json_response(
         StatusCode::OK,
         json!({
+            "available": true,
+            "backend": "tare",
+            "exploring": tel.exploration.active,
             "active": tel.exploration.active,
             "run_id": tel.exploration.run_id,
             "state": tel.exploration.state,
             "route": tel.exploration.route,
             "map_id": tel.exploration.map_id,
             "reason": tel.exploration.reason,
+            "tare": {
+                "runtime": "native_dds",
+                "active": tel.exploration.active,
+            },
         }),
     )
 }
@@ -506,11 +526,24 @@ fn read_json_shm(path: &Path) -> Option<Value> {
 pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Response {
     let nav_path = nav_status_file();
     let trav_path = traversability_status_file();
-    let (nav_endpoint, trav_endpoint) = tokio::task::spawn_blocking(move || {
+    let (mut nav_endpoint, trav_endpoint) = tokio::task::spawn_blocking(move || {
         (read_json_shm(&nav_path), read_json_shm(&trav_path))
     })
     .await
     .unwrap_or((None, None));
+    if let Some(Value::Object(ref mut ep)) = nav_endpoint {
+        ep.entry("planning_frame_id".to_owned())
+            .or_insert_with(|| json!("map"));
+        let active_local = ep
+            .get("local_path_points")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 2;
+        if let Some(Value::Object(ref mut ll)) = ep.get_mut("last_local") {
+            ll.entry("tracking".to_owned())
+                .or_insert_with(|| json!({"active": active_local}));
+        }
+    }
 
     let tel = state.telemetry.read();
     let global_pts: Vec<Value> = tel
@@ -578,6 +611,53 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
     )
 }
 
+fn plan_preview_json(
+    plan: &crate::state::PlanPreviewOutcome,
+    requested_goal: [f64; 3],
+    ts: f64,
+) -> Value {
+    let distance_m: f64 = plan
+        .path
+        .windows(2)
+        .map(|seg| {
+            let dx = seg[1][0] - seg[0][0];
+            let dy = seg[1][1] - seg[0][1];
+            let dz = seg[1][2] - seg[0][2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum();
+    let path: Vec<Value> = plan
+        .path
+        .iter()
+        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+        .collect();
+    let reasons = if plan.reason.is_empty() {
+        json!([])
+    } else {
+        json!([plan.reason])
+    };
+    json!({
+        "schema_version": 1,
+        "ok": true,
+        "read_only": true,
+        "motion_published": false,
+        "frame_id": "map",
+        "feasible": plan.feasible,
+        "start_valid": plan.start_valid,
+        "reason": plan.reason,
+        "reasons": reasons,
+        "elapsed_ms": plan.elapsed_ms,
+        "planner": plan.planner,
+        "start": {"x": plan.start[0], "y": plan.start[1], "z": plan.start[2]},
+        "goal": {"x": requested_goal[0], "y": requested_goal[1], "z": requested_goal[2]},
+        "path": path,
+        "path_points": plan.path.len(),
+        "count": plan.path.len(),
+        "distance_m": distance_m,
+        "ts": ts,
+    })
+}
+
 pub async fn post_nav_plan(
     State(state): State<Arc<GatewayState>>,
     JsonBody(req): JsonBody<PlanPreviewRequest>,
@@ -606,23 +686,7 @@ pub async fn post_nav_plan(
     match res {
         Ok(Ok(plan)) => json_response(
             StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "read_only": true,
-                "motion_published": false,
-                "feasible": plan.feasible,
-                "start_valid": plan.start_valid,
-                "reason": plan.reason,
-                "reasons": if plan.reason.is_empty() { json!([]) } else { json!([plan.reason]) },
-                "elapsed_ms": plan.elapsed_ms,
-                "planner": plan.planner,
-                "start": {"x": plan.start[0], "y": plan.start[1], "z": plan.start[2]},
-                "goal": {"x": plan.goal[0], "y": plan.goal[1], "z": plan.goal[2]},
-                "path": plan.path.iter().map(|p| json!({"x": p[0], "y": p[1], "z": p[2]})).collect::<Vec<_>>(),
-                "path_points": plan.path.len(),
-                "ts": unix_now_s(),
-            }),
+            plan_preview_json(&plan, [x, y, z], unix_now_s()),
         ),
         Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "plan_preview_failed", err),
         Err(err) => error_response(
@@ -703,15 +767,7 @@ pub async fn post_nav_goal_candidate(
             } else {
                 vec![plan.reason.clone()]
             };
-            let preview = json!({
-                "ok": true,
-                "feasible": plan.feasible,
-                "start_valid": plan.start_valid,
-                "reason": plan.reason,
-                "elapsed_ms": plan.elapsed_ms,
-                "planner": plan.planner,
-                "path_points": plan.path.len(),
-            });
+            let preview = plan_preview_json(&plan, [x, y, z], ts);
             json_response(
                 StatusCode::OK,
                 json!({
@@ -865,10 +921,14 @@ pub async fn get_nav_task(
             }),
         );
     }
-    error_response(
-        StatusCode::NOT_FOUND,
-        "nav_task_not_found",
-        format!("Navigation task '{task_id}' not found"),
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "found": false,
+            "task_id": task_id,
+            "status": Value::Null,
+        }),
     )
 }
 
@@ -1053,6 +1113,7 @@ pub async fn post_nav_task_cancel(
             let payload = json!({
                 "ok": true,
                 "accepted": outcome.accepted,
+                "status": "cancel_requested",
                 "task_id": task_id,
                 "request_id": outcome.request_id,
                 "state": "CANCELLED",
@@ -1105,6 +1166,7 @@ pub async fn post_nav_task_pause(
             let payload = json!({
                 "ok": true,
                 "accepted": true,
+                "status": "pause_requested",
                 "task_id": task_id,
                 "request_id": outcome.request_id,
                 "state": "PAUSED",
@@ -1168,6 +1230,7 @@ pub async fn post_nav_task_resume(
             let payload = json!({
                 "ok": true,
                 "accepted": true,
+                "status": "resume_requested",
                 "task_id": task_id,
                 "request_id": outcome.request_id,
                 "state": "EXECUTING",
@@ -1289,5 +1352,33 @@ pub async fn post_explore_directed_clear(
             "directed_clear_error",
             format!("directed clear failed: {err}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PlanPreviewOutcome;
+
+    #[test]
+    fn plan_preview_includes_map_frame_and_endpoints() {
+        let plan = PlanPreviewOutcome {
+            feasible: true,
+            start_valid: true,
+            reason: "ok".to_owned(),
+            elapsed_ms: 1.25,
+            planner: "octoplanner3d_rs".to_owned(),
+            start: [1.0, 2.0, 0.45],
+            goal: [4.0, 6.0, 0.45],
+            path: vec![[1.0, 2.0, 0.45], [4.0, 6.0, 0.45]],
+        };
+        let out = plan_preview_json(&plan, [4.0, 6.0, 0.45], 100.0);
+        assert_eq!(out["frame_id"], "map");
+        assert_eq!(out["feasible"], true);
+        assert_eq!(out["start"]["x"], 1.0);
+        assert_eq!(out["goal"]["y"], 6.0);
+        assert_eq!(out["path"].as_array().map(Vec::len), Some(2));
+        assert_eq!(out["count"], 2);
+        assert!((out["distance_m"].as_f64().unwrap() - 5.0).abs() < 1e-6);
     }
 }

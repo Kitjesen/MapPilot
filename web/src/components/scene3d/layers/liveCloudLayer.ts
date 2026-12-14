@@ -125,6 +125,7 @@ export function createLiveCloudLayer(
     opacity: options.opacity ?? 0.96,
     depthWrite: true,
   })
+  material.customProgramCacheKey = () => 'live-cloud-disc-v1'
   material.onBeforeCompile = shader => {
     // Keep distant points visible while keeping zoomed-in surfaces crisp.
     shader.vertexShader = shader.vertexShader.replace(

@@ -589,24 +589,44 @@ impl LocalSurfaceClassifier {
                 }
                 let flat_bridge_m = cfg.max_occluded_bridge_m.min(0.36) + 1e-6;
                 let dir_step_len = if dx != 0 && dy != 0 { std::f64::consts::SQRT_2 * res } else { res };
+                let mut flat_up_sub_air_blocked = false;
                 let mut riser_air_blocked = false;
+                let mut downhill_lip_air_blocked = false;
+                let mut cum_kf_cols: u128 = 0;
                 for k in 2..=bridge_cells {
                     let tx = ix + dx * k;
                     let ty = iy + dy * k;
                     if tx < 0 || tx >= sx as isize || ty < 0 || ty >= sy as isize {
                         break;
                     }
-                    // Verify intermediate column `k - 1` is pure occluded space (no obstacle, no air).
+                    // Verify intermediate column `m = k - 1` has no headroom obstacle.
+                    // For descending stairs, a LiDAR ray from above hitting lower tread `z2 < z1`
+                    // necessarily crosses open air above the 45-deg lip grazing line `z1 - m`
+                    // and above `z2`, whereas air strictly below `z1 - (m + 1)` (under the lip)
+                    // or below `z2 - 1` (under the lower tread) indicates a hollow overhang or drop.
+                    let m = (k - 1) as usize;
                     let mx = (ix + dx * (k - 1)) as usize;
                     let my = (iy + dy * (k - 1)) as usize;
                     let m_col = my * sx + mx;
-                    if (sub_air_mask != 0 && (self.kf_cols[m_col] & sub_air_mask) != 0)
-                        || (self.meas_cols[m_col] & check_hr_mask) != 0
-                    {
+                    if (self.meas_cols[m_col] & check_hr_mask) != 0 {
                         break;
                     }
-                    if riser_air_mask != 0 && (self.kf_cols[m_col] & riser_air_mask) != 0 {
+                    let m_kf = self.kf_cols[m_col];
+                    cum_kf_cols |= m_kf;
+                    if sub_air_mask != 0 && (m_kf & sub_air_mask) != 0 {
+                        flat_up_sub_air_blocked = true;
+                    }
+                    if riser_air_mask != 0 && (m_kf & riser_air_mask) != 0 {
                         riser_air_blocked = true;
+                    }
+                    if z1_i > m {
+                        let hi = z1_i - m - 1;
+                        let lo = hi.saturating_sub(3);
+                        let w = hi - lo + 1;
+                        let lip_under_mask = (((1u128 << w) - 1) << lo) & all_z_mask;
+                        if (m_kf & lip_under_mask) != 0 {
+                            downhill_lip_air_blocked = true;
+                        }
                     }
                     let t_col = (ty as usize) * sx + (tx as usize);
                     let mut bridged = false;
@@ -620,14 +640,26 @@ impl LocalSurfaceClassifier {
                             let z2 = self.cand_z[nc];
                             let bot2 = self.cand_bot[nc];
                             let dz = z2 as isize - z1_isize;
-                            let flat_speckle = span_xy <= flat_bridge_m && dz.abs() <= 1;
-                            let uphill_riser = !riser_air_blocked
+                            let flat_speckle =
+                                !flat_up_sub_air_blocked && span_xy <= flat_bridge_m && dz.abs() <= 1;
+                            let uphill_riser = !flat_up_sub_air_blocked
+                                && !riser_air_blocked
                                 && dz > 0
                                 && (dz as usize) <= max_step_cells
                                 && ((dz as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan)
                                 && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
                                     <= riser_tol_cells;
-                            let downhill_riser = !riser_air_blocked
+                            let below_tread_mask: u128 = if z2 >= 2 {
+                                let lo = (z2 as usize).saturating_sub(4);
+                                let hi = (z2 as usize) - 2;
+                                let w = hi - lo + 1;
+                                (((1u128 << w) - 1) << lo) & all_z_mask
+                            } else {
+                                0
+                            };
+                            let downhill_air_below = downhill_lip_air_blocked
+                                || (below_tread_mask != 0 && (cum_kf_cols & below_tread_mask) != 0);
+                            let downhill_riser = !downhill_air_below
                                 && dz < 0
                                 && ((-dz) as usize) <= max_step_cells
                                 && (((-dz) as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan);
@@ -1219,6 +1251,63 @@ mod tests {
         assert!(
             !has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
             "confirmed air below lip must prevent downhill bridging"
+        );
+    }
+
+    // Live descending-stair LiDAR rays cross open air above the lip grazing line `z1 - m`
+    // while observing the lower tread; that air must not block downhill stair bridging.
+    #[test]
+    fn bridges_descending_stair_with_live_lidar_rays() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05_f64);
+        let aabb_min: [f64; 3] = [-1.0, -1.0, -0.20];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let s3_iz = ((0.76 - aabb_min[2]) / res).round() as usize;
+        let s4_iz = ((0.96 - aabb_min[2]) / res).round() as usize;
+        for ix in 20..76 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let (step_iz, keep) = if x < 1.54 {
+                (s3_iz, true)
+            } else if x < 1.69 {
+                (s3_iz, false)
+            } else {
+                (s4_iz, true)
+            };
+            if !keep {
+                continue;
+            }
+            for iy in 6..34 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, step_iz);
+            }
+        }
+        // Mark known_free along descending grazing rays above `z1 - m` (`m=1: z1-1`, `m=2: z1-1..z1-2`).
+        let lip_ix = ((1.69 - aabb_min[0]) / res).ceil() as usize;
+        for iy in 6..34 {
+            mark_voxel(&mut kf, sx, sy, lip_ix - 1, iy, s4_iz - 1);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 1);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 3);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [2.40, 0.0, 0.96 + cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let cy = ((-aabb_min[1]) / res) as usize;
+        let s3_ix = ((1.45 - aabb_min[0]) / res) as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
+            "descending stair tread observed through live LiDAR air must reach support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, s3_ix, cy, s3_iz),
+            "descending stair tread must not be dumped into obstacle_bits"
         );
     }
 

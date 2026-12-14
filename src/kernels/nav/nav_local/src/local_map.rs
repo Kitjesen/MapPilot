@@ -4404,16 +4404,17 @@ impl LocalObstacleMap {
         // 0.50 m^2 physical floor threshold (200 cells at 5 cm, 50 cells at 10 cm).
         let has_near_floor = (near_deck_cells as f64) * res * res >= 0.50;
 
-        // Incorporate BFS-verified 3D walkable support above `ground_z - 0.25` (within climbable
-        // slope envelope) so intact ascending stairs over a lower floor slab never trigger phantom
+        // Incorporate BFS-verified 3D walkable support within symmetric ascending/descending
+        // stair slope envelopes so intact ascending or descending stairs never trigger phantom
         // cliffs, while disconnected ceilings, missing treads, and side drops remain protected.
         if let Some(sup) = support_bits.filter(|s| s.len() >= self.bitmap_bytes) {
-            let sup_lo = z_idx(ground_z - 0.25).clamp(0, sz as i32 - 1) as usize;
+            let sup_lo = z_idx(ground_z - 2.00).clamp(0, sz as i32 - 1) as usize;
             let sup_hi = z_idx(ground_z + 2.20).clamp(0, sz as i32 - 1) as usize;
             for lz in sup_lo..=sup_hi {
                 let z_w = min_z + (lz as f64 + 0.5) * res;
-                let excess = (z_w - ground_z - 0.25).max(0.0);
-                let min_d2 = excess * excess * (1.0 / (0.85 * 0.85));
+                let excess = ((z_w - ground_z).abs() - 0.25).max(0.0);
+                let slope_lim = if z_w < ground_z { 0.96 } else { 0.85 };
+                let min_d2 = excess * excess * (1.0 / (slope_lim * slope_lim));
                 let z_val = lz as i16;
                 let z_off = lz * plane;
                 for ly in by0..=by1 {
@@ -4511,7 +4512,6 @@ impl LocalObstacleMap {
             mapped_d2.fill(f32::MAX);
             let max_step_connect = 0.225 + 0.5 * res;
             let r_map = (self.cfg.inflation_radius_m + 0.08).clamp(0.35, 0.42);
-            let r_sq = r_map * r_map;
             let sample_bound_sq = (MAX_NEG_RANGE_M + 0.35) * (MAX_NEG_RANGE_M + 0.35);
             let mut stamp_mapped = |sx_w: f64, sy_w: f64, sz_w: f64| {
                 if !sx_w.is_finite() || !sy_w.is_finite() || !sz_w.is_finite() {
@@ -4527,10 +4527,16 @@ impl LocalObstacleMap {
                     return;
                 }
                 let z_cell = z_idx(z_floor).clamp(0, sz as i32 - 1) as i16;
-                let cx0 = (((sx_w - r_map - min_x) / res).floor() as isize).max(bx0 as isize);
-                let cx1 = (((sx_w + r_map - min_x) / res).ceil() as isize).min(bx1 as isize);
-                let cy0 = (((sy_w - r_map - min_y) / res).floor() as isize).max(by0 as isize);
-                let cy1 = (((sy_w + r_map - min_y) / res).ceil() as isize).min(by1 as isize);
+                let eff_r = if (z_floor - ground_z).abs() > 0.12 {
+                    r_map.max(0.55)
+                } else {
+                    r_map
+                };
+                let eff_r_sq = (eff_r * eff_r) as f32;
+                let cx0 = (((sx_w - eff_r - min_x) / res).floor() as isize).max(bx0 as isize);
+                let cx1 = (((sx_w + eff_r - min_x) / res).ceil() as isize).min(bx1 as isize);
+                let cy0 = (((sy_w - eff_r - min_y) / res).floor() as isize).max(by0 as isize);
+                let cy1 = (((sy_w + eff_r - min_y) / res).ceil() as isize).min(by1 as isize);
                 if cx0 > cx1 || cy0 > cy1 {
                     return;
                 }
@@ -4543,7 +4549,7 @@ impl LocalObstacleMap {
                         let cx_w = min_x + (lx as f64 + 0.5) * res;
                         let dx = cx_w - sx_w;
                         let d2 = (dx * dx + dy2) as f32;
-                        if d2 <= r_sq as f32 {
+                        if d2 <= eff_r_sq {
                             let sub_xy = sub_row + (lx - bx0);
                             if d2 < mapped_d2[sub_xy] {
                                 mapped_d2[sub_xy] = d2;

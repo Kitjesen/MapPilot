@@ -195,6 +195,8 @@ pub async fn get_path(State(state): State<Arc<GatewayState>>) -> Response {
     json_response(
         StatusCode::OK,
         json!({
+            "frame_id": "map",
+            "ts": unix_now_s(),
             "path": path_points,
             "global_path": tel.nav.global_path,
             "local_path": tel.nav.local_path,

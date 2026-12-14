@@ -58,7 +58,7 @@ export interface SceneToolsDrawerProps {
   goalMaxSpeed: number | null
   savedMapRelocalizeSupported: boolean
   relocalizeUnavailableMessage: string
-  pickedRelocPoint?: { x: number; y: number; nonce: number } | null
+  pickedRelocPoint?: { x: number; y: number; z?: number; nonce: number } | null
   onPickedRelocPointConsumed?: () => void
   requiredSavedMapLod: 'preview' | 'full'
   savedMapChunkFocus: { x: number; y: number } | null
@@ -124,16 +124,26 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
 
   useEffect(() => {
     if (activeMapName && (prevActiveMapRef.current !== activeMapName || !relocMap)) {
+      const switched = prevActiveMapRef.current !== null && prevActiveMapRef.current !== activeMapName
       setRelocMap(activeMapName)
       setRelocDirty(false)
+      if (switched && !poseAvailable) {
+        setRelocX('0')
+        setRelocY('0')
+        setRelocZ('0')
+        setRelocYaw('0')
+      }
     }
     prevActiveMapRef.current = activeMapName
-  }, [activeMapName, relocMap])
+  }, [activeMapName, poseAvailable, relocMap])
 
   useEffect(() => {
     if (!pickedRelocPoint) return
     setRelocX(pickedRelocPoint.x.toFixed(2))
     setRelocY(pickedRelocPoint.y.toFixed(2))
+    if (typeof pickedRelocPoint.z === 'number' && Number.isFinite(pickedRelocPoint.z)) {
+      setRelocZ(pickedRelocPoint.z.toFixed(2))
+    }
     if (prevActiveMapRef.current) setRelocMap(prevActiveMapRef.current)
     setRelocDirty(true)
     if (manualRelocDetailsRef.current) manualRelocDetailsRef.current.open = true
@@ -280,11 +290,12 @@ export const SceneToolsDrawer = memo(function SceneToolsDrawer(props: SceneTools
   }
 
   const reloadSavedMapAfterReloc = async (mapName: string, focus: { x: number; y: number } | null) => {
+    if (!activeMapName || mapName !== activeMapName) return
     try {
       const savedMap = await api.fetchSavedMapPointCloud(mapName, {
         lod: requiredSavedMapLod,
         contentEpoch: maps.find(m => m.name === mapName)?.content_epoch ?? null,
-        streamChunks: requiredSavedMapLod !== 'full',
+        streamChunks: false,
         focus,
       })
       onSavedMapLoaded(savedMap)

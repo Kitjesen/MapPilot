@@ -56,6 +56,7 @@ export function useModeControl(
       && Number.isFinite(next.updated_at)
       && lastUpdatedAtRef.current !== null
       && next.updated_at < lastUpdatedAtRef.current
+      && lastUpdatedAtRef.current - next.updated_at <= 60
     ) {
       return
     }
@@ -91,6 +92,7 @@ export function useModeControl(
     prevConnectedRef.current = sseConnected
     if (observe) return
     if (initialFetchDoneRef.current && !(sseConnected === true && wasConnected === false)) return
+    if (sseConnected === true && wasConnected === false) lastUpdatedAtRef.current = null
     initialFetchDoneRef.current = true
     let disposed = false
     fetchModeStatus()

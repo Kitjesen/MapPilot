@@ -1202,6 +1202,43 @@ fn topic_observed_fresh(state: &GatewayState, topic: &str) -> (bool, Option<u64>
     }
 }
 
+fn runtime_run_plan_json() -> Value {
+    if let Ok(path) = std::env::var("LINGTU_RUN_PLAN_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(raw) = fs::read_to_string(trimmed) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    return v;
+                }
+            }
+        }
+    }
+    let env_nonneg = |name: &str| -> Option<f64> {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let mut cfg = serde_json::Map::new();
+    let support_height = env_nonneg("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M").unwrap_or(0.45);
+    cfg.insert("octoplanner3d_support_height_m".to_owned(), json!(support_height));
+    for (env_key, cfg_key) in [
+        ("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M", "collision_cylinder_radius_m"),
+        ("LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M", "collision_cylinder_offset_m"),
+        ("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M", "collision_clearance_above_m"),
+        ("LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M", "collision_clearance_below_m"),
+    ] {
+        if let Some(v) = env_nonneg(env_key) {
+            cfg.insert(cfg_key.to_owned(), json!(v));
+        }
+    }
+    json!({
+        "host": {
+            "config": cfg,
+        }
+    })
+}
+
 fn build_dataflow_snapshot(state: &GatewayState) -> Value {
     let topics: Vec<Value> = ALL_TOPICS
         .iter()
@@ -1231,6 +1268,11 @@ fn build_dataflow_snapshot(state: &GatewayState) -> Value {
         "runtime": "lingtu_gateway_rs",
         "zenoh_live": state.backend.is_live_zenoh(),
         "mode": mode.mode,
+        "runtime_boundary": {
+            "product_session_id": state.product_session_id,
+            "runtime": "lingtu_gateway_rs",
+        },
+        "run_plan": runtime_run_plan_json(),
         "topic_count": topics.len(),
         "observed_count": observed_count,
         "topics": topics,

@@ -13,11 +13,14 @@ export interface GoalBeaconVisual {
 
 export interface HoverGoalReticle {
   root: THREE.Group
+  surfaceGroup: THREE.Group
   toleranceRing: THREE.LineLoop
   toleranceFill: THREE.Mesh
   dropLine: THREE.Line
   groundCross: THREE.LineSegments
 }
+
+const RETICLE_UP = new THREE.Vector3(0, 1, 0)
 
 export const GOAL_MARKER_COLORS: Record<GoalMarkerStatus, number> = {
   pending: 0x2563eb,
@@ -321,6 +324,9 @@ export function createHoverGoalReticle(): HoverGoalReticle {
   const root = new THREE.Group()
   root.name = 'hover-goal-reticle'
   root.visible = false
+  const surfaceGroup = new THREE.Group()
+  surfaceGroup.name = 'hover-goal-surface'
+  root.add(surfaceGroup)
   const color = GOAL_MARKER_COLORS.pending
 
   // Unit-radius tolerance elements are scaled smoothly to the active tolerance radius.
@@ -338,11 +344,11 @@ export function createHoverGoalReticle(): HoverGoalReticle {
   toleranceFill.rotation.x = -Math.PI / 2
   toleranceFill.position.y = 0.002
   toleranceFill.renderOrder = 40
-  root.add(toleranceFill)
+  surfaceGroup.add(toleranceFill)
 
   const toleranceRing = buildDashedCircle(1, color, 0.42, 41)
   toleranceRing.position.y = 0.003
-  root.add(toleranceRing)
+  surfaceGroup.add(toleranceRing)
 
   const innerRing = new THREE.Mesh(
     new THREE.RingGeometry(0.105, 0.135, 32),
@@ -358,7 +364,7 @@ export function createHoverGoalReticle(): HoverGoalReticle {
   innerRing.rotation.x = -Math.PI / 2
   innerRing.position.y = 0.005
   innerRing.renderOrder = 42
-  root.add(innerRing)
+  surfaceGroup.add(innerRing)
 
   const centerDot = new THREE.Mesh(
     new THREE.CircleGeometry(0.032, 16),
@@ -374,7 +380,7 @@ export function createHoverGoalReticle(): HoverGoalReticle {
   centerDot.rotation.x = -Math.PI / 2
   centerDot.position.y = 0.006
   centerDot.renderOrder = 43
-  root.add(centerDot)
+  surfaceGroup.add(centerDot)
 
   const tickGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0.16, 0.005, 0), new THREE.Vector3(0.25, 0.005, 0),
@@ -387,7 +393,7 @@ export function createHoverGoalReticle(): HoverGoalReticle {
     new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.6, depthTest: false, depthWrite: false }),
   )
   ticks.renderOrder = 42
-  root.add(ticks)
+  surfaceGroup.add(ticks)
 
   const dropGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 0, 0),
@@ -405,7 +411,7 @@ export function createHoverGoalReticle(): HoverGoalReticle {
   groundCross.visible = false
   root.add(groundCross)
 
-  return { root, toleranceRing, toleranceFill, dropLine, groundCross }
+  return { root, surfaceGroup, toleranceRing, toleranceFill, dropLine, groundCross }
 }
 
 export function updateHoverGoalReticle(
@@ -413,6 +419,7 @@ export function updateHoverGoalReticle(
   point: THREE.Vector3 | null,
   floorY: number,
   toleranceRadius = DEFAULT_TOLERANCE_RADIUS,
+  surfaceNormal?: THREE.Vector3 | null,
 ): void {
   if (!point) {
     reticle.root.visible = false
@@ -420,6 +427,13 @@ export function updateHoverGoalReticle(
   }
   const radius = Math.max(0.15, toleranceRadius)
   reticle.root.position.set(point.x, point.y + 0.015, point.z)
+  if (reticle.surfaceGroup) {
+    if (surfaceNormal && surfaceNormal.lengthSq() > 0.5) {
+      reticle.surfaceGroup.quaternion.setFromUnitVectors(RETICLE_UP, surfaceNormal)
+    } else {
+      reticle.surfaceGroup.quaternion.identity()
+    }
+  }
   reticle.toleranceRing.scale.set(radius, 1, radius)
   reticle.toleranceFill.scale.set(radius, radius, 1)
 

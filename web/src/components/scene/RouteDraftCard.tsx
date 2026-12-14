@@ -1,14 +1,16 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import {
   ChevronDown,
   ChevronUp,
   FolderOpen,
   MapPin,
   Pause,
+  Pencil,
   Play,
   Repeat,
   Route,
   Save,
+  Trash2,
   X,
 } from 'lucide-react'
 import type { Locale } from '../../i18n'
@@ -19,9 +21,11 @@ import {
   moveRouteDraftPoint,
   removeRouteDraftPoint,
   routeDraftDistanceM,
+  updateRouteDraftPoint,
   type RouteDraft,
   type RouteDraftIdentity,
 } from '../../services/routeDraft.ts'
+import { matchFloorLabel, type MapFloorLevel } from '../scene3d/goalPicking.ts'
 import { routeTaskStateLabel } from './sceneFormat.ts'
 import styles from '../SceneView.module.css'
 
@@ -35,6 +39,8 @@ export interface RouteDraftCardProps {
   routeName: string
   routeLoopCount?: number
   savedRoutes?: InspectionRoute[]
+  mapFloors?: readonly MapFloorLevel[]
+  supportHeightM?: number
   routePointCountLabel: string
   showRouteDraft: boolean
   routeTaskOpen: boolean
@@ -48,6 +54,7 @@ export interface RouteDraftCardProps {
   onRouteNameChange: (name: string) => void
   onLoopCountChange?: (count: number) => void
   onLoadSavedRoute?: (route: InspectionRoute) => void
+  onDeleteSavedRoute?: (route: InspectionRoute) => void
   onExitRouteMode?: () => void
   onFocusPoint: (x: number, y: number, z: number) => void
   onEditDraft: (edit: (draft: RouteDraft) => RouteDraft) => void
@@ -59,12 +66,14 @@ export interface RouteDraftCardProps {
 export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCardProps) {
   const {
     locale, connected, routeDraft, routeDraftIdentity, routeDraftLocked, routeDraftSaved,
-    routeName, routeLoopCount = 1, savedRoutes = [], routePointCountLabel, showRouteDraft,
+    routeName, routeLoopCount = 1, savedRoutes = [], mapFloors = [], supportHeightM = 0.39,
+    routePointCountLabel, showRouteDraft,
     routeTaskOpen, routeTaskId, routeTaskStatus, routeTaskError, routeActionPending,
     canStartRoute, routeDisabledReason, routeStartHint, onRouteNameChange, onLoopCountChange,
-    onLoadSavedRoute, onExitRouteMode, onFocusPoint, onEditDraft, onSaveDraft,
+    onLoadSavedRoute, onDeleteSavedRoute, onExitRouteMode, onFocusPoint, onEditDraft, onSaveDraft,
     onStartDraft, onTaskAction,
   } = props
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const totalDistanceM = routeDraft.points.length >= 2 ? routeDraftDistanceM(routeDraft.points) : 0
   const progressKnown = Boolean(routeTaskStatus?.found && routeTaskStatus.progress.known && routeTaskStatus.progress.point_count > 0)
   const progressPct = progressKnown && routeTaskStatus
@@ -172,6 +181,18 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
             ))}
           </select>
           <ChevronDown size={13} className={styles.routeSelectChevron} aria-hidden="true" />
+          {routeDraft.source && onDeleteSavedRoute && (
+            <button
+              type="button"
+              className={styles.routeSavedDeleteBtn}
+              disabled={routeDraftLocked}
+              title={`删除路线「${routeDraft.source.name || routeDraft.source.id}」`}
+              aria-label="删除当前已存路线"
+              onClick={() => onDeleteSavedRoute(routeDraft.source!)}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+            </button>
+          )}
         </div>
       )}
 
@@ -181,8 +202,10 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
             const isCurrent = Boolean(
               routeTaskOpen && point.id && routeTaskStatus?.progress.current_point_id === point.id,
             )
+            const floorTag = matchFloorLabel(point.z, mapFloors, supportHeightM)
+            const isEditing = !routeDraftLocked && editingIndex === index
             return (
-              <li key={`${index}:${point.x}:${point.y}:${point.z}`} data-active={isCurrent || undefined}>
+              <li key={`${index}:${point.id ?? ''}`} data-active={isCurrent || undefined} data-editing={isEditing || undefined}>
                 <button
                   type="button"
                   className={styles.routePointNumber}
@@ -198,7 +221,7 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
                   onClick={() => onFocusPoint(point.x, point.y, point.z)}
                 >
                   <span className={styles.routePointXY}>
-                    X {point.x.toFixed(2)} · Y {point.y.toFixed(2)}
+                    {floorTag ? `${floorTag} · ` : ''}X {point.x.toFixed(2)} · Y {point.y.toFixed(2)}
                   </span>
                   <span className={styles.routePointSub}>
                     {isCurrent ? '当前 · ' : ''}
@@ -209,10 +232,20 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
                 <span className={styles.routePointActions}>
                   <button
                     type="button"
+                    disabled={routeDraftLocked}
+                    aria-pressed={isEditing}
+                    title={`编辑第 ${index + 1} 个点坐标`}
+                    aria-label={`编辑第 ${index + 1} 个点`}
+                    onClick={() => setEditingIndex(cur => cur === index ? null : index)}
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    type="button"
                     disabled={routeDraftLocked || index === 0}
                     title={`上移第 ${index + 1} 个点`}
                     aria-label={`上移第 ${index + 1} 个点`}
-                    onClick={() => onEditDraft(draft => moveRouteDraftPoint(draft, index, -1))}
+                    onClick={() => { setEditingIndex(null); onEditDraft(draft => moveRouteDraftPoint(draft, index, -1)) }}
                   >
                     <ChevronUp size={14} />
                   </button>
@@ -221,7 +254,7 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
                     disabled={routeDraftLocked || index === routeDraft.points.length - 1}
                     title={`下移第 ${index + 1} 个点`}
                     aria-label={`下移第 ${index + 1} 个点`}
-                    onClick={() => onEditDraft(draft => moveRouteDraftPoint(draft, index, 1))}
+                    onClick={() => { setEditingIndex(null); onEditDraft(draft => moveRouteDraftPoint(draft, index, 1)) }}
                   >
                     <ChevronDown size={14} />
                   </button>
@@ -231,11 +264,50 @@ export const RouteDraftCard = memo(function RouteDraftCard(props: RouteDraftCard
                     disabled={routeDraftLocked}
                     title={`删除第 ${index + 1} 个点`}
                     aria-label={`删除第 ${index + 1} 个点`}
-                    onClick={() => onEditDraft(draft => removeRouteDraftPoint(draft, index))}
+                    onClick={() => { setEditingIndex(null); onEditDraft(draft => removeRouteDraftPoint(draft, index)) }}
                   >
                     <X size={14} />
                   </button>
                 </span>
+                {isEditing && (
+                  <div className={styles.routePointEditor}>
+                    {(['x', 'y', 'z'] as const).map(axis => (
+                      <label key={axis} className={styles.routePointCoordField}>
+                        <span>{axis.toUpperCase()}</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          aria-label={`第 ${index + 1} 点 ${axis.toUpperCase()}`}
+                          defaultValue={point[axis].toFixed(2)}
+                          onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
+                          onBlur={event => {
+                            const val = event.currentTarget.valueAsNumber
+                            if (!Number.isFinite(val)) {
+                              event.currentTarget.value = point[axis].toFixed(2)
+                              return
+                            }
+                            onEditDraft(draft => updateRouteDraftPoint(draft, index, { [axis]: val }))
+                          }}
+                        />
+                      </label>
+                    ))}
+                    {mapFloors.length >= 2 && (
+                      <div className={styles.routePointFloorRow} role="group" aria-label="快捷切层">
+                        {mapFloors.map(floor => (
+                          <button
+                            key={floor.index}
+                            type="button"
+                            className={styles.routePointFloorChip}
+                            aria-pressed={floorTag === floor.label}
+                            onClick={() => onEditDraft(draft => updateRouteDraftPoint(draft, index, { z: floor.z + supportHeightM }))}
+                          >
+                            {floor.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </li>
             )
           })}

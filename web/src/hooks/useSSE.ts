@@ -104,6 +104,15 @@ const PERIODIC_MOVING_SYNC_MS = 1000
 const PERIODIC_IDLE_SYNC_MS = 1000
 const PERIODIC_COALESCE_WINDOW_MS = 50
 type SnapshotRefreshMode = 'full' | 'auxiliary' | 'truth'
+const REFRESH_MODE_PRIORITY: Record<SnapshotRefreshMode, number> = {
+  truth: 0,
+  auxiliary: 1,
+  full: 2,
+}
+
+function mergeRefreshMode(a: SnapshotRefreshMode, b: SnapshotRefreshMode): SnapshotRefreshMode {
+  return REFRESH_MODE_PRIORITY[b] > REFRESH_MODE_PRIORITY[a] ? b : a
+}
 
 interface PendingPeriodicPatch {
   hasOdometry: boolean
@@ -245,6 +254,7 @@ function latestModeSnapshot(
     && typeof next.updated_at === 'number'
     && Number.isFinite(next.updated_at)
     && next.updated_at < prev.updated_at
+    && prev.updated_at - next.updated_at <= 60
   ) {
     return prev
   }
@@ -314,7 +324,7 @@ function snapshotOdometry(snapshot: StateResponse): OdometryEvent | null {
       : null,
     frame_id: optionalString(raw.frame_id),
     child_frame_id: optionalString(raw.child_frame_id),
-    ts: finiteNumber(raw.ts),
+    ts: finiteNumber(raw.ts ?? raw.stamp_s),
   }
 }
 
@@ -381,6 +391,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   const lastNavStatusRef = useRef<SSEState['navigationStatus']>(null)
   const lastModeRef = useRef<{ mode: string; activeMap: string | null } | null>(null)
   const lastSnapshotTsRef = useRef<number | null>(null)
+  const lastSyncedLocalPathStampRef = useRef<number | null>(null)
+  const pendingRefreshRef = useRef<{ reason: string; mode: SnapshotRefreshMode } | null>(null)
+  const inFlightRefreshModeRef = useRef<SnapshotRefreshMode | null>(null)
+  const queuedRefreshRef = useRef<{ reason: string; mode: SnapshotRefreshMode } | null>(null)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -521,8 +535,18 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
     mode: SnapshotRefreshMode = 'full',
   ) => {
     if (!enabled || !mountedRef.current) return Promise.resolve(null)
-    if (refreshInFlight.current) return refreshInFlight.current
+    if (refreshInFlight.current) {
+      const runningMode = inFlightRefreshModeRef.current
+      if (!runningMode || REFRESH_MODE_PRIORITY[mode] > REFRESH_MODE_PRIORITY[runningMode]) {
+        const queued = pendingRefreshRef.current
+        pendingRefreshRef.current = queued
+          ? { reason: REFRESH_MODE_PRIORITY[mode] >= REFRESH_MODE_PRIORITY[queued.mode] ? reason : queued.reason, mode: mergeRefreshMode(queued.mode, mode) }
+          : { reason, mode }
+      }
+      return refreshInFlight.current
+    }
     const epoch = connectionEpoch.current
+    inFlightRefreshModeRef.current = mode
     refreshInFlight.current = (async () => {
       try {
         const includeState = mode !== 'auxiliary'
@@ -693,7 +717,19 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         }))
         return err instanceof Error ? err.message : String(err)
       } finally {
-        if (epoch === connectionEpoch.current) refreshInFlight.current = null
+        if (epoch === connectionEpoch.current) {
+          refreshInFlight.current = null
+          inFlightRefreshModeRef.current = null
+          const followUp = pendingRefreshRef.current
+          pendingRefreshRef.current = null
+          if (followUp && mountedRef.current) {
+            queueMicrotask(() => {
+              if (mountedRef.current && epoch === connectionEpoch.current) {
+                refreshRef.current(followUp.reason, followUp.mode)
+              }
+            })
+          }
+        }
       }
     })()
     return refreshInFlight.current
@@ -706,10 +742,16 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
   }, [refreshSnapshot])
 
   const queueRefresh = useCallback((reason: string, mode: SnapshotRefreshMode = 'full') => {
+    const existing = queuedRefreshRef.current
+    queuedRefreshRef.current = existing
+      ? { reason: REFRESH_MODE_PRIORITY[mode] >= REFRESH_MODE_PRIORITY[existing.mode] ? reason : existing.reason, mode: mergeRefreshMode(existing.mode, mode) }
+      : { reason, mode }
     if (refreshTimer.current) return
     refreshTimer.current = setTimeout(() => {
       refreshTimer.current = null
-      refreshRef.current(reason, mode)
+      const next = queuedRefreshRef.current
+      queuedRefreshRef.current = null
+      if (next) refreshRef.current(next.reason, next.mode)
     }, 250)
   }, [])
 
@@ -788,6 +830,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
 
   const connect = useCallback(() => {
     if (!mountedRef.current) return
+    if (reconnectTimer.current) {
+      clearTimeout(reconnectTimer.current)
+      reconnectTimer.current = null
+    }
     if (esRef.current) {
       esRef.current.close()
       esRef.current = null
@@ -800,6 +846,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       if (!mountedRef.current || esRef.current !== es) return
       lastReliableSeqRef.current = null
       lastSlamDiagKeyRef.current = ''
+      lastSyncedLocalPathStampRef.current = null
       jointTelemetry.setConnected(true)
       motionTelemetry.ingestLocalPath(null)
       motionTelemetry.setConnected(true)
@@ -882,10 +929,17 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             motionTelemetry.ingestLocalPath(nextLocal)
             const prevNonEmpty = (prevLocal?.points?.length ?? 0) > 0
             const nextNonEmpty = (nextLocal?.points?.length ?? 0) > 0
-            // Scene3D consumes high-rate local_path directly via motionTelemetry; only sync React on state transitions.
-            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty) {
+            const lastSyncedStamp = lastSyncedLocalPathStampRef.current
+            const stampAged = typeof nextLocal.stamp_s === 'number'
+              && (lastSyncedStamp === null || nextLocal.stamp_s - lastSyncedStamp >= 1.5 || lastSyncedStamp - nextLocal.stamp_s > 2.0)
+            // Scene3D consumes high-rate local_path directly via motionTelemetry; refresh React on
+            // empty/non-empty transitions or every 1.5s since the last React sync so freshness TTL holds.
+            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty && (!nextNonEmpty || !stampAged)) {
               continue
             }
+            lastSyncedLocalPathStampRef.current = nextNonEmpty && typeof nextLocal.stamp_s === 'number'
+              ? nextLocal.stamp_s
+              : null
           }
           if (event.type === 'global_path') {
             motionTelemetry.ingestGlobalPath(event as GlobalPathEvent)
@@ -1002,7 +1056,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       for (const { event, receivedAtMs } of pendingEvents) {
         if (event.type !== 'snapshot') continue
         const snapshot = ((event as { data?: Record<string, unknown> }).data || {}) as unknown as StateResponse
-        if (sawInitialSnap && lastSnapshotTsRef.current !== null && snapshot.ts < lastSnapshotTsRef.current) continue
+        if (sawInitialSnap && isStaleSnapshotTs(lastSnapshotTsRef.current, snapshot.ts)) continue
         const snapMode = snapshotModeFrom(snapshot)
         const nextModeKey = modeKeyFrom(snapMode, snapshot.session as SSEState['session'] | undefined)
         const modeChanged = sawInitialSnap && modeOrMapChanged(lastModeRef.current, nextModeKey)
@@ -1091,6 +1145,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastSyncedOdomRef.current = null
                 patch.globalPath = null
                 patch.localPath = null
+                lastSyncedLocalPathStampRef.current = null
                 patch.slamDiag = null
                 lastSlamDiagKeyRef.current = ''
               } else {
@@ -1146,7 +1201,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               break
             }
             case 'inspection_task_event':
-              patch.inspectionTaskEvent = event as never
+              patch.inspectionTaskEvent = (isRecord(evt.data) ? { ...event, ...evt.data } : event) as never
               break
             case 'lease':
               patch.lease = (evt.data ?? evt) as never
@@ -1187,7 +1242,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               patch.dialogue = event as never
               break
             case 'robot_status':
-              patch.robotStatus = event as never
+              patch.robotStatus = (isRecord(evt.data) ? { ...event, ...evt.data } : event) as never
               break
             case 'global_path':
               patch.globalPath = event as never
@@ -1223,6 +1278,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastSyncedOdomRef.current = null
                 patch.globalPath = null
                 patch.localPath = null
+                lastSyncedLocalPathStampRef.current = null
                 patch.slamDiag = null
                 lastSlamDiagKeyRef.current = ''
               }
@@ -1258,6 +1314,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       if (!mountedRef.current || esRef.current !== es) return
       clearPeriodicFlush()
       lastSlamDiagKeyRef.current = ''
+      lastSyncedLocalPathStampRef.current = null
       jointTelemetry.setConnected(false)
       motionTelemetry.ingestLocalPath(null)
       motionTelemetry.setConnected(false)
@@ -1272,8 +1329,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
         reconnects: prev.reconnects + 1,
         lastError: 'event_stream_disconnected',
       }))
-      queueRefresh('event_stream_disconnected')
+      queueRefresh('event_stream_disconnected', 'truth')
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
       reconnectTimer.current = setTimeout(() => {
+        reconnectTimer.current = null
         if (mountedRef.current) connectRef.current()
       }, 3000)
     }
@@ -1300,11 +1359,16 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       mountedRef.current = false
       connectionEpoch.current = epoch + 1
       refreshInFlight.current = null
+      inFlightRefreshModeRef.current = null
+      pendingRefreshRef.current = null
+      queuedRefreshRef.current = null
+      initialSnapshotSeenRef.current = false
       trafficInFlight.current = false
       trafficDiscoveryInFlight.current = false
       clearPeriodicFlush()
       poseRef.current = null
       lastSyncedOdomRef.current = null
+      lastSyncedLocalPathStampRef.current = null
       lastPeriodicSyncRef.current = -Infinity
       lastSlamStatusModeRef.current = null
       lastSlamDiagKeyRef.current = ''

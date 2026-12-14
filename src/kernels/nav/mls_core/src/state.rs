@@ -745,23 +745,63 @@ impl PlannerState {
             } else {
                 floor_z
             };
-            let mut col_removed = 0usize;
-            let mut has_surviving_floor = false;
+            let mut base_floor_z: Option<i32> = None;
             for c in &self.occupied[start..end] {
-                if c.z >= eff_clear_min_z && c.z <= clear_max_z {
-                    col_removed += 1;
-                } else if c.z < eff_clear_min_z && (c.z - expected_floor_z).abs() <= 1 {
-                    has_surviving_floor = true;
+                if c.z < eff_clear_min_z && (c.z - expected_floor_z).abs() <= 1 {
+                    base_floor_z = Some(base_floor_z.map_or(c.z, |prev| prev.max(c.z)));
                 }
             }
+            let has_surviving_floor = base_floor_z.is_some();
+            if !has_surviving_floor && floor_z == i32::MIN {
+                continue;
+            }
+            let stack_base_z = base_floor_z.unwrap_or(floor_z);
+            // Clear only the contiguous vertical obstacle stack anchored to the observed floor;
+            // stop at the first empty gap so overhanging upper-floor slabs and open-riser stair
+            // treads above the robot's current floor are never erased.
+            let mut stack_top_z = stack_base_z;
+            let mut col_removed = 0usize;
+            for c in &self.occupied[start..end] {
+                if c.z < eff_clear_min_z || c.z > clear_max_z {
+                    continue;
+                }
+                if c.z > stack_top_z.saturating_add(1) {
+                    break;
+                }
+                stack_top_z = c.z;
+                col_removed += 1;
+            }
             // Never fabricate floor in empty columns (pits/cliffs/voids) where no
-            // static obstacle voxel was removed, and never delete the static floor
-            // itself when no surviving floor support sits below the clear band.
+            // static obstacle voxel was removed.
             if col_removed == 0 {
                 continue;
             }
-            if !has_surviving_floor && floor_z == i32::MIN {
-                continue;
+            // Preserve static walkable steps and connected stair/ramp treads even when
+            // grazing rays miss thin risers near the lower floor.
+            let top_cell = SurfaceCell::new(x, y, stack_top_z);
+            if self.artifact.surface.observed.binary_search(&top_cell).is_ok() {
+                let step_lim = self.graph_config.max_step_cells.max(1);
+                if stack_top_z.saturating_sub(stack_base_z) <= step_lim {
+                    continue;
+                }
+                let mut part_of_stair = false;
+                'stair_nb: for dx in -2..=2 {
+                    for dy in -2..=2 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        for dz in [-1, 1] {
+                            let nb = SurfaceCell::new(x + dx, y + dy, stack_top_z + dz);
+                            if self.artifact.surface.observed.binary_search(&nb).is_ok() {
+                                part_of_stair = true;
+                                break 'stair_nb;
+                            }
+                        }
+                    }
+                }
+                if part_of_stair {
+                    continue;
+                }
             }
             removed_cells += col_removed;
             let insert_floor = if !has_surviving_floor {
@@ -769,7 +809,7 @@ impl PlannerState {
             } else {
                 None
             };
-            modified_xy.push((x, y, eff_clear_min_z, clear_max_z, insert_floor));
+            modified_xy.push((x, y, eff_clear_min_z, stack_top_z, insert_floor));
         }
 
         if modified_xy.is_empty() {

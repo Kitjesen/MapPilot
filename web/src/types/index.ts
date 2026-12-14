@@ -1405,6 +1405,7 @@ export interface VisualServoStatus {
   native_track_id?: string | null
   select: string | null
   follow_available: boolean
+  detector_ready?: boolean
   target_visible: boolean
   state: string
   reason?: string

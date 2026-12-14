@@ -1404,9 +1404,38 @@ impl<'a> ScanGridView<'a> {
         target: [f64; 3],
         support_height_m: f64,
     ) -> bool {
-        self.escape_clear(pos, yaw, target)
-            && self.box_sweep_clear(pos, yaw, target, yaw)
-            && self.translation_supported(pos, target, support_height_m)
+        if !self.escape_clear(pos, yaw, target) || !self.box_sweep_clear(pos, yaw, target, yaw) {
+            return false;
+        }
+        if self.has_surface_layers()
+            && self.grid.body_profile().is_some()
+            && support_height_m.is_finite()
+            && support_height_m > 0.05
+        {
+            let dist = (target[0] - pos[0]).hypot(target[1] - pos[1]);
+            let steps = ((dist / 0.15).ceil() as i32).max(1);
+            for i in 1..=steps {
+                let t = (i as f64) / (steps as f64);
+                let sample = [
+                    pos[0] + t * (target[0] - pos[0]),
+                    pos[1] + t * (target[1] - pos[1]),
+                    pos[2] + t * (target[2] - pos[2]),
+                ];
+                if matches!(
+                    self.query_4wheel_support_pitched(
+                        [sample[0], sample[1]],
+                        yaw,
+                        sample[2],
+                        0.0,
+                    ),
+                    SupportQuery::Blocked
+                ) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        self.translation_supported(pos, target, support_height_m)
     }
 
     /// A buffer exit may clear the starting overlap, but must retain floor support.

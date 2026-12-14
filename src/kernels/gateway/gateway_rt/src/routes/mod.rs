@@ -77,7 +77,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(safety::post_estop_release),
         )
         .route("/api/v1/estop/reset", post(safety::post_estop_release))
-        .route("/api/v1/stop", post(safety::post_stop))
+        .route("/api/v1/stop", post(safety::post_estop))
         .route("/api/v1/motion/stop", post(safety::post_stop))
         // Teleop WS & body commands
         .route("/api/v1/teleop/ws", get(commands::ws_teleop))

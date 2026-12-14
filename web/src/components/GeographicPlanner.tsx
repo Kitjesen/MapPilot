@@ -273,6 +273,15 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
 
 export function GeographicPlannerButton({ locale, className }: { locale: Locale; className?: string }) {
   const [open, setOpen] = useState(false)
+  const [configured, setConfigured] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetchAMapConfig(controller.signal)
+      .then(config => setConfigured(config.state === 'configured' && Boolean(config.key)))
+      .catch(() => setConfigured(false))
+    return () => controller.abort()
+  }, [])
+  if (!configured && !open) return null
   return <><button type="button" className={className} onClick={() => setOpen(true)}><Globe2 size={15} />{text(locale, 'City map', '城市地图')}</button>
     {open && <GeographicPlanner locale={locale} onClose={() => setOpen(false)} />}</>
 }

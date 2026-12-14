@@ -68,8 +68,22 @@ test('comparison preserves frame and numbering, and only verified retained peopl
   assert.equal(find('选择人员 2').props['aria-pressed'], true)
   assert.equal(confirm().props.disabled, false)
 })
-test('unavailable review and a terminal task cannot authorize a candidate', () => {
-  for (const changed of [{ review_state: 'unavailable' as const }, { terminal: true }]) {
+test('unavailable review permits manual non-excluded confirmation while excluding non_person', () => {
+  const render = setup({ ...view, review_state: 'unavailable' })
+  let nodes = render()
+  const find = (label: string) => nodes.find(node => node.props?.['aria-label'] === label)
+  const confirm = () => nodes.find(node => node.type === 'button' && node.props.children === '确认跟踪')!
+  assert.equal(find('选择人员 1'), undefined)
+  assert.equal(find('选择人员 2')?.props.disabled, false)
+  assert.equal(find('选择人员 3')?.props.disabled, false)
+  assert.equal(confirm().props.disabled, true)
+  find('选择人员 3')!.props.onClick()
+  nodes = render()
+  assert.equal(confirm().props.disabled, false)
+})
+
+test('reviewing state and terminal tasks cannot authorize a candidate', () => {
+  for (const changed of [{ review_state: 'reviewing' as const }, { terminal: true }]) {
     const nodes = setup({ ...view, ...changed })()
     const choices = nodes.filter(node => node.type === 'button' && String(node.props['aria-label']).startsWith('选择人员'))
     assert.ok(choices.every(node => node.props.disabled))

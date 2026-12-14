@@ -1959,7 +1959,7 @@ impl PathTracker {
         flat
     }
 
-    /// Monotonically advance `cursor` to the closest upcoming polyline segment in XY.
+    /// Monotonically advance `cursor` to the closest upcoming polyline segment in 3D.
     pub fn project_cursor(&mut self, pose_pos: [f64; 3], waypoint_reached_m: f64) -> [f64; 3] {
         if self.waypoints.len() <= 1 {
             return pose_pos;
@@ -1973,19 +1973,21 @@ impl PathTracker {
             let b = self.waypoints[i + 1];
             let abx = b[0] - a[0];
             let aby = b[1] - a[1];
-            let len_sq = abx * abx + aby * aby;
+            let abz = b[2] - a[2];
+            let len_sq = abx * abx + aby * aby + abz * abz;
             let t = if len_sq > 1e-12 {
-                (((pose_pos[0] - a[0]) * abx + (pose_pos[1] - a[1]) * aby) / len_sq)
+                (((pose_pos[0] - a[0]) * abx
+                    + (pose_pos[1] - a[1]) * aby
+                    + (pose_pos[2] - a[2]) * abz)
+                    / len_sq)
                     .clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let cand = [
-                a[0] + t * abx,
-                a[1] + t * aby,
-                a[2] + t * (b[2] - a[2]),
-            ];
-            let d_sq = (cand[0] - pose_pos[0]).powi(2) + (cand[1] - pose_pos[1]).powi(2);
+            let cand = [a[0] + t * abx, a[1] + t * aby, a[2] + t * abz];
+            let dz = cand[2] - pose_pos[2];
+            let d_sq =
+                (cand[0] - pose_pos[0]).powi(2) + (cand[1] - pose_pos[1]).powi(2) + 4.0 * dz * dz;
             if d_sq < best_d_sq - 1e-9 {
                 best_d_sq = d_sq;
                 best_seg = i;
@@ -1996,7 +1998,8 @@ impl PathTracker {
         while self.cursor + 1 < self.waypoints.len() {
             let wp = self.waypoints[self.cursor];
             let d = (wp[0] - pose_pos[0]).hypot(wp[1] - pose_pos[1]);
-            if d <= waypoint_reached_m.max(0.2) {
+            let dz = (wp[2] - pose_pos[2]).abs();
+            if d <= waypoint_reached_m.max(0.2) && dz <= 0.45 {
                 self.cursor += 1;
             } else {
                 break;

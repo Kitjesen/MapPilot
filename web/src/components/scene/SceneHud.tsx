@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
-import { Camera, ChevronDown, Gamepad2, Info, Layers2, LocateFixed, Map as MapIcon, MapPinned, RefreshCw, Route, Save, UserCheck } from 'lucide-react'
+import { Camera, ChevronDown, Command, Compass, Crosshair, Gamepad2, Info, Layers, Layers2, LocateFixed, Map as MapIcon, MapPin, MapPinned, Maximize2, Minus, Plus, RefreshCw, Route, Ruler, Save, Square, UserCheck, Video } from 'lucide-react'
 import type { CameraMediaStatus, OdometryEvent, ProductName, RobotStatusEvent } from '../../types'
 import type { MotionTelemetryStream } from '../../services/motionTelemetryStream.ts'
 import { freshScenePose, projectScenePose } from '../../services/sceneTelemetry.ts'
@@ -7,8 +7,11 @@ import { supportsWebTeleop } from '../../services/teleopControl.ts'
 import { shortMapLabel } from '../../services/mapLabel.ts'
 import { formatRobotFsm, formatRobotStatusTitle } from '../../services/robotBodyStatus.ts'
 import type { ElevationLayerState } from '../scene3d/layers/elevationLayer.ts'
+import type { MapFloorLevel } from '../scene3d/goalPicking.ts'
 import type { NativeTraversabilityLayerState } from '../scene3d/layers/traversabilityLayer.ts'
 import type { SafetyEnvelope } from '../scene3d/layers/safetyEnvelope.ts'
+import type { CameraViewMode } from '../scene3d/cameraRig.ts'
+import type { SpatialRulerMetrics } from '../scene3d/layers/spatialRuler.ts'
 import { formatTelemetryValue, type SceneLayers } from './sceneFormat.ts'
 import styles from '../SceneView.module.css'
 
@@ -128,9 +131,29 @@ export interface SceneHudProps {
   onGlobalRelocalize?: () => void
   onToggleQuickReloc?: () => void
   onOpenLocalizationDrawer?: () => void
+  onOpenLocationsDrawer?: () => void
   onRecenterRobot?: () => void
   onToggleTopView?: () => void
   onFitMap?: () => void
+  onZoomIn?: () => void
+  onZoomOut?: () => void
+  mapFloors?: readonly MapFloorLevel[]
+  activeFloorIndex?: number | null
+  robotFloorIndex?: number | null
+  onSelectFloor?: (floor: MapFloorLevel | null) => void
+  explodedView?: boolean
+  onToggleExplodedView?: () => void
+  cameraViewMode?: CameraViewMode
+  onToggleChaseCam?: () => void
+  rulerMode?: boolean
+  rulerMetrics?: SpatialRulerMetrics | null
+  rulerPointCount?: number
+  onToggleRuler?: () => void
+  onClearRuler?: () => void
+  onOpenCommandPalette?: () => void
+  hasActiveGoal?: boolean
+  activeGoalFloorLabel?: string | null
+  onStopActiveGoal?: () => void
   notificationBell?: ReactNode
   teleopDock?: ReactNode
 }
@@ -168,6 +191,7 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   onGlobalRelocalize,
   onToggleQuickReloc,
   onOpenLocalizationDrawer,
+  onOpenLocationsDrawer,
 }: {
   observe: boolean
   isMappingWorkspace: boolean
@@ -190,6 +214,7 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   onGlobalRelocalize?: () => void
   onToggleQuickReloc?: () => void
   onOpenLocalizationDrawer?: () => void
+  onOpenLocationsDrawer?: () => void
 }) {
   const [locPopoverOpen, setLocPopoverOpen] = useState(false)
   const locPopoverRef = useRef<HTMLDivElement>(null)
@@ -408,11 +433,21 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
                   {activeMapName ? '当前模式不支持重定位' : '先加载地图再重定位'}
                 </div>
               )}
-              {onOpenLocalizationDrawer && (
-                <button type="button" className={styles.locPopoverMore}
-                  onClick={() => { setLocPopoverOpen(false); onOpenLocalizationDrawer() }}>
-                  手动输入位姿
-                </button>
+              {(onOpenLocalizationDrawer || onOpenLocationsDrawer) && (
+                <div className={styles.locPopoverFooterRow}>
+                  {onOpenLocalizationDrawer && (
+                    <button type="button" className={styles.locPopoverMore}
+                      onClick={() => { setLocPopoverOpen(false); onOpenLocalizationDrawer() }}>
+                      手动输入位姿
+                    </button>
+                  )}
+                  {onOpenLocationsDrawer && (
+                    <button type="button" className={styles.locPopoverMore}
+                      onClick={() => { setLocPopoverOpen(false); onOpenLocationsDrawer() }}>
+                      <MapPin size={12} aria-hidden="true" />常用位置
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -440,98 +475,11 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   )
 })
 
-interface ToolRelocControlProps {
-  quickRelocPick: boolean
-  quickRelocPending: boolean
-  savedMapRelocalizeSupported: boolean
-  activeMapName?: string | null
-  connected: boolean
-  onGlobalRelocalize?: () => void
-  onToggleQuickReloc?: () => void
-  onOpenLocalizationDrawer?: () => void
-}
-
-function ToolRelocControl({
-  quickRelocPick, quickRelocPending, savedMapRelocalizeSupported, activeMapName,
-  connected, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer,
-}: ToolRelocControlProps) {
-  const [open, setOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const handlePointerDown = (event: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
-        setOpen(false)
-      }
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    window.addEventListener('pointerdown', handlePointerDown, true)
-    window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown, true)
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [open])
-
-  return (
-    <>
-      <div ref={wrapRef} className={styles.toolRelocWrap}>
-        <button type="button" className={styles.cameraToggle}
-          data-active={quickRelocPick || open || undefined}
-          aria-expanded={open}
-          aria-label={quickRelocPick ? '退出点选' : '重定位'}
-          title={quickRelocPick ? '退出点选' : '重定位'}
-          onClick={() => {
-            if (quickRelocPick && onToggleQuickReloc) {
-              setOpen(false)
-              onToggleQuickReloc()
-              return
-            }
-            setOpen(current => !current)
-          }}>
-          <LocateFixed size={16} aria-hidden="true" />
-          <span>{quickRelocPending ? '定位中…' : quickRelocPick ? '退出点选' : '重定位'}</span>
-        </button>
-        {open && (
-          <div className={`${styles.locPopover} ${styles.locPopoverRight}`} data-loc-popover="true" role="dialog" aria-label="快捷重定位">
-            {savedMapRelocalizeSupported && activeMapName && (
-              <div className={styles.locPopoverActions}>
-                {onGlobalRelocalize && (
-                  <button type="button" className={styles.locPopoverBtn} disabled={quickRelocPending || !connected}
-                    onClick={() => { setOpen(false); onGlobalRelocalize() }}>
-                    <RefreshCw size={13} aria-hidden="true" />{quickRelocPending ? '匹配中…' : '自动重定位'}
-                  </button>
-                )}
-                {onToggleQuickReloc && (
-                  <button type="button" className={styles.locPopoverBtn} data-active={quickRelocPick || undefined}
-                    disabled={!connected}
-                    onClick={() => { setOpen(false); onToggleQuickReloc() }}>
-                    <LocateFixed size={13} aria-hidden="true" />点选位姿
-                  </button>
-                )}
-              </div>
-            )}
-            {onOpenLocalizationDrawer && (
-              <button type="button" className={styles.locPopoverMore}
-                onClick={() => { setOpen(false); onOpenLocalizationDrawer() }}>
-                手动输入位姿
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-      <span className={styles.toolHairline} aria-hidden="true" />
-    </>
-  )
-}
-
 export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
   const {
     observe, isMappingWorkspace, isMappingSession, mapEditing, stairEditing,
     drawerOpen, inspectorOpen, teleopMode, routeMode = false,
+    followRobot = false, isTopView = false,
     quickRelocPick = false, quickRelocPending = false,
     savedMapRelocalizeSupported = false, currentProduct, productSwitchAllowed,
     productSwitchReason, mappingNotice, activeMapName, poseLabel, robotStatus,
@@ -544,15 +492,25 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
     canSaveLiveMap, canUseRoutes = false, canRelocalize = false, teleopIsTakeover = false,
     canFollow = false, followActive = false, followBusy = false, onToggleFollow,
     saveActive, saveBlockedReason, onOpenSaveModal,
-    onOpenSavedMap, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer,
+    onOpenSavedMap, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer, onOpenLocationsDrawer,
+    onRecenterRobot, onToggleTopView, onFitMap, onZoomIn, onZoomOut,
+    mapFloors = [], activeFloorIndex = null, robotFloorIndex = null, onSelectFloor,
+    explodedView = false, onToggleExplodedView,
+    cameraViewMode = 'orbit', onToggleChaseCam,
+    rulerMode = false, rulerMetrics = null, rulerPointCount = 0, onToggleRuler, onClearRuler,
+    onOpenCommandPalette,
+    hasActiveGoal = false, activeGoalFloorLabel = null, onStopActiveGoal,
     notificationBell, teleopDock,
   } = props
 
-  const showToolReloc = !observe
-    && !mapEditing
-    && !stairEditing
-    && canRelocalize
-    && Boolean(onGlobalRelocalize || onToggleQuickReloc || onOpenLocalizationDrawer)
+  const showSpatialRail = !mapEditing && !stairEditing && !inspectorOpen && !(drawerOpen && !observe)
+  const orderedFloors = mapFloors.length >= 2 ? [...mapFloors].reverse() : []
+  const showStatusIsland = !mapEditing && !stairEditing && (
+    rulerMode
+    || explodedView
+    || cameraViewMode === 'chase'
+    || (hasActiveGoal && !observe)
+  )
 
   return (
     <>
@@ -654,18 +612,6 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
               <span className={styles.toolHairline} aria-hidden="true" />
             </>
           )}
-          {showToolReloc && (
-            <ToolRelocControl
-              quickRelocPick={quickRelocPick}
-              quickRelocPending={quickRelocPending}
-              savedMapRelocalizeSupported={savedMapRelocalizeSupported}
-              activeMapName={activeMapName}
-              connected={connected}
-              onGlobalRelocalize={onGlobalRelocalize}
-              onToggleQuickReloc={onToggleQuickReloc}
-              onOpenLocalizationDrawer={onOpenLocalizationDrawer}
-            />
-          )}
           {!observe && !mapEditing && !stairEditing && canFollow && onToggleFollow && (
             <>
               <button type="button" className={styles.cameraToggle}
@@ -762,7 +708,207 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
           onGlobalRelocalize={onGlobalRelocalize}
           onToggleQuickReloc={onToggleQuickReloc}
           onOpenLocalizationDrawer={onOpenLocalizationDrawer}
+          onOpenLocationsDrawer={onOpenLocationsDrawer}
         />
+      )}
+
+      {showStatusIsland && (
+        <div className={styles.statusIsland} role="status" aria-live="polite" onPointerDown={event => event.stopPropagation()}>
+          {rulerMode ? (
+            <>
+              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
+              <span className={styles.islandText}>
+                {rulerMetrics
+                  ? `${rulerMetrics.directDistanceM.toFixed(2)}m · ΔZ ${rulerMetrics.deltaZM >= 0 ? '+' : ''}${rulerMetrics.deltaZM.toFixed(2)}m · ${rulerMetrics.slopeDeg.toFixed(1)}°`
+                  : rulerPointCount === 1 ? '点选第二点' : '点选两点测距'}
+              </span>
+              {rulerPointCount > 0 && onClearRuler && (
+                <button type="button" className={styles.islandBtn} onClick={onClearRuler}>清空</button>
+              )}
+              {onToggleRuler && (
+                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleRuler}>完成</button>
+              )}
+            </>
+          ) : explodedView ? (
+            <>
+              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
+              <span className={styles.islandText}>分层展开</span>
+              {onToggleExplodedView && (
+                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleExplodedView}>合拢</button>
+              )}
+            </>
+          ) : cameraViewMode === 'chase' ? (
+            <>
+              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
+              <span className={styles.islandText}>追尾视角</span>
+              {onToggleChaseCam && (
+                <button type="button" className={styles.islandBtn} onClick={onToggleChaseCam}>退出</button>
+              )}
+            </>
+          ) : (
+            <>
+              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
+              <span className={styles.islandText}>
+                {activeGoalFloorLabel ? `前往 ${activeGoalFloorLabel}` : '导航中'}
+                {selectedGoalDistance != null && Number.isFinite(selectedGoalDistance) ? ` · ${selectedGoalDistance.toFixed(1)}m` : ''}
+              </span>
+              {onStopActiveGoal && (
+                <button type="button" className={styles.islandBtnDanger} onClick={onStopActiveGoal}>
+                  <Square size={11} aria-hidden="true" /><span>停止</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {showSpatialRail && (
+        <aside className={styles.spatialRail} aria-label="视角与楼层控制" onPointerDown={event => event.stopPropagation()}>
+          {orderedFloors.length >= 2 && onSelectFloor && (
+            <div className={styles.railGroup} role="group" aria-label="楼层视图">
+              <button
+                type="button"
+                className={styles.railFloorBtn}
+                aria-pressed={activeFloorIndex === null && !explodedView}
+                title="显示全部楼层"
+                onClick={() => onSelectFloor(null)}
+              >
+                全层
+              </button>
+              {orderedFloors.map(floor => (
+                <button
+                  key={floor.index}
+                  type="button"
+                  className={styles.railFloorBtn}
+                  aria-pressed={activeFloorIndex === floor.index && !explodedView}
+                  title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
+                  onClick={() => onSelectFloor(floor)}
+                >
+                  <span>{floor.label}</span>
+                  {robotFloorIndex === floor.index && (
+                    <i className={styles.railRobotDot} aria-label="机器人所在楼层" />
+                  )}
+                </button>
+              ))}
+              {onToggleExplodedView && (
+                <>
+                  <span className={styles.railDivider} aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={styles.railBtn}
+                    aria-pressed={explodedView}
+                    aria-label={explodedView ? '合拢楼层' : '分层展开'}
+                    title={explodedView ? '合拢楼层 (E)' : '分层展开 (E)'}
+                    onClick={onToggleExplodedView}
+                  >
+                    <Layers size={16} aria-hidden="true" />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+          {(onRecenterRobot || onToggleChaseCam || onToggleTopView || onFitMap || onZoomIn || onZoomOut) && (
+            <div className={styles.railGroup} role="group" aria-label="视角控制">
+              {onToggleChaseCam && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={cameraViewMode === 'chase'}
+                  aria-label="追尾视角"
+                  title="追尾视角 (V)"
+                  onClick={onToggleChaseCam}
+                >
+                  <Video size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onRecenterRobot && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={followRobot && cameraViewMode !== 'chase'}
+                  aria-label="居中跟随"
+                  title="居中跟随 (R)"
+                  onClick={onRecenterRobot}
+                >
+                  <Crosshair size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onToggleTopView && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={isTopView}
+                  aria-label="俯视视角"
+                  title="俯视切换 (T)"
+                  onClick={onToggleTopView}
+                >
+                  <Compass size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onFitMap && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-label="缩放全图"
+                  title="查看全图 (F)"
+                  onClick={onFitMap}
+                >
+                  <Maximize2 size={16} aria-hidden="true" />
+                </button>
+              )}
+              {(onZoomIn || onZoomOut) && <span className={styles.railDivider} aria-hidden="true" />}
+              {onZoomIn && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-label="放大视角"
+                  title="放大"
+                  onClick={onZoomIn}
+                >
+                  <Plus size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onZoomOut && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-label="缩小视角"
+                  title="缩小"
+                  onClick={onZoomOut}
+                >
+                  <Minus size={16} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+          {(onToggleRuler || onOpenCommandPalette) && (
+            <div className={styles.railGroup} role="group" aria-label="空间工具">
+              {onToggleRuler && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={rulerMode}
+                  aria-label="三维测距"
+                  title="三维测距 (M)"
+                  onClick={onToggleRuler}
+                >
+                  <Ruler size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onOpenCommandPalette && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-label="快捷命令"
+                  title="快捷命令 (Ctrl+K)"
+                  onClick={onOpenCommandPalette}
+                >
+                  <Command size={15} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+        </aside>
       )}
 
       {!mapEditing && (

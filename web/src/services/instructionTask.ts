@@ -22,8 +22,8 @@ export interface InstructionReceipt {
 
 export function instructionRejectionMessage(reason: string | null | undefined): string | undefined {
   if (reason === 'task_active') return '请先结束当前任务，并等待停止确认；新指令已保留在输入框。'
-  if (reason === 'motion_start_blocked') return '当前状态不允许启动新运动任务；可继续查询或结束当前任务（motion_start_blocked）。'
-  if (reason === 'unsupported_control') return '当前任务不支持这项控制（unsupported_control）；可查询进展或结束任务。'
+  if (reason === 'motion_start_blocked') return '当前状态不允许启动新运动任务；可继续查询或结束当前任务。'
+  if (reason === 'unsupported_control') return '当前任务不支持这项控制；可查询进展或结束任务。'
   return undefined
 }
 

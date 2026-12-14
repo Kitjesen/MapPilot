@@ -81,6 +81,23 @@ struct TestServer {
     _workspace: TempWorkspace,
 }
 
+impl TestServer {
+    /// Admission is PLANNING until the native lifecycle reports execution for this request.
+    fn report_execution(&self, goal: &Value) {
+        use lingtu_zenoh_bus::generated::enums::NavigationLifecycle;
+        let task = goal["task_id"].as_str().unwrap();
+        let request = goal["request_id"].as_str().unwrap();
+        let sample = msg::NavigationState {
+            active_task_id: task.to_owned(),
+            active_request_id: request.to_owned(),
+            lifecycle_state: NavigationLifecycle::EXECUTING,
+            ..Default::default()
+        };
+        apply_nav_state_to_telemetry(&mut self.state.telemetry.write(), sample);
+        self.state.sync_nav_task_from_nav_state(task, request, NavigationLifecycle::EXECUTING, "");
+    }
+}
+
 impl Drop for TestServer {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -563,7 +580,10 @@ async fn estop_latch_blocks_motion_and_teleop_until_released() {
     };
     let parsed: Value = serde_json::from_str(&txt).unwrap();
     assert_eq!(parsed["type"], "control_rejected");
-    assert_eq!(parsed["reason"], "estop_latched");
+    assert_eq!(parsed["reason"], "safety_stop");
+    assert_eq!(parsed["error"], "safety_stop");
+    assert_eq!(parsed["estop"], true);
+    assert_eq!(parsed["accepted"], false);
     drop(ws_w);
     drop(ws_r);
 
@@ -911,7 +931,9 @@ async fn maps_and_pois_crud_and_localization_rpc() {
     let (st, status) =
         http_json(srv.addr, Method::GET, "/api/v1/localization/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(status["state"], "LOCALIZED");
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["ready"], true);
+    assert_eq!(status["reported_state"], "LOCALIZED");
 
     let (st, reset) =
         http_json(srv.addr, Method::POST, "/api/v1/localization/reset", &[], None).await;
@@ -959,7 +981,7 @@ async fn exploration_nav_cancel_stop_and_teleop_input_handshake() {
     assert_eq!(exp_stop["active"], false);
 
     // Navigation goal -> status -> cancel -> global stop.
-    let (st, _) = http_json(
+    let (st, goal) = http_json(
         srv.addr,
         Method::POST,
         "/api/v1/navigation/goal",
@@ -969,6 +991,12 @@ async fn exploration_nav_cancel_stop_and_teleop_input_handshake() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    let (st, planning) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(planning["state"], "PLANNING");
+    assert_eq!(planning["active_request_id"], goal["request_id"]);
+    srv.report_execution(&goal);
     let (st, nav_st) =
         http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
@@ -984,9 +1012,10 @@ async fn exploration_nav_cancel_stop_and_teleop_input_handshake() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, stop_res) = http_json(srv.addr, Method::POST, "/api/v1/stop", &[], None).await;
+    let (st, stop_res) = http_json(srv.addr, Method::POST, "/api/v1/motion/stop", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(stop_res["ok"], true);
+    assert!(!srv.state.is_estop_latched());
 
     // Web client teleop protocol: input_request -> input_ack + vx_mps/yaw_rps.
     let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/ws/teleop", "").await;
@@ -2243,6 +2272,12 @@ async fn navigation_tasks_plan_directed_and_map_operations() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(list["count"], 1);
 
+    let (st, pending) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/navtask_1", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pending["state"], "PLANNING");
+    assert_eq!(pending["request_id"], created["request_id"]);
+    srv.report_execution(&created);
     let (st, detail) =
         http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/navtask_1", &[], None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2955,9 +2990,15 @@ async fn safety_endpoints_fail_closed_on_dispatch_error() {
     assert_eq!(state.safety_json()["zero_output"], false);
 
     *backend.nav_simple_err.lock().unwrap() = Some("zenoh transport offline".to_owned());
-    let (st, stop_err) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
+    let (st, stop_err) = http_json(addr, Method::POST, "/api/v1/motion/stop", &[], None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(stop_err["code"], "stop_failed");
+    assert_eq!(state.safety_json()["zero_output"], false);
+    assert!(!state.is_estop_latched());
+    let (st, emergency) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(emergency["code"], "estop_dispatch_failed");
+    assert!(state.is_estop_latched());
     assert_eq!(state.safety_json()["zero_output"], false);
 
     let (st, estop_err) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
@@ -2978,7 +3019,7 @@ async fn safety_endpoints_fail_closed_on_dispatch_error() {
 
     *backend.reject_estop.lock().unwrap() = false;
     backend.inner.set_fail_stop(true);
-    let (st, stop_rej) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
+    let (st, stop_rej) = http_json(addr, Method::POST, "/api/v1/motion/stop", &[], None).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(stop_rej["code"], "stop_rejected");
     assert_eq!(state.safety_json()["zero_output"], false);
@@ -3366,7 +3407,7 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(err["code"], "control_lease");
 
-    let (st, _) = http_json(
+    let (st, stopped) = http_json(
         srv.addr,
         Method::POST,
         "/api/v1/stop",
@@ -3375,6 +3416,27 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(stopped["estop_latched"], true);
+    let (st, blocked) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[("x-client-id", "op-a")],
+        Some(json!({"x": 1.0, "y": 2.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(blocked["code"], "estop_latched");
+    let (st, release) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop/release",
+        &[("x-client-id", "op-a")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(release["estop_latched"], false);
 
     let (st, goal_ok) = http_json(
         srv.addr,
@@ -3387,6 +3449,7 @@ async fn batch6c_contracts_teleop_lease_localization_and_missing_routes() {
     assert_eq!(st, StatusCode::OK);
     let req_id = goal_ok["request_id"].as_str().unwrap();
 
+    srv.report_execution(&goal_ok);
     let (st, t_det) =
         http_json(srv.addr, Method::GET, "/api/v1/navigation/tasks/t-lease-1", &[], None).await;
     assert_eq!(st, StatusCode::OK);
@@ -5053,7 +5116,7 @@ async fn native_follow_trilock_red_and_standoff() {
     assert!(hold_status["breadcrumb_len"].as_u64().unwrap_or(0) >= 1);
 }
 
-// Verify /api/v1/stop cancels active follow and prevents future observation frames from restarting motion.
+// A normal motion stop cancels follow and restores the previous standby mode.
 #[tokio::test]
 async fn native_follow_stop_cancels_follow() {
     let srv = spawn_server("follow_stop_btn", |_, _| {}).await;
@@ -5079,7 +5142,7 @@ async fn native_follow_stop_cancels_follow() {
     let (st, stop) = http_json(
         srv.addr,
         Method::POST,
-        "/api/v1/stop",
+        "/api/v1/motion/stop",
         &[],
         Some(json!({"reason": "operator_stop_btn"})),
     )
@@ -5087,6 +5150,7 @@ async fn native_follow_stop_cancels_follow() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(stop["ok"], true);
     assert!(!srv.state.follow.is_active_follow());
+    assert!(!srv.state.is_estop_latched());
 
     let goals_before = srv.mock.recorded_goals().len();
     let obs2 = synthetic_follow_obs(&srv.state.session_id, 2);
@@ -5255,7 +5319,8 @@ async fn localization_status_snapshot_and_lidar_points_telemetry() {
     let (st, loc) =
         http_json(srv.addr, Method::GET, "/api/v1/localization/status", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(loc["state"], "TRACKING");
+    assert_eq!(loc["state"], "ready");
+    assert_eq!(loc["ready"], true);
     assert_eq!(loc["reported_state"], "TRACKING");
     assert_eq!(loc["lidar_input_hz"], 10.0);
     assert_eq!(loc["processed_scan_hz"], 9.9);
@@ -5483,6 +5548,7 @@ async fn stale_task_ctrl_returns_409() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(goal["task_id"], "task-b");
+    srv.report_execution(&goal);
 
     for action in ["pause", "resume", "cancel"] {
         let path = format!("/api/v1/navigation/tasks/task-a/{action}");

@@ -174,15 +174,19 @@ fn nearest_path_segment(path: &[[f64; 3]], pos: [f64; 3]) -> (usize, f64) {
         let b = pair[1];
         let abx = b[0] - a[0];
         let aby = b[1] - a[1];
-        let len2 = abx * abx + aby * aby;
+        let abz = b[2] - a[2];
+        let len2 = abx * abx + aby * aby + abz * abz;
         let t = if len2 > 1e-12 {
-            (((pos[0] - a[0]) * abx + (pos[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+            (((pos[0] - a[0]) * abx + (pos[1] - a[1]) * aby + (pos[2] - a[2]) * abz) / len2)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let px = a[0] + t * abx;
         let py = a[1] + t * aby;
-        let d2 = (px - pos[0]).powi(2) + (py - pos[1]).powi(2);
+        let pz = a[2] + t * abz;
+        let dz = pz - pos[2];
+        let d2 = (px - pos[0]).powi(2) + (py - pos[1]).powi(2) + 4.0 * dz * dz;
         if d2 < best_d2 {
             best_d2 = d2;
             best_seg = i;
@@ -235,37 +239,44 @@ fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
-            let da = (a[0] - pos[0]).hypot(a[1] - pos[1]);
-            let db = (b[0] - pos[0]).hypot(b[1] - pos[1]);
+            let da = (a[0] - pos[0]).powi(2) + (a[1] - pos[1]).powi(2) + 4.0 * (a[2] - pos[2]).powi(2);
+            let db = (b[0] - pos[0]).powi(2) + (b[1] - pos[1]).powi(2) + 4.0 * (b[2] - pos[2]).powi(2);
             da.total_cmp(&db)
         })
         .map_or(0, |(idx, _)| idx);
     goal.reference_path[nearest..]
         .iter()
         .copied()
-        .find(|p| (p[0] - pos[0]).hypot(p[1] - pos[1]) >= 1.2)
+        .find(|p| ((p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)).sqrt() >= 1.2)
         .unwrap_or_else(|| *goal.reference_path.last().unwrap_or(&goal.goal_xyz))
 }
 
-/// Detect whether the robot's local body window (`+-0.55 m` along `ref_flat`) lies on a
-/// sloped stair/ramp segment (`|dz|/ds >= 0.22`, matching `Mppi3dController::in_stair_regime`).
+/// Detect whether the robot's local body window (`+-0.85 m` along `ref_flat`) lies on a
+/// sloped stair/ramp segment (`|dz|/ds >= 0.14` and local relief >= 0.12 m).
 fn ref_route_on_stair(pos: [f64; 3], ref_flat: &[f64]) -> bool {
     fn steep_window(ref_flat: &[f64], edges: impl Iterator<Item = (usize, usize)>) -> bool {
         let mut s = 0.0;
+        let mut has_steep_edge = false;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
         for (a, b) in edges {
+            let za = ref_flat[3 * a + 2];
+            let zb = ref_flat[3 * b + 2];
+            min_z = min_z.min(za).min(zb);
+            max_z = max_z.max(za).max(zb);
             let dx = ref_flat[3 * b] - ref_flat[3 * a];
             let dy = ref_flat[3 * b + 1] - ref_flat[3 * a + 1];
-            let dz = ref_flat[3 * b + 2] - ref_flat[3 * a + 2];
+            let dz = zb - za;
             let ds = (dx * dx + dy * dy + dz * dz).sqrt();
-            if ds > 1e-4 && (dz.abs() / ds) >= 0.22 {
-                return true;
+            if ds > 1e-4 && (dz.abs() / ds) >= 0.14 {
+                has_steep_edge = true;
             }
             s += ds;
-            if s > 0.55 {
+            if s > 0.85 {
                 break;
             }
         }
-        false
+        has_steep_edge && (max_z - min_z) >= 0.12
     }
 
     let n = ref_flat.len() / 3;
@@ -890,29 +901,11 @@ impl NavdRuntime {
                 g.spline_dirty = true;
             }
             if g.reference_path.len() >= 2 {
-                let (mut proj_seg, mut proj_t) = (0usize, 0.0_f64);
-                if let Some(pxy) = pose_xy {
-                    let mut best_d_sq = f64::INFINITY;
-                    for (i, w) in g.reference_path.windows(2).enumerate() {
-                        let abx = w[1][0] - w[0][0];
-                        let aby = w[1][1] - w[0][1];
-                        let len_sq = abx * abx + aby * aby;
-                        let t = if len_sq > 1e-12 {
-                            (((pxy[0] - w[0][0]) * abx + (pxy[1] - w[0][1]) * aby) / len_sq)
-                                .clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let cx = w[0][0] + t * abx;
-                        let cy = w[0][1] + t * aby;
-                        let d_sq = (cx - pxy[0]).powi(2) + (cy - pxy[1]).powi(2);
-                        if d_sq < best_d_sq {
-                            best_d_sq = d_sq;
-                            proj_seg = i;
-                            proj_t = t;
-                        }
-                    }
-                }
+                let (proj_seg, proj_t) = if let Some((p, _)) = pose_opt {
+                    nearest_path_segment(&g.reference_path, p)
+                } else {
+                    (0usize, 0.0_f64)
+                };
                 for (offset_i, w) in g.reference_path[proj_seg..].windows(2).enumerate() {
                     let dx = w[1][0] - w[0][0];
                     let dy = w[1][1] - w[0][1];
@@ -2019,7 +2012,12 @@ impl NavdRuntime {
             .filter(|g| {
                 !g.paused && !g.planning && !g.replan_in_flight && !g.reference_path_flat.is_empty()
             })
-            .map(|g| (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1]));
+            .map(|g| {
+                ((g.goal_xyz[0] - pos[0]).powi(2)
+                    + (g.goal_xyz[1] - pos[1]).powi(2)
+                    + (g.goal_xyz[2] - pos[2]).powi(2))
+                .sqrt()
+            });
         if proactive_goal_dist.is_none() {
             self.proactive_replan.clear_pending();
         }
@@ -2900,6 +2898,11 @@ impl NavdRuntime {
             "near_field_stop": self.last_near_field_stop,
             "prediction_count": self.scene.predicted_volume_count(),
             "reason": self.last_local_reason,
+            "tracking": {
+                "active": self.active_goal.is_some()
+                    || self.active_segment.is_some()
+                    || self.teleop_detour_path_active,
+            },
             "cmd_vel": {
                 "vx": self.last_final_cmd.vx,
                 "vy": self.last_final_cmd.vy,
@@ -3098,6 +3101,7 @@ impl NavdRuntime {
             },
             "local_path_role": "dds_telemetry_and_preview",
             "path_follower_role": "embedded_before_cmd_vel_gate",
+            "planning_frame_id": self.map_frame,
             "global_path_points": self.last_global_path_points,
             "local_path_points": self.last_local_path_points,
             "global_path": self.last_global_path,
@@ -3484,6 +3488,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     let status_period = Duration::from_secs_f64(rt.cfg.status_s);
     let mut last_status = Instant::now();
     let mut last_nav_state = Instant::now() - Duration::from_secs(1);
+    let mut last_global_path_repub = Instant::now();
     let mut cmd_vel_msg = msg::FinalVelocityCommand {
         host_boot_id: rt.host_boot_id.clone(),
         producer_boot_id: rt.boot_id.clone(),
@@ -4190,6 +4195,15 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     .status_msg(rt.last_teleop_cmd, rt.last_final_cmd, rt.output_seq);
             let _ = op_status_pub.publish(&op_status);
             last_nav_state = Instant::now();
+        }
+
+        // Periodically republish active global path at 1 Hz so late/resynced UI subscribers recover it.
+        if (rt.active_goal.is_some() || rt.active_segment.is_some())
+            && !rt.last_global_path.is_empty()
+            && last_global_path_repub.elapsed() >= Duration::from_secs(1)
+        {
+            let _ = global_path_pub.publish(&build_path_msg(&rt.last_global_path, &rt.map_frame));
+            last_global_path_repub = Instant::now();
         }
 
         if let Some(ref p) = rt.cfg.status_file {

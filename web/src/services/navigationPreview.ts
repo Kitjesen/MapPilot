@@ -1,6 +1,7 @@
 import type { Locale } from '../i18n.ts'
 import type { PlanPreviewResponse, OdometryEvent } from '../types/index.ts'
 import { formatCommandError, isGatewayApiError } from './api.ts'
+import { nominalFootOffsetM } from './mapProjectionHeight.ts'
 import { operatorReasonMessage } from './navigationStatus.ts'
 
 export function navigationPreviewErrorMessage(error: string): string {
@@ -61,6 +62,17 @@ export function navigationSupportHeightFromRunPlan(plan: unknown): number | null
   const config = (plan as { host?: { config?: Record<string, unknown> } } | null)?.host?.config
   const value = config?.octoplanner3d_support_height_m
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+/** Resolve standing body-to-ground offset from RunPlan config, robot URDF, or conservative default. */
+export function resolveSupportHeightM(
+  runPlanHeight: number | null | undefined,
+  robotModel: 'go2' | 'thunder_v4' | undefined,
+): number {
+  if (typeof runPlanHeight === 'number' && Number.isFinite(runPlanHeight) && runPlanHeight >= 0) {
+    return runPlanHeight
+  }
+  return nominalFootOffsetM(robotModel) ?? 0.39
 }
 
 /** Convert a picked surface once; previews and manual height edits already use body coordinates. */
