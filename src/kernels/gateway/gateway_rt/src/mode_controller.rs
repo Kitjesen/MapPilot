@@ -407,7 +407,7 @@ impl RuntimeModeController {
         }
         if changed {
             state.yunzhuo.notify_wake();
-            state.emit_event("mode_changed", state.mode_status_json());
+            state.emit_event("mode", state.mode_status_json());
         }
     }
 
@@ -439,6 +439,7 @@ impl RuntimeModeController {
             "target_mode": st.target_mode,
             "last_error": st.last_error,
             "last_switched_at": st.last_switched_at,
+            "updated_at": crate::http_util::unix_now_s(),
             "follow_standby_restore_error": restore_err,
             "available_modes": modes,
         })
@@ -867,7 +868,7 @@ impl RuntimeModeController {
                     &reason,
                     "mode_controller",
                 );
-                state.emit_event("mode_changed", payload.clone());
+                state.emit_event("mode", payload.clone());
                 Ok(payload)
             }
             Err((err_msg, mutated_runtime)) => {
@@ -903,7 +904,7 @@ impl RuntimeModeController {
                 state
                     .runtime_logs
                     .record(&message, "warn", "mode", &reason, "mode_controller");
-                state.emit_event("mode_changed", state.mode_status_json());
+                state.emit_event("mode", state.mode_status_json());
                 Err(ModeSwitchError {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     code: "mode_switch_failed",
@@ -964,7 +965,7 @@ impl RuntimeModeController {
             }
             let payload = state.mode_status_json();
             state.yunzhuo.notify_wake();
-            state.emit_event("mode_stopped", payload.clone());
+            state.emit_event("mode", payload.clone());
             return Ok(payload);
         }
 

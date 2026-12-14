@@ -94,13 +94,13 @@ test('fixed cloud slicing works without localization and remains fixed when the 
   context.cloudHeightModePreference = 'all'
   render()
   assert.equal(context.cloudMaxZ, null)
-  // Default (null preference) follows robot height so indoor ceilings clip out once localized.
+  // Default (null preference) shows all floors so multi-floor 3D maps stay visible and pickable.
   context.cloudHeightModePreference = null
   context.poseAvailable = true
   context.robotZ = -0.1
   render()
-  assert.equal(context.cloudHeightMode, 'follow')
-  assert.ok(Math.abs((context.cloudMaxZ as number) - 0.9) < 1e-9)
+  assert.equal(context.cloudHeightMode, 'all')
+  assert.equal(context.cloudMaxZ, null)
 })
 
 test('preview explains missing, stale and non-map poses without weakening its pose gate', () => {
@@ -117,10 +117,10 @@ test('preview explains missing, stale and non-map poses without weakening its po
   }
 })
 
-test('one plane-default picking mode reaches the shared single and route scene', () => {
+test('one surface-default picking mode reaches the shared single and route scene', () => {
   const state = findNode((node, ast) => ts.isVariableDeclaration(node) && /^\[goalPickMode(?:,\s*setGoalPickMode)?\]$/.test(node.name.getText(ast))) as ts.VariableDeclaration
   assert.ok(state.initializer && ts.isCallExpression(state.initializer))
-  assert.equal(state.initializer.arguments[0].getText(file), "'plane'")
+  assert.equal(state.initializer.arguments[0].getText(file), "'surface'")
   const scene = findNode((node, ast) => ts.isJsxSelfClosingElement(node) && node.tagName.getText(ast) === 'Scene3D') as ts.JsxSelfClosingElement
   assert.match(scene.getText(file), /goalPickMode=\{goalPickMode\}/)
   assert.match(

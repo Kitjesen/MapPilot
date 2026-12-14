@@ -535,7 +535,9 @@ impl NavdRuntime {
             );
             self.last_plan_accepted = true;
             self.mppi_local.on_new_path();
-            self.proactive_replan.clear_pending();
+            self.recovery.reset_history();
+            self.blockage_gate.reset();
+            self.proactive_replan.reset();
             self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
             // Never stamp an unverified mapless line into mapped floor support.
@@ -902,11 +904,14 @@ impl NavdRuntime {
                             } else {
                                 "empty_path".to_owned()
                             };
+                            let start_valid = pr.meta.endpoint_failure
+                                != lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
+                                && pr.meta.start_raw_outside_bounds == 0;
                             msg::PlanResult {
                                 header: now_header(&self.map_frame),
                                 request_id,
                                 feasible: ok,
-                                start_valid: pr.ok,
+                                start_valid,
                                 reason,
                                 elapsed_ms: pr.elapsed_ms,
                                 planner: "octoplanner3d_rs".to_owned(),
@@ -980,6 +985,13 @@ impl NavdRuntime {
                                     .map(|p| [p.point.x, p.point.y, p.point.z])
                                     .collect();
                                 if let Some(&last) = pts.last() {
+                                    let snap_xy = (last[0] - pending.goal_xyz[0])
+                                        .hypot(last[1] - pending.goal_xyz[1]);
+                                    if snap_xy > 1e-3 {
+                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
+                                        pending.acceptance_radius_m =
+                                            (pending.acceptance_radius_m - snap_xy).max(floor_rad);
+                                    }
                                     pending.goal_xyz = last;
                                 }
                                 if let Some(prev) = self.active_goal.take() {
@@ -995,7 +1007,9 @@ impl NavdRuntime {
                                 }
                                 self.last_plan_accepted = true;
                                 self.mppi_local.on_new_path();
-                                self.proactive_replan.clear_pending();
+                                self.recovery.reset_history();
+                                self.blockage_gate.reset();
+                                self.proactive_replan.reset();
                                 self.last_global_path_points = pts.len();
                                 self.last_global_path = pts.clone();
                                 self.scene.set_mapped_support_path(&self.last_global_path);
@@ -1095,6 +1109,13 @@ impl NavdRuntime {
                                 g.semantic_replan_in_flight = false;
                                 g.spline_dirty = true;
                                 if let Some(&last) = pts.last() {
+                                    let snap_xy = (last[0] - g.goal_xyz[0])
+                                        .hypot(last[1] - g.goal_xyz[1]);
+                                    if snap_xy > 1e-3 {
+                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
+                                        g.acceptance_radius_m =
+                                            (g.acceptance_radius_m - snap_xy).max(floor_rad);
+                                    }
                                     g.goal_xyz = last;
                                 }
                                 g.set_reference_path(pts.clone());

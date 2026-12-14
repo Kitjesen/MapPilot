@@ -273,7 +273,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [saveProgress, setSaveProgress] = useState<number | undefined>()
   const [saveClock, setSaveClock] = useState(0)
   const [navigationSelectionMode, setNavigationSelectionMode] = useState<NavigationSelectionMode>(initialRoute ? 'route' : 'single')
-  const [goalPickMode] = useState<GoalPickMode>('plane')
+  const [goalPickMode] = useState<GoalPickMode>('surface')
   const [routeDraft, setRouteDraft] = useState<RouteDraft>(() => initialRoute ? routeDraftFromSaved(initialRoute) : EMPTY_ROUTE_DRAFT)
   const [routeName, setRouteName] = useState(initialRoute?.name || '连续点路线')
   const [routeLoopCount, setRouteLoopCount] = useState<number>(Math.max(1, initialRoute?.loop_count ?? 1))
@@ -561,7 +561,7 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const mapColorHeightRange = useMemo(() => cloudColorRange(savedMapForScene?.points ?? []), [savedMapForScene?.points])
   const cloudHeightKey = `${activeMap ?? ''}:${poseEpoch ?? ''}`
-  const cloudHeightMode = cloudHeightModePreference ?? 'follow'
+  const cloudHeightMode = cloudHeightModePreference ?? 'all'
   const lastCloudHeight = cloudHeightBase?.epoch === cloudHeightKey ? cloudHeightBase.z : null
   const followedCloudHeight = poseAvailable ? robotZ : lastCloudHeight
   const currentFixedHeight = fixedCloudHeight?.epoch === cloudHeightKey ? fixedCloudHeight : null
@@ -1661,7 +1661,7 @@ function SceneViewComponent(props: SceneViewProps) {
                 {canContextNavigate && (
                   <button type="button" role="menuitem" onClick={() => {
                     setNavigationSelectionMode('single')
-                    goal.selectPendingGoal(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, goalPickMode)
+                    goal.selectPendingGoal(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, contextMenu.mode)
                     setContextMenu(null)
                   }}>
                     <Navigation size={14} aria-hidden="true" /><span>{isExplorationSession ? '引导探索' : '前往此处'}</span>
@@ -1672,7 +1672,7 @@ function SceneViewComponent(props: SceneViewProps) {
                     goal.clearPendingGoal()
                     setQuickRelocPick(false)
                     setNavigationSelectionMode('route')
-                    handleRouteDraftPoint(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, goalPickMode)
+                    handleRouteDraftPoint(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, contextMenu.mode)
                     setContextMenu(null)
                   }}>
                     <Route size={14} aria-hidden="true" /><span>加入路线</span>

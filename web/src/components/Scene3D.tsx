@@ -1192,7 +1192,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     if (!scene || !pendingGoal) return
     const marker = new THREE.Group()
     marker.position.set(...lingtuToThree([pendingGoal.x, pendingGoal.y,
-    underlayDisplayZ !== undefined ? underlayDisplayZ + 0.012 : (pendingGoal.z ?? 0) + 0.05]))
+    pendingGoal.z !== undefined ? pendingGoal.z + 0.05 : underlayDisplayZ !== undefined ? underlayDisplayZ + 0.012 : 0.05]))
     const referenceFloorY = gridRef.current?.position.y ?? 0
     const { arrow, visual } = attachOrbitGoalMarker(marker, {
       status: pendingGoalStatus,

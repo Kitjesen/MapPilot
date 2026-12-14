@@ -188,17 +188,18 @@ fn authority_rejected_ws_json(request_id: Option<&str>, reason: &str, estop: boo
     let mut obj = serde_json::Map::new();
     obj.insert("type".to_owned(), json!("control_rejected"));
     obj.insert("accepted".to_owned(), json!(false));
-    obj.insert("error".to_owned(), json!("operator_authority_rejected"));
-    obj.insert("reason".to_owned(), json!(reason));
     if let Some(holder) = authority_holder_from_reason(reason) {
+        obj.insert("error".to_owned(), json!("external_control_in_use"));
         obj.insert("authority_holder".to_owned(), json!(holder));
         obj.insert(
             "message".to_owned(),
             json!(format!("Operator control is currently held by {holder}")),
         );
     } else {
+        obj.insert("error".to_owned(), json!("operator_authority_rejected"));
         obj.insert("message".to_owned(), json!(reason));
     }
+    obj.insert("reason".to_owned(), json!(reason));
     if estop {
         obj.insert("estop".to_owned(), json!(true));
     }
@@ -443,7 +444,7 @@ async fn handle_teleop_ws(
                                     active_input_window = None;
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
-                                        "estop_latched",
+                                        "safety_stop",
                                         "E-stop is latched",
                                         true,
                                     )).await;
@@ -603,7 +604,7 @@ async fn handle_teleop_ws(
                                     );
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
-                                        "estop_latched",
+                                        "safety_stop",
                                         "E-stop is latched",
                                         true,
                                     )).await;

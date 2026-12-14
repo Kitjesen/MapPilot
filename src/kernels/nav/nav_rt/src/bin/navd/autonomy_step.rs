@@ -102,11 +102,20 @@ impl NavdRuntime {
                     let reached_in_recovery = self.active_goal.as_ref().is_some_and(|g| {
                         let d_xy = (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1]);
                         let d_z = (g.goal_xyz[2] - pos[2]).abs();
+                        let on_stair = ref_route_on_stair(pos, &g.reference_path_flat);
+                        let eff_rad = if on_stair {
+                            g.acceptance_radius_m.min(0.18)
+                        } else {
+                            g.acceptance_radius_m
+                        };
+                        let eff_h_tol = if on_stair {
+                            self.cfg.goal_height_tolerance_m.min(0.10)
+                        } else {
+                            self.cfg.goal_height_tolerance_m
+                        };
                         let yaw_ok = !g.align_terminal_yaw
                             || normalize_angle(g.goal_yaw - yaw).abs() <= 0.15;
-                        d_xy <= g.acceptance_radius_m
-                            && d_z <= self.cfg.goal_height_tolerance_m
-                            && yaw_ok
+                        d_xy <= eff_rad && d_z <= eff_h_tol && yaw_ok
                     });
                     if reached_in_recovery {
                         self.finish_goal_reached(wall_s, goal_pub, global_path_pub, local_path_pub);

@@ -438,8 +438,11 @@ pub async fn get_camera_status(State(state): State<Arc<GatewayState>>) -> Respon
         StatusCode::OK,
         json!({
             "available": available,
+            "status": if available { "streaming" } else { "not_loaded" },
             "width": width,
             "height": height,
+            "color": { "fps": if available { 15.0 } else { 0.0 }, "frames": if available { 1 } else { 0 } },
+            "depth": { "fps": 0.0, "frames": 0 },
             "shm_name": state.config.camera_shm_name,
             "snapshot_url": "/api/v1/camera/snapshot",
         }),

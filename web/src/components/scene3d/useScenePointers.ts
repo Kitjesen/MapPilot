@@ -15,6 +15,7 @@ export interface SceneContextMenuHit {
   worldX: number
   worldY: number
   worldZ: number
+  mode: GoalPickMode
 }
 
 export interface ScenePointerDragState {
@@ -278,10 +279,13 @@ export function useScenePointers(options: UseScenePointersOptions) {
     const adjusting = Boolean(goalHeadingEditing && pendingGoal)
     let goal = adjusting ? pendingGoal! : null
     if (!goal) {
-      const point = navigationPointAt(event.clientX, event.clientY, goalPickMode)
+      const pickMode: GoalPickMode = mappingObservationVisible ? 'plane' : goalPickMode
+      const surfacePoint = pickMode === 'surface' ? navigationPointAt(event.clientX, event.clientY, 'surface') : null
+      const resolvedMode: GoalPickMode = surfacePoint ? 'surface' : 'plane'
+      const point = surfacePoint ?? navigationPointAt(event.clientX, event.clientY, 'plane')
       if (!point) return
       const [x, y, z] = threeToLingtu([point.x, point.y, point.z])
-      goal = onPendingGoal?.(x, y, z, goalPickMode) || null
+      goal = onPendingGoal?.(x, y, z, resolvedMode) || null
     }
     if (!goal || !Number.isFinite(goal.z)) return
     goalHeadingPointerRef.current = {
@@ -314,6 +318,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
     if (!pending || !reticle) return
     const mode: GoalPickMode = mappingObservationVisible ? 'plane' : pending.altKey ? 'surface' : goalPickMode
     const point = navigationPointAt(pending.clientX, pending.clientY, mode)
+      ?? (mode === 'surface' && !pending.altKey ? navigationPointAt(pending.clientX, pending.clientY, 'plane') : null)
     const floorY = gridRef.current?.position.y ?? 0
     updateHoverGoalReticle(reticle, point, floorY, pendingGoalRadiusRef.current)
     if (hoverCoordsRef?.current) {
@@ -356,11 +361,13 @@ export function useScenePointers(options: UseScenePointersOptions) {
     rightDownPos.current = null
     if (!onCanvasContextMenu || stairTool || mapEdit) return
     if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return
-    const mode: GoalPickMode = mappingObservationVisible ? 'plane' : goalPickMode
-    const point = navigationPointAt(e.clientX, e.clientY, mode)
+    const requestedMode: GoalPickMode = mappingObservationVisible ? 'plane' : e.altKey ? 'surface' : goalPickMode
+    const surfacePoint = requestedMode === 'surface' ? navigationPointAt(e.clientX, e.clientY, 'surface') : null
+    const resolvedMode: GoalPickMode = surfacePoint ? 'surface' : 'plane'
+    const point = surfacePoint ?? navigationPointAt(e.clientX, e.clientY, 'plane')
     if (!point) return
     const [wx, wy, wz] = threeToLingtu([point.x, point.y, point.z])
-    onCanvasContextMenu({ screenX: e.clientX, screenY: e.clientY, worldX: wx, worldY: wy, worldZ: wz })
+    onCanvasContextMenu({ screenX: e.clientX, screenY: e.clientY, worldX: wx, worldY: wy, worldZ: wz, mode: resolvedMode })
   }
 
   const handleMouseUp = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -372,10 +379,12 @@ export function useScenePointers(options: UseScenePointersOptions) {
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return
     const shiftDown = down.shift || e.shiftKey
     const relocClick = Boolean(onRelocalize) && (shiftDown || !onPendingGoal)
-    const mode = mappingObservationVisible ? 'plane'
+    const requestedMode = mappingObservationVisible ? 'plane'
       : shiftDown || down.alt || e.altKey ? 'surface' : goalPickMode
-    const p = navigationPointAt(e.clientX, e.clientY, mode)
-      ?? (relocClick && mode === 'surface' ? navigationPointAt(e.clientX, e.clientY, 'plane') : null)
+    const surfacePoint = requestedMode === 'surface' ? navigationPointAt(e.clientX, e.clientY, 'surface') : null
+    const mode: GoalPickMode = surfacePoint ? 'surface' : 'plane'
+    const p = surfacePoint
+      ?? ((relocClick || (!down.alt && !e.altKey)) ? navigationPointAt(e.clientX, e.clientY, 'plane') : null)
     if (!p) return
     const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
     if (relocClick && onRelocalize) onRelocalize(wx, wy)

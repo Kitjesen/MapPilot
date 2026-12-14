@@ -882,8 +882,13 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             motionTelemetry.ingestLocalPath(nextLocal)
             const prevNonEmpty = (prevLocal?.points?.length ?? 0) > 0
             const nextNonEmpty = (nextLocal?.points?.length ?? 0) > 0
-            // Scene3D consumes high-rate local_path directly via motionTelemetry; only sync React on state transitions.
-            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty) {
+            const stampAged =
+              typeof prevLocal?.stamp_s === 'number'
+              && typeof nextLocal.stamp_s === 'number'
+              && nextLocal.stamp_s - prevLocal.stamp_s >= 1.5
+            // Scene3D consumes high-rate local_path directly via motionTelemetry; refresh React on
+            // empty/non-empty transitions or every 1.5s so SceneView freshness TTL never expires.
+            if (missedByEvent === 0 && prevNonEmpty === nextNonEmpty && !stampAged) {
               continue
             }
           }

@@ -1649,6 +1649,12 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             topics::INSPECTION_STATUS.qos,
         )
         .ok();
+    let insp_evt_sub = session
+        .declare_typed_subscriber::<msg::InspectionTaskEvent>(
+            topics::INSPECTION_TASK_EVENT.wire_key,
+            topics::INSPECTION_TASK_EVENT.qos,
+        )
+        .ok();
 
     let mut last_sse_emit = Instant::now();
 
@@ -1683,14 +1689,48 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
             if let Ok(Some((odom, _, _))) = sub.take_latest() {
                 let yaw = yaw_from_quat(&odom.pose.pose.orientation);
                 let mut tel = state.telemetry.write();
-                tel.odom.x = odom.pose.pose.position.x;
-                tel.odom.y = odom.pose.pose.position.y;
-                tel.odom.z = odom.pose.pose.position.z;
+                let pos = [
+                    odom.pose.pose.position.x,
+                    odom.pose.pose.position.y,
+                    odom.pose.pose.position.z,
+                ];
+                if pos.iter().all(|v| v.is_finite()) {
+                    match tel.odom.last_dist_pos {
+                        None => {
+                            tel.odom.last_dist_pos = Some(pos);
+                            tel.odom.session_distance_source = Some("odom_integrated".to_owned());
+                        }
+                        Some(prev) => {
+                            let step = ((pos[0] - prev[0]).powi(2)
+                                + (pos[1] - prev[1]).powi(2)
+                                + (pos[2] - prev[2]).powi(2))
+                            .sqrt();
+                            if step > 2.0 {
+                                tel.odom.last_dist_pos = Some(pos);
+                            } else if step >= 0.05 {
+                                tel.odom.session_distance_m += step;
+                                tel.odom.last_dist_pos = Some(pos);
+                                tel.odom.session_distance_source =
+                                    Some("odom_integrated".to_owned());
+                            }
+                        }
+                    }
+                }
+                tel.odom.x = pos[0];
+                tel.odom.y = pos[1];
+                tel.odom.z = pos[2];
                 tel.odom.yaw = yaw;
+                tel.odom.orientation = [
+                    odom.pose.pose.orientation.x,
+                    odom.pose.pose.orientation.y,
+                    odom.pose.pose.orientation.z,
+                    odom.pose.pose.orientation.w,
+                ];
                 tel.odom.vx = odom.twist.twist.linear.x;
                 tel.odom.vy = odom.twist.twist.linear.y;
                 tel.odom.wz = odom.twist.twist.angular.z;
                 tel.odom.frame_id = odom.header.frame_id;
+                tel.odom.child_frame_id = odom.child_frame_id;
                 tel.odom.stamp_s =
                     odom.header.stamp.sec as f64 + (odom.header.stamp.nanosec as f64) * 1e-9;
                 tel.odom.updated_at = Some(Instant::now());
@@ -1709,12 +1749,22 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
                 } else {
                     nav.hold_reason.clone()
                 };
-                {
+                let (state_changed, nav_json) = {
                     let mut tel = state.telemetry.write();
+                    let changed = tel.nav.lifecycle_state != lifecycle
+                        || tel.nav.active_task_id != task_id
+                        || tel.nav.active_request_id != request_id;
                     apply_nav_state_to_telemetry(&mut tel, nav);
-                }
+                    let snap = changed.then(|| state.navigation_status_json_locked(&tel, unix_now_s()));
+                    (changed, snap)
+                };
                 state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
                 state.mode_controller.reconcile_observed_mode(&state);
+                if state_changed {
+                    if let Some(payload) = nav_json {
+                        state.emit_event("navigation_status", payload);
+                    }
+                }
                 dirty = true;
             }
         }
@@ -2015,6 +2065,44 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
                 tel.inspection.evidence_id = ist.evidence_id;
                 tel.inspection.reason = ist.reason;
                 tel.inspection.updated_at = Some(Instant::now());
+            }
+        }
+
+        if let Some(sub) = &insp_evt_sub {
+            while let Ok(Some((evt, _))) = sub.take() {
+                {
+                    let mut tel = state.telemetry.write();
+                    tel.inspection.state = evt.state;
+                    tel.inspection.task_id = evt.task_id.clone();
+                    tel.inspection.route_id = evt.route_id.clone();
+                    tel.inspection.route_revision = evt.route_revision;
+                    tel.inspection.point_index = evt.point_index;
+                    tel.inspection.point_count = evt.point_count;
+                    tel.inspection.loop_index = evt.loop_index;
+                    tel.inspection.retry_count = evt.retry_count;
+                    tel.inspection.action = evt.action.clone();
+                    tel.inspection.evidence_id = evt.evidence_id.clone();
+                    tel.inspection.reason = evt.reason.clone();
+                    tel.inspection.updated_at = Some(Instant::now());
+                }
+                state.emit_event(
+                    "inspection_task_event",
+                    json!({
+                        "task_id": evt.task_id,
+                        "route_id": evt.route_id,
+                        "route_revision": evt.route_revision,
+                        "state": evt.state,
+                        "point_index": evt.point_index,
+                        "point_count": evt.point_count,
+                        "loop_index": evt.loop_index,
+                        "retry_count": evt.retry_count,
+                        "action": evt.action,
+                        "evidence_id": evt.evidence_id,
+                        "reason": evt.reason,
+                        "ts": unix_now_s(),
+                    }),
+                );
+                dirty = true;
             }
         }
 

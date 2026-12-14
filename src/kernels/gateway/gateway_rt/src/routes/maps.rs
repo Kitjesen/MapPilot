@@ -148,10 +148,20 @@ fn scan_map_entry(dir: &Path, name: &str, active: Option<&str>) -> Value {
         .map(str::to_owned);
     let point_count = meta.get("point_count").and_then(Value::as_u64);
 
+    let content_epoch = meta
+        .get("content_epoch")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let size_mb = (pcd_bytes as f64) / (1024.0 * 1024.0);
+
     json!({
         "name": name,
         "map_id": name,
         "active": active == Some(name),
+        "is_active": active == Some(name),
+        "can_activate": has_pcd,
+        "content_epoch": content_epoch,
+        "size_mb": (size_mb * 100.0).round() / 100.0,
         "has_pcd": has_pcd,
         "has_occupancy": dir.join("occupancy.npz").is_file() || dir.join("occupancy.pgm").is_file(),
         "has_octomap": dir.join("octomap.ot").is_file(),
@@ -373,8 +383,26 @@ fn set_map_identity_headers(resp: &mut Response, map_id: &str, epoch: i64, frame
 }
 
 pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
-    if let Some(reply) = mapd_rpc_optional(&state, json!({"action": "list_maps"})).await {
-        if reply.get("maps").is_some() {
+    if let Some(mut reply) = mapd_rpc_optional(&state, json!({"action": "list_maps"})).await {
+        if let Some(maps) = reply.get_mut("maps").and_then(Value::as_array_mut) {
+            for item in maps.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if !obj.contains_key("content_epoch") {
+                        if let Some(ep) = obj
+                            .get("record")
+                            .and_then(|r| r.get("content_epoch"))
+                            .and_then(Value::as_i64)
+                        {
+                            obj.insert("content_epoch".to_owned(), json!(ep));
+                        }
+                    }
+                    if !obj.contains_key("is_active") {
+                        if let Some(act) = obj.get("active").and_then(Value::as_bool) {
+                            obj.insert("is_active".to_owned(), json!(act));
+                        }
+                    }
+                }
+            }
             return json_response(StatusCode::OK, reply);
         }
     }
@@ -1940,9 +1968,33 @@ pub async fn post_map_operation_action(
 }
 
 pub async fn get_map_points(State(state): State<Arc<GatewayState>>) -> Response {
-    let pts: Vec<[f32; 3]> = state.cloud.lock().scene_cache.points_slice().to_vec();
+    let (pts, frame_id, epoch, seq) = {
+        let guard = state.cloud.lock();
+        let fid = if guard.map_frame_id.is_empty() {
+            "map".to_owned()
+        } else {
+            guard.map_frame_id.clone()
+        };
+        (
+            guard.scene_cache.points_slice().to_vec(),
+            fid,
+            guard.epoch,
+            guard.map_sequence,
+        )
+    };
     let count = pts.len();
-    json_response(StatusCode::OK, json!({"count": count, "points": pts}))
+    json_response(
+        StatusCode::OK,
+        json!({
+            "frame_id": frame_id,
+            "epoch": epoch,
+            "sequence": seq,
+            "stream_kind": "map_scene",
+            "ts": unix_now_s(),
+            "count": count,
+            "points": pts,
+        }),
+    )
 }
 
 pub async fn get_global_map_points(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
