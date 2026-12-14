@@ -1340,6 +1340,7 @@ pub enum PlanWorkerJob {
         no_go: Vec<LtMlsMetricRegion>,
         temporary_overlay: TemporaryOverlay,
         live_obstacles: Vec<[f64; 4]>,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
         cancel: Arc<AtomicBool>,
     },
     PlanQuery {
@@ -1351,6 +1352,7 @@ pub enum PlanWorkerJob {
         options: LtMlsPlannerConfig,
         no_go: Vec<LtMlsMetricRegion>,
         live_obstacles: Vec<[f64; 4]>,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
     },
     Shutdown,
 }
@@ -1461,6 +1463,7 @@ impl GlobalPlanWorker {
                         no_go,
                         mut temporary_overlay,
                         live_obstacles,
+                        terrain_semantics,
                         cancel,
                     } => {
                         sync_cache_dir(&map_path);
@@ -1481,11 +1484,25 @@ impl GlobalPlanWorker {
                             options,
                             temporary_overlay,
                         };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || {
+                        let result = match terrain_semantics {
+                            Some((ref sem, ref params)) if !sem.is_empty() => {
+                                let cost_scale = |xyz: [f64; 3]| {
+                                    sem.hazard_footprint_cost_at_surface(xyz, params) as f32
+                                };
+                                session.run_with_cost_scale(
+                                    &map_path,
+                                    &identity,
+                                    &req,
+                                    &no_go,
+                                    Some(&cost_scale),
+                                    || cancel.load(AtomicOrdering::Relaxed),
+                                )
+                            }
+                            _ => session.run(&map_path, &identity, &req, &no_go, || {
                                 cancel.load(AtomicOrdering::Relaxed)
-                            })
-                            .map_err(|e| e.0);
+                            }),
+                        }
+                        .map_err(|e| e.0);
                         let _ = rep_tx.send(PlanWorkerReply::GoalPlanned {
                             goal_epoch,
                             task_id,
@@ -1502,6 +1519,7 @@ impl GlobalPlanWorker {
                         options,
                         no_go,
                         live_obstacles,
+                        terrain_semantics,
                     } => {
                         sync_cache_dir(&map_path);
                         let _ = session.prepare(&map_path, &identity, &options, || false);
@@ -1520,9 +1538,23 @@ impl GlobalPlanWorker {
                             options,
                             temporary_overlay,
                         };
-                        let result = session
-                            .run(&map_path, &identity, &req, &no_go, || false)
-                            .map_err(|e| e.0);
+                        let result = match terrain_semantics {
+                            Some((ref sem, ref params)) if !sem.is_empty() => {
+                                let cost_scale = |xyz: [f64; 3]| {
+                                    sem.hazard_footprint_cost_at_surface(xyz, params) as f32
+                                };
+                                session.run_with_cost_scale(
+                                    &map_path,
+                                    &identity,
+                                    &req,
+                                    &no_go,
+                                    Some(&cost_scale),
+                                    || false,
+                                )
+                            }
+                            _ => session.run(&map_path, &identity, &req, &no_go, || false),
+                        }
+                        .map_err(|e| e.0);
                         let _ = rep_tx.send(PlanWorkerReply::QueryPlanned {
                             request_id,
                             start: [start.point.x, start.point.y, start.point.z],

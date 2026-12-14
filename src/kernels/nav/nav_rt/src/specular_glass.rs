@@ -1099,6 +1099,24 @@ mod tests {
         assert!(det.points().iter().all(|p| p[1].abs() >= 0.35));
     }
 
+    // The highlight slides along a pane but stops at its edge. The doorway
+    // looks out of lidar range, so a far return is never available for carving.
+    #[test]
+    fn sliding_glass_edge() {
+        for side in [-1.0, 1.0] {
+            let mut det = SpecularGlassDetector::new(0.35, 0.05);
+            let (lo, hi) = if side > 0.0 { (-1.5, 0.5) } else { (-0.5, 1.5) };
+            for i in 0..=11 {
+                let origin = [1.25, side * 0.05 * i as f64, 0.45];
+                let scan = synth_glass_scan(origin, 2.5, lo, hi, 12.0);
+                det.ingest_scan(origin, 0.0, &scan, 1.0 + 0.1 * i as f64);
+            }
+            assert_eq!(det.active_plane_count(), 1);
+            let end = det.points().iter().map(|p| side * p[1]).fold(f64::NEG_INFINITY, f64::max);
+            assert!((0.50..=0.60).contains(&end), "published edge {end}");
+        }
+    }
+
     #[test]
     fn glass_tracks_slow_slide() {
         let mut det = SpecularGlassDetector::default();

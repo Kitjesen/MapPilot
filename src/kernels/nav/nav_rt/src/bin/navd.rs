@@ -18,6 +18,10 @@ use lingtu_inspection_core_rs::{
     RunState as InspectionRunState, RunStatus as InspectionRunStatus, Store as InspectionStore,
     TaskEvent as InspectionTaskEvent,
 };
+use lingtu_map_core_rs::terrain_semantics::{
+    decode_snapshot, read_terrain_semantics, CombinedTerrainSemantics, TerrainCostParams,
+    TerrainSemanticsGrid, TERRAIN_SEMANTICS_FILENAME,
+};
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
     cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist, LT_SMOOTHER_ERR_OK,
@@ -44,7 +48,7 @@ use lingtu_nav_core::recovery::{
     LT_RECOVERY_STATUS_TIMEOUT,
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
-use lingtu_zenoh_bus::BusSession;
+use lingtu_zenoh_bus::{BusSession, QosProfile};
 use serde_json::json;
 
 use lingtu_nav_rt::client::{now_header, now_unix_ns};
@@ -118,6 +122,9 @@ fn cstr_str(bytes: &'static [u8]) -> &'static str {
     std::str::from_utf8(&bytes[..len]).unwrap_or("unknown")
 }
 
+const SEM_HAZARD_COST_THRESH: f64 = 6.5;
+const SEMANTIC_REPLAN_COOLDOWN_S: f64 = 1.5;
+
 struct ActiveGoal {
     task_id: String,
     request_id: String,
@@ -130,6 +137,7 @@ struct ActiveGoal {
     paused: bool,
     planning: bool,
     replan_in_flight: bool,
+    semantic_replan_in_flight: bool,
     spline_dirty: bool,
     from_inspection: bool,
     reference_path: Vec<[f64; 3]>,
@@ -587,6 +595,12 @@ struct NavdRuntime {
     loop_history_first_seq: u64,
     last_geofence_alert_active: bool,
     last_geofence_alert_zone: String,
+    static_terrain: Option<Arc<TerrainSemanticsGrid>>,
+    static_terrain_map_path: String,
+    live_terrain: Option<Arc<TerrainSemanticsGrid>>,
+    live_terrain_gen: u64,
+    combined_terrain: Arc<CombinedTerrainSemantics>,
+    last_semantic_replan_s: f64,
     counters: Counters,
 }
 
@@ -672,7 +686,7 @@ impl NavdRuntime {
         let map_frame = cfg.map_frame.clone();
         let sensor_offset_z_m = cfg.sensor_offset_z_m;
 
-        Self {
+        let mut rt = Self {
             cfg,
             boot_id,
             host_boot_id,
@@ -773,7 +787,189 @@ impl NavdRuntime {
             loop_history_first_seq: 1,
             last_geofence_alert_active: false,
             last_geofence_alert_zone: String::new(),
+            static_terrain: None,
+            static_terrain_map_path: String::new(),
+            live_terrain: None,
+            live_terrain_gen: 0,
+            combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
+            last_semantic_replan_s: 0.0,
             counters: Counters::default(),
+        };
+        rt.refresh_static_terrain();
+        rt
+    }
+
+    fn rebuild_combined_terrain(&mut self) {
+        self.combined_terrain = Arc::new(CombinedTerrainSemantics {
+            static_grid: self.static_terrain.clone(),
+            live_grid: self.live_terrain.clone(),
+        });
+    }
+
+    fn refresh_static_terrain(&mut self) {
+        if !self.cfg.terrain_semantics_enabled || self.map_path.is_empty() {
+            if self.static_terrain.is_some() || !self.static_terrain_map_path.is_empty() {
+                self.static_terrain = None;
+                self.static_terrain_map_path.clear();
+                self.rebuild_combined_terrain();
+            }
+            return;
+        }
+        if self.map_path == self.static_terrain_map_path {
+            return;
+        }
+        self.static_terrain_map_path = self.map_path.clone();
+        self.static_terrain = Path::new(&self.map_path)
+            .parent()
+            .map(|p| p.join(TERRAIN_SEMANTICS_FILENAME))
+            .filter(|p| p.is_file())
+            .and_then(|p| match read_terrain_semantics(&p) {
+                Ok(grid) => Some(Arc::new(grid)),
+                Err(err) => {
+                    eprintln!("[navd] warning: failed to load {}: {err}", p.display());
+                    None
+                }
+            });
+        self.rebuild_combined_terrain();
+    }
+
+    fn current_terrain_for_plan(&self) -> Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)> {
+        if !self.cfg.terrain_semantics_enabled || self.combined_terrain.is_empty() {
+            return None;
+        }
+        Some((Arc::clone(&self.combined_terrain), self.cfg.terrain_cost_params))
+    }
+
+    fn on_live_terrain_updated(&mut self, mono_s: f64) {
+        if !self.cfg.terrain_semantics_enabled || self.combined_terrain.is_empty() {
+            return;
+        }
+        let pose_opt = self.pose;
+        let pose_xy = pose_opt.map(|(p, _)| [p[0], p[1]]);
+        let sem = Arc::clone(&self.combined_terrain);
+        let params = self.cfg.terrain_cost_params;
+        let hit_local = self
+            .last_local_path
+            .iter()
+            .any(|&p| sem.hazard_footprint_cost_at_body(p, &params) > SEM_HAZARD_COST_THRESH);
+
+        let mut hit_ref = false;
+        let mut replan_req: Option<(String, String, [f64; 3], f64, [f64; 3], f64)> = None;
+        if let Some(g) = self.active_goal.as_mut() {
+            if hit_local {
+                g.spline_dirty = true;
+            }
+            if g.reference_path.len() >= 2 {
+                let (mut proj_seg, mut proj_t) = (0usize, 0.0_f64);
+                if let Some(pxy) = pose_xy {
+                    let mut best_d_sq = f64::INFINITY;
+                    for (i, w) in g.reference_path.windows(2).enumerate() {
+                        let abx = w[1][0] - w[0][0];
+                        let aby = w[1][1] - w[0][1];
+                        let len_sq = abx * abx + aby * aby;
+                        let t = if len_sq > 1e-12 {
+                            (((pxy[0] - w[0][0]) * abx + (pxy[1] - w[0][1]) * aby) / len_sq)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cx = w[0][0] + t * abx;
+                        let cy = w[0][1] + t * aby;
+                        let d_sq = (cx - pxy[0]).powi(2) + (cy - pxy[1]).powi(2);
+                        if d_sq < best_d_sq {
+                            best_d_sq = d_sq;
+                            proj_seg = i;
+                            proj_t = t;
+                        }
+                    }
+                }
+                for (offset_i, w) in g.reference_path[proj_seg..].windows(2).enumerate() {
+                    let dx = w[1][0] - w[0][0];
+                    let dy = w[1][1] - w[0][1];
+                    let dz = w[1][2] - w[0][2];
+                    let len = dx.hypot(dy);
+                    let steps = (len / 0.25).ceil().max(1.0) as usize;
+                    let k_start = if offset_i == 0 {
+                        (proj_t * (steps as f64)).floor() as usize
+                    } else {
+                        0
+                    };
+                    for k in k_start..=steps {
+                        let t = (k as f64) / (steps as f64);
+                        let pt = [w[0][0] + t * dx, w[0][1] + t * dy, w[0][2] + t * dz];
+                        let in_ahead = pose_xy.is_none_or(|pxy| {
+                            let d = (pt[0] - pxy[0]).hypot(pt[1] - pxy[1]);
+                            (0.5..=12.0).contains(&d)
+                        });
+                        if in_ahead
+                            && sem.hazard_footprint_cost_at_body(pt, &params) > SEM_HAZARD_COST_THRESH
+                        {
+                            hit_ref = true;
+                            break;
+                        }
+                    }
+                    if hit_ref {
+                        break;
+                    }
+                }
+            }
+            if hit_ref {
+                g.spline_dirty = true;
+                if let Some((pos, yaw)) = pose_opt {
+                    if !g.planning
+                        && !g.replan_in_flight
+                        && !g.semantic_replan_in_flight
+                        && (mono_s - self.last_semantic_replan_s) >= SEMANTIC_REPLAN_COOLDOWN_S
+                    {
+                        replan_req = Some((
+                            g.task_id.clone(),
+                            g.request_id.clone(),
+                            pos,
+                            yaw,
+                            g.goal_xyz,
+                            g.goal_yaw,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((task_id, request_id, pos, yaw, goal_xyz, goal_yaw)) = replan_req {
+            if self.has_valid_static_map() {
+                self.plan_job_seq += 1;
+                let plan_job_id = self.plan_job_seq;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let job = PlanWorkerJob::PlanGoal {
+                    goal_epoch: plan_job_id,
+                    task_id,
+                    request_id,
+                    map_path: PathBuf::from(&self.map_path),
+                    identity: self.map_identity(),
+                    start: mls_pose(pos, yaw),
+                    goal: mls_pose(goal_xyz, goal_yaw),
+                    options: self.cfg.octo_options,
+                    no_go: self.geofence.mls_no_go_regions(),
+                    temporary_overlay: fsm_overlay_to_mls(
+                        &self
+                            .nav_fsm
+                            .build_overlay(self.counters.ticks, self.scene.generation()),
+                    ),
+                    live_obstacles: self.live_obstacle_columns_for_plan(),
+                    terrain_semantics: self.current_terrain_for_plan(),
+                    cancel: Arc::clone(&cancel_flag),
+                };
+                if self.planner.submit(job).is_ok() {
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.cancel_flag.store(true, Ordering::SeqCst);
+                        g.plan_job_id = plan_job_id;
+                        g.semantic_replan_in_flight = true;
+                        g.cancel_flag = cancel_flag;
+                    }
+                    self.last_semantic_replan_s = mono_s;
+                    self.counters.plans_started += 1;
+                    self.counters.replans += 1;
+                }
+            }
         }
     }
 
@@ -897,6 +1093,7 @@ impl NavdRuntime {
                     if req.map_content_epoch > 0 {
                         self.map_content_epoch = req.map_content_epoch;
                     }
+                    self.refresh_static_terrain();
                     let yaw = yaw_from_quat(&req.goal.orientation);
                     let radius = if req.acceptance_radius_m.is_finite()
                         && req.acceptance_radius_m > 0.01
@@ -930,6 +1127,7 @@ impl NavdRuntime {
                             self.map_path = prev_map_path;
                             self.map_id = prev_map_id;
                             self.map_content_epoch = prev_map_epoch;
+                            self.refresh_static_terrain();
                             (false, e)
                         }
                     }
@@ -1134,6 +1332,7 @@ impl NavdRuntime {
                                 req.map_frame.clone()
                             };
                         }
+                        self.refresh_static_terrain();
                         if self.has_valid_static_map() {
                             let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                                 request_id: req.request_id.clone(),
@@ -1175,6 +1374,7 @@ impl NavdRuntime {
                 if !req.map_frame.is_empty() {
                     self.map_frame = req.map_frame.clone();
                 }
+                self.refresh_static_terrain();
                 if self.has_valid_static_map() {
                     let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                         request_id: req.request_id.clone(),
@@ -2560,7 +2760,7 @@ impl NavdRuntime {
             "control_ack_scope": "claim_hold_release",
             "sample_evidence": "status_sequences",
         });
-        let body = json!({
+        let mut body = json!({
             "schema_version": "lingtu.nav.endpoint.status.v1",
             "endpoint": "navd",
             "runtime": "rust",
@@ -2671,6 +2871,8 @@ impl NavdRuntime {
             },
             "counters": counters,
         });
+        body["terrain_semantics_static_cells"] = json!(self.combined_terrain.static_len());
+        body["terrain_semantics_live_cells"] = json!(self.combined_terrain.live_len());
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, format!("{body}\n")).is_ok() {
             for attempt in 0..4 {
@@ -2937,6 +3139,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::MOTION_POSTURE_ACK.wire_key,
         topics::MOTION_POSTURE_ACK.qos,
     )?;
+    let terrain_sem_sub =
+        session.declare_subscriber("rt/maps/terrain_semantics", QosProfile::MapGrid)?;
 
     // Publishers
     let cmd_vel_pub = session.declare_typed_publisher::<msg::FinalVelocityCommand>(
@@ -3397,6 +3601,23 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 }
             }
         }
+        let mut latest_sem_bytes: Option<Vec<u8>> = None;
+        while let Some(sample) = terrain_sem_sub.take() {
+            latest_sem_bytes = Some(sample.as_bytes().to_vec());
+        }
+        if let Some(bytes) = latest_sem_bytes {
+            if rt.cfg.terrain_semantics_enabled {
+                if let Ok((gen, _stamp_ns, grid)) = decode_snapshot(&bytes) {
+                    if gen != rt.live_terrain_gen || rt.live_terrain.is_none() {
+                        rt.live_terrain_gen = gen;
+                        rt.live_terrain = Some(Arc::new(grid));
+                        rt.rebuild_combined_terrain();
+                        rt.on_live_terrain_updated(mono_s);
+                        status_dirty = true;
+                    }
+                }
+            }
+        }
         rt.scene.poll_snapshot();
 
         while let Ok(Some((ds, _))) = driver_sub.take() {
@@ -3487,6 +3708,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         options: rt.cfg.octo_options,
                         no_go: rt.geofence.mls_no_go_regions(),
                         live_obstacles: rt.live_obstacle_columns_for_plan(),
+                        terrain_semantics: rt.current_terrain_for_plan(),
                     });
                 } else {
                     let goal_xyz = [req.goal.x, req.goal.y, req.goal.z];
@@ -3833,6 +4055,7 @@ mod tests {
             paused: false,
             planning: false,
             replan_in_flight: false,
+            semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
             reference_path: Vec::new(),
@@ -4181,6 +4404,7 @@ mod tests {
             paused: false,
             planning: false,
             replan_in_flight: false,
+            semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
             reference_path: Vec::new(),

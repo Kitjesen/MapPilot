@@ -662,6 +662,33 @@ pub fn plan_route(
     goal: LtMlsPose,
     no_go_regions: &[LtMlsMetricRegion],
     ext_regions: &[LtMlsExternalBlockedRegion],
+    cancel: impl FnMut() -> bool,
+) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
+    plan_route_with_cost(
+        state,
+        cfg,
+        resolution,
+        bounds,
+        start,
+        goal,
+        no_go_regions,
+        ext_regions,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_route_with_cost(
+    state: &PlannerState,
+    cfg: &LtMlsPlannerConfig,
+    resolution: f64,
+    bounds: Option<LtMlsMetricRegion>,
+    start: LtMlsPose,
+    goal: LtMlsPose,
+    no_go_regions: &[LtMlsMetricRegion],
+    ext_regions: &[LtMlsExternalBlockedRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
     if !resolution.is_finite()
@@ -748,7 +775,14 @@ pub fn plan_route(
         return Err(-2);
     }
 
-    match state.query_ground(query_start, query_goal, ground_cfg, &blocked_regions, cancel) {
+    match state.query_ground_with_cost(
+        query_start,
+        query_goal,
+        ground_cfg,
+        &blocked_regions,
+        cost_scale,
+        cancel,
+    ) {
         Err(fail) => {
             meta.failure_stage = match fail.stage {
                 QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,

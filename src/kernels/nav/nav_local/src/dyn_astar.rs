@@ -481,7 +481,31 @@ impl DynAStar {
     where
         F: FnMut([f64; 3], f64) -> i32,
     {
-        self.search_fn_with_budget(step_size, start, end, i32::MAX, TIMEOUT_S, occ_fn, custom_time)
+        self.search_fn_with_cost(step_size, start, end, occ_fn, custom_time, None)
+    }
+
+    pub fn search_fn_with_cost<F>(
+        &mut self,
+        step_size: f64,
+        start: [f64; 3],
+        end: [f64; 3],
+        occ_fn: F,
+        custom_time: Option<&mut dyn FnMut() -> f64>,
+        cost_scale: Option<&dyn Fn([f64; 3]) -> f64>,
+    ) -> i32
+    where
+        F: FnMut([f64; 3], f64) -> i32,
+    {
+        self.search_fn_with_budget_and_cost(
+            step_size,
+            start,
+            end,
+            i32::MAX,
+            TIMEOUT_S,
+            occ_fn,
+            custom_time,
+            cost_scale,
+        )
     }
 
     pub fn search_fn_with_budget<F>(
@@ -491,8 +515,35 @@ impl DynAStar {
         end: [f64; 3],
         max_expansions: i32,
         timeout_s: f64,
+        occ_fn: F,
+        custom_time: Option<&mut dyn FnMut() -> f64>,
+    ) -> i32
+    where
+        F: FnMut([f64; 3], f64) -> i32,
+    {
+        self.search_fn_with_budget_and_cost(
+            step_size,
+            start,
+            end,
+            max_expansions,
+            timeout_s,
+            occ_fn,
+            custom_time,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_fn_with_budget_and_cost<F>(
+        &mut self,
+        step_size: f64,
+        start: [f64; 3],
+        end: [f64; 3],
+        max_expansions: i32,
+        timeout_s: f64,
         mut occ_fn: F,
         mut custom_time: Option<&mut dyn FnMut() -> f64>,
+        cost_scale: Option<&dyn Fn([f64; 3]) -> f64>,
     ) -> i32
     where
         F: FnMut([f64; 3], f64) -> i32,
@@ -629,18 +680,21 @@ impl DynAStar {
                 }
 
                 let nb_index = [nx, ny, nz];
-                if occ_fn(self.index_to_coord(nb_index), off.yaw) != 0 {
+                let nb_coord = self.index_to_coord(nb_index);
+                if occ_fn(nb_coord, off.yaw) != 0 {
                     continue;
                 }
 
                 let abs_dz = (nz - cur.index[2]).abs();
-                let step_cost = if abs_dz == 0 {
+                let base_step_cost = if abs_dz == 0 {
                     off.flat_step_cost
                 } else if abs_dz == 1 {
                     off.dz1_step_cost
                 } else {
                     ((off.xy_dist_sq + abs_dz * abs_dz) as f64).sqrt()
                 };
+                let scale = cost_scale.map(|f| f(nb_coord).max(1.0)).unwrap_or(1.0);
+                let step_cost = base_step_cost * scale;
                 let tentative_g = cur.g_score + step_cost;
                 if !explored {
                     let f = tentative_g + heuristic(nb_index, end_idx);
@@ -780,5 +834,62 @@ mod tests {
             Some(&mut clock),
         );
         assert_eq!(rc2, LT_SCAN_ASTAR_SEARCH_ERROR);
+    }
+
+    #[test]
+    fn search_with_cost_scale_detours_flat_semantic_zone_without_changing_baseline() {
+        let flat_occ = |pos: [f64; 3], _yaw: f64| -> i32 {
+            if !(-5.0..=5.0).contains(&pos[0]) || !(-5.0..=5.0).contains(&pos[1]) {
+                -1
+            } else {
+                0
+            }
+        };
+
+        let mut base_astar = DynAStar::new();
+        base_astar.init_pool([100, 100, 20]);
+        let rc_base = base_astar.search_fn(0.1, [0.0, 0.0, 0.2], [3.0, 0.0, 0.2], flat_occ, None);
+        assert_eq!(rc_base, LT_SCAN_ASTAR_SUCCESS);
+        let base_max_abs_y = base_astar
+            .path()
+            .iter()
+            .map(|p| p[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(base_max_abs_y < 0.05, "baseline should stay straight: {base_max_abs_y}");
+
+        let puddle_cost = |pos: [f64; 3]| -> f64 {
+            if (0.8..=2.2).contains(&pos[0]) && (-0.5..=0.5).contains(&pos[1]) {
+                25.0
+            } else {
+                1.0
+            }
+        };
+
+        let mut sem_astar = DynAStar::new();
+        sem_astar.init_pool([100, 100, 20]);
+        let rc_sem = sem_astar.search_fn_with_cost(
+            0.1,
+            [0.0, 0.0, 0.2],
+            [3.0, 0.0, 0.2],
+            flat_occ,
+            None,
+            Some(&puddle_cost),
+        );
+        assert_eq!(rc_sem, LT_SCAN_ASTAR_SUCCESS);
+        let sem_max_abs_y = sem_astar
+            .path()
+            .iter()
+            .map(|p| p[1].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            sem_max_abs_y > 0.45,
+            "semantic scale must detour around flat zone, max_abs_y={sem_max_abs_y}"
+        );
+        for p in sem_astar.path() {
+            assert!(
+                !((1.0..=2.0).contains(&p[0]) && (-0.35..=0.35).contains(&p[1])),
+                "path crossed puddle center: {p:?}"
+            );
+        }
     }
 }

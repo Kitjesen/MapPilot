@@ -695,6 +695,8 @@ fn torso_clear_at(
     torso_clear_checked_spec(index, x, y, cx, cy, floor_cz, &spec, None).is_some()
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn chord_metrics(
     index: &Index,
     surface: &query::Surface,
@@ -703,9 +705,32 @@ fn chord_metrics(
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
 ) -> Option<ChordMetrics> {
+    chord_metrics_with_cost(index, surface, a, b, config, blocked_regions, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chord_metrics_with_cost(
+    index: &Index,
+    surface: &query::Surface,
+    a: LtMlsPoint,
+    b: LtMlsPoint,
+    config: &LtMlsGroundConfig,
+    blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
+) -> Option<ChordMetrics> {
     let (step_tol, step_cells) = step_limits(config);
     let spec = TorsoSpec::from_config(config, step_cells);
-    chord_metrics_spec(index, surface, a, b, config, blocked_regions, step_tol, &spec)
+    chord_metrics_spec(
+        index,
+        surface,
+        a,
+        b,
+        config,
+        blocked_regions,
+        step_tol,
+        &spec,
+        cost_scale,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,6 +743,7 @@ fn chord_metrics_spec(
     blocked_regions: &[LtMlsMetricRegion],
     step_tol: f64,
     spec: &TorsoSpec,
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
 ) -> Option<ChordMetrics> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -760,7 +786,11 @@ fn chord_metrics_spec(
         let buffer = cfg.wall_buffer_cells.max(0) as f32;
         clearance + buffer
     };
-    let flat_tiles = if is_flat { surface.flat_tiles() } else { None };
+    let flat_tiles = if is_flat && cost_scale.is_none() {
+        surface.flat_tiles()
+    } else {
+        None
+    };
     let occ_z_mask = if flat_tiles.is_some() {
         index.occ_z_mask()
     } else {
@@ -979,6 +1009,10 @@ fn chord_metrics_spec(
             if !pen.is_finite() {
                 return None;
             }
+            if let Some(scale_fn) = cost_scale {
+                let surf_pt = [px, py, (cell.z as f64 + 1.0) * res];
+                pen *= f64::from(scale_fn(surf_pt).max(1.0));
+            }
             let disk =
                 torso_clear_checked_spec(index, px, py, cx, cy, cell.z, spec, prev_disk)?;
             prev_disk = Some(disk);
@@ -1049,21 +1083,42 @@ fn string_pull_3d(
     blocked_regions: &[LtMlsMetricRegion],
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<Vec<LtMlsPose>, QueryError> {
-    Ok(string_pull_3d_with_metrics(index, surface, route, config, blocked_regions, cancel)?.0)
+    Ok(string_pull_3d_with_metrics(
+        index,
+        surface,
+        route,
+        config,
+        blocked_regions,
+        None,
+        cancel,
+    )?
+    .0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn string_pull_3d_with_metrics(
     index: &Index,
     surface: &query::Surface,
     route: &[LtMlsPose],
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<LtMlsPose>, Vec<Option<ChordMetrics>>), QueryError> {
     if route.len() <= 2 {
         let metrics = route
             .windows(2)
-            .map(|w| chord_metrics(index, surface, w[0].point, w[1].point, config, blocked_regions))
+            .map(|w| {
+                chord_metrics_with_cost(
+                    index,
+                    surface,
+                    w[0].point,
+                    w[1].point,
+                    config,
+                    blocked_regions,
+                    cost_scale,
+                )
+            })
             .collect();
         return Ok((route.to_vec(), metrics));
     }
@@ -1087,6 +1142,7 @@ fn string_pull_3d_with_metrics(
             blocked_regions,
             step_tol,
             &spec,
+            cost_scale,
         ) {
             prefix_len[k] = prefix_len[k - 1] + m.len;
             prefix_cost[k] = prefix_cost[k - 1] + m.cost;
@@ -1146,6 +1202,7 @@ fn string_pull_3d_with_metrics(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             )?;
             (m.len <= base_len + 1e-5
                 && m.cost <= base_cost + 1e-3
@@ -1257,6 +1314,7 @@ fn string_pull_3d_with_metrics(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn densify_3d(
     index: &Index,
     surface: &query::Surface,
@@ -1264,9 +1322,10 @@ fn densify_3d(
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
 ) -> Vec<LtMlsPose> {
-    densify_3d_with_metrics(index, surface, route, &[], config, blocked_regions).0
+    densify_3d_with_metrics(index, surface, route, &[], config, blocked_regions, None).0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn densify_3d_with_metrics(
     index: &Index,
     surface: &query::Surface,
@@ -1274,6 +1333,7 @@ fn densify_3d_with_metrics(
     precomputed: &[Option<ChordMetrics>],
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
 ) -> (Vec<LtMlsPose>, Vec<f64>, Vec<f64>) {
     let res = config.resolution;
     let spacing = SMOOTH_SPACING_CELLS * res;
@@ -1296,9 +1356,10 @@ fn densify_3d_with_metrics(
         // On long flat, wall-free segments (`cost == len`, `rise == 0`), keep the dead-straight
         // interior unsubdivided and place corner-fillet knots only within `4 * spacing` of
         // interior bends (endpoints 0 and n_segs are anchored and cannot move).
-        let is_open_flat = pre.is_some_and(|m| {
-            m.rise <= EPS && (m.cost - m.len).abs() <= 1e-6 && (a.z - b.z).abs() <= EPS
-        });
+        let is_open_flat = cost_scale.is_none()
+            && pre.is_some_and(|m| {
+                m.rise <= EPS && (m.cost - m.len).abs() <= 1e-6 && (a.z - b.z).abs() <= EPS
+            });
         if is_open_flat && n > 2 {
             let bend_start = seg_idx > 0;
             let bend_end = seg_idx + 1 < n_segs;
@@ -1367,6 +1428,7 @@ fn densify_3d_with_metrics(
                     blocked_regions,
                     step_tol,
                     &spec,
+                    cost_scale,
                 )
             }) {
                 costs.push(m.cost);
@@ -1413,6 +1475,7 @@ fn densify_3d_with_metrics(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 ok = false;
                 break;
@@ -1435,6 +1498,7 @@ fn densify_3d_with_metrics(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) {
                 out.extend_from_slice(&sub[1..]);
                 out.push(w[1]);
@@ -1456,6 +1520,7 @@ fn densify_3d_with_metrics(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             )
         }) {
             costs.push(m.cost);
@@ -1468,6 +1533,7 @@ fn densify_3d_with_metrics(
     (out, costs, lens)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn elastic_smooth_3d(
     index: &Index,
     surface: &query::Surface,
@@ -1475,6 +1541,7 @@ fn elastic_smooth_3d(
     precomputed: &[Option<ChordMetrics>],
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<LtMlsPose>, Vec<f64>), QueryError> {
     if route.len() < 3 {
@@ -1487,7 +1554,15 @@ fn elastic_smooth_3d(
                     .copied()
                     .flatten()
                     .or_else(|| {
-                        chord_metrics(index, surface, w[0].point, w[1].point, config, blocked_regions)
+                        chord_metrics_with_cost(
+                            index,
+                            surface,
+                            w[0].point,
+                            w[1].point,
+                            config,
+                            blocked_regions,
+                            cost_scale,
+                        )
                     })
                     .map_or(f64::INFINITY, |m| m.cost)
             })
@@ -1499,8 +1574,15 @@ fn elastic_smooth_3d(
     let spec = TorsoSpec::from_config(config, step_cells);
     let dev_tol = step_tol + 0.5 * res;
     let chord_dev_tol = (res + 0.05).min(dev_tol);
-    let (mut pts, mut costs, mut lens) =
-        densify_3d_with_metrics(index, surface, &route, precomputed, config, blocked_regions);
+    let (mut pts, mut costs, mut lens) = densify_3d_with_metrics(
+        index,
+        surface,
+        &route,
+        precomputed,
+        config,
+        blocked_regions,
+        cost_scale,
+    );
 
     let mut dirty = vec![true; pts.len()];
     for _ in 0..SMOOTH_ITERS {
@@ -1615,6 +1697,7 @@ fn elastic_smooth_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 continue;
             };
@@ -1630,6 +1713,7 @@ fn elastic_smooth_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 continue;
             };
@@ -1652,6 +1736,7 @@ fn elastic_smooth_3d(
     Ok((pts, costs))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prune_collinear_3d(
     index: &Index,
     surface: &query::Surface,
@@ -1659,6 +1744,7 @@ fn prune_collinear_3d(
     seg_costs: &[f64],
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<Vec<LtMlsPose>, QueryError> {
     if route.len() <= 2 {
@@ -1680,13 +1766,14 @@ fn prune_collinear_3d(
         }
     } else {
         for k in 1..n {
-            if let Some(m) = chord_metrics(
+            if let Some(m) = chord_metrics_with_cost(
                 index,
                 surface,
                 route[k - 1].point,
                 route[k].point,
                 config,
                 blocked_regions,
+                cost_scale,
             ) {
                 prefix_cost[k] = prefix_cost[k - 1] + m.cost;
                 prefix_inf[k] = prefix_inf[k - 1];
@@ -1749,6 +1836,7 @@ fn prune_collinear_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) {
                 if m.cost <= acc_cost + 1e-4 {
                     best = j;
@@ -1771,6 +1859,7 @@ fn fillet_sharp_corners_3d(
     route: Vec<LtMlsPose>,
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
 ) -> Vec<LtMlsPose> {
     if route.len() < 3 {
         return route;
@@ -1801,15 +1890,31 @@ fn fillet_sharp_corners_3d(
             out.push(route[i]);
             continue;
         }
-        let Some(orig_in) =
-            chord_metrics_spec(index, surface, a, b, config, blocked_regions, step_tol, &spec)
-        else {
+        let Some(orig_in) = chord_metrics_spec(
+            index,
+            surface,
+            a,
+            b,
+            config,
+            blocked_regions,
+            step_tol,
+            &spec,
+            cost_scale,
+        ) else {
             out.push(route[i]);
             continue;
         };
-        let Some(orig_out) =
-            chord_metrics_spec(index, surface, b, c, config, blocked_regions, step_tol, &spec)
-        else {
+        let Some(orig_out) = chord_metrics_spec(
+            index,
+            surface,
+            b,
+            c,
+            config,
+            blocked_regions,
+            step_tol,
+            &spec,
+            cost_scale,
+        ) else {
             out.push(route[i]);
             continue;
         };
@@ -1870,6 +1975,7 @@ fn fillet_sharp_corners_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 continue;
             };
@@ -1882,6 +1988,7 @@ fn fillet_sharp_corners_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 continue;
             };
@@ -1894,6 +2001,7 @@ fn fillet_sharp_corners_3d(
                 blocked_regions,
                 step_tol,
                 &spec,
+                cost_scale,
             ) else {
                 continue;
             };
@@ -1923,12 +2031,14 @@ fn fillet_sharp_corners_3d(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn smooth_ground_route(
     index: &Index,
     surface: &query::Surface,
     route: Vec<LtMlsPose>,
     config: &LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<Vec<LtMlsPose>, QueryError> {
     if route.len() <= 2 {
@@ -1966,6 +2076,7 @@ fn smooth_ground_route(
         &route[begin..end],
         config,
         blocked_regions,
+        cost_scale,
         cancel,
     )?;
     let (elastic, elastic_costs) = elastic_smooth_3d(
@@ -1975,6 +2086,7 @@ fn smooth_ground_route(
         &pulled_metrics,
         config,
         blocked_regions,
+        cost_scale,
         cancel,
     )?;
     let pruned = prune_collinear_3d(
@@ -1984,9 +2096,11 @@ fn smooth_ground_route(
         &elastic_costs,
         config,
         blocked_regions,
+        cost_scale,
         cancel,
     )?;
-    let mut smoothed = fillet_sharp_corners_3d(index, surface, pruned, config, blocked_regions);
+    let mut smoothed =
+        fillet_sharp_corners_3d(index, surface, pruned, config, blocked_regions, cost_scale);
     if begin > 0 {
         smoothed.insert(0, route[0]);
     }
@@ -2049,6 +2163,18 @@ pub(crate) fn query_ground(
     goal: LtMlsPose,
     config: LtMlsGroundConfig,
     blocked_regions: &[LtMlsMetricRegion],
+    cancel: impl FnMut() -> bool,
+) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+    query_ground_with_cost(state, start, goal, config, blocked_regions, None, cancel)
+}
+
+pub(crate) fn query_ground_with_cost(
+    state: &PlannerState,
+    start: LtMlsPose,
+    goal: LtMlsPose,
+    config: LtMlsGroundConfig,
+    blocked_regions: &[LtMlsMetricRegion],
+    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
     let res = config.resolution;
@@ -2144,7 +2270,8 @@ pub(crate) fn query_ground(
     };
     let (_, step_cells) = step_limits(&config);
     let mut stage = QueryStage::None;
-    let path = query::plan_budgeted_with_fast_policy(
+    let edge_scale = cost_scale.map(|f| (res, f));
+    let path = query::plan_budgeted_with_fast_policy_and_cost(
         state,
         start_cell,
         goal_cell,
@@ -2152,6 +2279,7 @@ pub(crate) fn query_ground(
         &mut budget,
         false,
         fast_policy,
+        edge_scale,
         &mut stage,
         |a, b, kind| {
             if cancel() {
@@ -2274,6 +2402,7 @@ pub(crate) fn query_ground(
             poses,
             &config,
             blocked_regions,
+            cost_scale,
             &mut cancel,
         )
         .map_err(|error| GroundQueryFailure {
@@ -2829,7 +2958,16 @@ mod tests {
         let surface = state.query_surface.get().unwrap();
         let pulled =
             string_pull_3d(index, surface, &raw, &raw_cfg, &[], &mut || false).expect("pulled");
-        let (got, _) = elastic_smooth_3d(index, surface, pulled.clone(), &[], &raw_cfg, &[], &mut || false)
+        let (got, _) = elastic_smooth_3d(
+            index,
+            surface,
+            pulled.clone(),
+            &[],
+            &raw_cfg,
+            &[],
+            None,
+            &mut || false,
+        )
             .expect("dirty elastic");
         let expected = elastic_smooth_3d_reference(index, surface, pulled, &raw_cfg, &[]);
         assert_eq!(got.len(), expected.len());
@@ -3190,7 +3328,7 @@ mod tests {
             pose(2.7, 1.3, 0.2),
             pose(2.7, 3.7, 0.2),
         ];
-        let filleted = fillet_sharp_corners_3d(&index, &surface, raw_corner.clone(), &cfg, &[]);
+        let filleted = fillet_sharp_corners_3d(&index, &surface, raw_corner.clone(), &cfg, &[], None);
         assert!(filleted.len() == 4, "sharp 90-deg corner should bevel into 4 poses, got {}", filleted.len());
         let max_turn_deg = |r: &[LtMlsPose]| -> f64 {
             r.windows(3)
@@ -3215,5 +3353,72 @@ mod tests {
                 "every filleted segment must remain 3D-clear"
             );
         }
+    }
+
+    #[test]
+    fn ground_query_detours_high_cost_semantics_without_smoothing_pullback() {
+        let mut occupied = Vec::new();
+        for x in 0..=35 {
+            for y in -15..=15 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig {
+                node_spacing_cells: 4,
+                max_link_cells: 6,
+                wall_clearance_cells: 0,
+                max_step_cells: 2,
+                horizontal_hop_cells: 2,
+                ..GraphConfig::default()
+            },
+        );
+        let cfg = LtMlsGroundConfig {
+            resolution: 0.20,
+            robot_radius: 0.20,
+            max_snap_cells: 3,
+            smooth: 1,
+            ..LtMlsGroundConfig::default()
+        };
+        let start = pose(0.5, 0.1, 0.20);
+        let goal = pose(6.5, 0.1, 0.20);
+
+        let baseline = state
+            .query_ground(start, goal, cfg, &[], || false)
+            .expect("baseline route");
+        assert!(
+            baseline.iter().all(|p| p.point.y.abs() < 0.4),
+            "expected straight baseline route, got max_y={}",
+            baseline.iter().map(|p| p.point.y.abs()).fold(0.0_f64, f64::max)
+        );
+
+        let puddle_cost = |pt: [f64; 3]| -> f32 {
+            if (2.0..=4.0).contains(&pt[0]) && (-1.0..=1.0).contains(&pt[1]) {
+                20.0
+            } else {
+                1.0
+            }
+        };
+        let semantic = state
+            .query_ground_with_cost(start, goal, cfg, &[], Some(&puddle_cost), || false)
+            .expect("semantic detour route");
+        let max_y = semantic
+            .iter()
+            .map(|p| p.point.y.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_y > 0.9, "expected detour around puddle |y|>0.9, got {max_y}");
+        let intruded = semantic
+            .iter()
+            .any(|p| (2.2..=3.8).contains(&p.point.x) && p.point.y.abs() < 0.75);
+        assert!(
+            !intruded,
+            "smoothing pulled route back inside high-cost puddle: {semantic:?}"
+        );
     }
 }

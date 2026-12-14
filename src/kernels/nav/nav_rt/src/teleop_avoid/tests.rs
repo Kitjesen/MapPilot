@@ -1552,12 +1552,47 @@ fn discrete_stairs_climb_and_block_box() {
     );
 }
 
+// A centerline A* guide can be reachable even when no safe first motion exists.
+#[test]
+fn rejected_guide_retries() {
+    let cfg = wide_body_config();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut pts = pillar_points(1.91, -0.24, 0.16);
+    for i in -30..=80 {
+        for z in 2..=7 {
+            for y in [-0.7809, 0.7809] {
+                pts.push([i as f32 * 0.075, y, z as f32 * 0.1]);
+            }
+        }
+    }
+    let pos = [1.1232, 0.1539, 0.39];
+    let yaw = 0.234;
+    scene.ingest_cloud([1.515, 0.247, 0.45], &make_cloud(&pts, 1.0), 1.0, 1.0);
+    let mut planner = TeleopAvoidPlanner {
+        anchor_yaw: Some(0.0),
+        anchor_pos: Some([0.0, 0.053, 0.39]),
+        blocked_stick: Some(0.0),
+        ..Default::default()
+    };
+    let stick = LtNavTwist { vx: 0.4953, ..Default::default() };
+    let fence = GeofenceStore::new(None);
+    let mut attempts = 0;
+    for tick in 0..20 {
+        let now = 1.0 + tick as f64 * 0.01;
+        let out = planner.assist(stick, pos, yaw, LtNavTwist::default(), true, now, &cfg, &mut scene, &fence, None);
+        attempts += usize::from(planner.last_detour_plan_s == now);
+        assert_eq!(out.cmd, LtNavTwist::default(), "{tick} {out:?}");
+    }
+    assert_eq!(attempts, 1);
+}
+
 // Failed A* detour must honor the 0.70 s cooldown and reserve a slot for side carrots.
 #[test]
 fn failed_astar_cooldown_and_side_slot() {
     struct CountingScene {
         inner: ObstacleScene3D,
         calls: usize,
+        rollout_views: usize,
         tried_side: bool,
     }
     impl NavScene for CountingScene {
@@ -1581,6 +1616,7 @@ fn failed_astar_cooldown_and_side_slot() {
             mono_s: f64,
             f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
         ) -> R {
+            self.rollout_views += usize::from(allow_boundary_departure);
             self.inner.with_predicted_grid_view(
                 pos,
                 yaw,
@@ -1664,6 +1700,7 @@ fn failed_astar_cooldown_and_side_slot() {
     let mut scene = CountingScene {
         inner,
         calls: 0,
+        rollout_views: 0,
         tried_side: false,
     };
     let geofence = GeofenceStore::new(None);
@@ -1709,6 +1746,7 @@ fn failed_astar_cooldown_and_side_slot() {
     let mut boxed_scene = CountingScene {
         inner: boxed_inner,
         calls: 0,
+        rollout_views: 0,
         tried_side: false,
     };
     let mut boxed_planner = TeleopAvoidPlanner::default();
@@ -1728,6 +1766,21 @@ fn failed_astar_cooldown_and_side_slot() {
         boxed_scene.calls, calls_after_box,
         "dead-end clear_detour must not wipe last_detour_failed cooldown"
     );
+
+    // Once stopped, one failed rollout is enough for this static observation.
+    let stop = LtNavCmdSafetyDecision { stopped: 1, ..Default::default() };
+    boxed_planner.observe_safety(op, &stop, &cfg);
+    let pos = [0.0, 0.0, 0.45];
+    let mut assist = |scene: &mut CountingScene, now| {
+        boxed_planner.assist(op, pos, 0.0, LtNavTwist::default(), true, now, &cfg, scene, &geofence, None)
+    };
+    assert_eq!(assist(&mut boxed_scene, 1.45).cmd, LtNavTwist::default());
+    let views = boxed_scene.rollout_views;
+    assert_eq!(assist(&mut boxed_scene, 1.46).cmd, LtNavTwist::default());
+    assert_eq!(boxed_scene.rollout_views, views);
+    boxed_scene.inner.ingest_cloud(pos, &make_cloud(&box_pts, 1.5), 1.5, 1.5);
+    let _ = assist(&mut boxed_scene, 1.5);
+    assert!(boxed_scene.rollout_views > views);
 }
 
 // Front cliff must brake direct forward commands in evaluate_safety and full dead-end teleop_avoid.

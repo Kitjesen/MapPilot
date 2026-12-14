@@ -20,6 +20,9 @@ use std::time::Duration;
 
 use crate::client::now_header;
 
+use lingtu_map_core_rs::terrain_semantics::{
+    CombinedTerrainSemantics, TerrainCostParams, DEFAULT_MIN_OBSERVED,
+};
 use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use lingtu_mls_core::session::{
@@ -145,6 +148,9 @@ pub struct NavdConfig {
     pub glass_guard_enabled: bool,
     pub glass_guard_class_id: u32,
     pub octo_options: LtMlsPlannerConfig,
+    pub terrain_semantics_enabled: bool,
+    pub terrain_cost_params: TerrainCostParams,
+    pub terrain_semantics_bspline_weight: f64,
 }
 
 impl Default for NavdConfig {
@@ -226,6 +232,9 @@ impl Default for NavdConfig {
             glass_guard_enabled: false,
             glass_guard_class_id: 0,
             octo_options: default_planner_config(),
+            terrain_semantics_enabled: true,
+            terrain_cost_params: TerrainCostParams::default(),
+            terrain_semantics_bspline_weight: 1.5,
         }
     }
 }
@@ -1019,6 +1028,35 @@ impl NavdConfig {
         cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
         cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
         cfg.octo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
+
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_ENABLED") {
+            cfg.terrain_semantics_enabled = parse_bool(&v, "LINGTU_TERRAIN_SEMANTICS_ENABLED")?;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT")? {
+            cfg.terrain_cost_params.risk_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT")? {
+            cfg.terrain_cost_params.non_pref_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS")? {
+            cfg.terrain_cost_params.unsteppable_bonus = v.max(0.0);
+        }
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_MIN_OBS") {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| "invalid LINGTU_TERRAIN_SEMANTICS_MIN_OBS".to_owned())?;
+            cfg.terrain_cost_params.min_observed = parsed.clamp(1, 255) as u8;
+        } else {
+            cfg.terrain_cost_params.min_observed = DEFAULT_MIN_OBSERVED;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M")? {
+            cfg.terrain_cost_params.support_height_m = v.max(0.0);
+        } else if cfg.octo_options.support_height_m > 0.0 {
+            cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT")? {
+            cfg.terrain_semantics_bspline_weight = v.max(0.0);
+        }
 
         if cfg.map_id.is_empty() && !cfg.map_path.is_empty() {
             cfg.map_id = Path::new(&cfg.map_path)

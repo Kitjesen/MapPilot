@@ -2,7 +2,9 @@
 //! `lingtu_map_io`, `lingtu_map_dufo`, and `lingtu_map_occ`.
 
 pub use lingtu_map_dufo::{dufo, stairs, surface, under_floor};
-pub use lingtu_map_io::{block_grid, common, edit, grids, no_go, pcd, spatial_chunks};
+pub use lingtu_map_io::{
+    block_grid, common, edit, grids, no_go, pcd, spatial_chunks, terrain_semantics,
+};
 pub use lingtu_map_occ::{exploration_projection, rolling_occupancy, voxel};
 
 #[cfg(test)]

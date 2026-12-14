@@ -55,6 +55,7 @@ impl NavdRuntime {
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: overlay,
                 live_obstacles: self.live_obstacle_columns_for_plan(),
+                terrain_semantics: self.current_terrain_for_plan(),
                 cancel: Arc::clone(&cancel_flag),
             };
             if self.planner.submit(job).is_ok() {
@@ -62,6 +63,7 @@ impl NavdRuntime {
                     g.cancel_flag.store(true, Ordering::SeqCst);
                     g.plan_job_id = plan_job_id;
                     g.replan_in_flight = true;
+                    g.semantic_replan_in_flight = false;
                     g.cancel_flag = cancel_flag;
                 }
                 self.counters.plans_started += 1;
@@ -223,6 +225,7 @@ impl NavdRuntime {
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: TemporaryOverlay::default(),
                 live_obstacles: self.live_obstacle_columns_for_plan(),
+                terrain_semantics: self.current_terrain_for_plan(),
                 cancel: Arc::clone(&cancel_flag),
             };
             if let Err(err) = self.planner.submit(job) {
@@ -254,6 +257,7 @@ impl NavdRuntime {
                 paused: false,
                 planning: true,
                 replan_in_flight: false,
+                semantic_replan_in_flight: false,
                 spline_dirty: true,
                 from_inspection,
                 reference_path: Vec::new(),
@@ -438,6 +442,7 @@ impl NavdRuntime {
                 paused: false,
                 planning: false,
                 replan_in_flight: false,
+                semantic_replan_in_flight: false,
                 spline_dirty: true,
                 from_inspection,
                 reference_path_flat: flatten_path_xyz(&waypoints),
@@ -879,9 +884,14 @@ impl NavdRuntime {
                     if !matches {
                         continue;
                     }
-                    let (goal_epoch, was_replan, was_paused) = {
+                    let (goal_epoch, was_replan, was_semantic_replan, was_paused) = {
                         let g = self.active_goal.as_ref().unwrap();
-                        (g.goal_epoch, g.replan_in_flight, g.paused)
+                        (
+                            g.goal_epoch,
+                            g.replan_in_flight,
+                            g.semantic_replan_in_flight,
+                            g.paused,
+                        )
                     };
                     match result {
                         Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
@@ -895,6 +905,7 @@ impl NavdRuntime {
                                 let g = self.active_goal.as_mut().unwrap();
                                 g.planning = false;
                                 g.replan_in_flight = false;
+                                g.semantic_replan_in_flight = false;
                                 g.spline_dirty = true;
                                 if let Some(&last) = pts.last() {
                                     g.goal_xyz = last;
@@ -938,7 +949,7 @@ impl NavdRuntime {
                             } else {
                                 if was_replan {
                                     let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                                } else {
+                                } else if !was_semantic_replan {
                                     let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                                 }
                                 self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
@@ -952,7 +963,7 @@ impl NavdRuntime {
                                     &request_id,
                                     goal_epoch,
                                     enums::NavigationGoalState::PATH_ACTIVE,
-                                    if was_replan {
+                                    if was_replan || was_semantic_replan {
                                         "path_replanned"
                                     } else {
                                         "path_active"
@@ -971,6 +982,7 @@ impl NavdRuntime {
                             if was_replan && was_paused {
                                 if let Some(g) = self.active_goal.as_mut() {
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                 }
                                 let _ = self.nav_fsm.sync_paused(true, mono_s, false);
                                 self.planning_state = enums::NavigationPlanningState::FAILED;
@@ -987,6 +999,7 @@ impl NavdRuntime {
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                     FsmGoal {
                                         task_id: g.task_id.clone(),
                                         request_id: g.task_id.clone(),
@@ -1036,6 +1049,10 @@ impl NavdRuntime {
                                     self.counters.plans_failed += 1;
                                     self.fail_active_goal(&reason, goal_pub);
                                 }
+                            } else if was_semantic_replan {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.semantic_replan_in_flight = false;
+                                }
                             } else {
                                 self.counters.plans_failed += 1;
                                 self.fail_active_goal(&reason, goal_pub);
@@ -1045,6 +1062,7 @@ impl NavdRuntime {
                             if was_replan && was_paused {
                                 if let Some(g) = self.active_goal.as_mut() {
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                 }
                                 let _ = self.nav_fsm.sync_paused(true, mono_s, false);
                                 self.planning_state = enums::NavigationPlanningState::FAILED;
@@ -1061,6 +1079,7 @@ impl NavdRuntime {
                                 let fsm_goal = {
                                     let g = self.active_goal.as_mut().unwrap();
                                     g.replan_in_flight = false;
+                                    g.semantic_replan_in_flight = false;
                                     FsmGoal {
                                         task_id: g.task_id.clone(),
                                         request_id: g.task_id.clone(),
@@ -1107,6 +1126,10 @@ impl NavdRuntime {
                                 } else {
                                     self.counters.plans_failed += 1;
                                     self.fail_active_goal(&reason, goal_pub);
+                                }
+                            } else if was_semantic_replan {
+                                if let Some(g) = self.active_goal.as_mut() {
+                                    g.semantic_replan_in_flight = false;
                                 }
                             } else {
                                 self.counters.plans_failed += 1;

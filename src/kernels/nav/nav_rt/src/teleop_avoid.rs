@@ -59,6 +59,7 @@ pub struct TeleopAvoidPlanner {
     blocked_stick: Option<f64>,
     escape_sector: Option<u8>,
     steer_arc: Option<(u64, LtNavTwist)>,
+    stopped_search: Option<(u64, u64, LtNavTwist)>,
     /// Unified 3D ESDF + 3D twin-cylinder MPPI local controller.
     mppi: Mppi3dController,
     esdf: LocalEsdf3d,
@@ -79,6 +80,7 @@ impl TeleopAvoidPlanner {
     pub fn reset(&mut self) {
         self.preferred_side = 0.0;
         self.steer_arc = None;
+        self.stopped_search = None;
         self.blocked_stick = None;
         self.escape_sector = None;
         self.anchor_yaw = None;
@@ -245,6 +247,7 @@ impl TeleopAvoidPlanner {
         task_speed_limit: Option<f64>,
     ) -> TeleopAvoidOutcome {
         let previous_arc = self.steer_arc.take();
+        let stopped_search = self.stopped_search.take();
         let base_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
         let speed = linear_speed(op_cmd);
         if !cfg.teleop_local_planner
@@ -308,10 +311,10 @@ impl TeleopAvoidPlanner {
         };
 
         let measured_reaction = tick_dt.clamp(0.02, 0.08).min(reaction_s);
-        let (eff_pitch, measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin, brake_blocked) =
+        let (eff_pitch, measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin, brake_blocked, has_preds) =
             scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                 let Some(g) = view else {
-                    return (base_pitch, false, false, true, false, false, false);
+                    return (base_pitch, false, false, true, false, false, false, false);
                 };
                 let eff_pitch = if base_pitch.abs() > 0.08 {
                     base_pitch
@@ -375,7 +378,8 @@ impl TeleopAvoidPlanner {
                     }
                     _ => false,
                 };
-                (eff_pitch, m_blk, fwd_blk, anc_clr, rej_clr, m_occ, cmd_braking_blk)
+                (eff_pitch, m_blk, fwd_blk, anc_clr, rej_clr, m_occ, cmd_braking_blk,
+                    !g.grid.predictions().is_empty())
             });
 
         if !brake_blocked
@@ -444,6 +448,17 @@ impl TeleopAvoidPlanner {
         };
         if measured_blocked {
             self.mppi.reset_shaper();
+            return passthrough(fallback);
+        }
+
+        // A failed static search only authorizes waiting. Recheck the stick's
+        // braking path above every tick, even while the same scan is current.
+        let map_gen = scene.map_generation();
+        let gf_rev = geofence.revision();
+        let stationary = self.blocked_stick.is_some() && measured_valid && !has_preds
+            && linear_speed(measured) < 0.03 && measured.wz.abs() < 0.08;
+        if stationary && stopped_search == Some((map_gen, gf_rev, op_cmd)) {
+            self.stopped_search = stopped_search;
             return passthrough(fallback);
         }
 
@@ -701,8 +716,6 @@ impl TeleopAvoidPlanner {
             temperature: 0.45,
             ..Mppi3dConfig::default()
         };
-        let map_gen = scene.map_generation();
-        let gf_rev = geofence.revision();
         let (mppi_outcome, safe_twist) = scene.with_predicted_grid_view(
             pos, yaw, geofence, true, mono_s, |view| {
                 let Some(g) = view else {
@@ -870,7 +883,10 @@ impl TeleopAvoidPlanner {
             };
         }
 
-        // No collision-free detour exists.
+        // A guide without an executable first step must observe the same retry
+        // interval as a failed search, even if A* itself reached the carrot.
+        self.stopped_search = stationary.then_some((map_gen, gf_rev, op_cmd));
+        self.last_detour_failed = true;
         self.clear_detour();
         passthrough(fallback)
     }
