@@ -29,6 +29,8 @@ from memory.spatial.episodic import SiteEvent, compare_sites, in_time_range, sum
 from memory.spatial.identity import (
     AppearanceCue,
     assess_site_identity,
+    best_gallery_patch_match,
+    depth_foreground_mask,
     extract_crop_patches,
     extract_lab_hist,
     patch_mnn_score,
@@ -303,6 +305,8 @@ class FrameObject:
     colour: str = ""
     site: str = ""
     detail: np.ndarray | None = field(default=None, repr=False, compare=False)
+    patches: np.ndarray | None = field(default=None, repr=False, compare=False)
+    lab_hist: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     def saved_region(self, *, with_depth: bool = True) -> dict[str, Any]:
         s = self.surface if with_depth else None
@@ -346,6 +350,17 @@ class FrameObject:
             self.colour = ("blue", "green", "red")[int(channels.argmax())]
         if camera is not None:
             self.surface = camera.sample(self.box)
+            if camera.depth is not None:
+                h_lim = min(bgr.shape[0], camera.depth.shape[0])
+                w_lim = min(bgr.shape[1], camera.depth.shape[1])
+                x0, y0 = max(0, int(x)), max(0, int(y))
+                x1, y1 = min(w_lim, int(right)), min(h_lim, int(bottom))
+                if x1 - x0 >= 4 and y1 - y0 >= 4:
+                    box_crop = bgr[y0:y1, x0:x1]
+                    depth_crop = np.asarray(camera.depth[y0:y1, x0:x1], dtype=np.float32) * float(camera.scale)
+                    fg_mask = depth_foreground_mask(depth_crop)
+                    self.lab_hist = extract_lab_hist(box_crop, fg_mask=fg_mask)
+                    self.patches = extract_crop_patches(box_crop, fg_mask=fg_mask)
 
     def covers(
         self, point: tuple[float, float, float], camera: DepthView | None, state: str, track: str,
@@ -2169,14 +2184,67 @@ class OnlineSceneMemory:
         view = self.get_snapshot(event.snapshot_id)
         if view is None:
             return AppearanceCue(colour_tag=event.colour)
-        obj = next(r for r in view.regions if r.site == event.site)
-        crop = _region_crop_bgr(view, obj)
+        obj = next((r for r in view.regions if r.site == event.site), None)
+        if obj is None:
+            return AppearanceCue(colour_tag=event.colour)
+        lab_hist = obj.lab_hist
+        patches = obj.patches
+        if lab_hist is None or patches is None:
+            crop = _region_crop_bgr(view, obj)
+            if crop is not None:
+                if lab_hist is None:
+                    lab_hist = extract_lab_hist(crop)
+                if patches is None:
+                    patches = extract_crop_patches(crop)
         return AppearanceCue(
-            lab_hist=extract_lab_hist(crop) if crop is not None else None,
-            patches=extract_crop_patches(crop) if crop is not None else None,
+            lab_hist=lab_hist,
+            patches=patches,
             extent_m=_region_extent(obj) if obj.surface is not None else None,
             colour_tag=obj.colour,
         )
+
+    def _site_gallery(
+        self,
+        events: Sequence[SiteEvent],
+        max_views: int = 4,
+    ) -> list[tuple[SiteEvent, AppearanceCue]]:
+        seen = [e for e in events if e.state == "seen"]
+        if not seen:
+            return []
+        if len(seen) <= max_views:
+            chosen = seen
+        else:
+            chosen_idx = {0, len(seen) - 1}
+            angles = [
+                math.atan2(e.observer[1] - e.position[1], e.observer[0] - e.position[0])
+                if e.observer is not None and (e.observer[0] != e.position[0] or e.observer[1] != e.position[1])
+                else None
+                for e in seen
+            ]
+            while len(chosen_idx) < max_views:
+                best_idx = -1
+                best_score = -1.0
+                for i in range(1, len(seen) - 1):
+                    if i in chosen_idx:
+                        continue
+                    ang_i = angles[i]
+                    if ang_i is not None and any(angles[j] is not None for j in chosen_idx):
+                        ang_sep = min(
+                            abs(math.atan2(math.sin(ang_i - angles[j]), math.cos(ang_i - angles[j])))
+                            for j in chosen_idx if angles[j] is not None
+                        )
+                    else:
+                        ang_sep = 0.0
+                    idx_sep = min(abs(i - j) for j in chosen_idx) / float(len(seen))
+                    score = ang_sep + 0.01 * idx_sep
+                    if score > best_score:
+                        best_score = score
+                        best_idx = i
+                if best_idx < 0:
+                    break
+                chosen_idx.add(best_idx)
+            chosen = [seen[i] for i in sorted(chosen_idx)]
+        return [(ev, self._appearance_cue(ev)) for ev in chosen]
 
     def _co_visible_distractor_sim(
         self,
@@ -2193,12 +2261,15 @@ class OnlineSceneMemory:
             for reg in view.regions:
                 if reg.site in exclude_sites or not _label_matches_query(reg.target.label, ev.label):
                     continue
-                other_crop = _region_crop_bgr(view, reg)
-                other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
+                other_patches = reg.patches
+                if other_patches is None:
+                    other_crop = _region_crop_bgr(view, reg)
+                    other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
                 if other_patches is None:
                     continue
-                _, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)
-                best = d_sim if best is None else max(best, d_sim)
+                d_frac, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)
+                d_cov = d_frac * d_sim
+                best = d_cov if best is None else max(best, d_cov)
         return best
 
     def compare_sightings(self, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
@@ -2243,26 +2314,42 @@ class OnlineSceneMemory:
         events_a, events_b = grouped.get(site_a, []), grouped.get(site_b, [])
         last_a = next((e for e in reversed(events_a) if e.state == "seen"), None)
         last_b = next((e for e in reversed(events_b) if e.state == "seen"), None)
-        eff_cue_a = cue_a or (self._appearance_cue(last_a) if last_a else None)
-        eff_cue_b = cue_b or (self._appearance_cue(last_b) if last_b else None)
+        gal_a = (
+            self._site_gallery(events_a)
+            if cue_a is None
+            else ([(last_a, cue_a)] if last_a is not None else [])
+        )
+        gal_b = (
+            self._site_gallery(events_b)
+            if cue_b is None
+            else ([(last_b, cue_b)] if last_b is not None else [])
+        )
+        cues_a = [c for _, c in gal_a]
+        cues_b = [c for _, c in gal_b]
+        eff_cue_a = cue_a or (cues_a[-1] if cues_a else None)
+        eff_cue_b = cue_b or (cues_b[-1] if cues_b else None)
         eff_distractor = distractor_sim
         if (
             eff_distractor is None
-            and eff_cue_a is not None
-            and eff_cue_b is not None
-            and eff_cue_a.patches is not None
-            and eff_cue_b.patches is not None
+            and any(c.patches is not None for c in cues_a)
+            and any(c.patches is not None for c in cues_b)
         ):
-            eff_distractor = self._co_visible_distractor_sim(
-                [(last_a, eff_cue_b), (last_b, eff_cue_a)],
-                {site_a, site_b},
-            )
+            idx_a, idx_b, _, _ = best_gallery_patch_match(cues_a, cues_b)
+            if idx_a is not None and idx_b is not None:
+                ev_a, cue_match_a = gal_a[idx_a]
+                ev_b, cue_match_b = gal_b[idx_b]
+                eff_distractor = self._co_visible_distractor_sim(
+                    [(ev_a, cue_match_b), (ev_b, cue_match_a)],
+                    {site_a, site_b},
+                )
         verdict = assess_site_identity(
             events_a,
             events_b,
             eff_cue_a,
             eff_cue_b,
             distractor_sim=eff_distractor,
+            gallery_a=cues_a,
+            gallery_b=cues_b,
         )
         seen_a = {e.snapshot_id for e in events_a if e.state == "seen"}
         seen_b = {e.snapshot_id for e in events_b if e.state == "seen"}

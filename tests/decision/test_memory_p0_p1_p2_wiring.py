@@ -597,3 +597,98 @@ def test_search_view_memory_frontier_ranking():
     assert run_probe() == [(2.2, 0.05), (0.1, 0.1)]
 
 
+# Depth foreground mask isolates textured foreground cups from wildly different backgrounds.
+def test_depth_mask_isolates_cup_from_background():
+    import cv2
+
+    from memory.spatial.identity import bhattacharyya_sim, patch_mnn_score
+    from memory.spatial.visibility import DepthView
+
+    intrinsics = np.array([[260.0, 0.0, 160.0], [0.0, 260.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_pose = np.eye(4, dtype=np.float64)
+
+    def make_view(bg_bgr: tuple[int, int, int]) -> tuple[FrameObject, np.ndarray]:
+        bgr = np.full((240, 320, 3), bg_bgr, dtype=np.uint8)
+        depth = np.full((240, 320), 4.0, dtype=np.float32)
+        depth[90:154, 136:184] = 1.2
+        bgr[90:154, 136:184] = _textured_cup_crop(badge=True)
+        # Keep peripheral background inside the oversized box so naive unmasked crops diverge.
+        obj = FrameObject(ObjectTarget("c", "cup", (0.0, 0.0, 1.2)), 0.95, box=(124, 82, 196, 162), site="c")
+        cam = DepthView(depth, 1.0, intrinsics, cam_pose, (0.2, 6.0))
+        obj.measure(bgr, cam)
+        return obj, bgr[82:162, 124:196]
+
+    obj_white, raw_white = make_view((240, 240, 240))
+    obj_green, raw_green = make_view((20, 220, 40))
+    assert obj_white.patches is not None and obj_green.patches is not None
+    assert obj_white.lab_hist is not None and obj_green.lab_hist is not None
+
+    _, masked_sim, masked_cnt = patch_mnn_score(obj_white.patches, obj_green.patches)
+    masked_color = bhattacharyya_sim(obj_white.lab_hist, obj_green.lab_hist)
+    assert masked_cnt >= 12 and masked_sim > 0.92
+    assert masked_color > 0.90
+
+    from memory.spatial.identity import extract_crop_patches, extract_lab_hist
+
+    unmasked_color = bhattacharyya_sim(extract_lab_hist(raw_white), extract_lab_hist(raw_green))
+    assert masked_color > unmasked_color
+    _ = cv2
+
+
+# Multi-view gallery recovers an earlier badge view when the latest view before clearance hid it.
+def test_multiview_gallery_recovers_earlier_mark():
+    from dataclasses import replace
+
+    import cv2
+
+    from runtime.msgs.geometry import Vector3
+    from runtime.msgs.semantic import Detection3D
+    from tests.decision.test_agent_world_harness import _obs_msg
+
+    planner, _ = _make_memory_agent()
+    mem = planner.world_memory
+
+    def deliver(ts: float, seq: int, cx_mark: int | None, show_badge: bool, cx_plain: int, *, clear_old: bool = False):
+        obs = _obs_msg(ts, seq)
+        obs.depth.data.fill(3.2)
+        if clear_old:
+            # Put desk plane behind the cleared left cup while observing from a clean frame.
+            obs.depth.data[80:160, 65:125] = 3.2
+        dets = []
+        items: list[tuple[int, bool]] = []
+        if cx_mark is not None:
+            items.append((cx_mark, show_badge))
+        items.append((cx_plain, False))
+        for idx, (cx, badge) in enumerate(items):
+            x, y = cx - 18, 86
+            obs.depth.data[y : y + 56, x : x + 36] = 1.4
+            obs.image.data[y : y + 56, x : x + 36] = cv2.resize(_textured_cup_crop(badge=badge), (36, 56))
+            dets.append(Detection3D(
+                id=f"g-{seq}-{idx}", label="cup", confidence=0.92,
+                position=Vector3(1.4, (160 - cx) / 130.0, 0.87),
+                bbox_2d=[x, y, x + 36, y + 56], ts=ts,
+            ))
+        planner.observation._deliver(replace(
+            obs, status="positive", detections=tuple(dets),
+            scene_graph=replace(obs.scene_graph, objects=list(dets)),
+        ))
+
+    # Site A observed twice: view 1 shows the badge, view 2 sees the plain back at the same site.
+    deliver(400.0, 1, 90, True, 240)
+    site_a = min(mem.snapshots[0].regions, key=lambda r: r.box[0]).site
+    deliver(405.0, 2, 90, False, 240)
+
+    # Clear site A while marked cup appears at middle site B with plain distractor on the right.
+    deliver(420.0, 3, 165, True, 240, clear_old=True)
+    site_b = min(mem.snapshots[-1].regions, key=lambda r: r.box[0]).site
+    verdict = mem.assess_sites(site_a, site_b)
+    assert verdict["state"] == "relocated_candidate"
+
+    # Plain lookalike at a separate site C (cx=125) without the badge remains non-relocated and needs disambiguation.
+    deliver(430.0, 4, 125, False, 240, clear_old=True)
+    site_c = min(mem.snapshots[-1].regions, key=lambda r: r.box[0]).site
+    verdict_plain = mem.assess_sites(site_a, site_c)
+    assert verdict_plain["state"] != "relocated_candidate"
+    assert verdict_plain["needs_disambiguation"] is True
+
+

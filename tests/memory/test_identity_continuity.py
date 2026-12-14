@@ -253,3 +253,43 @@ def test_dino_patch_extraction():
     tiny[40, 40] = True
     _, fb_patches = enc.encode_with_patches(crop, fg_mask=tiny)
     assert fb_patches.shape[0] > 50 and fb_patches.shape[0] < n_spatial
+
+
+# Multi-view gallery matches across viewpoints when the latest observation hides the distinguishing patch.
+def test_assess_site_identity_multiview_gallery():
+    rng = np.random.default_rng(41)
+    p_front = rng.normal(size=(16, 32)).astype(np.float32)
+    p_back = rng.normal(size=(16, 32)).astype(np.float32)
+    p_plain = rng.normal(size=(16, 32)).astype(np.float32)
+
+    ev_a = [
+        _event("snap_1", 10.0, "site_A", seq=1),
+        _event("snap_2", 15.0, "site_A", seq=2),
+        _event("snap_3", 20.0, "site_A", state="clear", seq=3),
+    ]
+    ev_b = [_event("snap_4", 30.0, "site_B", seq=4)]
+
+    gal_a = [
+        AppearanceCue(patches=p_front, extent_m=(0.09, 0.09, 0.13), colour_tag="red"),
+        AppearanceCue(patches=p_back, extent_m=(0.09, 0.09, 0.13), colour_tag="red"),
+    ]
+    v_match = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.45,
+        gallery_a=gal_a,
+        gallery_b=[AppearanceCue(patches=p_front, extent_m=(0.09, 0.09, 0.13), colour_tag="red")],
+    )
+    assert v_match.state == "relocated_candidate" and not v_match.needs_disambiguation
+
+    v_plain = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.45,
+        gallery_a=gal_a,
+        gallery_b=[AppearanceCue(patches=p_plain, extent_m=(0.09, 0.09, 0.13), colour_tag="red")],
+    )
+    assert v_plain.state == "distinct_appearance"
+
+    v_close_distractor = assess_site_identity(
+        ev_a, ev_b, distractor_sim=0.96,
+        gallery_a=gal_a,
+        gallery_b=[AppearanceCue(patches=p_front, extent_m=(0.09, 0.09, 0.13), colour_tag="red")],
+    )
+    assert v_close_distractor.state == "uncertain_lookalike" and v_close_distractor.needs_disambiguation

@@ -297,6 +297,31 @@ def patch_mnn_batch_score(
     return [_py_patch_mnn_score(q, g, min_sim) for g in gallery]
 
 
+def best_gallery_patch_match(
+    cues_a: Sequence[AppearanceCue],
+    cues_b: Sequence[AppearanceCue],
+) -> tuple[int | None, int | None, float | None, float | None]:
+    """Return `(idx_a, idx_b, mnn_frac, mnn_sim)` for the best patch match across galleries."""
+    pa_entries = [(i, c.patches) for i, c in enumerate(cues_a) if c.patches is not None and len(c.patches) > 0]
+    pb_entries = [(i, c.patches) for i, c in enumerate(cues_b) if c.patches is not None and len(c.patches) > 0]
+    if not pa_entries or not pb_entries:
+        return None, None, None, None
+    pb_mats = [pb for _, pb in pb_entries]
+    best_ia, best_ib = pa_entries[-1][0], pb_entries[-1][0]
+    best_frac, best_sim, best_count = 0.0, 0.0, 0
+    for ia, pa in pa_entries:
+        for (ib, _), (raw_frac, raw_sim, count) in zip(pb_entries, patch_mnn_batch_score(pa, pb_mats)):
+            if count > 0 and (
+                best_count == 0
+                or (raw_frac * raw_sim, raw_frac, raw_sim) > (best_frac * best_sim, best_frac, best_sim)
+            ):
+                best_ia, best_ib = ia, ib
+                best_frac, best_sim, best_count = raw_frac, raw_sim, count
+    if best_count == 0:
+        return best_ia, best_ib, 0.0, 0.0
+    return best_ia, best_ib, round(best_frac, 4), round(best_sim, 4)
+
+
 def extent_compatibility(
     ext_a: tuple[float, float, float],
     ext_b: tuple[float, float, float],
@@ -319,6 +344,8 @@ def assess_site_identity(
     cue_a: AppearanceCue | None = None,
     cue_b: AppearanceCue | None = None,
     distractor_sim: float | None = None,
+    gallery_a: Sequence[AppearanceCue] = (),
+    gallery_b: Sequence[AppearanceCue] = (),
 ) -> IdentityVerdict:
     """Classify identity continuity across two site histories without speculative merging."""
     if not events_a or not events_b:
@@ -344,27 +371,24 @@ def assess_site_identity(
 
     dist_m = round(math.dist(_site_position(ord_a), _site_position(ord_b)), 3)
 
-    ext_ratio: float | None = None
-    if cue_a is not None and cue_b is not None and cue_a.extent_m and cue_b.extent_m:
-        ext_ratio = round(extent_compatibility(cue_a.extent_m, cue_b.extent_m), 4)
+    cues_a = [c for c in (gallery_a or ([cue_a] if cue_a is not None else [])) if c is not None]
+    cues_b = [c for c in (gallery_b or ([cue_b] if cue_b is not None else [])) if c is not None]
 
-    color_sim: float | None = None
-    if cue_a is not None and cue_b is not None and cue_a.lab_hist is not None and cue_b.lab_hist is not None:
-        color_sim = round(bhattacharyya_sim(cue_a.lab_hist, cue_b.lab_hist), 4)
+    ext_vals = [
+        extent_compatibility(ca.extent_m, cb.extent_m)
+        for ca in cues_a if ca.extent_m
+        for cb in cues_b if cb.extent_m
+    ]
+    ext_ratio: float | None = round(max(ext_vals), 4) if ext_vals else None
 
-    mnn_frac: float | None = None
-    mnn_sim: float | None = None
-    if (
-        cue_a is not None
-        and cue_b is not None
-        and cue_a.patches is not None
-        and cue_b.patches is not None
-        and len(cue_a.patches) > 0
-        and len(cue_b.patches) > 0
-    ):
-        raw_frac, raw_sim, _ = patch_mnn_score(cue_a.patches, cue_b.patches)
-        mnn_frac = round(raw_frac, 4)
-        mnn_sim = round(raw_sim, 4)
+    color_vals = [
+        bhattacharyya_sim(ca.lab_hist, cb.lab_hist)
+        for ca in cues_a if ca.lab_hist is not None
+        for cb in cues_b if cb.lab_hist is not None
+    ]
+    color_sim: float | None = round(max(color_vals), 4) if color_vals else None
+
+    _, _, mnn_frac, mnn_sim = best_gallery_patch_match(cues_a, cues_b)
 
     # Identify earlier and later sites by first sighting clock.
     if (first_a.ts, first_a.sequence) <= (first_b.ts, first_b.sequence):
@@ -406,13 +430,9 @@ def assess_site_identity(
         )
 
     # 3. Appearance mismatch (colour histogram, explicit colour tag, or low patch correspondence).
-    tag_mismatch = bool(
-        cue_a is not None
-        and cue_b is not None
-        and cue_a.colour_tag
-        and cue_b.colour_tag
-        and cue_a.colour_tag != cue_b.colour_tag
-    )
+    tags_a = {c.colour_tag for c in cues_a if c.colour_tag}
+    tags_b = {c.colour_tag for c in cues_b if c.colour_tag}
+    tag_mismatch = bool(tags_a and tags_b and not (tags_a & tags_b))
     color_mismatch = color_sim is not None and color_sim < 0.50
     patch_mismatch = mnn_frac is not None and mnn_sim is not None and (mnn_frac < 0.20 or mnn_sim < 0.45)
     if tag_mismatch or color_mismatch or patch_mismatch:
@@ -447,9 +467,12 @@ def assess_site_identity(
         and not any(e.state == "seen" and (e.ts, e.sequence) > later_clock for e in earlier_events)
     )
     patch_strength = None
-    if mnn_frac is not None and mnn_sim is not None and mnn_frac >= 0.45 and mnn_sim >= 0.65:
-        patch_strength = (mnn_sim + mnn_frac) / 2
-    margin_ok = distractor_sim is None or (mnn_sim is not None and (mnn_sim - float(distractor_sim)) >= 0.08)
+    patch_cov = None
+    if mnn_frac is not None and mnn_sim is not None:
+        patch_cov = mnn_frac * mnn_sim
+        if mnn_frac >= 0.45 and mnn_sim >= 0.65:
+            patch_strength = (mnn_sim + mnn_frac) / 2
+    margin_ok = distractor_sim is None or (patch_cov is not None and (patch_cov - float(distractor_sim)) >= 0.08)
     color_ok = color_sim is None or color_sim >= 0.72
 
     if cleared_before and patch_strength is not None and margin_ok and color_ok:
