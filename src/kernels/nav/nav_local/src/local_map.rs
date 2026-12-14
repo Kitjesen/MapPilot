@@ -2133,6 +2133,21 @@ impl LocalObstacleMap {
     }
 
     pub fn clear_occupied_box(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
+        self.clear_occupied_box_impl(min_xyz, max_xyz, false)
+    }
+
+    /// Clear transient occupied voxels inside `[min_xyz, max_xyz]` while preserving saturated
+    /// static wall/structure cells (`log_odds >= L_MAX`) so dynamic wakes near walls do not carve them.
+    pub fn clear_transient_occupied_box(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
+        self.clear_occupied_box_impl(min_xyz, max_xyz, true)
+    }
+
+    fn clear_occupied_box_impl(
+        &mut self,
+        min_xyz: [f64; 3],
+        max_xyz: [f64; 3],
+        preserve_saturated: bool,
+    ) -> usize {
         if !self.initialized
             || !min_xyz.iter().all(|v| v.is_finite())
             || !max_xyz.iter().all(|v| v.is_finite())
@@ -2164,6 +2179,9 @@ impl LocalObstacleMap {
                 let row = z_base + wrap_add(self.ring[1], ly, self.sy) * self.sx;
                 for lx in x0 as usize..=x1 as usize {
                     let p = row + wrap_add(self.ring[0], lx, self.sx);
+                    if preserve_saturated && self.log_odds[p] >= L_MAX {
+                        continue;
+                    }
                     let was_occ = test_bit(&self.occupied_bits, p);
                     if !was_occ && self.log_odds[p] <= 0 {
                         continue;
@@ -5596,9 +5614,10 @@ impl LocalObstacleMap {
         let n_gy = (gy1 as i64 - gy0 as i64 + 1).max(0) as usize;
         let use_dense = n_gx > 0 && n_gy > 0 && n_gx.saturating_mul(n_gy) <= 65_536;
 
-        // Exclude unrefreshed transient trails from global pre-blocking while keeping them in
-        // LocalObstacleMap for local collision avoidance.
+        // Exclude unrefreshed transient trails from global pre-blocking while keeping
+        // saturated static walls (`L_MAX`) visible behind a forward LiDAR FoV during U-trap escapes.
         const MAX_LIVE_OBS_AGE_SCANS: u64 = 30;
+        const MAX_STATIC_LIVE_OBS_AGE_SCANS: u64 = 180;
         const MAX_STAIR_STEP_M: f64 = 0.23;
 
         if use_dense {
@@ -5607,11 +5626,14 @@ impl LocalObstacleMap {
             let mut has_obs_col = false;
             for shard in &self.hit_bounds.shards {
                 for &mv in &shard.map.meta {
+                    let p = hit_meta_phys(mv) as usize;
                     let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
-                    if self.scan_seq.saturating_sub(last_scan) > MAX_LIVE_OBS_AGE_SCANS {
+                    let age = self.scan_seq.saturating_sub(last_scan);
+                    if age > MAX_LIVE_OBS_AGE_SCANS
+                        && (age > MAX_STATIC_LIVE_OBS_AGE_SCANS || self.log_odds[p] < L_MAX)
+                    {
                         continue;
                     }
-                    let p = hit_meta_phys(mv) as usize;
                     let (pz, rem) = self.div_plane.div_rem(p);
                     let lz = unwrap_sub(pz, rz, sz);
                     if lz < lz_lo || lz > lz_hi {
@@ -5734,11 +5756,14 @@ impl LocalObstacleMap {
         let mut has_obs_col = false;
         for shard in &self.hit_bounds.shards {
             for &mv in &shard.map.meta {
+                let p = hit_meta_phys(mv) as usize;
                 let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
-                if self.scan_seq.saturating_sub(last_scan) > MAX_LIVE_OBS_AGE_SCANS {
+                let age = self.scan_seq.saturating_sub(last_scan);
+                if age > MAX_LIVE_OBS_AGE_SCANS
+                    && (age > MAX_STATIC_LIVE_OBS_AGE_SCANS || self.log_odds[p] < L_MAX)
+                {
                     continue;
                 }
-                let p = hit_meta_phys(mv) as usize;
                 let (pz, rem) = self.div_plane.div_rem(p);
                 let lz = unwrap_sub(pz, rz, sz);
                 if lz < lz_lo || lz > lz_hi {
@@ -5843,6 +5868,40 @@ impl LocalObstacleMap {
         self.world_to_logical(x, y, z)
             .map(|(lx, ly, lz)| test_bit(&self.occupied_bits, self.phys_index(lx, ly, lz)))
             .unwrap_or(false)
+    }
+
+    /// True if `(x, y, z)` or an adjacent cell at the same Z or +1 Z holds saturated
+    /// static occupancy (`log_odds >= L_MAX`). Never checks `dz = -1` so ground under
+    /// a low moving actor cannot falsely register as static occupancy.
+    pub fn is_saturated_static_near(&self, x: f64, y: f64, z: f64) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let Some((lx, ly, lz)) = self.world_to_logical(x, y, z) else {
+            return false;
+        };
+        let x0 = lx.saturating_sub(1);
+        let x1 = (lx + 1).min(self.sx - 1);
+        let y0 = ly.saturating_sub(1);
+        let y1 = (ly + 1).min(self.sy - 1);
+        let z1 = (lz + 1).min(self.sz - 1);
+        for nz in lz..=z1 {
+            let pz = wrap_add(self.ring[2], nz, self.sz);
+            if self.z_occ_counts[pz] == 0 {
+                continue;
+            }
+            let z_base = pz * self.plane_xy;
+            for ny in y0..=y1 {
+                let row = z_base + wrap_add(self.ring[1], ny, self.sy) * self.sx;
+                for nx in x0..=x1 {
+                    let p = row + wrap_add(self.ring[0], nx, self.sx);
+                    if self.log_odds[p] >= L_MAX {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -6939,6 +6998,33 @@ mod tests {
         assert!(
             after.iter().any(|c| (c[0] - (-1.50)).abs() <= 0.15),
             "actively observed obstacle must still be emitted: {after:?}"
+        );
+    }
+
+    // Saturated static walls (`L_MAX`, observed across multiple scans) stay in live global
+    // columns after sliding behind a forward LiDAR FoV for >30 scans, until ray-cleared.
+    #[test]
+    fn extract_live_cols_keeps_saturated_wall() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let mut wall = Vec::new();
+        push_pt(&mut wall, 1.48, 0.08, 0.42);
+        push_pt(&mut wall, 1.52, 0.08, 0.47);
+        push_pt(&mut wall, 1.52, 0.12, 0.52);
+        for _ in 0..3 {
+            map.update(origin, &wall);
+        }
+
+        let mut other = Vec::new();
+        push_pt(&mut other, -1.50, 0.08, 0.42);
+        push_pt(&mut other, -1.52, 0.08, 0.47);
+        for _ in 0..45 {
+            map.update(origin, &other);
+        }
+        let after = map.extract_live_obstacle_columns(0.20, origin, 4.0, 0.0, 0.75);
+        assert!(
+            after.iter().any(|c| (c[0] - 1.50).abs() <= 0.15 && (c[1] - 0.10).abs() <= 0.15),
+            "saturated static wall behind FoV must remain in global live columns: {after:?}"
         );
     }
 
@@ -8102,5 +8188,38 @@ mod tests {
         let pruned = map.prune_ray_adjacent_ghosts(1, 0.0, 2.0, c);
         assert_eq!(pruned, 1, "C must be pruned using live -Y/+Y free neighbors");
         assert!(!map.is_measured_at(c[0], c[1], c[2]));
+    }
+
+    // Transient dynamic wake clearing removes single-hit ghosts while preserving saturated walls.
+    #[test]
+    fn transient_clear_keeps_walls() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.10,
+            size_x: 40,
+            size_y: 40,
+            size_z: 24,
+            max_ray_range_m: 4.0,
+            min_range_m: 0.0,
+            inflation_radius_m: 0.0,
+            inflate_z_min_m: 0.0,
+            inflate_z_max_m: 0.0,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let wall = [1.05_f32, 0.55, 0.45, 0.0];
+        let ghost = [1.05_f32, 0.25, 0.45, 0.0];
+        // Confirm static wall to L_MAX over 3 scans.
+        for _ in 0..3 {
+            map.update([0.0, 0.0, 0.45], &wall);
+        }
+        // Single-hit transient pedestrian cell adjacent to wall.
+        map.update([0.0, 0.0, 0.45], &ghost);
+        assert!(map.is_measured_at(1.05, 0.55, 0.45));
+        assert!(map.is_measured_at(1.05, 0.25, 0.45));
+
+        let cleared = map.clear_transient_occupied_box([0.95, 0.15, 0.35], [1.15, 0.65, 0.55]);
+        assert_eq!(cleared, 1, "only transient ghost cell should clear");
+        assert!(map.is_measured_at(1.05, 0.55, 0.45), "saturated static wall must survive wake clear");
+        assert!(!map.is_measured_at(1.05, 0.25, 0.45), "transient ghost must be cleared");
     }
 }

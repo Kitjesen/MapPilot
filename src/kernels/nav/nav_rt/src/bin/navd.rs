@@ -59,7 +59,7 @@ use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::glass_guard::CameraModel2d;
 use lingtu_nav_rt::navd::{
     build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
-    is_tf_jump_at_body,
+    is_tf_jump_at_body, ExecutionGrid,
     load_estop_latch, mls_pose, normalize_angle, now_boottime_ns, plan_execution_segment,
     read_host_boot_id, save_estop_latch, twist_to_msg, yaw_from_quat, AsyncObstacleScene,
     GlobalPlanWorker, LocalizationGate, NavdConfig, OperatorAuthority, PathTracker, PlanWorkerJob,
@@ -142,6 +142,7 @@ struct ActiveGoal {
     semantic_replan_in_flight: bool,
     spline_dirty: bool,
     from_inspection: bool,
+    execution_map: Option<(String, u64)>,
     reference_path: Vec<[f64; 3]>,
     reference_path_flat: Vec<f64>,
     cancel_flag: Arc<AtomicBool>,
@@ -164,21 +165,13 @@ impl ActiveGoal {
     }
 }
 
-fn forward_ref_target(
-    path: &[[f64; 3]],
-    pos: [f64; 3],
-    goal: [f64; 3],
-    ahead_m: f64,
-) -> [f64; 3] {
-    if path.len() < 2 {
-        return path.first().copied().unwrap_or(goal);
-    }
+fn nearest_path_segment(path: &[[f64; 3]], pos: [f64; 3]) -> (usize, f64) {
     let mut best_seg = 0usize;
     let mut best_t = 0.0_f64;
     let mut best_d2 = f64::INFINITY;
-    for i in 0..(path.len() - 1) {
-        let a = path[i];
-        let b = path[i + 1];
+    for (i, pair) in path.windows(2).enumerate() {
+        let a = pair[0];
+        let b = pair[1];
         let abx = b[0] - a[0];
         let aby = b[1] - a[1];
         let len2 = abx * abx + aby * aby;
@@ -196,6 +189,19 @@ fn forward_ref_target(
             best_t = t;
         }
     }
+    (best_seg, best_t)
+}
+
+fn forward_ref_target(
+    path: &[[f64; 3]],
+    pos: [f64; 3],
+    goal: [f64; 3],
+    ahead_m: f64,
+) -> [f64; 3] {
+    if path.len() < 2 {
+        return path.first().copied().unwrap_or(goal);
+    }
+    let (best_seg, best_t) = nearest_path_segment(path, pos);
     let a = path[best_seg];
     let b = path[best_seg + 1];
     let mut prev = [
@@ -564,6 +570,7 @@ struct NavdRuntime {
     pending_startup_inspection_event: Option<InspectionTaskEvent>,
     inspection_exec: InspectionExecutor,
     inspection_goal_dispatched: bool,
+    inspection_odom_stamp_s: f64,
     goal_epoch_seq: u64,
     plan_job_seq: u64,
     goal_event_seq: u64,
@@ -751,6 +758,7 @@ impl NavdRuntime {
             pending_startup_inspection_event,
             inspection_exec,
             inspection_goal_dispatched: false,
+            inspection_odom_stamp_s: 0.0,
             goal_epoch_seq: 0,
             plan_job_seq: 0,
             goal_event_seq: 0,
@@ -1772,6 +1780,45 @@ impl NavdRuntime {
         });
     }
 
+    fn advance_inspection(&mut self, now_s: f64, mono_s: f64) {
+        self.inspection_exec.tick(now_s);
+        if self.inspection_exec.route_completion_pending() {
+            let zero = linear_speed(self.last_final_cmd) < 1e-4 && self.last_final_cmd.wz.abs() < 1e-4;
+            let (settled, reason, _) = self.stop_evidence.physical_settled(
+                zero,
+                self.cfg.publish_cmd_vel,
+                mono_s,
+                self.cfg.driver_control_max_age_s,
+                self.cfg.odom_max_age_s,
+            );
+            if settled {
+                self.inspection_exec.commit_route_completion(now_s);
+            } else if self.inspection_exec.status().reason == b"route_stop_requested" {
+                self.inspection_exec.mark_stop_confirmation_failed(reason.as_bytes(), now_s);
+            }
+            return;
+        }
+        // The sensor clock may be simulation time. Use it for identity and use
+        // the original receive time for the executor's wall-clock age check.
+        let Some(pose) = self.pose_tf else { return };
+        if pose.stamp_s <= self.inspection_odom_stamp_s {
+            return;
+        }
+        self.inspection_odom_stamp_s = pose.stamp_s;
+        if self.inspection_exec.status().state == InspectionRunState::Settling as i32
+            && self.stop_evidence.odom_at_s == self.last_odom_mono_s
+        {
+            self.inspection_exec.on_arrival_sample(
+                ArrivalSample {
+                    sample_time_s: now_s - (mono_s - self.last_odom_mono_s),
+                    linear_speed_mps: self.stop_evidence.measured_linear_mps,
+                    angular_speed_radps: self.stop_evidence.measured_angular_rad_s,
+                },
+                now_s,
+            );
+        }
+    }
+
     fn tick_inspection(
         &mut self,
         now_s: f64,
@@ -1784,18 +1831,8 @@ impl NavdRuntime {
     ) {
         let active = self.inspection_exec.active();
         if active {
-            self.inspection_exec.tick(now_s);
-
-            if self.pose.is_some()
-                && self.inspection_exec.status().state == InspectionRunState::Settling as i32
-            {
-                let sample = ArrivalSample {
-                    sample_time_s: now_s,
-                    linear_speed_mps: linear_speed(self.measured_twist),
-                    angular_speed_radps: self.measured_twist.wz.abs(),
-                };
-                self.inspection_exec.on_arrival_sample(sample, now_s);
-            }
+            let mono_s = self.start_instant.elapsed().as_secs_f64();
+            self.advance_inspection(now_s, mono_s);
 
             if let Some(act) = self.inspection_exec.pending_action() {
                 let st = self.inspection_exec.status().clone();
@@ -1816,7 +1853,6 @@ impl NavdRuntime {
                 }
             }
 
-            let mono_s = self.start_instant.elapsed().as_secs_f64();
             let (gate_ready, _, _) = self.evaluate_gate(mono_s);
             if !self.inspection_goal_dispatched
                 && !self.estop
@@ -1854,10 +1890,6 @@ impl NavdRuntime {
                         }
                     }
                 }
-            }
-
-            if self.inspection_exec.route_completion_pending() {
-                self.inspection_exec.commit_route_completion(now_s);
             }
         }
 
@@ -3872,8 +3904,28 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             }
         }
 
-        if let Ok(Some((grid, _, _))) = exec_grid_sub.take_latest() {
-            rt.exec_grid = Some((grid, mono_s));
+        let grid_updated = match exec_grid_sub.take_latest() {
+            Ok(Some((grid, _, _))) => rt.receive_execution_grid(grid, mono_s),
+            _ => false,
+        };
+        if let Err(reason) = rt.check_grid_goal(mono_s, grid_updated) {
+            rt.fail_active_goal(reason, &goal_status_pub);
+            rt.smoother.reset();
+            status_dirty = true;
+        }
+        match rt.refresh_segment(mono_s, grid_updated) {
+            Ok(Some(path)) => rt.install_segment_path(path, &local_path_pub),
+            Ok(None) => {}
+            Err((state, reason)) => {
+                rt.cancel_active_segment(&reason, state, &seg_status_pub);
+                rt.clear_local_path(Some(&local_path_pub));
+                rt.smoother.reset();
+                rt.lifecycle_state = enums::NavigationLifecycle::FAILED;
+                rt.planning_state = enums::NavigationPlanningState::FAILED;
+                rt.execution_state = enums::NavigationExecutionState::IDLE;
+                rt.failure_code = reason;
+                status_dirty = true;
+            }
         }
 
         // 2. Process control commands & queries.
@@ -3933,35 +3985,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     let (feasible, reason, planner, pts) = if let Some(reason) = reject_reason {
                         (false, reason, "live_3d_gate".to_owned(), Vec::new())
                     } else {
-                        let exec_fresh = rt
-                            .exec_grid
-                            .as_ref()
-                            .filter(|(_, t)| mono_s - *t <= rt.cfg.segment_map_max_age_s.max(5.0));
-                        if let Some((grid, _)) = exec_fresh {
-                            match plan_execution_segment(
-                                grid,
-                                start_pos,
-                                [goal_xyz[0], goal_xyz[1]],
-                                rt.cfg.segment_risk_stop,
-                                45.0,
-                            ) {
+                        if let Some(plan) = rt.live_grid_path(mono_s, start_pos, goal_xyz) {
+                            match plan {
                                 Ok(pts) => (true, "ok".to_owned(), "live_exec_grid".to_owned(), pts),
-                                Err(err) => {
-                                    if dist_xy <= 5.0 {
-                                        if let Some(detour) = rt.scene.plan_local_detour(
-                                            start_pos,
-                                            start_yaw,
-                                            goal_xyz,
-                                            &rt.geofence,
-                                        ) {
-                                            (true, "local_detour".to_owned(), "local_detour_3d".to_owned(), detour)
-                                        } else {
-                                            (false, err, "live_exec_grid".to_owned(), Vec::new())
-                                        }
-                                    } else {
-                                        (false, err, "live_exec_grid".to_owned(), Vec::new())
-                                    }
-                                }
+                                Err(err) => (false, err, "live_exec_grid".to_owned(), Vec::new()),
                             }
                         } else if dist_xy <= 5.0 {
                             let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
@@ -4269,9 +4296,210 @@ mod tests {
         assert!(glass.get("lidar_peak_points").unwrap().is_null());
     }
 
+    fn settling_inspection() -> NavdRuntime {
+        use lingtu_inspection_core_rs::{Point, Route};
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let route = Route {
+            id: b"route".to_vec(),
+            name: b"Route".to_vec(),
+            map_id: b"factory".to_vec(),
+            map_content_epoch: 1,
+            points: vec![Point { id: b"meter".to_vec(), ..Default::default() }],
+            ..Default::default()
+        };
+        rt.inspection_exec
+            .start(route, b"task".to_vec(), b"start".to_vec(), b"factory", 1, 0.0)
+            .unwrap();
+        assert!(rt.inspection_exec.on_planning_started(0.1));
+        assert!(rt.inspection_exec.on_plan_ready(0.2));
+        rt.inspection_exec.on_goal_reached(1.0);
+        rt.pose = Some(([0.0; 3], 0.0));
+        rt
+    }
+
     #[test]
-    fn recovery_hint_uses_local_path() {
-        let mut goal = ActiveGoal {
+    fn inspection_requires_distinct_odometry() {
+        let mut rt = settling_inspection();
+        rt.last_odom_mono_s = 1.0;
+        rt.pose_tf = RigidTransform::from_pose_stamp(
+            &msg::Point::default(),
+            &msg::Quaternion { w: 1.0, ..Default::default() },
+            7.0,
+        );
+        rt.stop_evidence.on_odometry_twist([0.0; 3], [0.0; 3], 1.0);
+        for t in [1.0, 1.25, 1.50, 1.75] {
+            rt.advance_inspection(t, t);
+        }
+        assert_eq!(rt.inspection_exec.status().state, InspectionRunState::Settling as i32);
+        rt.advance_inspection(11.1, 11.1);
+        assert_eq!(rt.inspection_exec.status().reason, b"settling_timeout");
+    }
+
+    #[test]
+    fn inspection_requires_confirmed_stop() {
+        let mut rt = settling_inspection();
+        for t in [1.0, 1.25, 1.50] {
+            rt.last_odom_mono_s = t;
+            rt.pose_tf = RigidTransform::from_pose_stamp(
+                &msg::Point::default(),
+                &msg::Quaternion { w: 1.0, ..Default::default() },
+                7.0 + t,
+            );
+            rt.stop_evidence.on_odometry_twist([0.0; 3], [0.0; 3], t);
+            rt.advance_inspection(t, t);
+        }
+        rt.advance_inspection(1.51, 1.51);
+        assert!(rt.inspection_exec.route_completion_pending());
+        rt.stop_evidence.on_cmd_published(true);
+        rt.advance_inspection(1.52, 1.52);
+        assert!(rt.inspection_exec.route_completion_pending());
+        rt.stop_evidence.on_driver_state(
+            &msg::DriverControlState {
+                connected: true,
+                zero_output: true,
+                ready: true,
+                ..Default::default()
+            },
+            1.53,
+        );
+        rt.advance_inspection(1.54, 1.54);
+        assert_eq!(rt.inspection_exec.status().state, InspectionRunState::Succeeded as i32);
+    }
+
+    #[test]
+    fn live_grid_rejection_is_authoritative() {
+        let mut rt = NavdRuntime::new(NavdConfig {
+            segment_map_max_age_s: 0.35,
+            ..Default::default()
+        });
+        let start = [0.0625, 0.0625, 0.3];
+        let goal = [0.5625, 0.0625, 0.3];
+        assert!(rt.live_grid_path(1.0, start, goal).is_none());
+        rt.exec_grid = Some((
+            msg::ExplorationExecutionGrid {
+                header: now_header("map"),
+                info: msg::MapMetaData {
+                    width: 5,
+                    height: 1,
+                    resolution: 0.125,
+                    ..Default::default()
+                },
+                occupancy: vec![0; 5],
+                terrain_cost: vec![0, 0, 41, 0, 0],
+                terrain_risk_ready: true,
+                live: true,
+                ..Default::default()
+            },
+            1.0,
+        ));
+        assert_eq!(rt.live_grid_path(1.1, start, goal).unwrap().unwrap_err(), "segment_no_path");
+        assert_eq!(
+            rt.live_grid_path(1.4, start, goal).unwrap().unwrap_err(),
+            "execution_grid_stale"
+        );
+        rt.exec_grid.as_mut().unwrap().0.terrain_risk_ready = false;
+        assert_eq!(
+            rt.live_grid_path(1.1, start, goal).unwrap().unwrap_err(),
+            "terrain_risk_not_ready"
+        );
+    }
+
+    #[test]
+    fn grid_replay_expires() {
+        let mut rt = NavdRuntime::new(NavdConfig {
+            segment_map_max_age_s: 0.35,
+            ..Default::default()
+        });
+        let mut grid = msg::ExplorationExecutionGrid {
+            header: now_header("map"),
+            session_id: "a".into(),
+            reset_epoch: 2,
+            generation: 8,
+            ..Default::default()
+        };
+        assert!(rt.receive_execution_grid(grid.clone(), 1.0));
+        for (epoch, generation) in [(2, 8), (2, 7), (1, 15)] {
+            grid.header.stamp.sec += 1;
+            grid.reset_epoch = epoch;
+            grid.generation = generation;
+            assert!(!rt.receive_execution_grid(grid.clone(), 1.3));
+        }
+        assert_eq!(
+            rt.live_grid_path(1.4, [0.0; 3], [1.0; 3]).unwrap().unwrap_err(),
+            "execution_grid_stale"
+        );
+        grid.reset_epoch = 3;
+        grid.generation = 1;
+        assert!(rt.receive_execution_grid(grid, 1.5));
+    }
+
+    #[test]
+    fn active_segment_reroutes_or_stops() {
+        let mut rt = NavdRuntime::new(NavdConfig {
+            segment_map_max_age_s: 0.35,
+            ..Default::default()
+        });
+        let start = [0.0625, 0.1875, 0.3];
+        let target = [0.5625, 0.1875, 0.3];
+        rt.pose = Some((start, 0.0));
+        rt.tracker.set_path(vec![start, target], 0.05, 0.2);
+        rt.active_segment = Some(ActiveSegment {
+            request_id: "seg".into(),
+            session_id: "a".into(),
+            reset_epoch: 1,
+            generation: 1,
+            live: true,
+        });
+        rt.exec_grid = Some((
+            msg::ExplorationExecutionGrid {
+                header: now_header("map"),
+                info: msg::MapMetaData {
+                    width: 5,
+                    height: 3,
+                    resolution: 0.125,
+                    ..Default::default()
+                },
+                occupancy: vec![0; 15],
+                terrain_cost: vec![0; 15],
+                terrain_risk_ready: true,
+                session_id: "a".into(),
+                reset_epoch: 1,
+                generation: 2,
+                live: true,
+                ..Default::default()
+            },
+            1.0,
+        ));
+        rt.exec_grid.as_mut().unwrap().0.terrain_cost[7] = 50;
+        assert!(rt.refresh_segment(1.1, true).unwrap().is_none());
+        rt.exec_grid.as_mut().unwrap().0.terrain_cost[7] = 51;
+        rt.cfg.segment_max_waypoints = 3;
+        assert_eq!(
+            rt.refresh_segment(1.1, true).unwrap_err().1,
+            "segment_exceeds_max_waypoints"
+        );
+        rt.cfg.segment_max_waypoints = 4;
+        let reroute = rt.refresh_segment(1.1, true).unwrap().unwrap();
+        assert!(reroute.iter().any(|p| p[1] != start[1]));
+        assert_eq!(reroute.last(), Some(&target));
+        rt.tracker.set_path(reroute, 0.05, 0.2);
+        let grid = &mut rt.exec_grid.as_mut().unwrap().0;
+        grid.occupancy[2] = 100;
+        grid.occupancy[12] = 255;
+        assert_eq!(rt.refresh_segment(1.2, true).unwrap_err().0, SEGMENT_STATE_FAILED);
+        rt.exec_grid.as_mut().unwrap().0.reset_epoch = 2;
+        assert_eq!(
+            rt.refresh_segment(1.2, true).unwrap_err().0,
+            SEGMENT_STATE_STALE_BINDING
+        );
+        assert_eq!(
+            rt.refresh_segment(1.4, false).unwrap_err().1,
+            "execution_grid_stale"
+        );
+    }
+
+    fn sample_goal() -> ActiveGoal {
+        ActiveGoal {
             task_id: "t1".to_owned(),
             request_id: "r1".to_owned(),
             goal_epoch: 1,
@@ -4287,10 +4515,60 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn grid_goal_keeps_binding() {
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let pos = [0.3125, 0.0625, 0.3];
+        let target = [0.5625, 0.0625, 0.3];
+        rt.pose = Some((pos, 0.0));
+        rt.tracker
+            .set_path(vec![[0.0625, 0.0625, 0.3], pos, target], 0.05, 0.2);
+        rt.active_goal = Some(ActiveGoal {
+            goal_xyz: target,
+            execution_map: Some(("a".into(), 2)),
+            ..sample_goal()
+        });
+        let grid = msg::ExplorationExecutionGrid {
+            header: now_header("map"),
+            info: msg::MapMetaData {
+                width: 5,
+                height: 1,
+                resolution: 0.125,
+                ..Default::default()
+            },
+            session_id: "a".into(),
+            reset_epoch: 2,
+            generation: 4,
+            occupancy: vec![255, 100, 0, 0, 0],
+            terrain_cost: vec![0, 0, 0, 50, 0],
+            terrain_risk_ready: true,
+            live: true,
+            ..Default::default()
         };
+        rt.receive_execution_grid(grid, 1.0);
+        assert!(rt.check_grid_goal(1.1, true).is_ok());
+        assert!(!rt.detour_allowed(1.1, pos, &[target]));
+        rt.exec_grid.as_mut().unwrap().0.terrain_cost[3] = 40;
+        assert!(rt.detour_allowed(1.1, pos, &[target]));
+        rt.exec_grid.as_mut().unwrap().0.terrain_cost[3] = 51;
+        assert_eq!(rt.check_grid_goal(1.1, true), Err("execution_grid_path_blocked"));
+        rt.exec_grid.as_mut().unwrap().0.reset_epoch = 3;
+        assert_eq!(rt.check_grid_goal(1.1, true), Err("binding_mismatch"));
+        assert_eq!(rt.check_grid_goal(1.4, false), Err("execution_grid_stale"));
+        rt.active_goal.as_mut().unwrap().execution_map = None;
+        assert!(rt.check_grid_goal(1.4, true).is_ok());
+    }
+
+    #[test]
+    fn recovery_hint_uses_local_path() {
+        let mut goal = sample_goal();
         assert_eq!(recovery_goal_hint(&goal, [0.0, 0.0, 0.0]), [0.0, 5.0, 0.0]);
 
         goal.set_reference_path(vec![
@@ -4637,6 +4915,7 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -4696,7 +4975,7 @@ mod tests {
                 },
             },
             occupancy: occ,
-            terrain_cost: Vec::new(),
+            terrain_cost: vec![0; w * h],
             session_id: "s".to_owned(),
             reset_epoch: 1,
             generation: 1,
@@ -4712,7 +4991,7 @@ mod tests {
             &grid,
             [2.5, 4.0, 0.45],
             0.0,
-            0.75,
+            cfg.segment_risk_resume,
             8.0,
             1.1,
             &[],
@@ -4744,7 +5023,7 @@ mod tests {
             &grid,
             [2.5, 4.0, 0.45],
             0.0,
-            0.75,
+            cfg.segment_risk_resume,
             8.0,
             1.1,
             &old_views,
@@ -4805,7 +5084,7 @@ mod tests {
             &grid,
             [6.0, 6.0, 0.45],
             0.0,
-            0.85,
+            cfg.segment_risk_resume,
             8.0,
             1.1,
             &[],
@@ -4821,7 +5100,7 @@ mod tests {
             &grid,
             [6.0, 6.0, 0.45],
             0.0,
-            0.85,
+            cfg.segment_risk_resume,
             8.0,
             1.1,
             &[],
@@ -4987,6 +5266,7 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),

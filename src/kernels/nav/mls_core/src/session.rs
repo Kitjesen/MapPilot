@@ -866,6 +866,237 @@ pub struct PlannerSession {
     inner: Mutex<SessionInner>,
 }
 
+fn collect_live_cells(
+    prep: &PreparedState,
+    live_cols: &[[f64; 4]],
+    mut accept_xy: impl FnMut(f64, f64) -> bool,
+) -> std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> {
+    let res = prep.resolution;
+    let index = prep
+        .state
+        .geometry_index
+        .get_or_init(|| crate::route_check::Index::new(&prep.state));
+    let clearance_cells = prep.state.surface_config.clearance_cells.max(1);
+
+    let mut filtered: std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> =
+        std::collections::HashMap::new();
+    for &[wx, wy, min_z, max_z] in live_cols {
+        if !wx.is_finite()
+            || !wy.is_finite()
+            || !min_z.is_finite()
+            || !max_z.is_finite()
+            || min_z > max_z
+            || !accept_xy(wx, wy)
+        {
+            continue;
+        }
+        let cx = (wx / res).floor() as i32;
+        let cy = (wy / res).floor() as i32;
+        // Match pcd.rs voxelization `floor(z/res - 0.5)`: for 0.20 m voxels and live
+        // obstacles >= ground_z + 0.22 m, z_lo_cell stays strictly above the static floor.
+        let z_lo_cell = (min_z / res - 0.5).floor() as i32;
+        let z_hi_cell = ((max_z / res - 0.5).floor() as i32).max(z_lo_cell + clearance_cells);
+        let mut in_static_map = false;
+        'static_nb: for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(levels) = index.occupied_levels(cx + dx, cy + dy) {
+                    if levels.iter().any(|&oz| oz >= z_lo_cell && oz <= z_hi_cell) {
+                        in_static_map = true;
+                        break 'static_nb;
+                    }
+                }
+            }
+        }
+        if in_static_map {
+            continue;
+        }
+        filtered
+            .entry((cx, cy))
+            .and_modify(|e| {
+                e.2 = e.2.min(min_z);
+                e.3 = e.3.max(max_z);
+            })
+            .or_insert((wx, wy, min_z, max_z));
+    }
+    filtered
+}
+
+// Merge contiguous live obstacle cells into compact axis-aligned strips (X-runs, then matching
+// Y-adjacent runs) so long unmapped walls compress into a handful of exact AABBs.
+fn merge_live_cells_to_aabbs(
+    filtered: &std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)>,
+    res: f64,
+) -> Vec<LtMlsMetricRegion> {
+    let mut cells: Vec<(i32, i32, f64, f64)> = filtered
+        .iter()
+        .map(|(&(cx, cy), &(_, _, min_z, max_z))| (cy, cx, min_z, max_z))
+        .collect();
+    cells.sort_unstable_by_key(|&(cy, cx, _, _)| (cy, cx));
+
+    let mut runs: Vec<(i32, i32, i32, f64, f64)> = Vec::new();
+    for (cy, cx, min_z, max_z) in cells {
+        if let Some(last) = runs.last_mut() {
+            if last.2 == cy && cx == last.1 + 1 {
+                last.1 = cx;
+                last.3 = last.3.min(min_z);
+                last.4 = last.4.max(max_z);
+                continue;
+            }
+        }
+        runs.push((cx, cx, cy, min_z, max_z));
+    }
+    runs.sort_unstable_by_key(|&(x0, x1, cy, _, _)| (x0, x1, cy));
+
+    let mut rects: Vec<(i32, i32, i32, i32, f64, f64)> = Vec::new();
+    for (x0, x1, cy, min_z, max_z) in runs {
+        if let Some(last) = rects.last_mut() {
+            if last.0 == x0 && last.1 == x1 && cy == last.3 + 1 {
+                last.3 = cy;
+                last.4 = last.4.min(min_z);
+                last.5 = last.5.max(max_z);
+                continue;
+            }
+        }
+        rects.push((x0, x1, cy, cy, min_z, max_z));
+    }
+
+    rects
+        .into_iter()
+        .map(|(x0, x1, y0, y1, min_z, max_z)| LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: x0 as f64 * res,
+                y: y0 as f64 * res,
+                z: min_z - 0.05,
+            },
+            max: LtMlsPoint {
+                x: (x1 + 1) as f64 * res,
+                y: (y1 + 1) as f64 * res,
+                z: max_z + 0.05,
+            },
+        })
+        .collect()
+}
+
+// Keep `start` clear of an AABB inflated by `reach` without punching a hole through adjacent
+// narrow-corridor side walls: split long strips around `start`, then push only the near face.
+fn trim_aabb_clear_of_start(
+    reg: LtMlsMetricRegion,
+    start: LtMlsPoint,
+    reach: f64,
+    res: f64,
+    out: &mut Vec<LtMlsMetricRegion>,
+) {
+    let pad = reach + 0.02;
+    let overlaps = |r: LtMlsMetricRegion| {
+        start.x >= r.min.x - pad
+            && start.x <= r.max.x + pad
+            && start.y >= r.min.y - pad
+            && start.y <= r.max.y + pad
+    };
+    if !overlaps(reg) {
+        out.push(reg);
+        return;
+    }
+
+    let split_pad = pad + res;
+    let mut mid = reg;
+    if (reg.max.x - reg.min.x) >= (reg.max.y - reg.min.y) {
+        let sx0 = start.x - split_pad;
+        let sx1 = start.x + split_pad;
+        if reg.min.x < sx0 {
+            let mut left = reg;
+            left.max.x = sx0.min(reg.max.x);
+            out.push(left);
+            mid.min.x = sx0;
+        }
+        if reg.max.x > sx1 {
+            let mut right = reg;
+            right.min.x = sx1.max(reg.min.x);
+            out.push(right);
+            mid.max.x = sx1;
+        }
+    } else {
+        let sy0 = start.y - split_pad;
+        let sy1 = start.y + split_pad;
+        if reg.min.y < sy0 {
+            let mut south = reg;
+            south.max.y = sy0.min(reg.max.y);
+            out.push(south);
+            mid.min.y = sy0;
+        }
+        if reg.max.y > sy1 {
+            let mut north = reg;
+            north.min.y = sy1.max(reg.min.y);
+            out.push(north);
+            mid.max.y = sy1;
+        }
+    }
+    if mid.min.x > mid.max.x || mid.min.y > mid.max.y {
+        return;
+    }
+    if !overlaps(mid) {
+        out.push(mid);
+        return;
+    }
+
+    let cx = 0.5 * (mid.min.x + mid.max.x);
+    let cy = 0.5 * (mid.min.y + mid.max.y);
+    let (push_x, cand_x) = if cx >= start.x {
+        let nx = start.x + pad;
+        let mut c = mid;
+        c.min.x = nx;
+        c.max.x = mid.max.x.max(nx);
+        ((nx - mid.min.x).max(0.0), c)
+    } else {
+        let nx = start.x - pad;
+        let mut c = mid;
+        c.max.x = nx;
+        c.min.x = mid.min.x.min(nx);
+        ((mid.max.x - nx).max(0.0), c)
+    };
+    let (push_y, cand_y) = if cy >= start.y {
+        let ny = start.y + pad;
+        let mut c = mid;
+        c.min.y = ny;
+        c.max.y = mid.max.y.max(ny);
+        ((ny - mid.min.y).max(0.0), c)
+    } else {
+        let ny = start.y - pad;
+        let mut c = mid;
+        c.max.y = ny;
+        c.min.y = mid.min.y.min(ny);
+        ((mid.max.y - ny).max(0.0), c)
+    };
+
+    let (best_push, best_cand) = if push_x <= push_y {
+        (push_x, cand_x)
+    } else {
+        (push_y, cand_y)
+    };
+    // Drop only true self-overlap centered on the robot; walls beside start trim cleanly.
+    if best_push <= reach + 0.25 {
+        out.push(best_cand);
+    }
+}
+
+fn aabb_dist_sq_xy(reg: LtMlsMetricRegion, p: LtMlsPoint) -> f64 {
+    let dx = if p.x < reg.min.x {
+        reg.min.x - p.x
+    } else if p.x > reg.max.x {
+        p.x - reg.max.x
+    } else {
+        0.0
+    };
+    let dy = if p.y < reg.min.y {
+        reg.min.y - p.y
+    } else if p.y > reg.max.y {
+        p.y - reg.max.y
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
 impl PlannerSession {
     pub fn new(cache_dir: Option<PathBuf>) -> Self {
         let cache_dir = cache_dir.filter(|p| !p.as_os_str().is_empty());
@@ -1197,56 +1428,11 @@ impl PlannerSession {
         let reach = sanitized.robot_radius;
         // Include half-voxel snap offset so cell_ground_point(start) stays clear of AABBs.
         let start_margin = 0.5 * res + 0.05;
-        let index = prep
-            .state
-            .geometry_index
-            .get_or_init(|| crate::route_check::Index::new(&prep.state));
-        let clearance_cells = prep.state.surface_config.clearance_cells.max(1);
-
-        let mut filtered: std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> =
-            std::collections::HashMap::new();
-        for &[wx, wy, min_z, max_z] in live_cols {
-            if !wx.is_finite()
-                || !wy.is_finite()
-                || !min_z.is_finite()
-                || !max_z.is_finite()
-                || min_z > max_z
-            {
-                continue;
-            }
+        let filtered = collect_live_cells(prep, live_cols, |wx, wy| {
             let cheb = (wx - start.x).abs().max((wy - start.y).abs());
             let box_clearance = cheb - reach - start_margin;
-            if !box_clearance.is_finite() || box_clearance < 0.08 {
-                continue;
-            }
-            let cx = (wx / res).floor() as i32;
-            let cy = (wy / res).floor() as i32;
-            // Match pcd.rs voxelization `floor(z/res - 0.5)`: for 0.20 m voxels and live
-            // obstacles >= ground_z + 0.22 m, z_lo_cell stays strictly above the static floor.
-            let z_lo_cell = (min_z / res - 0.5).floor() as i32;
-            let z_hi_cell = ((max_z / res - 0.5).floor() as i32).max(z_lo_cell + clearance_cells);
-            let mut in_static_map = false;
-            'static_nb: for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(levels) = index.occupied_levels(cx + dx, cy + dy) {
-                        if levels.iter().any(|&oz| oz >= z_lo_cell && oz <= z_hi_cell) {
-                            in_static_map = true;
-                            break 'static_nb;
-                        }
-                    }
-                }
-            }
-            if in_static_map {
-                continue;
-            }
-            filtered
-                .entry((cx, cy))
-                .and_modify(|e| {
-                    e.2 = e.2.min(min_z);
-                    e.3 = e.3.max(max_z);
-                })
-                .or_insert((wx, wy, min_z, max_z));
-        }
+            box_clearance.is_finite() && box_clearance >= 0.08
+        });
 
         if filtered.is_empty() {
             return Vec::new();
@@ -1334,6 +1520,62 @@ impl PlannerSession {
             .take(max_regions)
             .map(|(_, r)| r)
             .collect()
+    }
+
+    /// Filter live obstacle columns against the static map and merge them into compact
+    /// non-puncturing AABBs (`LtMlsMetricRegion`) that preserve adjacent narrow-corridor walls.
+    pub fn filter_live_obstacles_to_aabbs(
+        &self,
+        map_id: &str,
+        content_epoch: i64,
+        start: LtMlsPoint,
+        options: &LtMlsPlannerConfig,
+        live_cols: &[[f64; 4]],
+        max_regions: usize,
+    ) -> Vec<LtMlsMetricRegion> {
+        if map_id.is_empty()
+            || content_epoch <= 0
+            || live_cols.is_empty()
+            || max_regions == 0
+            || !start.finite()
+        {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.map_loaded
+            || inner.map_identity.map_id != map_id
+            || inner.map_identity.content_epoch != content_epoch
+        {
+            return Vec::new();
+        }
+        let Some(ref prep) = inner.prepared else {
+            return Vec::new();
+        };
+        let res = prep.resolution;
+        if !res.is_finite() || res <= 0.0 {
+            return Vec::new();
+        }
+        let sanitized = sanitize_planner_config(options);
+        let reach = sanitized.robot_radius;
+        // Drop only self-hull overlap noise; walls outside the core body are face-trimmed below.
+        let self_r = (0.25_f64).min(reach * 0.75);
+        let filtered = collect_live_cells(prep, live_cols, |wx, wy| {
+            (wx - start.x).abs() > self_r || (wy - start.y).abs() > self_r
+        });
+        if filtered.is_empty() {
+            return Vec::new();
+        }
+
+        let merged = merge_live_cells_to_aabbs(&filtered, res);
+        let mut trimmed = Vec::with_capacity(merged.len() + 4);
+        for reg in merged {
+            trim_aabb_clear_of_start(reg, start, reach, res, &mut trimmed);
+        }
+        trimmed.sort_unstable_by(|a, b| {
+            aabb_dist_sq_xy(*a, start).total_cmp(&aabb_dist_sq_xy(*b, start))
+        });
+        trimmed.truncate(max_regions);
+        trimmed
     }
 
     pub fn stats(&self) -> SessionStats {
@@ -1974,6 +2216,99 @@ mod tests {
             strip.iter().all(|r| r.radius_xy_m <= 0.21),
             "compact live regions must cap half-span <= 0.21 m, got {strip:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Unmapped 1.6 m wide x 3.5 m deep U-trap around start (including wall-grazing offset)
+    // must compress into compact AABBs and force escape out the mouth without wall piercing.
+    #[test]
+    fn live_aabbs_seal_narrow_utrap() {
+        let dir = temp_dir("narrow_utrap_aabbs");
+        let pcd = dir.join("room.pcd");
+        let mut pts = Vec::new();
+        for ix in 20..=70 {
+            for iy in -15..=15 {
+                pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, 0.0]);
+            }
+        }
+        write_ascii_pcd(&pcd, &pts);
+
+        let session = PlannerSession::new(Some(dir.join(".nav")));
+        let id = MapIdentity::new("utrap_room", 1, "map");
+        let mut cfg = test_cfg();
+        cfg.robot_radius = 0.40;
+        session.prepare(&pcd, &id, &cfg, || false).unwrap();
+
+        let mut live_cols = Vec::new();
+        // South & north inner faces at y = -0.70, +0.70 for x in [6.50, 9.90]; back at x = 9.90.
+        for ix in 32..=49 {
+            let wx = (ix as f64 + 0.5) * 0.20;
+            live_cols.push([wx, -0.70, 0.25, 1.35]);
+            live_cols.push([wx, 0.70, 0.25, 1.35]);
+        }
+        for iy in -4..=3 {
+            let wy = (iy as f64 + 0.5) * 0.20;
+            live_cols.push([9.90, wy, 0.25, 1.35]);
+        }
+
+        for start_pt in [
+            LtMlsPoint { x: 8.26, y: 0.11, z: 0.35 },
+            LtMlsPoint { x: 8.26, y: 0.25, z: 0.35 },
+        ] {
+            let aabbs = session.filter_live_obstacles_to_aabbs(
+                "utrap_room",
+                1,
+                start_pt,
+                &cfg,
+                &live_cols,
+                128,
+            );
+            assert!(
+                aabbs.len() <= 8,
+                "8.6 m U-trap should merge into <=8 AABBs, got {}",
+                aabbs.len()
+            );
+            let req = PlanRequest {
+                start: pose(start_pt.x, start_pt.y, start_pt.z),
+                goal: pose(12.5, 0.0, 0.35),
+                options: cfg,
+                temporary_overlay: TemporaryOverlay::default(),
+            };
+            let planned = session.run(&pcd, &id, &req, &aabbs, || false).unwrap();
+            assert!(
+                planned.ok && planned.reached_goal,
+                "start {start_pt:?} must escape U-trap cleanly, got {planned:?}"
+            );
+            let min_x = planned
+                .path
+                .iter()
+                .map(|p| p.point.x)
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_x < 6.40,
+                "route from {start_pt:?} must back out past U-trap mouth x=6.40 (min_x={min_x:.2}, path={:?})",
+                planned
+                    .path
+                    .iter()
+                    .map(|p| (p.point.x, p.point.y))
+                    .collect::<Vec<_>>()
+            );
+            // Every segment crossing |y| >= 0.70 must do so strictly outside x in [6.40, 10.00].
+            for w in planned.path.windows(2) {
+                let (a, b) = (w[0].point, w[1].point);
+                if (a.y.abs() < 0.70) != (b.y.abs() < 0.70) {
+                    let cross_x = 0.5 * (a.x + b.x);
+                    assert!(
+                        cross_x < 6.35 || cross_x > 10.05,
+                        "segment ({:.2},{:.2})->({:.2},{:.2}) pierced U-trap side wall",
+                        a.x,
+                        a.y,
+                        b.x,
+                        b.y
+                    );
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

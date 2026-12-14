@@ -2001,12 +2001,12 @@ fn go2_stale_state_tilt_and_imu_faults() {
         vec!["stop", "get", "disable", "get"]
     );
 
-    // Combined roll/pitch exceeds 30 deg tilt limit even though each axis is below it.
+    // Combined roll/pitch exceeds the (30 deg roll, 45 deg pitch) envelope even though each axis is below its own limit.
     let (mut body, sdk, telemetry) = make_mock_go2();
     assert!(body.refresh().state.ready);
     telemetry.on_sport(Go2SportSample {
-        roll: 0.4,
-        pitch: 0.4,
+        roll: 0.45,
+        pitch: 0.55,
         ..default_go2_sport()
     });
     assert!(!body.health().healthy);
@@ -2146,8 +2146,8 @@ fn go2_joint_telemetry_order_dedup_nan_and_expiry() {
 fn go2_hardware_telemetry_projection() {
     let (body, _sdk, telemetry) = make_mock_go2();
     telemetry.on_sport(Go2SportSample {
-        roll: 0.4,
-        pitch: 0.4,
+        roll: 0.45,
+        pitch: 0.55,
         ..default_go2_sport()
     });
     let mut low = Go2LowSample {
@@ -2163,11 +2163,40 @@ fn go2_hardware_telemetry_projection() {
     telemetry.on_low(low);
 
     let st = body.state();
-    assert!((st.telemetry.roll_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
-    assert!((st.telemetry.pitch_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.roll_deg.unwrap() - 0.45_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.pitch_deg.unwrap() - 0.55_f64.to_degrees()).abs() < 1e-4);
     assert_eq!(st.telemetry.fault_recoverable, Some(true));
     assert_eq!(st.telemetry.battery_soc_pct, Some(64.0));
     assert!((st.telemetry.battery_voltage_v.unwrap() - 29.4).abs() < 1e-4);
     assert!((st.telemetry.battery_current_a.unwrap() - (-3.2)).abs() < 1e-4);
     assert!((st.telemetry.max_motor_temp_c.unwrap() - 52.5).abs() < 1e-4);
+}
+
+// Stair pitch (34 deg + 5 deg roll) stays ready while excessive roll (32 deg) or pitch (47 deg) faults.
+#[test]
+fn go2_stair_pitch_vs_roll_tilt() {
+    let (mut body, _sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+
+    for (roll_deg, pitch_deg) in [(5.0_f32, 34.0_f32), (-5.0_f32, -34.0_f32)] {
+        telemetry.on_sport(Go2SportSample {
+            roll: roll_deg.to_radians(),
+            pitch: pitch_deg.to_radians(),
+            ..default_go2_sport()
+        });
+        assert!(body.health().healthy, "stair attitude ({roll_deg}, {pitch_deg}) must stay healthy");
+        assert!(body.refresh().state.ready, "stair attitude ({roll_deg}, {pitch_deg}) must stay ready");
+    }
+
+    for (roll_deg, pitch_deg) in [(32.0_f32, 0.0_f32), (0.0_f32, 47.0_f32)] {
+        telemetry.on_sport(Go2SportSample {
+            roll: roll_deg.to_radians(),
+            pitch: pitch_deg.to_radians(),
+            ..default_go2_sport()
+        });
+        let health = body.health();
+        assert!(!health.healthy, "excessive attitude ({roll_deg}, {pitch_deg}) must fault");
+        assert_eq!(health.reason, "tilt_limit_exceeded");
+        assert!(!body.refresh().state.ready);
+    }
 }

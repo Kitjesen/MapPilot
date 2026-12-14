@@ -1,5 +1,103 @@
 use super::*;
 
+fn rolling_grid(width: u32, height: u32) -> msg::ExplorationExecutionGrid {
+    let cells = (width * height) as usize;
+    msg::ExplorationExecutionGrid {
+        header: msg::Header { frame_id: "map".into(), ..Default::default() },
+        info: msg::MapMetaData { width, height, resolution: 0.125, ..Default::default() },
+        occupancy: vec![0; cells],
+        terrain_cost: vec![0; cells],
+        terrain_risk_ready: true,
+        live: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn rolling_threshold_config() {
+    let args = |stop: &str, resume: &str| {
+        NavdConfig::parse_args(&[
+            "--segment-risk-stop".into(), stop.into(),
+            "--segment-risk-resume".into(), resume.into(),
+        ])
+    };
+    let cfg = args("60", "45").unwrap().unwrap();
+    assert_eq!((cfg.segment_risk_stop, cfg.segment_risk_resume), (60.0, 45.0));
+    for (stop, resume) in [("50", "51"), ("101", "40"), ("NaN", "0"), ("40", "-1")] {
+        assert!(args(stop, resume).is_err());
+    }
+}
+
+#[test]
+fn rolling_risk_units() {
+    let mut grid = rolling_grid(5, 1);
+    for (limit, cost) in [
+        (50.0, 60), (50.0, 49), (50.0, 50), (50.0, 51), (50.0, 80),
+        (0.0, 1), (0.0, 0), (40.0, 41), (40.0, 40),
+    ] {
+        grid.terrain_cost[2] = cost;
+        let path = plan_execution_segment(&grid, [0.0625, 0.0625, 0.3], [0.5625, 0.0625], limit, 5.0);
+        assert_eq!(path.is_ok(), f64::from(cost) <= limit, "limit {limit}, cost {cost}: {path:?}");
+    }
+}
+
+#[test]
+fn rolling_rejects_missing_costs() {
+    let mut grid = rolling_grid(5, 1);
+    grid.terrain_cost.pop();
+    let result = plan_execution_segment(&grid, [0.0625, 0.0625, 0.3], [0.5625, 0.0625], 50.0, 5.0);
+    assert_eq!(result.unwrap_err(), "terrain_cost_grid_invalid");
+}
+
+#[test]
+fn rolling_rejects_unsafe_endpoints() {
+    for (occ, cost) in [(100, 0), (255, 0), (0, 100)] {
+        let mut grid = rolling_grid(5, 1);
+        grid.occupancy[4] = occ;
+        grid.terrain_cost[4] = cost;
+        for start in [0.0625, 0.4375] {
+            let result = plan_execution_segment(&grid, [start, 0.0625, 0.3], [0.5625, 0.0625], 50.0, 5.0);
+            assert_eq!(result.unwrap_err(), "segment_target_not_traversable");
+        }
+        let backwards = plan_execution_segment(&grid, [0.5625, 0.0625, 0.3], [0.0625, 0.0625], 50.0, 5.0);
+        assert_eq!(backwards.unwrap_err(), "segment_start_not_traversable");
+    }
+}
+
+#[test]
+fn rolling_preserves_tight_corner() {
+    let mut grid = rolling_grid(2, 2);
+    grid.occupancy[2] = 100;
+    let path = plan_execution_segment(&grid, [0.0625, 0.0625, 0.3], [0.1875, 0.1875], 50.0, 5.0).unwrap();
+    assert_eq!(path, [[0.0625, 0.0625, 0.3], [0.1875, 0.0625, 0.3], [0.1875, 0.1875, 0.3]]);
+}
+
+#[test]
+fn rolling_route_limits() {
+    let mut grid = rolling_grid(5, 3);
+    grid.terrain_cost[7] = 60;
+    // The straight-line distance is exactly 0.5 m, the only safe detour is longer.
+    let result = plan_execution_segment(&grid, [0.0625, 0.1875, 0.3], [0.5625, 0.1875], 40.0, 0.5);
+    assert_eq!(result.unwrap_err(), "segment_exceeds_max_distance");
+}
+
+#[test]
+fn rolling_waypoint_minimum() {
+    assert!(NavdConfig::parse_args(&["--segment-max-waypoints".into(), "1".into()]).is_err());
+}
+
+#[test]
+fn rolling_follows_detour() {
+    let mut grid = rolling_grid(5, 3);
+    grid.terrain_cost[7] = 60;
+    let path = plan_execution_segment(&grid, [0.0625, 0.1875, 0.3], [0.5625, 0.1875], 50.0, 5.0).unwrap();
+    assert!(path.iter().any(|p| p[1] != 0.1875), "{path:?}");
+    grid.occupancy[2] = 255;
+    grid.occupancy[12] = 100;
+    let blocked = plan_execution_segment(&grid, [0.0625, 0.1875, 0.3], [0.5625, 0.1875], 50.0, 5.0);
+    assert_eq!(blocked.unwrap_err(), "segment_no_path");
+}
+
 #[test]
 fn op_authority_estop_and_epoch() {
     let mut auth = OperatorAuthority::default();
@@ -2624,4 +2722,91 @@ fn chassis_core_filters_self_hit() {
         });
     assert!(pose_ok, "robot pose should remain clear of under-chassis self-hit");
     assert!(!ext_ok, "external obstacle near robot must still block");
+}
+
+// ObstacleScene3D cross-checks MotionLayer against persistent LocalObstacleMap L_MAX so a low
+// static barrier never fires dynamic predictions while a real moving pedestrian still predicts.
+#[test]
+fn scene_rejects_persistent_static_keeps_mover() {
+    let cfg = NavdConfig::default();
+    let origin = [0.0, 0.0, 0.50];
+    let mut scene = ObstacleScene3D::new(&cfg);
+    // Warm up a static low barrier along x = 1.4..2.2, y = -0.15..0.15, z = 0.20..0.38 so
+    // LocalObstacleMap saturates to L_MAX while free air at y = 0.50..1.40 is ray-cleared.
+    let mut warmup = Vec::new();
+    for ix in 0..17 {
+        let x = 1.4 + ix as f32 * 0.05;
+        for iy in -3..=3 {
+            let y = iy as f32 * 0.05;
+            for iz in 0..4 {
+                warmup.push([x, y, 0.20 + iz as f32 * 0.05]);
+            }
+        }
+    }
+    for iy in 6..=56 {
+        let y = iy as f32 * 0.05;
+        for iz in 0..=24 {
+            let z = 0.08 + iz as f32 * 0.08;
+            warmup.push([4.2, y, z]);
+        }
+    }
+    for k in 0..4 {
+        let t = 1.0 + k as f64 * 0.2;
+        let cloud = make_test_cloud(&warmup, t);
+        scene.ingest_cloud_transformed(origin, &cloud, None, None, t, t);
+    }
+
+    // Confirm barrier sits at saturated L_MAX in LocalObstacleMap.
+    assert!(scene.is_saturated_static_near(1.8, 0.0, 0.25));
+
+    // Wait 0.6 s (> MotionLayer 0.45 s decay_s) and sweep 1 stray ray across the barrier
+    // (1 miss leaves LocalObstacleMap >= L_OCC_EXIT, then re-hit saturates L_MAX again, while
+    // MotionLayer erased the Static barrier and saw free air -> only L_MAX check kills phantom).
+    let mut stray = Vec::new();
+    for iy in -3..=3 {
+        stray.push([4.2, iy as f32 * 0.05, 0.28]);
+    }
+    let stray_cloud = make_test_cloud(&stray, 2.2);
+    scene.ingest_cloud_transformed(origin, &stray_cloud, None, None, 2.2, 2.2);
+    // Re-saturate the static barrier once so L_MAX holds across x = 1.4..2.2, then slide a patch.
+    let resat = make_test_cloud(&warmup, 2.3);
+    scene.ingest_cloud_transformed(origin, &resat, None, None, 2.3, 2.3);
+    for (k, &bx) in [1.45_f32, 1.65, 1.85, 2.05].iter().enumerate() {
+        let t = 2.4 + k as f64 * 0.2;
+        let mut patch = Vec::new();
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for iz in 0..4 {
+                    patch.push([bx + dx as f32 * 0.05, dy as f32 * 0.05, 0.20 + iz as f32 * 0.05]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&patch, t);
+        scene.ingest_cloud_transformed(origin, &cloud, None, None, t, t);
+        assert_eq!(
+            scene.predicted_volume_count(),
+            0,
+            "sliding patch over persistent static low barrier must not predict at step {k}"
+        );
+    }
+
+    // Real pedestrian walking across y = 0.70 -> 1.15 enters known-free air and must predict.
+    for (k, &py) in [0.70_f32, 0.85, 1.00, 1.15].iter().enumerate() {
+        let t = 3.2 + k as f64 * 0.2;
+        let mut pts = Vec::new();
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for iz in 3..=12 {
+                    pts.push([2.2 + dx as f32 * 0.06, py + dy as f32 * 0.06, iz as f32 * 0.08]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&pts, t);
+        scene.ingest_cloud_transformed(origin, &cloud, None, None, t, t);
+    }
+    assert_eq!(
+        scene.predicted_volume_count(),
+        1,
+        "real pedestrian moving through free air must still predict"
+    );
 }

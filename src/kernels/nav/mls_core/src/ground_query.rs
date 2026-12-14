@@ -499,13 +499,59 @@ fn torso_clear_checked_spec(
         if gx == cx && gy == cy {
             return true;
         }
+        #[allow(clippy::too_many_arguments)]
+        fn stepped_surface_reachable(
+            index: &Index,
+            cx: i32,
+            cy: i32,
+            gx: i32,
+            gy: i32,
+            floor_cz: i32,
+            target_cz: i32,
+            hop: i32,
+            step_cells: i32,
+        ) -> bool {
+            let mut cur_z = floor_cz;
+            let dx = gx - cx;
+            let dy = gy - cy;
+            let half = hop / 2;
+            for k in 1..hop {
+                let ix = cx + (dx * k + if dx >= 0 { half } else { -half }) / hop;
+                let iy = cy + (dy * k + if dy >= 0 { half } else { -half }) / hop;
+                let Some(mid_levels) = index.surface_entries(ix, iy) else {
+                    return false;
+                };
+                let mut next_z: Option<(i32, i32)> = None;
+                for &(mz, _) in mid_levels {
+                    if (mz - cur_z).abs() <= step_cells {
+                        let rem = (target_cz - mz).abs();
+                        if next_z.is_none_or(|(_, br)| rem < br) {
+                            next_z = Some((mz, rem));
+                        }
+                    }
+                }
+                let Some((mz, _)) = next_z else {
+                    return false;
+                };
+                cur_z = mz;
+            }
+            (target_cz - cur_z).abs() <= step_cells
+        }
+        let hop = (gx - cx).abs().max((gy - cy).abs()).max(1);
+        let max_dz = step_cells.saturating_mul(hop);
         let local_floor = index
             .surface_entries(gx, gy)
             .and_then(|levels| {
                 let mut best: Option<(i32, i32)> = None;
                 for &(z, _) in levels {
                     let d = (z - floor_cz).abs();
-                    if d <= step_cells && best.is_none_or(|(_, bd)| d < bd) {
+                    if d <= max_dz
+                        && best.is_none_or(|(_, bd)| d < bd)
+                        && (d <= step_cells
+                            || stepped_surface_reachable(
+                                index, cx, cy, gx, gy, floor_cz, z, hop, step_cells,
+                            ))
+                    {
                         best = Some((z, d));
                     }
                 }

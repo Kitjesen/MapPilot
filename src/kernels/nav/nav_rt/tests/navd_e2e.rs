@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_nav_rt::client::now_header;
-use lingtu_nav_rt::navd::{SEGMENT_CMD_EXECUTE, SEGMENT_STATE_REACHED};
+use lingtu_nav_rt::navd::{SEGMENT_CMD_EXECUTE, SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 
@@ -623,7 +623,7 @@ fn pure_rust_navd_full_stack_e2e() {
     // ---- Phase E: Live ExplorationExecutionGrid + ExplorationSegmentRequest ----
     let w = 40u32;
     let h = 20u32;
-    let exec_grid = msg::ExplorationExecutionGrid {
+    let mut exec_grid = msg::ExplorationExecutionGrid {
         header: now_header("map"),
         info: msg::MapMetaData {
             resolution: 0.20,
@@ -672,6 +672,9 @@ fn pure_rust_navd_full_stack_e2e() {
         if !seg_accepted {
             let _ = seg_req_pub.publish(&seg_req);
         }
+        // A live producer advances both generation and time on each new frame.
+        exec_grid.generation += 1;
+        exec_grid.header = now_header("map");
         let _ = exec_grid_pub.publish(&exec_grid);
         while let Ok(Some((ack, _))) = seg_ack_sub.take() {
             if ack.request_id == "seg-1" && ack.accepted {
@@ -686,6 +689,64 @@ fn pure_rust_navd_full_stack_e2e() {
     }
     assert!(seg_accepted, "ExplorationSegmentRequest should be accepted");
     assert!(seg_reached, "ExplorationSegment should reach (3.2, 0.0)");
+
+    // Phase F: a new full-width risk barrier must end the admitted segment and
+    // leave a zero command before either service receives a shutdown request.
+    let mut next = seg_req;
+    next.request_id = "seg-risk".into();
+    next.target.position.x = 4.8;
+    next.header = now_header("map");
+    exec_grid.generation += 1;
+    exec_grid.header = now_header("map");
+    exec_grid_pub.publish(&exec_grid).unwrap();
+    seg_req_pub.publish(&next).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let admitted = loop {
+        assert!(Instant::now() < deadline, "risk segment ACK missing");
+        if let Some((ack, _)) = seg_ack_sub.wait_take(Duration::from_millis(30)).unwrap() {
+            if ack.request_id == next.request_id {
+                assert!(ack.accepted, "{ack:?}");
+                break ack.generation;
+            }
+        }
+    };
+    for risk in [50, 50, 50, 51] {
+        for row in exec_grid.terrain_cost.chunks_exact_mut(w as usize) {
+            row[25] = risk; // x = 4.0..4.2 m, between the robot and its target
+        }
+        exec_grid.generation += 1;
+        exec_grid.header = now_header("map");
+        cloud_pub.publish(&build_open_floor_cloud()).unwrap();
+        exec_grid_pub.publish(&exec_grid).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        assert!(Instant::now() < deadline, "blocked segment did not terminate");
+        if let Some((st, _)) = seg_status_sub.wait_take(Duration::from_millis(30)).unwrap() {
+            if st.request_id == next.request_id && st.state == SEGMENT_STATE_FAILED {
+                assert_eq!(st.generation, admitted);
+                assert_eq!(st.reason, "segment_no_path");
+                break;
+            }
+        }
+    }
+    let failed_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    loop {
+        assert!(Instant::now() < deadline, "risk stop did not reach zero output");
+        if let Some(state) = fs::read(&navd_status)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        {
+            if state["stamp_s"].as_f64().unwrap_or_default() > failed_at
+                && state["zero_output"] == true
+                && state["driver_zero_output"] == true
+                && state["local_path_points"] == 0
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 
     // Shutdown cleanly and check final status JSON counters.
     navd_guard.stop_and_wait();

@@ -2667,3 +2667,161 @@ fn slack_alt_matches_fresh_build() {
         init_len
     );
 }
+
+// Multi-tread stairs inside robot_radius must pass smoothing chords and off-center snaps.
+#[test]
+fn stair_smoothing_clears_treads() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 4,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 1,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 4.0,
+        max_slope: 0.0,
+        max_step_cells: 1,
+        horizontal_hop_cells: 1,
+    };
+    let mut occ = Vec::new();
+    for x in 0..=26 {
+        let floor_z = if x <= 8 {
+            0
+        } else if x >= 16 {
+            8
+        } else {
+            x - 8
+        };
+        for y in 0..=10 {
+            for z in 0..=floor_z {
+                occ.push(SurfaceCell::new(x, y, z));
+            }
+            if y == 0 || y == 10 {
+                for dz in 1..=5 {
+                    occ.push(SurfaceCell::new(x, y, floor_z + dz));
+                }
+            }
+        }
+    }
+    let state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let base_cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.31,
+        body_height: 0.74,
+        max_step: 0.23,
+        max_slope: 0.0,
+        z_tolerance: 0.45,
+        max_snap_cells: 4,
+        max_iterations: 200_000,
+        smooth: 0,
+    };
+    let smooth_cfg = LtMlsGroundConfig {
+        smooth: 1,
+        ..base_cfg
+    };
+    let route_len = |route: &[LtMlsPose]| -> f64 {
+        route
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0].point, w[1].point);
+                (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z)
+            })
+            .sum()
+    };
+    // Diagonal start->goal across the wide 45 deg (1 cell/cell) staircase requires chord smoothing.
+    let start = LtMlsPose {
+        point: LtMlsPoint { x: 0.9, y: 0.7, z: 0.2 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let goal = LtMlsPose {
+        point: LtMlsPoint { x: 4.5, y: 1.5, z: 1.8 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let raw = state
+        .query_ground(start, goal, base_cfg, &[], || false)
+        .expect("raw stair route");
+    let smoothed = state
+        .query_ground(start, goal, smooth_cfg, &[], || false)
+        .expect("smoothed stair route");
+    assert!(
+        route_len(&smoothed) < route_len(&raw) - 0.05,
+        "stair smoothing must shorten diagonal stair route: raw={:.3} smooth={:.3}",
+        route_len(&raw),
+        route_len(&smoothed)
+    );
+}
+
+// A sheer 0.40 m box (2 cells above flat floor with no bridging step) must stay blocked in
+// torso_clear_checked_spec so smoothing never cuts within robot_radius of the box.
+#[test]
+fn box_blocks_two_hop_disk() {
+    let scfg = SurfaceConfig {
+        clearance_cells: 4,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 1,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 4.0,
+        max_slope: 0.0,
+        max_step_cells: 1,
+        horizontal_hop_cells: 1,
+    };
+    let mut occ = Vec::new();
+    for x in 0..=20 {
+        for y in 0..=12 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            // Solid 0.40 m box at x in 9..=11, y in 5..=7 (top surface at z=2, no z=1 step).
+            if (9..=11).contains(&x) && (5..=7).contains(&y) {
+                occ.push(SurfaceCell::new(x, y, 1));
+                occ.push(SurfaceCell::new(x, y, 2));
+            }
+        }
+    }
+    let state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.31,
+        body_height: 0.74,
+        max_step: 0.23,
+        max_slope: 0.0,
+        z_tolerance: 0.45,
+        max_snap_cells: 4,
+        max_iterations: 200_000,
+        smooth: 1,
+    };
+    let start = LtMlsPose {
+        point: LtMlsPoint { x: 0.9, y: 1.3, z: 0.2 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let goal = LtMlsPose {
+        point: LtMlsPoint { x: 3.3, y: 1.3, z: 0.2 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let route = state
+        .query_ground(start, goal, qcfg, &[], || false)
+        .expect("route around 0.40 m box");
+    // Box AABB is x in [1.80, 2.40], y in [1.00, 1.60]. Every point must stay clear of it.
+    for pose in &route {
+        let dx = (1.80 - pose.point.x).max(0.0).max(pose.point.x - 2.40);
+        let dy = (1.00 - pose.point.y).max(0.0).max(pose.point.y - 1.60);
+        let dist = dx.hypot(dy);
+        assert!(
+            dist >= 0.28,
+            "smoothed route clipped 0.40 m sheer box at {:?} (dist={dist:.3} m)",
+            pose.point
+        );
+    }
+}

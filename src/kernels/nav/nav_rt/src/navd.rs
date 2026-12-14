@@ -28,7 +28,6 @@ use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use lingtu_mls_core::session::{
     default_planner_config, MapIdentity as MlsMapIdentity, ObservedClearColumn,
     PlanRequest as MlsPlanRequest, PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
-    MAX_TEMPORARY_BLOCKED_REGIONS,
 };
 use lingtu_nav_core::control::{
     apply_braking_scale, evaluate_final_safety_with_grid_pitched, linear_speed, LtNavAxisLimits,
@@ -141,7 +140,9 @@ pub struct NavdConfig {
     pub sensor_pitch_rad: f64,
     pub sensor_yaw_rad: f64,
     pub segment_max_distance_m: f64,
+    pub segment_max_waypoints: usize,
     pub segment_risk_stop: f64,
+    pub segment_risk_resume: f64,
     pub segment_map_max_age_s: f64,
     pub odom_max_age_s: f64,
     pub cloud_max_age_s: f64,
@@ -231,9 +232,11 @@ impl Default for NavdConfig {
             sensor_roll_rad: 0.0,
             sensor_pitch_rad: 0.0,
             sensor_yaw_rad: 0.0,
-            segment_max_distance_m: 12.0,
-            segment_risk_stop: 0.85,
-            segment_map_max_age_s: 5.0,
+            segment_max_distance_m: 5.0,
+            segment_max_waypoints: 32,
+            segment_risk_stop: 50.0,
+            segment_risk_resume: 40.0,
+            segment_map_max_age_s: 0.35,
             odom_max_age_s: 1.5,
             cloud_max_age_s: 2.0,
             tf_max_age_s: 1.0,
@@ -521,8 +524,16 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? {
             cfg.segment_max_distance_m = v;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_SEGMENT_MAX_WAYPOINTS") {
+            cfg.segment_max_waypoints = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_SEGMENT_MAX_WAYPOINTS")?;
+        }
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_RISK_STOP")? {
             cfg.segment_risk_stop = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_RISK_RESUME")? {
+            cfg.segment_risk_resume = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S")? {
             cfg.segment_map_max_age_s = v;
@@ -878,7 +889,13 @@ impl NavdConfig {
                     cfg.recovery_timeout_s = parse_f64(&mut i, a)?;
                 }
                 "--segment-max-distance-m" => cfg.segment_max_distance_m = parse_f64(&mut i, a)?,
+                "--segment-max-waypoints" => {
+                    cfg.segment_max_waypoints = next(&mut i)?
+                        .parse()
+                        .map_err(|_| "invalid --segment-max-waypoints")?;
+                }
                 "--segment-risk-stop" => cfg.segment_risk_stop = parse_f64(&mut i, a)?,
+                "--segment-risk-resume" => cfg.segment_risk_resume = parse_f64(&mut i, a)?,
                 "--segment-map-max-age-s" => cfg.segment_map_max_age_s = parse_f64(&mut i, a)?,
                 "--odom-max-age-s" => cfg.odom_max_age_s = parse_f64(&mut i, a)?,
                 "--cloud-max-age-s" => cfg.cloud_max_age_s = parse_f64(&mut i, a)?,
@@ -994,9 +1011,7 @@ impl NavdConfig {
                     cfg.control_loop_p95_utilization_limit = parse_f64(&mut i, a)?;
                 }
                 "--corridor-lookahead-m"
-                | "--segment-max-waypoints"
                 | "--segment-max-grid-cells"
-                | "--segment-risk-resume"
                 | "--stop-confirmation-timeout-s"
                 | "--max-obstacle-points"
                 | "--local-planner-threads"
@@ -1040,6 +1055,20 @@ impl NavdConfig {
                 return Err("invalid vehicle dimensions or collision margin".into());
             }
             cfg.turn_half_extents_m = Some([0.5 * l + margin, 0.5 * w + margin]);
+        }
+        if !(2..=4096).contains(&cfg.segment_max_waypoints) {
+            return Err("segment-max-waypoints must be in 2..=4096".into());
+        }
+        if !(0.25..=50.0).contains(&cfg.segment_max_distance_m) {
+            return Err("segment-max-distance-m must be in 0.25..=50".into());
+        }
+        if !(0.02..=10.0).contains(&cfg.segment_map_max_age_s) {
+            return Err("segment-map-max-age-s must be in 0.02..=10".into());
+        }
+        if !(0.0..=100.0).contains(&cfg.segment_risk_stop)
+            || !(0.0..=cfg.segment_risk_stop).contains(&cfg.segment_risk_resume)
+        {
+            return Err("expected 0 <= segment-risk-resume <= segment-risk-stop <= 100".into());
         }
         cfg.tick_hz = cfg.tick_hz.clamp(2.0, 100.0);
         cfg.status_s = cfg.status_s.clamp(0.05, 10.0);
@@ -1613,41 +1642,103 @@ impl PartialOrd for GridNode {
     }
 }
 
+/// Both thresholds and terrain costs use the RunPlan's 0..=100 cost scale.
+pub struct ExecutionGrid<'a> {
+    grid: &'a msg::ExplorationExecutionGrid,
+    limit: f64,
+}
+
+impl<'a> ExecutionGrid<'a> {
+    pub fn new(grid: &'a msg::ExplorationExecutionGrid, limit: f64) -> Result<Self, &'static str> {
+        if !grid.live || grid.header.frame_id != "map" {
+            return Err("binding_mismatch");
+        }
+        let info = &grid.info;
+        let cells = info.width as usize * info.height as usize;
+        if cells == 0
+            || grid.occupancy.len() != cells
+            || !info.resolution.is_finite()
+            || info.resolution <= 0.0
+            || !info.origin.position.x.is_finite()
+            || !info.origin.position.y.is_finite()
+        {
+            return Err("invalid_execution_grid");
+        }
+        if !grid.terrain_risk_ready {
+            return Err("terrain_risk_not_ready");
+        }
+        if grid.terrain_cost.len() != cells {
+            return Err("terrain_cost_grid_invalid");
+        }
+        Ok(Self { grid, limit })
+    }
+
+    pub fn is_free(&self, idx: usize) -> bool {
+        self.grid.occupancy[idx] == 0 && f64::from(self.grid.terrain_cost[idx]) <= self.limit
+    }
+
+    fn cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let info = &self.grid.info;
+        let col = ((x - info.origin.position.x) / f64::from(info.resolution)).floor();
+        let row = ((y - info.origin.position.y) / f64::from(info.resolution)).floor();
+        (col >= 0.0 && col < f64::from(info.width) && row >= 0.0 && row < f64::from(info.height))
+            .then_some((col as usize, row as usize))
+    }
+
+    /// Check the remaining polyline against a new, possibly shifted, rolling grid.
+    pub fn path_clear(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
+        let w = self.grid.info.width as usize;
+        let free = |(x, y)| self.is_free(y * w + x);
+        let Some(mut prev) = self.cell(start[0], start[1]).filter(|&c| free(c)) else {
+            return false;
+        };
+        let mut from = start;
+        let res = f64::from(self.grid.info.resolution);
+        for &to in path {
+            if self.cell(to[0], to[1]).is_none() {
+                return false;
+            }
+            let dx = to[0] - from[0];
+            let dy = to[1] - from[1];
+            // At most half a cell per axis. A diagonal must clear both side cells.
+            let steps = (2.0 * dx.abs().max(dy.abs()) / res).ceil() as usize;
+            for k in 1..=steps {
+                let t = k as f64 / steps as f64;
+                let Some(next) = self.cell(from[0] + t * dx, from[1] + t * dy) else {
+                    return false;
+                };
+                if !free(next)
+                    || (prev.0 != next.0
+                        && prev.1 != next.1
+                        && (!free((prev.0, next.1)) || !free((next.0, prev.1))))
+                {
+                    return false;
+                }
+                prev = next;
+            }
+            from = to;
+        }
+        true
+    }
+}
+
 pub fn plan_execution_segment(
     grid: &msg::ExplorationExecutionGrid,
     start_xyz: [f64; 3],
     target_xy: [f64; 2],
-    risk_stop: f64,
+    risk_limit: f64,
     max_distance_m: f64,
 ) -> Result<Vec<[f64; 3]>, String> {
+    let view = ExecutionGrid::new(grid, risk_limit)?;
     let w = grid.info.width as usize;
     let h = grid.info.height as usize;
     let res = grid.info.resolution as f64;
-    if w == 0 || h == 0 || !res.is_finite() || res <= 0.0 || grid.occupancy.len() != w * h {
-        return Err("invalid_execution_grid".to_owned());
-    }
     let dist_direct = (target_xy[0] - start_xyz[0]).hypot(target_xy[1] - start_xyz[1]);
     if dist_direct > max_distance_m {
         return Err("segment_exceeds_max_distance".to_owned());
     }
     let ox = grid.info.origin.position.x;
     let oy = grid.info.origin.position.y;
-    if !grid.terrain_risk_ready {
-        return Err("terrain_risk_not_ready".to_owned());
-    }
-    // `terrain_cost` is encoded on the shared [0, 100] traversability risk scale.
-    let risk_limit = (risk_stop.clamp(0.0, 1.0) * 100.0).round() as u8;
-    let has_cost = grid.terrain_cost.len() == w * h;
-
-    let world_to_cell = |wx: f64, wy: f64| -> Option<(usize, usize)> {
-        let gx = ((wx - ox) / res).floor() as isize;
-        let gy = ((wy - oy) / res).floor() as isize;
-        if gx >= 0 && gy >= 0 && (gx as usize) < w && (gy as usize) < h {
-            Some((gx as usize, gy as usize))
-        } else {
-            None
-        }
-    };
     let cell_to_world = |cx: usize, cy: usize| -> [f64; 3] {
         [
             ox + (cx as f64 + 0.5) * res,
@@ -1655,44 +1746,14 @@ pub fn plan_execution_segment(
             start_xyz[2],
         ]
     };
-    let is_traversable = |cx: usize, cy: usize| -> bool {
-        let idx = cy * w + cx;
-        let occ = grid.occupancy[idx];
-        // ExplorationExecutionGrid: 0 = free, 100 = occupied, 255 = unknown.
-        if occ != 0 {
-            return false;
-        }
-        if has_cost && grid.terrain_cost[idx] >= risk_limit && risk_limit > 0 {
-            return false;
-        }
-        true
-    };
-    let snap_free = |c: (usize, usize)| -> Option<(usize, usize)> {
-        if is_traversable(c.0, c.1) {
-            return Some(c);
-        }
-        for r in 1isize..=3 {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let nx = c.0 as isize + dx;
-                    let ny = c.1 as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        let nu = (nx as usize, ny as usize);
-                        if is_traversable(nu.0, nu.1) {
-                            return Some(nu);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    };
-
-    let start_c = world_to_cell(start_xyz[0], start_xyz[1])
-        .and_then(snap_free)
+    let is_traversable = |cx: usize, cy: usize| view.is_free(cy * w + cx);
+    let start_c = view
+        .cell(start_xyz[0], start_xyz[1])
+        .filter(|&(x, y)| is_traversable(x, y))
         .ok_or_else(|| "segment_start_not_traversable".to_owned())?;
-    let goal_c = world_to_cell(target_xy[0], target_xy[1])
-        .and_then(snap_free)
+    let goal_c = view
+        .cell(target_xy[0], target_xy[1])
+        .filter(|&(x, y)| is_traversable(x, y))
         .ok_or_else(|| "segment_target_not_traversable".to_owned())?;
 
     if start_c == goal_c {
@@ -1759,11 +1820,7 @@ pub fn plan_execution_segment(
             if closed[nidx] {
                 continue;
             }
-            let risk_pen = if has_cost {
-                (grid.terrain_cost[nidx].min(100) as f64 / 100.0) * 1.5
-            } else {
-                0.0
-            };
+            let risk_pen = f64::from(grid.terrain_cost[nidx]) / 100.0 * 1.5;
             let cand = g_cur + step_cost * (1.0 + risk_pen);
             if cand < g_score[nidx] {
                 g_score[nidx] = cand;
@@ -1785,29 +1842,37 @@ pub fn plan_execution_segment(
     let mut rev = Vec::new();
     let mut cur = goal_idx;
     while cur != usize::MAX {
-        rev.push(cell_to_world(cur % w, cur / w));
+        rev.push(cur);
         if cur == start_idx {
             break;
         }
         cur = came_from[cur];
     }
     rev.reverse();
-    // Subsample densely spaced grid points to ~0.25 m waypoints while keeping start & exact target.
+    // Thin only straight runs. Dropping a turn can cut through a blocked corner.
     let mut out = Vec::with_capacity(rev.len().min(64));
     out.push(start_xyz);
     let mut last = start_xyz;
-    for pt in rev.iter().skip(1) {
-        if (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25 {
-            out.push(*pt);
-            last = *pt;
+    for cells in rev.windows(3) {
+        let mid = cells[1];
+        let pt = cell_to_world(mid % w, mid / w);
+        if cells[0] + cells[2] != 2 * mid
+            || (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25
+        {
+            out.push(pt);
+            last = pt;
         }
     }
-    let exact_goal = [target_xy[0], target_xy[1], start_xyz[2]];
-    if out
-        .last()
-        .is_none_or(|p| (p[0] - exact_goal[0]).hypot(p[1] - exact_goal[1]) > 0.05)
-    {
-        out.push(exact_goal);
+    out.push([target_xy[0], target_xy[1], start_xyz[2]]);
+    let distance: f64 = out
+        .windows(2)
+        .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
+        .sum();
+    if distance > max_distance_m + 1e-6 {
+        return Err("segment_exceeds_max_distance".into());
+    }
+    if !view.path_clear(start_xyz, &out[1..]) {
+        return Err("segment_path_safety_validation_failed".into());
     }
     Ok(out)
 }

@@ -562,8 +562,7 @@ impl LocalEsdf3d {
             let z_lo_g = off_z + z_min_planning.min(z_max_planning);
             let z_hi_g = off_z + z_min_planning.max(z_max_planning);
             let cg_z = off_z + center_planning[2];
-            let max_origin_z = cg_z - 0.30_f64.min(0.5 * span_z);
-            let min_origin_z = (cg_z - (span_z - 0.30).max(0.5 * span_z)).min(max_origin_z);
+            let (min_origin_z, max_origin_z) = Self::z_origin_bounds(cg_z, span_z);
             if z_hi_g - z_lo_g > span_z - 0.10 {
                 // Path Z span exceeds window height (multi-meter stairs): match `rebuild_z_band`
                 // centering so stationary ticks keep cache hits instead of thrashing every tick.
@@ -673,8 +672,7 @@ impl LocalEsdf3d {
         };
         if gz_lo < z0 + 0.10 || gz_hi > z0 + span_z - 0.10 {
             let desired_z0 = 0.5 * (gz_lo + gz_hi) - 0.5 * span_z;
-            let hi_bound = center_grid[2] - 0.30_f64.min(0.5 * span_z);
-            let lo_bound = (center_grid[2] - (span_z - 0.30).max(0.5 * span_z)).min(hi_bound);
+            let (lo_bound, hi_bound) = Self::z_origin_bounds(center_grid[2], span_z);
             z0 = desired_z0.clamp(lo_bound, hi_bound);
         }
         // Snap window origin onto multiples of `res` so stationary walls do not shimmer
@@ -701,6 +699,12 @@ impl LocalEsdf3d {
         self.stamp_and_solve_band(view, active_mask, req_lo, req_hi, true);
         self.valid = true;
         self.rebuild_count += 1;
+    }
+
+    // Keep equal room on each side of the body when the entire window is shorter than 60 cm.
+    fn z_origin_bounds(center: f64, span: f64) -> (f64, f64) {
+        let pad = 0.30_f64.min(0.5 * span);
+        (center - (span - pad), center - pad)
     }
 
     #[inline]
@@ -2377,6 +2381,28 @@ mod tests {
             (d_lower_approach - 0.80).abs() <= 0.14,
             "approach distance at z=0.75 should be ~0.80 m: got {d_lower_approach}"
         );
+    }
+
+    // Eight 5 cm layers leave less than 30 cm of padding on each side.
+    #[test]
+    fn compact_window_recenters() {
+        let grid = make_grid(24, 24, 16, 0.05, Vec::new());
+        let empty = vec![0u8; 24 * 24 * 16 / 8];
+        let view = grid.view(ScanBitmaps {
+            inflated: &empty,
+            measured: &empty,
+        });
+        let pos = [0.0, 0.0, 0.45];
+        let mut esdf = LocalEsdf3d::new(LocalEsdf3dConfig {
+            resolution_m: 0.05,
+            size_x: 24,
+            size_y: 24,
+            size_z: 8,
+            z_min_offset_m: -0.30,
+        });
+        assert!(esdf.update_if_needed_for_z_range(&view, pos, 0.35, 0.55, 1, 0));
+        assert!(esdf.contains_z(0.35) && esdf.contains_z(0.55));
+        assert!(!esdf.update_if_needed_for_z_range(&view, pos, 0.35, 0.55, 1, 0));
     }
 
     // Lazy Z-band ESDF matches full 20-layer rebuild bit-for-bit on flat floors and expands cleanly to stairs.

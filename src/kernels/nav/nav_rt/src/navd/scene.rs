@@ -413,38 +413,46 @@ pub struct ObstacleScene3D {
 
 type Box3 = ([f64; 3], [f64; 3]);
 
-// Build AABBs for currently observed confirmed dynamic clusters so moving actors are kept
-// in MotionLayer predictions instead of leaving static ghost voxels in LocalObstacleMap.
-// Never pass unmatched TTL-coasted tracks or predicted volumes here so stopped actors and
-// adjacent static walls cannot be carved out of the static map.
-fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3>, Vec<Box3>) {
+// Build tight AABBs for currently observed confirmed dynamic clusters so moving actors stay
+// in MotionLayer predictions without carving adjacent static walls out of LocalObstacleMap.
+// Separate current boxes (`clear_current`) from swept wake boxes (`clear_wake`) so wake cleanup
+// never erases saturated static wall cells.
+fn collect_dynamic_boxes(
+    motion_layer: &MotionLayer,
+    ground_z: f64,
+) -> (Vec<Box3>, Vec<Box3>, Vec<Box3>) {
     let mut filter_boxes = Vec::new();
-    let mut clear_boxes = Vec::new();
+    let mut clear_current = Vec::new();
+    let mut clear_wake = Vec::new();
     let floor_z = ground_z + 0.10;
-    const PAD_M: f64 = 0.18;
+    const FILTER_PAD_M: f64 = 0.08;
+    const CLEAR_PAD_M: f64 = 0.10;
 
     for c in motion_layer.observed_dynamic_clusters() {
-        let r = c.radius_xy.max(0.15) + PAD_M;
-        let z_lo = (c.min_z - PAD_M).max(floor_z);
-        let z_hi = c.max_z + PAD_M;
+        let base_r = c.radius_xy.max(0.15);
+        let rf = base_r + FILTER_PAD_M;
+        let rc = base_r + CLEAR_PAD_M;
+        let z_lo_f = (c.min_z - FILTER_PAD_M).max(floor_z);
+        let z_hi_f = c.max_z + FILTER_PAD_M;
+        let z_lo_c = (c.min_z - CLEAR_PAD_M).max(floor_z);
+        let z_hi_c = c.max_z + CLEAR_PAD_M;
         if !(c.x.is_finite()
             && c.y.is_finite()
-            && r.is_finite()
-            && z_lo.is_finite()
-            && z_hi.is_finite())
-            || z_lo > z_hi
+            && rf.is_finite()
+            && z_lo_c.is_finite()
+            && z_hi_c.is_finite())
+            || z_lo_c > z_hi_c
         {
             continue;
         }
-        let b = ([c.x - r, c.y - r, z_lo], [c.x + r, c.y + r, z_hi]);
-        filter_boxes.push(b);
-        clear_boxes.push(b);
+        filter_boxes.push(([c.x - rf, c.y - rf, z_lo_f], [c.x + rf, c.y + rf, z_hi_f]));
+        clear_current.push(([c.x - rc, c.y - rc, z_lo_c], [c.x + rc, c.y + rc, z_hi_c]));
 
         if c.vx.is_finite() && c.vy.is_finite() {
             let speed = c.vx.hypot(c.vy);
             if speed > 0.10 {
-                let dt_back = c.age_s.clamp(0.15, 0.60);
-                let step = (speed * dt_back).min(0.80);
+                let dt_back = c.age_s.clamp(0.15, 0.50);
+                let step = (speed * dt_back).min(0.65);
                 let ux = c.vx / speed;
                 let uy = c.vy / speed;
                 // Use two compact trail boxes along the motion vector instead of one huge diagonal
@@ -452,13 +460,13 @@ fn collect_dynamic_boxes(motion_layer: &MotionLayer, ground_z: f64) -> (Vec<Box3
                 for frac in [0.5, 1.0] {
                     let px = c.x - ux * (step * frac);
                     let py = c.y - uy * (step * frac);
-                    clear_boxes.push(([px - r, py - r, z_lo], [px + r, py + r, z_hi]));
+                    clear_wake.push(([px - rc, py - rc, z_lo_c], [px + rc, py + rc, z_hi_c]));
                 }
             }
         }
     }
 
-    (filter_boxes, clear_boxes)
+    (filter_boxes, clear_current, clear_wake)
 }
 
 fn filter_static_points(xyzh: &[f32], boxes: &[Box3], ground_z: f64, out: &mut Vec<f32>) {
@@ -792,7 +800,12 @@ impl ObstacleScene3D {
         };
         self.motion_layer
             .update_from_scan(origin, &self.scratch_xyzh, motion_stamp, None);
-        let vol_count = self.motion_layer.prepare_predicted_volumes(motion_stamp);
+        let local_map = &self.local_map;
+        let vol_count = self
+            .motion_layer
+            .prepare_predicted_volumes_with_static(motion_stamp, |x, y, z| {
+                local_map.is_saturated_static_near(x, y, z)
+            });
         self.dynamic_cluster_count = self.motion_layer.dynamic_clusters().len();
         self.grid.conformal_pad_m = self.motion_layer.conformal_quantile_m();
         self.grid.predictions.clear();
@@ -837,23 +850,27 @@ impl ObstacleScene3D {
         self.last_robot_z = map_body
             .map(|t| t.tz)
             .unwrap_or(ground_z as f64 + self.support_height_m);
-        let (filter_boxes, clear_boxes) = collect_dynamic_boxes(&self.motion_layer, ground_z as f64);
+        let (filter_boxes, clear_current, clear_wake) =
+            collect_dynamic_boxes(&self.motion_layer, ground_z as f64);
         self.prev_dynamic_boxes.retain(|&((bmin, bmax), exp_s)| {
             if mono_s <= exp_s {
-                let _ = self.local_map.clear_occupied_box(bmin, bmax);
+                let _ = self.local_map.clear_transient_occupied_box(bmin, bmax);
                 true
             } else {
                 false
             }
         });
-        if clear_boxes.is_empty() {
+        if clear_current.is_empty() {
             self.local_map.update(sensor_origin, &self.scratch_xyzh);
         } else {
-            for &(bmin, bmax) in &clear_boxes {
+            for &(bmin, bmax) in &clear_current {
                 let _ = self.local_map.clear_occupied_box(bmin, bmax);
             }
-            let exp_s = mono_s + 0.60;
-            for b in clear_boxes {
+            for &(bmin, bmax) in &clear_wake {
+                let _ = self.local_map.clear_transient_occupied_box(bmin, bmax);
+            }
+            let exp_s = mono_s + 0.50;
+            for b in clear_current.into_iter().chain(clear_wake) {
                 self.prev_dynamic_boxes.push((b, exp_s));
             }
             if self.prev_dynamic_boxes.len() > 64 {
@@ -1185,6 +1202,11 @@ impl ObstacleScene3D {
         self.grid.predictions.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn is_saturated_static_near(&self, x: f64, y: f64, z: f64) -> bool {
+        self.local_map.is_saturated_static_near(x, y, z)
+    }
+
     pub fn occupied_cells(&self) -> usize {
         self.local_map.meta().occupied_cells
     }
@@ -1332,8 +1354,31 @@ impl ObstacleScene3D {
         target: [f64; 3],
         geofence: &GeofenceStore,
     ) -> Option<Vec<[f64; 3]>> {
+        self.plan_local_detour_with_budget(robot_pos, robot_yaw, target, geofence, 600, 0.020)
+    }
+
+    pub fn plan_local_detour_with_budget(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        max_expansions: i32,
+        timeout_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
         let (grid, meta, pack) = self.grid_pack(robot_pos);
-        grid.plan_local_detour(meta, Some(pack), robot_pos, robot_yaw, target, geofence, false, 0.0)
+        grid.plan_local_detour_with_budget(
+            meta,
+            Some(pack),
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            false,
+            0.0,
+            max_expansions,
+            timeout_s,
+        )
     }
 
     pub fn plan_local_detour_at(
@@ -1464,33 +1509,25 @@ impl GlobalPlanWorker {
     pub fn spawn(cache_dir: Option<PathBuf>) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<PlanWorkerJob>();
         let (rep_tx, rep_rx) = mpsc::channel::<PlanWorkerReply>();
-        let apply_live_obstacles =
+        let append_live_obstacles =
             |session: &PlannerSession,
              identity: &MlsMapIdentity,
              start: LtMlsPose,
              options: &LtMlsPlannerConfig,
              live_obstacles: &[[f64; 4]],
-             overlay: &mut TemporaryOverlay| {
+             blocked_aabbs: &mut Vec<LtMlsMetricRegion>| {
                 if live_obstacles.is_empty() {
                     return;
                 }
-                let room = MAX_TEMPORARY_BLOCKED_REGIONS
-                    .saturating_sub(overlay.blocked_regions.len())
-                    .min(48);
-                let live_regions = session.filter_live_obstacles_to_regions(
+                let live_aabbs = session.filter_live_obstacles_to_aabbs(
                     &identity.map_id,
                     identity.content_epoch,
                     start.point,
                     options,
                     live_obstacles,
-                    room,
+                    128,
                 );
-                if !live_regions.is_empty() {
-                    overlay.blocked_regions.extend(live_regions);
-                    overlay.revision = overlay.revision.max(1);
-                    overlay.frame_epoch = overlay.frame_epoch.max(1);
-                    overlay.obstacle_generation = overlay.obstacle_generation.max(1);
-                }
+                blocked_aabbs.extend(live_aabbs);
             };
         let join = thread::spawn(move || {
             let fixed_cache_dir = cache_dir.clone();
@@ -1538,7 +1575,7 @@ impl GlobalPlanWorker {
                         goal,
                         options,
                         no_go,
-                        mut temporary_overlay,
+                        temporary_overlay,
                         live_obstacles,
                         terrain_semantics,
                         cancel,
@@ -1547,13 +1584,14 @@ impl GlobalPlanWorker {
                         let _ = session.prepare(&map_path, &identity, &options, || {
                             cancel.load(AtomicOrdering::Relaxed)
                         });
-                        apply_live_obstacles(
+                        let mut blocked_aabbs = no_go;
+                        append_live_obstacles(
                             &session,
                             &identity,
                             start,
                             &options,
                             &live_obstacles,
-                            &mut temporary_overlay,
+                            &mut blocked_aabbs,
                         );
                         let req = MlsPlanRequest {
                             start,
@@ -1570,12 +1608,12 @@ impl GlobalPlanWorker {
                                     &map_path,
                                     &identity,
                                     &req,
-                                    &no_go,
+                                    &blocked_aabbs,
                                     Some(&cost_scale),
                                     || cancel.load(AtomicOrdering::Relaxed),
                                 )
                             }
-                            _ => session.run(&map_path, &identity, &req, &no_go, || {
+                            _ => session.run(&map_path, &identity, &req, &blocked_aabbs, || {
                                 cancel.load(AtomicOrdering::Relaxed)
                             }),
                         }
@@ -1600,20 +1638,20 @@ impl GlobalPlanWorker {
                     } => {
                         sync_cache_dir(&map_path);
                         let _ = session.prepare(&map_path, &identity, &options, || false);
-                        let mut temporary_overlay = TemporaryOverlay::default();
-                        apply_live_obstacles(
+                        let mut blocked_aabbs = no_go;
+                        append_live_obstacles(
                             &session,
                             &identity,
                             start,
                             &options,
                             &live_obstacles,
-                            &mut temporary_overlay,
+                            &mut blocked_aabbs,
                         );
                         let req = MlsPlanRequest {
                             start,
                             goal,
                             options,
-                            temporary_overlay,
+                            temporary_overlay: TemporaryOverlay::default(),
                         };
                         let result = match terrain_semantics {
                             Some((ref sem, ref params)) if !sem.is_empty() => {
@@ -1624,12 +1662,12 @@ impl GlobalPlanWorker {
                                     &map_path,
                                     &identity,
                                     &req,
-                                    &no_go,
+                                    &blocked_aabbs,
                                     Some(&cost_scale),
                                     || false,
                                 )
                             }
-                            _ => session.run(&map_path, &identity, &req, &no_go, || false),
+                            _ => session.run(&map_path, &identity, &req, &blocked_aabbs, || false),
                         }
                         .map_err(|e| e.0);
                         let _ = rep_tx.send(PlanWorkerReply::QueryPlanned {
@@ -2286,6 +2324,35 @@ impl SceneGridCache {
         include_predictions: bool,
         mono_s: f64,
     ) -> Option<Vec<[f64; 3]>> {
+        // Cap 50 Hz teleop carrot A* deterministically so dead-ends never stall a tick.
+        self.plan_local_detour_with_budget(
+            meta,
+            pack_source,
+            robot_pos,
+            robot_yaw,
+            target,
+            geofence,
+            include_predictions,
+            mono_s,
+            600,
+            0.020,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_local_detour_with_budget(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        include_predictions: bool,
+        mono_s: f64,
+        max_expansions: i32,
+        timeout_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
         let dist = (target[0] - robot_pos[0]).hypot(target[1] - robot_pos[1]);
         if !dist.is_finite() || dist < 0.25 {
             return None;
@@ -2300,10 +2367,6 @@ impl SceneGridCache {
             include_predictions,
             mono_s,
         );
-        // Coarse 3D guide polyline for MPPI (downsampled to >= 0.25 m below); cap A*
-        // expansions deterministically so dead-end teleop carrots never stall a 50 Hz tick.
-        const DETOUR_MAX_EXPANSIONS: i32 = 600;
-        const DETOUR_TIMEOUT_S: f64 = 0.020;
         let use_predictions = include_predictions
             && !self.predictions.is_empty()
             && (mono_s - self.last_prediction_mono_s).max(0.0) <= DYNAMIC_PREDICTION_HORIZON_S;
@@ -2326,8 +2389,8 @@ impl SceneGridCache {
                 step_size,
                 robot_pos,
                 target,
-                DETOUR_MAX_EXPANSIONS,
-                DETOUR_TIMEOUT_S,
+                max_expansions,
+                timeout_s,
                 |p, yaw| {
                     let occ = view.cylinder_occupancy(p, yaw);
                     if occ != 0 {
@@ -2345,8 +2408,8 @@ impl SceneGridCache {
                 step_size,
                 robot_pos,
                 target,
-                DETOUR_MAX_EXPANSIONS,
-                DETOUR_TIMEOUT_S,
+                max_expansions,
+                timeout_s,
                 view,
             )
         };
@@ -3532,8 +3595,20 @@ impl AsyncObstacleScene {
         target: [f64; 3],
         geofence: &GeofenceStore,
     ) -> Option<Vec<[f64; 3]>> {
+        self.plan_local_detour_with_budget(robot_pos, robot_yaw, target, geofence, 600, 0.020)
+    }
+
+    pub fn plan_local_detour_with_budget(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        target: [f64; 3],
+        geofence: &GeofenceStore,
+        max_expansions: i32,
+        timeout_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
         self.ensure_initialized(robot_pos);
-        self.grid.plan_local_detour(
+        self.grid.plan_local_detour_with_budget(
             self.meta,
             None,
             robot_pos,
@@ -3542,6 +3617,8 @@ impl AsyncObstacleScene {
             geofence,
             false,
             0.0,
+            max_expansions,
+            timeout_s,
         )
     }
 

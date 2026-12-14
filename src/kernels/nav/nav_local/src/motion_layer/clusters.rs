@@ -58,7 +58,22 @@ fn has_rigid_shift(
 
 impl MotionLayer {
     pub fn prepare_predicted_volumes(&mut self, now_s: f64) -> usize {
-        let cluster_count = self.prepare_dynamic_clusters(MAX_PREDICTED_CLUSTERS, now_s);
+        self.prepare_predicted_volumes_with_static(now_s, |_, _, _| false)
+    }
+
+    pub fn prepare_predicted_volumes_with_static<F>(
+        &mut self,
+        now_s: f64,
+        is_persistent_static: F,
+    ) -> usize
+    where
+        F: Fn(f64, f64, f64) -> bool,
+    {
+        let cluster_count = self.prepare_dynamic_clusters_with_static(
+            MAX_PREDICTED_CLUSTERS,
+            now_s,
+            is_persistent_static,
+        );
         // Expire stale conformal inflation once no confirmed moving tracks remain for > 8 s
         // (stopped/unconfirmed bystanders must not freeze a prior juke spike indefinitely).
         if !self.cluster_tracks.iter().any(|t| t.confirmed)
@@ -173,7 +188,238 @@ impl MotionLayer {
         true
     }
 
+    // Reject static-structure phantoms across walls, cylinders/barrels, columns, racks, and
+    // corners whose lower band or surface skin gets grazed or ray-cleared while the rigid static
+    // body sits directly above or flush alongside.
+    fn is_static_structure_phantom(
+        &self,
+        cluster: &LtDynamicCluster,
+        support: &SupportProfile,
+        member_start: usize,
+        member_len: usize,
+        cur_stamp: f64,
+    ) -> bool {
+        let speed = cluster.vx.hypot(cluster.vy);
+        if !speed.is_finite() || speed <= 1e-6 || member_len == 0 {
+            return false;
+        }
+        let voxel = self.config.voxel_size_m;
+        let mut min_width = f64::INFINITY;
+        let mut min_dir = 0usize;
+        for d in 0..8 {
+            let w = (support.max_proj[d] + support.max_proj[d + 8]).max(0.0);
+            if w < min_width {
+                min_width = w;
+                min_dir = d;
+            }
+        }
+        let tan_dir = (min_dir + 4) % 8;
+        let tan_opp = tan_dir + 8;
+        let wall_len = (support.max_proj[tan_dir] + support.max_proj[tan_opp]).max(0.0);
+
+        let members = &self.cluster_members_scratch[member_start..member_start + member_len];
+        let mut adj_pure_static = 0usize;
+        let mut adj_static_cell = 0usize;
+        let mut col_static_near_above = 0usize;
+        let mut col_static_wall_above = 0usize;
+        for &m_idx in members {
+            let k = self.candidate_nodes_scratch[m_idx as usize].key;
+            let mut touches_multi = false;
+            let mut touches_static = false;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(c) = self.hit_cells.find(VoxelKey {
+                        x: k.x + dx,
+                        y: k.y + dy,
+                        z: k.z,
+                    }) {
+                        if !c.had_free_obs && is_obstacle(c.state) && c.hit_frames >= 2 {
+                            touches_multi = true;
+                            if c.state == CellState::Static {
+                                touches_static = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if touches_multi {
+                adj_pure_static += 1;
+            }
+            if touches_static {
+                adj_static_cell += 1;
+            }
+            // Check the same XY column directly above for pure multi-frame Static superstructure:
+            // dz = 1..=3 (8-24 cm) is contiguous with any rigid cylinder/column/barrel/wall,
+            // while dz = 1..=5 covers taller cleared lower wall strips.
+            let mut near_above = false;
+            let mut wall_above = false;
+            'above: for dz in 1..=5 {
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if let Some(c) = self.hit_cells.find(VoxelKey {
+                            x: k.x + dx,
+                            y: k.y + dy,
+                            z: k.z + dz,
+                        }) {
+                            if !c.had_free_obs && c.state == CellState::Static {
+                                wall_above = true;
+                                if dz <= 3 {
+                                    near_above = true;
+                                }
+                                break 'above;
+                            }
+                        }
+                    }
+                }
+            }
+            if near_above {
+                col_static_near_above += 1;
+            }
+            if wall_above {
+                col_static_wall_above += 1;
+            }
+        }
+        // Any shape (barrel, pillar, column, rack, wall) standing directly beneath its own
+        // contiguous pure-Static upper body.
+        if col_static_near_above * 5 >= member_len * 3 {
+            return true;
+        }
+        // Curved or corner static surface skin (<= 3.5 voxels thick) flush against pure Static cells.
+        if min_width <= 3.5 * voxel && adj_static_cell * 3 >= member_len * 2 {
+            return true;
+        }
+        // Volumetric 3D actors (> 2.5 voxels thick on every axis) skip thin-wall checks.
+        if min_width > 2.5 * voxel {
+            return false;
+        }
+        // Thin planar skin flush against a pure multi-frame static wall.
+        if adj_pure_static * 2 >= member_len {
+            return true;
+        }
+        // Elongated thin lower-wall strip standing directly beneath solid Static wall voxels.
+        if wall_len >= (4.0 * voxel).max(2.0 * min_width)
+            && col_static_wall_above * 2 >= member_len
+        {
+            return true;
+        }
+
+        // Elongated paper-thin sheet embedded along a continuous wall plane: probe directly
+        // along the true wall tangent (+/- tan_dir) past both ends of the cluster.
+        if min_width > 2.2 * voxel || wall_len < (4.0 * voxel).max(2.5 * min_width) {
+            return false;
+        }
+        let ux = SUPPORT_DIRECTIONS[tan_dir][0];
+        let uy = SUPPORT_DIRECTIONS[tan_dir][1];
+        let nx = -uy;
+        let ny = ux;
+        let c_proj = cluster.x * ux + cluster.y * uy;
+        let min_u = -(support.max_proj[tan_opp] + c_proj);
+        let max_u = support.max_proj[tan_dir] - c_proj;
+        let count_wall_hits = |base_u: f64, sign: f64| -> usize {
+            let mut hits = 0usize;
+            for step in 2..=4 {
+                let d = base_u + sign * (step as f64) * voxel;
+                let wx = cluster.x + ux * d;
+                let wy = cluster.y + uy * d;
+                for off_n in -1..=1 {
+                    let px = wx + nx * (off_n as f64) * voxel;
+                    let py = wy + ny * (off_n as f64) * voxel;
+                    for off_z in -1..=3 {
+                        let pz = cluster.z + (off_z as f64) * voxel;
+                        let key = make_key_for_inv(
+                            px as f32,
+                            py as f32,
+                            pz as f32,
+                            self.inv_voxel_size,
+                        );
+                        if let Some(c) = self.hit_cells.find(key) {
+                            if is_obstacle(c.state)
+                                && (c.state == CellState::Static
+                                    || same_frame(c.last_hit_s, cur_stamp))
+                            {
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        let neg_hits = count_wall_hits(min_u, -1.0);
+        let pos_hits = count_wall_hits(max_u, 1.0);
+        if (neg_hits >= 3 && pos_hits >= 3)
+            || ((neg_hits >= 3 || pos_hits >= 3) && adj_pure_static * 5 >= member_len)
+        {
+            return true;
+        }
+        false
+    }
+
+    // Cross-check confirmed dynamic clusters against long-horizon persistent static occupancy
+    // (e.g., LocalObstacleMap saturated L_MAX) so static obstacles of any shape or height (walls,
+    // barrels, low curbs, columns, stairs) cannot become dynamic phantoms even after 0.45 s decay.
+    fn is_persistent_static_phantom<F>(
+        &self,
+        cluster: &LtDynamicCluster,
+        member_start: usize,
+        member_len: usize,
+        is_persistent_static: &F,
+    ) -> bool
+    where
+        F: Fn(f64, f64, f64) -> bool,
+    {
+        let speed = cluster.vx.hypot(cluster.vy);
+        if !speed.is_finite() || speed <= 1e-6 || member_len == 0 {
+            return false;
+        }
+        let ux = cluster.vx / speed;
+        let uy = cluster.vy / speed;
+        let members = &self.cluster_members_scratch[member_start..member_start + member_len];
+        let mut sat_cells = 0usize;
+        let mut lead_total = 0usize;
+        let mut lead_sat = 0usize;
+        let mut above_sat = 0usize;
+        for &m_idx in members {
+            let n = self.candidate_nodes_scratch[m_idx as usize];
+            let mx = n.x as f64;
+            let my = n.y as f64;
+            let mz = n.z as f64;
+            let at_sat = is_persistent_static(mx, my, mz);
+            if at_sat {
+                sat_cells += 1;
+            }
+            if (mx - cluster.x) * ux + (my - cluster.y) * uy >= 0.0 {
+                lead_total += 1;
+                if at_sat {
+                    lead_sat += 1;
+                }
+            }
+            if is_persistent_static(mx, my, mz + 0.12)
+                || is_persistent_static(mx, my, mz + 0.22)
+                || is_persistent_static(mx, my, mz + 0.32)
+            {
+                above_sat += 1;
+            }
+        }
+        // Require BOTH body and leading face to sit on persistent static occupancy so a real
+        // moving or standing-then-walking actor advancing into free air is never rejected.
+        (sat_cells * 2 >= member_len && lead_sat * 2 >= lead_total.max(1))
+            || above_sat * 3 >= member_len * 2
+    }
+
     pub fn prepare_dynamic_clusters(&mut self, max_clusters: usize, now_s: f64) -> usize {
+        self.prepare_dynamic_clusters_with_static(max_clusters, now_s, |_, _, _| false)
+    }
+
+    pub fn prepare_dynamic_clusters_with_static<F>(
+        &mut self,
+        max_clusters: usize,
+        now_s: f64,
+        is_persistent_static: F,
+    ) -> usize
+    where
+        F: Fn(f64, f64, f64) -> bool,
+    {
         self.prune(now_s);
         self.last_clusters_scratch.clear();
         self.last_observed_scratch.clear();
@@ -312,6 +558,7 @@ impl MotionLayer {
             strong_free_cells: usize,
             support: SupportProfile,
         }
+        let tracking = self.cluster_tracks.iter().any(|track| track.confirmed);
         let finish_cluster = |nodes: &[CandidateNode],
                               members: &mut Vec<u32>,
                               member_start: usize,
@@ -323,7 +570,14 @@ impl MotionLayer {
                               min_cells: usize,
                               candidates: &mut Vec<Candidate>| {
             let member_len = members.len() - member_start;
-            if member_len < min_cells {
+            // A partially observed track can retain its identity only with fresh,
+            // strongly free hits. It cannot seed or confirm a new track.
+            if member_len < min_cells
+                && !(tracking
+                    && member_len >= min_cells.div_ceil(2)
+                    && strong_free_cells == member_len
+                    && prior_free_cells == member_len)
+            {
                 members.truncate(member_start);
                 return;
             }
@@ -879,13 +1133,17 @@ impl MotionLayer {
                 } else {
                     1.0
                 };
-                // An already-confirmed actor making a sharp turn (>~72 deg juke) should keep its
-                // track and snap velocity to the new heading instead of dropping out for 4 frames.
+                // An already-confirmed actor making a sharp turn (up to ~120 deg juke) keeps its
+                // track and snaps velocity instead of dropping out, while rejecting 180 deg wall
+                // glint ping-pong reversals and back-to-back unrefilled turns.
                 let confirmed_turn = previous.confirmed
+                    && previous.support_history.len()
+                        >= (self.config.dynamic_confirm_frames as usize)
                     && raw_speed >= self.config.dynamic_min_speed_mps
                     && raw_speed <= self.config.dynamic_max_speed_mps
                     && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps
-                    && direction_cos < self.config.dynamic_min_dir_cos;
+                    && direction_cos < self.config.dynamic_min_dir_cos
+                    && direction_cos >= -0.50;
                 if confirmed_turn {
                     cluster.vx = raw_vx;
                     cluster.vy = raw_vy;
@@ -1030,6 +1288,27 @@ impl MotionLayer {
                     && support_translated;
                 if confirmed
                     && self.is_fov_edge_phantom(cluster, track.support_history.front(), cur_stamp)
+                {
+                    confirmed = false;
+                }
+                if confirmed
+                    && self.is_static_structure_phantom(
+                        cluster,
+                        &candidate.support,
+                        candidate.member_start,
+                        candidate.member_len,
+                        cur_stamp,
+                    )
+                {
+                    confirmed = false;
+                }
+                if confirmed
+                    && self.is_persistent_static_phantom(
+                        cluster,
+                        candidate.member_start,
+                        candidate.member_len,
+                        &is_persistent_static,
+                    )
                 {
                     confirmed = false;
                 }
