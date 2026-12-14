@@ -54,17 +54,17 @@ interface SmoothedVertex {
 }
 
 const DARK_PALETTES: Record<TrajectoryRibbonKind, RibbonPalette> = {
-  global: { outer: 0x2563eb, core: 0x60a5fa, pulse: 0xdbeafe, opacity: 0.58 },
-  local: { outer: 0x065f46, core: 0x047857, pulse: 0x10b981, opacity: 1.15 },
-  preview: { outer: 0x2563eb, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.74 },
-  agent: { outer: 0x0ea5e9, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.72 },
+  global: { outer: 0x2563eb, core: 0x60a5fa, pulse: 0xe0f2fe, opacity: 0.72 },
+  local: { outer: 0x059669, core: 0x10b981, pulse: 0xa7f3d0, opacity: 1.05 },
+  preview: { outer: 0x2563eb, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.78 },
+  agent: { outer: 0x0ea5e9, core: 0x7dd3fc, pulse: 0xf0f9ff, opacity: 0.76 },
 }
 
 const LIGHT_PALETTES: Record<TrajectoryRibbonKind, RibbonPalette> = {
-  global: { outer: 0x2563eb, core: 0x3b82f6, pulse: 0xeff6ff, opacity: 0.48 },
-  local: { outer: 0x064e3b, core: 0x047857, pulse: 0x059669, opacity: 1.10 },
-  preview: { outer: 0x2563eb, core: 0x0284c7, pulse: 0xf0f9ff, opacity: 0.64 },
-  agent: { outer: 0x0284c7, core: 0x38bdf8, pulse: 0xf0f9ff, opacity: 0.62 },
+  global: { outer: 0x1d4ed8, core: 0x3b82f6, pulse: 0xeff6ff, opacity: 0.62 },
+  local: { outer: 0x047857, core: 0x10b981, pulse: 0x6ee7b7, opacity: 1.02 },
+  preview: { outer: 0x2563eb, core: 0x0284c7, pulse: 0xf0f9ff, opacity: 0.68 },
+  agent: { outer: 0x0284c7, core: 0x38bdf8, pulse: 0xf0f9ff, opacity: 0.64 },
 }
 
 const TONE_OVERRIDES_DARK: Partial<Record<TrajectoryRibbonTone, RibbonPalette>> = {
@@ -87,11 +87,12 @@ const RIBBON_CONFIG: Record<TrajectoryRibbonKind, {
   renderOrder: number
   baseFlowRate: number
   waveSpatialFreq: number
+  startFadeM: number
 }> = {
-  global: { widthScale: 1.0, zBias: 0.052, renderOrder: 44, baseFlowRate: 0.85, waveSpatialFreq: 1.0 },
-  local: { widthScale: 0.42, zBias: 0.072, renderOrder: 49, baseFlowRate: 1.25, waveSpatialFreq: 1.35 },
-  preview: { widthScale: 1.0, zBias: 0.060, renderOrder: 46, baseFlowRate: 0.95, waveSpatialFreq: 1.1 },
-  agent: { widthScale: 1.0, zBias: 0.064, renderOrder: 47, baseFlowRate: 0.9, waveSpatialFreq: 1.05 },
+  global: { widthScale: 1.0, zBias: 0.052, renderOrder: 44, baseFlowRate: 0.85, waveSpatialFreq: 1.0, startFadeM: 0.22 },
+  local: { widthScale: 0.82, zBias: 0.074, renderOrder: 49, baseFlowRate: 1.35, waveSpatialFreq: 1.45, startFadeM: 0.05 },
+  preview: { widthScale: 1.0, zBias: 0.060, renderOrder: 46, baseFlowRate: 0.95, waveSpatialFreq: 1.1, startFadeM: 0.18 },
+  agent: { widthScale: 1.0, zBias: 0.064, renderOrder: 47, baseFlowRate: 0.9, waveSpatialFreq: 1.05, startFadeM: 0.18 },
 }
 
 const VERTEX_SHADER = /* glsl */ `
@@ -129,6 +130,7 @@ uniform float uPhase;
 uniform float uTotalLength;
 uniform float uOpacity;
 uniform float uSpatialFreq;
+uniform float uStartFadeM;
 uniform vec3 uColorOuter;
 uniform vec3 uColorCore;
 uniform vec3 uColorPulse;
@@ -161,8 +163,8 @@ void main() {
   float chevron = pow(0.5 + 0.5 * sin(chevronCoord * 3.2 * 6.2831853 - uPhase * 1.4 * 6.2831853), 4.0);
   float climbMix = smoothstep(0.18, 0.65, vSlope);
 
-  // Emerge softly from beneath the robot paws and bloom smoothly into the destination terminus.
-  float startFade = smoothstep(0.0, min(0.32, max(0.08, uTotalLength * 0.24)), vDist);
+  // Emerge softly from beneath the robot paws without eating short MPPI local corridors.
+  float startFade = smoothstep(0.0, min(uStartFadeM, max(0.04, uTotalLength * 0.18)), vDist);
   float endFade = smoothstep(1.0, 0.95, vProgress);
   float distToEnd = (1.0 - vProgress) * max(uTotalLength, 0.6);
   float tipBloom = exp(-distToEnd * distToEnd * 14.0) * bodyBand * 0.44;
@@ -389,6 +391,7 @@ export class TrajectoryRibbonPool {
         uTotalLength: { value: 1 },
         uOpacity: { value: palette.opacity },
         uSpatialFreq: { value: cfg.waveSpatialFreq },
+        uStartFadeM: { value: cfg.startFadeM },
         uColorOuter: { value: new THREE.Color(palette.outer) },
         uColorCore: { value: new THREE.Color(palette.core) },
         uColorPulse: { value: new THREE.Color(palette.pulse) },

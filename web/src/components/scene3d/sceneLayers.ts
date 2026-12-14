@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { lingtuToThree } from '../../services/coordinateFrame.ts'
 import type { SceneGraphEvent } from '../../types'
 import { createStairAnnotations } from './stairAnnotations.ts'
+import { createQuadrupedAvatar } from './robot/quadrupedAvatar.ts'
 import type { StairAnnotation, StairDraft } from '../../types/stairs.ts'
 
 export interface GridTransform {
@@ -47,10 +48,9 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
 export function createPoseMarker(): THREE.Group {
   const group = new THREE.Group()
   group.name = 'unidentified-robot-pose'
-  group.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 12),
-    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65 })))
+  group.add(createQuadrupedAvatar())
   group.add(new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0),
-    new THREE.Vector3(0, 0, 0), 0.4, 0x087cc4, 0.085, 0.045))
+    new THREE.Vector3(0.36, 0.14, 0), 0.36, 0x38bdf8, 0.095, 0.055))
   return group
 }
 

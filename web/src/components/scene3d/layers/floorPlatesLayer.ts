@@ -203,16 +203,20 @@ export function createFloorPlatesLayer(
         item.group.visible = visible
         if (!visible) continue
 
+        const storyHex = item.floor.index === 0 ? 0x3b82f6
+          : item.floor.index === 1 ? 0x14b8a6
+            : item.floor.index === 2 ? 0xf59e0b
+              : 0x818cf8
         if (isActive || (exploded && isRobot)) {
-          item.slabMat.color.setHex(nextDark ? 0x0ea5e9 : 0x0284c7)
-          item.slabMat.opacity = exploded ? (nextDark ? 0.10 : 0.08) : (nextDark ? 0.065 : 0.06)
-          item.borderMat.color.setHex(nextDark ? 0x38bdf8 : 0x0284c7)
-          item.borderMat.opacity = exploded ? 0.68 : 0.45
+          item.slabMat.color.setHex(storyHex)
+          item.slabMat.opacity = exploded ? (nextDark ? 0.065 : 0.055) : (nextDark ? 0.038 : 0.04)
+          item.borderMat.color.setHex(storyHex)
+          item.borderMat.opacity = exploded ? 0.72 : 0.48
         } else {
-          item.slabMat.color.setHex(nextDark ? 0x1e293b : 0x94a3b8)
-          item.slabMat.opacity = exploded ? (nextDark ? 0.075 : 0.06) : (nextDark ? 0.032 : 0.038)
-          item.borderMat.color.setHex(nextDark ? 0x64748b : 0x64748b)
-          item.borderMat.opacity = exploded ? 0.36 : 0.16
+          item.slabMat.color.setHex(nextDark ? 0x0f172a : 0x94a3b8)
+          item.slabMat.opacity = exploded ? (nextDark ? 0.045 : 0.04) : (nextDark ? 0.018 : 0.025)
+          item.borderMat.color.setHex(storyHex)
+          item.borderMat.opacity = exploded ? 0.42 : 0.18
         }
         if (item.badgeSprite) {
           item.badgeSprite.visible = exploded
