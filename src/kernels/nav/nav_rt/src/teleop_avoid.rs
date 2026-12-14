@@ -880,7 +880,7 @@ impl TeleopAvoidPlanner {
             }
             if clear_ok
                 && clear_settled
-                && ((!aligned_with_anchor && !(has_layers && on_stairs)) || stair_straight_hold)
+                && (!(aligned_with_anchor || (has_layers && on_stairs)) || stair_straight_hold)
                 && (on_corridor || !rejoin_clear || stair_straight_hold)
             {
                 let align_slow = if on_corridor && yaw_err.abs() > 0.25 {
@@ -1170,13 +1170,13 @@ impl TeleopAvoidPlanner {
                         let opposing = linear_speed(*twist) > 1e-6
                             && normalize_angle(yaw + twist.vy.atan2(twist.vx) - anchor).abs()
                                 > MAX_DETOUR_HEADING_RAD;
-                        if !yielding && op_cmd.vx > MIN_ASSIST_SPEED_MPS && twist.vx < -0.02 {
-                            None
-                        } else if !*margin_escaping
+                        let reject_reverse =
+                            !yielding && op_cmd.vx > MIN_ASSIST_SPEED_MPS && twist.vx < -0.02;
+                        let reject_detour = !*margin_escaping
                             && !yielding
                             && eff_pitch.abs() <= 0.08
-                            && (opposing || !detour_is_forward_feasible(pos, anchor, local_path))
-                        {
+                            && (opposing || !detour_is_forward_feasible(pos, anchor, local_path));
+                        if reject_reverse || reject_detour {
                             None
                         } else {
                             let mut fwd_twist = *twist;

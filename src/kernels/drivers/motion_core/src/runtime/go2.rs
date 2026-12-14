@@ -99,7 +99,11 @@ fn attitude_fault(
     if !roll.is_finite() || !pitch.is_finite() {
         return Some("imu_attitude_invalid");
     }
-    if !(roll_limit_rad > 0.0) || !(pitch_limit_rad > 0.0) {
+    if !roll_limit_rad.is_finite()
+        || roll_limit_rad <= 0.0
+        || !pitch_limit_rad.is_finite()
+        || pitch_limit_rad <= 0.0
+    {
         return Some("tilt_limit_exceeded");
     }
     let rn = f64::from(roll) / roll_limit_rad;

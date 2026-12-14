@@ -41,9 +41,9 @@ impl RigidTransform {
 
     pub fn compose(&self, rhs: &Self) -> Self {
         let mut rot = [[0.0; 3]; 3];
-        for r in 0..3 {
-            for c in 0..3 {
-                rot[r][c] = self.rot[r][0] * rhs.rot[0][c]
+        for (r, out_row) in rot.iter_mut().enumerate() {
+            for (c, cell) in out_row.iter_mut().enumerate() {
+                *cell = self.rot[r][0] * rhs.rot[0][c]
                     + self.rot[r][1] * rhs.rot[1][c]
                     + self.rot[r][2] * rhs.rot[2][c];
             }
@@ -150,6 +150,7 @@ impl Default for ProjectionConfig {
 
 /// Projects RGB-D pixels to world terrain samples and recovers missing reflective-water depth holes
 /// by intersecting downward hazard rays with the local ground plane.
+#[allow(clippy::too_many_arguments)]
 pub fn project_rgbd_with_ground_fill(
     risk: &[u8],
     steppable: &[u8],
@@ -225,6 +226,7 @@ pub fn project_rgbd_with_ground_fill(
 
 /// Fuses ground-level LiDAR world points with camera segmentation masks, rejecting only
 /// points occluded behind a shallower valid depth pixel.
+#[allow(clippy::too_many_arguments)]
 pub fn project_lidar_ground(
     lidar_world_xyz: &[[f32; 3]],
     risk: &[u8],

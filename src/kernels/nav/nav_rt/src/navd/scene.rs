@@ -77,9 +77,7 @@ fn make_scan_grid_cfg(
 pub fn combine_stair_pitch(pose_pitch: f64, ahead_pitch: f64) -> f64 {
     let p = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
     let a = if ahead_pitch.is_finite() { ahead_pitch } else { 0.0 };
-    if p.abs() <= 0.08 {
-        a
-    } else if a.abs() > p.abs() && (a * p) > 0.0 {
+    if p.abs() <= 0.08 || (a.abs() > p.abs() && (a * p) > 0.0) {
         a
     } else {
         p

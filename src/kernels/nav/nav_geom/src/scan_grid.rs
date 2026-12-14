@@ -363,20 +363,21 @@ impl<'a> ScanGridView<'a> {
         linear_decel: f64,
         yaw_decel: f64,
     ) -> i32 {
-        if self.has_surface_layers() && self.grid.body_profile.is_some() {
-            let support_h = self.grid.body_profile.unwrap().support_height_m;
-            return self.braking_occupancy_full_body(
-                body_pos,
-                body_yaw,
-                0.0,
-                support_h,
-                vx,
-                vy,
-                wz,
-                reaction_s,
-                linear_decel,
-                yaw_decel,
-            );
+        if self.has_surface_layers() {
+            if let Some(bp) = self.grid.body_profile {
+                return self.braking_occupancy_full_body(
+                    body_pos,
+                    body_yaw,
+                    0.0,
+                    bp.support_height_m,
+                    vx,
+                    vy,
+                    wz,
+                    reaction_s,
+                    linear_decel,
+                    yaw_decel,
+                );
+            }
         }
         self.grid.braking_occupancy(
             self.bits,
@@ -404,20 +405,21 @@ impl<'a> ScanGridView<'a> {
         linear_decel: f64,
         yaw_decel: f64,
     ) -> f64 {
-        if self.has_surface_layers() && self.grid.body_profile.is_some() {
-            let support_h = self.grid.body_profile.unwrap().support_height_m;
-            return self.braking_scale_full_body(
-                body_pos,
-                body_yaw,
-                0.0,
-                support_h,
-                vx,
-                vy,
-                wz,
-                reaction_s,
-                linear_decel,
-                yaw_decel,
-            );
+        if self.has_surface_layers() {
+            if let Some(bp) = self.grid.body_profile {
+                return self.braking_scale_full_body(
+                    body_pos,
+                    body_yaw,
+                    0.0,
+                    bp.support_height_m,
+                    vx,
+                    vy,
+                    wz,
+                    reaction_s,
+                    linear_decel,
+                    yaw_decel,
+                );
+            }
         }
         self.grid.braking_scale(
             self.bits,

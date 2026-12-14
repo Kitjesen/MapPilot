@@ -42,7 +42,7 @@ const DEFAULT_CAMERA_TO_BODY: [f64; 6] = [
     0.10,
     -1.745_329_251_994_329_5,
     0.0,
-    -1.570_796_326_794_896_6,
+    -std::f64::consts::FRAC_PI_2,
 ];
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -442,9 +442,11 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         Duration::from_secs(3),
     ));
 
-    let mut proj_cfg = ProjectionConfig::default();
-    proj_cfg.support_height_m = opts.support_height_m.clamp(0.10, 1.50);
-    proj_cfg.stride = opts.stride.max(1);
+    let proj_cfg = ProjectionConfig {
+        support_height_m: opts.support_height_m.clamp(0.10, 1.50),
+        stride: opts.stride.max(1),
+        ..Default::default()
+    };
 
     let pipeline = Arc::new(SurfacePipeline::new(
         PreferenceStore::new(opts.prefs_file.clone()),

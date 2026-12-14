@@ -141,7 +141,7 @@ impl LocalSurfaceClassifier {
     ) -> bool {
         let plane = sx.saturating_mul(sy);
         let cell_count = plane.saturating_mul(sz);
-        let req_bytes = (cell_count + 7) / 8;
+        let req_bytes = cell_count.div_ceil(8);
         if sx == 0
             || sy == 0
             || sz == 0
@@ -588,7 +588,7 @@ impl LocalSurfaceClassifier {
                     continue;
                 }
                 let flat_bridge_m = cfg.max_occluded_bridge_m.min(0.36) + 1e-6;
-                let dir_step_len = if dx != 0 && dy != 0 { 1.41421356 * res } else { res };
+                let dir_step_len = if dx != 0 && dy != 0 { std::f64::consts::SQRT_2 * res } else { res };
                 let mut riser_air_blocked = false;
                 for k in 2..=bridge_cells {
                     let tx = ix + dx * k;
