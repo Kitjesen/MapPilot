@@ -127,6 +127,9 @@ pub fn resolve_bridge_decision(cfg: &GatewayConfig) -> BridgeStartDecision {
 /// Returns `(want_delegation, mode_switching)` matching `yunzhuo_avoid_bridge.py`.
 pub fn should_delegate_mode(state: &GatewayState) -> (bool, bool) {
     let st = state.mode_controller.current_status();
+    if !st.synced {
+        return (false, true);
+    }
     let mode = st.mode.trim().to_ascii_lowercase();
     let switching = st.switching;
     let teleop_avoid = st.teleop_local_planner;
@@ -926,7 +929,7 @@ impl YunzhuoAvoidBridge {
             self.centered_since_mono = None;
             if !self.claimed || (now - self.last_claim_mono) >= self.cfg.claim_renew_s {
                 let seq = self.next_seq();
-                if let Err(err) = gw.backend.send_operator_control(
+                match gw.backend.send_operator_control(
                     SOURCE_ID,
                     self.epoch,
                     seq,
@@ -934,12 +937,23 @@ impl YunzhuoAvoidBridge {
                     self.cfg.delegation_ttl_ms,
                     "yunzhuo_rc_stick",
                 ) {
-                    tracing::debug!(error = %err, "YunzhuoAvoidBridge claim failed");
-                    self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
-                    return;
+                    Ok(ack) if ack.accepted => {
+                        self.claimed = true;
+                        self.last_claim_mono = now;
+                    }
+                    Ok(ack) => {
+                        tracing::debug!(reason = %ack.reason, "YunzhuoAvoidBridge claim rejected");
+                        self.claimed = false;
+                        self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "YunzhuoAvoidBridge claim failed");
+                        self.claimed = false;
+                        self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
+                        return;
+                    }
                 }
-                self.claimed = true;
-                self.last_claim_mono = now;
             }
 
             let vx = clamp_finite(remote.and_then(|r| r.get("vx_mps")), self.cfg.max_linear_mps);

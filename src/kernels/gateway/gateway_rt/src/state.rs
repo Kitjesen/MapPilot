@@ -393,7 +393,7 @@ pub trait RuntimeBackend: Send + Sync {
         action: i32,
         ttl_ms: u32,
         reason: &str,
-    ) -> Result<(), String>;
+    ) -> Result<CommandOutcome, String>;
 
     #[allow(clippy::too_many_arguments)]
     fn send_operator_sample(
@@ -412,6 +412,8 @@ pub trait RuntimeBackend: Send + Sync {
     fn send_explore_command(
         &self,
         kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
         route: &str,
         map_id: &str,
         reason: &str,
@@ -421,6 +423,8 @@ pub trait RuntimeBackend: Send + Sync {
     fn send_explore_route(
         &self,
         kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
         route: &str,
         map_id: &str,
         map_content_epoch: i64,
@@ -428,7 +432,14 @@ pub trait RuntimeBackend: Send + Sync {
         reason: &str,
     ) -> Result<CommandOutcome, String> {
         let _ = (map_content_epoch, occupancy_path);
-        self.send_explore_command(kind, route, map_id, reason)
+        self.send_explore_command(
+            kind,
+            exploration_run_id,
+            product_session_id,
+            route,
+            map_id,
+            reason,
+        )
     }
 
     fn send_slam_relocalization(
@@ -493,10 +504,12 @@ pub trait RuntimeBackend: Send + Sync {
 
     fn send_directed_exploration(
         &self,
+        exploration_run_id: &str,
+        product_session_id: &str,
         target: Option<(f64, f64, f64)>,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let _ = (target, reason);
+        let _ = (exploration_run_id, product_session_id, target, reason);
         Err("directed exploration unsupported by backend".to_owned())
     }
 
@@ -1286,6 +1299,7 @@ pub struct GatewayState {
     pub config: GatewayConfig,
     pub started_at: Instant,
     pub session_id: String,
+    pub product_session_id: String,
     pub auth: Arc<AuthConfig>,
     pub static_ui: StaticUi,
     pub whep_upstream: Option<UpstreamTarget>,
@@ -1328,7 +1342,8 @@ impl GatewayState {
             .as_deref()
             .and_then(|u| UpstreamTarget::parse(u).ok());
         let cloud_ai = build_cloud_ai_client(&config);
-        let mode_controller = RuntimeModeController::load(&config.modes_dir);
+        let mode_controller =
+            RuntimeModeController::load_with_sync(&config.modes_dir, !backend.is_live_zenoh());
         let yunzhuo = Arc::new(YunzhuoBridgeHandle::new());
         let runtime_logs = RuntimeLogBuffer::default();
         runtime_logs.record(
@@ -1342,6 +1357,11 @@ impl GatewayState {
         let (cloud_tx, _) = broadcast::channel(32);
 
         let session_id = uuid::Uuid::new_v4().to_string();
+        let product_session_id = std::env::var("LINGTU_PRODUCT_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "persistent".to_owned());
 
         Arc::new_cyclic(|weak: &Weak<Self>| {
             let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
@@ -1359,6 +1379,7 @@ impl GatewayState {
             config,
             started_at: Instant::now(),
             session_id,
+            product_session_id,
             auth,
             static_ui,
             whep_upstream,
@@ -2541,10 +2562,12 @@ impl FollowGoalSink for GatewayFollowSink {
                 &tid,
                 reason,
             );
-            if !state.backend.is_live_zenoh()
-                && !tid.is_empty()
-                && res.as_ref().is_ok_and(|o| o.accepted)
-            {
+            let already_gone = res
+                .as_ref()
+                .is_ok_and(|o| matches!(o.reason.as_str(), "no_active_goal" | "task_id_mismatch"));
+            let offline_ok =
+                !state.backend.is_live_zenoh() && res.as_ref().is_ok_and(|o| o.accepted);
+            if !tid.is_empty() && (offline_ok || already_gone) {
                 let mut gst = lingtu_zenoh_bus::generated::messages::NavigationGoalStatus::default();
                 gst.task_id = tid;
                 gst.state = enums::NavigationGoalState::CANCELLED;

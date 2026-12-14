@@ -296,12 +296,17 @@ pub async fn post_exploration_start(
     let reason = req
         .reason
         .unwrap_or_else(|| "operator start exploration".to_owned());
+    let run_id = format!("exp-run-{}", uuid::Uuid::new_v4().simple());
+    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let route_c = route.clone();
     let map_c = map_id.clone();
+    let run_c = run_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         backend.send_explore_command(
             enums::ExplorationCommandKind::START,
+            &run_c,
+            &sess_id,
             &route_c,
             &map_c,
             &reason,
@@ -311,15 +316,15 @@ pub async fn post_exploration_start(
 
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {
-            let run_id = if outcome.task_id.is_empty() {
-                format!("exp-{}", uuid::Uuid::new_v4())
+            let effective_run_id = if outcome.task_id.is_empty() {
+                run_id
             } else {
                 outcome.task_id
             };
             {
                 let mut tel = state.telemetry.write();
                 tel.exploration.active = true;
-                tel.exploration.run_id = run_id.clone();
+                tel.exploration.run_id = effective_run_id.clone();
                 tel.exploration.state = "running".to_owned();
                 tel.exploration.route = route.clone();
                 tel.exploration.map_id = map_id.clone();
@@ -330,7 +335,7 @@ pub async fn post_exploration_start(
                 "ok": true,
                 "accepted": true,
                 "active": true,
-                "run_id": run_id,
+                "run_id": effective_run_id,
                 "state": "running",
                 "route": route,
                 "map_id": map_id,
@@ -360,24 +365,33 @@ pub async fn post_exploration_stop(
     let reason = req
         .reason
         .unwrap_or_else(|| "operator stop exploration".to_owned());
+    let run_id = state.telemetry.read().exploration.run_id.clone();
+    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_command(enums::ExplorationCommandKind::STOP, "", "", &reason)
+        backend.send_explore_command(
+            enums::ExplorationCommandKind::STOP,
+            &run_id,
+            &sess_id,
+            "",
+            "",
+            &reason,
+        )
     })
     .await;
 
-    {
-        let mut tel = state.telemetry.write();
-        tel.exploration.active = false;
-        tel.exploration.state = "cancelled".to_owned();
-        tel.exploration.updated_at = Some(Instant::now());
-    }
-
     match res {
-        Ok(Ok(outcome)) => {
+        Ok(Ok(outcome)) if outcome.accepted => {
+            {
+                let mut tel = state.telemetry.write();
+                tel.exploration.active = false;
+                tel.exploration.state = "cancelled".to_owned();
+                tel.exploration.reason = outcome.reason.clone();
+                tel.exploration.updated_at = Some(Instant::now());
+            }
             let payload = json!({
                 "ok": true,
-                "accepted": outcome.accepted,
+                "accepted": true,
                 "active": false,
                 "state": "cancelled",
                 "request_id": outcome.request_id,
@@ -385,6 +399,9 @@ pub async fn post_exploration_stop(
             });
             state.emit_event("exploration", payload.clone());
             json_response(StatusCode::OK, payload)
+        }
+        Ok(Ok(outcome)) => {
+            error_response(StatusCode::CONFLICT, "exploration_stop_rejected", outcome.reason)
         }
         Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "exploration_stop_failed", err),
         Err(err) => error_response(
@@ -979,7 +996,6 @@ pub async fn post_nav_task_speed_limit(
                     t.updated_at = unix_now_s();
                 }
             }
-            state.telemetry.write().safety.speed_limit_mps = speed;
             json_response(
                 StatusCode::OK,
                 json!({
@@ -1024,7 +1040,7 @@ pub async fn post_nav_task_cancel(
     .await;
 
     match res {
-        Ok(Ok(outcome)) => {
+        Ok(Ok(outcome)) if outcome.accepted => {
             update_nav_task_state(&state, &task_id, "CANCELLED", &reason);
             {
                 let mut tel = state.telemetry.write();
@@ -1045,6 +1061,7 @@ pub async fn post_nav_task_cancel(
             state.emit_event("navigation_cancelled", payload.clone());
             json_response(StatusCode::OK, payload)
         }
+        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "cancel_rejected", outcome.reason),
         Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "cancel_failed", err),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1199,10 +1216,12 @@ pub async fn post_explore_directed(
     let reason = req
         .reason
         .unwrap_or_else(|| "operator directed exploration".to_owned());
+    let run_id = state.telemetry.read().exploration.run_id.clone();
+    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let (x, y) = (req.x, req.y);
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_directed_exploration(Some((x, y, ttl_s)), &reason)
+        backend.send_directed_exploration(&run_id, &sess_id, Some((x, y, ttl_s)), &reason)
     })
     .await;
 
@@ -1238,21 +1257,28 @@ pub async fn post_explore_directed_clear(
     let reason = req
         .reason
         .unwrap_or_else(|| "operator clear directed exploration".to_owned());
+    let run_id = state.telemetry.read().exploration.run_id.clone();
+    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
-    let res = tokio::task::spawn_blocking(move || backend.send_directed_exploration(None, &reason))
-        .await;
+    let res = tokio::task::spawn_blocking(move || {
+        backend.send_directed_exploration(&run_id, &sess_id, None, &reason)
+    })
+    .await;
     match res {
-        Ok(Ok(outcome)) => json_response(
+        Ok(Ok(outcome)) if outcome.accepted => json_response(
             StatusCode::OK,
             json!({
                 "ok": true,
-                "accepted": outcome.accepted,
+                "accepted": true,
                 "cleared": true,
                 "request_id": outcome.request_id,
                 "reason": outcome.reason,
                 "ts": unix_now_s(),
             }),
         ),
+        Ok(Ok(outcome)) => {
+            error_response(StatusCode::CONFLICT, "directed_clear_rejected", outcome.reason)
+        }
         Ok(Err(err)) => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "directed_clear_failed",

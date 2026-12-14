@@ -589,7 +589,8 @@ impl NativeRelocalizer {
         let semantic_path = map_dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
         let current_semantic_stamp = semantic_path.is_file().then(|| file_stamp(&semantic_path)).flatten();
         if self.semantic_loaded {
-            return self.loaded_semantic_stamp.is_some()
+            return self.loaded_file_stamp == file_stamp(&pcd_path)
+                && self.loaded_semantic_stamp.is_some()
                 && current_semantic_stamp == self.loaded_semantic_stamp;
         }
         if current_semantic_stamp.is_some() {
@@ -1085,5 +1086,73 @@ impl NativeRelocalizer {
                 ..RelocalizeOutcome::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic_map_client::{write_semantic_map_binary_atomic, SemanticMapBinaryChunk};
+
+    #[test]
+    fn semantic_reloc_invalidates_on_pcd_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_native_reloc_stamp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pcd_path = dir.join("map.pcd");
+        fs::write(
+            &pcd_path,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 2\nDATA ascii\n0 0 0\n1 0 0\n",
+        )
+        .unwrap();
+
+        let mut chunk = SemanticMapBinaryChunk {
+            generation: 1,
+            voxel_size_m: 0.2,
+            frame_id: "map".to_owned(),
+            taxonomy: "lingtu-room".to_owned(),
+            taxonomy_version: 1,
+            ..SemanticMapBinaryChunk::default()
+        };
+        for i in 0..4 {
+            chunk.index_x.push(i);
+            chunk.index_y.push(0);
+            chunk.index_z.push(0);
+            chunk.center_x_m.push(i as f32);
+            chunk.center_y_m.push(0.0);
+            chunk.center_z_m.push(0.0);
+            chunk.occupancy_probability.push(0.9);
+            chunk.hit_count.push(2);
+            chunk.miss_count.push(0);
+            chunk.point_count.push(2);
+            chunk.mean_x_m.push(i as f32);
+            chunk.mean_y_m.push(0.0);
+            chunk.mean_z_m.push(0.0);
+            chunk.covariance_xx.push(0.0);
+            chunk.covariance_xy.push(0.0);
+            chunk.covariance_xz.push(0.0);
+            chunk.covariance_yy.push(0.0);
+            chunk.covariance_yz.push(0.0);
+            chunk.covariance_zz.push(0.0);
+            chunk.dominant_label.push(1);
+            chunk.semantic_confidence.push(0.9);
+        }
+        write_semantic_map_binary_atomic(&dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME), &chunk).unwrap();
+
+        let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc.load_map(&dir).is_ok());
+        assert!(reloc.matches_loaded_map(&dir));
+
+        // Rewriting map.pcd with a different size invalidates semantic_loaded cache even if semantic_map.bin wasn't touched.
+        fs::write(
+            &pcd_path,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 3\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 3\nDATA ascii\n0 0 0\n1 0 0\n2 0 0\n",
+        )
+        .unwrap();
+        assert!(!reloc.matches_loaded_map(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

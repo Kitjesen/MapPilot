@@ -3467,6 +3467,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         if let Some(reg_cloud) = out.registered_cloud_body.as_ref() {
             if (reg_cloud.stamp_s - last_registered_cloud_stamp_s).abs() > 1.0e-6 {
                 last_registered_cloud_stamp_s = reg_cloud.stamp_s;
+                processed_scan_rate.mark(mono_s());
                 if want_reg || want_obs {
                     let packed = to_dds_cloud(reg_cloud);
                     if want_reg {
@@ -3509,7 +3510,6 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 if bus.has_map_subscribers() {
                     bus.write_map(&to_dds_cloud(map_cloud));
                 }
-                processed_scan_rate.mark(mono_s());
             }
         }
 

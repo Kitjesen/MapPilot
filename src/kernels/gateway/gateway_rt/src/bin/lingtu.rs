@@ -1,9 +1,21 @@
 #[path = "../cli/args.rs"]
 mod args;
+#[path = "../cli/catalog.rs"]
+mod catalog;
 #[path = "../cli/field.rs"]
 mod field;
 #[path = "../cli/gateway.rs"]
 mod gateway;
+#[path = "../cli/overrides.rs"]
+mod overrides;
+#[path = "../cli/profile.rs"]
+mod profile;
+#[path = "../cli/release.rs"]
+mod release;
+#[path = "../cli/robot.rs"]
+mod robot;
+#[path = "../cli/settings.rs"]
+mod settings;
 #[path = "../cli/stop.rs"]
 mod stop;
 
@@ -77,11 +89,42 @@ fn summary(v: &Value) -> String {
     line
 }
 
+fn dispatch_subcommand(words: &[String]) -> Option<Result<i32>> {
+    let sub = words.first()?.as_str();
+    let rest = &words[1..];
+    match sub {
+        "catalog" => Some(catalog::run(rest)),
+        "platform-overrides" => Some(overrides::run(rest).map(|()| 0)),
+        "robot-info" => Some(robot::run_robot_info(rest).map(|()| 0)),
+        "build-scripts" => Some(robot::run_build_scripts(rest).map(|()| 0)),
+        "prepare-profile" => Some(profile::run_prepare_profile(rest).map(|()| 0)),
+        "gen-settings" => Some(settings::run(rest).map(|()| 0)),
+        "release-version" => Some(release::run_version(rest).map(|()| 0)),
+        "release-plan-facts" => Some(release::run_plan_facts(rest).map(|()| 0)),
+        "hash-manifest" => Some(release::run_hash_manifest(rest).map(|()| 0)),
+        "verify-release" => Some(release::run_verify(rest)),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args().skip(1).collect();
-    if words.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
+    if words.is_empty() || words.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
         println!("{HELP}");
-        return ExitCode::SUCCESS;
+        return if words.is_empty() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+    if let Some(sub_res) = dispatch_subcommand(&words) {
+        return match sub_res {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(err) => {
+                eprintln!("ERROR: {err:#}");
+                ExitCode::from(2)
+            }
+        };
     }
     let json = words.iter().any(|s| s == "--json");
     let result = Args::parse(words).and_then(|args| {

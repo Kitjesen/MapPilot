@@ -55,6 +55,8 @@ const STALE_DERIVED_FILES: &[&str] = &[
     "point_edits.json",
     "esdf.npz",
     "traversability.npz",
+    "semantic_map.bin",
+    "terrain_semantics.bin",
 ];
 
 fn store_err_reason<'a>(err: &str, fallback: &'a str) -> &'a str {
@@ -2468,24 +2470,30 @@ fn parse_bounds(obj: &Map<String, Value>) -> LtMapBounds {
         return LtMapBounds {
             enabled: u8::from(req_bool_or(obj, "has_bounds", false)),
             _pad: [0; 7],
-            min_x: req_f64_or(obj, "min_x", 0.0),
-            min_y: req_f64_or(obj, "min_y", 0.0),
-            min_z: req_f64_or(obj, "min_z", 0.0),
-            max_x: req_f64_or(obj, "max_x", 0.0),
-            max_y: req_f64_or(obj, "max_y", 0.0),
-            max_z: req_f64_or(obj, "max_z", 0.0),
+            min_x: req_f64_or(obj, "min_x", -1e6),
+            min_y: req_f64_or(obj, "min_y", -1e6),
+            min_z: req_f64_or(obj, "min_z", -1e6),
+            max_x: req_f64_or(obj, "max_x", 1e6),
+            max_y: req_f64_or(obj, "max_y", 1e6),
+            max_z: req_f64_or(obj, "max_z", 1e6),
         };
     }
     if let Some(b) = obj.get("bounds").and_then(Value::as_object) {
+        let any_axis = ["min_x", "max_x", "min_y", "max_y", "min_z", "max_z"]
+            .iter()
+            .any(|k| b.get(*k).and_then(Value::as_f64).is_some_and(f64::is_finite));
+        if !any_axis {
+            return LtMapBounds::default();
+        }
         return LtMapBounds {
             enabled: 1,
             _pad: [0; 7],
-            min_x: req_f64_or(b, "min_x", 0.0),
-            min_y: req_f64_or(b, "min_y", 0.0),
-            min_z: req_f64_or(b, "min_z", 0.0),
-            max_x: req_f64_or(b, "max_x", 0.0),
-            max_y: req_f64_or(b, "max_y", 0.0),
-            max_z: req_f64_or(b, "max_z", 0.0),
+            min_x: req_f64_or(b, "min_x", -1e6),
+            min_y: req_f64_or(b, "min_y", -1e6),
+            min_z: req_f64_or(b, "min_z", -1e6),
+            max_x: req_f64_or(b, "max_x", 1e6),
+            max_y: req_f64_or(b, "max_y", 1e6),
+            max_z: req_f64_or(b, "max_z", 1e6),
         };
     }
     LtMapBounds::default()
@@ -3823,6 +3831,50 @@ mod tests {
         let res = run_commit_work_with_progress(&retry_work, |_, _, _| {});
         sc.lock().unwrap().finish_commit_job(&retry_work.job_id, res).unwrap();
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crop_cleans_semantic_and_keeps_xy_bounds_z() {
+        let tmp = temp_dir("crop_semantic_bounds");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        let pts = vec![
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 1.5 },
+            LtMapPointXyz { x: 1.5, y: 1.5, z: -0.4 },
+            LtMapPointXyz { x: 9.0, y: 9.0, z: 0.0 },
+        ];
+        let src_pcd = tmp.join("src.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+        let imp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({"action": "import_pcd", "map_id": "site_b", "source_path": src_pcd.to_string_lossy()})
+                .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(imp["success"], true);
+        let map_dir = store.map_path("site_b").unwrap();
+        fs::write(map_dir.join("semantic_map.bin"), b"stale_semantic").unwrap();
+
+        // Partial XY-only bounds must keep z=1.5 and z=-0.4 points and delete semantic_map.bin.
+        let crop: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "crop_pcd",
+                "map_id": "site_b",
+                "bounds": {"min_x": 0.0, "max_x": 2.0, "min_y": 0.0, "max_y": 2.0}
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(crop["success"], true, "crop={crop}");
+        assert_eq!(crop["after_points"], 2);
+        assert!(!map_dir.join("semantic_map.bin").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

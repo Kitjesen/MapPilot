@@ -34,9 +34,9 @@ native_nav:
   teleop:
     planner: true
     max_deviation_deg: 90.0
-  # Local Planner followers own acceleration and curvature. A second generic
-  # per-axis smoother would distort the path command after planning.
-  smoothing: false
+  # Smooth passthrough teleop, reverse braking, and mode transitions;
+  # navd bypasses the smoother while active teleop_avoid assistance or a spline/MPPI detour runs.
+  smoothing: true
   follower:
     max_yaw_rate_rad_s: 1.0
 processes:

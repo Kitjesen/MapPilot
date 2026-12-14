@@ -135,7 +135,9 @@ fn apply_cors_headers(origin: Option<&HeaderValue>, headers: &mut HeaderMap) {
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Location, Content-Type"),
+        HeaderValue::from_static(
+            "Location, Content-Type, X-Recording-Time-S, X-Recording-Media-Time-S, X-Recording-Timing, X-Recording-Source-Time-Ns, X-Recording-Frame-Index, X-Recording-Frame-Id",
+        ),
     );
 }
 

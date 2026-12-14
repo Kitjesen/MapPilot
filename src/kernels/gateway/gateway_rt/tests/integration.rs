@@ -2812,7 +2812,7 @@ impl RuntimeBackend for ConfigurableTestBackend {
         action: i32,
         ttl_ms: u32,
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Result<CommandOutcome, String> {
         self.inner
             .send_operator_control(source_id, epoch, seq, action, ttl_ms, reason)
     }
@@ -2843,11 +2843,14 @@ impl RuntimeBackend for ConfigurableTestBackend {
     fn send_explore_command(
         &self,
         kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
         route: &str,
         map_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        self.inner.send_explore_command(kind, route, map_id, reason)
+        self.inner
+            .send_explore_command(kind, exploration_run_id, product_session_id, route, map_id, reason)
     }
     fn send_slam_relocalization(
         &self,
@@ -5351,4 +5354,546 @@ fn map_observation_scan_transform_to_map_frame() {
     let fid = extract_map_observation_scan_xyz_into(&map_obs, &mut flat, &mut pts);
     assert_eq!(fid, Some("map"));
     assert_eq!(pts, vec![[1.0, 2.0, 3.0]]);
+}
+
+// Bug #1: ESTOP and /api/v1/stop dispatch navd first without blocking on slow explore STOP.
+#[tokio::test]
+async fn estop_stop_skip_explore_block() {
+    struct SlowExploreBackend {
+        inner: Arc<OfflineMockBackend>,
+    }
+    impl RuntimeBackend for SlowExploreBackend {
+        fn is_live_zenoh(&self) -> bool { false }
+        fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
+        fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
+        fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
+        fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
+        fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
+        fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
+        fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
+        fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
+        fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> {
+            std::thread::sleep(Duration::from_millis(1200));
+            self.inner.send_explore_command(k, run, sess, rt, mid, r)
+        }
+        fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
+        fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> { self.inner.mapd_query(req) }
+        fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.map_activation(op, map_id, reason) }
+        fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
+        fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { self.inner.read_camera_jpeg() }
+    }
+
+    let inner = OfflineMockBackend::new();
+    inner.set_stop_confirmed(true);
+    let (addr, state, _ws, tx) =
+        spawn_custom_server("slow_exp_stop", Arc::new(SlowExploreBackend { inner: inner.clone() })).await;
+    state.telemetry.write().exploration.active = true;
+
+    let t0 = std::time::Instant::now();
+    let (st, res) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], Some(json!({"reason": "fast_brake"}))).await;
+    let estop_ms = t0.elapsed().as_millis();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["estop_latched"], true);
+    assert!(estop_ms < 600, "ESTOP blocked on explore STOP ({estop_ms} ms)");
+
+    let (st, _) = http_json(addr, Method::POST, "/api/v1/safety/estop/release", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    state.telemetry.write().exploration.active = true;
+
+    let t1 = std::time::Instant::now();
+    let (st, res) = http_json(addr, Method::POST, "/api/v1/stop", &[], Some(json!({"reason": "fast_stop"}))).await;
+    let stop_ms = t1.elapsed().as_millis();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["ok"], true);
+    assert!(stop_ms < 600, "STOP blocked on explore STOP ({stop_ms} ms)");
+
+    let _ = tx.send(());
+}
+
+// Bug #2: POST /api/v1/maps/load with relocalize=true must stop and reconfigure navd to the new map.pcd.
+#[tokio::test]
+async fn load_map_reloc_reconfigures_navd() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("load_map_navd", |_, ws| {
+        for name in ["map_a", "map_b"] {
+            let dir = ws.maps_dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("map.pcd"), b"PCD").unwrap();
+        }
+    })
+    .await;
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "nav", "map_name": "map_a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cmds_before = srv.mock.recorded_nav_commands().len();
+
+    let (st, body) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/load",
+        &[],
+        Some(json!({"name": "map_b", "relocalize": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["active_map"], "map_b");
+    assert_eq!(
+        srv.state.mode_controller.current_status().map_name.as_deref(),
+        Some("map_b")
+    );
+
+    let new_cmds = srv.mock.recorded_nav_commands();
+    let tail = &new_cmds[cmds_before..];
+    let stop_pos = tail
+        .iter()
+        .position(|(k, _)| *k == enums::NavigationCommandKind::STOP)
+        .expect("expected STOP before map reload");
+    let cfg_pos = tail
+        .iter()
+        .position(|(k, d)| {
+            *k == enums::NavigationCommandKind::CONFIGURE_MODE
+                && d.contains("map=map_b")
+                && d.contains("map_b")
+                && d.contains("map.pcd")
+        })
+        .expect("expected navd CONFIGURE_MODE with map_b/map.pcd");
+    assert!(stop_pos < cfg_pos, "STOP must precede CONFIGURE_MODE");
+}
+
+// Bugs #4 & #11: stale task_id pause/resume/cancel must return 409 and leave active task intact.
+#[tokio::test]
+async fn stale_task_ctrl_returns_409() {
+    let srv = spawn_server("stale_task_ctrl", |_, _| {}).await;
+
+    let (st, goal) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 3.0, "y": 1.0, "task_id": "task-b"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(goal["task_id"], "task-b");
+
+    for action in ["pause", "resume", "cancel"] {
+        let path = format!("/api/v1/navigation/tasks/task-a/{action}");
+        let (st, err) = http_json(srv.addr, Method::POST, &path, &[], Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "stale {action} must return 409, got {err}");
+    }
+
+    let (st, status) = http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["state"], "EXECUTING");
+
+    let (st, cancel_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/task-b/cancel",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancel_ok["state"], "CANCELLED");
+}
+
+// Bug #9: rejected navd CLAIM returns 409/control_rejected with authority_holder and sends zero samples.
+#[tokio::test]
+async fn teleop_claim_reject_returns_409() {
+    let srv = spawn_server("claim_reject", |_, _| {}).await;
+    srv.mock
+        .set_operator_claim_rejection(Some("authority_held_by:yunzhuo:rc".to_owned()));
+
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/motion",
+        &[],
+        Some(json!({"vx": 0.4, "vy": 0.0, "wz": 0.0, "deadman": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["authority_holder"], "yunzhuo:rc");
+    assert!(srv.mock.recorded_velocities().is_empty());
+    assert_eq!(srv.state.telemetry.read().teleop.last_vx, 0.0);
+
+    // Seed RC telemetry to verify rejected WS disconnect does not clobber active holder state.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.teleop.active_source_id = Some("yunzhuo:rc".to_owned());
+        tel.teleop.last_vx = 0.25;
+    }
+
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/api/v1/teleop/ws", "").await;
+    let ready = ws_r.read_message().await.unwrap().unwrap();
+    assert!(matches!(ready, WsMessage::Text(_)));
+    let frame = encode_frame(
+        OP_TEXT,
+        br#"{"vx":0.4,"vy":0.0,"wz":0.0,"deadman":true}"#,
+        true,
+        Some([9, 8, 7, 6]),
+    );
+    ws_w.write_all(&frame).await.unwrap();
+    let reply = ws_r.read_message().await.unwrap().unwrap();
+    let WsMessage::Text(txt) = reply else {
+        panic!("expected text frame");
+    };
+    let parsed: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(parsed["type"], "control_rejected");
+    assert_eq!(parsed["authority_holder"], "yunzhuo:rc");
+    assert!(srv.mock.recorded_velocities().is_empty());
+
+    drop(ws_w);
+    drop(ws_r);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let tel = srv.state.telemetry.read();
+    assert_eq!(tel.teleop.active_source_id.as_deref(), Some("yunzhuo:rc"));
+    assert!((tel.teleop.last_vx - 0.25).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn explore_run_id_and_stop_ack() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("explore_run", |_, _| {}).await;
+
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/start",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start failed: {started}");
+    assert!(srv.state.telemetry.read().exploration.active);
+
+    let (st, directed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed",
+        &[],
+        Some(json!({"x": 4.0, "y": 1.0, "ttl_s": 15.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "directed failed: {directed}");
+
+    srv.mock
+        .set_fail_explore_action(Some(enums::ExplorationCommandKind::STOP));
+    let (st, rej) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/stop",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "rejected stop must return 409: {rej}");
+    assert!(
+        srv.state.telemetry.read().exploration.active,
+        "rejected stop must keep exploration active"
+    );
+
+    srv.mock.set_fail_explore_action(None);
+    let (st, stopped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/stop",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "stop failed: {stopped}");
+    assert!(!srv.state.telemetry.read().exploration.active);
+
+    let cmds = srv.mock.recorded_explore_commands();
+    assert_eq!(cmds.len(), 4);
+    let run_id = &cmds[0].1;
+    let prod_id = &cmds[0].2;
+    assert!(run_id.starts_with("exp-run-"), "unexpected run_id: {run_id}");
+    assert!(!prod_id.is_empty());
+    for (_, cmd_run, cmd_prod, _, _) in &cmds {
+        assert_eq!(cmd_run, run_id);
+        assert_eq!(cmd_prod, prod_id);
+    }
+    assert_eq!(cmds[0].0, enums::ExplorationCommandKind::START);
+    assert_eq!(cmds[1].0, enums::ExplorationCommandKind::SET_DIRECTED_TARGET);
+    assert_eq!(cmds[3].0, enums::ExplorationCommandKind::STOP);
+}
+
+#[tokio::test]
+async fn inspection_map_and_stale_task() {
+    let srv = spawn_server("insp_guards", |_, ws| {
+        for map_name in ["campus_a", "campus_b"] {
+            let dir = ws.maps_dir.join(map_name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("map.pcd"), b"PCD").unwrap();
+        }
+        fs::write(ws.maps_dir.join("active_map.txt"), "campus_a\n").unwrap();
+    })
+    .await;
+    srv.state.telemetry.write().map_runtime.active_map_id = Some("campus_a".to_owned());
+
+    for (rid, mid) in [("route_a", "campus_a"), ("route_b", "campus_b")] {
+        let (st, body) = http_json(
+            srv.addr,
+            Method::POST,
+            "/api/v1/inspection/routes",
+            &[],
+            Some(json!({
+                "id": rid,
+                "name": rid,
+                "map_id": mid,
+                "points": [{"id": "p1", "x": 1.0, "y": 0.0, "z": 0.0, "dwell_s": 1.0, "action": "none"}],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "create route {rid} failed: {body}");
+    }
+
+    let (st, mismatch) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "route_b", "map_id": "campus_b"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "cross-map start must fail: {mismatch}");
+    assert_eq!(mismatch["code"], "inspection_map_mismatch");
+
+    let (st, ok_a) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "route_a", "map_id": "campus_a", "task_id": "task-a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "start task-a failed: {ok_a}");
+
+    let (st, ok_b) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "route_a", "map_id": "campus_a", "task_id": "task-b"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "start task-b failed: {ok_b}");
+
+    for action in ["pause", "resume", "cancel"] {
+        let path = format!("/api/v1/inspection/tasks/task-a/{action}");
+        let (st, err) = http_json(srv.addr, Method::POST, &path, &[], Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "stale task {action} must 409: {err}");
+        assert_eq!(err["code"], "inspection_task_rejected");
+    }
+
+    for tid in ["task-a", "task-b"] {
+        let path = format!("/api/v1/inspection/tasks/{tid}");
+        let (st, detail) = http_json(srv.addr, Method::GET, &path, &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["state"], "validating");
+    }
+
+    let (st, cancel_b) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks/task-b/cancel",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "cancel task-b failed: {cancel_b}");
+}
+
+#[tokio::test]
+async fn live_rename_sends_new_map_id() {
+    let backend = ConfigurableTestBackend::new(true);
+    *backend.mapd_result.lock().unwrap() = Ok(Some(json!({"success": true})));
+    let (addr, _state, ws, tx) = spawn_custom_server("live_rename", backend.clone()).await;
+
+    let old_dir = ws.maps_dir.join("old_map");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("map.pcd"), b"PCD").unwrap();
+
+    let (st, renamed) = http_json(
+        addr,
+        Method::POST,
+        "/api/v1/maps/old_map/rename",
+        &[],
+        Some(json!({"new_name": "new_map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "live rename failed: {renamed}");
+
+    let queries = backend.mapd_queries.lock().unwrap();
+    let rename_cmd = queries
+        .iter()
+        .find(|q| q["action"] == "rename_map" && q["map_id"] == "old_map")
+        .expect("expected rename_map mapd_query");
+    assert_eq!(rename_cmd["new_map_id"], "new_map");
+    assert!(rename_cmd.get("new_name").is_none());
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn recording_history_routes_work() {
+    use lingtu_recording_core_rs::mcap_session::{ChannelDefinition, McapSessionWriter};
+    use lingtu_recording_core_rs::recording_core::RecordedMessage;
+    use lingtu_zenoh_bus::generated::topics;
+    use lingtu_zenoh_bus::CdrEncode;
+
+    let odom_payload = |x: f64| {
+        let mut msg_val = msg::Odometry::default();
+        msg_val.header.frame_id = "odom".to_owned();
+        msg_val.pose.pose.position.x = x;
+        msg_val.pose.pose.orientation.w = 1.0;
+        msg_val.encode_cdr()
+    };
+    let p1 = odom_payload(1.0);
+    let p2 = odom_payload(2.5);
+
+    let srv = spawn_server("rec_hist", move |_, ws| {
+        let rec_done = ws.root.join("recordings").join("rec_hist");
+        fs::create_dir_all(&rec_done).unwrap();
+        let mut writer = McapSessionWriter::open(
+            rec_done.join("dds/sensors.mcap"),
+            "module lingtu {};".to_owned(),
+            vec![ChannelDefinition {
+                canonical_topic: topics::STATE_ESTIMATION_AT_SCAN.topic.to_owned(),
+                wire_topic: topics::STATE_ESTIMATION_AT_SCAN.wire_key.to_owned(),
+                idl_type: topics::STATE_ESTIMATION_AT_SCAN.idl_type.to_owned(),
+                qos_profile: "HighFreqState".to_owned(),
+            }],
+            64 * 1024,
+        )
+        .unwrap();
+        writer
+            .write(&RecordedMessage {
+                wire_topic: topics::STATE_ESTIMATION_AT_SCAN.wire_key.to_owned(),
+                log_time_ns: 1_000_000_000,
+                publish_time_ns: 1_000_000_000,
+                sequence: 1,
+                payload: p1,
+            })
+            .unwrap();
+        writer
+            .write(&RecordedMessage {
+                wire_topic: topics::STATE_ESTIMATION_AT_SCAN.wire_key.to_owned(),
+                log_time_ns: 2_000_000_000,
+                publish_time_ns: 2_000_000_000,
+                sequence: 2,
+                payload: p2,
+            })
+            .unwrap();
+        writer.commit().unwrap();
+        fs::write(
+            rec_done.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_hist",
+                "state": "completed",
+                "children": [{"name": "dds", "artifacts": ["dds/sensors.mcap"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rec_active = ws.root.join("recordings").join("rec_active");
+        fs::create_dir_all(rec_active.join("dds")).unwrap();
+        fs::write(rec_active.join("dds/sensors.mcap"), b"MCAP").unwrap();
+        fs::write(
+            rec_active.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "session_id": "rec_active",
+                "state": "recording",
+                "children": [{"name": "dds", "artifacts": ["dds/sensors.mcap"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    let (st, series_resp) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_hist/series?topic=/slam/state_at_scan&field=pose.position.x",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "series failed: {series_resp}");
+    assert_eq!(series_resp["series"]["mode"], "series");
+    assert_eq!(series_resp["series"]["returned_count"], 2);
+    let samples = series_resp["series"]["samples"].as_array().unwrap();
+    assert!((samples[0]["value"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((samples[1]["value"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+
+    let (st, info_resp) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_hist/scene-info",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "scene-info failed: {info_resp}");
+    assert_eq!(info_resp["state"], "completed");
+    assert_eq!(info_resp["camera"]["available"], false);
+    assert_eq!(info_resp["scene"]["mode"], "scene-info");
+
+    let (st, scene_resp) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_hist/scene?start=0&end=2&pose_topic=/slam/state_at_scan",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "scene failed: {scene_resp}");
+    assert_eq!(
+        scene_resp["scene"]["trajectory"]["samples"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (st, hdrs, body) = http_req(
+        srv.addr,
+        Method::GET,
+        "/api/v1/recordings/rec_hist/camera-frame?t=0.5",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let ctype = hdrs[header::CONTENT_TYPE].to_str().unwrap();
+    assert!(ctype.contains("application/json"), "must not fall through to HTML: {ctype}");
+    let cam_err: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cam_err["code"], "recording_camera_not_found");
+
+    for sub in [
+        "series?topic=/slam/state_at_scan",
+        "scene-info",
+        "scene?start=0&end=2",
+        "camera-frame?t=0.5",
+    ] {
+        let path = format!("/api/v1/recordings/rec_active/{sub}");
+        let (st, err) = http_json(srv.addr, Method::GET, &path, &[], None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "active {sub} must reject with 409: {err}");
+        assert_eq!(err["code"], "recording_not_terminal");
+    }
 }

@@ -1908,6 +1908,7 @@ dependencies = [
  "lingtu_map_core_rs",
  "lingtu_nav_client",
  "lingtu_pointcloud_codec",
+ "lingtu_recording_cli",
  "lingtu_recording_core_rs",
  "lingtu_zenoh_bus",
  "mime",

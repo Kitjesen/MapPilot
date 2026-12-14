@@ -1,0 +1,917 @@
+//! Compile RunPlan and native process session environment from YAML configs.
+
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value as JsonValue};
+use serde_yaml::{Mapping, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const NAV_SETTINGS_FILES: &[&str] = &[
+    "control", "local", "global", "follower", "limits", "teleop", "recovery",
+];
+
+const NAV_TUNING_FIELDS: &[(&str, &str)] = &[
+    ("status_s", "LINGTU_NAV_STATUS_S"),
+    ("stop_confirmation_timeout_s", "LINGTU_NAV_STOP_CONFIRMATION_TIMEOUT_S"),
+    ("control_loop_deadline_miss_ratio_limit", "LINGTU_NAV_CONTROL_LOOP_DEADLINE_MISS_RATIO_LIMIT"),
+    ("control_loop_p95_utilization_limit", "LINGTU_NAV_CONTROL_LOOP_P95_UTILIZATION_LIMIT"),
+    ("localization_health_max_age_s", "LINGTU_NAV_LOCALIZATION_HEALTH_MAX_AGE_S"),
+    ("driver_control_max_age_s", "LINGTU_NAV_DRIVER_CONTROL_MAX_AGE_S"),
+    ("odom_max_age_s", "LINGTU_NAV_ODOM_MAX_AGE_S"),
+    ("tf_max_age_s", "LINGTU_NAV_TF_MAX_AGE_S"),
+    ("cloud_max_age_s", "LINGTU_NAV_CLOUD_MAX_AGE_S"),
+    ("cloud_pose_max_gap_s", "LINGTU_NAV_CLOUD_POSE_MAX_GAP_S"),
+    ("input_future_tolerance_s", "LINGTU_NAV_INPUT_FUTURE_TOLERANCE_S"),
+    ("smoother_feedback_mode", "LINGTU_NAV_SMOOTHER_FEEDBACK_MODE"),
+    ("smoother_target_timeout_s", "LINGTU_NAV_SMOOTHER_TARGET_TIMEOUT_S"),
+    ("smoother_feedback_timeout_s", "LINGTU_NAV_SMOOTHER_FEEDBACK_TIMEOUT_S"),
+    ("smoother_max_step_s", "LINGTU_NAV_SMOOTHER_MAX_STEP_S"),
+    ("smoother_future_tolerance_s", "LINGTU_NAV_SMOOTHER_FUTURE_TOLERANCE_S"),
+    ("smoother_scale_velocities", "LINGTU_NAV_SMOOTHER_SCALE_VELOCITIES"),
+    ("smoother_x_deadband_mps", "LINGTU_NAV_SMOOTHER_X_DEADBAND_MPS"),
+    ("smoother_y_deadband_mps", "LINGTU_NAV_SMOOTHER_Y_DEADBAND_MPS"),
+    ("smoother_yaw_deadband_rad_s", "LINGTU_NAV_SMOOTHER_YAW_DEADBAND_RADPS"),
+    ("traversability_max_age_s", "LINGTU_NAV_TRAVERSABILITY_MAX_AGE_S"),
+    ("terrain_map_max_age_s", "LINGTU_NAV_TERRAIN_MAP_MAX_AGE_S"),
+    ("traversability_hard_cost", "LINGTU_NAV_TRAVERSABILITY_HARD_COST"),
+    ("traversability_soft_cost", "LINGTU_NAV_TRAVERSABILITY_SOFT_COST"),
+    ("traversability_weight", "LINGTU_NAV_TRAVERSABILITY_WEIGHT"),
+    ("local_planner_obstacle_height_min_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M"),
+    ("local_planner_obstacle_height_max_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M"),
+    ("max_obstacle_points", "LINGTU_NAV_DDS_MAX_OBSTACLE_POINTS"),
+    ("local_planner_threads", "LINGTU_NAV_LOCAL_PLANNER_THREADS"),
+    ("local_map_debug_points", "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS"),
+    ("scan_motion_voxel_size_m", "LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"),
+    ("live_obstacle_decay_s", "LINGTU_NAV_LIVE_OBSTACLE_DECAY_S"),
+    ("live_obstacle_ray_clearing", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING"),
+    ("live_obstacle_ray_clear_max_range_m", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEAR_MAX_RANGE_M"),
+    ("live_obstacle_ray_clearing_interval_s", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING_INTERVAL_S"),
+    ("live_obstacle_max_clearing_rays", "LINGTU_NAV_LIVE_OBSTACLE_MAX_CLEARING_RAYS"),
+    ("live_obstacle_min_hits", "LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS"),
+    ("teleop_cmd_max_age_s", "LINGTU_TELEOP_CMD_MAX_AGE_S"),
+    ("teleop_min_motion_speed_mps", "LINGTU_TELEOP_MIN_MOTION_SPEED_MPS"),
+    ("teleop_traversability_hard_cost", "LINGTU_TELEOP_TRAVERSABILITY_HARD_COST"),
+    ("teleop_traversability_soft_cost", "LINGTU_TELEOP_TRAVERSABILITY_SOFT_COST"),
+];
+
+const OCTO_FIELDS: &[(&str, &str)] = &[
+    ("max_iterations", "LINGTU_NAV_OCTO_MAX_ITERATIONS"),
+    ("snap_search_radius_cells", "LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS"),
+    ("body_collision", "LINGTU_NAV_OCTO_BODY_COLLISION"),
+    ("ground_support", "LINGTU_NAV_OCTO_GROUND_SUPPORT"),
+    ("direct_support_only", "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"),
+    ("support_depth_cells", "LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS"),
+    ("support_patch_radius_cells", "LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS"),
+    ("support_patch_min_samples", "LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES"),
+    ("search_resolution_m", "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"),
+    ("surface_closing_radius_m", "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"),
+    ("support_height_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"),
+    ("support_height_tolerance_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"),
+    ("preblocked", "LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP"),
+    ("preblocked_radius_cells", "LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS"),
+    ("preblocked_weight", "LINGTU_NAV_OCTO_PREBLOCKED_WEIGHT"),
+    ("lowest_traversable_only", "LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY"),
+    ("floor_change_penalty", "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY"),
+    ("max_step_height_m", "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"),
+    ("max_slope", "LINGTU_NAV_OCTO_MAX_SLOPE"),
+    ("same_floor_preference", "LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE"),
+    ("same_floor_z_tolerance_m", "LINGTU_NAV_OCTO_SAME_FLOOR_Z_TOLERANCE_M"),
+    ("obstacle_clearance_radius_cells", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
+    ("obstacle_clearance_weight", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT"),
+    ("terminal_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"),
+    ("terminal_xy_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"),
+    ("terminal_z_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"),
+];
+
+const MAPS_FIELDS: &[(&str, &str, &str)] = &[
+    ("publish", "state_hz", "LINGTU_MAPD_STATE_HZ"),
+    ("publish", "cloud_hz", "LINGTU_MAPD_CLOUD_HZ"),
+    ("publish", "map_hz", "LINGTU_MAPD_MAP_HZ"),
+    ("publish", "scene_hz", "LINGTU_MAPD_SCENE_HZ"),
+    ("input", "max_points", "LINGTU_MAPD_MAX_POINTS"),
+    ("input", "min_range_m", "LINGTU_MAPD_MIN_RANGE_M"),
+    ("input", "max_range_m", "LINGTU_MAPD_MAX_RANGE_M"),
+    ("input", "stale_ms", "LINGTU_MAPD_STALE_MS"),
+    ("occupancy", "resolution_m", "LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"),
+    ("occupancy", "size_x", "LINGTU_MAPD_OCCUPANCY_SIZE_X"),
+    ("occupancy", "size_y", "LINGTU_MAPD_OCCUPANCY_SIZE_Y"),
+    ("occupancy", "size_z", "LINGTU_MAPD_OCCUPANCY_SIZE_Z"),
+    ("occupancy", "slide_m", "LINGTU_MAPD_OCCUPANCY_SLIDE_M"),
+    ("occupancy", "ray_m", "LINGTU_MAPD_OCCUPANCY_RAY_M"),
+    ("occupancy", "p_hit", "LINGTU_MAPD_OCCUPANCY_P_HIT"),
+    ("occupancy", "p_miss", "LINGTU_MAPD_OCCUPANCY_P_MISS"),
+    ("occupancy", "p_min", "LINGTU_MAPD_OCCUPANCY_P_MIN"),
+    ("occupancy", "p_max", "LINGTU_MAPD_OCCUPANCY_P_MAX"),
+    ("occupancy", "p_occ", "LINGTU_MAPD_OCCUPANCY_P_OCC"),
+    ("occupancy", "decay_after_s", "LINGTU_MAPD_OCCUPANCY_DECAY_AFTER_S"),
+    ("occupancy", "decay_ms", "LINGTU_MAPD_DECAY_MS"),
+    ("capacity", "cloud_bytes", "LINGTU_MAPD_MAX_CLOUD_BYTES"),
+    ("capacity", "point_fields", "LINGTU_MAPD_MAX_POINT_FIELDS"),
+    ("capacity", "point_step", "LINGTU_MAPD_MAX_POINT_STEP"),
+    ("capacity", "string_bytes", "LINGTU_MAPD_MAX_STRING_BYTES"),
+    ("capacity", "scene_bytes", "LINGTU_MAPD_MAX_SCENE_BYTES"),
+    ("capacity", "voxel_snapshot_points", "LINGTU_MAPD_MAX_VOXEL_SNAPSHOT_POINTS"),
+    ("capacity", "voxel_snapshot_radius_m", "LINGTU_MAPD_VOXEL_SNAPSHOT_RADIUS_M"),
+    ("capacity", "voxels", "LINGTU_MAPD_MAX_VOXELS"),
+    ("capacity", "accumulated_cells", "LINGTU_MAPD_MAX_ACCUMULATED_CELLS"),
+    ("capacity", "accumulated_blocks", "LINGTU_MAPD_MAX_ACCUMULATED_BLOCKS"),
+    ("capacity", "query_json_bytes", "LINGTU_MAPD_QUERY_MAX_JSON_BYTES"),
+    ("save", "patches", "LINGTU_MAP_SAVE_PATCHES"),
+    ("save", "build_octomap", "LINGTU_MAP_SAVE_BUILD_OCTOMAP"),
+    ("save", "octomap_resolution_m", "LINGTU_MAP_SAVE_OCTOMAP_RESOLUTION"),
+    ("save", "dynamic_filter", "LINGTU_SAVE_DYNAMIC_FILTER"),
+    ("save", "dynamic_filter_required", "LINGTU_SAVE_DYNAMIC_FILTER_REQUIRED"),
+    ("save", "dynamic_filter_command", "LINGTU_SAVE_DYNAMIC_FILTER_COMMAND"),
+    ("save", "dynamic_filter_timeout_s", "LINGTU_MAP_SAVE_DYNAMIC_FILTER_TIMEOUT_SEC"),
+    ("save", "data_source", "LINGTU_DATA_SOURCE"),
+];
+
+const SLAM_RUNTIME_FIELDS: &[(&str, &str)] = &[
+    ("tick_hz", "LINGTU_SLAM_TICK_HZ"),
+    ("log_status_s", "LINGTU_SLAM_LOG_STATUS_S"),
+    ("status_json_hz", "LINGTU_SLAM_STATUS_JSON_HZ"),
+    ("cloud_snapshot_hz", "LINGTU_SLAM_CLOUD_SNAPSHOT_HZ"),
+    ("lidar_scan_snapshot_hz", "LINGTU_SLAM_LIDAR_SCAN_SNAPSHOT_HZ"),
+    ("track_against_map_period_s", "LINGTU_SLAM_TRACK_AGAINST_MAP_PERIOD_S"),
+];
+
+fn read_yaml(path: &Path) -> Result<Value> {
+    let raw = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    serde_yaml::from_str(&raw).with_context(|| path.display().to_string())
+}
+
+fn repo_rel_posix(repo: &Path, path: &Path) -> String {
+    match path.strip_prefix(repo) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+fn scalar_text(val: &Value) -> Result<String> {
+    match val {
+        Value::Bool(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(fmt_num(f))
+            } else {
+                bail!("non-finite YAML number: {val:?}")
+            }
+        }
+        Value::String(s) => Ok(s.clone()),
+        Value::Null => Ok(String::new()),
+        other => bail!("expected scalar YAML value, got {other:?}"),
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{v}")
+    }
+}
+
+fn get_f64(map: Option<&Value>, key: &str, default: Option<f64>) -> Result<f64> {
+    match map.and_then(|m| m.get(key)) {
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .with_context(|| format!("expected finite number for '{key}'")),
+        None => default.with_context(|| format!("missing required numeric key '{key}'")),
+    }
+}
+
+fn get_i64(map: Option<&Value>, key: &str, default: Option<i64>) -> Result<i64> {
+    match map.and_then(|m| m.get(key)) {
+        Some(v) => v
+            .as_i64()
+            .with_context(|| format!("expected integer for '{key}'")),
+        None => default.with_context(|| format!("missing required integer key '{key}'")),
+    }
+}
+
+fn get_str<'a>(map: Option<&'a Value>, key: &str, default: &'a str) -> &'a str {
+    map.and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or(default)
+}
+
+fn get_bool(map: Option<&Value>, key: &str, default: bool) -> bool {
+    map.and_then(|m| m.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn map_at<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    val.get(key)
+}
+
+fn insert_yaml_map(dst: &mut BTreeMap<String, Value>, src: &Mapping) {
+    for (k, v) in src {
+        if let Some(ks) = k.as_str() {
+            dst.insert(ks.to_owned(), v.clone());
+        }
+    }
+}
+
+fn resolve_profile_roles(repo: &Path, profile: &str) -> Result<(Vec<String>, Vec<JsonValue>)> {
+    ensure!(
+        matches!(profile, "standard" | "camera" | "semantic"),
+        "unknown profile '{profile}'"
+    );
+    let mut chain = Vec::new();
+    let mut cur = Some(profile.to_owned());
+    let mut seen = BTreeSet::new();
+    while let Some(name) = cur {
+        ensure!(seen.insert(name.clone()), "cyclic profile inheritance");
+        let doc = read_yaml(&repo.join("config/system/profiles").join(format!("{name}.yaml")))?;
+        cur = doc.get("extends").and_then(Value::as_str).map(str::to_owned);
+        chain.push(doc);
+    }
+    chain.reverse();
+
+    let mut roles = Vec::new();
+    for doc in &chain {
+        for field in ["processes", "processes_add"] {
+            if let Some(seq) = doc.get(field).and_then(Value::as_sequence) {
+                for item in seq {
+                    if let Some(r) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !roles.iter().any(|x| x == r) {
+                            roles.push(r.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let real_env = read_yaml(&repo.join("config/system/envs/real.yaml"))?;
+    let real_procs = real_env
+        .get("processes")
+        .and_then(Value::as_mapping)
+        .context("real.yaml missing processes")?;
+
+    let mut resolved_roles = Vec::new();
+    let mut processes = Vec::new();
+    let mut seen_procs = BTreeSet::new();
+    for role in roles {
+        let mut matched = real_procs
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(role.as_str()));
+        if matched.is_none() {
+            matched = real_procs.iter().find(|(_, v)| {
+                v.get("provides")
+                    .and_then(Value::as_sequence)
+                    .is_some_and(|arr| arr.iter().any(|p| p.as_str() == Some(role.as_str())))
+            });
+        }
+        let Some((owner_val, spec)) = matched else {
+            continue;
+        };
+        resolved_roles.push(role);
+        let owner = owner_val.as_str().unwrap_or("");
+        if seen_procs.insert(owner.to_owned()) {
+            let target = spec.get("target").and_then(Value::as_str).unwrap_or("");
+            processes.push(json!({"name": owner, "target": target}));
+        }
+    }
+    Ok((resolved_roles, processes))
+}
+
+fn add_driver_env(robot_yaml: &Value, env: &mut BTreeMap<String, String>) -> Result<()> {
+    let driver = map_at(robot_yaml, "driver");
+    let backend = get_str(driver, "backend", "");
+    ensure!(matches!(backend, "go2" | "doso"), "unsupported driver.backend '{backend}'");
+    let net_if = get_str(driver, "network_interface", "");
+    let control_hz = get_f64(driver, "control_rate", Some(50.0))?;
+    let reconnect_s = get_f64(driver, "reconnect_interval", Some(3.0))?;
+    let speed = map_at(robot_yaml, "speed");
+    let safety = map_at(robot_yaml, "safety");
+
+    env.insert("LINGTU_DRIVER_BACKEND".into(), backend.into());
+    env.insert("LINGTU_DRIVER_TARGET".into(), get_str(driver, "target", "").into());
+    env.insert("LINGTU_DRIVER_NETWORK_INTERFACE".into(), net_if.into());
+    env.insert("LINGTU_DRIVER_NETWORK_ADDRESS".into(), get_str(driver, "network_address", "").into());
+    env.insert("LINGTU_DRIVER_PROBE_IP".into(), get_str(driver, "probe_ip", "").into());
+    env.insert("LINGTU_DDS_NETWORK_INTERFACE".into(), net_if.into());
+    env.insert("LINGTU_DRIVER_MAX_LINEAR_MPS".into(), fmt_num(get_f64(speed, "max_linear", None)?));
+    env.insert("LINGTU_DRIVER_MAX_ANGULAR_RPS".into(), fmt_num(get_f64(speed, "max_angular", None)?));
+    env.insert("LINGTU_DRIVER_CMD_TIMEOUT_MS".into(), fmt_num(get_f64(safety, "cmd_vel_timeout_ms", None)?));
+    env.insert("LINGTU_DRIVER_TILT_LIMIT_DEG".into(), fmt_num(get_f64(safety, "tilt_limit_deg", None)?));
+    env.insert("LINGTU_DRIVER_POLL_HZ".into(), fmt_num(control_hz));
+    env.insert("LINGTU_DRIVER_RECONNECT_MS".into(), fmt_num(reconnect_s * 1000.0));
+    env.insert("LINGTU_DRIVER_TLS_CA_FILE".into(), get_str(driver, "tls_ca_file", "").into());
+    env.insert("LINGTU_DRIVER_TLS_CERT_FILE".into(), get_str(driver, "tls_cert_file", "").into());
+    env.insert("LINGTU_DRIVER_TLS_KEY_FILE".into(), get_str(driver, "tls_key_file", "").into());
+    env.insert("LINGTU_DRIVER_TLS_SERVER_NAME".into(), get_str(driver, "tls_server_name", "").into());
+    env.insert("LINGTU_DRIVER_STAIRS_UP_PROFILE".into(), get_str(driver, "stairs_up_profile", "").into());
+    env.insert("LINGTU_DRIVER_STAIRS_DOWN_PROFILE".into(), get_str(driver, "stairs_down_profile", "").into());
+    Ok(())
+}
+
+fn add_lidar_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, String>) -> Result<()> {
+    let settings = read_yaml(&repo.join("config/system/settings/lidar.yaml"))?;
+    let lidar_set = settings.get("lidar").context("lidar.yaml missing lidar")?;
+    let sdk = lidar_set.get("sdk").context("lidar.yaml missing lidar.sdk")?;
+    let robot_lidar = map_at(robot_yaml, "lidar");
+
+    let lidar_ip = get_str(robot_lidar, "lidar_ip", "");
+    let host_ip = get_str(robot_lidar, "host_ip", "");
+    let net_iface = get_str(robot_lidar, "network_interface", "");
+    ensure!(
+        !lidar_ip.is_empty() && !host_ip.is_empty() && !net_iface.is_empty(),
+        "robot.yaml lidar requires lidar_ip, host_ip and network_interface"
+    );
+
+    let ports = robot_lidar.and_then(|l| l.get("livox_ports"));
+    let channels = [
+        ("command", "cmd_data_port"),
+        ("status", "push_msg_port"),
+        ("points", "point_data_port"),
+        ("imu", "imu_data_port"),
+        ("log", "log_data_port"),
+    ];
+    let mut dev_ports = serde_json::Map::new();
+    let mut host_ports = serde_json::Map::new();
+    let dev_defaults = sdk.get("device_ports");
+    let host_defaults = sdk.get("host_ports");
+    for (ch, target) in channels {
+        let dev_val = ports
+            .and_then(|p| p.get(target).and_then(Value::as_i64))
+            .unwrap_or(get_i64(dev_defaults, ch, None)?);
+        let host_key = format!("{target}_host");
+        let host_val = ports
+            .and_then(|p| p.get(&host_key).and_then(Value::as_i64))
+            .unwrap_or(get_i64(host_defaults, ch, None)?);
+        dev_ports.insert(target.into(), json!(dev_val));
+        host_ports.insert(target.into(), json!(host_val));
+    }
+
+    let multicast_ip = get_str(
+        robot_lidar,
+        "livox_multicast_ip",
+        get_str(Some(sdk), "multicast_ip", "224.1.1.5"),
+    );
+    let bind_lidar_ip = get_bool(
+        robot_lidar,
+        "livox_bind_lidar_ip",
+        get_bool(Some(sdk), "bind_lidar_ip", false),
+    );
+    let mut host_info = serde_json::Map::new();
+    host_info.insert("host_ip".into(), json!(host_ip));
+    host_info.insert("multicast_ip".into(), json!(multicast_ip));
+    host_info.extend(host_ports);
+    if bind_lidar_ip {
+        host_info.insert("lidar_ip".into(), json!([lidar_ip]));
+    }
+
+    let pcl_data_type = get_i64(
+        robot_lidar,
+        "livox_pcl_data_type",
+        Some(get_i64(Some(sdk), "pcl_data_type", None)?),
+    )?;
+    let pattern_mode = get_i64(
+        robot_lidar,
+        "livox_pattern_mode",
+        Some(get_i64(Some(sdk), "pattern_mode", None)?),
+    )?;
+    let mid360_json = json!({
+        "lidar_summary_info": {"lidar_type": 8},
+        "MID360": {
+            "lidar_net_info": dev_ports,
+            "host_net_info": [host_info],
+        },
+        "lidar_configs": [{
+            "ip": lidar_ip,
+            "pcl_data_type": pcl_data_type,
+            "pattern_mode": pattern_mode,
+            "extrinsic_parameter": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "x": 0, "y": 0, "z": 0},
+        }]
+    });
+
+    env.insert("LINGTU_LIVOX_LIDAR_FRAME".into(), "lidar_link".into());
+    env.insert("LINGTU_LIVOX_IMU_FRAME".into(), "imu_link".into());
+    env.insert("LINGTU_LIVOX_SCAN_HZ".into(), fmt_num(get_f64(Some(lidar_set), "scan_hz", None)?));
+    env.insert("LINGTU_LIVOX_IMU_HZ".into(), fmt_num(get_f64(Some(lidar_set), "imu_hz", None)?));
+    env.insert("LINGTU_LIVOX_LIDAR_IP".into(), lidar_ip.into());
+    env.insert("LINGTU_LIVOX_HOST_IP".into(), host_ip.into());
+    env.insert("LINGTU_LIVOX_NET_IFACE".into(), net_iface.into());
+    env.insert("LINGTU_LIVOX_CONFIG_JSON".into(), serde_json::to_string(&mid360_json)?);
+    Ok(())
+}
+
+fn add_slam_env(repo: &Path, robot_dir: &Path, env: &mut BTreeMap<String, String>) -> Result<()> {
+    let model_path = robot_dir.join("model.yaml");
+    let model = read_yaml(&model_path)?;
+    let rel_cfg = model
+        .get("sensors")
+        .and_then(|s| s.get("mid360"))
+        .and_then(|m| m.get("ltlio_config"))
+        .and_then(Value::as_str)
+        .with_context(|| format!("missing sensors.mid360.ltlio_config in {}", model_path.display()))?;
+    let slam_cfg = robot_dir.join(rel_cfg);
+    ensure!(slam_cfg.is_file(), "SLAM config not found: {}", slam_cfg.display());
+    env.insert("LINGTU_SLAM_CONFIG".into(), repo_rel_posix(repo, &slam_cfg));
+
+    let slam_yaml = read_yaml(&repo.join("config/system/settings/slam.yaml"))?;
+    let rt = slam_yaml
+        .get("slam")
+        .and_then(|s| s.get("runtime"))
+        .context("slam.yaml missing slam.runtime")?;
+    for (field, key) in SLAM_RUNTIME_FIELDS {
+        let val = rt.get(*field).with_context(|| format!("missing slam.runtime.{field}"))?;
+        env.insert((*key).into(), scalar_text(val)?);
+    }
+    Ok(())
+}
+
+fn add_maps_env(
+    repo: &Path,
+    cyl_radius: f64,
+    clear_below: f64,
+    clear_above: f64,
+    env: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let doc = read_yaml(&repo.join("config/system/settings/maps.yaml"))?;
+    let maps = doc.get("maps").context("maps.yaml missing maps")?;
+    for (group, field, key) in MAPS_FIELDS {
+        let val = maps
+            .get(*group)
+            .and_then(|g| g.get(*field))
+            .with_context(|| format!("maps.yaml missing {group}.{field}"))?;
+        env.insert((*key).into(), scalar_text(val)?);
+    }
+    env.insert("LINGTU_MAPD_EXTENDED_LAYERS".into(), "0".into());
+    env.insert("LINGTU_EXPLORE_ROUTE".into(), "live".into());
+    // Expanding obstacles into body-centre coordinates reverses vertical clearances.
+    env.insert("LINGTU_MAPD_INFLATION_RADIUS_M".into(), fmt_num(cyl_radius));
+    env.insert("LINGTU_MAPD_INFLATION_Z_UP_M".into(), fmt_num(clear_below));
+    env.insert("LINGTU_MAPD_INFLATION_Z_DOWN_M".into(), fmt_num(clear_above));
+    Ok(())
+}
+
+fn add_explore_env(repo: &Path, env: &mut BTreeMap<String, String>) -> Result<()> {
+    let doc = read_yaml(&repo.join("config/system/settings/explore.yaml"))?;
+    let explore = doc
+        .get("explore")
+        .and_then(Value::as_mapping)
+        .context("explore.yaml missing explore mapping")?;
+    for (k, v) in explore {
+        let name = k.as_str().context("explore key must be string")?;
+        env.insert(format!("LINGTU_EXPLORE_{}", name.to_ascii_uppercase()), scalar_text(v)?);
+    }
+    Ok(())
+}
+
+fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, String>) -> Result<(f64, f64, f64)> {
+    let settings_dir = repo.join("config/system/settings");
+    let mut flat = BTreeMap::<String, Value>::new();
+    let mut octo = BTreeMap::<String, Value>::new();
+    let mut follower = BTreeMap::<String, Value>::new();
+    let mut teleop = BTreeMap::<String, Value>::new();
+    let mut recovery = BTreeMap::<String, Value>::new();
+
+    let merge_nav = |src: &Value,
+                     flat: &mut BTreeMap<String, Value>,
+                     octo: &mut BTreeMap<String, Value>,
+                     follower: &mut BTreeMap<String, Value>,
+                     teleop: &mut BTreeMap<String, Value>,
+                     recovery: &mut BTreeMap<String, Value>| {
+        if let Some(m) = src.as_mapping() {
+            for (k, v) in m {
+                let Some(ks) = k.as_str() else { continue };
+                match (ks, v) {
+                    ("global", Value::Mapping(sub)) => insert_yaml_map(octo, sub),
+                    ("follower", Value::Mapping(sub)) => insert_yaml_map(follower, sub),
+                    ("teleop", Value::Mapping(sub)) => insert_yaml_map(teleop, sub),
+                    ("recovery", Value::Mapping(sub)) => insert_yaml_map(recovery, sub),
+                    _ => {
+                        flat.insert(ks.to_owned(), v.clone());
+                    }
+                }
+            }
+        }
+    };
+
+    for name in NAV_SETTINGS_FILES {
+        let doc = read_yaml(&settings_dir.join(format!("{name}.yaml")))?;
+        if let Some(nav) = doc.get("native_nav") {
+            merge_nav(nav, &mut flat, &mut octo, &mut follower, &mut teleop, &mut recovery);
+        }
+    }
+    let nav_prod = read_yaml(&repo.join("config/system/products/nav.yaml"))?;
+    if let Some(nav) = nav_prod.get("native_nav") {
+        merge_nav(nav, &mut flat, &mut octo, &mut follower, &mut teleop, &mut recovery);
+    }
+
+    let geom = map_at(robot_yaml, "geometry");
+    let lidar = map_at(robot_yaml, "lidar");
+    let speed = map_at(robot_yaml, "speed");
+    let max_linear = get_f64(speed, "max_linear", None)?;
+    let max_angular = get_f64(speed, "max_angular", None)?;
+    let max_planar = max_linear.hypot(max_linear);
+
+    let len_m = get_f64(geom, "vehicle_length", Some(1.0))?;
+    let wid_m = get_f64(geom, "vehicle_width", Some(0.6))?;
+    let h_m = get_f64(geom, "vehicle_height", Some(0.5))?;
+    let cyl_r = get_f64(geom, "collision_cylinder_radius", Some((0.25 * len_m).hypot(0.5 * wid_m)))?;
+    let cyl_off = get_f64(geom, "collision_cylinder_offset", Some((0.5 * len_m - cyl_r).max(0.0)))?;
+    let clear_below = get_f64(geom, "collision_clearance_below", Some(0.0))?;
+    let clear_above = get_f64(geom, "collision_clearance_above", Some(0.5 * h_m))?;
+    let hard_margin = get_f64(geom, "collision_hard_margin", Some(0.0))?;
+    let sx = get_f64(lidar, "offset_x", Some(0.0))?;
+    let sy = get_f64(lidar, "offset_y", Some(0.0))?;
+    let sz = get_f64(lidar, "offset_z", Some(0.0))?;
+
+    if let Some(v) = geom.and_then(|g| g.get("support_height")) {
+        octo.insert("support_height_m".into(), v.clone());
+    }
+    if let Some(v) = geom.and_then(|g| g.get("support_height_tolerance")) {
+        octo.insert("support_height_tolerance_m".into(), v.clone());
+    }
+
+    let val_num = |m: &BTreeMap<String, Value>, k: &str| -> Result<f64> {
+        m.get(k)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .with_context(|| format!("missing finite nav setting '{k}'"))
+    };
+
+    let teleop_speed = val_num(&teleop, "max_speed_mps")?.min(max_linear);
+    let teleop_yaw = val_num(&teleop, "max_yaw_rate_rad_s")?.min(max_angular);
+    let pf_speed = flat
+        .get("path_follower_max_speed_mps")
+        .or_else(|| follower.get("max_speed_mps"))
+        .and_then(Value::as_f64)
+        .context("missing path_follower_max_speed_mps")?
+        .min(max_planar);
+    let pf_min_speed = val_num(&follower, "min_speed_mps")?.min(pf_speed);
+    let pf_yaw = val_num(&follower, "max_yaw_rate_rad_s")?.min(max_angular);
+    let pf_accel = val_num(&follower, "max_accel_mps2")?;
+    let pf_yaw_accel = val_num(&follower, "max_yaw_accel_rad_s2")?;
+    let decel = val_num(&flat, "braking_deceleration_mps2")?;
+    let rec_speed = val_num(&recovery, "translation_speed_mps")?.min(max_planar);
+    let goal_reached = val_num(&flat, "goal_reached_m")?;
+    let smoothing = flat.get("smoothing").and_then(Value::as_bool).unwrap_or(false);
+
+    let maps_doc = read_yaml(&settings_dir.join("maps.yaml"))?;
+    let map_res = get_f64(maps_doc.get("maps").and_then(|m| m.get("occupancy")), "resolution_m", None)?;
+
+    env.insert(
+        "NAV_GLOBAL_PLANNER".into(),
+        octo.get("planner")
+            .and_then(Value::as_str)
+            .unwrap_or("octoplanner3d")
+            .into(),
+    );
+    env.insert("LINGTU_NAV_LOCAL_PLANNER_BACKEND".into(), "scan".into());
+    env.insert("LINGTU_NAV_LOCAL_PLANNERS".into(), "scan".into());
+    env.insert("LINGTU_NAV_CONTROL_MODE".into(), "teleop_avoid".into());
+    env.insert("LINGTU_NAV_PUBLISH_CMD_VEL".into(), scalar_text(flat.get("publish_cmd_vel").unwrap_or(&Value::Bool(true)))?);
+    env.insert("LINGTU_NAV_CHECK_OBSTACLE".into(), "1".into());
+    env.insert("LINGTU_NAV_USE_TRAVERSABILITY_COST".into(), "0".into());
+    env.insert("LINGTU_NAV_ALLOW_TELEOP_TAKEOVER".into(), "1".into());
+    env.insert("LINGTU_TELEOP_LOCAL_PLANNER".into(), "1".into());
+    env.insert("LINGTU_PRODUCT".into(), "teleop_avoid".into());
+
+    for (k, env_key) in NAV_TUNING_FIELDS {
+        let src = flat.get(*k).or_else(|| teleop.get(k.strip_prefix("teleop_").unwrap_or("")));
+        if let Some(v) = src {
+            env.insert((*env_key).into(), scalar_text(v)?);
+        }
+    }
+    for (k, env_key) in OCTO_FIELDS {
+        if let Some(v) = octo.get(*k) {
+            env.insert((*env_key).into(), scalar_text(v)?);
+        }
+    }
+
+    let pairs: &[(&str, String)] = &[
+        ("LINGTU_NAV_DDS_TICK_HZ", fmt_num(val_num(&flat, "tick_hz")?)),
+        ("LINGTU_NAV_CORRIDOR_LOOKAHEAD_M", fmt_num(val_num(&flat, "corridor_lookahead_m")?)),
+        ("LINGTU_NAV_GOAL_REACHED_M", fmt_num(goal_reached)),
+        ("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M", fmt_num(goal_reached)),
+        ("LINGTU_NAV_WAYPOINT_REACHED_M", fmt_num(val_num(&flat, "waypoint_reached_m")?)),
+        ("LINGTU_NAV_DYNAMIC_MIN_CELLS", scalar_text(flat.get("dynamic_min_cells").context("missing dynamic_min_cells")?)?),
+        ("LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS", fmt_num(val_num(&flat, "dynamic_min_speed_mps")?)),
+        ("LINGTU_NAV_DYNAMIC_CONFIRM_FRAMES", scalar_text(flat.get("dynamic_confirm_frames").context("missing dynamic_confirm_frames")?)?),
+        ("LINGTU_NAV_SMOOTHER_ENABLED", if smoothing { "1" } else { "0" }.into()),
+        ("LINGTU_NAV_SMOOTHER_X_ACCEL_MPS2", fmt_num(pf_accel)),
+        ("LINGTU_NAV_SMOOTHER_Y_ACCEL_MPS2", fmt_num(pf_accel)),
+        ("LINGTU_NAV_SMOOTHER_X_DECEL_MPS2", fmt_num(decel)),
+        ("LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2", fmt_num(decel)),
+        ("LINGTU_NAV_SMOOTHER_X_MIN_MPS", fmt_num(-teleop_speed)),
+        ("LINGTU_NAV_SMOOTHER_X_MAX_MPS", fmt_num(teleop_speed)),
+        ("LINGTU_NAV_SMOOTHER_Y_MIN_MPS", fmt_num(-teleop_speed)),
+        ("LINGTU_NAV_SMOOTHER_Y_MAX_MPS", fmt_num(teleop_speed)),
+        ("LINGTU_NAV_SMOOTHER_YAW_MIN_RADPS", fmt_num(-teleop_yaw)),
+        ("LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS", fmt_num(teleop_yaw)),
+        ("LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2", fmt_num(pf_yaw_accel)),
+        ("LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2", fmt_num(pf_yaw_accel)),
+        ("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M", fmt_num(val_num(&follower, "goal_tolerance_m")?)),
+        ("LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M", fmt_num(val_num(&follower, "lookahead_m")?)),
+        ("LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2", fmt_num(pf_accel)),
+        ("LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS", fmt_num(pf_speed)),
+        ("LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS", fmt_num(pf_min_speed)),
+        ("LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_RATE_RAD_S", fmt_num(pf_yaw)),
+        ("LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_ACCEL_RAD_S2", fmt_num(pf_yaw_accel)),
+        ("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD", fmt_num(val_num(&follower, "align_enter_rad")?)),
+        ("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD", fmt_num(val_num(&follower, "align_exit_rad")?)),
+        ("LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS", fmt_num(rec_speed)),
+        ("LINGTU_TELEOP_PLANNER_HORIZON_M", fmt_num(val_num(&teleop, "horizon_m")?)),
+        ("LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG", fmt_num(val_num(&teleop, "max_deviation_deg")?)),
+        ("LINGTU_TELEOP_MAX_SPEED_MPS", fmt_num(teleop_speed)),
+        ("LINGTU_TELEOP_MAX_YAW_RATE", fmt_num(teleop_yaw)),
+        ("LINGTU_TELEOP_OBSTACLE_MARGIN_M", fmt_num(hard_margin)),
+        ("LINGTU_NAV_VEHICLE_LENGTH_M", fmt_num(len_m)),
+        ("LINGTU_NAV_VEHICLE_WIDTH_M", fmt_num(wid_m)),
+        ("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M", fmt_num(cyl_r)),
+        ("LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M", fmt_num(cyl_off)),
+        ("LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M", fmt_num(clear_below)),
+        ("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M", fmt_num(clear_above)),
+        ("LINGTU_NAV_SENSOR_OFFSET_X_M", fmt_num(sx)),
+        ("LINGTU_NAV_SENSOR_OFFSET_Y_M", fmt_num(sy)),
+        ("LINGTU_NAV_SENSOR_OFFSET_Z_M", fmt_num(sz)),
+        ("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M", fmt_num(map_res)),
+    ];
+    for (k, v) in pairs {
+        env.insert((*k).into(), v.clone());
+    }
+    Ok((cyl_r, clear_below, clear_above))
+}
+
+fn add_camera_env(
+    repo: &Path,
+    robot_yaml: &Value,
+    include_video: bool,
+    env: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let settings = read_yaml(&repo.join("config/system/settings/camera.yaml"))?;
+    let cam_set = settings.get("camera").context("camera.yaml missing camera")?;
+    let cap = cam_set.get("capture").context("camera.yaml missing capture")?;
+    let orbbec = cam_set.get("orbbec").context("camera.yaml missing orbbec")?;
+    let shm = cam_set.get("shm").context("camera.yaml missing shm")?;
+    let video = cam_set.get("video").context("camera.yaml missing video")?;
+    let rcam = map_at(robot_yaml, "camera");
+
+    let driver = match get_str(rcam, "capture_driver", "") {
+        "" => "orbbec_native",
+        d => d,
+    };
+    ensure!(matches!(driver, "orbbec_native" | "realsense_native"), "unsupported camera.capture_driver '{driver}'");
+    let serial = get_str(rcam, "serial_number", "");
+    let serial_key = if driver == "realsense_native" {
+        "LINGTU_REALSENSE_SERIAL_NUMBER"
+    } else {
+        "LINGTU_ORBBEC_SERIAL_NUMBER"
+    };
+    env.insert("LINGTU_CAMERA_DRIVER".into(), driver.into());
+    env.insert(serial_key.into(), serial.into());
+
+    let cap_int = |field: &str, rkey: &str| -> Result<i64> {
+        let ovr = rcam.and_then(|m| m.get(rkey)).and_then(Value::as_i64);
+        Ok(ovr.unwrap_or(get_i64(Some(cap), field, None)?))
+    };
+    let cw = cap_int("color_width", "capture_color_width")?;
+    let ch = cap_int("color_height", "capture_color_height")?;
+    let cfps = cap_int("color_fps", "capture_color_fps")?;
+    let dw = cap_int("depth_width", "capture_depth_width")?;
+    let dh = cap_int("depth_height", "capture_depth_height")?;
+    let dfps = cap_int("depth_fps", "capture_depth_fps")?;
+
+    env.insert("LINGTU_CAMERA_COLOR_WIDTH".into(), cw.to_string());
+    env.insert("LINGTU_CAMERA_COLOR_HEIGHT".into(), ch.to_string());
+    env.insert("LINGTU_CAMERA_COLOR_FPS".into(), cfps.to_string());
+    env.insert("LINGTU_CAMERA_DEPTH_WIDTH".into(), dw.to_string());
+    env.insert("LINGTU_CAMERA_DEPTH_HEIGHT".into(), dh.to_string());
+    env.insert("LINGTU_CAMERA_DEPTH_FPS".into(), dfps.to_string());
+    env.insert("LINGTU_CAMERA_CAPTURE_TIMEOUT_MS".into(), get_i64(Some(cap), "timeout_ms", None)?.to_string());
+    env.insert("LINGTU_CAMERA_STARTUP_FRAME_TIMEOUT_MS".into(), get_i64(Some(cap), "startup_timeout_ms", None)?.to_string());
+    env.insert("LINGTU_CAMERA_CAPTURE_STALE_TIMEOUT_MS".into(), get_i64(Some(cap), "stale_timeout_ms", None)?.to_string());
+    env.insert("LINGTU_CAMERA_FRAME_ID".into(), "camera_link".into());
+    env.insert("LINGTU_CAMERA_STATUS_FILE".into(), "/dev/shm/lingtu/camera_status.json".into());
+
+    let min_slot = get_i64(Some(shm), "min_slot_bytes", None)?;
+    let capacity = min_slot.max(cw * ch * 3).max(dw * dh * 2);
+    ensure!(capacity <= 128 * 1024 * 1024, "camera shm slot capacity exceeds 128 MiB");
+    env.insert("LINGTU_CAMERA_SHM_SLOT_CAPACITY_BYTES".into(), capacity.to_string());
+    env.insert("LINGTU_ORBBEC_CONNECT_TIMEOUT_MS".into(), get_i64(Some(orbbec), "connect_timeout_ms", None)?.to_string());
+    env.insert("LINGTU_ORBBEC_PRODUCT_ID".into(), get_str(Some(orbbec), "product_id", "0").into());
+    env.insert("LINGTU_ORBBEC_DEVICE_INDEX".into(), get_i64(Some(orbbec), "device_index", None)?.to_string());
+    env.insert("LINGTU_ORBBEC_SDK_CONFIG".into(), get_str(Some(orbbec), "sdk_config", "").into());
+    env.insert("LINGTU_ORBBEC_ENABLE_FRAME_SYNC".into(), if get_bool(Some(orbbec), "frame_sync", false) { "1" } else { "0" }.into());
+    env.insert("LINGTU_CAMERA_PUBLISH_IMAGE_DDS".into(), if get_bool(Some(shm), "publish_image_dds", false) { "1" } else { "0" }.into());
+    env.insert("LINGTU_CAMERA_COLOR_SHM".into(), get_str(Some(shm), "color", "").into());
+    env.insert("LINGTU_CAMERA_DEPTH_SHM".into(), get_str(Some(shm), "depth", "").into());
+    env.insert("LINGTU_CAMERA_INFO_SHM".into(), get_str(Some(shm), "info", "").into());
+    env.insert("LINGTU_CAMERA_SHM_SLOT_COUNT".into(), get_i64(Some(shm), "slots", None)?.to_string());
+    env.insert("LINGTU_CAMERA_OUTPUT_FORMAT".into(), get_str(Some(shm), "output_format", "native").into());
+
+    let rotate = get_i64(rcam, "rotate", Some(0))?;
+    let upright = get_bool(Some(shm), "upright", false);
+    let eff_rot = if upright { 0 } else { rotate };
+    env.insert("LINGTU_CAMERA_ROTATE".into(), rotate.to_string());
+    env.insert("LINGTU_CAMERA_UPRIGHT".into(), if upright { "1" } else { "0" }.into());
+    env.insert("LINGTU_CAMERA_PRE_ROTATED".into(), if upright { "1" } else { "0" }.into());
+    env.insert("LINGTU_WEBRTC_ROTATION".into(), eff_rot.to_string());
+
+    let px = get_f64(rcam, "position_x", Some(0.15))?;
+    let py = get_f64(rcam, "position_y", Some(0.0))?;
+    let pz = get_f64(rcam, "position_z", Some(0.0))?;
+    let rr = get_f64(rcam, "roll", Some(0.0))?;
+    let rp = get_f64(rcam, "pitch", Some(0.0))?;
+    let ry = get_f64(rcam, "yaw", Some(0.0))?;
+    env.insert(
+        "LINGTU_NAV_CAMERA_TO_BODY".into(),
+        format!("{px:.6},{py:.6},{pz:.6},{rr:.6},{rp:.6},{ry:.6}"),
+    );
+    env.insert("LINGTU_NAV_DEPTH_SCALE".into(), fmt_num(get_f64(rcam, "depth_scale", Some(0.001))?));
+
+    if include_video {
+        let fps = rcam
+            .and_then(|m| m.get("video_fps"))
+            .and_then(Value::as_i64)
+            .unwrap_or(get_i64(Some(video), "fps", None)?);
+        let listen = get_str(Some(video), "listen", "");
+        env.insert("LINGTU_VIDEO_FPS".into(), fps.to_string());
+        for (field, key) in [
+            ("min_bitrate", "LINGTU_VIDEO_MIN_BITRATE"),
+            ("start_bitrate", "LINGTU_VIDEO_START_BITRATE"),
+            ("max_bitrate", "LINGTU_VIDEO_MAX_BITRATE"),
+            ("max_age_ms", "LINGTU_VIDEO_MAX_AGE_MS"),
+            ("idle_timeout_ms", "LINGTU_VIDEO_IDLE_TIMEOUT_MS"),
+            ("metrics_interval_ms", "LINGTU_VIDEO_METRICS_INTERVAL_MS"),
+        ] {
+            env.insert(key.into(), get_i64(Some(video), field, None)?.to_string());
+        }
+        env.insert("LINGTU_VIDEO_LISTEN".into(), listen.into());
+        env.insert("LINGTU_VIDEO_METRICS_FILE".into(), get_str(Some(video), "metrics_file", "/dev/null").into());
+        env.insert("LINGTU_VIDEO_STUN_SERVER".into(), get_str(Some(video), "stun_server", "").into());
+        env.insert("LINGTU_VIDEO_COLOR_SHM".into(), env["LINGTU_CAMERA_COLOR_SHM"].clone());
+        env.insert("LINGTU_VIDEO_STATUS_FILE".into(), "/dev/shm/lingtu/video_status.json".into());
+        env.insert("LINGTU_WEBRTC_URL".into(), format!("{}/whep/endpoint", listen.trim_end_matches('/')));
+        env.insert("LINGTU_VIDEO_ROTATE".into(), eff_rot.to_string());
+        let enc = get_str(rcam, "video_encoder", "");
+        if !enc.is_empty() {
+            env.insert("LINGTU_VIDEO_ENCODER".into(), enc.into());
+        }
+    }
+    Ok(())
+}
+
+/// Compile the field boot `RunPlan` (`teleop_avoid`) and native session environment.
+pub fn compile_profile(
+    repo: &Path,
+    robot: &str,
+    profile: &str,
+) -> Result<(JsonValue, BTreeMap<String, String>)> {
+    let (canon_robot, cfg_path) = super::robot::find_robot_yaml(repo, robot)?;
+    let robot_dir = cfg_path.parent().context("robot.yaml has no parent directory")?;
+    let robot_yaml = read_yaml(&cfg_path)?;
+    let (roles, processes) = resolve_profile_roles(repo, profile)?;
+
+    let plan = json!({
+        "identity": {
+            "schema": "lingtu.run_plan.v11",
+            "env": "real",
+            "product": "teleop_avoid",
+            "product_variant": profile,
+            "robot": canon_robot,
+        },
+        "launch": {"controller": "systemd"},
+        "processes": processes,
+    });
+
+    let mut env = BTreeMap::new();
+    for (k, v) in [
+        ("LINGTU_ENV", "real"),
+        ("LINGTU_ROBOT", canon_robot.as_str()),
+        ("LINGTU_PROFILE", profile),
+        ("LINGTU_PRODUCT", "teleop_avoid"),
+        ("LINGTU_MODE", "teleop_avoid"),
+        ("LINGTU_ENDPOINT_TRANSPORT", "dds"),
+        ("LINGTU_ENDPOINT_CONTRACT", "field_dds_v1"),
+        ("LINGTU_COMMAND_OUTPUT_MODE", "endpoint_only"),
+        ("LINGTU_HARDWARE_CONTROL_BOUNDARY", "driver"),
+        ("LINGTU_SLAM_MODE", "odometry"),
+        ("LINGTU_SLAM_MAP", ""),
+        ("OCTOPLANNER_MAP_PATH", ""),
+        ("EXPLORE_OCCUPANCY_PATH", ""),
+        ("LINGTU_WEBRTC_URL", ""),
+        ("OMP_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+        ("LINGTU_SLAM_THREADS", "3"),
+        ("LINGTU_NAV_THREADS", "3"),
+        ("LINGTU_MAP_THREADS", "2"),
+        ("LINGTU_GATEWAY_THREADS", "1"),
+    ] {
+        env.insert(k.into(), v.into());
+    }
+    env.insert("LINGTU_CONFIG_PATH".into(), repo_rel_posix(repo, &cfg_path));
+
+    add_driver_env(&robot_yaml, &mut env)?;
+    let (cyl_r, clear_below, clear_above) = add_nav_env(repo, &robot_yaml, &mut env)?;
+    add_lidar_env(repo, &robot_yaml, &mut env)?;
+    add_slam_env(repo, robot_dir, &mut env)?;
+    add_maps_env(repo, cyl_r, clear_below, clear_above, &mut env)?;
+    add_explore_env(repo, &mut env)?;
+    if roles.iter().any(|r| r == "camera") {
+        let include_video = roles.iter().any(|r| r == "video");
+        add_camera_env(repo, &robot_yaml, include_video, &mut env)?;
+    }
+
+    Ok((plan, env))
+}
+
+/// Dispatch `lingtu prepare-profile <robot> <profile> [--directory DIR] [--repo PATH]`.
+pub fn run_prepare_profile(args: &[String]) -> Result<()> {
+    let mut pos = Vec::new();
+    let mut dir = PathBuf::from("/etc/lingtu/plans");
+    let mut repo = super::args::default_repo_root();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--directory" => dir = PathBuf::from(it.next().context("--directory requires path")?),
+            "--repo" => repo = PathBuf::from(it.next().context("--repo requires path")?),
+            s if s.starts_with('-') => bail!("unknown prepare-profile option: {s}"),
+            _ => pos.push(arg.as_str()),
+        }
+    }
+    ensure!(pos.len() == 2, "usage: lingtu prepare-profile <robot> <profile> [--directory DIR] [--repo PATH]");
+    let (plan, environment) = compile_profile(&repo, pos[0], pos[1])?;
+    let canon_robot = plan["identity"]["robot"].as_str().unwrap_or(pos[0]);
+    let target_dir = dir.join(canon_robot).join(pos[1]);
+    fs::create_dir_all(&target_dir)?;
+    let path = target_dir.join("profile.json");
+    let tmp = target_dir.join(".environment.tmp");
+    fs::write(&tmp, serde_json::to_vec(&json!({"plan": plan, "environment": environment}))?)?;
+    fs::rename(&tmp, &path)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..")
+    }
+
+    #[test]
+    fn compiles_go2_camera_and_thunder_semantic_profiles() {
+        let (plan_g, env_g) = compile_profile(&repo(), "go2", "camera").expect("compile go2 camera");
+        assert_eq!(plan_g["identity"]["schema"], "lingtu.run_plan.v11");
+        assert_eq!(plan_g["identity"]["robot"], "unitree/go2");
+        assert_eq!(plan_g["identity"]["product_variant"], "camera");
+        assert_eq!(env_g["LINGTU_DRIVER_BACKEND"], "go2");
+        assert_eq!(env_g["LINGTU_CAMERA_DRIVER"], "realsense_native");
+        assert_eq!(env_g["LINGTU_REALSENSE_SERIAL_NUMBER"], "419522073370");
+        assert_eq!(env_g["LINGTU_SLAM_CONFIG"], "config/robots/unitree/go2/sensors/mid360_ltlio.yaml");
+        assert_eq!(env_g["LINGTU_NAV_VEHICLE_WIDTH_M"], "0.31");
+        assert_eq!(env_g["LINGTU_NAV_SENSOR_OFFSET_Z_M"], "0.20262");
+        assert_eq!(env_g["LINGTU_MAPD_INFLATION_Z_UP_M"], "0.1");
+        assert_eq!(env_g["LINGTU_MAPD_INFLATION_Z_DOWN_M"], "0.24");
+        assert_eq!(env_g["LINGTU_WEBRTC_URL"], "http://127.0.0.1:9090/whep/endpoint");
+        let livox: JsonValue = serde_json::from_str(&env_g["LINGTU_LIVOX_CONFIG_JSON"]).unwrap();
+        assert_eq!(livox["lidar_configs"][0]["ip"], "192.168.123.20");
+        assert_eq!(livox["MID360"]["host_net_info"][0]["host_ip"], "192.168.123.18");
+
+        let (plan_t, env_t) = compile_profile(&repo(), "doso/thunder_v4", "standard").expect("compile thunder");
+        assert_eq!(plan_t["identity"]["robot"], "doso/thunder_v4");
+        assert_eq!(env_t["LINGTU_DRIVER_BACKEND"], "doso");
+        assert_eq!(env_t["LINGTU_WEBRTC_URL"], "");
+        assert!(!env_t.contains_key("LINGTU_CAMERA_DRIVER"));
+
+        let (_, env_s) = compile_profile(&repo(), "doso/thunder_v4", "semantic").expect("compile thunder semantic");
+        assert_eq!(env_s["LINGTU_CAMERA_DRIVER"], "orbbec_native");
+        assert_eq!(env_s["LINGTU_VIDEO_FPS"], "30");
+    }
+
+    #[test]
+    fn prepare_profile_writes_atomic_bundle() {
+        let tmp = std::env::temp_dir().join(format!("lt_prof_{}", uuid::Uuid::new_v4()));
+        run_prepare_profile(&[
+            "unitree/go2".into(),
+            "camera".into(),
+            "--directory".into(),
+            tmp.display().to_string(),
+            "--repo".into(),
+            repo().display().to_string(),
+        ])
+        .unwrap();
+        let out = tmp.join("unitree/go2/camera/profile.json");
+        assert!(out.is_file());
+        let bundle: JsonValue = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(bundle["plan"]["identity"]["robot"], "unitree/go2");
+        assert_eq!(bundle["environment"]["NAV_GLOBAL_PLANNER"], "octoplanner3d");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}

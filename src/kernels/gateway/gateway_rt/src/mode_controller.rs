@@ -124,6 +124,7 @@ pub struct ModeStatus {
     pub map_name: Option<String>,
     pub map_save_allowed: bool,
     pub switching: bool,
+    pub synced: bool,
     pub target_mode: Option<String>,
     pub last_error: Option<String>,
     pub last_switched_at: Option<f64>,
@@ -143,6 +144,7 @@ impl ModeStatus {
             map_name: None,
             map_save_allowed: false,
             switching: false,
+            synced: true,
             target_mode: None,
             last_error: None,
             last_switched_at: None,
@@ -187,6 +189,10 @@ pub struct RuntimeModeController {
 
 impl RuntimeModeController {
     pub fn load(modes_dir: &Path) -> Self {
+        Self::load_with_sync(modes_dir, true)
+    }
+
+    pub fn load_with_sync(modes_dir: &Path, synced: bool) -> Self {
         let mut specs = builtin_mode_specs();
         if let Ok(entries) = std::fs::read_dir(modes_dir) {
             for entry in entries.flatten() {
@@ -203,12 +209,205 @@ impl RuntimeModeController {
                 }
             }
         }
+        let mut standby = ModeStatus::standby();
+        standby.synced = synced;
         Self {
             specs,
-            status: RwLock::new(ModeStatus::standby()),
+            status: RwLock::new(standby),
             follow_lease: Mutex::new(None),
             follow_standby_restore_error: RwLock::new(None),
             transition_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn try_lock_transition(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, ModeSwitchError> {
+        self.transition_lock.try_lock().map_err(|_| {
+            ModeSwitchError::new(
+                StatusCode::CONFLICT,
+                "mode_switch_in_progress",
+                "Another mode transition is already in progress",
+            )
+        })
+    }
+
+    pub fn set_switching(&self, switching: bool, target_mode: Option<String>) {
+        let mut st = self.status.write();
+        st.switching = switching;
+        st.target_mode = target_mode;
+        st.updated_at = Instant::now();
+    }
+
+    pub fn record_loaded_map(&self, map_name: &str) {
+        let mut st = self.status.write();
+        st.map_name = Some(map_name.to_owned());
+        st.slam_mode = "localization".to_owned();
+        st.synced = true;
+        st.last_switched_at = Some(unix_now_s());
+        st.updated_at = Instant::now();
+    }
+
+    pub fn reconcile_observed_mode(&self, state: &GatewayState) {
+        let now = unix_now_s();
+        {
+            let st = self.status.read();
+            if st.switching {
+                return;
+            }
+            if st.synced && st.last_switched_at.is_some_and(|t| (now - t).abs() < 2.0) {
+                return;
+            }
+        }
+        let inferred = {
+            let tel = state.telemetry.read();
+            if tel.nav.updated_at.is_none() {
+                return;
+            }
+            let freshness = std::time::Duration::from_secs(crate::state::DEFAULT_FRESHNESS_SECS);
+            let loc_fresh = tel
+                .localization
+                .snapshot_updated_at
+                .is_some_and(|t| t.elapsed() <= freshness)
+                || tel
+                    .localization
+                    .updated_at
+                    .is_some_and(|t| t.elapsed() <= freshness);
+            let slam_mode_obs = if loc_fresh {
+                tel.localization
+                    .native_mode
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| match tel.localization.state.to_ascii_uppercase().as_str() {
+                        "MAPPING" => Some("mapping".to_owned()),
+                        "LOCALIZED" | "TRACKING" | "RELOCALIZING" => {
+                            Some("localization".to_owned())
+                        }
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let exp_fresh = tel
+                .exploration
+                .updated_at
+                .is_some_and(|t| t.elapsed() <= freshness);
+            let explore_active = exp_fresh && tel.exploration.active;
+            let map_rt_fresh = tel
+                .map_runtime
+                .updated_at
+                .is_some_and(|t| t.elapsed() <= freshness);
+            let active_map = if map_rt_fresh && tel.map_runtime.active_map_id.is_some() {
+                tel.map_runtime.active_map_id.clone()
+            } else if !tel.nav.map_id.trim().is_empty() {
+                Some(tel.nav.map_id.clone())
+            } else if loc_fresh && tel.localization.map_loaded {
+                tel.localization
+                    .map_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
+            let avoid = tel.nav.control_mode != enums::NavigationControlMode::TELEOP
+                && (tel.nav.teleop_local_planner
+                    || tel.nav.control_mode == enums::NavigationControlMode::TELEOP_AVOID
+                    || tel.nav.control_mode == enums::NavigationControlMode::AUTONOMY);
+            let (mode, session_mode, default_slam, ctrl_str, default_save) =
+                match tel.nav.control_mode {
+                    enums::NavigationControlMode::AUTONOMY => {
+                        if explore_active || slam_mode_obs.as_deref() == Some("mapping") {
+                            (
+                                "explore",
+                                "exploring",
+                                if active_map.is_some() {
+                                    "localization"
+                                } else {
+                                    "mapping"
+                                },
+                                "autonomy",
+                                active_map.is_none(),
+                            )
+                        } else {
+                            (
+                                "nav",
+                                "navigating",
+                                if active_map.is_some() {
+                                    "localization"
+                                } else {
+                                    "odometry"
+                                },
+                                "autonomy",
+                                false,
+                            )
+                        }
+                    }
+                    enums::NavigationControlMode::TELEOP => {
+                        if slam_mode_obs.as_deref() == Some("mapping") {
+                            ("map", "mapping", "mapping", "teleop", true)
+                        } else {
+                            ("teleop", "idle", "odometry", "teleop", false)
+                        }
+                    }
+                    _ => {
+                        if slam_mode_obs.as_deref() == Some("mapping") {
+                            ("map", "mapping", "mapping", "teleop_avoid", true)
+                        } else {
+                            (
+                                "teleop_avoid",
+                                "idle",
+                                "odometry",
+                                "teleop_avoid",
+                                false,
+                            )
+                        }
+                    }
+                };
+            let slam_mode = slam_mode_obs.unwrap_or_else(|| default_slam.to_owned());
+            let map_save_allowed = default_save || slam_mode == "mapping";
+            (
+                mode.to_owned(),
+                session_mode.to_owned(),
+                slam_mode,
+                ctrl_str.to_owned(),
+                avoid,
+                active_map,
+                map_save_allowed,
+            )
+        };
+        let (mode, session_mode, slam_mode, control_mode, avoid, map_name, map_save_allowed) =
+            inferred;
+        let mut changed = false;
+        {
+            let mut st = self.status.write();
+            if st.switching {
+                return;
+            }
+            if !st.synced
+                || st.mode != mode
+                || st.control_mode != control_mode
+                || st.teleop_local_planner != avoid
+                || st.slam_mode != slam_mode
+                || st.map_name != map_name
+                || st.map_save_allowed != map_save_allowed
+            {
+                st.mode = mode;
+                st.session_mode = session_mode;
+                st.slam_mode = slam_mode;
+                st.control_mode = control_mode;
+                st.teleop_local_planner = avoid;
+                st.map_name = map_name;
+                st.map_save_allowed = map_save_allowed;
+                st.synced = true;
+                st.updated_at = Instant::now();
+                changed = true;
+            }
+        }
+        if changed {
+            state.yunzhuo.notify_wake();
+            state.emit_event("mode_changed", state.mode_status_json());
         }
     }
 
@@ -236,6 +435,7 @@ impl RuntimeModeController {
             "active_map": st.map_name,
             "map_save_allowed": st.map_save_allowed,
             "switching": st.switching,
+            "synced": st.synced,
             "target_mode": st.target_mode,
             "last_error": st.last_error,
             "last_switched_at": st.last_switched_at,
@@ -641,6 +841,7 @@ impl RuntimeModeController {
                     st.map_name = map_name.clone();
                     st.map_save_allowed = map_save_allowed;
                     st.switching = false;
+                    st.synced = true;
                     st.target_mode = None;
                     st.last_error = None;
                     st.last_switched_at = Some(now);
@@ -754,8 +955,8 @@ impl RuntimeModeController {
             ));
         }
 
-        let current = self.current_status().mode;
-        if current == DEFAULT_MODE {
+        let current = self.current_status();
+        if current.synced && current.mode == DEFAULT_MODE {
             {
                 let mut st = self.status.write();
                 st.switching = false;
@@ -802,28 +1003,28 @@ impl RuntimeModeController {
     ) -> Result<(), String> {
         let backend = Arc::clone(&state.backend);
         let reason_owned = reason.to_owned();
-        let explore_active = state.telemetry.read().exploration.active;
+        let (explore_active, explore_run_id) = {
+            let exp = &state.telemetry.read().exploration;
+            (exp.active, exp.run_id.clone())
+        };
+        let prod_sess = state.product_session_id.clone();
+
+        if explore_active {
+            let exp_backend = Arc::clone(&state.backend);
+            let exp_reason = reason.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _ = exp_backend.send_explore_command(
+                    enums::ExplorationCommandKind::STOP,
+                    &explore_run_id,
+                    &prod_sess,
+                    "",
+                    "",
+                    &exp_reason,
+                );
+            });
+        }
 
         tokio::task::spawn_blocking(move || {
-            if explore_active {
-                let _ = backend.send_explore_command(
-                    enums::ExplorationCommandKind::STOP,
-                    "",
-                    "",
-                    &reason_owned,
-                );
-            }
-            let _ = backend.send_operator_sample(
-                "gateway-mode-stop",
-                1,
-                1,
-                0.0,
-                0.0,
-                0.0,
-                false,
-                false,
-                200,
-            );
             let outcome =
                 backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)?;
             if !outcome.accepted {
@@ -893,6 +1094,7 @@ impl RuntimeModeController {
         let maps_dir = state.config.maps_dir.clone();
         let reason_owned = reason.to_owned();
         let backend = Arc::clone(&state.backend);
+        let product_session_id = state.product_session_id.clone();
         let skip_map_and_slam = avoid_toggle_in_place || preserve_odometry;
 
         tokio::task::spawn_blocking(move || {
@@ -990,6 +1192,8 @@ impl RuntimeModeController {
                 let exp_ack = backend
                     .send_explore_route(
                         enums::ExplorationCommandKind::CONFIGURE_ROUTE,
+                        "",
+                        &product_session_id,
                         route,
                         &map_id,
                         active_epoch,
@@ -1186,9 +1390,9 @@ mod tests {
             fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
             fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
             fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
-            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<(), String> { self.inner.send_operator_control(s, e, q, a, t, r) }
+            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
             fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
-            fn send_explore_command(&self, k: i32, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, rt, mid, r) }
+            fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, run, sess, rt, mid, r) }
             fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
             fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> { self.inner.mapd_query(req) }
             fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> {
@@ -1235,6 +1439,78 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!err_rej.fallback_applied, "explicit rejection must skip destructive fallback");
+    }
+
+    // Bug #8: live gateway starts unsynced, blocks premature RC delegation, forces stop() to
+    // reconfigure daemons instead of short-circuiting, and reconciles from observed telemetry.
+    #[tokio::test]
+    async fn unsynced_startup_reconciles_mode() {
+        use crate::state::{CommandOutcome, GoalDispatch, PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome};
+
+        struct LiveFlagBackend {
+            inner: Arc<OfflineMockBackend>,
+        }
+        impl RuntimeBackend for LiveFlagBackend {
+            fn is_live_zenoh(&self) -> bool { true }
+            fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
+            fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
+            fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
+            fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
+            fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
+            fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
+            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
+            fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
+            fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, run, sess, rt, mid, r) }
+            fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
+            fn mapd_query(&self, _req: Value) -> Result<Option<Value>, String> { Ok(Some(json!({"jobs": []}))) }
+            fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.map_activation(op, map_id, reason) }
+            fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
+            fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { None }
+            fn send_plan_preview(&self, x: f64, y: f64, z: f64, r: f64, t: f64) -> Result<PlanPreviewOutcome, String> { self.inner.send_plan_preview(x, y, z, r, t) }
+        }
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let state = GatewayState::new(
+            GatewayConfig::default(),
+            Arc::new(LiveFlagBackend { inner: mock.clone() }),
+        );
+        assert!(!state.mode_controller.current_status().synced);
+        assert_eq!(crate::yunzhuo_bridge::should_delegate_mode(&state), (false, true));
+
+        state
+            .mode_controller
+            .stop(&state, "test_unsynced_stop")
+            .await
+            .expect("unsynced stop must reconfigure back to standby");
+        assert!(
+            mock.recorded_nav_commands()
+                .iter()
+                .any(|(k, _)| *k == enums::NavigationCommandKind::CONFIGURE_MODE),
+            "unsynced stop() must not short-circuit daemon reconfiguration"
+        );
+        assert!(state.mode_controller.current_status().synced);
+
+        let mock2 = OfflineMockBackend::new();
+        let state2 = GatewayState::new(
+            GatewayConfig::default(),
+            Arc::new(LiveFlagBackend { inner: mock2 }),
+        );
+        assert!(!state2.mode_controller.current_status().synced);
+        {
+            let mut tel = state2.telemetry.write();
+            tel.nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+            tel.nav.map_id = "office".to_owned();
+            tel.nav.updated_at = Some(Instant::now());
+            tel.localization.native_mode = Some("localization".to_owned());
+            tel.localization.updated_at = Some(Instant::now());
+        }
+        state2.mode_controller.reconcile_observed_mode(&state2);
+        let st2 = state2.mode_controller.current_status();
+        assert!(st2.synced);
+        assert_eq!(st2.mode, "nav");
+        assert_eq!(st2.map_name.as_deref(), Some("office"));
+        assert_eq!(crate::yunzhuo_bridge::should_delegate_mode(&state2), (true, false));
     }
 }
 

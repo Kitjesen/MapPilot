@@ -176,6 +176,8 @@ impl Body for MockLoopBody {
                     | "lease_idle"
                     | "lease_preempt"
                     | "lease_release"
+                    | "lease_expired"
+                    | "lease_superseded"
             ) {
                 220
             } else {
@@ -188,8 +190,22 @@ impl Body for MockLoopBody {
         }
 
         let mut s = self.shared.lock().unwrap();
+        if matches!(scenario, "lease_expired" | "lease_superseded") {
+            let host = s.host.clone();
+            drop(s);
+            if scenario == "lease_expired" {
+                thread::sleep(Duration::from_millis(240));
+            } else {
+                let mut guard = self.shared.lock().unwrap();
+                guard.pending = Some(make_sample(scenario, &host, 0.0));
+            }
+            s = self.shared.lock().unwrap();
+        }
         let mut r = BodyResult::default();
-        if scenario == "lease_preempt" || scenario == "lease_release" {
+        if matches!(
+            scenario,
+            "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+        ) {
             s.simulated_lease = !s.remote_preempted;
             r.transport_ok = true;
             r.state.connected = true;
@@ -313,7 +329,10 @@ impl Body for MockLoopBody {
     fn capabilities(&self) -> Capabilities {
         let sc = self.shared.lock().unwrap().scenario;
         Capabilities {
-            control_lease: matches!(sc, "lease_idle" | "lease_preempt" | "lease_release"),
+            control_lease: matches!(
+                sc,
+                "lease_idle" | "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+            ),
             ..Capabilities::default()
         }
     }
@@ -383,6 +402,16 @@ impl DriverBus for MockLoopBus {
             return ReadResult {
                 latest: Some(make_sample(sc, &s.host, vx)),
                 valid_samples: 1,
+            };
+        }
+        if matches!(sc, "lease_expired" | "lease_superseded") {
+            let latest = s.pending.take();
+            if s.sent.len() >= 1 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                valid_samples: u64::from(latest.is_some()),
+                latest,
             };
         }
         if s.reads > 3 && s.sent.is_empty() {
@@ -605,6 +634,20 @@ fn loop_lease_release_after_idle_zero() {
     assert_eq!(s.stop_calls, 1);
     assert_eq!(s.zero_outputs.last(), Some(&true));
     assert!(!s.control_states.last().expect("control state").lease_valid);
+}
+
+#[test]
+fn lease_expired_before_send() {
+    let s = run_loop_scenario("lease_expired");
+    assert!(!s.sent.is_empty());
+    assert!(s.sent.iter().all(|v| v.is_zero()));
+}
+
+#[test]
+fn lease_superseded_before_send() {
+    let s = run_loop_scenario("lease_superseded");
+    assert!(!s.sent.is_empty());
+    assert!(s.sent.iter().all(|v| v.is_zero()));
 }
 
 // ============================================================================

@@ -51,5 +51,6 @@ lingtu_inspection_core_rs = { path = "../../nav/inspection_core" }
 lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_nav_client = { path = "../../nav/nav_client" }
 lingtu_pointcloud_codec = { path = "../pointcloud_codec" }
+lingtu_recording_cli = { path = "../../recording/recording_cli" }
 lingtu_recording_core_rs = { path = "../../recording/recording_core" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }

@@ -135,26 +135,6 @@ impl<R: Runner> Field<'_, R> {
                 required.push(unit)
             }
         }
-        let effective_impl = self
-            .args
-            .implementation
-            .clone()
-            .or_else(|| std::env::var("LINGTU_GATEWAY_IMPL").ok())
-            .or_else(|| {
-                std::fs::read_to_string("/etc/lingtu/stack.env")
-                    .ok()
-                    .and_then(|txt| {
-                        txt.lines().find_map(|line| {
-                            let trimmed = line.trim();
-                            trimmed
-                                .strip_prefix("LINGTU_GATEWAY_IMPL=")
-                                .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_owned())
-                        })
-                    })
-            });
-        if self.args.profile == "semantic" && effective_impl.as_deref() != Some("python") {
-            required.push("lt-agent.service".into());
-        }
         Ok((required, extras))
     }
 
@@ -162,24 +142,18 @@ impl<R: Runner> Field<'_, R> {
         let a = self.args;
         let mut record = None;
         let mut values = BTreeMap::<String, String>::new();
-        let mut vars = vec![
-            ("LINGTU_PROFILE", a.profile.as_str()),
-            ("LINGTU_MODE", "teleop_avoid"),
-            ("LINGTU_ENV", "real"),
+        let mut vars: Vec<(&str, String)> = vec![
+            ("LINGTU_PROFILE", a.profile.clone()),
+            ("LINGTU_MODE", "teleop_avoid".into()),
+            ("LINGTU_ENV", "real".into()),
         ];
         if let Some(robot) = &a.robot {
-            ensure!(
-                robot.split('/').all(|p| !p.is_empty()
-                    && p.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-                    && a.root
-                        .join("config/robots")
-                        .join(robot)
-                        .join("robot.yaml")
-                        .is_file(),
-                "unknown robot {robot}"
-            );
-            let path = a.plans.join(robot).join(&a.profile).join("profile.json");
+            let (canon_robot, _) = super::robot::find_robot_yaml(&a.root, robot)?;
+            let path = a
+                .plans
+                .join(&canon_robot)
+                .join(&a.profile)
+                .join("profile.json");
             // A field installation may already supply the complete robot environment to its units.
             if !path.exists()
                 && super::args::env_file(
@@ -187,60 +161,50 @@ impl<R: Runner> Field<'_, R> {
                     "LINGTU_ROBOT",
                 )?
                 .as_ref()
-                    == Some(robot)
+                    == Some(&canon_robot)
             {
-                vars.push(("LINGTU_ROBOT", robot));
+                vars.push(("LINGTU_ROBOT", canon_robot));
             } else {
-                let bundle: Value =
-                    serde_json::from_slice(&fs::read(&path).with_context(|| {
-                        format!(
-                            "missing prepared profile {}; see FIELD_CLI.md",
-                            path.display()
-                        )
-                    })?)?;
-                let plan = &bundle["plan"];
-                let identity = &plan["identity"];
-                ensure!(
-                    identity["schema"] == "lingtu.run_plan.v11"
-                        && identity["env"] == "real"
-                        && identity["product"] == "teleop_avoid"
-                        && identity["robot"] == robot.as_str()
-                        && identity["product_variant"] == a.profile
-                        && plan["launch"]["controller"] == "systemd",
-                    "prepared RunPlan identity mismatch"
-                );
-                values = serde_json::from_value(bundle["environment"].clone())?;
+                let (plan, compiled_env) = if path.exists() {
+                    let bundle: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                    let plan = bundle["plan"].clone();
+                    let identity = &plan["identity"];
+                    ensure!(
+                        identity["schema"] == "lingtu.run_plan.v11"
+                            && identity["env"] == "real"
+                            && identity["product"] == "teleop_avoid"
+                            && identity["robot"] == canon_robot.as_str()
+                            && identity["product_variant"] == a.profile
+                            && plan["launch"]["controller"] == "systemd",
+                        "prepared RunPlan identity mismatch"
+                    );
+                    let env_map: BTreeMap<String, String> =
+                        serde_json::from_value(bundle["environment"].clone())?;
+                    (plan, env_map)
+                } else {
+                    super::profile::compile_profile(&a.root, &canon_robot, &a.profile)?
+                };
+                values = compiled_env;
                 let id = format!("product-{}", uuid::Uuid::new_v4().simple());
-                let path = a.state.canonicalize()?.join(format!("plan-{id}.json"));
-                fs::write(&path, serde_json::to_vec(plan)?)?;
+                let state_dir = a.state.canonicalize()?;
+                let plan_path = state_dir.join(format!("plan-{id}.json"));
+                fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
                 values.insert("LINGTU_PRODUCT_SESSION_ID".into(), id.clone());
-                values.insert(
-                    "LINGTU_SESSION_ROOT".into(),
-                    a.state.canonicalize()?.display().to_string(),
-                );
-                values.insert("LINGTU_RUN_PLAN".into(), path.display().to_string());
+                values.insert("LINGTU_SESSION_ROOT".into(), state_dir.display().to_string());
+                values.insert("LINGTU_RUN_PLAN".into(), plan_path.display().to_string());
                 record = Some(
-                    json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
+                    json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":plan_path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
                 );
-                vars.push(("LINGTU_ROBOT", robot));
+                vars.push(("LINGTU_ROBOT", canon_robot));
             }
         }
         let imp = a.implementation.as_deref().unwrap_or("rust");
-        vars.push(("LINGTU_GATEWAY_IMPL", imp));
-        if imp == "rust" {
-            vars.push((
-                "LINGTU_ENABLE_AGENT_SIDECAR",
-                if a.profile == "semantic" { "1" } else { "0" },
-            ));
-            if a.profile == "semantic" {
-                vars.push(("LINGTU_AGENT_UPSTREAM_URL", "http://127.0.0.1:5051"));
-            }
-        }
+        vars.push(("LINGTU_GATEWAY_IMPL", imp.into()));
         fs::create_dir_all(&a.session)?;
         let temp = a
             .session
             .join(format!(".session-{}.tmp", uuid::Uuid::new_v4()));
-        values.extend(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())));
+        values.extend(vars.into_iter().map(|(k, v)| (k.to_owned(), v)));
         let mut content = String::new();
         for (k, v) in values {
             ensure!(
@@ -263,12 +227,7 @@ impl<R: Runner> Field<'_, R> {
         }
         self.runner.change("stop", &[TARGET.into()])?;
         // PartOf handles an active target. Also clean up independently started units.
-        for unit in deploy
-            .stop_before_start
-            .iter()
-            .map(String::as_str)
-            .chain(["lt-agent.service"])
-        {
+        for unit in deploy.stop_before_start.iter().map(String::as_str) {
             if self.runner.active(unit)? {
                 self.runner.change("stop", &[unit.into()])?;
             }
@@ -331,21 +290,23 @@ impl<R: Runner> Field<'_, R> {
                 "state directory does not contain a real field session"
             );
             if let Some(robot) = &a.robot {
+                let (canon_robot, _) = super::robot::find_robot_yaml(&a.root, robot)?;
                 let path = record["run_plan_path"]
                     .as_str()
                     .context("current session has no RunPlan")?;
                 let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
                 ensure!(
-                    plan["identity"]["robot"] == robot.as_str(),
+                    plan["identity"]["robot"] == canon_robot.as_str(),
                     "current session belongs to another robot"
                 );
             }
         } else if !up {
             if let Some(robot) = &a.robot {
+                let (canon_robot, _) = super::robot::find_robot_yaml(&a.root, robot)?;
                 if let Some(owner) =
                     super::args::env_file(&a.session.join("session.env"), "LINGTU_ROBOT")?
                 {
-                    ensure!(owner == *robot, "current session belongs to another robot");
+                    ensure!(owner == canon_robot, "current session belongs to another robot");
                 }
             }
         }
@@ -603,7 +564,8 @@ mod tests {
         assert_eq!(optional, ["lt-video.service"]);
         assert!(
             required.contains(&"lt-camera.service".into())
-                && required.contains(&"lt-agent.service".into())
+                && required.contains(&"lt-host.service".into())
+                && !required.iter().any(|s| s == "lt-agent.service")
         );
         assert_eq!(
             required
@@ -612,5 +574,33 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn live_compile_session_without_prepared_profile() {
+        let mut args = Args::parse(
+            ["up", "--profile", "camera", "--robot", "go2"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("lt_live_{}", uuid::Uuid::new_v4()));
+        args.state = tmp.clone();
+        args.session = tmp.clone();
+        args.current = tmp.join("current.json");
+        args.plans = tmp.join("missing_plans");
+        fs::create_dir_all(&tmp).unwrap();
+        let f = Field {
+            args: &args,
+            runner: &Mock::default(),
+            gw: Gateway::new("http://localhost").unwrap(),
+        };
+        let record = f.write_session().unwrap().expect("expected session record");
+        assert_eq!(record["product_variant"], "camera");
+        let env_txt = fs::read_to_string(tmp.join("session.env")).unwrap();
+        assert!(env_txt.contains("LINGTU_ROBOT=\"unitree/go2\""));
+        assert!(env_txt.contains("LINGTU_CAMERA_DRIVER=\"realsense_native\""));
+        assert!(env_txt.contains("LINGTU_LIVOX_CONFIG_JSON="));
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

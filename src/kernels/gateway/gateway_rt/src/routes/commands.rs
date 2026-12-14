@@ -100,6 +100,7 @@ struct TeleopCleanupGuard {
     source_id: String,
     epoch: u64,
     seq: u64,
+    claimed: bool,
 }
 
 impl Drop for TeleopCleanupGuard {
@@ -114,7 +115,7 @@ impl Drop for TeleopCleanupGuard {
             }
         };
         self.seq = self.seq.saturating_add(1);
-        if is_active_owner {
+        if is_active_owner && self.claimed {
             let _ = self.state.backend.send_operator_sample(
                 &self.source_id,
                 self.epoch,
@@ -127,18 +128,20 @@ impl Drop for TeleopCleanupGuard {
                 150,
             );
         }
-        let _ = self.state.backend.send_operator_control(
-            &self.source_id,
-            self.epoch,
-            self.seq.saturating_add(1),
-            enums::OperatorMotionAction::RELEASE,
-            500,
-            if is_active_owner {
-                "teleop websocket disconnected"
-            } else {
-                "teleop websocket displaced"
-            },
-        );
+        if self.claimed {
+            let _ = self.state.backend.send_operator_control(
+                &self.source_id,
+                self.epoch,
+                self.seq.saturating_add(1),
+                enums::OperatorMotionAction::RELEASE,
+                500,
+                if is_active_owner {
+                    "teleop websocket disconnected"
+                } else {
+                    "teleop websocket displaced"
+                },
+            );
+        }
         {
             let mut tel = self.state.telemetry.write();
             tel.teleop.active_sessions = tel.teleop.active_sessions.saturating_sub(1);
@@ -146,15 +149,23 @@ impl Drop for TeleopCleanupGuard {
                 if tel.teleop.active_source_id.as_deref() == Some(self.source_id.as_str()) {
                     tel.teleop.active_source_id = None;
                 }
-                tel.teleop.last_vx = 0.0;
-                tel.teleop.last_vy = 0.0;
-                tel.teleop.last_wz = 0.0;
-                tel.teleop.deadman_active = false;
-                tel.safety.zero_output = true;
+                if self.claimed {
+                    tel.teleop.last_vx = 0.0;
+                    tel.teleop.last_vy = 0.0;
+                    tel.teleop.last_wz = 0.0;
+                    tel.teleop.deadman_active = false;
+                    tel.safety.zero_output = true;
+                }
             }
         }
         self.state.dec_ws_connections();
     }
+}
+
+fn authority_holder_from_reason(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix("authority_held_by:")
+        .filter(|s| !s.is_empty())
 }
 
 fn rejected_json(request_id: Option<&str>, code: &str, message: &str, estop: bool) -> String {
@@ -164,6 +175,30 @@ fn rejected_json(request_id: Option<&str>, code: &str, message: &str, estop: boo
     obj.insert("error".to_owned(), json!(code));
     obj.insert("reason".to_owned(), json!(code));
     obj.insert("message".to_owned(), json!(message));
+    if estop {
+        obj.insert("estop".to_owned(), json!(true));
+    }
+    if let Some(rid) = request_id {
+        obj.insert("request_id".to_owned(), json!(rid));
+    }
+    Value::Object(obj).to_string()
+}
+
+fn authority_rejected_ws_json(request_id: Option<&str>, reason: &str, estop: bool) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_owned(), json!("control_rejected"));
+    obj.insert("accepted".to_owned(), json!(false));
+    obj.insert("error".to_owned(), json!("operator_authority_rejected"));
+    obj.insert("reason".to_owned(), json!(reason));
+    if let Some(holder) = authority_holder_from_reason(reason) {
+        obj.insert("authority_holder".to_owned(), json!(holder));
+        obj.insert(
+            "message".to_owned(),
+            json!(format!("Operator control is currently held by {holder}")),
+        );
+    } else {
+        obj.insert("message".to_owned(), json!(reason));
+    }
     if estop {
         obj.insert("estop".to_owned(), json!(true));
     }
@@ -244,27 +279,43 @@ async fn handle_teleop_ws(
 
     let epoch = now_unix_ns().max(1);
     let deadman_timeout = Duration::from_millis(state.config.teleop_deadman_ms.max(50));
+    let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
+    let init_ttl_ms = (state.config.teleop_deadman_ms.max(200) * 2) as u32;
 
     state.inc_ws_connections();
+    let init_backend = Arc::clone(&state.backend);
+    let init_source = source_id.clone();
+    let init_claim = tokio::task::spawn_blocking(move || {
+        init_backend.send_operator_control(
+            &init_source,
+            epoch,
+            1,
+            enums::OperatorMotionAction::CLAIM,
+            init_ttl_ms,
+            "teleop websocket connected",
+        )
+    })
+    .await;
+    let (mut has_navd_claim, init_reject_reason) = match init_claim {
+        Ok(Ok(outcome)) if outcome.accepted => (true, None),
+        Ok(Ok(outcome)) => (false, Some(outcome.reason)),
+        Ok(Err(err)) => (false, Some(err)),
+        Err(err) => (false, Some(format!("claim_task_error: {err}"))),
+    };
     {
         let mut tel = state.telemetry.write();
         tel.teleop.active_sessions += 1;
-        tel.teleop.active_source_id = Some(source_id.clone());
+        if has_navd_claim {
+            tel.teleop.active_source_id = Some(source_id.clone());
+        }
     }
-    let _ = state.backend.send_operator_control(
-        &source_id,
-        epoch,
-        1,
-        enums::OperatorMotionAction::CLAIM,
-        (state.config.teleop_deadman_ms.max(200) * 2) as u32,
-        "teleop websocket connected",
-    );
 
     let mut cleanup = TeleopCleanupGuard {
         state: Arc::clone(&state),
         source_id: source_id.clone(),
         epoch,
         seq: 1,
+        claimed: has_navd_claim,
     };
 
     let mut input_window_seq: u64 = 0;
@@ -274,23 +325,27 @@ async fn handle_teleop_ws(
         state.config.teleop_deadman_ms.clamp(50, TELEOP_INPUT_WINDOW_MS),
     );
     let mut motion_active = false;
-    let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
     let claim_renew_interval = Duration::from_millis((claim_ttl_ms / 3).max(150) as u64);
     let mut last_claim_at = Instant::now();
     let mut watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
 
-    let _ = writer
-        .send_text(
-            &json!({
-                "type": "ready",
-                "source_id": source_id,
-                "client_id": effective_client,
-                "deadman_timeout_ms": state.config.teleop_deadman_ms,
-                "estop": state.is_estop_latched(),
-            })
-            .to_string(),
-        )
-        .await;
+    let mut ready_obj = serde_json::Map::new();
+    ready_obj.insert("type".to_owned(), json!("ready"));
+    ready_obj.insert("source_id".to_owned(), json!(source_id));
+    ready_obj.insert("client_id".to_owned(), json!(effective_client));
+    ready_obj.insert(
+        "deadman_timeout_ms".to_owned(),
+        json!(state.config.teleop_deadman_ms),
+    );
+    ready_obj.insert("estop".to_owned(), json!(state.is_estop_latched()));
+    ready_obj.insert("authority_accepted".to_owned(), json!(has_navd_claim));
+    if let Some(ref rej) = init_reject_reason {
+        ready_obj.insert("authority_reason".to_owned(), json!(rej));
+        if let Some(holder) = authority_holder_from_reason(rej) {
+            ready_obj.insert("authority_holder".to_owned(), json!(holder));
+        }
+    }
+    let _ = writer.send_text(&Value::Object(ready_obj).to_string()).await;
 
     loop {
         tokio::select! {
@@ -561,24 +616,82 @@ async fn handle_teleop_ws(
                                     (0.0, 0.0, 0.0)
                                 };
 
-                                // Renew navd operator lease before its TTL expires so sustained
-                                // teleop is never silently dropped by OperatorAuthority.
-                                if last_claim_at.elapsed() >= claim_renew_interval {
+                                // Acquire or renew navd operator lease and verify CLAIM ACK before forwarding velocity.
+                                if !has_navd_claim || last_claim_at.elapsed() >= claim_renew_interval {
                                     cleanup.seq = cleanup.seq.saturating_add(1);
-                                    let _ = state.backend.send_operator_control(
-                                        &source_id,
-                                        epoch,
-                                        cleanup.seq,
-                                        enums::OperatorMotionAction::CLAIM,
-                                        claim_ttl_ms,
-                                        "teleop websocket lease renew",
-                                    );
-                                    last_claim_at = Instant::now();
+                                    let claim_seq = cleanup.seq;
+                                    let claim_backend = Arc::clone(&state.backend);
+                                    let claim_src = source_id.clone();
+                                    let claim_res = tokio::task::spawn_blocking(move || {
+                                        claim_backend.send_operator_control(
+                                            &claim_src,
+                                            epoch,
+                                            claim_seq,
+                                            enums::OperatorMotionAction::CLAIM,
+                                            claim_ttl_ms,
+                                            "teleop websocket lease renew",
+                                        )
+                                    })
+                                    .await;
+                                    match claim_res {
+                                        Ok(Ok(outcome)) if outcome.accepted => {
+                                            has_navd_claim = true;
+                                            cleanup.claimed = true;
+                                            last_claim_at = Instant::now();
+                                        }
+                                        Ok(Ok(outcome)) => {
+                                            has_navd_claim = false;
+                                            cleanup.claimed = false;
+                                            motion_active = false;
+                                            watchdog_deadline =
+                                                tokio::time::Instant::now() + Duration::from_secs(86_400);
+                                            let _ = writer
+                                                .send_text(&authority_rejected_ws_json(
+                                                    request_id,
+                                                    &outcome.reason,
+                                                    state.is_estop_latched(),
+                                                ))
+                                                .await;
+                                            continue;
+                                        }
+                                        Ok(Err(err)) => {
+                                            has_navd_claim = false;
+                                            cleanup.claimed = false;
+                                            motion_active = false;
+                                            watchdog_deadline =
+                                                tokio::time::Instant::now() + Duration::from_secs(86_400);
+                                            let _ = writer
+                                                .send_text(&rejected_json(
+                                                    request_id,
+                                                    "authority_claim_failed",
+                                                    &err,
+                                                    state.is_estop_latched(),
+                                                ))
+                                                .await;
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            has_navd_claim = false;
+                                            cleanup.claimed = false;
+                                            motion_active = false;
+                                            watchdog_deadline =
+                                                tokio::time::Instant::now() + Duration::from_secs(86_400);
+                                            let _ = writer
+                                                .send_text(&rejected_json(
+                                                    request_id,
+                                                    "authority_claim_failed",
+                                                    &format!("claim task failed: {err}"),
+                                                    state.is_estop_latched(),
+                                                ))
+                                                .await;
+                                            continue;
+                                        }
+                                    }
                                 }
 
                                 cleanup.seq = cleanup.seq.saturating_add(1);
                                 let freshness_ms = state.config.teleop_deadman_ms.clamp(50, 5000) as u32;
-                                let _ = state.backend.send_operator_sample(
+                                if let Err(err) = state.backend.send_operator_sample(
                                     &source_id,
                                     epoch,
                                     cleanup.seq,
@@ -588,11 +701,25 @@ async fn handle_teleop_ws(
                                     deadman,
                                     manual_mode,
                                     freshness_ms,
-                                );
+                                ) {
+                                    motion_active = false;
+                                    watchdog_deadline =
+                                        tokio::time::Instant::now() + Duration::from_secs(86_400);
+                                    let _ = writer
+                                        .send_text(&rejected_json(
+                                            request_id,
+                                            "sample_publish_failed",
+                                            &err,
+                                            state.is_estop_latched(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
 
                                 let is_nonzero = out_vx.abs() > 1e-6 || out_vy.abs() > 1e-6 || out_wz.abs() > 1e-6;
                                 {
                                     let mut tel = state.telemetry.write();
+                                    tel.teleop.active_source_id = Some(source_id.clone());
                                     tel.teleop.last_vx = out_vx;
                                     tel.teleop.last_vy = out_vy;
                                     tel.teleop.last_wz = out_wz;
@@ -687,7 +814,7 @@ pub async fn post_command_motion(
         .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
     let sample_seq = claim_seq.saturating_add(1);
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_operator_control(
+        let claim = backend.send_operator_control(
             "gateway-http-motion",
             epoch,
             claim_seq,
@@ -695,6 +822,9 @@ pub async fn post_command_motion(
             1500,
             "http motion command",
         )?;
+        if !claim.accepted {
+            return Ok::<_, String>(Some(claim));
+        }
         backend.send_operator_sample(
             "gateway-http-motion",
             epoch,
@@ -705,14 +835,16 @@ pub async fn post_command_motion(
             deadman,
             manual,
             500,
-        )
+        )?;
+        Ok::<_, String>(None)
     })
     .await;
 
     match res {
-        Ok(Ok(())) => {
+        Ok(Ok(None)) => {
             {
                 let mut tel = state.telemetry.write();
+                tel.teleop.active_source_id = Some("gateway-http-motion".to_owned());
                 tel.teleop.last_vx = clamped_vx;
                 tel.teleop.last_vy = clamped_vy;
                 tel.teleop.last_wz = clamped_wz;
@@ -727,6 +859,25 @@ pub async fn post_command_motion(
                     "vx": clamped_vx,
                     "vy": clamped_vy,
                     "wz": clamped_wz,
+                }),
+            )
+        }
+        Ok(Ok(Some(claim))) => {
+            let holder = authority_holder_from_reason(&claim.reason);
+            let msg = holder
+                .map(|h| format!("Operator control is currently held by {h}"))
+                .unwrap_or_else(|| claim.reason.clone());
+            json_response(
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "accepted": false,
+                    "error": "operator_authority_rejected",
+                    "code": "operator_authority_rejected",
+                    "reason": claim.reason,
+                    "authority_holder": holder,
+                    "detail": msg,
+                    "message": msg,
                 }),
             )
         }

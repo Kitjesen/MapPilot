@@ -757,9 +757,23 @@ pub fn run_driver_loop(
                             state.refresh_control(body, bus, send_time_ns, true);
                         }
                         if state.stats.control.lease_valid {
-                            state.idle_lease_since_ns = 0;
-                            state.send(body, bus, &action, send_time_ns);
-                            state.next_control_state_ns = send_time_ns;
+                            // Re-read after blocking acquire so an expired or superseded pre-lease command cannot move the robot.
+                            state.receive_command(bus);
+                            let post_ns = steady_now_ns();
+                            let effective = match state.core.take(post_ns) {
+                                Some(newer) => newer,
+                                None if state.core.active() => action,
+                                None => Action {
+                                    velocity: Velocity::default(),
+                                    reason: ActionReason::Watchdog,
+                                },
+                            };
+                            let still_wants_motion = effective.reason == ActionReason::Command
+                                && !effective.velocity.is_zero();
+                            state.idle_lease_since_ns =
+                                if still_wants_motion { 0 } else { post_ns };
+                            state.send(body, bus, &effective, post_ns);
+                            state.next_control_state_ns = post_ns;
                         } else {
                             state.stats.last_reason = action.reason.name().to_string();
                             state.stats.zero_output = state.stats.connected;
