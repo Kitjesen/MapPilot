@@ -20,6 +20,7 @@ class VerificationSample:
     bbox: tuple[int, int, int, int]
     bgr: np.ndarray = field(repr=False, compare=False)
     snapshot_id: str = ""
+    site: str = ""
 
 
 @dataclass

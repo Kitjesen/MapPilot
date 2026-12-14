@@ -314,6 +314,14 @@ class _OwnershipMixin:
                 elif verification is not None:
                     result.update(state=verification.status, terminal=verification.terminal,
                                   success=verification.state == "confirmed", confirmations=verification.confirmations)
+                    if verification.evidence:
+                        last_ev = verification.evidence[-1]
+                        if last_ev.get("snapshot_id"):
+                            result["last_observation"] = {
+                                "snapshot_id": last_ev["snapshot_id"],
+                                "site": last_ev.get("site", ""),
+                                "verdict": last_ev["verdict"],
+                            }
                     if verification.state == "confirmed":
                         evidence = verification.evidence[-1]
                         result["confirmed_target"] = {

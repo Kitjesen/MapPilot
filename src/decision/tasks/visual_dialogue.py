@@ -118,7 +118,10 @@ def resolve_turn(
 ) -> VisualTurn | None:
     """Handle a short pointing exchange. Leave open-ended requests to the conversation model."""
     phrase = re.sub(r"[\s，。！？,.!?、]+", "", unicodedata.normalize("NFKC", text))
-    phrase = re.sub(r"^不是(?:那个|这个|那只|这只|它)", "", phrase)
+    reject_match = re.match(r"^不是(?:那个|这个|那只|这只|它)", phrase)
+    rejected = bool(reject_match)
+    if reject_match:
+        phrase = phrase[reject_match.end():]
     if not phrase:
         return None
     visit = _VISIT.search(phrase)
@@ -145,6 +148,15 @@ def resolve_turn(
         target = previous["target"]
         if view is None or photo_focus(memory, view, target, previous["site"]) != previous:
             return VisualTurn(None, "这张照片在当前地图里已经无法核对了。能重新指一下是哪一件吗？")
+        if rejected and not cue:
+            return VisualTurn(
+                photo_focus(memory, view, target, ""),
+                "明白，不是那一只。你可以告诉我它的颜色、位置，或者在照片里点一下。",
+            )
+        if cue and cue[0] in "红蓝绿":
+            stripped = re.sub(r"\s+", " ", re.sub(r"\b(?:red|green|blue)\b|[红绿蓝]色?", "", target, flags=re.I)).strip()
+            if stripped:
+                target = stripped
         selected = previous["site"]
     elif reply:
         return VisualTurn(None, "你指的是哪件物品？可以说说它的样子，或者在照片里点一下。")
@@ -231,6 +243,12 @@ async def respond(turn: VisualTurn, invoke_tool: Any) -> TurnResult:
     if not isinstance(result, dict):
         return TurnResult("failed", "现在无法启动现场复核。", [], "navigation_unavailable")
     if result.get("success") and result.get("confirmed_target"):
+        live = result.get("last_observation")
+        if isinstance(live, dict) and live.get("snapshot_id"):
+            photo: dict[str, Any] = {"text": target, "snapshot_id": live["snapshot_id"]}
+            if live.get("site"):
+                photo.update(site=live["site"], detail=True)
+            await invoke_tool("query_memory", photo, "confirmed")
         return TurnResult("task_complete", f"我到现场看过了。连续两次观察都和你选的{target}相符。", [])
     reason = result.get("state") or result.get("reason") or "target_unconfirmed"
     explanation = {

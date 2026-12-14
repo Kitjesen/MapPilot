@@ -405,9 +405,19 @@ class _VerificationMixin(_GroundingMixin):
                             ts=obj.ts, sequence=self._latest_observation_sequence,
                             verification={"task_id": state.task_id, "target": state.target.label},
                         )
+                    live_site = ""
+                    if snap is not None and snap.regions:
+                        live_site = next((r.site for r in snap.regions if r.box == bbox), "")
+                        if not live_site and state.target.site:
+                            live_site = next(
+                                (r.site for r in snap.regions
+                                 if r.site == state.target.site and _label_matches_query(r.target.label, state.target.label)),
+                                "",
+                            )
                     sample = VerificationSample(
                         obj.ts, (obj.position.x, obj.position.y, obj.position.z),
                         (robot.x, robot.y, robot.z), bbox, bgr, snap.snapshot_id if snap else "",
+                        live_site or state.target.site,
                     )
                 except (ValueError, TypeError):
                     self._finish_target_verification(state, "unavailable", "invalid_observation_image")
@@ -737,13 +747,13 @@ class _VerificationMixin(_GroundingMixin):
                         verdict, reason = "uncertain", "observation_changed_during_verification"
                 state.evidence.append({
                     "task_id": state.task_id, "view_index": len(state.viewpoints) - 1,
-                    "snapshot_id": sample.snapshot_id,
+                    "snapshot_id": sample.snapshot_id, "site": sample.site or state.target.site,
                     "timestamp": sample.timestamp, "robot_position": list(sample.robot_position),
                     "object_position": list(sample.position), "bbox_pixels": list(sample.bbox),
                     "verdict": verdict, "reason": reason, "model": response.model,
                 })
                 self._scene_memory.record_action(
-                    self._attempt_id, "reviewed", site=state.target.site, **state.evidence[-1],
+                    self._attempt_id, "reviewed", **state.evidence[-1],
                 )
                 state.reason = reason
                 if verdict == "match":

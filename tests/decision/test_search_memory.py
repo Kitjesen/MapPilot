@@ -178,7 +178,9 @@ def test_prefer_another_view(session):
     )
     plan = agent.plan_search("cup", snapshot_id="snap_03", site="mug")
     assert plan["decision"]["action"] == "inspect_alternate_view"
-    assert plan["decision"]["arguments"] == {"target": "cup", "snapshot_id": "snap_01"}
+    assert plan["decision"]["arguments"] == {
+        "target": "cup", "snapshot_id": "snap_01", "reference": {"snapshot_id": "snap_03", "site": "mug"},
+    }
     assert plan["viewpoint"]["separation_deg"] == 180
     assert plan["viewpoint"]["blocked_by"] == "snap_04"
     assert plan["viewpoint"]["complement"]["snapshot_id"] == "snap_02"

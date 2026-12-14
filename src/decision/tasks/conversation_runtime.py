@@ -10,6 +10,8 @@ import time
 from contextlib import AsyncExitStack
 from typing import Any
 
+from decision.semantic_navigation.scene_memory import _label_matches_query
+
 logger = logging.getLogger(__name__)
 
 
@@ -478,7 +480,7 @@ async def execute_conversation_turn(
         nonlocal focus
         if bound and name in {"find_object", "navigate_to_object"}:
             target = args.get("target") or args.get("label")
-            if target and "reference" not in args:
+            if target and "reference" not in args and _label_matches_query(bound_label, str(target)):
                 args = {**args, "reference": bound}
                 if name == "navigate_to_object":
                     name = "find_object"
@@ -677,6 +679,7 @@ async def execute_conversation_turn(
         visual = None if attachments else await asyncio.to_thread(resolve_turn, memory, text, previous)
         focus = visual.focus if visual else None
         bound = None
+        bound_label = ""
         if not visual and previous and previous["site"] and (
             picked or any(token in text for token in ("它", "这只", "那只", "这件", "那件"))
         ):
@@ -684,6 +687,10 @@ async def execute_conversation_turn(
             if view and photo_focus(memory, view, previous["target"], previous["site"]) == previous:
                 focus = previous
                 bound = {"snapshot_id": previous["snapshot_id"], "site": previous["site"]}
+                bound_label = next(
+                    (o.target.label for o in view.regions if o.site == previous["site"]),
+                    previous["target"],
+                )
                 model_text += "\nSelected historical object (reference only): " + _json.dumps(focus, ensure_ascii=False)
 
         allowed = {
