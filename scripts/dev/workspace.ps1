@@ -49,8 +49,10 @@ if ($Source) {
         if (-not $line.StartsWith('branch refs/heads/')) { continue }
         $name = $line.Substring('branch refs/heads/'.Length)
         $file = Join-Path $folder $Source
-        $change = git -C $folder --no-optional-locks --literal-pathspecs status --porcelain --untracked-files=all -- $Source
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        $present = Test-Path -LiteralPath $file -PathType Leaf
+        $untracked = if ($present) { 'all' } else { 'no' }
+        $change = git -C $folder --no-optional-locks --literal-pathspecs status --porcelain --untracked-files=$untracked -- $Source
+        if (-not $present) {
             $result = '无此文件'
         } elseif (-not (Test-Path -LiteralPath $selected -PathType Leaf)) {
             $result = '仅对方有'
