@@ -837,4 +837,43 @@ def test_rank_frontiers_chinese_alias() -> None:
     assert ranked[1]["y"] == -1.2 and ranked[1]["memory_reason"] == "blocked_view_direction"
 
 
+def test_relations_chinese_alias_and_mcp_parity() -> None:
+    """Chinese label aliases work in query_relations and MCPServerModule.query_memory(..., relations=True)."""
+    import json
+
+    from gateway.mcp_server import MCPServerModule
+
+    planner, agent = _make_memory_agent()
+    mem = planner.world_memory
+    desk = _obj("site_desk", "desk", (0.0, 0.0, 0.71), box=(10, 120, 300, 220))
+    cup = _obj("site_cup", "cup", (-0.10, 0.02, 0.81), colour="red", box=(60, 80, 110, 130))
+
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -1.0, 1.1, math.pi / 2.0, labels=("desk", "cup"),
+        ts=100.0, sequence=1, objects=(desk.target, cup.target),
+        regions=(desk, cup), changed=True,
+    )
+    mem.record_snapshot(
+        _solid_frame((90, 90, 90)), 0.0, -1.0, 1.1, math.pi / 2.0, labels=(), ts=120.0, sequence=2,
+        reviews=({"label": "cup", "object_position": list(cup.target.position),
+                  "observed_ts": 100.0, "observed_sequence": 1, "state": "clear",
+                  "samples": {"through": 25}, "site": "site_cup", "colour": "red",
+                  "box": [60, 80, 110, 130]},),
+        changed=True,
+    )
+
+    assert any(r["predicate"] == "on" for r in mem.query_relations(label="杯子"))
+    assert any(r["predicate"] == "on" for r in mem.query_relations(label="红杯子"))
+    assert any(r["predicate"] == "on" for r in mem.query_relations(label="书桌"))
+
+    mcp = MCPServerModule()
+    mcp.on_system_modules({"MCPServerModule": mcp, "SemanticPlannerModule": planner})
+    mcp.setup()
+
+    agent_res = agent._tool_query_memory("杯子", relations=True)
+    mcp_res = json.loads(mcp.query_memory("杯子", relations=True))
+    assert agent_res["relations"] == mcp_res["relations"]
+    assert any(r["predicate"] == "on" and r["status"] == "ended" for r in mcp_res["relations"])
+
+
 

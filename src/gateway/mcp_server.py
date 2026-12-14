@@ -426,6 +426,7 @@ class MCPServerModule(Module, layer=6):
         self, query: str, snapshot_id: str = "", after: str = "", as_of: float | None = None,
         similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
         relative: str = "", detail: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+        relations: bool = False,
     ) -> str:
         """Read photos or use timeline to trace changes, optionally by site or snapshot_id.
         all_frames returns all retained event photos in the interval, six per page, including those omitted by the summary.
@@ -435,6 +436,7 @@ class MCPServerModule(Module, layer=6):
         Crop matches are candidates only. exclude_sites removes records from this search.
         An indexing response reports work in progress. Repeat the same search for complete results.
         detail with snapshot_id and site opens the captured object crop instead of a timeline.
+        relations=True returns temporal spatial relations (on/left_of/right_of/near) with active/ended status.
         A surface can narrow a clearance interval without identifying the original object.
         """
         results: list[dict[str, Any]] = []
@@ -442,9 +444,9 @@ class MCPServerModule(Module, layer=6):
         history = memory.recall(
             query, snapshot_id=snapshot_id, after=after, as_of=as_of, similar_to=similar_to,
             timeline=timeline, since=since, site=site, relative=relative, detail=detail, exclude_sites=exclude_sites or (),
-            all_frames=all_frames,
+            all_frames=all_frames, relations=relations,
         ) if memory is not None else {}
-        if (timeline or all_frames or site or relative or detail or exclude_sites or since is not None
+        if (timeline or all_frames or site or relative or detail or exclude_sites or relations or since is not None
                 or snapshot_id or after or similar_to or as_of is not None):
             return json.dumps(history or {"error": "snapshot_unavailable", "views": []})
 

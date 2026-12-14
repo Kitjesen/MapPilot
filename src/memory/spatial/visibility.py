@@ -105,6 +105,7 @@ class Surface:
     points: np.ndarray
     nearby: np.ndarray
     margin_m: float
+    observer: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -147,7 +148,8 @@ class DepthView:
                     nearby = patch
                     break
         margin = BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * float(np.median(z))
-        return Surface(points, nearby, margin)
+        observer = tuple(float(v) for v in self.map_from_camera[:3, 3])
+        return Surface(points, nearby, margin, observer=observer)
 
     def review_many(self, surfaces: list[Surface]) -> list[tuple[str, dict[str, int], list[int] | None]]:
         """Measure the whole frame once and apply the same site decisions on either backend."""

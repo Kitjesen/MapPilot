@@ -840,3 +840,75 @@ def test_saved_view_revisit(tmp_path):
         current.stop()
         goals.stop()
         temporal.stop()
+
+
+# Opposite-viewpoint self-occlusion merges a stationary 3D cup, rejects foreground/distant cups, and respects Lab hist.
+def test_opposite_view_self_occlusion(planner):
+    from runtime.msgs.geometry import Pose, PoseStamped, Quaternion
+
+    def cam_view(ts: float, seq: int, rx: float, forward_x: float, obj_x: float, depth_val: float, crop_bgr):
+        obs = _obs_msg(ts, seq, rx=rx)
+        rot = np.array(
+            [
+                [0.0, 0.0, forward_x],
+                [-forward_x, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        pose = np.eye(4, dtype=np.float64)
+        pose[:3, :3] = rot
+        pose[:3, 3] = [rx, 0.0, 0.87]
+        obs.depth.data.fill(2.5)
+        obs.depth.data[90:150, 144:176] = depth_val
+        obs.image.data[90:150, 144:176] = crop_bgr
+        det = Detection3D(
+            id=f"c-{seq}",
+            label="cup",
+            confidence=0.92,
+            position=Vector3(obj_x, 0.0, 0.87),
+            bbox_2d=[144, 90, 176, 150],
+            ts=ts,
+        )
+        yaw = 0.0 if forward_x > 0 else np.pi
+        return replace(
+            obs,
+            status="positive",
+            detections=(det,),
+            robot_pose=PoseStamped(Pose(Vector3(rx, 0.0, 0.87), Quaternion.from_yaw(yaw)), frame_id="map", ts=ts),
+            map_from_camera=pose,
+            scene_graph=replace(obs.scene_graph, objects=[det]),
+        )
+
+    memory = planner.world_memory
+    t = time.time() - 0.5
+
+    # Multi-color cup: 60% red/blue halves flip dominant BGR channel slightly across sides with compatible Lab hist.
+    south_crop = np.empty((60, 32, 3), dtype=np.uint8)
+    south_crop[:32, :] = (20, 20, 210)
+    south_crop[32:, :] = (200, 20, 20)
+    north_crop = np.empty((60, 32, 3), dtype=np.uint8)
+    north_crop[:28, :] = (20, 20, 210)
+    north_crop[28:, :] = (200, 20, 20)
+
+    # 1. Opposite south -> north observations of a 10 cm stationary cup must merge without splitting or false blocked.
+    planner.observation._deliver(cam_view(t, 1, -1.0, 1.0, -0.05, 0.95, south_crop))
+    assert len(memory.nodes) == 1
+    orig_site = memory.nodes[0].site
+
+    planner.observation._deliver(cam_view(t + 0.1, 2, 1.0, -1.0, 0.05, 0.95, north_crop))
+    assert len(memory.nodes) == 1
+    assert memory.nodes[0].site == orig_site
+    assert memory.nodes[0].hits == 2
+    hist = memory.location_history("cup")
+    assert len(hist) == 1 and hist[0]["state"] == "seen"
+
+    # 2. Same-side foreground occluder cup 0.12 m closer along the same ray must NOT merge.
+    solid_red = np.full((60, 32, 3), (10, 20, 200), dtype=np.uint8)
+    planner.observation._deliver(cam_view(t + 0.2, 3, -1.0, 1.0, -0.17, 0.83, solid_red))
+    planner.observation._deliver(cam_view(t + 0.3, 4, -1.0, 1.0, -0.29, 0.71, solid_red))
+    assert any(r["state"] == "blocked" for r in memory.location_history("cup"))
+
+    # 3. Genuine opposite-viewpoint foreground cup 0.35 m closer (> max_thickness) must NOT merge.
+    planner.observation._deliver(cam_view(t + 0.4, 5, 1.0, -1.0, 0.40, 0.60, solid_red))
+    assert len(memory.location_history("cup")) >= 3

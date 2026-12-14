@@ -30,6 +30,7 @@ from memory.spatial.identity import (
     AppearanceCue,
     assess_site_identity,
     best_gallery_patch_match,
+    bhattacharyya_sim,
     depth_foreground_mask,
     extract_crop_patches,
     extract_lab_hist,
@@ -363,7 +364,12 @@ class FrameObject:
                     self.patches = extract_crop_patches(box_crop, fg_mask=fg_mask)
 
     def covers(
-        self, point: tuple[float, float, float], camera: DepthView | None, state: str, track: str,
+        self,
+        point: tuple[float, float, float],
+        camera: DepthView | None,
+        state: str,
+        track: str,
+        observer: tuple[float, float, float] | None = None,
     ) -> bool:
         # A reused detector ID or a nearby class label cannot establish continuity alone.
         if camera is None or self.box is None:
@@ -375,7 +381,30 @@ class FrameObject:
         x0, y0, x1, y1 = self.box
         if not (x0 <= u / z < x1 and y0 <= v / z < y1):
             return False
-        return state == "surface" or math.dist(self.target.position, point) <= BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * z
+        if state == "surface" or math.dist(self.target.position, point) <= BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * z:
+            return True
+        if state not in {"blocked", "partial"} or observer is None:
+            return False
+        # Opposite/side viewpoint self-occlusion: an earlier front face lies behind the new face.
+        v_old = np.asarray(point, dtype=np.float64) - np.asarray(observer, dtype=np.float64)
+        v_new = np.asarray(self.target.position, dtype=np.float64) - camera.map_from_camera[:3, 3]
+        n_old, n_new = float(np.linalg.norm(v_old)), float(np.linalg.norm(v_new))
+        if n_old <= 1e-6 or n_new <= 1e-6 or float(np.dot(v_old, v_new) / (n_old * n_new)) > 0.5:
+            return False
+        rel_obj = camera.map_from_camera[:3, :3].T @ v_new
+        z_obj = float(rel_obj[2])
+        fx, fy = float(camera.intrinsics[0, 0]), float(camera.intrinsics[1, 1])
+        if z_obj <= 0.0 or fx <= 0.0 or fy <= 0.0:
+            return False
+        w_m = (x1 - x0) * z_obj / fx
+        h_m = (y1 - y0) * z_obj / fy
+        cap = 0.85 if self.target.label.strip().lower() in _SUPPORT_LABELS else 0.35
+        max_thickness = min(cap, max(0.08, w_m)) + BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * z_obj
+        if not (0.0 < (float(z) - z_obj) <= max_thickness):
+            return False
+        if abs(float(point[2]) - float(self.target.position[2])) > max(0.08, 0.5 * h_m):
+            return False
+        return math.hypot(float(relative[0] - rel_obj[0]), float(relative[1] - rel_obj[1])) <= 0.5 * max(0.08, w_m) + BELIEF_SIGMA_BASE
 
 
 @dataclass
@@ -393,6 +422,7 @@ class LandmarkNode:
     track: str = ""
     surface: Surface | None = field(default=None, repr=False, compare=False)
     colour: str = ""
+    lab_hist: np.ndarray | None = field(default=None, repr=False, compare=False)
     review: str = ""
     site: str = ""
 
@@ -1200,13 +1230,14 @@ class OnlineSceneMemory:
             state, counts, box = checks.get(i, ("unknown", {}, None))
             if node.surface is not None and not same and state != "outside":
                 measurements[i] = state, counts, box
-            if state in {"clear", "blocked", "outside"}:
+            if state in {"clear", "outside"}:
                 continue
+            observer = node.surface.observer if node.surface is not None else None
             for j, obj in enumerate(objects):
                 if node.label != obj.target.label:
                     continue
                 distance = math.dist(obj.target.position, point)
-                if distance == 0 or obj.covers(point, camera, state, node.track):
+                if (distance == 0 and state != "blocked") or obj.covers(point, camera, state, node.track, observer=observer):
                     edges.append((distance, point, obj.target.position, i, j))
 
         # Prefer the closest compatible observation across the whole frame, independent
@@ -1220,9 +1251,15 @@ class OnlineSceneMemory:
             node, obj = candidates[i], objects[j]
             matched.add(i)
             if node.colour and obj.colour and node.colour != obj.colour and not same:
-                _, counts, box = checks.get(i, ("", {}, None))
-                measurements[i] = "appearance_changed", counts, box
-                continue
+                hist_ok = (
+                    node.lab_hist is not None
+                    and obj.lab_hist is not None
+                    and bhattacharyya_sim(node.lab_hist, obj.lab_hist) >= 0.72
+                )
+                if not hist_ok:
+                    _, counts, box = checks.get(i, ("", {}, None))
+                    measurements[i] = "appearance_changed", counts, box
+                    continue
             claimed.add(j)
             obj.site = node.site
             measurements.pop(i, None)
@@ -1238,6 +1275,8 @@ class OnlineSceneMemory:
             node.hits += 1
             node.last_seen, node.sequence, node.track = ts, sequence, obj.target.object_id
             node.colour = obj.colour or node.colour
+            if obj.lab_hist is not None:
+                node.lab_hist = obj.lab_hist
             if obj.surface is not None:
                 node.surface = obj.surface
             updates.append((i, node.x, node.y, node.z, node.conf, node.hits))
@@ -1268,6 +1307,7 @@ class OnlineSceneMemory:
             node = LandmarkNode(
                 obj.target.label, *obj.target.position, obj.conf, last_seen=ts, sequence=sequence,
                 track=obj.target.object_id, surface=obj.surface, colour=obj.colour, site=obj.site,
+                lab_hist=obj.lab_hist,
             )
             self._nodes.append(node)
             changed = True
@@ -2073,7 +2113,7 @@ class OnlineSceneMemory:
             "region_search": bool(getattr(self._vectors, "image_model", "")),
         }
         if relations:
-            rel_label = "" if site else (_match_target_key(text) or text.strip())
+            rel_label = "" if site else text.strip()
             result["relations"] = self.query_relations(site=site, label=rel_label, as_of=as_of)
         if not timeline and as_of is not None:
             result["as_of"] = as_of
@@ -2174,10 +2214,18 @@ class OnlineSceneMemory:
         """Query temporal spatial relations reconstructed at ``as_of``."""
         rels = self._relation_graph(as_of).query(
             site=site or None,
-            label=label or None,
+            label=None,
             predicate=predicate or None,
             active_only=active_only,
         )
+        label_query = str(label or "").strip()
+        if label_query:
+            rels = [
+                rel
+                for rel in rels
+                if _label_matches_query(rel.subject_label, label_query)
+                or _label_matches_query(rel.object_label, label_query)
+            ]
         return [rel.to_dict() for rel in rels]
 
     def _appearance_cue(self, event: SiteEvent) -> AppearanceCue:
