@@ -10,6 +10,7 @@ import {
   type ThunderV4JointName,
 } from '../../../services/robotJointState.ts'
 import { THUNDER_V4_DISPLAY_SCALE } from './thunderV4ModelSpec.ts'
+import { createQuadrupedAvatar } from './quadrupedAvatar.ts'
 
 type Vec3 = readonly [number, number, number]
 
@@ -98,9 +99,10 @@ function loadMesh(
 
 /** Build the Thunder V4 URDF tree anchored at the published body/base origin with 16-joint articulation. */
 export function createThunderV4Model(
-  options?: { loadMeshes?: boolean },
+  options?: { loadMeshes?: boolean; onMeshLoaded?: () => void },
 ): ThunderV4Model {
   const shouldLoadMeshes = options?.loadMeshes ?? typeof window !== 'undefined'
+  const onMeshLoaded = options?.onMeshLoaded
   const displayRoot = new THREE.Group() as ThunderV4Model
   displayRoot.name = 'thunder-v4-urdf-model'
   displayRoot.scale.setScalar(THUNDER_V4_DISPLAY_SCALE)
@@ -128,18 +130,15 @@ export function createThunderV4Model(
     cancelled = true
   }
 
-  const fallbackBox = new THREE.BoxGeometry(0.86, 0.17, 0.27)
-  const fallback = new THREE.LineSegments(
-    new THREE.EdgesGeometry(fallbackBox),
-    new THREE.LineBasicMaterial({ color: 0xf472b6 }),
-  )
-  fallbackBox.dispose()
+  const fallback = createQuadrupedAvatar()
+  // Align procedural fallback (+X forward, +Y up) into URDF base frame (+X forward, +Z up).
   fallback.rotation.x = Math.PI / 2
-  fallback.position.z = 0.08
+  fallback.scale.setScalar(1 / THUNDER_V4_DISPLAY_SCALE)
   base.add(fallback)
   if (loader) {
     loadMesh(loader, base, 'base_link.STL', bodyMaterial, isCancelled, () => {
       fallback.visible = false
+      onMeshLoaded?.()
     })
   }
 
@@ -158,26 +157,26 @@ export function createThunderV4Model(
     const prefix = leg.prefix.toUpperCase() as 'FR' | 'FL' | 'RR' | 'RL'
     const hip = joint(base, leg.hipPosition, leg.hipAxis, leg.hipAngle)
     registerJoint(`${prefix}_hip_joint`, hip, leg.hipAxis, leg.hipAngle)
-    if (loader) loadMesh(loader, hip, leg.hipFile, bodyMaterial, isCancelled)
+    if (loader) loadMesh(loader, hip, leg.hipFile, bodyMaterial, isCancelled, onMeshLoaded)
 
     const thigh = joint(hip, leg.thighPosition, leg.thighAxis, leg.thighAngle)
     registerJoint(`${prefix}_thigh_joint`, thigh, leg.thighAxis, leg.thighAngle)
-    if (loader) loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial, isCancelled)
+    if (loader) loadMesh(loader, thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial, isCancelled, onMeshLoaded)
 
     const calf = joint(thigh, leg.calfPosition, leg.calfAxis, leg.calfAngle)
     registerJoint(`${prefix}_calf_joint`, calf, leg.calfAxis, leg.calfAngle)
-    if (loader) loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial, isCancelled)
+    if (loader) loadMesh(loader, calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial, isCancelled, onMeshLoaded)
 
     const foot = joint(calf, leg.footPosition, leg.footAxis, 0)
     registerJoint(`${prefix}_foot_joint`, foot, leg.footAxis, 0)
-    if (loader) loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial, isCancelled)
+    if (loader) loadMesh(loader, foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial, isCancelled, onMeshLoaded)
   }
 
   for (const sensor of SENSOR_LINKS) {
     const link = joint(base, sensor.position)
     const [w, x, y, z] = sensor.quaternion
     link.quaternion.set(x, y, z, w)
-    if (loader) loadMesh(loader, link, sensor.file, sensorMaterial, isCancelled)
+    if (loader) loadMesh(loader, link, sensor.file, sensorMaterial, isCancelled, onMeshLoaded)
   }
 
   const heading = new THREE.ArrowHelper(

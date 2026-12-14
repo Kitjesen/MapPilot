@@ -97,11 +97,11 @@ void main() {
   }
 
   float normResp = neighborCount > 0.0 ? response / neighborCount : 0.0;
-  float shade = exp(-normResp * 16.0 * uStrength);
-  shade = clamp(shade, uDarkTheme > 0.5 ? 0.42 : 0.56, 1.0);
-  float rim = clamp(rimLift * 0.14 * uStrength, 0.0, uDarkTheme > 0.5 ? 0.09 : 0.05);
+  float shade = exp(-normResp * 14.0 * uStrength);
+  shade = clamp(shade, uDarkTheme > 0.5 ? 0.46 : 0.58, 1.0);
 
-  color = color * shade + vec3(rim);
+  // Pure depth-crevice AO without additive white rim washout keeps architectural colors saturated and legible.
+  color = color * shade;
   gl_FragColor = vec4(color, centerSample.a);
 }
 `

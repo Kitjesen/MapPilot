@@ -205,8 +205,9 @@ function SceneViewComponent(props: SceneViewProps) {
   const isMappingWorkspace = workspace === 'mapping'
   const observe = isObservationMode()
   const sceneDebugTools = showSceneDebugTools()
-  const robotModel = sseState.robotModel === 'unitree/go2' ? 'go2'
-    : sseState.robotModel === 'doso/thunder_v4' ? 'thunder_v4' : undefined
+  const normalizedRobotId = sseState.robotModel?.trim().toLowerCase() ?? ''
+  const robotModel = normalizedRobotId === 'unitree/go2' || normalizedRobotId === 'go2' ? 'go2'
+    : normalizedRobotId.includes('thunder') ? 'thunder_v4' : undefined
 
   const scene3DRef = useRef<Scene3DHandle>(null)
   const hoverCoordsRef = useRef<HTMLSpanElement>(null)

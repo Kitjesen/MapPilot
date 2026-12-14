@@ -255,7 +255,7 @@ export interface Scene3DProps {
   onRulerPoint?: (x: number, y: number, z: number) => void
 }
 
-const LIVE_SCAN_COLOR_DARK = 0xe2ecff
+const LIVE_SCAN_COLOR_DARK = 0x22d3ee
 const LIVE_SCAN_COLOR_LIGHT = 0x2563eb
 
 export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
@@ -613,7 +613,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     renderer.setPixelRatio(pixelRatio)
     renderer.setSize(w, h)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.15
+    renderer.toneMappingExposure = 1.0
     mount.appendChild(renderer.domElement)
     rendererRef.current = renderer
 
@@ -892,7 +892,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
               changed = localPathPoolRef.current?.update([], false) ?? false
             }
             if (changed) lastActivityAtRef.current = frameNowMs
-            globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
+            globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.82 : 1)
           }
         } else if (
           !nativeLocalPathActiveRef.current
@@ -1325,8 +1325,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const wasHidden = prevLayer ? !prevLayer.visible : true
     scanCloudRef.current = upsertLiveCloudLayer(scene, prevLayer, activeScan, pointSize, {
       color: darkTheme ? LIVE_SCAN_COLOR_DARK : LIVE_SCAN_COLOR_LIGHT,
-      opacity: darkTheme ? 0.92 : 0.86,
-      pointSizeScale: 1.05,
+      opacity: darkTheme ? 0.84 : 0.82,
+      pointSizeScale: 0.85,
       renderOrder: 12,
       vertexColors: false,
     })
@@ -1361,8 +1361,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       const wasHidden = prevLayer ? !prevLayer.visible : true
       scanCloudRef.current = upsertLiveCloudLayer(scene, prevLayer, nextScan, pointSizeRef.current, {
         color: meta.darkTheme ? LIVE_SCAN_COLOR_DARK : LIVE_SCAN_COLOR_LIGHT,
-        opacity: meta.darkTheme ? 0.92 : 0.86,
-        pointSizeScale: 1.05,
+        opacity: meta.darkTheme ? 0.84 : 0.82,
+        pointSizeScale: 0.85,
         renderOrder: 12,
         vertexColors: false,
       })
@@ -1427,7 +1427,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   useEffect(() => {
     const shift = trajectoryZShift(path, robotModel, robotValid, robotX, robotY, robotZ)
     if (globalPathPoolRef.current?.update(path, layers.path, shift, robotCorridorWidth)) markActivity()
-    globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
+    globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.82 : 1)
   }, [path, layers.path, robotModel, robotValid, robotX, robotY, robotZ, robotCorridorWidth])
 
   useEffect(() => {
@@ -1457,7 +1457,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       robotPosRef.current.z,
     )
     if (localPathPoolRef.current?.update(sourcePts, true, shift, robotCorridorWidth)) markActivity()
-    globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.45 : 1)
+    globalPathPoolRef.current?.setOpacityScale(localPathPoolRef.current?.group.visible ? 0.82 : 1)
   }, [localPath, layers.path, showLocalPath, nativeLocalPathActive, robotModel, robotValid, robotCorridorWidth, snapshotStampS, snapshotReceivedAtMs])
 
   // Robot model selection
@@ -1465,7 +1465,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const scene = sceneRef.current
     if (!scene) return
     const go2 = robotModel === 'go2' ? createGo2Model(loadGo2Glb) : null
-    const thunder = robotModel === 'thunder_v4' ? createThunderV4Model() : null
+    const thunder = robotModel === 'thunder_v4' ? createThunderV4Model({ onMeshLoaded: markActivity }) : null
     go2Ref.current = go2
     articulatedRobotRef.current = go2 ?? thunder
     const robot = go2 ?? thunder ?? createPoseMarker()
