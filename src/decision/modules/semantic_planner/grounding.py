@@ -2200,6 +2200,12 @@ class _GroundingMixin:
                 self._fail_instruction("SEARCH_COVERAGE_EXHAUSTED", expected_epoch=search.instruction_epoch)
                 return
             raw_candidates = list(result.get("candidates", []))
+            if raw_candidates:
+                parsed = parse_object_query(search.instruction)
+                if parsed is not None and parsed.label:
+                    ranked = self._scene_memory.rank_frontiers_with_memory(raw_candidates, parsed.label)
+                    if any(float(row.get("memory_delta", 0.0)) != 0.0 for row in ranked):
+                        raw_candidates = ranked
             if self._visual_search and self._visual_llm_available():
                 obs = self._latest_observation
                 robot = self._current_robot_pose

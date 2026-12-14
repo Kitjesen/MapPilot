@@ -185,6 +185,8 @@ _PLANNER_HANDLER_TOOLS = [
                     "similar_to": {"type": "string", "description": "Use this photo ID instead of snapshot_id. With site, rank other records by a detection crop. The first image is the example. Further images are candidates in view order, never proof of identity."},
                     "exclude_sites": {"type": "array", "items": {"type": "string"},
                                       "description": "For similar_to with site, exclude the records the user rejected in this search."},
+                    "relations": {"type": "boolean",
+                                  "description": "Include grounded temporal spatial relations (on, under, left_of, right_of, near) as of as_of."},
                 },
                 "required": ["text"],
             },

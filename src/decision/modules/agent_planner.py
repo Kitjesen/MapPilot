@@ -1763,12 +1763,13 @@ class AgentPlannerModule(Module, layer=4):
         self, snapshot_id: str, site: str, relative: str = "", after: str = "",
         since: float | None = None, as_of: float | None = None, detail: bool = False,
         similar: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+        relations: bool = False,
     ) -> dict[str, Any]:
         """Revisit a selected region in the current map's archive without starting an Agent run."""
         history = self._tool_query_memory(
             "", snapshot_id="" if similar else snapshot_id, similar_to=snapshot_id if similar else "",
             site=site, relative=relative, after=after, since=since, as_of=as_of,
-            detail=detail, exclude_sites=exclude_sites, all_frames=all_frames,
+            detail=detail, exclude_sites=exclude_sites, all_frames=all_frames, relations=relations,
         )
         error = history.get("error")
         if error in ("snapshot_unavailable", "site_unavailable"):
@@ -1842,15 +1843,16 @@ class AgentPlannerModule(Module, layer=4):
         self, text: str, snapshot_id: str = "", after: str = "", as_of: float | None = None,
         similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
         relative: str = "", detail: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+        relations: bool = False,
     ) -> dict:
         """Read historical views and keep fuzzy location hints separate from sightings."""
         memory = self._world_tools.get_memory()
         history = memory.recall(
             text, snapshot_id=snapshot_id, after=after, as_of=as_of, similar_to=similar_to,
             timeline=timeline, since=since, site=site, relative=relative, detail=detail, exclude_sites=exclude_sites or (),
-            all_frames=all_frames,
+            all_frames=all_frames, relations=relations,
         )
-        if (timeline or all_frames or site or relative or detail or exclude_sites or since is not None
+        if (timeline or all_frames or site or relative or detail or exclude_sites or relations or since is not None
                 or snapshot_id or after or similar_to or as_of is not None
                 or self._backends is None or self._backends.vector_memory is None):
             return history

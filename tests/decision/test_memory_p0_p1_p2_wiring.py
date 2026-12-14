@@ -410,3 +410,190 @@ def test_assess_sites_auto_distractor_and_occluded_mark():
     assert verdict_occluded["state"] != "relocated_candidate"
     assert verdict_occluded["needs_disambiguation"] is True
 
+
+def _make_memory_agent():
+    from decision.modules.agent_planner import AgentPlannerModule
+    from decision.modules.semantic_planner import SemanticPlannerModule
+    from runtime.msgs.nav import NavigationState
+
+    planner = SemanticPlannerModule(
+        product_session_id="test-session",
+        visual_search=True,
+        scene_graph_max_age_s=0.0,
+        persist_scene_memory=False,
+        llm_backend="mock",
+    )
+    planner.on_system_modules({})
+    planner.setup()
+    planner.navigation_state._deliver(
+        NavigationState(boot_id="local", map_id="map-a", map_content_epoch=1, sequence=1)
+    )
+    agent = AgentPlannerModule(llm_backend="mock", persist_conversations=False)
+    agent.on_system_modules({"SemanticPlannerModule": planner})
+    agent.setup()
+    return planner, agent
+
+
+# P1 relations are exposed through AgentPlanner._tool_query_memory with historical as_of slicing.
+def test_query_memory_relations_as_of():
+    planner, agent = _make_memory_agent()
+    mem = planner.world_memory
+    desk = _obj("site_desk", "desk", (0.0, 0.0, 0.71), box=(10, 120, 300, 220))
+    cup_l = _obj("site_cup_l", "cup", (-0.14, 0.02, 0.81), colour="red", box=(60, 80, 110, 130))
+    cup_r = _obj("site_cup_r", "cup", (0.24, 0.02, 0.81), colour="red", box=(190, 80, 240, 130))
+
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -1.0, 1.1, math.pi / 2.0, labels=("desk", "cup"),
+        ts=100.0, sequence=1, objects=(desk.target, cup_l.target, cup_r.target),
+        regions=(desk, cup_l, cup_r), changed=True,
+    )
+    mem.record_snapshot(
+        _solid_frame((90, 90, 90)), 0.0, -1.0, 1.1, math.pi / 2.0, labels=(), ts=150.0, sequence=2,
+        reviews=({"label": "cup", "object_position": list(cup_l.target.position),
+                  "observed_ts": 100.0, "observed_sequence": 1, "state": "clear",
+                  "samples": {"through": 25}, "site": "site_cup_l", "colour": "red",
+                  "box": [60, 80, 110, 130]},),
+        changed=True,
+    )
+
+    before = agent._tool_query_memory("杯子", relations=True, as_of=120.0)
+    assert any(r["predicate"] == "on" and r["status"] == "active" for r in before["relations"])
+    assert any(r["predicate"] == "left_of" and r["status"] == "active" for r in before["relations"])
+
+    after = agent._tool_query_memory(
+        "cup", snapshot_id="snap_01", site="site_cup_l", detail=True, relations=True, as_of=160.0,
+    )
+    assert after["detail"]["site"] == "site_cup_l"
+    assert after["relations"]
+    assert all(r["status"] == "ended" and r["ended_ts"] == 150.0 for r in after["relations"])
+
+
+# P0 compare_sightings used by plan_search reflects intermediate clearance and co-visible distractors.
+def test_plan_search_pair_clearance_and_patch():
+    from dataclasses import replace
+
+    import cv2
+
+    from runtime.msgs.geometry import Vector3
+    from runtime.msgs.semantic import Detection3D
+    from tests.decision.test_agent_world_harness import _obs_msg
+
+    planner, agent = _make_memory_agent()
+    mem = planner.world_memory
+
+    def deliver_cups(ts: float, seq: int, items: list[tuple[int, bool]], *, occlude_old: bool = False):
+        obs = _obs_msg(ts, seq)
+        obs.depth.data.fill(2.45)
+        if occlude_old:
+            obs.depth.data[70:160, 60:120] = 1.2
+        dets = []
+        for idx, (cx, has_badge) in enumerate(items):
+            x, y = cx - 18, 86
+            obs.depth.data[y : y + 56, x : x + 36] = 2.0
+            obs.image.data[y : y + 56, x : x + 36] = cv2.resize(_textured_cup_crop(badge=has_badge), (36, 56))
+            dets.append(Detection3D(
+                id=f"c-{seq}-{idx}", label="cup", confidence=0.92,
+                position=Vector3(2.0, (160 - cx) / 130.0, 0.87),
+                bbox_2d=[x, y, x + 36, y + 56], ts=ts,
+            ))
+        planner.observation._deliver(replace(
+            obs, status="positive" if dets else "negative",
+            detections=tuple(dets), scene_graph=replace(obs.scene_graph, objects=list(dets)),
+        ))
+
+    deliver_cups(200.0, 1, [(90, True), (230, False)])
+    old_site = min(mem.snapshots[0].regions, key=lambda r: r.box[0]).site
+
+    # Without a clear review at old_site, two separate sightings stay uncertain_lookalike.
+    deliver_cups(210.0, 2, [(160, True), (230, False)], occlude_old=True)
+    other_site = min(mem.snapshots[1].regions, key=lambda r: r.box[0]).site
+    without_clear = agent.plan_search(
+        "cup", snapshot_id="snap_01", site=old_site, other_snapshot_id="snap_02", other_site=other_site,
+    )
+    assert without_clear["identity"]["state"] == "uncertain_lookalike"
+
+    # After old_site is cleared before the later sighting, compare_sightings promotes relocated_candidate.
+    mem.record_snapshot(
+        _solid_frame((85, 85, 85)), 0.0, 0.0, 0.8, 0.0, ts=220.0, sequence=3,
+        reviews=({"label": "cup", "object_position": list(mem.snapshots[0].regions[0].target.position),
+                  "observed_ts": 200.0, "observed_sequence": 1, "state": "clear",
+                  "samples": {"through": 25}, "site": old_site, "colour": "red",
+                  "box": [72, 86, 108, 142]},),
+        changed=True,
+    )
+    deliver_cups(230.0, 4, [(160, True), (230, False)])
+    new_snap = mem.snapshots[-1]
+    new_site = min(new_snap.regions, key=lambda r: r.box[0]).site
+    with_clear = agent.plan_search(
+        "cup", snapshot_id="snap_01", site=old_site, other_snapshot_id=new_snap.snapshot_id, other_site=new_site,
+    )
+    assert with_clear["identity"]["state"] == "relocated_candidate"
+
+
+# P2 _select_search_view ranks live frontiers via memory while preserving cold-start order.
+def test_search_view_memory_frontier_ranking():
+    from decision.semantic_navigation.search import SearchHistory
+    from tests.decision.test_agent_world_harness import _obs_msg
+
+    planner, _ = _make_memory_agent()
+    mem = planner.world_memory
+    obs = _obs_msg(300.0, 1, rx=-3.0)
+    obs.depth.data.fill(2.5)
+    planner.observation._deliver(obs)
+    planner._current_instruction = "find cup"
+    planner._visual_search = False
+
+    candidates = [
+        {"x": 0.1, "y": 0.1, "z": 0.0, "yaw": 0.0, "score": 0.80},
+        {"x": 2.2, "y": 0.05, "z": 0.0, "yaw": 0.0, "score": 0.65},
+    ]
+
+    def run_probe() -> list[tuple[float, float]]:
+        tried: list[tuple[float, float]] = []
+        search = SearchHistory(
+            "find cup",
+            planner._symbolic_llm_instruction_epoch,
+            planner._navigation_context,
+            planner._observation_boundary,
+        )
+        planner._search = search
+        planner._select_search_view(
+            search,
+            lambda **_: {
+                "available": True,
+                "boot_id": "local",
+                "map_id": "map-a",
+                "map_content_epoch": 1,
+                "frame_id": "map",
+                "frame_epoch": 1,
+                "reference_z": 0.0,
+                "candidates": candidates,
+            },
+            lambda x, y, z: tried.append((x, y)) or {"feasible": False, "reason": "probe"},
+            {"range_m": 4.0, "horizontal_fov_rad": 1.2},
+        )
+        return tried
+
+    # Cold start with no cup history keeps native candidate ordering.
+    assert run_probe() == [(0.1, 0.1), (2.2, 0.05)]
+
+    # After cup is cleared at (0, 0) and nearby desk_b exists at (2.2, 0), memory promotes desk_b.
+    desk_b = _obj("site_desk_b", "desk", (2.2, 0.0, 0.71))
+    cup = _obj("site_cup", "cup", (0.0, 0.0, 0.81), colour="red")
+    mem.observe_landmark("desk", (2.2, 0.0, 0.71), conf=0.9)
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -2.0, 1.1, math.pi / 2.0, labels=("cup", "desk"),
+        ts=310.0, sequence=2, objects=(cup.target, desk_b.target), regions=(cup, desk_b), changed=True,
+    )
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -2.0, 1.1, math.pi / 2.0, labels=("desk",),
+        ts=320.0, sequence=3, objects=(desk_b.target,), regions=(desk_b,),
+        reviews=({"label": "cup", "object_position": [0.0, 0.0, 0.81],
+                  "observed_ts": 310.0, "observed_sequence": 2, "state": "clear",
+                  "samples": {"through": 25}, "site": "site_cup", "colour": "red",
+                  "box": [40, 40, 100, 120]},),
+        changed=True,
+    )
+    assert run_probe() == [(2.2, 0.05), (0.1, 0.1)]
+
+

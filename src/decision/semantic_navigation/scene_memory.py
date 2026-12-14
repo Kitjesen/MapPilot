@@ -1877,7 +1877,7 @@ class OnlineSceneMemory:
     def _region_recall(
         self, selected: ViewSnapshot, site: str, views: dict[str, ViewSnapshot], *,
         detail: bool, relative: str, since: float | None, as_of: float | None,
-        exclude_sites: Sequence[str], after: str,
+        exclude_sites: Sequence[str], after: str, relations: bool = False,
     ) -> dict[str, Any]:
         photo = self._region_photo(selected, site)
         if not photo:
@@ -1887,6 +1887,8 @@ class OnlineSceneMemory:
         result: dict[str, Any] = {
             "source": "visual_history", "map_id": map_id, "map_content_epoch": epoch, "views": [],
         }
+        if relations:
+            result["relations"] = self.query_relations(site=site, as_of=as_of)
         url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
         if detail:
             result.update(detail=ref.pop("match"), views=[ref], image_data_url=url)
@@ -1964,6 +1966,7 @@ class OnlineSceneMemory:
         self, text: str, *, snapshot_id: str = "", after: str = "", as_of: float | None = None,
         similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
         relative: str = "", detail: bool = False, exclude_sites: Sequence[str] = (), all_frames: bool = False,
+        relations: bool = False,
     ) -> dict[str, Any]:
         """Read historical photos or a chronological account of changes at the requested sites."""
         from decision.vision.vlm_scene import encode_image_b64
@@ -2007,7 +2010,8 @@ class OnlineSceneMemory:
                 return {"error": "snapshot_unavailable", "views": []}
             if detail or region_search:
                 return self._region_recall(selected, site, by_id, detail=detail, relative=relative,
-                                           since=since, as_of=as_of, exclude_sites=exclude_sites, after=after)
+                                           since=since, as_of=as_of, exclude_sites=exclude_sites, after=after,
+                                           relations=relations)
             # A prior photo may identify the site without contributing to this interval.
             if since is None or selected.ts >= since:
                 by_id[selected.snapshot_id] = selected
@@ -2053,6 +2057,9 @@ class OnlineSceneMemory:
             "query": text, "views": [], "evidence": evidence[:12],
             "region_search": bool(getattr(self._vectors, "image_model", "")),
         }
+        if relations:
+            rel_label = "" if site else (_match_target_key(text) or text.strip())
+            result["relations"] = self.query_relations(site=site, label=rel_label, as_of=as_of)
         if not timeline and as_of is not None:
             result["as_of"] = as_of
         if timeline:
@@ -2171,6 +2178,29 @@ class OnlineSceneMemory:
             colour_tag=obj.colour,
         )
 
+    def _co_visible_distractor_sim(
+        self,
+        pairs: Sequence[tuple[SiteEvent | None, AppearanceCue | None]],
+        exclude_sites: set[str],
+    ) -> float | None:
+        best: float | None = None
+        for ev, query_cue in pairs:
+            if ev is None or query_cue is None or query_cue.patches is None:
+                continue
+            view = self.get_snapshot(ev.snapshot_id)
+            if view is None:
+                continue
+            for reg in view.regions:
+                if reg.site in exclude_sites or not _label_matches_query(reg.target.label, ev.label):
+                    continue
+                other_crop = _region_crop_bgr(view, reg)
+                other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
+                if other_patches is None:
+                    continue
+                _, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)
+                best = d_sim if best is None else max(best, d_sim)
+        return best
+
     def compare_sightings(self, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
         """Only the selected detections can establish whether those two subjects were co-visible."""
         grouped = self._site_events(
@@ -2181,7 +2211,21 @@ class OnlineSceneMemory:
             next(e for e in grouped[ref["site"]] if e.snapshot_id == ref["snapshot_id"] and e.state == "seen")
             for ref in (first, second)
         )
-        verdict = assess_site_identity([a], [b], self._appearance_cue(a), self._appearance_cue(b))
+        cue_a, cue_b = self._appearance_cue(a), self._appearance_cue(b)
+        events_a, events_b = [a], [b]
+        distractor: float | None = None
+        if first["site"] != second["site"] and first["snapshot_id"] != second["snapshot_id"]:
+            a_clock, b_clock = (a.ts, a.sequence), (b.ts, b.sequence)
+            earlier, later_clock, target_events = (
+                (a, b_clock, events_a) if a_clock <= b_clock else (b, a_clock, events_b)
+            )
+            earlier_clock = (earlier.ts, earlier.sequence)
+            target_events.extend(
+                ev for ev in grouped.get(earlier.site, [])
+                if ev.state != "seen" and earlier_clock < (ev.ts, ev.sequence) <= later_clock
+            )
+            distractor = self._co_visible_distractor_sim([(a, cue_b), (b, cue_a)], {a.site, b.site})
+        verdict = assess_site_identity(events_a, events_b, cue_a, cue_b, distractor_sim=distractor)
         return {**asdict(verdict), "reasons": list(verdict.reasons)}
 
     def assess_sites(
@@ -2209,22 +2253,10 @@ class OnlineSceneMemory:
             and eff_cue_a.patches is not None
             and eff_cue_b.patches is not None
         ):
-            for ev in (last_a, last_b):
-                if ev is None:
-                    continue
-                view = self.get_snapshot(ev.snapshot_id)
-                if view is None:
-                    continue
-                query_cue = eff_cue_b if ev is last_a else eff_cue_a
-                for reg in view.regions:
-                    if reg.site in {site_a, site_b} or not _label_matches_query(reg.target.label, ev.label):
-                        continue
-                    other_crop = _region_crop_bgr(view, reg)
-                    other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
-                    if other_patches is None or query_cue.patches is None:
-                        continue
-                    _, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)
-                    eff_distractor = d_sim if eff_distractor is None else max(eff_distractor, d_sim)
+            eff_distractor = self._co_visible_distractor_sim(
+                [(last_a, eff_cue_b), (last_b, eff_cue_a)],
+                {site_a, site_b},
+            )
         verdict = assess_site_identity(
             events_a,
             events_b,

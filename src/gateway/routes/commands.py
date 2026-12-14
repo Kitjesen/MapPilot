@@ -85,11 +85,12 @@ def _register_agent_workbench_routes(app, gw) -> None:
         relative: str = "", after: str = "", since: float | None = Query(None, allow_inf_nan=False),
         as_of: float | None = Query(None, allow_inf_nan=False), detail: bool = False,
         similar: bool = False, exclude_sites: list[str] | None = Query(None), all_frames: bool = False,
+        relations: bool = False,
     ):
         """Re-query a region in a historical camera view, including evidence recorded since the answer."""
         result = await asyncio.to_thread(
             conversations.call, gw, "review_memory", snapshot_id, site, relative, after, since, as_of,
-            detail, similar, exclude_sites, all_frames,
+            detail, similar, exclude_sites, all_frames, relations,
         )
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
