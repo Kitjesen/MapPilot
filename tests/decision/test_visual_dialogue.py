@@ -114,6 +114,9 @@ def test_visit_approval(chat, mode, approve, monkeypatch):
         assert last_reply(agent, cid)["metadata"]["visual_focus"]["site"] == "right"
     else:
         assert done["state"] == "failed" and agent._active_run is None
+        reason = "permission_read_only" if mode == "read_only" else "approval_denied"
+        assert done["failure_reason"] == reason and reason not in done["text"]
+        assert ("只读" if mode == "read_only" else "没有出发") in done["text"]
 
 
 def test_reference_not_permission(chat):
@@ -224,3 +227,66 @@ def test_change_color(chat):
     response = submit(agent, cid, "switch", "不是它，是蓝色那只。")
     assert response["kind"] == "reply" and "蓝色" in response["text"]
     assert last_reply(agent, cid)["metadata"]["visual_focus"]["site"] == "b"
+
+
+def test_decline_and_repair(chat):
+    agent, cid, memory = chat
+    record(memory, 1, ("left", blue), ("right", red), ts=time.time())
+    submit(agent, cid, "pick", "刚才那只红杯子呢？")
+    answer = submit(agent, cid, "wrong", "不是它。")
+    assert answer["kind"] == "clarification"
+    assert not last_reply(agent, cid)["metadata"]["visual_focus"]["site"]
+    retry = submit(agent, cid, "retry", "再去看看。", permission_mode="read_only")
+    assert retry["kind"] == "clarification"
+    submit(agent, cid, "correct", "左边那只")
+    assert last_reply(agent, cid)["metadata"]["visual_focus"]["site"] == "left"
+    assert agent._active_run is None and not agent.get_conversation(cid)["approvals"]
+
+
+@pytest.mark.parametrize("correction", ["不是那个，是左边那只。", "另一只", "另外一只"])
+def test_change_by_position(chat, correction):
+    agent, cid, memory = chat
+    record(memory, 1, ("left", blue), ("right", red), ts=time.time())
+    submit(agent, cid, "pick", "刚才那只红杯子呢？")
+    answer = submit(agent, cid, "other", correction)
+    assert answer["kind"] == "reply" and "蓝色" in answer["text"] and "红" not in answer["text"]
+    assert last_reply(agent, cid)["metadata"]["visual_focus"]["site"] == "left"
+
+
+def test_named_revisit(chat):
+    agent, cid, memory = chat
+    record(memory, 1, ("left", blue), ("right", red), ts=time.time())
+    ask = submit(agent, cid, "ask", "刚才那只红杯子，帮我再去看看？", permission_mode="read_only")
+    assert ask["state"] == "completed" and ask["kind"] != "task_complete"
+    retry = submit(agent, cid, "visit", "刚才那只红杯子，帮我再去看看。", permission_mode="read_only")
+    assert retry["failure_reason"] == "permission_read_only"
+    assert not agent._active_run
+
+
+def test_localized_selection(chat):
+    agent, cid, memory = chat
+    view = record(memory, 1, ("first", red), ("second", blue), ts=time.time())
+    submit(agent, cid, "start", "刚才那只杯子呢？")
+    source = next(m for m in agent.get_conversation(cid)["messages"] if m["kind"] == "query_memory")
+    quote = f"照片右边的蓝色杯子\nsnapshot_id=snap_01，site=second，ts={view.ts}"
+    chosen = submit(agent, cid, "select", "我说的是这只。", reply_to_message_id=source["id"], reply_quote=quote)
+    assert "蓝色杯子" in chosen["text"] and "cup" not in chosen["text"]
+    assert last_reply(agent, cid)["metadata"]["visual_focus"]["target"] == "cup"
+
+
+@pytest.mark.parametrize("twins", [False, True])
+def test_rejected_followup(chat, twins):
+    agent, cid, memory = chat
+    cups = [("red", red), ("blue", blue)] if twins else [("red", red)]
+    record(memory, 1, *cups, ts=time.time())
+    submit(agent, cid, "pick", "刚才那只红杯子呢？")
+    submit(agent, cid, "decline", "不是它")
+    no_choice = submit(agent, cid, "retry", "再去看看。", permission_mode="read_only")
+    assert no_choice["kind"] == "clarification" and agent._active_run is None
+    reply = submit(agent, cid, "other", "那另一只呢？")
+    if twins:
+        assert reply["kind"] == "reply" and "蓝色" in reply["text"]
+        assert last_reply(agent, cid)["metadata"]["visual_focus"]["site"] == "blue"
+    else:
+        assert reply["kind"] == "clarification"
+    assert not agent.get_conversation(cid)["approvals"]

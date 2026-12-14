@@ -905,7 +905,7 @@ async def execute_conversation_turn(
             )
         if store.turn(conversation_id, turn_id)["state"] != "running":
             raise asyncio.CancelledError
-        publish_thought("连接模型并思考中", done=False)
+        publish_thought("核对照片里的物品" if visual else "连接模型并思考中", done=False)
         run_kwargs: dict[str, Any] = dict(
             text=model_text,
             history=history,
@@ -940,6 +940,12 @@ async def execute_conversation_turn(
                 "当前任务继续执行，新的任务要求已保留在本轮消息中。" if blocked == "task_active"
                 else "本轮动作未执行，输入已保留。"
             ) + f"原因：{blocked}"
+            if visual and visual.visit:
+                result_text = {
+                    "approval_denied": "好的，这次没有出发。你还可以继续查看照片。",
+                    "permission_read_only": "当前是只读模式，我可以帮你翻看照片，还不能去现场复查。",
+                    "approval_closed": "这次复查没有得到确认，我没有出发。",
+                }.get(blocked, result_text)
         if kind == "task_complete" and run is None:
             kind, failure, result_text = "failed", completion_check(), "没有执行证据，无法确认任务完成。"
         if run is not None:

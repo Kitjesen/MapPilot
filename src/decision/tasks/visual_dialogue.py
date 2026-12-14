@@ -7,9 +7,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 from decision.semantic_navigation.scene_memory import (
+    _TARGET_SYNONYMS,
     FrameObject,
     OnlineSceneMemory,
     ViewSnapshot,
@@ -18,6 +20,11 @@ from decision.semantic_navigation.scene_memory import (
 )
 from decision.tasks.sdk_agent import TurnResult
 
+_NAMES_ZH = {
+    alias: next((word for word in aliases if not word.isascii()), key)
+    for aliases, key in _TARGET_SYNONYMS
+    for alias in aliases
+}
 _TABLES = ("table", "desk", "side table", "workbench", "dining table")
 _COLOURS = {"red": "红色", "blue": "蓝色", "green": "绿色"}
 _VISIT = re.compile(
@@ -26,7 +33,7 @@ _VISIT = re.compile(
 )
 _SELECTION = re.compile(
     r"(?:对(?:的)?|没错|嗯)?(?:我说的是|就是|是|选|要)?(?:刚才|刚刚|照片里)?(?:的)?"
-    r"(?P<which>最?左边|最?右边|左侧|右侧|中间|另外?一|[红蓝绿]色?)?"
+    r"那?(?P<which>最?左边|最?右边|左侧|右侧|中间|另外?一|[红蓝绿]色?)?"
     r"(?:的)?(?:那|这)?(?:个|只|件|台|把|瓶|张|本|款|辆|它|的)?"
 )
 
@@ -84,8 +91,9 @@ def _choose_region(
     subjects: list[FrameObject], which: str, previous: str,
 ) -> tuple[FrameObject | None, list[str]]:
     # Sides belong to this photograph, never to the robot or map frame.
-    subjects.sort(key=lambda obj: obj.box[0])
-    separated = len(subjects) > 1 and all(a.box[2] <= b.box[0] for a, b in zip(subjects, subjects[1:]))
+    subjects.sort(key=lambda obj: obj.box or ())
+    boxes = [obj.box for obj in subjects if obj.box]
+    separated = len(boxes) > 1 and all(a[2] <= b[0] for a, b in pairwise(boxes))
     options = []
     if separated and len(subjects) in {2, 3}:
         options = ["左边那只", "右边那只"]
@@ -122,7 +130,7 @@ def resolve_turn(
     rejected = bool(reject_match)
     if reject_match:
         phrase = phrase[reject_match.end():]
-    if not phrase:
+    if not phrase and not (rejected and previous):
         return None
     visit = _VISIT.search(phrase)
     subject = phrase[:visit.start()] if visit else phrase
@@ -146,18 +154,19 @@ def resolve_turn(
     if reply and previous:
         view = memory.get_snapshot(previous["snapshot_id"])
         target = previous["target"]
+        previous = previous.copy()
+        excluded = previous.pop("excluded_site", "")
         if view is None or photo_focus(memory, view, target, previous["site"]) != previous:
             return VisualTurn(None, "这张照片在当前地图里已经无法核对了。能重新指一下是哪一件吗？")
-        if rejected and not cue:
-            return VisualTurn(
-                photo_focus(memory, view, target, ""),
-                "明白，不是那一只。你可以告诉我它的颜色、位置，或者在照片里点一下。",
-            )
-        if cue and cue[0] in "红蓝绿":
-            stripped = re.sub(r"\s+", " ", re.sub(r"\b(?:red|green|blue)\b|[红绿蓝]色?", "", target, flags=re.I)).strip()
-            if stripped:
-                target = stripped
-        selected = previous["site"]
+        if rejected or cue.startswith(("另", "红", "蓝", "绿")):
+            # Corrections may refer to a different colour in the same original photo.
+            stripped = re.sub(r"\b(?:red|green|blue)\b|[红绿蓝](?:色的?)?", "", target, flags=re.I).strip()
+            target = stripped if stripped in _NAMES_ZH else _NAMES_ZH.get(target, stripped or target)
+        selected = previous["site"] or excluded
+        if not cue and (rejected or excluded):
+            pending = photo_focus(memory, view, target)
+            pending["excluded_site"] = selected
+            return VisualTurn(pending, "我先不按刚才那一件找。你说的是哪一件？")
     elif reply:
         return VisualTurn(None, "你指的是哪件物品？可以说说它的样子，或者在照片里点一下。")
     else:
@@ -193,10 +202,13 @@ def resolve_turn(
     focus = photo_focus(memory, view, target, obj.site if obj else "")
     if not obj:
         if options:
-            return VisualTurn(focus, f"这张照片里有{len(subjects)}件符合描述的物品。你指的是{'、'.join(options[:-1])}，还是{options[-1]}？", options)
+            question = f"你指的是照片里{'、'.join(options[:-1])}，还是{options[-1]}？"
+            return VisualTurn(focus, question, options)
         return VisualTurn(focus, "我还分不清你指的是哪一件。可以在照片上点一下，或告诉我它的颜色吗？")
 
-    name = target if colour else _COLOURS.get(obj.colour, "") + target
+    name = _NAMES_ZH.get(target.lower(), target) if target.isascii() else target
+    if not colour:
+        name = _COLOURS.get(obj.colour, "") + name
     if asking_now:
         latest = next((p for p in memory.location_history(target) if p["site"] == obj.site), None)
         state = latest["state"] if latest else ""
@@ -208,10 +220,12 @@ def resolve_turn(
         }.get(state, "")
         prefix = f"{when}的" if when else "这张"
         return VisualTurn(focus, f"{prefix}照片里能看到{name}。{status}它现在是否还在那里，需要再看一次才能确定。")
-    if visit and reply and not text.rstrip().endswith(("?", "？")):
-        return VisualTurn(focus, visit=True)
     if supports and not on_surface:
-        return VisualTurn(focus, f"照片里有这件{name}，但我还不能从记录确认它放在哪儿。")
+        return VisualTurn(focus, f"照片里有{name}，但我还不能从记录确认它放在哪儿。")
+    if visit and "?" not in text and "？" not in text:
+        noun = re.sub(r"^[红绿蓝](?:色的?)?", "", target)
+        if reply or noun.lower() in _NAMES_ZH or target.lower() in _NAMES_ZH:
+            return VisualTurn(focus, visit=True)
     side = ""
     if options and options[0].startswith("左"):
         side = options[subjects.index(obj)][:2] + "的"
@@ -224,7 +238,7 @@ async def respond(turn: VisualTurn, invoke_tool: Any) -> TurnResult:
         return TurnResult("clarification", turn.text, [])
     target, sid, site = focus["target"], focus["snapshot_id"], focus["site"]
     if not turn.visit:
-        photo = {"text": target, "snapshot_id": sid}
+        photo: dict[str, Any] = {"text": target, "snapshot_id": sid}
         if site:
             photo.update(site=site, detail=True)
         await invoke_tool("query_memory", photo, "point")
@@ -245,11 +259,12 @@ async def respond(turn: VisualTurn, invoke_tool: Any) -> TurnResult:
     if result.get("success") and result.get("confirmed_target"):
         live = result.get("last_observation")
         if isinstance(live, dict) and live.get("snapshot_id"):
-            photo: dict[str, Any] = {"text": target, "snapshot_id": live["snapshot_id"]}
+            photo = {"text": target, "snapshot_id": live["snapshot_id"]}
             if live.get("site"):
                 photo.update(site=live["site"], detail=True)
             await invoke_tool("query_memory", photo, "confirmed")
-        return TurnResult("task_complete", f"我到现场看过了。连续两次观察都和你选的{target}相符。", [])
+        name = _NAMES_ZH.get(target.lower(), target) if target.isascii() else target
+        return TurnResult("task_complete", f"我到现场看过了。两次观察都和你选的{name}相符。", [])
     reason = result.get("state") or result.get("reason") or "target_unconfirmed"
     explanation = {
         "REFERENCE_VISION_UNAVAILABLE": "当前视觉模型还不能比对两张照片，我没有出发。",
