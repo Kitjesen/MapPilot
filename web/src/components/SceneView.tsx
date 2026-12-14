@@ -76,7 +76,7 @@ import {
   type RouteDraftIdentity,
   type RouteStartIntent,
 } from '../services/routeDraft.ts'
-import type { GoalPickMode } from './scene3d/goalPicking.ts'
+import { detectMapFloors, matchFloorLabel, type GoalPickMode, type MapFloorLevel } from './scene3d/goalPicking.ts'
 import type { AgentGoalPreview } from '../services/agentTargetPreview.ts'
 import type { AgentRecipeSpatialMarker } from '../services/agentRecipe.ts'
 import { ConfirmModal, PromptModal } from './Modal'
@@ -592,6 +592,51 @@ function SceneViewComponent(props: SceneViewProps) {
     }
     return { min, max }
   }, [savedMapForScene?.points])
+
+  const mapFloors = useMemo(() => detectMapFloors(savedMapForScene?.points), [savedMapForScene?.points])
+  const activeFloorIndex = useMemo(() => {
+    if (cloudHeightMode !== 'fixed' || cloudMinZ === null || cloudMaxZ === null || mapFloors.length < 2) return null
+    const matching = mapFloors.filter(floor => floor.z >= cloudMinZ - 0.1 && floor.z <= cloudMaxZ + 0.1)
+    return matching.length === 1 ? matching[0].index : null
+  }, [cloudHeightMode, cloudMinZ, cloudMaxZ, mapFloors])
+  const handleSelectFloor = useCallback((floor: MapFloorLevel | null) => {
+    if (!floor) {
+      setCloudHeightModePreference('all')
+      return
+    }
+    const mid = (floor.minZ + floor.maxZ) / 2
+    setCloudHeightModePreference('fixed')
+    setFixedCloudHeight({
+      epoch: cloudHeightKey,
+      z: mid,
+      input: mid.toFixed(2),
+      below: mid - floor.minZ,
+      above: floor.maxZ - mid,
+    })
+  }, [cloudHeightKey])
+  const pickingPlaneZ = useMemo(() => {
+    const support = navigationSupportHeight ?? 0.48
+    if (cloudHeightMode === 'fixed' && activeFloorIndex !== null && mapFloors[activeFloorIndex]) {
+      return mapFloors[activeFloorIndex].z + support
+    }
+    if (cloudHeightMode === 'fixed' && cloudMinZ !== null) {
+      return cloudMinZ + 0.25 + support
+    }
+    if (mapFloors.length >= 2 && poseAvailable) {
+      const robotSurfaceZ = robotZ - support
+      let nearest = mapFloors[0]
+      let bestDiff = Math.abs(robotSurfaceZ - nearest.z)
+      for (let i = 1; i < mapFloors.length; i++) {
+        const diff = Math.abs(robotSurfaceZ - mapFloors[i].z)
+        if (diff < bestDiff) {
+          bestDiff = diff
+          nearest = mapFloors[i]
+        }
+      }
+      if (bestDiff > 0.35) return nearest.z + support
+    }
+    return null
+  }, [activeFloorIndex, cloudHeightMode, cloudMinZ, mapFloors, navigationSupportHeight, poseAvailable, robotZ])
 
   const routeDraftIdentity = useMemo<RouteDraftIdentity | null>(() => {
     const activeRecord = maps.find(map => map.name === activeMapName && map.is_active)
@@ -1545,6 +1590,9 @@ function SceneViewComponent(props: SceneViewProps) {
               onRecenterRobot={handleRecenterRobot}
               onToggleTopView={handleToggleTopView}
               onFitMap={handleFitMap}
+              mapFloors={mapFloors}
+              activeFloorIndex={activeFloorIndex}
+              onSelectFloor={handleSelectFloor}
               notificationBell={notificationBell}
             />
 
@@ -1623,6 +1671,8 @@ function SceneViewComponent(props: SceneViewProps) {
                     ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
               goalPickMode={goalPickMode}
+              pickingPlaneZ={pickingPlaneZ}
+              mapFloors={mapFloors}
               onRelocalize={modeCaps.canRelocalize && !observe && ((workspaceTool === 'localization' && drawerOpen) || quickRelocPick) ? handleSceneRelocalize : undefined}
               pendingGoal={!isMappingWorkspace && isMappingSession ? null
                 : isMappingSession ? currentMappingProbe && { ...currentMappingProbe, z: mappingObservation.status === 'ready' ? mappingObservation.layer.origin[2] : 0 }
@@ -1726,6 +1776,8 @@ function SceneViewComponent(props: SceneViewProps) {
                   pendingGoalPreview={goal.pendingGoalPreview}
                   pendingGoalStatus={goal.pendingGoalStatus}
                   robotZ={robotZ}
+                  floorLabel={matchFloorLabel(goal.pendingGoal.z, mapFloors, navigationSupportHeight ?? 0.48)}
+                  showGoalZ={mapFloors.length >= 2}
                   selectedGoalDistance={goal.selectedGoalDistance}
                   previewDistance={goal.previewDistance}
                   previewCurrent={goal.previewCurrent}

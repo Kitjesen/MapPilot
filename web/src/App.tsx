@@ -36,7 +36,7 @@ import type { SystemAlert } from './services/systemAlerts.ts'
 const SlideReleaseModal = lazy(() => import('./components/SlideReleaseModal').then(m => ({ default: m.SlideReleaseModal })))
 import * as api from './services/api'
 import { currentNavigationTaskStore } from './services/currentNavigationTask'
-import { liveNavigationStatus } from './services/navigationStatus'
+import { liveNavigationStatus, operatorReasonMessage } from './services/navigationStatus'
 import {
   MotionAction,
   MotionGateReason,
@@ -354,7 +354,10 @@ function Dashboard() {
         showToast(api.formatCommandAck(res, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
       }
     } catch (error: unknown) {
-      showToast(api.formatCommandError(error, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
+      const message = api.isGatewayApiError(error) && error.errorCode && !error.body?.message
+        ? operatorReasonMessage(error.errorCode, locale)
+        : api.formatCommandError(error, text(locale, 'Follow unavailable', '无法开启跟人'))
+      showToast(message, 'error')
     } finally {
       setQuickFollowBusy(false)
     }
@@ -373,7 +376,7 @@ function Dashboard() {
     activeMap: modeControl.activeMap ?? sseState.session?.active_map ?? null,
     exploreRoute: modeControl.exploreRoute ?? sseState.session?.explore_route ?? null,
     savedMapRelocalizeSupported: sseState.session?.saved_map_relocalization_supported ?? sseState.session?.relocalization_supported,
-    hasVisualServo: visualServo !== null,
+    hasVisualServo: visualServo !== null && visualServo.detector_ready !== false,
     followActive: Boolean(activeFollowRef),
   }), [
     activeFollowRef,

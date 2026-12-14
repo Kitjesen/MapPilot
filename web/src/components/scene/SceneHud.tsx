@@ -7,6 +7,7 @@ import { supportsWebTeleop } from '../../services/teleopControl.ts'
 import { shortMapLabel } from '../../services/mapLabel.ts'
 import { formatRobotFsm, formatRobotStatusTitle } from '../../services/robotBodyStatus.ts'
 import type { ElevationLayerState } from '../scene3d/layers/elevationLayer.ts'
+import type { MapFloorLevel } from '../scene3d/goalPicking.ts'
 import type { NativeTraversabilityLayerState } from '../scene3d/layers/traversabilityLayer.ts'
 import type { SafetyEnvelope } from '../scene3d/layers/safetyEnvelope.ts'
 import { formatTelemetryValue, type SceneLayers } from './sceneFormat.ts'
@@ -131,6 +132,9 @@ export interface SceneHudProps {
   onRecenterRobot?: () => void
   onToggleTopView?: () => void
   onFitMap?: () => void
+  mapFloors?: readonly MapFloorLevel[]
+  activeFloorIndex?: number | null
+  onSelectFloor?: (floor: MapFloorLevel | null) => void
   notificationBell?: ReactNode
   teleopDock?: ReactNode
 }
@@ -545,6 +549,7 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
     canFollow = false, followActive = false, followBusy = false, onToggleFollow,
     saveActive, saveBlockedReason, onOpenSaveModal,
     onOpenSavedMap, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer,
+    mapFloors = [], activeFloorIndex = null, onSelectFloor,
     notificationBell, teleopDock,
   } = props
 
@@ -631,6 +636,29 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
       </div>
 
       <div className={styles.mapTools} onPointerDown={event => event.stopPropagation()}>
+        {!mapEditing && !stairEditing && mapFloors.length >= 2 && onSelectFloor && (
+          <div className={styles.floorSwitcher} role="group" aria-label="楼层视图">
+            <button
+              type="button"
+              className={styles.floorBtn}
+              aria-pressed={activeFloorIndex === null}
+              onClick={() => onSelectFloor(null)}
+            >
+              全层
+            </button>
+            {mapFloors.map(floor => (
+              <button
+                key={floor.index}
+                type="button"
+                className={styles.floorBtn}
+                aria-pressed={activeFloorIndex === floor.index}
+                onClick={() => onSelectFloor(floor)}
+              >
+                {floor.label}
+              </button>
+            ))}
+          </div>
+        )}
         <div className={styles.sceneToolGroup} role="group" aria-label="场景工具">
           {!observe && !mapEditing && !stairEditing && (isMappingWorkspace || canSaveLiveMap) && onOpenSaveModal && (
             <>

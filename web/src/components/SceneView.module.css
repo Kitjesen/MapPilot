@@ -851,6 +851,51 @@
   box-shadow: var(--hud-shadow);
 }
 
+.floorSwitcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 52px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--hud-radius);
+  background: var(--hud-surface);
+  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
+  box-shadow: var(--hud-shadow);
+}
+
+.floorBtn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--hud-muted);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.floorBtn:hover {
+  background: var(--hud-hover);
+  color: var(--hud-fg);
+}
+
+.floorBtn[aria-pressed='true'] {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+}
+
+.floorBtn:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: -3px;
+}
+
 .toolHairline {
   width: 1px;
   height: 18px;

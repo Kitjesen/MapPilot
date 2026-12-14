@@ -24,7 +24,7 @@ import { createNoGoLayer } from './scene3d/layers/noGoLayer.ts'
 import type { NoGoRegion } from '../services/noGo.ts'
 import { CLOUD_HEIGHT_MIN, CLOUD_HEIGHT_MAX, cloudColorRangeAt } from '../services/cloudHeightColor.ts'
 import { pcdCameraDistance } from '../services/pcdPreview.ts'
-import type { GoalPickMode } from './scene3d/goalPicking.ts'
+import type { GoalPickMode, MapFloorLevel } from './scene3d/goalPicking.ts'
 import {
   attachOrbitGoalMarker,
   createActiveGoalMarker,
@@ -196,6 +196,8 @@ export interface Scene3DProps {
   pointSize: number
   onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
   goalPickMode?: GoalPickMode
+  pickingPlaneZ?: number | null
+  mapFloors?: readonly MapFloorLevel[]
   onRelocalize?: (x: number, y: number) => void
   pendingGoal?: { x: number; y: number; z?: number } | null
   pendingGoalYaw?: number
@@ -236,7 +238,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     jointTelemetry, motionTelemetry, snapshotStampS = null, snapshotReceivedAtMs = null, nativeLocalPathActive = false, showLocalPath = false,
     followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot,
     safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height',
-    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, goalPickMode = 'plane',
+    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, goalPickMode = 'plane', pickingPlaneZ = null, mapFloors,
     onRelocalize, pendingGoal, pendingGoalYaw, pendingGoalStatus = 'pending',
     pendingGoalRadius = 0.45, hoverCoordsRef, plannedGoal = null, goalHeadingEditing = false,
     onGoalHeadingChange, onGoalHeadingComplete, pendingGoalLabel = '待确认目标',
@@ -372,7 +374,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     hoverGoalRef, hoverCoordsRef, stairSelectionRef, mapEditPointerRef, goalHeadingPointerRef,
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
-    observationDisplayZ, robotZ, pendingGoal, pendingGoalYaw, goalHeadingEditing,
+    observationDisplayZ, robotZ, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
     onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   })

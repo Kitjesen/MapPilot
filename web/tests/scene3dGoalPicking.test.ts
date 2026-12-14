@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import * as THREE from 'three'
-import { pickNavigationPoint, pickGoalHeading } from '../src/components/scene3d/goalPicking.ts'
+import { detectMapFloors, matchFloorLabel, pickNavigationPoint, pickGoalHeading } from '../src/components/scene3d/goalPicking.ts'
 import { updateCloudHeightRange } from '../src/components/scene3d/layers/layerUtils.ts'
 
 function cloud(...positions: number[]) {
@@ -107,11 +107,41 @@ test('scene uses explicit surface mode, keeps mapping/Shift semantics, and forwa
   const sceneSource = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
   const pointerSource = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
   assert.match(sceneSource, /goalPickMode = 'plane'/)
-  assert.match(pointerSource, /mappingObservationVisible \? observationDisplayZ \?\? robotZ : robotZ/)
+  assert.match(pointerSource, /mappingObservationVisible \? observationDisplayZ \?\? robotZ : fallbackZ/)
+  assert.match(pointerSource, /savedMapRef\.current\?\.visible \? \[savedMapRef\.current\]/)
   assert.match(pointerSource, /shiftDown \|\| down\.alt \|\| e\.altKey \? 'surface' : goalPickMode/)
   assert.match(pointerSource, /pickNavigationPoint\(raycaster\.current, pickableClouds, pickingZ, mode\)/)
   assert.match(pointerSource, /onRelocalize\(wx, wy\)/)
   assert.match(pointerSource, /onPendingGoal\?\.\(wx, wy, wz, mode\)/)
+})
+
+test('detectMapFloors finds multi-floor slabs while ignoring railings and top ceilings', () => {
+  const multifloor: number[] = []
+  for (const z of [0.0, 1.8, 3.6]) {
+    for (let i = 0; i < 400; i++) multifloor.push(i * 0.02, 0, z)
+    // Railings/walls 0.4–0.95 m above each slab.
+    for (let i = 0; i < 120; i++) multifloor.push(i * 0.05, 1, z + 0.55)
+    for (let i = 0; i < 120; i++) multifloor.push(i * 0.05, 2, z + 0.95)
+  }
+  const floors = detectMapFloors(new Float32Array(multifloor))
+  assert.equal(floors.length, 3)
+  assert.deepEqual(floors.map(f => f.label), ['1F', '2F', '3F'])
+  assert.ok(Math.abs(floors[0].z - 0.0) < 0.08)
+  assert.ok(Math.abs(floors[1].z - 1.8) < 0.08)
+  assert.ok(Math.abs(floors[2].z - 3.6) < 0.08)
+  assert.ok(floors[0].maxZ < 1.5, '1F slice must clip out 2F slab')
+  assert.ok(floors[1].minZ > 1.0 && floors[1].maxZ < 3.3, '2F slice must isolate 2F')
+  assert.equal(matchFloorLabel(0.48, floors, 0.48), '1F')
+  assert.equal(matchFloorLabel(2.28, floors, 0.48), '2F')
+  assert.equal(matchFloorLabel(4.08, floors, 0.48), '3F')
+  assert.equal(matchFloorLabel(2.95, floors, 0.48), null)
+
+  // Single-floor room with a dense ceiling at 2.8 m (nothing above ceiling) is NOT multi-floor.
+  const singleFloorWithCeiling: number[] = []
+  for (let i = 0; i < 400; i++) singleFloorWithCeiling.push(i * 0.02, 0, 0.0)
+  for (let i = 0; i < 150; i++) singleFloorWithCeiling.push(i * 0.02, 1, 1.0)
+  for (let i = 0; i < 400; i++) singleFloorWithCeiling.push(i * 0.02, 0, 2.8)
+  assert.deepEqual(detectMapFloors(new Float32Array(singleFloorWithCeiling)), [])
 })
 
 
