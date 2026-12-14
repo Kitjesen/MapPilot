@@ -24,7 +24,8 @@ use lingtu_map_core_rs::terrain_semantics::{
 };
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
-    cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist, LT_SMOOTHER_ERR_OK,
+    cmd_safety_reason_cstr, linear_speed, LtNavCmdSafetyDecision, LtNavSmootherState, LtNavTwist,
+    LT_SAFETY_REASON_BELOW_MIN_MOTION, LT_SAFETY_REASON_CMD_BLOCKED, LT_SMOOTHER_ERR_OK,
 };
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
@@ -134,6 +135,7 @@ struct ActiveGoal {
     goal_yaw: f64,
     align_terminal_yaw: bool,
     acceptance_radius_m: f64,
+    max_speed_mps: Option<f64>,
     paused: bool,
     planning: bool,
     replan_in_flight: bool,
@@ -428,6 +430,7 @@ struct Counters {
     plans_failed: u64,
     goals_reached: u64,
     safety_brakes: u64,
+    safety_brake_events: u64,
     recoveries: u64,
     local_detours: u64,
     replans: u64,
@@ -507,7 +510,7 @@ struct NavdRuntime {
     start_instant: Instant,
     control_mode: i32,
     estop: bool,
-    task_speed_limit: Option<f64>,
+    global_speed_limit: Option<f64>,
     map_path: String,
     map_id: String,
     map_content_epoch: i64,
@@ -588,6 +591,7 @@ struct NavdRuntime {
     last_local_reason: String,
     last_near_field_stop: bool,
     last_safety_stopped: bool,
+    safety_stop_latched: bool,
     last_safety_reason: String,
     loop_overrun_history: VecDeque<f64>,
     loop_util_history: VecDeque<f64>,
@@ -693,7 +697,7 @@ impl NavdRuntime {
             start_instant: Instant::now(),
             control_mode,
             estop,
-            task_speed_limit: None,
+            global_speed_limit: None,
             map_path,
             map_id,
             map_content_epoch,
@@ -780,6 +784,7 @@ impl NavdRuntime {
             last_local_reason: String::new(),
             last_near_field_stop: false,
             last_safety_stopped: false,
+            safety_stop_latched: false,
             last_safety_reason: String::new(),
             loop_overrun_history: VecDeque::with_capacity(512),
             loop_util_history: VecDeque::with_capacity(512),
@@ -995,22 +1000,49 @@ impl NavdRuntime {
         ref_route_on_stair(pos, &goal.reference_path_flat)
     }
 
-    fn apply_task_speed_limit(&mut self, task_id: &str, max_speed_mps: f64) -> (bool, String) {
-        if !task_id.is_empty() {
-            match self.active_goal.as_ref() {
-                Some(g) if g.task_id == task_id => {}
-                Some(_) => return (false, "task_id_mismatch".to_owned()),
-                None => return (false, "no_active_goal".to_owned()),
-            }
+    fn teleop_speed_limit(&self) -> Option<f64> {
+        self.global_speed_limit
+    }
+
+    fn autonomy_speed_limit(&self) -> Option<f64> {
+        let task_lim = self.active_goal.as_ref().and_then(|g| g.max_speed_mps);
+        match (self.global_speed_limit, task_lim) {
+            (Some(g), Some(t)) => Some(g.min(t)),
+            (Some(g), None) => Some(g),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
         }
-        if max_speed_mps.is_finite() && max_speed_mps > 0.0 {
-            self.task_speed_limit = Some(max_speed_mps);
-            (true, "speed_limit_updated".to_owned())
+    }
+
+    fn apply_task_speed_limit(&mut self, task_id: &str, max_speed_mps: f64) -> (bool, String) {
+        let new_limit = if max_speed_mps.is_finite() && max_speed_mps > 0.0 {
+            Some(max_speed_mps)
         } else if max_speed_mps == 0.0 {
-            self.task_speed_limit = None;
-            (true, "speed_limit_cleared".to_owned())
+            None
         } else {
-            (false, "invalid_speed_limit".to_owned())
+            return (false, "invalid_speed_limit".to_owned());
+        };
+        let label = if new_limit.is_some() {
+            "speed_limit_updated"
+        } else {
+            "speed_limit_cleared"
+        };
+        if task_id.is_empty() {
+            self.global_speed_limit = new_limit;
+            return (true, label.to_owned());
+        }
+        if let Some(g) = self.active_goal.as_mut().filter(|g| g.task_id == task_id) {
+            g.max_speed_mps = new_limit;
+            return (true, label.to_owned());
+        }
+        if let Some(p) = self.pending_goal.as_mut().filter(|p| p.task_id == task_id) {
+            p.max_speed_mps = new_limit;
+            return (true, label.to_owned());
+        }
+        if self.active_goal.is_some() || self.pending_goal.is_some() {
+            (false, "task_id_mismatch".to_owned())
+        } else {
+            (false, "no_active_goal".to_owned())
         }
     }
 
@@ -1077,13 +1109,11 @@ impl NavdRuntime {
                     } else {
                         format!("goal-{}", self.goal_epoch_seq + 1)
                     };
-                    let prev_speed = self.task_speed_limit;
+                    let goal_speed_limit = (req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0)
+                        .then_some(req.max_speed_mps);
                     let prev_map_path = self.map_path.clone();
                     let prev_map_id = self.map_id.clone();
                     let prev_map_epoch = self.map_content_epoch;
-                    if req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0 {
-                        self.task_speed_limit = Some(req.max_speed_mps);
-                    }
                     if !req.map_path.is_empty() {
                         self.map_path = req.map_path.clone();
                     }
@@ -1115,6 +1145,7 @@ impl NavdRuntime {
                         yaw,
                         align_terminal_yaw,
                         req.acceptance_radius_m,
+                        goal_speed_limit,
                         false,
                         req.continue_motion,
                         goal_pub,
@@ -1123,7 +1154,6 @@ impl NavdRuntime {
                     ) {
                         Ok(()) => (true, "accepted".to_owned()),
                         Err(e) => {
-                            self.task_speed_limit = prev_speed;
                             self.map_path = prev_map_path;
                             self.map_id = prev_map_id;
                             self.map_content_epoch = prev_map_epoch;
@@ -1134,34 +1164,65 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::TASK_CANCEL => {
-                if !req.task_id.is_empty()
-                    && self
-                        .pending_goal
-                        .as_ref()
-                        .is_some_and(|p| p.task_id == req.task_id)
-                    && self
-                        .active_goal
-                        .as_ref()
-                        .is_none_or(|a| a.task_id != req.task_id)
-                {
-                    self.cancel_pending_goal("cancelled_by_command", goal_pub);
-                } else {
-                    let cancel_insp = req.task_id.is_empty()
-                        || self.active_goal.as_ref().is_some_and(|g| g.from_inspection)
-                        || (self.inspection_exec.active()
-                            && self.inspection_exec.status().task_id == req.task_id.as_bytes());
+                if req.task_id.is_empty() {
                     self.cancel_active_goal("cancelled_by_command", goal_pub);
                     self.cancel_active_segment(
                         "cancelled_by_command",
                         SEGMENT_STATE_CANCELLED,
                         seg_status_pub,
                     );
-                    if cancel_insp {
-                        self.cancel_active_inspection("cancelled_by_command", now_s);
-                    }
+                    self.cancel_active_inspection("cancelled_by_command", now_s);
                     self.smoother.reset();
+                    (true, "cancelled".to_owned())
+                } else {
+                    let matches_pending = self
+                        .pending_goal
+                        .as_ref()
+                        .is_some_and(|p| p.task_id == req.task_id);
+                    let matches_active = self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|a| a.task_id == req.task_id);
+                    let matches_insp = self.inspection_exec.active()
+                        && self.inspection_exec.status().task_id == req.task_id.as_bytes();
+                    let matches_seg = self
+                        .active_segment
+                        .as_ref()
+                        .is_some_and(|s| s.request_id == req.task_id);
+                    if !matches_pending && !matches_active && !matches_insp && !matches_seg {
+                        let reason = if self.active_goal.is_some()
+                            || self.pending_goal.is_some()
+                            || self.inspection_exec.active()
+                            || self.active_segment.is_some()
+                        {
+                            "task_id_mismatch"
+                        } else {
+                            "no_active_goal"
+                        };
+                        (false, reason.to_owned())
+                    } else if matches_pending && !matches_active {
+                        self.cancel_pending_goal("cancelled_by_command", goal_pub);
+                        (true, "cancelled".to_owned())
+                    } else {
+                        let active_from_insp = matches_active
+                            && self.active_goal.as_ref().is_some_and(|g| g.from_inspection);
+                        if matches_active {
+                            self.cancel_active_goal("cancelled_by_command", goal_pub);
+                        }
+                        if matches_seg {
+                            self.cancel_active_segment(
+                                "cancelled_by_command",
+                                SEGMENT_STATE_CANCELLED,
+                                seg_status_pub,
+                            );
+                        }
+                        if matches_insp || active_from_insp {
+                            self.cancel_active_inspection("cancelled_by_command", now_s);
+                        }
+                        self.smoother.reset();
+                        (true, "cancelled".to_owned())
+                    }
                 }
-                (true, "cancelled".to_owned())
             }
             enums::NavigationCommandKind::STOP => {
                 self.cancel_active_goal("stopped_by_command", goal_pub);
@@ -1175,6 +1236,7 @@ impl NavdRuntime {
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
                 self.smoother.reset();
+                self.safety_stop_latched = false;
                 self.stop_evidence.on_stop_requested(&req.request_id);
                 (true, "stopped".to_owned())
             }
@@ -1195,6 +1257,7 @@ impl NavdRuntime {
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
                 self.smoother.reset();
+                self.safety_stop_latched = false;
                 self.stop_evidence.on_stop_requested("");
                 self.hold_reason = "estop_latched".to_owned();
                 (true, "estop_latched".to_owned())
@@ -1216,33 +1279,38 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::PAUSE_TASK => {
-                // Cancel any queued continue_motion replacement so it cannot supersede the pause.
-                self.cancel_pending_goal("paused", goal_pub);
-                if let Some(g) = self.active_goal.as_mut() {
-                    g.paused = true;
-                    let tid = g.task_id.clone();
-                    let rid = g.request_id.clone();
-                    let ep = g.goal_epoch;
-                    let busy = g.planning || g.replan_in_flight;
-                    let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
-                    self.mppi_local.reset();
-                    self.smoother.reset();
-                    self.recovery.reset();
-                    self.blockage_gate.reset();
-                    self.proactive_replan.reset();
-                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                    self.emit_goal_status(
-                        goal_pub,
-                        &tid,
-                        &rid,
-                        ep,
-                        enums::NavigationGoalState::PAUSED,
-                        "paused",
-                    );
-                    (true, "paused".to_owned())
-                } else {
-                    (false, "no_active_goal".to_owned())
+                match self.active_goal.as_ref() {
+                    None => (false, "no_active_goal".to_owned()),
+                    Some(g) if !req.task_id.is_empty() && g.task_id != req.task_id => {
+                        (false, "task_id_mismatch".to_owned())
+                    }
+                    Some(_) => {
+                        // Cancel any queued continue_motion replacement so it cannot supersede the pause.
+                        self.cancel_pending_goal("paused", goal_pub);
+                        let g = self.active_goal.as_mut().unwrap();
+                        g.paused = true;
+                        let tid = g.task_id.clone();
+                        let rid = g.request_id.clone();
+                        let ep = g.goal_epoch;
+                        let busy = g.planning || g.replan_in_flight;
+                        let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
+                        self.mppi_local.reset();
+                        self.smoother.reset();
+                        self.recovery.reset();
+                        self.blockage_gate.reset();
+                        self.proactive_replan.reset();
+                        self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                        self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                        self.emit_goal_status(
+                            goal_pub,
+                            &tid,
+                            &rid,
+                            ep,
+                            enums::NavigationGoalState::PAUSED,
+                            "paused",
+                        );
+                        (true, "paused".to_owned())
+                    }
                 }
             }
             enums::NavigationCommandKind::RESUME_TASK => {
@@ -1250,7 +1318,16 @@ impl NavdRuntime {
                     (false, "estop_active".to_owned())
                 } else if self.geofence.corrupt_on_load() {
                     (false, "geofence_corrupt".to_owned())
-                } else if self.active_goal.is_some() {
+                } else if self.active_goal.is_none() {
+                    (false, "no_active_goal".to_owned())
+                } else if !req.task_id.is_empty()
+                    && self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| g.task_id != req.task_id)
+                {
+                    (false, "task_id_mismatch".to_owned())
+                } else {
                     let (tid, rid, ep, fsm_goal) = {
                         let g = self.active_goal.as_mut().unwrap();
                         g.paused = false;
@@ -1277,8 +1354,6 @@ impl NavdRuntime {
                         "resumed",
                     );
                     (true, "resumed".to_owned())
-                } else {
-                    (false, "no_active_goal".to_owned())
                 }
             }
             enums::NavigationCommandKind::TASK_SPEED_LIMIT => {
@@ -1522,6 +1597,19 @@ impl NavdRuntime {
         }
     }
 
+    fn check_inspection_task_id(&self, task_id: &str) -> Result<(), String> {
+        let active = &self.inspection_exec.status().task_id;
+        if !task_id.is_empty() && active.as_slice() != task_id.as_bytes() {
+            return Err(if active.is_empty() {
+                "inspection_not_active"
+            } else {
+                "task_id_mismatch"
+            }
+            .to_owned());
+        }
+        Ok(())
+    }
+
     fn handle_inspection_request(
         &mut self,
         req: &msg::InspectionTaskRequest,
@@ -1568,22 +1656,26 @@ impl NavdRuntime {
                     if let Some(route) =
                         store.get(self.map_id.as_bytes(), req.route_id.as_bytes())
                     {
-                        match self.inspection_exec.start(
-                            route,
-                            req.task_id.as_bytes().to_vec(),
-                            req.request_id.as_bytes().to_vec(),
-                            self.map_id.as_bytes(),
-                            self.map_content_epoch.max(1),
-                            now_s,
-                        ) {
-                            Ok(()) => {
-                                self.inspection_goal_dispatched = false;
-                                (true, "started".to_owned())
+                        if req.route_revision != 0 && route.revision != req.route_revision {
+                            (false, "route_revision_mismatch".to_owned())
+                        } else {
+                            match self.inspection_exec.start(
+                                route,
+                                req.task_id.as_bytes().to_vec(),
+                                req.request_id.as_bytes().to_vec(),
+                                self.map_id.as_bytes(),
+                                self.map_content_epoch.max(1),
+                                now_s,
+                            ) {
+                                Ok(()) => {
+                                    self.inspection_goal_dispatched = false;
+                                    (true, "started".to_owned())
+                                }
+                                Err(err) => (
+                                    false,
+                                    String::from_utf8_lossy(&err).into_owned(),
+                                ),
                             }
-                            Err(err) => (
-                                false,
-                                String::from_utf8_lossy(&err).into_owned(),
-                            ),
                         }
                     } else {
                         (false, "route_not_found".to_owned())
@@ -1593,22 +1685,28 @@ impl NavdRuntime {
                 }
             }
             enums::InspectionCommandKind::PAUSE => {
-                let ok = self.inspection_exec.request_pause(
-                    req.reason.as_bytes(),
-                    req.request_id.as_bytes(),
-                    now_s,
-                );
-                if ok {
-                    self.cancel_active_goal("inspection_paused", goal_pub);
-                    self.inspection_goal_dispatched = false;
-                    self.inspection_exec.commit_pause(now_s);
-                    (true, "paused".to_owned())
+                if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
+                    (false, rej)
                 } else {
-                    (false, "inspection_not_running".to_owned())
+                    let ok = self.inspection_exec.request_pause(
+                        req.reason.as_bytes(),
+                        req.request_id.as_bytes(),
+                        now_s,
+                    );
+                    if ok {
+                        self.cancel_active_goal("inspection_paused", goal_pub);
+                        self.inspection_goal_dispatched = false;
+                        self.inspection_exec.commit_pause(now_s);
+                        (true, "paused".to_owned())
+                    } else {
+                        (false, "inspection_not_running".to_owned())
+                    }
                 }
             }
             enums::InspectionCommandKind::RESUME => {
-                if self.estop {
+                if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
+                    (false, rej)
+                } else if self.estop {
                     (false, "estop_active".to_owned())
                 } else if self.geofence.corrupt_on_load() {
                     (false, "geofence_corrupt".to_owned())
@@ -1636,18 +1734,22 @@ impl NavdRuntime {
                 }
             }
             enums::InspectionCommandKind::CANCEL => {
-                let ok = self.inspection_exec.request_cancel(
-                    req.reason.as_bytes(),
-                    req.request_id.as_bytes(),
-                    now_s,
-                );
-                if ok {
-                    self.cancel_active_goal("inspection_cancelled", goal_pub);
-                    self.inspection_goal_dispatched = false;
-                    self.inspection_exec.commit_cancel(now_s);
-                    (true, "cancelled".to_owned())
+                if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
+                    (false, rej)
                 } else {
-                    (false, "inspection_not_active".to_owned())
+                    let ok = self.inspection_exec.request_cancel(
+                        req.reason.as_bytes(),
+                        req.request_id.as_bytes(),
+                        now_s,
+                    );
+                    if ok {
+                        self.cancel_active_goal("inspection_cancelled", goal_pub);
+                        self.inspection_goal_dispatched = false;
+                        self.inspection_exec.commit_cancel(now_s);
+                        (true, "cancelled".to_owned())
+                    } else {
+                        (false, "inspection_not_active".to_owned())
+                    }
                 }
             }
             _ => (false, "unknown_inspection_command".to_owned()),
@@ -1735,6 +1837,7 @@ impl NavdRuntime {
                         pt.yaw_rad,
                         pt.has_yaw,
                         pt.position_tolerance_m,
+                        None,
                         true,
                         false,
                         goal_pub,
@@ -2145,28 +2248,40 @@ impl NavdRuntime {
         if self.estop {
             self.hold_reason = "estop_latched".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
+            self.last_final_cmd = LtNavTwist::default();
+            self.safety_stop_latched = false;
             self.teleop_avoid.reset();
+            self.mppi_local.reset_shaper();
             self.smoother.reset();
             return LtNavTwist::default();
         }
         if self.geofence.corrupt_on_load() {
             self.hold_reason = "geofence_corrupt".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
+            self.last_final_cmd = LtNavTwist::default();
+            self.safety_stop_latched = false;
             self.teleop_avoid.reset();
+            self.mppi_local.reset_shaper();
             self.smoother.reset();
             return LtNavTwist::default();
         }
         if let Some(zone) = breached_zone {
             self.hold_reason = format!("geofence:{zone}");
             self.last_teleop_cmd = LtNavTwist::default();
+            self.last_final_cmd = LtNavTwist::default();
+            self.safety_stop_latched = false;
             self.teleop_avoid.reset();
+            self.mppi_local.reset_shaper();
             self.smoother.reset();
             return LtNavTwist::default();
         }
         if self.pending_posture.is_some() {
             self.hold_reason = "posture_transition".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
+            self.last_final_cmd = LtNavTwist::default();
+            self.safety_stop_latched = false;
             self.teleop_avoid.reset();
+            self.mppi_local.reset_shaper();
             self.smoother.reset();
             return LtNavTwist::default();
         }
@@ -2182,6 +2297,7 @@ impl NavdRuntime {
         let mut recovery_escaping = false;
         let mut recovery_active = false;
         let mut teleop_shaped = false;
+        let mut using_teleop_assist = false;
         let mut using_mppi = false;
         let mut mppi_margin_escaping = false;
         let mut scan_blocked = false;
@@ -2222,6 +2338,7 @@ impl NavdRuntime {
                         } else if let Some((pos, yaw)) = self.pose {
                             let measured_valid = self.odom_fresh(mono_s);
                             let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
+                            let teleop_lim = self.teleop_speed_limit();
                             let assist = self.teleop_avoid.assist_pitched(
                                 twist,
                                 pos,
@@ -2233,10 +2350,11 @@ impl NavdRuntime {
                                 &self.cfg,
                                 &mut self.scene,
                                 &self.geofence,
-                                self.task_speed_limit,
+                                teleop_lim,
                             );
                             recovery_escaping = assist.margin_escaping;
                             teleop_shaped = assist.using_spline;
+                            using_teleop_assist = assist.active;
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
@@ -2250,13 +2368,22 @@ impl NavdRuntime {
                                             .publish(&build_path_msg(&pts, &self.map_frame));
                                     }
                                     self.teleop_detour_path_active = true;
+                                } else if self.teleop_detour_path_active {
+                                    self.last_local_path_points = 0;
+                                    self.last_local_path.clear();
+                                    let _ = local_path_pub
+                                        .publish(&build_path_msg(&[], &self.map_frame));
+                                    self.teleop_detour_path_active = false;
                                 }
-                            } else if self.teleop_detour_path_active {
-                                self.last_local_path_points = 0;
-                                self.last_local_path.clear();
-                                let _ = local_path_pub
-                                    .publish(&build_path_msg(&[], &self.map_frame));
-                                self.teleop_detour_path_active = false;
+                            } else {
+                                self.last_local_reason.clear();
+                                if self.teleop_detour_path_active {
+                                    self.last_local_path_points = 0;
+                                    self.last_local_path.clear();
+                                    let _ = local_path_pub
+                                        .publish(&build_path_msg(&[], &self.map_frame));
+                                    self.teleop_detour_path_active = false;
+                                }
                             }
                             (assist.cmd, false, false)
                         } else {
@@ -2338,6 +2465,32 @@ impl NavdRuntime {
             }
         }
 
+        // Smooth unassisted teleop commands BEFORE final safety evaluation so the published
+        // velocity always equals the exact 3D-verified command.
+        let smoother_active =
+            self.cfg.velocity_smoother_enabled && (in_teleop_mode || operator_takeover);
+        let unassisted_teleop_smoothed = smoother_active
+            && !gate_blocked
+            && !scan_blocked
+            && !turn_blocked_stop
+            && !teleop_shaped
+            && !using_mppi
+            && !using_teleop_assist;
+        if unassisted_teleop_smoothed {
+            if self.smoother.set_target(raw_cmd, mono_s) == LT_SMOOTHER_ERR_OK {
+                let out = self.smoother.step(mono_s);
+                if out.valid != 0 {
+                    raw_cmd = out.command;
+                } else {
+                    self.smoother.reset();
+                    raw_cmd = LtNavTwist::default();
+                }
+            } else {
+                self.smoother.reset();
+                raw_cmd = LtNavTwist::default();
+            }
+        }
+
         // Run unified 3D safety gate (`LocalObstacleMap` + `ScanGridView` + `evaluate_final_safety_with_grid`).
         let mut eval_in = build_final_eval_input(
             &self.cfg,
@@ -2350,7 +2503,11 @@ impl NavdRuntime {
             self.measured_twist,
             measured_valid,
             self.pose,
-            self.task_speed_limit,
+            if is_autonomy_path {
+                self.autonomy_speed_limit()
+            } else {
+                self.teleop_speed_limit()
+            },
             recovery_escaping,
         );
         if (in_teleop_mode || operator_takeover) && !manual_mode && self.pose.is_some() {
@@ -2371,12 +2528,8 @@ impl NavdRuntime {
             || (recovery_active && !recovery_escaping);
         // Safety gate cylinder tilt expects nose-up > 0, opposite to REP-103 +Y Euler pitch.
         let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
-        let support_h = self
-            .cfg
-            .octo_options
-            .support_height_m
-            .max(self.cfg.collision_clearance_below_m + 0.18);
-        let decision = self.scene.evaluate_safety_pitched(
+        let support_h = self.cfg.effective_support_height_m();
+        let mut decision = self.scene.evaluate_safety_pitched(
             &eval_in,
             &self.geofence,
             enforce_autonomy_braking,
@@ -2384,10 +2537,25 @@ impl NavdRuntime {
             pose_pitch,
             support_h,
         );
+        apply_safety_stop_hysteresis(
+            &mut decision,
+            raw_cmd,
+            self.cfg.check_obstacle,
+            manual_mode,
+            eval_in.base_safety.min_motion_speed_mps,
+            &mut self.safety_stop_latched,
+        );
 
-        let safety_stopped = decision.stopped != 0
+        let is_ramp_below_min = unassisted_teleop_smoothed
+            && decision.reason_code == LT_SAFETY_REASON_BELOW_MIN_MOTION
+            && !gate_blocked
+            && !scan_blocked
+            && !turn_blocked_stop;
+        let was_safety_stopped = self.last_safety_stopped;
+        let safety_stopped = !is_ramp_below_min
+            && decision.stopped != 0
             && (linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4);
-        self.last_safety_stopped = decision.stopped != 0;
+        self.last_safety_stopped = !is_ramp_below_min && decision.stopped != 0;
         self.last_safety_reason = cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned();
         self.last_raw_cmd = raw_cmd;
         self.last_near_field_stop = scan_blocked || safety_stopped || turn_blocked_stop;
@@ -2396,6 +2564,9 @@ impl NavdRuntime {
             self.hold_reason = "turn_blocked".to_owned();
         } else if safety_stopped {
             self.counters.safety_brakes += 1;
+            if !was_safety_stopped {
+                self.counters.safety_brake_events += 1;
+            }
             self.hold_reason = self.last_safety_reason.clone();
             self.last_local_reason = self.hold_reason.clone();
             if using_mppi {
@@ -2491,56 +2662,51 @@ impl NavdRuntime {
             }
         }
 
-        // Apply velocity smoother (MPPI-3D already shapes commands; bypass redundant double-smoothing).
-        // Fail-closed to zero on invalid smoother state and never allow smoother lag to
-        // exceed an active safety-braking speed cap.
-        self.teleop_avoid.observe_safety(self.last_teleop_cmd, &decision, &self.cfg);
-        let final_cmd = if decision.stopped != 0 {
-            self.smoother.reset();
+        // Hard gates, autonomy followers (MPPI/Tracker), and teleop_avoid own their
+        // zero-stop and 3D shaping semantics; keep `smoother` synced via `commit_applied`.
+        let hard_stop = (!is_ramp_below_min && decision.stopped != 0)
+            || gate_blocked
+            || scan_blocked
+            || turn_blocked_stop;
+        let final_cmd = if is_ramp_below_min {
             self.mppi_local.reset_shaper();
+            self.teleop_avoid.reset_command_shaper();
             LtNavTwist::default()
-        } else if self.cfg.velocity_smoother_enabled && !teleop_shaped && !using_mppi {
-            if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {
-                let out = self.smoother.step(mono_s);
-                if out.valid != 0 {
-                    let mut cmd = out.command;
-                    if decision.slowed != 0 {
-                        let cap = linear_speed(decision.cmd);
-                        let cur = linear_speed(cmd);
-                        if cur > cap + 1e-6 && cur > 1e-9 {
-                            let s = cap / cur;
-                            cmd.vx *= s;
-                            cmd.vy *= s;
-                        }
-                        if cmd.wz.abs() > decision.cmd.wz.abs() + 1e-6 {
-                            cmd.wz = decision.cmd.wz.abs().copysign(cmd.wz);
-                        }
+        } else {
+            self.teleop_avoid.observe_safety(self.last_teleop_cmd, &decision, &self.cfg);
+            if hard_stop {
+                self.smoother.reset();
+                self.mppi_local.reset_shaper();
+                LtNavTwist::default()
+            } else {
+                if smoother_active {
+                    if (!unassisted_teleop_smoothed || decision.slowed != 0)
+                        && self.smoother.commit_applied(decision.cmd, mono_s) != LT_SMOOTHER_ERR_OK
+                    {
+                        self.smoother.reset();
                     }
-                    cmd
                 } else {
                     self.smoother.reset();
-                    LtNavTwist::default()
                 }
-            } else {
-                self.smoother.reset();
-                LtNavTwist::default()
+                decision.cmd
             }
-        } else {
-            decision.cmd
         };
 
-        // During launch the target can be much faster than the smoothed command.
-        // Integrating that target creates a false contact behind a backing robot.
+        self.last_final_cmd = final_cmd;
         if let Some((pos, yaw)) = self.pose {
+            let suppress_proprio = hard_stop
+                || manual_mode
+                || self.is_grounded_posture()
+                || !measured_valid
+                || pose_pitch.abs() > 0.12;
             self.scene.submit_proprioceptive_feedback(
                 pos,
                 yaw,
                 final_cmd,
-                decision.stopped != 0,
+                suppress_proprio,
                 mono_s,
             );
         }
-        self.last_final_cmd = final_cmd;
         final_cmd
     }
 
@@ -2620,6 +2786,7 @@ impl NavdRuntime {
             "plans_failed": self.counters.plans_failed,
             "goals_reached": self.counters.goals_reached,
             "safety_brakes": self.counters.safety_brakes,
+            "safety_brake_events": self.counters.safety_brake_events,
             "recoveries": self.counters.recoveries,
             "local_detours": self.counters.local_detours,
             "replans": self.counters.replans,
@@ -3646,20 +3813,48 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         rt.tick_posture(mono_s, &posture_req_pub, &nav_ack_pub);
 
         while let Ok(Some((ms, _))) = maps_state_sub.take() {
-            if ms.active_map.present && !ms.active_map.map_id.is_empty()
+            if ms.active_map.present
+                && !ms.active_map.map_id.is_empty()
                 && (ms.active_map.map_id != rt.map_id
                     || ms.active_map.content_epoch != rt.map_content_epoch)
-                {
-                    rt.map_id = ms.active_map.map_id.clone();
-                    rt.map_content_epoch = ms.active_map.content_epoch.max(1);
-                    if !ms.active_map.frame_id.is_empty() {
-                        rt.map_frame = ms.active_map.frame_id.clone();
+            {
+                let map_changed = ms.active_map.map_id != rt.map_id;
+                let prev_path = rt.map_path.clone();
+                if map_changed && !rt.map_path.is_empty() {
+                    let art_pcd = ms
+                        .active_map
+                        .artifacts
+                        .iter()
+                        .find(|a| {
+                            matches!(
+                                a.r#type.to_ascii_lowercase().as_str(),
+                                "pointcloud" | "map_pcd" | "pcd"
+                            )
+                        })
+                        .map(|a| a.uri.trim())
+                        .map(|u| u.strip_prefix("file://").unwrap_or(u))
+                        .filter(|p| !p.is_empty() && Path::new(p).is_file())
+                        .map(str::to_owned);
+                    if let Some(p) = art_pcd {
+                        rt.map_path = p;
+                    } else {
+                        // Never pair a switched map_id with a stale prior map_path.
+                        rt.map_path.clear();
                     }
-                    rt.inspection_exec
-                        .on_map_changed(rt.map_id.as_bytes(), rt.map_content_epoch);
-                    rt.semantic_view_frame_epoch =
-                        rt.semantic_view_frame_epoch.wrapping_add(1).max(1);
                 }
+                rt.map_id = ms.active_map.map_id.clone();
+                rt.map_content_epoch = ms.active_map.content_epoch.max(1);
+                if !ms.active_map.frame_id.is_empty() {
+                    rt.map_frame = ms.active_map.frame_id.clone();
+                }
+                if rt.map_path != prev_path {
+                    rt.refresh_static_terrain();
+                }
+                rt.inspection_exec
+                    .on_map_changed(rt.map_id.as_bytes(), rt.map_content_epoch);
+                rt.semantic_view_frame_epoch =
+                    rt.semantic_view_frame_epoch.wrapping_add(1).max(1);
+            }
         }
 
         while let Ok(Some((flag, _))) = map_clear_sub.take() {
@@ -4016,6 +4211,39 @@ fn main() -> ExitCode {
     }
 }
 
+fn apply_safety_stop_hysteresis(
+    decision: &mut LtNavCmdSafetyDecision,
+    raw_cmd: LtNavTwist,
+    check_obstacle: bool,
+    manual_mode: bool,
+    min_motion_speed_mps: f64,
+    latched: &mut bool,
+) {
+    let raw_moving = linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4;
+    if !raw_moving || !check_obstacle || manual_mode {
+        *latched = false;
+        return;
+    }
+    if decision.stopped != 0 {
+        *latched = true;
+        return;
+    }
+    if !*latched {
+        return;
+    }
+    // Require explicit clearance (~0.08 m/s), unthrottled path, or safe pure yaw before unlatching.
+    let release_speed = (min_motion_speed_mps.max(0.03) * 2.5).max(0.08);
+    let safe_pure_turn = linear_speed(decision.cmd) <= 1e-4 && decision.cmd.wz.abs() >= 0.12;
+    if decision.slowed == 0 || linear_speed(decision.cmd) >= release_speed || safe_pure_turn {
+        *latched = false;
+    } else {
+        decision.stopped = 1;
+        decision.slowed = 1;
+        decision.cmd = LtNavTwist::default();
+        decision.reason_code = LT_SAFETY_REASON_CMD_BLOCKED;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4052,6 +4280,7 @@ mod tests {
             goal_yaw: 0.0,
             align_terminal_yaw: false,
             acceptance_radius_m: 0.25,
+            max_speed_mps: None,
             paused: false,
             planning: false,
             replan_in_flight: false,
@@ -4384,13 +4613,13 @@ mod tests {
         assert!(t3 >= t2, "scan_clock_s regressed across jittered odom: {t2} -> {t3}");
     }
 
-    // TASK_SPEED_LIMIT with a task_id must bind to active_goal and reject mismatches.
+    // TASK_SPEED_LIMIT with a task_id binds to that goal only without leaking to global limits.
     #[test]
     fn task_speed_limit_binds_active_goal() {
         let mut rt = NavdRuntime::new(NavdConfig::default());
         let (ok, reason) = rt.apply_task_speed_limit("task-a", 0.6);
         assert!(!ok && reason == "no_active_goal");
-        assert_eq!(rt.task_speed_limit, None);
+        assert_eq!(rt.teleop_speed_limit(), None);
 
         rt.active_goal = Some(ActiveGoal {
             task_id: "task-a".to_owned(),
@@ -4401,6 +4630,7 @@ mod tests {
             goal_yaw: 0.0,
             align_terminal_yaw: false,
             acceptance_radius_m: 0.3,
+            max_speed_mps: None,
             paused: false,
             planning: false,
             replan_in_flight: false,
@@ -4414,11 +4644,12 @@ mod tests {
 
         let (ok, reason) = rt.apply_task_speed_limit("task-a", 0.6);
         assert!(ok && reason == "speed_limit_updated");
-        assert_eq!(rt.task_speed_limit, Some(0.6));
+        assert_eq!(rt.autonomy_speed_limit(), Some(0.6));
+        assert_eq!(rt.teleop_speed_limit(), None);
 
         let (ok, reason) = rt.apply_task_speed_limit("task-stale", 1.5);
         assert!(!ok && reason == "task_id_mismatch");
-        assert_eq!(rt.task_speed_limit, Some(0.6));
+        assert_eq!(rt.autonomy_speed_limit(), Some(0.6));
     }
 
     // Semantic view extraction separates rooms via Dijkstra route cost, splits wide arcs, and skips covered views.
@@ -4600,5 +4831,672 @@ mod tests {
         .expect("blindspot around robot should bridge to outer free frontiers");
         assert!(!exhausted);
         assert!(!cands.is_empty());
+    }
+
+    // Stop hysteresis holds 5 cm voxel-boundary creep at zero until clear margin or direction reversal.
+    #[test]
+    fn stop_hysteresis_suppresses_boundary_chatter() {
+        use lingtu_nav_core::control::{LT_SAFETY_REASON_BRAKE_BLOCKED, LT_SAFETY_REASON_CMD_LIMITED};
+
+        let raw_rev = LtNavTwist { vx: -1.0, vy: 0.0, wz: 0.0 };
+        let mut latched = false;
+
+        let mut dec_stop = LtNavCmdSafetyDecision {
+            stopped: 1,
+            limited: 1,
+            reason_code: LT_SAFETY_REASON_BRAKE_BLOCKED,
+            ..LtNavCmdSafetyDecision::default()
+        };
+        apply_safety_stop_hysteresis(&mut dec_stop, raw_rev, true, false, 0.03, &mut latched);
+        assert!(latched);
+        assert_eq!(dec_stop.stopped, 1);
+
+        // Creeping 0.035 m/s leak stays latched at zero.
+        let mut dec_creep = LtNavCmdSafetyDecision {
+            cmd: LtNavTwist { vx: -0.035, vy: 0.0, wz: 0.0 },
+            slowed: 1,
+            limited: 1,
+            reason_code: LT_SAFETY_REASON_CMD_LIMITED,
+            ..LtNavCmdSafetyDecision::default()
+        };
+        apply_safety_stop_hysteresis(&mut dec_creep, raw_rev, true, false, 0.03, &mut latched);
+        assert!(latched);
+        assert_eq!(dec_creep.stopped, 1);
+        assert_eq!(dec_creep.cmd.vx, 0.0);
+
+        // Clear >= 0.08 m/s releases the latch.
+        let mut dec_clear = LtNavCmdSafetyDecision {
+            cmd: LtNavTwist { vx: -0.09, vy: 0.0, wz: 0.0 },
+            slowed: 1,
+            limited: 1,
+            ..LtNavCmdSafetyDecision::default()
+        };
+        apply_safety_stop_hysteresis(&mut dec_clear, raw_rev, true, false, 0.03, &mut latched);
+        assert!(!latched);
+        assert_eq!(dec_clear.stopped, 0);
+        assert!((dec_clear.cmd.vx + 0.09).abs() < 1e-9);
+
+        // Re-latch then verify unthrottled opposite-stick command, safe pure turn, and zero stick all release.
+        latched = true;
+        let mut dec_opp = LtNavCmdSafetyDecision {
+            cmd: LtNavTwist { vx: 0.05, vy: 0.0, wz: 0.0 },
+            slowed: 0,
+            ..LtNavCmdSafetyDecision::default()
+        };
+        apply_safety_stop_hysteresis(&mut dec_opp, LtNavTwist { vx: 0.05, vy: 0.0, wz: 0.0 }, true, false, 0.03, &mut latched);
+        assert!(!latched);
+
+        latched = true;
+        let mut dec_turn = LtNavCmdSafetyDecision {
+            cmd: LtNavTwist { vx: 0.0, vy: 0.0, wz: 0.20 },
+            slowed: 1,
+            ..LtNavCmdSafetyDecision::default()
+        };
+        apply_safety_stop_hysteresis(&mut dec_turn, LtNavTwist { vx: 0.5, vy: 0.0, wz: 0.3 }, true, false, 0.03, &mut latched);
+        assert!(!latched);
+
+        latched = true;
+        let mut dec_idle = LtNavCmdSafetyDecision::default();
+        apply_safety_stop_hysteresis(&mut dec_idle, LtNavTwist::default(), true, false, 0.03, &mut latched);
+        assert!(!latched);
+    }
+
+    struct TestNavPubs {
+        _session: BusSession,
+        ack: lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
+        goal: lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        global_path: lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        local_path: lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status: lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        geofence_alert: lingtu_zenoh_bus::TypedPublisher<msg::GeofenceAlert>,
+        posture_req: lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+    }
+
+    impl TestNavPubs {
+        fn new(domain_id: i32) -> Self {
+            let session = BusSession::open(domain_id, None).expect("open test BusSession");
+            let ack = session
+                .declare_typed_publisher::<msg::NavigationCommandAck>(
+                    topics::NAV_COMMAND_ACK.wire_key,
+                    topics::NAV_COMMAND_ACK.qos,
+                )
+                .expect("ack pub");
+            let goal = session
+                .declare_typed_publisher::<msg::NavigationGoalStatus>(
+                    topics::NAV_GOAL_STATUS.wire_key,
+                    topics::NAV_GOAL_STATUS.qos,
+                )
+                .expect("goal pub");
+            let global_path = session
+                .declare_typed_publisher::<msg::Path>(
+                    topics::GLOBAL_PATH.wire_key,
+                    topics::GLOBAL_PATH.qos,
+                )
+                .expect("global_path pub");
+            let local_path = session
+                .declare_typed_publisher::<msg::Path>(
+                    topics::LOCAL_PATH.wire_key,
+                    topics::LOCAL_PATH.qos,
+                )
+                .expect("local_path pub");
+            let seg_status = session
+                .declare_typed_publisher::<msg::ExplorationSegmentStatus>(
+                    topics::EXPLORATION_SEGMENT_STATUS.wire_key,
+                    topics::EXPLORATION_SEGMENT_STATUS.qos,
+                )
+                .expect("seg_status pub");
+            let geofence_alert = session
+                .declare_typed_publisher::<msg::GeofenceAlert>(
+                    topics::GEOFENCE_ALERT.wire_key,
+                    topics::GEOFENCE_ALERT.qos,
+                )
+                .expect("geofence_alert pub");
+            let posture_req = session
+                .declare_typed_publisher::<msg::MotionPostureRequest>(
+                    topics::MOTION_POSTURE_REQUEST.wire_key,
+                    topics::MOTION_POSTURE_REQUEST.qos,
+                )
+                .expect("posture_req pub");
+            Self {
+                _session: session,
+                ack,
+                goal,
+                global_path,
+                local_path,
+                seg_status,
+                geofence_alert,
+                posture_req,
+            }
+        }
+    }
+
+    fn make_test_goal(task_id: &str, max_speed_mps: Option<f64>) -> ActiveGoal {
+        ActiveGoal {
+            task_id: task_id.to_owned(),
+            request_id: format!("req-{task_id}"),
+            goal_epoch: 1,
+            plan_job_id: 1,
+            goal_xyz: [2.0, 0.0, 0.35],
+            goal_yaw: 0.0,
+            align_terminal_yaw: false,
+            acceptance_radius_m: 0.3,
+            max_speed_mps,
+            paused: false,
+            planning: false,
+            replan_in_flight: false,
+            semantic_replan_in_flight: false,
+            spline_dirty: false,
+            from_inspection: false,
+            reference_path: Vec::new(),
+            reference_path_flat: Vec::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn make_test_cloud(pts: &[[f32; 3]]) -> msg::PointCloud2 {
+        let mut data = Vec::with_capacity(pts.len() * 12);
+        for p in pts {
+            data.extend_from_slice(&p[0].to_le_bytes());
+            data.extend_from_slice(&p[1].to_le_bytes());
+            data.extend_from_slice(&p[2].to_le_bytes());
+        }
+        msg::PointCloud2 {
+            header: now_header("map"),
+            height: 1,
+            width: pts.len() as u32,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: (pts.len() * 12) as u32,
+            data,
+            is_dense: true,
+        }
+    }
+
+    fn push_test_cloud(
+        scene: &mut AsyncObstacleScene,
+        sensor_origin: [f64; 3],
+        pts: &[[f32; 3]],
+        mono_s: f64,
+    ) {
+        let prev = scene.cloud_count();
+        scene.submit_cloud_transformed(
+            sensor_origin,
+            make_test_cloud(pts),
+            None,
+            None,
+            mono_s,
+            mono_s,
+        );
+        for _ in 0..80 {
+            let _ = scene.poll_snapshot();
+            if scene.cloud_count() > prev {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for AsyncObstacleScene cloud snapshot");
+    }
+
+    fn seed_operator_cmd(rt: &mut NavdRuntime, src: &str, epoch: u64, seq: u64, vx: f64, mono_s: f64) {
+        let ack = rt.operator.handle_control(
+            &msg::OperatorMotionControl {
+                source_id: src.into(),
+                source_epoch: epoch,
+                source_sequence: seq,
+                request_id: format!("op-{seq}"),
+                action: enums::OperatorMotionAction::CLAIM,
+                lease_ttl_ms: 2000,
+                ..Default::default()
+            },
+            mono_s,
+            rt.control_mode,
+            true,
+            rt.estop,
+            rt.output_seq,
+        );
+        assert!(ack.accepted);
+        rt.operator.handle_sample(
+            &msg::OperatorMotionSample {
+                source_id: src.into(),
+                source_epoch: epoch,
+                source_sequence: seq,
+                deadman: true,
+                velocity: msg::Twist {
+                    linear: msg::Vector3 { x: vx, y: 0.0, z: 0.0 },
+                    angular: msg::Vector3::default(),
+                },
+                freshness_budget_ms: 500,
+                ..Default::default()
+            },
+            mono_s,
+            rt.cfg.teleop_cmd_max_age_s,
+            rt.estop,
+        );
+    }
+
+    // Bug #3: missing or stale cloud in teleop_avoid must reset smoother and emit strict zero on first tick.
+    #[test]
+    fn cloud_stale_hard_stops_smoother() {
+        let pubs = TestNavPubs::new(191);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
+        cfg.velocity_smoother_enabled = true;
+        cfg.check_obstacle = true;
+        cfg.cloud_max_age_s = 0.04;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+
+        let mono0 = rt.start_instant.elapsed().as_secs_f64();
+        rt.pose = Some(([0.0, 0.0, 0.35], 0.0));
+        rt.last_odom_mono_s = mono0;
+        rt.last_odom_frame_id = "map".to_owned();
+        assert_eq!(
+            rt.smoother.commit_applied(LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 }, mono0),
+            LT_SMOOTHER_ERR_OK
+        );
+        seed_operator_cmd(&mut rt, "pad", 1, 1, 0.6, mono0);
+
+        let cmd1 = rt.compute_control(
+            1.0,
+            0.05,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+            &pubs.geofence_alert,
+        );
+        assert_eq!((cmd1.vx, cmd1.vy, cmd1.wz), (0.0, 0.0, 0.0));
+        assert_eq!(rt.hold_reason, "cloud_missing");
+
+        let mono1 = rt.start_instant.elapsed().as_secs_f64();
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &[[3.0, 0.0, 0.0]], mono1);
+        thread::sleep(Duration::from_millis(60));
+        let mono2 = rt.start_instant.elapsed().as_secs_f64();
+        assert_eq!(
+            rt.smoother.commit_applied(LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 }, mono2),
+            LT_SMOOTHER_ERR_OK
+        );
+        rt.last_odom_mono_s = mono2;
+        seed_operator_cmd(&mut rt, "pad", 1, 2, 0.6, mono2);
+
+        let cmd2 = rt.compute_control(
+            1.1,
+            0.05,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+            &pubs.geofence_alert,
+        );
+        assert_eq!((cmd2.vx, cmd2.vy, cmd2.wz), (0.0, 0.0, 0.0));
+        assert_eq!(rt.hold_reason, "cloud_stale");
+    }
+
+    // Bug #5: online teleop_avoid -> autonomy transition must never coast residual smoother velocity.
+    #[test]
+    fn teleop_to_nav_blocked_zeros_cmd() {
+        let pubs = TestNavPubs::new(192);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
+        cfg.velocity_smoother_enabled = true;
+        cfg.check_obstacle = true;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "sw-aut".into(),
+                kind: enums::NavigationCommandKind::CONFIGURE_MODE,
+                control_mode: enums::NavigationControlMode::AUTONOMY,
+                teleop_local_planner: true,
+                ..Default::default()
+            },
+            1.0,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.last_command_accepted);
+
+        let mono0 = rt.start_instant.elapsed().as_secs_f64();
+        rt.pose = Some(([0.0, 0.0, 0.35], 0.0));
+        rt.last_odom_mono_s = mono0;
+        rt.last_odom_frame_id = "map".to_owned();
+        rt.active_goal = Some(make_test_goal("goal-blocked", None));
+        assert_eq!(
+            rt.smoother.commit_applied(LtNavTwist { vx: 0.5, vy: 0.0, wz: 0.0 }, mono0),
+            LT_SMOOTHER_ERR_OK
+        );
+
+        let cmd = rt.compute_control(
+            1.0,
+            0.05,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+            &pubs.geofence_alert,
+        );
+        assert_eq!((cmd.vx, cmd.vy, cmd.wz), (0.0, 0.0, 0.0));
+    }
+
+    // Bug #6: safety-slowed smoother clip must sync smoother state so stick release cannot rebound.
+    #[test]
+    fn safety_slowed_syncs_smoother() {
+        let pubs = TestNavPubs::new(193);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
+        cfg.velocity_smoother_enabled = true;
+        cfg.teleop_local_planner = true;
+        cfg.check_obstacle = true;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+
+        // Place a rear obstacle wall so reverse (`vx = -0.8`) bypasses forward teleop_avoid detour,
+        // enters the smoother + braking safety gate, and is slowed below -0.70 without stopping.
+        let mut wall = Vec::new();
+        for yi in -8..=8 {
+            for zi in 4..=15 {
+                wall.push([-0.55_f32, yi as f32 * 0.05, zi as f32 * 0.05]);
+            }
+        }
+        let mono0 = rt.start_instant.elapsed().as_secs_f64();
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &wall, mono0);
+        rt.pose = Some(([0.0, 0.0, 0.35], 0.0));
+        rt.last_odom_mono_s = mono0;
+        rt.last_odom_frame_id = "map".to_owned();
+        rt.measured_twist = LtNavTwist::default();
+        assert_eq!(
+            rt.smoother.commit_applied(LtNavTwist { vx: -0.8, vy: 0.0, wz: 0.0 }, mono0),
+            LT_SMOOTHER_ERR_OK
+        );
+        seed_operator_cmd(&mut rt, "pad", 1, 1, -0.8, mono0);
+
+        thread::sleep(Duration::from_millis(50));
+        let mono1 = rt.start_instant.elapsed().as_secs_f64();
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &wall, mono1);
+        rt.last_odom_mono_s = mono1;
+        seed_operator_cmd(&mut rt, "pad", 1, 2, -0.8, mono1);
+        let cmd1 = rt.compute_control(
+            1.05,
+            0.05,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+            &pubs.geofence_alert,
+        );
+        assert!(!rt.last_safety_stopped, "rear wall at -0.55 m should slow rather than stop");
+        assert!(
+            cmd1.vx < -0.03 && cmd1.vx > -0.70,
+            "expected safety-slowed cmd1.vx in (-0.70, -0.03), got {}",
+            cmd1.vx
+        );
+
+        thread::sleep(Duration::from_millis(50));
+        let mono2 = rt.start_instant.elapsed().as_secs_f64();
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &wall, mono2);
+        rt.last_odom_mono_s = mono2;
+        seed_operator_cmd(&mut rt, "pad", 1, 3, 0.0, mono2);
+        let cmd2 = rt.compute_control(
+            1.10,
+            0.05,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+            &pubs.geofence_alert,
+        );
+        assert!(
+            cmd2.vx <= 0.0 && cmd2.vx.abs() <= cmd1.vx.abs() + 1e-6,
+            "stick release must not rebound above slowed |{}| -> got {}",
+            cmd1.vx,
+            cmd2.vx
+        );
+    }
+
+    // Bug #4: RESUME_TASK / PAUSE_TASK / TASK_CANCEL must reject mismatched task_id without touching active goal.
+    #[test]
+    fn task_cmds_enforce_task_id() {
+        let pubs = TestNavPubs::new(194);
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let mut goal_b = make_test_goal("task-b", None);
+        goal_b.paused = true;
+        rt.active_goal = Some(goal_b);
+
+        for (idx, kind) in [
+            enums::NavigationCommandKind::RESUME_TASK,
+            enums::NavigationCommandKind::PAUSE_TASK,
+            enums::NavigationCommandKind::TASK_CANCEL,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.handle_nav_command(
+                &msg::NavigationCommandRequest {
+                    task_id: "task-a".into(),
+                    request_id: format!("stale-{idx}"),
+                    kind,
+                    ..Default::default()
+                },
+                1.0,
+                &pubs.ack,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.seg_status,
+                &pubs.posture_req,
+            );
+            assert!(!rt.last_command_accepted);
+            let active = rt.active_goal.as_ref().expect("task-b must stay intact");
+            assert_eq!(active.task_id, "task-b");
+            assert!(active.paused);
+        }
+
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                task_id: "task-b".into(),
+                request_id: "resume-b".into(),
+                kind: enums::NavigationCommandKind::RESUME_TASK,
+                ..Default::default()
+            },
+            1.1,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.last_command_accepted);
+        assert!(!rt.active_goal.as_ref().unwrap().paused);
+
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                task_id: "task-b".into(),
+                request_id: "cancel-b".into(),
+                kind: enums::NavigationCommandKind::TASK_CANCEL,
+                ..Default::default()
+            },
+            1.2,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.last_command_accepted);
+        assert!(rt.active_goal.is_none());
+    }
+
+    // Bug #10: goal-scoped speed limit stays isolated to that goal and combines via min with global limit.
+    #[test]
+    fn task_speed_limit_scoped_to_goal() {
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        rt.active_goal = Some(make_test_goal("goal-a", Some(0.25)));
+        assert_eq!(rt.autonomy_speed_limit(), Some(0.25));
+        assert_eq!(rt.teleop_speed_limit(), None);
+
+        rt.active_goal = None;
+        assert_eq!(rt.autonomy_speed_limit(), None);
+
+        assert_eq!(
+            rt.apply_task_speed_limit("", 0.7),
+            (true, "speed_limit_updated".to_owned())
+        );
+        assert_eq!(rt.teleop_speed_limit(), Some(0.7));
+        assert_eq!(rt.autonomy_speed_limit(), Some(0.7));
+
+        rt.active_goal = Some(make_test_goal("goal-b", Some(0.3)));
+        assert_eq!(rt.autonomy_speed_limit(), Some(0.3));
+        assert_eq!(rt.teleop_speed_limit(), Some(0.7));
+    }
+
+    // Bug #12: grounded/sitting/motors-disabled posture must suppress proprioceptive virtual glass walls.
+    #[test]
+    fn grounded_suppresses_proprio_wall() {
+        let pubs = TestNavPubs::new(196);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
+        cfg.check_obstacle = false;
+        cfg.teleop_local_planner = false;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+
+        rt.pose = Some(([0.0, 0.0, 0.15], 0.0));
+        rt.measured_twist = LtNavTwist::default();
+        rt.last_driver_motors_enabled = Some(false);
+
+        for i in 1..=9_u64 {
+            thread::sleep(Duration::from_millis(50));
+            let mono_i = rt.start_instant.elapsed().as_secs_f64();
+            rt.last_odom_mono_s = mono_i;
+            seed_operator_cmd(&mut rt, "pad", 1, i, 0.6, mono_i);
+            let _ = rt.compute_control(
+                1.0 + (i as f64) * 0.05,
+                0.05,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.local_path,
+                &pubs.seg_status,
+                &pubs.geofence_alert,
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+        let _ = rt.scene.poll_snapshot();
+        assert_eq!(rt.scene.virtual_barrier_inject_count(), 0);
+    }
+
+    #[test]
+    fn inspection_enforces_revision_and_task_id() {
+        use lingtu_inspection_core_rs::store::Store as InspStore;
+        use lingtu_inspection_core_rs::types::{Point as InspPoint, Route as InspRoute};
+
+        let dir = std::env::temp_dir().join(format!("lingtu_navd_insp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = InspStore::new(dir.clone());
+        let saved = store.put(&InspRoute {
+            id: b"patrol_a".to_vec(),
+            map_id: b"site_a".to_vec(),
+            map_content_epoch: 1,
+            name: b"Patrol A".to_vec(),
+            points: vec![InspPoint {
+                id: b"p1".to_vec(),
+                x_m: 1.0,
+                position_tolerance_m: 0.3,
+                ..InspPoint::default()
+            }],
+            revision: 1,
+            ..InspRoute::default()
+        });
+        assert!(saved.ok, "store.put failed: {}", saved.reason);
+
+        let pubs = TestNavPubs::new(197);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.inspection_dir = Some(dir.clone());
+        let mut rt = NavdRuntime::new(cfg);
+        rt.map_id = "site_a".to_owned();
+        rt.map_content_epoch = 1;
+        rt.inspection_store = Some(InspStore::new(dir.clone()));
+
+        let insp_ack_sub = pubs._session.declare_typed_subscriber::<msg::InspectionTaskAck>(
+            topics::INSPECTION_TASK_ACK.wire_key,
+            topics::INSPECTION_TASK_ACK.qos,
+        ).unwrap();
+        let insp_ack_pub = pubs._session.declare_typed_publisher::<msg::InspectionTaskAck>(
+            topics::INSPECTION_TASK_ACK.wire_key,
+            topics::INSPECTION_TASK_ACK.qos,
+        ).unwrap();
+
+        // Wrong route_revision must be rejected.
+        rt.handle_inspection_request(
+            &msg::InspectionTaskRequest {
+                task_id: "task-b".into(),
+                request_id: "req-bad-rev".into(),
+                kind: enums::InspectionCommandKind::START,
+                route_id: "patrol_a".into(),
+                route_revision: 99,
+                ..Default::default()
+            },
+            10.0,
+            &insp_ack_pub,
+            &pubs.goal,
+        );
+        let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
+        assert!(!ack.accepted);
+        assert_eq!(ack.reason, "route_revision_mismatch");
+
+        // Correct revision starts task-b.
+        rt.handle_inspection_request(
+            &msg::InspectionTaskRequest {
+                task_id: "task-b".into(),
+                request_id: "req-start-b".into(),
+                kind: enums::InspectionCommandKind::START,
+                route_id: "patrol_a".into(),
+                route_revision: 1,
+                ..Default::default()
+            },
+            11.0,
+            &insp_ack_pub,
+            &pubs.goal,
+        );
+        let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
+        assert!(ack.accepted, "start failed: {}", ack.reason);
+
+        // Stale pause/resume/cancel referencing task-a must be rejected without mutating task-b.
+        for (i, kind) in [
+            enums::InspectionCommandKind::PAUSE,
+            enums::InspectionCommandKind::RESUME,
+            enums::InspectionCommandKind::CANCEL,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.handle_inspection_request(
+                &msg::InspectionTaskRequest {
+                    task_id: "task-a".into(),
+                    request_id: format!("req-stale-{i}"),
+                    kind,
+                    route_id: "patrol_a".into(),
+                    ..Default::default()
+                },
+                12.0 + i as f64,
+                &insp_ack_pub,
+                &pubs.goal,
+            );
+            let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
+            assert!(!ack.accepted);
+            assert_eq!(ack.reason, "task_id_mismatch");
+            assert_eq!(rt.inspection_exec.status().task_id, b"task-b");
+            assert!(rt.inspection_exec.active());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

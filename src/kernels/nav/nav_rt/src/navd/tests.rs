@@ -710,7 +710,11 @@ fn async_scene_discards_stale_clear() {
     scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud, None, None, 3.0, 3.0);
     assert_eq!(scene.cloud_count(), 0);
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < dl2 && !scene.poll_snapshot() {
+    while std::time::Instant::now() < dl2 {
+        scene.poll_snapshot();
+        if scene.cloud_count() >= 1 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(scene.cloud_count() >= 1);

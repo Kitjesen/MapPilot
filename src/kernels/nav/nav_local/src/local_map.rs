@@ -1727,8 +1727,8 @@ fn trace_rays_batches(
 
 // Trace Pass-2 `dilated_z` radially outward from `robot_xy` to `(target_x, target_y)`.
 // Returns `Some(support_z)` when measured floor heights step down continuously
-// (walkable descending stairs / steep ramps up to ~38 deg) without a shear drop (>0.26 m)
-// or excessive unmeasured gap (>0.42 m); returns `None` for real cliffs/pits.
+// (walkable descending stairs / steep ramps up to ~43.8 deg) without a shear drop
+// (>0.26 m + 1 voxel quantization) or excessive unmeasured gap (>0.42 m); returns `None` for real cliffs/pits.
 #[allow(clippy::too_many_arguments)]
 fn walkable_descent_support_z(
     dilated_z: &[i16],
@@ -1749,10 +1749,11 @@ fn walkable_descent_support_z(
     if target_dist <= 1e-6 {
         return Some(ground_z);
     }
-    const MAX_STEP_DROP_M: f64 = 0.26; // allows 0.24 m riser with 5 cm voxel quantization; rejects >=0.30 m cliffs
+    const MAX_STEP_DROP_M: f64 = 0.26;
     const MAX_STEP_GAP_M: f64 = 0.42;
-    const MAX_DESCENT_SLOPE: f64 = 0.82; // ~39.3 deg envelope
+    const MAX_DESCENT_SLOPE: f64 = 0.96; // ~43.8 deg envelope for 24x28 stairs
     const ROBOT_SUPPORT_R_M: f64 = 0.30;
+    let max_step_drop_m = MAX_STEP_DROP_M + res;
 
     let ux = (target_x - robot_xy[0]) / target_dist;
     let uy = (target_y - robot_xy[1]) / target_dist;
@@ -1799,33 +1800,38 @@ fn walkable_descent_support_z(
             return None;
         }
         let z_s = min_z + (dz_i as f64 + 0.5) * res;
-        if last_z - z_s > MAX_STEP_DROP_M {
+        if last_z - z_s > max_step_drop_m {
             return None;
         }
         if !descending {
             if z_s < ground_z - 0.06 {
                 descending = true;
                 lip_s = last_s;
-                lip_z = last_z;
+                lip_z = last_z.min(ground_z);
             } else {
                 lip_s = s;
-                lip_z = z_s.min(ground_z + 0.18);
+                lip_z = z_s.min(ground_z);
             }
         }
         if descending {
             let total_drop = lip_z - z_s;
             let total_run = (s - lip_s).max(0.0);
-            if total_drop > MAX_STEP_DROP_M + MAX_DESCENT_SLOPE * total_run {
+            if total_drop > max_step_drop_m + MAX_DESCENT_SLOPE * total_run {
                 return None;
             }
             if z_s >= ground_z - 0.04 {
                 descending = false;
                 lip_s = s;
-                lip_z = z_s.min(ground_z + 0.18);
+                lip_z = z_s.min(ground_z);
             }
         }
         last_s = s;
-        last_z = z_s;
+        // Keep descent envelope monotone so a single dilated spike above a tread cannot manufacture a cliff.
+        last_z = if descending {
+            last_z.min(z_s)
+        } else {
+            z_s.min(ground_z)
+        };
         if step >= target_step {
             return Some(z_s);
         }
@@ -7493,6 +7499,192 @@ mod tests {
         }
         assert!(bit_at(&map, &measured, 1.00, 0.90, 0.35), "left cliff missing");
         assert!(bit_at(&map, &measured, 1.00, -0.90, 0.35), "right cliff missing");
+    }
+
+    // Steep 24x28 descending stairs stay clear while unguarded side cliffs remain blocked.
+    #[test]
+    fn negative_obstacle_24x28_stairs_clear_cliff_blocks() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 120,
+            size_y: 80,
+            size_z: 80,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        for ix in -12..=6 {
+            for iy in -13..=13 {
+                push_pt(&mut cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+            }
+        }
+        for s in 1..=6 {
+            let x_start = 0.30 + (s as f64 - 1.0) * 0.28 + 0.06;
+            let x_end = 0.30 + (s as f64) * 0.28;
+            let z = -(s as f64) * 0.24;
+            let mut wx = x_start;
+            while wx <= x_end + 1e-4 {
+                for iy in -13..=13 {
+                    push_pt(&mut cloud, wx, iy as f64 * 0.05, z);
+                }
+                wx += 0.05;
+            }
+        }
+        for ix in -10..=45 {
+            for iy in 16..=36 {
+                let wx = ix as f64 * 0.05;
+                let wy = iy as f64 * 0.05;
+                push_pt(&mut cloud, wx, wy, -1.60);
+                push_pt(&mut cloud, wx, -wy, -1.60);
+            }
+        }
+
+        let meta = map.update([0.0, 0.0, 0.45], &cloud);
+        let mut inflated = vec![0u8; meta.bitmap_bytes];
+        let mut measured = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inflated);
+        map.pack_measured(&mut measured);
+
+        let confirmed = map.overlay_negative_obstacles_live(
+            0.0,
+            [0.0, 0.0],
+            &mut inflated,
+            &mut measured,
+        );
+        assert!(confirmed > 20, "side cliffs must still raise negative obstacles, got {confirmed}");
+
+        let bit_at = |buf: &[u8], wx: f64, wy: f64, wz: f64| -> bool {
+            let (lx, ly, lz) = map.world_to_logical(wx, wy, wz).unwrap();
+            let lin = (lz * map.sy + ly) * map.sx + lx;
+            (buf[lin >> 3] & (1u8 << (lin & 7))) != 0
+        };
+        for ix in 7..=39 {
+            let wx = ix as f64 * 0.05;
+            for &wy in &[-0.30, 0.0, 0.30] {
+                assert!(
+                    !bit_at(&measured, wx, wy, 0.35) && !bit_at(&inflated, wx, wy, 0.35),
+                    "24x28 descending stair blocked at ({wx:.2}, {wy:.2})"
+                );
+            }
+        }
+        assert!(bit_at(&measured, 1.00, 0.90, 0.35), "left cliff missing");
+        assert!(bit_at(&measured, 1.00, -0.90, 0.35), "right cliff missing");
+    }
+
+    // Quantized 24x32 descending stairs with a +7 cm noisy riser voxel stay clear while side cliffs and 0.40 m drops block.
+    #[test]
+    fn neg_obs_24x32_noisy_riser_clear() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 120,
+            size_y: 80,
+            size_z: 80,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.25,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let mut cloud = Vec::new();
+        // Step 2 (x in [1.12, 1.44], z = 0.48)
+        let mut wx = 1.12;
+        while wx <= 1.44 + 1e-4 {
+            for iy in -13..=13 {
+                push_pt(&mut cloud, wx, iy as f64 * 0.05, 0.48);
+            }
+            wx += 0.05;
+        }
+        // Noisy +7 cm riser voxels on Step 2 lip.
+        push_pt(&mut cloud, 1.13, -0.25, 0.551);
+        push_pt(&mut cloud, 1.13, -0.20, 0.551);
+        // Step 1 (x in [0.80, 1.12], z = 0.225)
+        let mut wx = 0.80;
+        while wx <= 1.12 + 1e-4 {
+            for iy in -13..=13 {
+                push_pt(&mut cloud, wx, iy as f64 * 0.05, 0.225);
+            }
+            wx += 0.05;
+        }
+        // Floor (x in [-0.20, 0.80], z = 0.0)
+        let mut wx = -0.20;
+        while wx <= 0.80 + 1e-4 {
+            for iy in -13..=13 {
+                push_pt(&mut cloud, wx, iy as f64 * 0.05, 0.0);
+            }
+            wx += 0.05;
+        }
+        // Side cliffs (x in [-0.20, 1.50], |y| in [0.85, 1.60], z = -1.60)
+        for ix in -4..=30 {
+            let x = ix as f64 * 0.05;
+            for iy in 17..=32 {
+                let y = iy as f64 * 0.05;
+                push_pt(&mut cloud, x, y, -1.60);
+                push_pt(&mut cloud, x, -y, -1.60);
+            }
+        }
+        let meta = map.update([1.55, 0.0, 1.18], &cloud);
+        let mut inflated = vec![0u8; meta.bitmap_bytes];
+        let mut measured = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inflated);
+        map.pack_measured(&mut measured);
+
+        let confirmed = map.overlay_negative_obstacles_live(
+            0.525,
+            [1.36, 0.0],
+            &mut inflated,
+            &mut measured,
+        );
+        assert!(confirmed > 10, "side cliffs should trigger negative obstacles, got {confirmed}");
+
+        let bit_at = |buf: &[u8], wx: f64, wy: f64, wz: f64| -> bool {
+            let (lx, ly, lz) = map.world_to_logical(wx, wy, wz).unwrap();
+            let lin = (lz * map.sy + ly) * map.sx + lx;
+            (buf[lin >> 3] & (1u8 << (lin & 7))) != 0
+        };
+        for ix in 4..=21 {
+            let x = ix as f64 * 0.05;
+            for &y in &[-0.30, -0.20, 0.0, 0.30] {
+                assert!(
+                    !bit_at(&measured, x, y, 0.875) && !bit_at(&inflated, x, y, 0.875),
+                    "24x32 noisy riser stair blocked at ({x:.2}, {y:.2})"
+                );
+            }
+        }
+        assert!(bit_at(&measured, 0.80, 0.95, 0.875), "left cliff missing");
+        assert!(bit_at(&measured, 0.80, -0.95, 0.875), "right cliff missing");
+
+        // Case B: flat floor dropping sheerly to -0.40 m must still block.
+        let mut drop_map = LocalObstacleMap::new(cfg).unwrap();
+        let mut drop_cloud = Vec::new();
+        for ix in -12..=12 {
+            for iy in -12..=12 {
+                push_pt(&mut drop_cloud, ix as f64 * 0.05, iy as f64 * 0.05, 0.0);
+            }
+        }
+        for ix in 15..=28 {
+            for iy in -10..=10 {
+                push_pt(&mut drop_cloud, ix as f64 * 0.05, iy as f64 * 0.05, -0.40);
+            }
+        }
+        let dmeta = drop_map.update([0.0, 0.0, 0.45], &drop_cloud);
+        let mut dinf = vec![0u8; dmeta.bitmap_bytes];
+        let mut dmeas = vec![0u8; dmeta.bitmap_bytes];
+        drop_map.pack_inflated(&mut dinf);
+        drop_map.pack_measured(&mut dmeas);
+        let dconfirmed = drop_map.overlay_negative_obstacles_live(
+            0.0,
+            [0.0, 0.0],
+            &mut dinf,
+            &mut dmeas,
+        );
+        assert!(dconfirmed > 5, "0.40 m sheer drop must still block, got {dconfirmed}");
     }
 
     // A narrow flat-floor trench must still be flagged as a negative obstacle (never bridged).

@@ -761,22 +761,26 @@ impl LocalEsdf3d {
         let scan_res = grid.resolution();
         let mut any_band_occupied = false;
 
+        let (clearance_below, clearance_above) = Self::layer_clearances(view);
         if check_obs && sx_i > 0 && sy_i > 0 && sz_i > 0 && scan_res.is_finite() && scan_res > 0.0 {
             let sx = sx_i as usize;
             let sy = sy_i as usize;
             let sz = sz_i as usize;
             let aabb_min = grid.aabb_min();
-            let clearance_below = grid.clearance_below().max(0.0);
-            let clearance_above = grid.clearance_above().max(0.0);
             let half_scan = 0.5 * scan_res;
             let cell_count = grid.cell_count();
-            let has_measured =
-                !view.bits.measured.is_empty() && view.bits.measured.len() * 8 >= cell_count;
+            let has_layers = view.has_surface_layers();
+            let source_bits = if has_layers {
+                view.obstacle_bits
+            } else {
+                view.bits.measured
+            };
+            let has_source = !source_bits.is_empty() && source_bits.len() * 8 >= cell_count;
 
             let mut measured_hits = 0usize;
-            if has_measured && !self.used_inflated_fallback {
+            if has_source && !self.used_inflated_fallback {
                 measured_hits = self.stamp_measured_voxels(
-                    view.bits.measured,
+                    source_bits,
                     sx,
                     sy,
                     sz,
@@ -795,10 +799,12 @@ impl LocalEsdf3d {
             // Fallback ONLY for synthetic grids whose `measured` bitmap is absent or globally
             // empty; never trigger inflated fallback on real maps merely because no raw obstacle
             // falls inside the local ESDF window while a far wall's inflated halo touches the edge.
-            let allow_inflated = self.used_inflated_fallback
-                || (measured_hits == 0
-                    && (fresh_window || self.col_occ.iter().all(|&c| c == 0))
-                    && (!has_measured || !bitmap_has_any_bit(view.bits.measured)));
+            // Skip fallback when 3D surface layers are active: empty `obstacle_bits` means no obstacles.
+            let allow_inflated = !has_layers
+                && (self.used_inflated_fallback
+                    || (measured_hits == 0
+                        && (fresh_window || self.col_occ.iter().all(|&c| c == 0))
+                        && (!has_source || !bitmap_has_any_bit(source_bits))));
             if allow_inflated
                 && !view.bits.inflated.is_empty()
                 && view.bits.inflated.len() * 8 >= cell_count
@@ -820,8 +826,6 @@ impl LocalEsdf3d {
         }
 
         if !no_go.is_empty() {
-            let clearance_below = grid.clearance_below().max(0.0);
-            let clearance_above = grid.clearance_above().max(0.0);
             let pad_xy = if self.used_inflated_fallback {
                 grid.cylinder_radius().max(0.0)
             } else {
@@ -859,6 +863,26 @@ impl LocalEsdf3d {
             (0.5 * scan_res.clamp(0.0, self.res as f64)) as f32
         };
         self.solve_layers(active_mask, new_lo, new_hi, surface_offset_m);
+    }
+
+    fn layer_clearances(view: &ScanGridView<'_>) -> (f64, f64) {
+        let grid = view.grid;
+        if view.has_surface_layers() {
+            let p = grid.body_profile().unwrap_or_default();
+            (
+                (p.support_height_m - p.wheel_ground_margin_m)
+                    .max(grid.clearance_below())
+                    .max(0.0),
+                p.upper_clearance_above_m
+                    .max(grid.clearance_above())
+                    .max(0.0),
+            )
+        } else {
+            (
+                grid.clearance_below().max(0.0),
+                grid.clearance_above().max(0.0),
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2768,5 +2792,105 @@ mod tests {
         assert!(!fp.inside_safe_xy(1.5, 0.0, 0.30));
         assert!(esdf.inside_safe_xy([0.5, 0.0, 0.45], 0.30));
         assert!(!esdf.inside_safe_xy([1.5, 0.0, 0.45], 0.30));
+    }
+
+    #[test]
+    fn esdf_with_surface_layers_sees_box_below_base_and_ignores_stairs() {
+        use lingtu_nav_geom::scan_grid::BodyProfile3d;
+
+        let (sx, sy, sz, res) = (120usize, 120usize, 32usize, 0.05);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut inf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+
+        // Stairs in x in [0.50, 2.00]: populated in `inflated` & `support_bits`, empty `obstacle_bits`.
+        for ix in ((0.50 - (-3.0)) / res) as usize..=((2.00 - (-3.0)) / res) as usize {
+            let x = -3.0 + (ix as f64 + 0.5) * res;
+            let z = (((x - 0.50) / 0.28).floor() + 1.0) * 0.24;
+            let iz = ((z - (-0.20)) / res).round().clamp(0.0, (sz - 1) as f64) as usize;
+            for iy in 50..70 {
+                set_voxel(&mut meas, sx, sy, ix, iy, iz);
+                set_voxel(&mut inf, sx, sy, ix, iy, iz);
+                set_voxel(&mut sup, sx, sy, ix, iy, iz);
+            }
+        }
+
+        let mut cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.05,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.0, 0.0, 0.44],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: sx as i32,
+            size_y: sy as i32,
+            size_z: sz as i32,
+            resolution: res,
+            aabb_min: [-3.0, -3.0, -0.20],
+            aabb_max: [3.0, 3.0, 1.40],
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let _ = &mut cfg;
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
+            .with_body_profile(BodyProfile3d::default());
+        let mut esdf = LocalEsdf3d::new(LocalEsdf3dConfig {
+            resolution_m: 0.05,
+            size_x: 64,
+            size_y: 64,
+            size_z: 12,
+            z_min_offset_m: -0.20,
+        });
+        let view_clean = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf);
+        esdf.rebuild(&view_clean, [0.40, 0.0, 0.44], 1, 0);
+        let fp_clean = esdf.flat_plane([0.40, 0.0, 0.44]).expect("clean plane");
+        assert!(
+            (fp_clean.distance_local(0.80, 0.0) - esdf.max_dist_m()).abs() < 1e-4,
+            "clean stairs must stay max_dist_m without falling back to inflated"
+        );
+
+        // Stamp a 15 cm tall box voxel at (x=0.80, y=0.0, z=0.15) into obstacle_bits:
+        // despite clearance_below=0.05, body_profile extends ESDF down to wheel margin.
+        let bx = ((0.80 - (-3.0)) / res) as usize;
+        let by = ((0.0 - (-3.0)) / res) as usize;
+        let bz = ((0.15 - (-0.20)) / res) as usize;
+        set_voxel(&mut obs, sx, sy, bx, by, bz);
+        let view_box = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf);
+        esdf.rebuild(&view_box, [0.0, 0.0, 0.44], 2, 0);
+        let fp_box = esdf.flat_plane([0.0, 0.0, 0.44]).expect("box plane");
+        assert!(
+            fp_box.distance_local(0.80, 0.0) < 0.05,
+            "15 cm floor box must appear in ESDF at torso height 0.44 m, got {}",
+            fp_box.distance_local(0.80, 0.0)
+        );
     }
 }

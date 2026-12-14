@@ -10,5 +10,7 @@ pub mod esdf_3d;
 pub mod local_map;
 #[forbid(unsafe_code)]
 pub mod motion_layer;
+#[forbid(unsafe_code)]
+pub mod surface_classify;
 
 pub(crate) mod worker_pool;

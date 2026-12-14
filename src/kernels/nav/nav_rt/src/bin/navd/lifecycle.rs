@@ -102,11 +102,7 @@ impl NavdRuntime {
         let mut columns = self.scene.take_observed_clear_columns();
         if force {
             if let Some((pos, _)) = self.pose {
-                let support_h = self
-                    .cfg
-                    .octo_options
-                    .support_height_m
-                    .max(self.cfg.collision_clearance_below_m + 0.18);
+                let support_h = self.cfg.effective_support_height_m();
                 let ground_z = pos[2] - support_h;
                 let (_, fresh_clear) =
                     self.scene
@@ -132,11 +128,7 @@ impl NavdRuntime {
         let Some((pos, _)) = self.pose else {
             return;
         };
-        let support_h = self
-            .cfg
-            .octo_options
-            .support_height_m
-            .max(self.cfg.collision_clearance_below_m + 0.18);
+        let support_h = self.cfg.effective_support_height_m();
         let ground_z = pos[2] - support_h;
         self.scene
             .request_clear_columns(self.last_sensor_origin, ground_z);
@@ -569,6 +561,7 @@ impl NavdRuntime {
     pub(super) fn reset_goal_executors(&mut self) {
         self.tracker.clear();
         self.mppi_local.reset();
+        self.smoother.reset();
         self.nav_fsm.reset();
         self.recovery.reset_history();
         self.blockage_gate.reset();

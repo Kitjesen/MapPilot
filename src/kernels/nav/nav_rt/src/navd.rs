@@ -44,8 +44,9 @@ use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
 use lingtu_nav_core::scan_grid::{
-    LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
+    BodyProfile3d, LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
 };
+use lingtu_nav_core::surface_classify::{LocalSurfaceClassifier, LocalSurfaceConfig};
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 use crate::depth_supplement::{DepthConfig, DepthFrame, DepthIntrinsics, DepthStats};
@@ -126,6 +127,13 @@ pub struct NavdConfig {
     pub turn_half_extents_m: Option<[f64; 2]>,
     pub collision_clearance_below_m: f64,
     pub collision_clearance_above_m: f64,
+    pub max_step_height_m: f64,
+    pub min_tread_depth_m: f64,
+    pub max_climb_pitch_rad: f64,
+    pub lower_body_half_length_m: f64,
+    pub lower_body_half_width_m: f64,
+    pub wheelbase_half_length_m: f64,
+    pub track_half_width_m: f64,
     pub sensor_offset_x_m: f64,
     pub sensor_offset_y_m: f64,
     pub sensor_offset_z_m: f64,
@@ -210,6 +218,13 @@ impl Default for NavdConfig {
             turn_half_extents_m: None,
             collision_clearance_below_m: 0.20,
             collision_clearance_above_m: 0.80,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            lower_body_half_length_m: 0.0,
+            lower_body_half_width_m: 0.0,
+            wheelbase_half_length_m: 0.0,
+            track_half_width_m: 0.0,
             sensor_offset_x_m: 0.0,
             sensor_offset_y_m: 0.0,
             sensor_offset_z_m: 0.35,
@@ -476,6 +491,27 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M")? {
             cfg.collision_clearance_above_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MAX_STEP_HEIGHT_M")? {
+            cfg.max_step_height_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MIN_TREAD_DEPTH_M")? {
+            cfg.min_tread_depth_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MAX_CLIMB_PITCH_RAD")? {
+            cfg.max_climb_pitch_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M")? {
+            cfg.lower_body_half_length_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M")? {
+            cfg.lower_body_half_width_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_WHEELBASE_HALF_LENGTH_M")? {
+            cfg.wheelbase_half_length_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_TRACK_HALF_WIDTH_M")? {
+            cfg.track_half_width_m = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")?
             .or(env_f64("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M")?)
@@ -1156,10 +1192,91 @@ impl NavdConfig {
         cfg
     }
 
+    pub fn effective_support_height_m(&self) -> f64 {
+        if self.octo_options.support_height_m.is_finite() && self.octo_options.support_height_m > 0.05 {
+            self.octo_options.support_height_m
+        } else {
+            self.collision_clearance_below_m + 0.18
+        }
+    }
+
+    pub fn effective_lower_half_length_m(&self) -> f64 {
+        let base = if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
+            self.lower_body_half_length_m
+        } else {
+            (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25)
+        };
+        self.turn_half_extents_m.map_or(base, |e| base.max(e[0]))
+    }
+
+    pub fn effective_lower_half_width_m(&self) -> f64 {
+        let base = if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
+            self.lower_body_half_width_m
+        } else {
+            self.collision_cylinder_radius_m.max(0.18)
+        };
+        self.turn_half_extents_m.map_or(base, |e| base.max(e[1]))
+    }
+
+    pub fn body_profile_3d(&self) -> BodyProfile3d {
+        let base_hl = if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
+            self.lower_body_half_length_m
+        } else {
+            (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25)
+        };
+        let base_hw = if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
+            self.lower_body_half_width_m
+        } else {
+            self.collision_cylinder_radius_m.max(0.18)
+        };
+        let lower_hl = self.effective_lower_half_length_m();
+        let lower_hw = self.effective_lower_half_width_m();
+        let wheelbase_half_m = if self.wheelbase_half_length_m.is_finite() && self.wheelbase_half_length_m > 0.0 {
+            self.wheelbase_half_length_m
+        } else {
+            (base_hl * 0.80).max(0.18)
+        };
+        let track_half_m = if self.track_half_width_m.is_finite() && self.track_half_width_m > 0.0 {
+            self.track_half_width_m
+        } else {
+            (base_hw * 0.72).max(0.14)
+        };
+        let support_h = self.effective_support_height_m();
+        let upper_hl = (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.30);
+        let upper_hw = self.collision_cylinder_radius_m.max(0.20);
+        let (upper_half_length_m, upper_half_width_m) = self
+            .turn_half_extents_m
+            .map_or((upper_hl, upper_hw), |e| (upper_hl.max(e[0]), upper_hw.max(e[1])));
+        BodyProfile3d {
+            support_height_m: support_h,
+            upper_half_length_m,
+            upper_half_width_m,
+            upper_clearance_below_m: self.collision_clearance_below_m.max(0.05),
+            upper_clearance_above_m: self.collision_clearance_above_m.max(0.25),
+            lower_half_length_m: lower_hl,
+            lower_half_width_m: lower_hw,
+            wheel_ground_margin_m: 0.06,
+            wheelbase_half_m,
+            track_half_m,
+            max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
+            max_climb_pitch_rad: self.max_climb_pitch_rad.clamp(0.35, 0.90),
+        }
+    }
+
+    pub fn local_surface_config(&self) -> LocalSurfaceConfig {
+        let support_h = self.effective_support_height_m();
+        LocalSurfaceConfig {
+            support_height_m: support_h,
+            headroom_m: (support_h + self.collision_clearance_above_m.max(0.25)).max(0.55),
+            max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
+            min_tread_depth_m: self.min_tread_depth_m.clamp(0.12, 0.40),
+            max_climb_pitch_rad: self.max_climb_pitch_rad.clamp(0.35, 0.90),
+            max_occluded_bridge_m: (self.min_tread_depth_m * 2.0).clamp(0.32, 0.50),
+        }
+    }
+
     fn support_height_m(&self) -> f64 {
-        self.octo_options
-            .support_height_m
-            .max(self.collision_clearance_below_m + 0.18)
+        self.effective_support_height_m()
     }
 
     pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
@@ -1168,10 +1285,20 @@ impl NavdConfig {
             .map(|v| v.min(self.max_speed_mps))
             .unwrap_or(self.max_speed_mps)
             .clamp(0.10, 2.5);
+        let explicit_lower = self.lower_body_half_length_m.is_finite()
+            && self.lower_body_half_length_m > 0.0
+            && self.lower_body_half_width_m.is_finite()
+            && self.lower_body_half_width_m > 0.0;
+        let rect_half_extents = if explicit_lower {
+            let bp = self.body_profile_3d();
+            Some([bp.lower_half_length_m, bp.lower_half_width_m])
+        } else {
+            self.turn_half_extents_m
+        };
         Mppi3dConfig {
             max_speed_mps: max_speed,
             min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
-            max_lateral_mps: (0.35 * max_speed).clamp(0.12, 0.35),
+            max_lateral_mps: (0.65 * max_speed).clamp(0.28, 0.42),
             max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
             max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
             max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
@@ -1179,7 +1306,7 @@ impl NavdConfig {
             heading_align_exit_rad: self.heading_align_exit_rad,
             acceptance_radius_m: acceptance_radius_m.max(0.05),
             height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
-            rect_half_extents: self.turn_half_extents_m,
+            rect_half_extents,
             support_height_m: self.support_height_m(),
             ..Mppi3dConfig::default()
         }

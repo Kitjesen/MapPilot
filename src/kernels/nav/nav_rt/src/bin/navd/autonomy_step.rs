@@ -117,19 +117,16 @@ impl NavdRuntime {
                         .active_goal
                         .as_ref()
                         .is_some_and(|g| ref_route_on_stair(pos, &g.reference_path_flat));
-                    let support_h = self
-                        .cfg
-                        .octo_options
-                        .support_height_m
-                        .max(self.cfg.collision_clearance_below_m + 0.18);
+                    let support_h = self.cfg.effective_support_height_m();
                     self.recovery
                         .set_goal_hint(self.active_goal.as_ref().map(|g| recovery_goal_hint(g, pos)));
                     let max_yaw = self.cfg.max_yaw_rate_rad_s;
                     // Task limits can change mid-recovery. Select an executable leg
                     // before the final safety gate caps the command.
-                    let motion = self.cfg.mppi_config(self.cfg.goal_reached_m, self.task_speed_limit);
+                    let speed_lim = self.autonomy_speed_limit();
+                    let motion = self.cfg.mppi_config(self.cfg.goal_reached_m, speed_lim);
                     self.recovery.set_drive(&motion.actuator, motion.max_lateral_mps);
-                    let limit = self.cfg.base_safety_config(false, self.task_speed_limit);
+                    let limit = self.cfg.base_safety_config(false, speed_lim);
                     let max_lin = self.cfg.recovery_translation_speed_mps.min(limit.max_speed_mps);
                     let step = self.scene.with_recovery_view(
                         pos,
@@ -240,7 +237,7 @@ impl NavdRuntime {
                                 g.acceptance_radius_m,
                             )
                         };
-                        let mut mppi_cfg = self.cfg.mppi_config(radius, self.task_speed_limit);
+                        let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit());
                         mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
                         let prev_detour_side = self.mppi_local.detour_side();
                         let mppi_outcome = {
@@ -348,7 +345,7 @@ impl NavdRuntime {
                         }
                     } else {
                         self.tracker.project_cursor(pos, self.cfg.waypoint_reached_m);
-                        match self.tracker.step(pos, yaw, &self.cfg, self.task_speed_limit) {
+                        match self.tracker.step(pos, yaw, &self.cfg, self.autonomy_speed_limit()) {
                             TrackOutcome::Follow { twist, progress } => {
                                 self.progress = progress;
                                 self.execution_state = enums::NavigationExecutionState::FOLLOWING;

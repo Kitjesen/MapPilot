@@ -9,20 +9,21 @@
 use lingtu_nav_core::control::{linear_speed, LtNavCmdSafetyDecision, LtNavTwist};
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dConfig, Mppi3dController, Mppi3dStepOutcome};
-use lingtu_nav_core::scan_grid::ScanGridView;
+use lingtu_nav_core::scan_grid::{ScanGridView, SupportQuery};
 
 use crate::geofence::GeofenceStore;
-use crate::navd::{normalize_angle, NavScene, NavdConfig};
+use crate::navd::{combine_stair_pitch, normalize_angle, NavScene, NavdConfig};
 
 #[cfg(test)]
 use crate::navd::ObstacleScene3D;
 
 const MIN_ASSIST_SPEED_MPS: f64 = 0.05;
 const MANUAL_YAW_OVERRIDE_RPS: f64 = 0.15;
+const MANUAL_DIR_CHANGE_RAD: f64 = 0.55;
 const REJOIN_PROBE_PERIOD_S: f64 = 0.80;
 const MIN_DETOUR_REPLAN_S: f64 = 0.70;
 const SIDE_MEMORY_S: f64 = 1.5;
-const LOOKAHEAD_STEP_M: f64 = 0.15;
+const LOOKAHEAD_STEP_M: f64 = 0.14;
 const PATH_LOOKAHEAD_M: f64 = 0.75;
 const CLEAR_ALIGN_TOL_RAD: f64 = 0.08;
 const CORRIDOR_REJOIN_TOL_M: f64 = 0.18;
@@ -31,6 +32,9 @@ const MAX_CARROT_PLANS_PER_TICK: usize = 4;
 const MAX_CENTER_CARROTS: usize = 2;
 const MAX_ASTAR_TRIES_PER_PLAN: usize = 2;
 const REJOIN_BLOCKED_HOLD_S: f64 = 1.5;
+const REJOIN_DWELL_S: f64 = 0.30;
+const DEAD_END_RELEASE_S: f64 = 0.40;
+const DEAD_END_CONFIRM_S: f64 = 0.20;
 const MAX_DETOUR_HEADING_RAD: f64 = 1.75; // ~100 deg: never U-turn backward on forward stick
 const MAX_DETOUR_BACKTRACK_M: f64 = 0.25;
 const MIN_ARC_FREE_M: f64 = 0.70;
@@ -53,6 +57,8 @@ pub struct TeleopAvoidPlanner {
     preferred_side: f64,
     /// World travel heading locked while rounding an obstacle under steady forward stick.
     anchor_yaw: Option<f64>,
+    /// Operator body-frame stick angle locked at detour start so strafe/direction changes release old anchors.
+    anchor_cmd_angle: Option<f64>,
     /// World origin of the travel corridor line locked when a detour begins.
     anchor_pos: Option<[f64; 3]>,
     /// Body-frame stick angle stopped by final safety or opposed by a margin escape.
@@ -74,6 +80,13 @@ pub struct TeleopAvoidPlanner {
     last_avoid_s: f64,
     rejoin_blocked_until_s: Option<f64>,
     rejoin_miss_count: u8,
+    dead_end_latched: bool,
+    dead_end_since_s: Option<f64>,
+    dead_end_clear_since_s: Option<f64>,
+    rejoin_clear_since_s: Option<f64>,
+    last_mode: &'static str,
+    last_cmd: Option<LtNavTwist>,
+    last_cmd_s: f64,
 }
 
 impl TeleopAvoidPlanner {
@@ -84,6 +97,7 @@ impl TeleopAvoidPlanner {
         self.blocked_stick = None;
         self.escape_sector = None;
         self.anchor_yaw = None;
+        self.anchor_cmd_angle = None;
         self.anchor_pos = None;
         self.clear_detour();
         self.esdf.invalidate();
@@ -94,10 +108,111 @@ impl TeleopAvoidPlanner {
         self.last_avoid_s = -10.0;
         self.rejoin_blocked_until_s = None;
         self.rejoin_miss_count = 0;
+        self.dead_end_latched = false;
+        self.dead_end_since_s = None;
+        self.dead_end_clear_since_s = None;
+        self.rejoin_clear_since_s = None;
+        self.last_mode = "";
+        self.last_cmd = None;
+        self.last_cmd_s = 0.0;
     }
 
     pub fn reset_command_shaper(&mut self) {
         self.mppi.reset_shaper();
+        self.last_cmd = Some(LtNavTwist::default());
+    }
+
+    fn shape_assist_cmd(
+        &mut self,
+        target: LtNavTwist,
+        mono_s: f64,
+        linear_decel: f64,
+        yaw_decel: f64,
+        min_motion_speed_mps: f64,
+    ) -> LtNavTwist {
+        let Some(prev) = self.last_cmd else {
+            self.last_cmd = Some(target);
+            self.last_cmd_s = mono_s;
+            return target;
+        };
+        let dt = mono_s - self.last_cmd_s;
+        if !dt.is_finite() || dt <= 0.0 || dt > 0.25 {
+            self.last_cmd = Some(target);
+            self.last_cmd_s = mono_s;
+            return target;
+        }
+        let acc_xy = 1.6_f64.min(linear_decel);
+        let decel_xy = linear_decel.clamp(2.0, 3.0);
+        let acc_wz = yaw_decel.clamp(2.2, 3.2);
+        let step_axis = |cur: f64, des: f64| -> f64 {
+            let decel = des.abs() < cur.abs() || (des * cur) < 0.0;
+            let rate = if decel { decel_xy } else { acc_xy };
+            let step = rate * dt;
+            cur + (des - cur).clamp(-step, step)
+        };
+        let dw = (target.wz - prev.wz).clamp(-acc_wz * dt, acc_wz * dt);
+        let mut out = LtNavTwist {
+            vx: step_axis(prev.vx, target.vx),
+            vy: step_axis(prev.vy, target.vy),
+            wz: prev.wz + dw,
+        };
+        let min_lin = min_motion_speed_mps.max(0.03);
+        let prev_lin = linear_speed(prev);
+        let target_lin = linear_speed(target);
+        let out_lin = linear_speed(out);
+        if prev_lin < min_lin && target_lin >= min_lin && out_lin < min_lin + 0.015 {
+            // Clear command-safety deadband on first ramp tick from rest at high tick rates.
+            let start_lin = (min_lin + 0.015).min(target_lin);
+            let scale = start_lin / target_lin;
+            out.vx = target.vx * scale;
+            out.vy = target.vy * scale;
+        } else if target_lin < min_lin && out_lin < min_lin && out.wz.abs() < 1e-4 {
+            out = LtNavTwist::default();
+        }
+        self.last_cmd = Some(out);
+        self.last_cmd_s = mono_s;
+        out
+    }
+
+    fn hold_dead_end_stop(&mut self, mono_s: f64) -> TeleopAvoidOutcome {
+        self.clear_detour();
+        self.last_mode = "dead_end_stop";
+        let zero = LtNavTwist::default();
+        self.last_cmd = Some(zero);
+        self.last_cmd_s = mono_s;
+        TeleopAvoidOutcome {
+            cmd: zero,
+            active: true,
+            replanned: false,
+            local_path: None,
+            reason: "dead_end_stop",
+            margin_escaping: false,
+            using_spline: false,
+        }
+    }
+
+    fn latch_dead_end(&mut self, mono_s: f64) -> TeleopAvoidOutcome {
+        self.dead_end_latched = true;
+        self.dead_end_since_s = None;
+        self.dead_end_clear_since_s = None;
+        self.rejoin_clear_since_s = None;
+        self.hold_dead_end_stop(mono_s)
+    }
+
+    fn hold_escape_stop(&mut self, mono_s: f64) -> TeleopAvoidOutcome {
+        self.last_mode = "teleop_3d_escape";
+        let zero = LtNavTwist::default();
+        self.last_cmd = Some(zero);
+        self.last_cmd_s = mono_s;
+        TeleopAvoidOutcome {
+            cmd: zero,
+            active: true,
+            replanned: false,
+            local_path: None,
+            reason: "teleop_3d_escape",
+            margin_escaping: false,
+            using_spline: false,
+        }
     }
 
     pub fn observe_safety(
@@ -285,14 +400,30 @@ impl TeleopAvoidPlanner {
             0.05
         };
         let reaction_s = cfg.teleop_cmd_max_age_s.max(tick_dt);
+        let measured_reaction_s = (2.0 * tick_dt).clamp(0.05, 0.10).min(reaction_s);
         let step_dt = tick_dt.max(0.10);
 
-        if op_cmd.wz.abs() > MANUAL_YAW_OVERRIDE_RPS {
-            self.preferred_side = op_cmd.wz.signum();
+        let cmd_angle = op_cmd.vy.atan2(op_cmd.vx);
+        let dir_changed = self.anchor_yaw.is_some()
+            && self
+                .anchor_cmd_angle
+                .is_some_and(|prev| normalize_angle(cmd_angle - prev).abs() > MANUAL_DIR_CHANGE_RAD);
+        if op_cmd.wz.abs() > MANUAL_YAW_OVERRIDE_RPS || dir_changed {
+            self.preferred_side = if op_cmd.wz.abs() > MANUAL_YAW_OVERRIDE_RPS {
+                op_cmd.wz.signum()
+            } else {
+                0.0
+            };
             self.anchor_yaw = None;
+            self.anchor_cmd_angle = None;
             self.anchor_pos = None;
             self.rejoin_blocked_until_s = None;
             self.rejoin_miss_count = 0;
+            self.dead_end_latched = false;
+            self.dead_end_since_s = None;
+            self.dead_end_clear_since_s = None;
+            self.rejoin_clear_since_s = None;
+            self.last_mode = "";
             self.last_detour_failed = false;
             self.detour_retry_count = 0;
             self.clear_detour();
@@ -300,87 +431,193 @@ impl TeleopAvoidPlanner {
 
         let stick_angle = op_cmd.vy.atan2(op_cmd.vx);
         let move_yaw = normalize_angle(yaw + stick_angle);
-        let support_h = cfg
-            .octo_options
-            .support_height_m
-            .max(cfg.collision_clearance_below_m + 0.18);
+        let support_h = cfg.effective_support_height_m();
         let lookahead_m = (cmd_speed * 1.4).clamp(0.95, 1.55);
         let (s_cur, lat_err) = match (self.anchor_pos, self.anchor_yaw) {
             (Some(anc_pos), Some(anc_yaw)) => corridor_frame(anc_pos, anc_yaw, pos),
             _ => (0.0, 0.0),
         };
 
-        let measured_reaction = tick_dt.clamp(0.02, 0.08).min(reaction_s);
-        let (eff_pitch, measured_blocked, straight_blocked, anchor_clear, raw_rejoin_clear, in_margin, brake_blocked, has_preds) =
-            scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
-                let Some(g) = view else {
-                    return (base_pitch, false, false, true, false, false, false, false);
-                };
-                let eff_pitch = if base_pitch.abs() > 0.08 {
-                    base_pitch
-                } else {
-                    let entry = g.stair_entry_pitch(pos, move_yaw, support_h);
-                    if entry.abs() > 0.08 { entry } else { base_pitch }
-                };
-                let pitched = eff_pitch.abs() > 0.08;
-                let m_occ = if pitched {
-                    let (sy, cy) = yaw.sin_cos();
-                    g.cylinder_occupancy_pitched(pos, yaw, cy, sy, g.cylinder_offset() * eff_pitch.sin()) != 0
-                } else {
-                    !g.turn_clear(pos, yaw, yaw)
-                };
-                let measured_non_finite = measured_valid
-                    && (!measured.vx.is_finite() || !measured.vy.is_finite() || !measured.wz.is_finite());
-                let m_blk = measured_non_finite
-                    || (measured_valid
-                        && (linear_speed(measured) > 0.06 || measured.wz.abs() > 0.12)
-                        && g.direct_braking_occupancy(
-                            pos,
-                            yaw,
-                            eff_pitch,
-                            support_h,
-                            measured.vx,
-                            measured.vy,
-                            measured.wz,
-                            measured_reaction,
-                            linear_decel,
-                            yaw_decel,
-                        ) != 0);
-                let cmd_braking_blk = g.direct_braking_occupancy(
-                    pos,
-                    yaw,
-                    eff_pitch,
-                    support_h,
-                    op_cmd.vx,
-                    op_cmd.vy,
-                    op_cmd.wz,
-                    reaction_s,
-                    linear_decel,
-                    yaw_decel,
-                ) != 0;
-                let fwd_blk = cmd_braking_blk
-                    || !arc_is_clear(&g, pos, yaw, op_cmd, lookahead_m, support_h);
-                let anc_clr = match self.anchor_yaw {
-                    Some(anc) => ray_is_clear(&g, pos, anc, lookahead_m, support_h),
-                    None => !fwd_blk,
-                };
-                let rej_clr = match (self.anchor_pos, self.anchor_yaw) {
-                    (Some(anc_pos), Some(anc_yaw))
-                        if lat_err.abs() > CORRIDOR_REJOIN_TOL_M
-                            && lat_err.abs() <= MAX_CORRIDOR_REJOIN_LAT_M =>
-                    {
-                        [2.0, 2.6, 1.5].into_iter().any(|fwd| {
-                            let mut pt = corridor_point(anc_pos, anc_yaw, s_cur + fwd, 0.0, pos[2]);
-                            pt[2] = surface_z_along(&g, pos, [pt[0], pt[1]], support_h);
-                            g.pose_clear(pt, anc_yaw)
-                                && !g.prediction_intersects(pt, anc_yaw, pt, anc_yaw)
-                        })
+        let (
+            measured_blocked,
+            straight_blocked,
+            anchor_clear,
+            raw_rejoin_clear,
+            in_margin,
+            eff_pitch,
+            detour_pitch,
+            has_layers,
+            bp_half_extents,
+            brake_blocked,
+            has_preds,
+        ) = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+            let Some(g) = view else {
+                return (
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    base_pitch,
+                    base_pitch,
+                    false,
+                    None,
+                    false,
+                    false,
+                );
+            };
+            let ahead_pitch = g.estimate_forward_pitch(pos, yaw, support_h);
+            let eff_pitch = combine_stair_pitch(base_pitch, ahead_pitch);
+            let bp = g.grid.body_profile();
+            let has_layers = g.has_surface_layers() && bp.is_some();
+            let bp_half_extents = if has_layers {
+                bp.map(|b| [b.lower_half_length_m, b.lower_half_width_m])
+            } else {
+                None
+            };
+            let m_occ = if has_layers {
+                match g.query_4wheel_support_pitched([pos[0], pos[1]], yaw, pos[2], eff_pitch) {
+                    SupportQuery::Supported(sp) => {
+                        g.full_body_occupancy_3d(pos, yaw, sp.pitch, sp.roll) != 0
                     }
-                    _ => false,
-                };
-                (eff_pitch, m_blk, fwd_blk, anc_clr, rej_clr, m_occ, cmd_braking_blk,
-                    !g.grid.predictions().is_empty())
-            });
+                    SupportQuery::Unobserved => {
+                        g.full_body_occupancy_3d(pos, yaw, eff_pitch, 0.0) != 0
+                    }
+                    SupportQuery::Blocked => true,
+                }
+            } else if eff_pitch.abs() > 0.08 {
+                pose_occ_pitched(&g, pos, yaw, eff_pitch) != 0
+            } else {
+                !g.turn_clear(pos, yaw, yaw)
+            };
+            let measured_non_finite = measured_valid
+                && (!measured.vx.is_finite() || !measured.vy.is_finite() || !measured.wz.is_finite());
+            let m_blk = measured_non_finite
+                || (measured_valid
+                    && (linear_speed(measured) > 0.06 || measured.wz.abs() > 0.12)
+                    && g.direct_braking_occupancy(
+                        pos,
+                        yaw,
+                        eff_pitch,
+                        support_h,
+                        measured.vx,
+                        measured.vy,
+                        measured.wz,
+                        measured_reaction_s,
+                        linear_decel,
+                        yaw_decel,
+                    ) != 0);
+            let cmd_braking_blk = g.direct_braking_occupancy(
+                pos,
+                yaw,
+                eff_pitch,
+                support_h,
+                op_cmd.vx,
+                op_cmd.vy,
+                op_cmd.wz,
+                reaction_s,
+                linear_decel,
+                yaw_decel,
+            ) != 0;
+            let fwd_blk = cmd_braking_blk
+                || !arc_is_clear(&g, pos, yaw, eff_pitch, op_cmd, lookahead_m, support_h);
+            let detour_pitch = if eff_pitch.abs() > 0.08 {
+                eff_pitch
+            } else if fwd_blk {
+                let probe_yaw = self.anchor_yaw.unwrap_or(move_yaw);
+                let (sy, cy) = probe_yaw.sin_cos();
+                let mut flank = 0.0_f64;
+                for &lat in &[0.85_f64, -0.85, 1.25, -1.25] {
+                    let p_lat = [pos[0] - lat * sy, pos[1] + lat * cy, pos[2]];
+                    let p_est = g.estimate_forward_pitch(p_lat, probe_yaw, support_h);
+                    if p_est.abs() > flank.abs() {
+                        flank = p_est;
+                    }
+                }
+                flank
+            } else {
+                0.0
+            };
+            let anc_clr = match self.anchor_yaw {
+                Some(anc) => ray_is_clear(&g, pos, anc, eff_pitch, lookahead_m, support_h),
+                None => !fwd_blk,
+            };
+            let rej_clr = match (self.anchor_pos, self.anchor_yaw) {
+                (Some(anc_pos), Some(anc_yaw))
+                    if lat_err.abs() > CORRIDOR_REJOIN_TOL_M
+                        && lat_err.abs() <= MAX_CORRIDOR_REJOIN_LAT_M =>
+                {
+                    [1.5, 2.0, 2.6, 1.0].into_iter().any(|fwd| {
+                        let mut pt = corridor_point(anc_pos, anc_yaw, s_cur + fwd, 0.0, pos[2]);
+                        pt[2] = surface_z_along_pitched(
+                            &g,
+                            pos,
+                            anc_yaw,
+                            [pt[0], pt[1]],
+                            support_h,
+                            eff_pitch,
+                        );
+                        let clear = if has_layers {
+                            match g.query_4wheel_support_pitched(
+                                [pt[0], pt[1]],
+                                anc_yaw,
+                                pt[2],
+                                eff_pitch,
+                            ) {
+                                SupportQuery::Supported(sp) => {
+                                    g.full_body_occupancy_3d(
+                                        [pt[0], pt[1], sp.base_z],
+                                        anc_yaw,
+                                        sp.pitch,
+                                        sp.roll,
+                                    ) == 0
+                                }
+                                SupportQuery::Unobserved => {
+                                    g.full_body_occupancy_3d(pt, anc_yaw, eff_pitch, 0.0) == 0
+                                }
+                                SupportQuery::Blocked => false,
+                            }
+                        } else {
+                            pose_clear_pitched(&g, pt, anc_yaw, eff_pitch)
+                        };
+                        clear && !g.prediction_intersects(pt, anc_yaw, pt, anc_yaw)
+                    })
+                }
+                _ => false,
+            };
+            (
+                m_blk,
+                fwd_blk,
+                anc_clr,
+                rej_clr,
+                m_occ,
+                eff_pitch,
+                detour_pitch,
+                has_layers,
+                bp_half_extents,
+                cmd_braking_blk,
+                !g.grid.predictions().is_empty(),
+            )
+        });
+
+        let near_stationary = !measured_valid
+            || (linear_speed(measured) <= 0.14 && measured.wz.abs() <= 0.20);
+
+        if self.dead_end_latched {
+            if !straight_blocked && !in_margin {
+                let since = *self.dead_end_clear_since_s.get_or_insert(mono_s);
+                if mono_s - since >= DEAD_END_RELEASE_S {
+                    self.dead_end_latched = false;
+                    self.dead_end_since_s = None;
+                    self.dead_end_clear_since_s = None;
+                }
+            } else {
+                self.dead_end_clear_since_s = None;
+            }
+            if self.dead_end_latched {
+                return self.hold_dead_end_stop(mono_s);
+            }
+        }
 
         if !brake_blocked
             || op_cmd.wz.abs() > MANUAL_YAW_OVERRIDE_RPS
@@ -399,7 +636,9 @@ impl TeleopAvoidPlanner {
         }
         if in_margin {
             self.last_avoid_s = mono_s;
+            self.rejoin_clear_since_s = None;
             let anchor = *self.anchor_yaw.get_or_insert(move_yaw);
+            self.anchor_cmd_angle.get_or_insert(cmd_angle);
             self.anchor_pos.get_or_insert(pos);
             let escape_choice =
                 scene.with_predicted_grid_view(pos, yaw, geofence, true, mono_s, |view| {
@@ -408,6 +647,7 @@ impl TeleopAvoidPlanner {
                         &g,
                         pos,
                         yaw,
+                        eff_pitch,
                         anchor,
                         self.preferred_side,
                         previous_sector,
@@ -423,11 +663,34 @@ impl TeleopAvoidPlanner {
                     )
                 });
             if let Some((sector, cmd, end_pos)) = escape_choice {
+                let dx = end_pos[0] - pos[0];
+                let dy = end_pos[1] - pos[1];
+                let fwd = dx * anchor.cos() + dy * anchor.sin();
+                let lat_mag = (-dx * anchor.sin() + dy * anchor.cos()).abs();
+                if (has_layers || eff_pitch.abs() > 0.08)
+                    && fwd < -0.05
+                    && lat_mag < 0.08
+                    && !anchor_clear
+                {
+                    if near_stationary {
+                        let since = *self.dead_end_since_s.get_or_insert(mono_s);
+                        if mono_s - since >= DEAD_END_CONFIRM_S {
+                            return self.latch_dead_end(mono_s);
+                        }
+                    } else {
+                        self.dead_end_since_s = None;
+                    }
+                    return self.hold_escape_stop(mono_s);
+                }
                 self.mppi.reset_shaper();
                 self.escape_sector = Some(sector);
                 if cmd.vx * op_cmd.vx + cmd.vy * op_cmd.vy < -1e-6 {
                     self.blocked_stick = Some(stick_angle);
                 }
+                self.dead_end_since_s = None;
+                self.last_mode = "teleop_3d_escape";
+                self.last_cmd = Some(cmd);
+                self.last_cmd_s = mono_s;
                 return TeleopAvoidOutcome {
                     cmd,
                     active: true,
@@ -437,6 +700,14 @@ impl TeleopAvoidPlanner {
                     margin_escaping: true,
                     using_spline: false,
                 };
+            } else if (has_layers || eff_pitch.abs() > 0.08) && !anchor_clear && near_stationary {
+                let since = *self.dead_end_since_s.get_or_insert(mono_s);
+                if mono_s - since >= DEAD_END_CONFIRM_S {
+                    return self.latch_dead_end(mono_s);
+                }
+                return self.hold_escape_stop(mono_s);
+            } else {
+                self.dead_end_since_s = None;
             }
         }
 
@@ -448,6 +719,11 @@ impl TeleopAvoidPlanner {
         };
         if measured_blocked {
             self.mppi.reset_shaper();
+            if anchor_clear {
+                self.dead_end_since_s = None;
+            }
+            self.last_mode = "";
+            self.rejoin_clear_since_s = None;
             return passthrough(fallback);
         }
 
@@ -462,6 +738,18 @@ impl TeleopAvoidPlanner {
             return passthrough(fallback);
         }
 
+        let clear_ok = !straight_blocked && anchor_clear;
+        if clear_ok {
+            self.rejoin_clear_since_s.get_or_insert(mono_s);
+        } else {
+            self.rejoin_clear_since_s = None;
+        }
+        let clear_settled = self.last_mode == "teleop_3d_realign"
+            || self.last_mode.is_empty()
+            || self
+                .rejoin_clear_since_s
+                .is_some_and(|t0| mono_s - t0 >= REJOIN_DWELL_S);
+
         let rejoin_clear =
             raw_rejoin_clear && self.rejoin_blocked_until_s.is_none_or(|until| mono_s >= until);
 
@@ -469,29 +757,45 @@ impl TeleopAvoidPlanner {
             let yaw_err = normalize_angle(anc - yaw);
             let aligned_with_anchor = yaw_err.abs() <= CLEAR_ALIGN_TOL_RAD;
             let on_corridor = lat_err.abs() <= CORRIDOR_REJOIN_TOL_M;
-            if !straight_blocked && anchor_clear && aligned_with_anchor && (on_corridor || !rejoin_clear) {
+            let on_stairs = eff_pitch.abs() > 0.16 || detour_pitch.abs() > 0.16;
+            let stair_hold_anchor = has_layers && on_stairs && !on_corridor;
+            let stair_straight_hold = stair_hold_anchor && yaw_err.abs() <= 0.16;
+            if clear_ok
+                && clear_settled
+                && aligned_with_anchor
+                && (on_corridor || (!rejoin_clear && !stair_hold_anchor))
+            {
                 self.clear_detour();
                 self.last_detour_failed = false;
                 self.anchor_yaw = None;
+                self.anchor_cmd_angle = None;
                 self.anchor_pos = None;
                 self.rejoin_blocked_until_s = None;
                 self.rejoin_miss_count = 0;
+                self.rejoin_clear_since_s = None;
+                self.dead_end_since_s = None;
+                self.last_mode = "";
+                self.last_cmd = Some(op_cmd);
+                self.last_cmd_s = mono_s;
                 if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
                     self.preferred_side = 0.0;
                 }
                 return passthrough(op_cmd);
             }
-            if !straight_blocked && anchor_clear && !on_corridor && rejoin_clear {
+            if !(has_layers && on_stairs) && clear_ok && clear_settled && !on_corridor && rejoin_clear {
                 // Predictive lateral-lead Stanley rejoin: lead lat_err by the yaw-unwind horizon
                 // so steep detour headings straighten out before crossing centerline.
                 let heading_off = normalize_angle(yaw - anc);
                 let unwind_s = 0.25 + 0.50 * heading_off.abs() / (0.65 * max_wz);
                 let lat_pred = lat_err + cmd_speed * heading_off.sin() * unwind_s;
-                // Scale Stanley aggressiveness only for wide open-space detours (|lat_err| > 0.45 m)
-                // while keeping narrow-corridor settling gentle so corridor walls are never clipped.
-                let wide_blend = ((lat_err.abs() - 0.45) / 0.45).clamp(0.0, 1.0);
-                let stanley_denom = 2.0 - 0.85 * wide_blend;
-                let max_rejoin_rad = 0.36 + 0.16 * wide_blend;
+                // Use brisker convergence on open 3D-verified surface landings while keeping
+                // narrow-corridor settling gentle when surface layers are absent.
+                let (stanley_denom, max_rejoin_rad, wz_cap) = if has_layers {
+                    (0.70, 0.65, max_wz)
+                } else {
+                    let wide_blend = ((lat_err.abs() - 0.45) / 0.45).clamp(0.0, 1.0);
+                    (1.65 - 0.55 * wide_blend, 0.38 + 0.14 * wide_blend, max_wz)
+                };
                 let rejoin_yaw = normalize_angle(
                     anc + (-lat_pred / stanley_denom)
                         .atan()
@@ -501,7 +805,13 @@ impl TeleopAvoidPlanner {
                 // Firm gain when unwinding excess inward heading; gentle gain when initiating turn
                 // so near-corner arcs clear the obstacle cleanly.
                 let unwinding = (heading_off * steer_err) < 0.0;
-                let wz_gain = if unwinding { 2.6 } else { 1.8 };
+                let wz_gain = if has_layers {
+                    if unwinding { 3.2 } else { 2.6 }
+                } else if unwinding {
+                    2.6
+                } else {
+                    1.8
+                };
                 let align_slow = if unwinding && steer_err.abs() > 0.25 {
                     steer_err.cos().clamp(0.20, 1.0)
                 } else {
@@ -510,7 +820,7 @@ impl TeleopAvoidPlanner {
                 let raw_rejoin = LtNavTwist {
                     vx: (cmd_speed * align_slow).min(max_vx),
                     vy: 0.0,
-                    wz: (wz_gain * steer_err).clamp(-max_wz, max_wz),
+                    wz: (wz_gain * steer_err).clamp(-wz_cap, wz_cap),
                 };
                 let rejoin_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                     let g = view?;
@@ -527,41 +837,68 @@ impl TeleopAvoidPlanner {
                         yaw_decel,
                     )?;
                     let ok = (linear_speed(cmd) >= safety.min_motion_speed_mps || cmd.wz.abs() >= 0.08)
-                        && arc_is_clear(&g, pos, yaw, cmd, lookahead_m.min(1.1), support_h);
-                    ok.then_some(cmd)
+                        && rejoin_arc_is_clear(
+                            &g,
+                            pos,
+                            yaw,
+                            eff_pitch,
+                            cmd,
+                            rejoin_yaw,
+                            lookahead_m.min(1.1),
+                            support_h,
+                        );
+                    ok.then(|| {
+                        (
+                            cmd,
+                            build_realign_preview(&g, pos, rejoin_yaw, eff_pitch, support_h),
+                        )
+                    })
                 });
-                if let Some(rejoin_cmd) = rejoin_cmd {
+                if let Some((rejoin_cmd, preview)) = rejoin_cmd {
                     self.clear_detour();
                     self.rejoin_miss_count = 0;
                     self.rejoin_blocked_until_s = None;
+                    self.dead_end_since_s = None;
+                    let cmd = self.shape_assist_cmd(
+                        rejoin_cmd,
+                        mono_s,
+                        linear_decel,
+                        yaw_decel,
+                        safety.min_motion_speed_mps,
+                    );
+                    self.last_mode = "teleop_3d_realign";
                     return TeleopAvoidOutcome {
-                        cmd: rejoin_cmd,
+                        cmd,
                         active: true,
                         replanned: false,
-                        local_path: Some(vec![
-                            pos,
-                            [
-                                pos[0] + 1.2 * rejoin_yaw.cos(),
-                                pos[1] + 1.2 * rejoin_yaw.sin(),
-                                pos[2],
-                            ],
-                        ]),
+                        local_path: Some(preview),
                         reason: "teleop_3d_realign",
                         margin_escaping: false,
                         using_spline: false,
                     };
                 }
             }
-            if anchor_clear && !aligned_with_anchor && (on_corridor || !rejoin_clear) {
+            if clear_ok
+                && clear_settled
+                && ((!aligned_with_anchor && !(has_layers && on_stairs)) || stair_straight_hold)
+                && (on_corridor || !rejoin_clear || stair_straight_hold)
+            {
                 let align_slow = if on_corridor && yaw_err.abs() > 0.25 {
                     (1.0 - 1.1 * yaw_err.abs()).clamp(0.15, 1.0)
                 } else {
                     yaw_err.cos().clamp(0.35, 1.0)
                 };
+                let (wz_gain, wz_cap) = if stair_straight_hold {
+                    (1.4, max_wz.min(0.25))
+                } else if has_layers {
+                    (3.6, max_wz)
+                } else {
+                    (2.4, max_wz)
+                };
                 let raw_realign = LtNavTwist {
                     vx: (cmd_speed * align_slow).min(max_vx),
                     vy: 0.0,
-                    wz: (2.4 * yaw_err).clamp(-max_wz, max_wz),
+                    wz: (wz_gain * yaw_err).clamp(-wz_cap, wz_cap),
                 };
                 let realign_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                     let g = view?;
@@ -578,18 +915,29 @@ impl TeleopAvoidPlanner {
                         yaw_decel,
                     )?;
                     (linear_speed(cmd) >= safety.min_motion_speed_mps || cmd.wz.abs() >= 0.08)
-                        .then_some(cmd)
+                        .then(|| {
+                            (
+                                cmd,
+                                build_realign_preview(&g, pos, anc, eff_pitch, support_h),
+                            )
+                        })
                 });
-                if let Some(realign_cmd) = realign_cmd {
-                    self.mppi.reset_shaper();
+                if let Some((realign_cmd, preview)) = realign_cmd {
+                    self.clear_detour();
+                    self.dead_end_since_s = None;
+                    let cmd = self.shape_assist_cmd(
+                        realign_cmd,
+                        mono_s,
+                        linear_decel,
+                        yaw_decel,
+                        safety.min_motion_speed_mps,
+                    );
+                    self.last_mode = "teleop_3d_realign";
                     return TeleopAvoidOutcome {
-                        cmd: realign_cmd,
+                        cmd,
                         active: true,
                         replanned: false,
-                        local_path: Some(vec![
-                            pos,
-                            [pos[0] + 1.2 * anc.cos(), pos[1] + 1.2 * anc.sin(), pos[2]],
-                        ]),
+                        local_path: Some(preview),
                         reason: "teleop_3d_realign",
                         margin_escaping: false,
                         using_spline: false,
@@ -599,9 +947,15 @@ impl TeleopAvoidPlanner {
         } else if !straight_blocked {
             self.clear_detour();
             self.last_detour_failed = false;
+            self.anchor_cmd_angle = None;
             self.anchor_pos = None;
             self.rejoin_blocked_until_s = None;
             self.rejoin_miss_count = 0;
+            self.rejoin_clear_since_s = None;
+            self.dead_end_since_s = None;
+            self.last_mode = "";
+            self.last_cmd = Some(op_cmd);
+            self.last_cmd_s = mono_s;
             if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
                 self.preferred_side = 0.0;
             }
@@ -610,6 +964,7 @@ impl TeleopAvoidPlanner {
 
         self.last_avoid_s = mono_s;
         let anchor = *self.anchor_yaw.get_or_insert(move_yaw);
+        self.anchor_cmd_angle.get_or_insert(cmd_angle);
         let anchor_pos = *self.anchor_pos.get_or_insert(pos);
 
         // Tier 1: Unified 3D ESDF + 3D MPPI guided by throttled virtual-carrot reference paths.
@@ -629,11 +984,15 @@ impl TeleopAvoidPlanner {
             && (mono_s - self.last_rejoin_probe_s) >= REJOIN_PROBE_PERIOD_S;
 
         let mut replanned = false;
-        if need_refresh && can_astar {
+        if has_layers {
+            self.active_path.clear();
+            self.active_target_is_center = true;
+        } else if need_refresh && can_astar {
             let carrots = collect_virtual_carrots(
                 scene,
                 pos,
                 yaw,
+                detour_pitch,
                 anchor_pos,
                 anchor,
                 self.preferred_side,
@@ -676,6 +1035,7 @@ impl TeleopAvoidPlanner {
                 scene,
                 pos,
                 yaw,
+                detour_pitch,
                 anchor_pos,
                 anchor,
                 self.preferred_side,
@@ -702,15 +1062,19 @@ impl TeleopAvoidPlanner {
         let mppi_cfg = Mppi3dConfig {
             max_speed_mps: cmd_speed.min(max_vx.hypot(max_vy)).max(0.15),
             min_speed_mps: safety.min_motion_speed_mps,
-            max_lateral_mps: max_vy.min(0.14),
-            max_accel_mps2: linear_decel.clamp(2.5, 4.0),
+            max_lateral_mps: if has_layers {
+                max_vy.min(0.35)
+            } else {
+                max_vy.min(0.14)
+            },
+            max_accel_mps2: linear_decel.clamp(1.4, 2.2),
             max_yaw_rate_rad_s: max_wz,
-            max_yaw_accel_rad_s2: yaw_decel.clamp(3.5, 6.0),
+            max_yaw_accel_rad_s2: yaw_decel.clamp(2.2, 3.2),
             heading_align_enter_rad: cfg.heading_align_enter_rad,
             heading_align_exit_rad: cfg.heading_align_exit_rad,
             acceptance_radius_m: 0.20,
             height_tolerance_m: cfg.goal_height_tolerance_m,
-            rect_half_extents: cfg.turn_half_extents_m,
+            rect_half_extents: bp_half_extents.or(cfg.turn_half_extents_m),
             support_height_m: support_h,
             esdf_margin_m: 0.34,
             temperature: 0.45,
@@ -721,13 +1085,50 @@ impl TeleopAvoidPlanner {
                 let Some(g) = view else {
                     return (Mppi3dStepOutcome::Blocked("grid_unavailable"), None);
                 };
-                let mut fb = [pos; 4];
+                let mut fb = [pos; 5];
                 if self.active_path.len() < 2 {
                     let mut prev_pt = pos;
-                    for (slot, &ds) in fb.iter_mut().zip([0.0_f64, 1.0, 2.0, 3.2].iter()) {
+                    let mut cur_pitch = detour_pitch;
+                    for (slot, &ds) in fb.iter_mut().zip([0.0_f64, 0.8, 1.6, 2.4, 3.2].iter()) {
                         let mut pt = corridor_point(anchor_pos, anchor, s_cur + ds, 0.0, prev_pt[2]);
                         if ds > 0.0 {
-                            pt[2] = surface_z_along(&g, prev_pt, [pt[0], pt[1]], support_h);
+                            pt[2] = if has_layers {
+                                let d = (pt[0] - prev_pt[0]).hypot(pt[1] - prev_pt[1]);
+                                let n = (d / 0.25).ceil().max(1.0) as usize;
+                                let mut z = prev_pt[2];
+                                for i in 1..=n {
+                                    let t = i as f64 / n as f64;
+                                    let sx = prev_pt[0] + t * (pt[0] - prev_pt[0]);
+                                    let sy = prev_pt[1] + t * (pt[1] - prev_pt[1]);
+                                    if let SupportQuery::Supported(sup) =
+                                        g.query_4wheel_support_pitched([sx, sy], anchor, z, cur_pitch)
+                                    {
+                                        z = sup.base_z;
+                                        cur_pitch = sup.pitch;
+                                    } else {
+                                        z = g.follow_surface_z_pitched(
+                                            sx,
+                                            sy,
+                                            anchor,
+                                            z,
+                                            support_h,
+                                            0.28,
+                                            d / n as f64,
+                                            cur_pitch,
+                                        );
+                                    }
+                                }
+                                z
+                            } else {
+                                surface_z_along_pitched(
+                                    &g,
+                                    prev_pt,
+                                    anchor,
+                                    [pt[0], pt[1]],
+                                    support_h,
+                                    detour_pitch,
+                                )
+                            };
                         }
                         *slot = pt;
                         prev_pt = pt;
@@ -769,36 +1170,45 @@ impl TeleopAvoidPlanner {
                         let opposing = linear_speed(*twist) > 1e-6
                             && normalize_angle(yaw + twist.vy.atan2(twist.vx) - anchor).abs()
                                 > MAX_DETOUR_HEADING_RAD;
-                        if *margin_escaping {
-                            Some(*twist)
-                        } else if !yielding
+                        if !yielding && op_cmd.vx > MIN_ASSIST_SPEED_MPS && twist.vx < -0.02 {
+                            None
+                        } else if !*margin_escaping
+                            && !yielding
                             && eff_pitch.abs() <= 0.08
                             && (opposing || !detour_is_forward_feasible(pos, anchor, local_path))
                         {
                             None
-                        } else if let Some((fitted, scaled)) = fit_braking_linear_speed_pitched(
-                            &g,
-                            pos,
-                            yaw,
-                            eff_pitch,
-                            support_h,
-                            *twist,
-                            reaction_s,
-                            step_dt,
-                            linear_decel,
-                            yaw_decel,
-                        ) {
-                            let look = (linear_speed(fitted) * 0.45).clamp(0.16, 0.35);
-                            let ok = if !scaled {
-                                true
-                            } else if linear_speed(fitted) >= safety.min_motion_speed_mps {
-                                arc_is_clear(&g, pos, yaw, fitted, look, support_h)
-                            } else {
-                                fitted.wz.abs() >= 0.20
-                            };
-                            ok.then_some(fitted)
                         } else {
-                            None
+                            let mut fwd_twist = *twist;
+                            if !yielding && op_cmd.vx > MIN_ASSIST_SPEED_MPS && fwd_twist.vx < 0.0 {
+                                fwd_twist.vx = 0.0;
+                            }
+                            if *margin_escaping {
+                                Some(fwd_twist)
+                            } else if let Some((fitted, scaled)) = fit_braking_linear_speed_pitched(
+                                &g,
+                                pos,
+                                yaw,
+                                eff_pitch,
+                                support_h,
+                                fwd_twist,
+                                reaction_s,
+                                step_dt,
+                                linear_decel,
+                                yaw_decel,
+                            ) {
+                                let look = (linear_speed(fitted) * 0.45).clamp(0.16, 0.35);
+                                let ok = if !scaled {
+                                    true
+                                } else if linear_speed(fitted) >= safety.min_motion_speed_mps {
+                                    arc_is_clear(&g, pos, yaw, eff_pitch, fitted, look, support_h)
+                                } else {
+                                    fitted.wz.abs() >= 0.20
+                                };
+                                ok.then_some(fitted)
+                            } else {
+                                None
+                            }
                         }
                     }
                     _ => None,
@@ -812,17 +1222,37 @@ impl TeleopAvoidPlanner {
                 margin_escaping,
                 ..
             },
-            Some(cmd),
+            Some(raw_cmd),
         ) = (mppi_outcome, safe_twist)
         {
             let lp_disp = local_path
                 .last()
                 .map(|end| (end[0] - pos[0]).hypot(end[1] - pos[1]))
                 .unwrap_or(0.0);
-            if self.active_path.len() >= 2 || lp_disp >= MIN_ARC_FREE_M {
+            let min_disp = if has_layers && (eff_pitch.abs() > 0.15 || detour_pitch.abs() > 0.15) {
+                0.45
+            } else {
+                MIN_ARC_FREE_M
+            };
+            if self.active_path.len() >= 2 || lp_disp >= min_disp {
                 if self.preferred_side == 0.0 && self.mppi.detour_side() != 0 {
                     self.preferred_side = self.mppi.detour_side() as f64;
                 }
+                let cmd = if margin_escaping {
+                    self.last_cmd = Some(raw_cmd);
+                    self.last_cmd_s = mono_s;
+                    raw_cmd
+                } else {
+                    self.shape_assist_cmd(
+                        raw_cmd,
+                        mono_s,
+                        linear_decel,
+                        yaw_decel,
+                        safety.min_motion_speed_mps,
+                    )
+                };
+                self.dead_end_since_s = None;
+                self.last_mode = "teleop_3d_detour";
                 return TeleopAvoidOutcome {
                     cmd,
                     active: true,
@@ -835,7 +1265,9 @@ impl TeleopAvoidPlanner {
             }
         }
 
+        if !has_layers {
         // Tier 2: 3D swept-arc & close-range turn/sidestep fallback on ScanGridView.
+        let prev_cmd = self.last_cmd;
         let steer_choice = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
             let g = view?;
             let hold = !anchor_clear && !replanned && op_cmd.wz == 0.0
@@ -847,6 +1279,8 @@ impl TeleopAvoidPlanner {
                 &g,
                 pos,
                 yaw,
+                eff_pitch,
+                detour_pitch,
                 anchor,
                 anchor_pos,
                 anchor_clear,
@@ -862,33 +1296,110 @@ impl TeleopAvoidPlanner {
                 yaw_decel,
                 support_h,
                 prior,
+                prev_cmd,
             )?;
             self.steer_arc = hold.then_some((map_gen, cmd));
-            Some((cmd, path, side, prior != Some(cmd)))
+            Some((cmd, path, side, prior != Some(cmd), hold))
         });
 
-        if let Some((cmd, preview, chosen_side, changed)) = steer_choice {
-            if !anchor_clear && chosen_side != 0.0 {
+        if let Some((raw_cmd, preview, chosen_side, changed, held)) = steer_choice {
+            let side_flipped = !anchor_clear
+                && chosen_side != 0.0
+                && self.preferred_side != 0.0
+                && chosen_side != self.preferred_side;
+            if !anchor_clear && chosen_side != 0.0 && (self.preferred_side == 0.0 || side_flipped)
+            {
                 self.preferred_side = chosen_side;
             }
-            self.mppi.reset_shaper();
+            let was_steer = self.last_mode == "teleop_3d_steer";
+            let cmd = if held {
+                self.last_cmd = Some(raw_cmd);
+                self.last_cmd_s = mono_s;
+                raw_cmd
+            } else {
+                self.shape_assist_cmd(
+                    raw_cmd,
+                    mono_s,
+                    linear_decel,
+                    yaw_decel,
+                    safety.min_motion_speed_mps,
+                )
+            };
+            self.dead_end_since_s = None;
+            self.last_mode = "teleop_3d_steer";
             return TeleopAvoidOutcome {
                 cmd,
                 active: true,
-                replanned: changed,
+                replanned: if held { changed } else { !was_steer || side_flipped },
                 local_path: Some(preview),
                 reason: "teleop_3d_steer",
                 margin_escaping: false,
                 using_spline: false,
             };
         }
+        }
 
-        // A guide without an executable first step must observe the same retry
-        // interval as a failed search, even if A* itself reached the carrot.
-        self.stopped_search = stationary.then_some((map_gen, gf_rev, op_cmd));
+        if !has_layers {
+            // A guide without an executable first step must observe the same retry
+            // interval as a failed search, even if A* itself reached the carrot.
+            self.stopped_search = stationary.then_some((map_gen, gf_rev, op_cmd));
+            self.last_detour_failed = true;
+            self.clear_detour();
+            self.last_mode = "";
+            self.rejoin_clear_since_s = None;
+            return passthrough(fallback);
+        }
+
+        // No collision-free detour exists (dead-end / boxed in): only count dead-end dwell
+        // once near-stationary so a transient miss while moving cannot latch dead_end_stop.
         self.last_detour_failed = true;
-        self.clear_detour();
-        passthrough(fallback)
+        if !near_stationary {
+            self.dead_end_since_s = None;
+            return if !anchor_clear {
+                self.hold_escape_stop(mono_s)
+            } else {
+                self.clear_detour();
+                self.last_mode = "";
+                self.rejoin_clear_since_s = None;
+                passthrough(fallback)
+            };
+        }
+        match self.dead_end_since_s {
+            None => {
+                let out = if !anchor_clear {
+                    self.hold_escape_stop(mono_s)
+                } else {
+                    self.clear_detour();
+                    self.last_mode = "";
+                    self.rejoin_clear_since_s = None;
+                    passthrough(fallback)
+                };
+                self.dead_end_since_s = Some(mono_s);
+                out
+            }
+            Some(since) if mono_s - since >= DEAD_END_CONFIRM_S => self.latch_dead_end(mono_s),
+            Some(_) => {
+                self.clear_detour();
+                self.rejoin_clear_since_s = None;
+                let cmd = self.shape_assist_cmd(
+                    LtNavTwist::default(),
+                    mono_s,
+                    linear_decel,
+                    yaw_decel,
+                    safety.min_motion_speed_mps,
+                );
+                self.last_mode = "dead_end_stop";
+                TeleopAvoidOutcome {
+                    cmd,
+                    active: true,
+                    replanned: false,
+                    local_path: None,
+                    reason: "dead_end_stop",
+                    margin_escaping: false,
+                    using_spline: false,
+                }
+            }
+        }
     }
 }
 

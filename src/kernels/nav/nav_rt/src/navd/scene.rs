@@ -72,6 +72,48 @@ fn make_scan_grid_cfg(
     }
 }
 
+/// Prefer onboard IMU pitch when already pitched (> 0.08 rad), or blend in
+/// scanned ahead stair slope when approaching from flat ground.
+pub fn combine_stair_pitch(pose_pitch: f64, ahead_pitch: f64) -> f64 {
+    let p = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
+    let a = if ahead_pitch.is_finite() { ahead_pitch } else { 0.0 };
+    if p.abs() <= 0.08 {
+        a
+    } else if a.abs() > p.abs() && (a * p) > 0.0 {
+        a
+    } else {
+        p
+    }
+}
+
+fn estimate_cmd_stair_pitch(
+    g: &ScanGridView<'_>,
+    pos: [f64; 3],
+    yaw: f64,
+    cmd: LtNavTwist,
+    measured: LtNavTwist,
+    pose_pitch: f64,
+    support_height_m: f64,
+) -> f64 {
+    if !support_height_m.is_finite() || support_height_m <= 0.05 {
+        return pose_pitch;
+    }
+    let vel = if linear_speed(cmd) > 0.05 {
+        cmd
+    } else if linear_speed(measured) > 0.05 {
+        measured
+    } else {
+        return pose_pitch;
+    };
+    let reverse = vel.vx < -0.05 && vel.vx.abs() >= vel.vy.abs();
+    let ahead = if reverse {
+        -g.estimate_forward_pitch(pos, yaw + std::f64::consts::PI, support_height_m)
+    } else {
+        g.estimate_forward_pitch(pos, yaw, support_height_m)
+    };
+    combine_stair_pitch(pose_pitch, ahead)
+}
+
 struct VirtualBarrierPatch {
     points: Vec<[f64; 3]>,
     center_xy: [f64; 2],
@@ -362,6 +404,10 @@ pub struct ObstacleScene3D {
     lidar_peak_points: Option<usize>,
     last_ground_z: f64,
     last_robot_xy: [f64; 2],
+    last_robot_z: f64,
+    surface_cfg: LocalSurfaceConfig,
+    classifier: LocalSurfaceClassifier,
+    scratch_raw_meas: Vec<u8>,
     mapped_support_path: Vec<[f64; 3]>,
 }
 
@@ -472,6 +518,8 @@ impl ObstacleScene3D {
             .turn_half_extents_m
             .map_or(0.0, |size| size[1])
             .max(cfg.collision_cylinder_radius_m);
+        let support_height_m = cfg.support_height_m();
+        let surface_cfg = cfg.local_surface_config();
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
         Self {
             local_map,
@@ -515,7 +563,7 @@ impl ObstacleScene3D {
                 })
             },
             last_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
-            support_height_m: cfg.support_height_m(),
+            support_height_m,
             max_ray_range_m,
             prev_dynamic_boxes: Vec::new(),
             last_motion_mono_s: None,
@@ -523,6 +571,10 @@ impl ObstacleScene3D {
             lidar_peak_points: None,
             last_ground_z: 0.0,
             last_robot_xy: [0.0, 0.0],
+            last_robot_z: support_height_m,
+            surface_cfg,
+            classifier: LocalSurfaceClassifier::default(),
+            scratch_raw_meas: Vec::new(),
             mapped_support_path: Vec::new(),
         }
     }
@@ -564,7 +616,9 @@ impl ObstacleScene3D {
         self.lidar_peak_points = None;
         self.last_ground_z = 0.0;
         self.last_robot_xy = [0.0, 0.0];
+        self.last_robot_z = self.support_height_m;
         self.scratch_xyzh.clear();
+        self.scratch_raw_meas.clear();
         self.scratch_glass_xyzi.clear();
         self.mapped_support_path.clear();
     }
@@ -752,7 +806,8 @@ impl ObstacleScene3D {
                     end_y: v.end[1],
                     radius: v.radius + self.grid.cylinder_radius_m,
                     min_z: v.min_z - self.grid.clearance_above_m,
-                    max_z: v.max_z + self.grid.clearance_below_m,
+                    max_z: v.max_z
+                        + (self.support_height_m - 0.06).max(self.grid.clearance_below_m),
                 });
             }
         }
@@ -779,6 +834,9 @@ impl ObstacleScene3D {
         self.last_robot_xy = map_body
             .map(|t| [t.tx, t.ty])
             .unwrap_or([sensor_origin[0], sensor_origin[1]]);
+        self.last_robot_z = map_body
+            .map(|t| t.tz)
+            .unwrap_or(ground_z as f64 + self.support_height_m);
         let (filter_boxes, clear_boxes) = collect_dynamic_boxes(&self.motion_layer, ground_z as f64);
         self.prev_dynamic_boxes.retain(|&((bmin, bmax), exp_s)| {
             if mono_s <= exp_s {
@@ -1019,13 +1077,7 @@ impl ObstacleScene3D {
         // command direction (never double-inject against visible LiDAR walls).
         let probe = [pos[0] + 0.12 * dir[0], pos[1] + 0.12 * dir[1], pos[2]];
         let clear_ahead = match self.grid.cached_grid.as_ref() {
-            Some(g) => {
-                let bits = ScanBitmaps {
-                    inflated: self.grid.inflated_bits.as_slice(),
-                    measured: self.grid.measured_bits.as_slice(),
-                };
-                g.view(bits).pose_clear(probe, yaw)
-            }
+            Some(g) => self.grid.view_grid(g).pose_clear(probe, yaw),
             None => self.probe_pose_clear_local(probe, yaw),
         };
         if !clear_ahead {
@@ -1203,8 +1255,12 @@ impl ObstacleScene3D {
             cloud_count: self.cloud_count,
             ground_z: self.last_ground_z,
             robot_xy: self.last_robot_xy,
+            robot_pos: [self.last_robot_xy[0], self.last_robot_xy[1], self.last_robot_z],
             mapped_path: &self.mapped_support_path,
             support_height_m: self.support_height_m,
+            surface_cfg: self.surface_cfg,
+            classifier: &mut self.classifier,
+            scratch_raw_meas: &mut self.scratch_raw_meas,
             depth_points: self.depth_filter.confirmed_points(),
             virtual_barrier_points: self.proprio_guard.points(),
             glass_points: self.glass_detector.points(),
@@ -1299,8 +1355,29 @@ impl ObstacleScene3D {
         enforce_autonomy_braking: bool,
         mono_s: f64,
     ) -> LtNavCmdSafetyDecision {
+        self.evaluate_safety_pitched(input, geofence, enforce_autonomy_braking, mono_s, 0.0, 0.0)
+    }
+
+    pub fn evaluate_safety_pitched(
+        &mut self,
+        input: &LtNavFinalEvalInput,
+        geofence: &GeofenceStore,
+        enforce_autonomy_braking: bool,
+        mono_s: f64,
+        pose_pitch: f64,
+        support_height_m: f64,
+    ) -> LtNavCmdSafetyDecision {
         let (grid, meta, pack) = self.grid_pack(input.pose_pos);
-        grid.evaluate_safety_pitched(meta, Some(pack), input, geofence, enforce_autonomy_braking, mono_s, 0.0, 0.0)
+        grid.evaluate_safety_pitched(
+            meta,
+            Some(pack),
+            input,
+            geofence,
+            enforce_autonomy_braking,
+            mono_s,
+            pose_pitch,
+            support_height_m,
+        )
     }
 }
 
@@ -1770,8 +1847,12 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) cloud_count: u64,
     pub(crate) ground_z: f64,
     pub(crate) robot_xy: [f64; 2],
+    pub(crate) robot_pos: [f64; 3],
     pub(crate) mapped_path: &'a [[f64; 3]],
     pub(crate) support_height_m: f64,
+    pub(crate) surface_cfg: LocalSurfaceConfig,
+    pub(crate) classifier: &'a mut LocalSurfaceClassifier,
+    pub(crate) scratch_raw_meas: &'a mut Vec<u8>,
     pub(crate) depth_points: &'a [[f64; 3]],
     pub(crate) virtual_barrier_points: &'a [[f64; 3]],
     pub(crate) glass_points: &'a [[f64; 3]],
@@ -1783,6 +1864,10 @@ pub(crate) struct LocalMapPackSource<'a> {
 #[allow(clippy::too_many_arguments)]
 fn pack_local_map_with_negatives(
     local_map: &mut LocalObstacleMap,
+    classifier: &mut LocalSurfaceClassifier,
+    scratch_raw_meas: &mut Vec<u8>,
+    surface_cfg: LocalSurfaceConfig,
+    robot_pos: [f64; 3],
     cloud_count: u64,
     ground_z: f64,
     robot_xy: [f64; 2],
@@ -1794,10 +1879,50 @@ fn pack_local_map_with_negatives(
     glass_guard_points: &[[f64; 3]],
     inf: &mut [u8],
     meas: &mut [u8],
+    sup: &mut Vec<u8>,
+    obs: &mut Vec<u8>,
+    kf: &mut Vec<u8>,
 ) -> bool {
+    let meta = local_map.meta();
     local_map.pack_inflated(inf);
     local_map.pack_measured(meas);
-    let mut has_overlay = cloud_count > 0
+    let mut has_overlay = !depth_points.is_empty();
+    let has_surface = if meta.occupied_cells == 0 && depth_points.is_empty() {
+        sup.clear();
+        obs.clear();
+        kf.clear();
+        false
+    } else {
+        if !depth_points.is_empty() {
+            let _ = local_map.overlay_points(depth_points, inf, meas);
+        }
+        sup.resize(meta.bitmap_bytes, 0);
+        obs.resize(meta.bitmap_bytes, 0);
+        kf.resize(meta.bitmap_bytes, 0);
+        local_map.pack_known_free(kf);
+        let ok = classifier.classify(
+            meta.size_x,
+            meta.size_y,
+            meta.size_z,
+            meta.resolution_m,
+            meta.min_xyz,
+            meas,
+            kf,
+            robot_pos,
+            surface_cfg,
+            sup,
+            obs,
+        );
+        if !ok {
+            sup.clear();
+            obs.clear();
+        } else {
+            scratch_raw_meas.resize(meas.len(), 0);
+            scratch_raw_meas.copy_from_slice(meas);
+        }
+        ok
+    };
+    if cloud_count > 0
         && local_map.overlay_negative_obstacles_live_with_path(
             ground_z,
             robot_xy,
@@ -1805,14 +1930,43 @@ fn pack_local_map_with_negatives(
             support_height_m,
             inf,
             meas,
-        ) > 0;
-    for points in [depth_points, virtual_barrier_points, glass_points, glass_guard_points] {
+        ) > 0
+    {
+        has_overlay = true;
+    }
+    for points in [virtual_barrier_points, glass_points, glass_guard_points] {
         if !points.is_empty() {
-            local_map.overlay_points(points, inf, meas);
+            let _ = local_map.overlay_points(points, inf, meas);
             has_overlay = true;
         }
     }
+    if has_surface {
+        for i in 0..meas.len().min(obs.len()).min(sup.len()) {
+            let added = meas[i] & !scratch_raw_meas[i];
+            obs[i] |= added;
+            sup[i] &= !added;
+        }
+    }
     has_overlay
+}
+
+fn make_grid_view<'a>(
+    grid: &'a ScanGrid,
+    inf: &'a [u8],
+    meas: &'a [u8],
+    sup: &'a [u8],
+    obs: &'a [u8],
+    kf: &'a [u8],
+) -> ScanGridView<'a> {
+    let view = grid.view(ScanBitmaps {
+        inflated: inf,
+        measured: meas,
+    });
+    if sup.is_empty() || obs.is_empty() {
+        view
+    } else {
+        view.with_surface_layers(sup, obs, kf)
+    }
 }
 
 pub(crate) struct SceneGridCache {
@@ -1820,12 +1974,16 @@ pub(crate) struct SceneGridCache {
     pub(crate) cylinder_radius_m: f64,
     pub(crate) cylinder_offset_m: f64,
     turn_half_extents_m: Option<[f64; 2]>,
+    body_profile: BodyProfile3d,
     pub(crate) clearance_below_m: f64,
     pub(crate) clearance_above_m: f64,
     pub(crate) heading_align_rad: f64,
     pub(crate) max_yaw_rate_rad_s: f64,
     pub(crate) inflated_bits: Arc<Vec<u8>>,
     pub(crate) measured_bits: Arc<Vec<u8>>,
+    pub(crate) support_bits: Arc<Vec<u8>>,
+    pub(crate) obstacle_bits: Arc<Vec<u8>>,
+    pub(crate) known_free_bits: Arc<Vec<u8>>,
     pub(crate) conformal_pad_m: f64,
     pub(crate) predictions: Vec<LtScanPrediction>,
     pub(crate) last_motion_stamp_s: f64,
@@ -1847,12 +2005,16 @@ impl SceneGridCache {
             cylinder_radius_m: cfg.collision_cylinder_radius_m,
             cylinder_offset_m: cfg.collision_cylinder_offset_m,
             turn_half_extents_m: cfg.turn_half_extents_m,
+            body_profile: cfg.body_profile_3d(),
             clearance_below_m: cfg.collision_clearance_below_m,
             clearance_above_m: cfg.collision_clearance_above_m,
             heading_align_rad: cfg.heading_align_enter_rad,
             max_yaw_rate_rad_s: cfg.max_yaw_rate_rad_s,
             inflated_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
             measured_bits: Arc::new(vec![0u8; init_bitmap_bytes]),
+            support_bits: Arc::new(Vec::new()),
+            obstacle_bits: Arc::new(Vec::new()),
+            known_free_bits: Arc::new(Vec::new()),
             conformal_pad_m: 0.0,
             predictions: Vec::new(),
             last_motion_stamp_s: -1.0,
@@ -1868,17 +2030,34 @@ impl SceneGridCache {
     pub(crate) fn clear_buffers(&mut self, bitmap_bytes: usize) {
         self.predictions.clear();
         self.last_prediction_mono_s = -10.0;
-        let inf = Arc::make_mut(&mut self.inflated_bits);
-        inf.clear();
-        inf.resize(bitmap_bytes, 0);
-        let meas = Arc::make_mut(&mut self.measured_bits);
-        meas.clear();
-        meas.resize(bitmap_bytes, 0);
+        for bits in [&mut self.inflated_bits, &mut self.measured_bits] {
+            let buf = Arc::make_mut(bits);
+            buf.clear();
+            buf.resize(bitmap_bytes, 0);
+        }
+        for bits in [
+            &mut self.support_bits,
+            &mut self.obstacle_bits,
+            &mut self.known_free_bits,
+        ] {
+            Arc::make_mut(bits).clear();
+        }
         self.conformal_pad_m = 0.0;
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
         self.last_geofence_rev = u64::MAX;
         self.last_depth_rev = u64::MAX;
+    }
+
+    pub(crate) fn view_grid<'a>(&'a self, grid: &'a ScanGrid) -> ScanGridView<'a> {
+        make_grid_view(
+            grid,
+            self.inflated_bits.as_slice(),
+            self.measured_bits.as_slice(),
+            self.support_bits.as_slice(),
+            self.obstacle_bits.as_slice(),
+            self.known_free_bits.as_slice(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1935,10 +2114,17 @@ impl SceneGridCache {
         if let Some(src) = pack_source {
             let inf = Arc::make_mut(&mut self.inflated_bits);
             let meas = Arc::make_mut(&mut self.measured_bits);
+            let sup = Arc::make_mut(&mut self.support_bits);
+            let obs = Arc::make_mut(&mut self.obstacle_bits);
+            let kf = Arc::make_mut(&mut self.known_free_bits);
             inf.resize(meta.bitmap_bytes, 0);
             meas.resize(meta.bitmap_bytes, 0);
-            pack_local_map_with_negatives(
+            let _ = pack_local_map_with_negatives(
                 src.local_map,
+                src.classifier,
+                src.scratch_raw_meas,
+                src.surface_cfg,
+                src.robot_pos,
                 src.cloud_count,
                 src.ground_z,
                 src.robot_xy,
@@ -1950,6 +2136,9 @@ impl SceneGridCache {
                 src.glass_guard_points,
                 inf,
                 meas,
+                sup,
+                obs,
+                kf,
             );
         }
 
@@ -1978,7 +2167,8 @@ impl SceneGridCache {
             geofence.scan_no_go_boxes(),
             active_preds.to_vec(),
         )
-        .with_turn_box(self.turn_half_extents_m);
+        .with_turn_box(self.turn_half_extents_m)
+        .with_body_profile(self.body_profile);
         self.cached_grid = Some(grid);
         self.last_map_gen = meta.generation;
         self.last_geofence_rev = gf_rev;
@@ -2008,10 +2198,6 @@ impl SceneGridCache {
             include_predictions,
             mono_s,
         );
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
         let cp = if include_predictions {
             self.conformal_pad_m
         } else {
@@ -2020,7 +2206,7 @@ impl SceneGridCache {
         let view = self
             .cached_grid
             .as_ref()
-            .map(|g| g.view(bits).with_conformal_pad(cp));
+            .map(|g| self.view_grid(g).with_conformal_pad(cp));
         f(view)
     }
 
@@ -2126,12 +2312,15 @@ impl SceneGridCache {
         } else {
             (meta.resolution_m * 3.0).clamp(0.15, 0.20)
         };
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
-        };
         let grid_ref = self.cached_grid.as_ref()?;
-        let view = grid_ref.view(bits);
+        let view = make_grid_view(
+            grid_ref,
+            self.inflated_bits.as_slice(),
+            self.measured_bits.as_slice(),
+            self.support_bits.as_slice(),
+            self.obstacle_bits.as_slice(),
+            self.known_free_bits.as_slice(),
+        );
         let status = if use_predictions {
             self.dyn_astar.search_fn_with_budget(
                 step_size,
@@ -2213,15 +2402,26 @@ impl SceneGridCache {
             true,
             mono_s,
         );
-        let bits = ScanBitmaps {
-            inflated: self.inflated_bits.as_slice(),
-            measured: self.measured_bits.as_slice(),
+        let view = self.cached_grid.as_ref().map(|g| self.view_grid(g));
+        let eff_pitch = if input.has_pose != 0 {
+            view.as_ref().map_or(pose_pitch, |g| {
+                estimate_cmd_stair_pitch(
+                    g,
+                    input.pose_pos,
+                    input.pose_yaw,
+                    input.command,
+                    input.measured,
+                    pose_pitch,
+                    support_height_m,
+                )
+            })
+        } else {
+            pose_pitch
         };
-        let view = self.cached_grid.as_ref().map(|g| g.view(bits));
         let mut decision = evaluate_final_safety_with_grid_pitched(
             input,
             view.as_ref(),
-            pose_pitch,
+            eff_pitch,
             support_height_m,
         );
 
@@ -2258,7 +2458,7 @@ impl SceneGridCache {
                             && g.braking_occupancy_pitched(
                                 input.pose_pos,
                                 input.pose_yaw,
-                                pose_pitch,
+                                eff_pitch,
                                 support_height_m,
                                 input.measured.vx,
                                 input.measured.vy,
@@ -2273,7 +2473,7 @@ impl SceneGridCache {
                     let scale = g.braking_scale_pitched(
                         input.pose_pos,
                         input.pose_yaw,
-                        pose_pitch,
+                        eff_pitch,
                         support_height_m,
                         decision.cmd.vx,
                         decision.cmd.vy,
@@ -2294,7 +2494,7 @@ impl SceneGridCache {
                                     let turn_scale = g.braking_scale_pitched(
                                         input.pose_pos,
                                         input.pose_yaw,
-                                        pose_pitch,
+                                        eff_pitch,
                                         support_height_m,
                                         0.0,
                                         0.0,
@@ -2404,6 +2604,9 @@ struct LiveSceneSnapshot {
     last_prediction_mono_s: f64,
     inflated_bits: Arc<Vec<u8>>,
     measured_bits: Arc<Vec<u8>>,
+    support_bits: Arc<Vec<u8>>,
+    obstacle_bits: Arc<Vec<u8>>,
+    known_free_bits: Arc<Vec<u8>>,
     debug_points: Vec<[f32; 4]>,
 }
 
@@ -2559,26 +2762,43 @@ fn run_scene_worker(
             )
         });
 
-        let snap = if (cloud_updated
+        let want_snap = (cloud_updated
             || depth_changed
             || proprio_changed
             || glass_changed
             || init_pos.is_some()
             || path_updated)
-            && worker_scene.initialized
-        {
+            && worker_scene.initialized;
+        let epoch_current = !want_snap
+            || input_bg.0.lock().unwrap_or_else(|e| e.into_inner()).clear_epoch
+                == worker_clear_epoch;
+        let snap = if want_snap && epoch_current {
             let meta = worker_scene.local_map.meta();
-            let (mut inf, mut meas) = {
+            let (mut inf, mut meas, mut sup, mut obs, mut kf) = {
                 let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
                 let mut take_buf = || {
                     let mut v = out.recycle_bins.pop().unwrap_or_default();
                     v.resize(meta.bitmap_bytes, 0);
                     v
                 };
-                (take_buf(), take_buf())
+                let inf = take_buf();
+                let meas = take_buf();
+                let sup = out.recycle_bins.pop().unwrap_or_default();
+                let obs = out.recycle_bins.pop().unwrap_or_default();
+                let kf = out.recycle_bins.pop().unwrap_or_default();
+                (inf, meas, sup, obs, kf)
             };
+            let robot_pos = [
+                worker_scene.last_robot_xy[0],
+                worker_scene.last_robot_xy[1],
+                worker_scene.last_robot_z,
+            ];
             let has_overlay = pack_local_map_with_negatives(
                 &mut worker_scene.local_map,
+                &mut worker_scene.classifier,
+                &mut worker_scene.scratch_raw_meas,
+                worker_scene.surface_cfg,
+                robot_pos,
                 if skip_neg { 0 } else { worker_scene.cloud_count },
                 worker_scene.last_ground_z,
                 worker_scene.last_robot_xy,
@@ -2590,6 +2810,9 @@ fn run_scene_worker(
                 worker_scene.glass_guard.points(),
                 &mut inf,
                 &mut meas,
+                &mut sup,
+                &mut obs,
+                &mut kf,
             );
             let debug_points = if debug_points_limit > 0 {
                 worker_scene
@@ -2619,6 +2842,9 @@ fn run_scene_worker(
                 last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
                 inflated_bits: Arc::new(inf),
                 measured_bits: Arc::new(meas),
+                support_bits: Arc::new(sup),
+                obstacle_bits: Arc::new(obs),
+                known_free_bits: Arc::new(kf),
                 debug_points,
             })
         } else {
@@ -2654,9 +2880,15 @@ fn run_scene_worker(
                 let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = snap {
                     if let Some(old) = out.latest_snap.replace(s) {
-                        for bits in [old.inflated_bits, old.measured_bits] {
+                        for bits in [
+                            old.inflated_bits,
+                            old.measured_bits,
+                            old.support_bits,
+                            old.obstacle_bits,
+                            old.known_free_bits,
+                        ] {
                             if let Ok(v) = Arc::try_unwrap(bits) {
-                                if out.recycle_bins.len() < 4 {
+                                if out.recycle_bins.len() < 10 {
                                     out.recycle_bins.push(v);
                                 }
                             }
@@ -2712,7 +2944,7 @@ impl AsyncObstacleScene {
             latest_snap: None,
             latest_depth_stats: None,
             pending_clear_cols: None,
-            recycle_bins: Vec::with_capacity(4),
+            recycle_bins: Vec::with_capacity(10),
         }));
         let input_bg = Arc::clone(&input);
         let output_bg = Arc::clone(&output);
@@ -3058,12 +3290,20 @@ impl AsyncObstacleScene {
         self.proprio_barrier_injects = snap.proprio_barrier_injects;
         let old_inf = std::mem::replace(&mut self.grid.inflated_bits, snap.inflated_bits);
         let old_meas = std::mem::replace(&mut self.grid.measured_bits, snap.measured_bits);
-        let rec_inf = Arc::try_unwrap(old_inf).ok();
-        let rec_meas = Arc::try_unwrap(old_meas).ok();
-        if rec_inf.is_some() || rec_meas.is_some() {
+        let old_sup = std::mem::replace(&mut self.grid.support_bits, snap.support_bits);
+        let old_obs = std::mem::replace(&mut self.grid.obstacle_bits, snap.obstacle_bits);
+        let old_kf = std::mem::replace(&mut self.grid.known_free_bits, snap.known_free_bits);
+        let recycled: [Option<Vec<u8>>; 5] = [
+            Arc::try_unwrap(old_inf).ok(),
+            Arc::try_unwrap(old_meas).ok(),
+            Arc::try_unwrap(old_sup).ok(),
+            Arc::try_unwrap(old_obs).ok(),
+            Arc::try_unwrap(old_kf).ok(),
+        ];
+        if recycled.iter().any(Option::is_some) {
             let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            for v in [rec_inf, rec_meas].into_iter().flatten() {
-                if out.recycle_bins.len() < 4 {
+            for v in recycled.into_iter().flatten() {
+                if out.recycle_bins.len() < 10 {
                     out.recycle_bins.push(v);
                 }
             }
@@ -3224,7 +3464,11 @@ impl AsyncObstacleScene {
         self.with_predicted_grid_view(pos, yaw, geofence, true, mono_s, |view| {
             if let (Some(v), Some(hits)) = (view, bounds) {
                 let grid = v.grid.clone().with_hit_bounds(hits);
-                f(Some(grid.view(v.bits).with_conformal_pad(v.conformal_pad_m)))
+                let mut next = grid.view(v.bits).with_conformal_pad(v.conformal_pad_m);
+                if v.has_surface_layers() {
+                    next = next.with_surface_layers(v.support_bits, v.obstacle_bits, v.known_free_bits);
+                }
+                f(Some(next))
             } else {
                 f(view)
             }

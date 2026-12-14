@@ -6,7 +6,9 @@
 
 pub use lingtu_nav_ctrl::{control, mppi_3d, nav_fsm, nav_gates, recovery};
 pub use lingtu_nav_geom::{body, scan_grid, terrain};
-pub use lingtu_nav_local::{dyn_astar, dynamic_clear, esdf_3d, local_map, motion_layer};
+pub use lingtu_nav_local::{
+    dyn_astar, dynamic_clear, esdf_3d, local_map, motion_layer, surface_classify,
+};
 
 pub const LT_NAV_CORE_ABI_VERSION: u32 = 7;
 

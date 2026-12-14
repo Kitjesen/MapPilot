@@ -12,7 +12,7 @@ use crate::nav_gates::{
     ActuatorModel, CorridorDynamicFilter, GoalCheckOutcome, GoalChecker, ProgressChecker,
     DEFAULT_CORRIDOR_AHEAD_M, DEFAULT_HALF_WIDTH_M,
 };
-use lingtu_nav_geom::scan_grid::{FlatOccPlane, ScanGridView};
+use lingtu_nav_geom::scan_grid::{FlatOccPlane, ScanGridView, SupportQuery};
 use lingtu_nav_local::esdf_3d::{EsdfFlatPlane, EsdfZSlice, LocalEsdf3d};
 
 const HORIZON_STEPS: usize = 18;
@@ -473,7 +473,7 @@ impl Mppi3dController {
             }
         }
         if z_hi - z_lo > 0.02 {
-            let pad = cylinder_offset_m.max(0.0) * 0.65 + 0.05;
+            let pad = cylinder_offset_m.max(0.0) * 0.78 + 0.05;
             (z_lo - pad, z_hi + pad)
         } else {
             (z_lo, z_hi)
@@ -1356,6 +1356,7 @@ impl Mppi3dController {
             return Mppi3dStepOutcome::Blocked("non_finite_state");
         }
 
+        let had_prev_step = self.last_step_s.is_some();
         let dt_ctrl = match self.last_step_s {
             Some(prev) if now_s.is_finite() && now_s > prev => (now_s - prev).clamp(0.005, 0.10),
             Some(prev) if now_s.is_finite() && now_s <= prev => {
@@ -1392,7 +1393,7 @@ impl Mppi3dController {
         } else {
             cfg_v_max
         };
-        let vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28).min(0.45 * v_max);
+        let vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28).min(0.75 * v_max);
         let w_max = finite_clamp(cfg.max_yaw_rate_rad_s, 0.20, 2.5, 1.2);
         let v_min = finite_clamp(cfg.min_speed_mps, 0.02, v_max, 0.05);
         let acc_max = finite_clamp(cfg.max_accel_mps2, 0.25, 4.0, 1.2);
@@ -1452,6 +1453,7 @@ impl Mppi3dController {
             && near_stair_slope < 0.42
             && approach_stair_slope < 0.42
             && ramp_width_probe >= cyl_rad + 0.72;
+        let wide_stair = grid.has_surface_layers() && ramp_width_probe >= cyl_rad + 0.55;
         let on_stair_now = !self.ref_is_flat && near_stair_slope >= 0.14 && !wide_ramp;
         let on_stair_footing = !self.ref_is_flat
             && !wide_ramp
@@ -1460,7 +1462,13 @@ impl Mppi3dController {
         let in_stair_regime =
             on_stair_now || (!self.ref_is_flat && !wide_ramp && approach_stair_slope >= 0.22);
         let v_max = if in_stair_regime { v_max.min(0.50) } else { v_max };
-        let vy_max = if in_stair_regime { vy_max.min(0.22) } else { vy_max };
+        let vy_max = if in_stair_regime && !wide_stair {
+            vy_max.min(0.22)
+        } else if wide_stair {
+            vy_max.min(0.35)
+        } else {
+            vy_max
+        };
         let w_max = if in_stair_regime { w_max.min(0.85) } else { w_max };
         let lookahead_pt = self.sample_ref_at_s(start_s + 0.45_f64.min(d_goal_xy.max(0.15)));
         let start_yaw_err = normalize_angle((lookahead_pt[1] - pos[1]).atan2(lookahead_pt[0] - pos[0]) - yaw);
@@ -1476,12 +1484,26 @@ impl Mppi3dController {
         let (_, _, start_cross, start_tan_cos, start_tan_sin, start_z_ref, start_slope_sin, _) =
             self.project_local(pos[0], pos[1], 0);
         let z_ref_offset = if start_z_ref.is_finite() { (pos[2] - start_z_ref).clamp(-0.30, 0.30) } else { 0.0 };
-        let start_z_half = if start_slope_sin.abs() > 0.02 {
-            cyl_off * (start_slope_sin * (start_cy * start_tan_cos + start_sy * start_tan_sin)).clamp(-0.65, 0.65)
+        let start_pitch_sin = if start_slope_sin.abs() > 0.02 {
+            (start_slope_sin * (start_cy * start_tan_cos + start_sy * start_tan_sin)).clamp(-0.78, 0.78)
         } else {
             0.0
         };
-        let start_occ = grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half);
+        let start_z_half = cyl_off * start_pitch_sin;
+        let start_occ = if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
+            let (p, r) = match grid.query_4wheel_support_pitched(
+                [pos[0], pos[1]],
+                yaw,
+                pos[2],
+                start_pitch_sin.asin(),
+            ) {
+                SupportQuery::Supported(sp) => (sp.pitch, sp.roll),
+                _ => (start_pitch_sin.asin(), 0.0),
+            };
+            grid.full_body_occupancy_3d(pos, yaw, p, r)
+        } else {
+            grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half)
+        };
         let start_esdf = esdf.twin_cylinder_distance_pitched(pos, start_cy, start_sy, cyl_off, start_z_half) as f64;
         let in_start_margin = start_occ != 0;
         let departure_floor = if in_start_margin {
@@ -1525,8 +1547,16 @@ impl Mppi3dController {
         } else {
             None
         };
-        let flat_occ_plane = if self.ref_is_flat { grid.flat_occ_plane(pos) } else { None };
-        let flat_occ_z = if self.ref_is_flat { grid.flat_occ_z_plane(pos[2]) } else { None };
+        let flat_occ_plane = if self.ref_is_flat && !grid.has_surface_layers() {
+            grid.flat_occ_plane(pos)
+        } else {
+            None
+        };
+        let flat_occ_z = if self.ref_is_flat && !grid.has_surface_layers() {
+            grid.flat_occ_z_plane(pos[2])
+        } else {
+            None
+        };
 
         let v_max = if cfg.dial_anneal_enabled && !in_stair_regime && self.pred_cache_len == 0 && esdf.valid() {
             v_max.min(self.blind_corner_vis_speed(
@@ -1551,6 +1581,7 @@ impl Mppi3dController {
         }) && esdf.valid()
             && esdf_res_m <= grid.grid.resolution() + 1e-4
             && !grid.grid.has_offset_obb()
+            && !grid.has_surface_layers()
             && grid.grid.no_go_boxes().is_empty();
         let base_esdf_margin = if has_preds { esdf_margin.min(0.20) } else { esdf_margin };
         let eff_esdf_margin = (base_esdf_margin + 1.2 * loc_u).min(1.5);
@@ -1559,7 +1590,7 @@ impl Mppi3dController {
             cfg, flat_plane, esdf, esdf_res_m, pos, start_cy, start_sy,
             start_tan_cos, start_tan_sin, start_slope_sin, start_esdf,
         );
-        let (ref_blocked_ahead, bypass_lat) = if !in_stair_regime {
+        let (ref_blocked_ahead, bypass_lat) = if !in_stair_regime || wide_stair {
             self.find_bypass_lane(
                 pos, start_s, z_ref_offset, start_cross, cyl_off,
                 rect_corner_guard, esdf_exact_rect, flat_plane, flat_occ_plane, grid, esdf,
@@ -1852,8 +1883,17 @@ impl Mppi3dController {
             return self.fail_blocked(if stalled { "mppi_local_minima_stall" } else { "mppi_no_progress" });
         }
 
-        // 8. Shift warm-start horizon & shape final command.
-        self.u_seq[..(HORIZON_STEPS - 1)].copy_from_slice(&u_star[1..HORIZON_STEPS]);
+        // 8. Shift warm-start horizon proportionally to actual control dt & shape final command.
+        let shift_frac = if had_prev_step {
+            (dt_ctrl / HORIZON_DT_S).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for t in 0..(HORIZON_STEPS - 1) {
+            for j in 0..3 {
+                self.u_seq[t][j] = u_star[t][j] + shift_frac * (u_star[t + 1][j] - u_star[t][j]);
+            }
+        }
         self.u_seq[HORIZON_STEPS - 1] = u_star[HORIZON_STEPS - 1];
 
         let mut raw_cmd = LtNavTwist { vx: u_star[0][0], vy: u_star[0][1], wz: u_star[0][2] };
@@ -2543,9 +2583,27 @@ impl Mppi3dController {
         }
         let occ_at = |s_val: f64, lat: f64, hint: &mut usize| -> i32 {
             let base = self.sample_ref_at_s(s_val);
-            let (_, _, _, tc, ts, _, _, next_h) = self.project_local(base[0], base[1], *hint);
+            let (_, _, _, tc, ts, _, slope_sin, next_h) = self.project_local(base[0], base[1], *hint);
             *hint = next_h;
             let (px, py) = (base[0] - lat * ts, base[1] + lat * tc);
+            if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
+                let decay = (1.0 - (s_val - start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                let z_probe = base[2] + z_ref_offset * decay;
+                let yaw_probe = ts.atan2(tc);
+                let ref_pitch = slope_sin.clamp(-0.78, 0.78).asin();
+                return match grid.query_4wheel_support_pitched([px, py], yaw_probe, z_probe, ref_pitch) {
+                    SupportQuery::Supported(sp) => grid.full_body_occupancy_3d(
+                        [px, py, sp.base_z],
+                        yaw_probe,
+                        sp.pitch,
+                        sp.roll,
+                    ),
+                    SupportQuery::Unobserved if s_val > start_s + 0.65 && lat.abs() <= 0.10 => {
+                        grid.full_body_occupancy_3d([px, py, z_probe], yaw_probe, ref_pitch, 0.0)
+                    }
+                    _ => 1,
+                };
+            }
             if esdf_exact_rect {
                 if let Some((hl, hw, rmin, rshell)) = rect_corner_guard {
                     let xy_pad = (hl.hypot(hw) + rmin + 0.06) as f32;
