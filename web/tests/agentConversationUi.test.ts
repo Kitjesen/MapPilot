@@ -276,6 +276,29 @@ test('suggestions fill the draft without submitting a message', () => {
   assert.equal(sends, 0)
 })
 
+test('photo references append to the current draft and never send it', () => {
+  let draft = '后来在哪见过？'
+  let sends = 0
+  let insert: ((value: string) => void) | undefined
+  const render = component(undefined, { './agentConversation/ToolActivity.tsx': {
+    ToolActivityGroup({ onReference }: { onReference?: (value: string) => void }) { insert = onReference; return null },
+  } })
+  const show = (archived: boolean) => require('react-dom/server').renderToStaticMarkup(require('react').createElement(render, {
+    locale: 'zh', controller: controller({
+      draft, setDraft(update: (text: string) => string) { draft = update(draft) }, send() { sends++ },
+      snapshot: { conversation_id: 'old', metadata: { archived }, turns: [{ turn_id: 'one', state: 'completed' }],
+        messages: [{ id: 'photo', seq: 1, role: 'tool', turn_id: 'one', kind: 'query_memory', text: '{}' }] },
+    }),
+  }))
+  show(false)
+  assert.ok(insert)
+  insert('我选中的是红色杯子（snapshot_id=snap_02，site=left）。')
+  assert.equal(draft, '后来在哪见过？\n我选中的是红色杯子（snapshot_id=snap_02，site=left）。')
+  show(true)
+  assert.equal(insert, undefined)
+  assert.equal(sends, 0)
+})
+
 test('reply times and completed work duration use stored timestamps', () => {
   const markup = html({ snapshot: { messages: [
     { id: 'reply', seq: 1, role: 'assistant', turn_id: 'turn', text: 'done', created_at: 1700000008 },
@@ -1100,5 +1123,46 @@ test('live thinking trace, persisted reasoning disclosure, tool args hint and fo
   assert.match(completed, /4\.2 秒/)
   assert.match(completed, /梳理当前机器人支持的能力清单。/)
   assert.match(completed, /快捷追问/)
+})
+
+
+test('a photo selection is separate from the message and never auto-sent', () => {
+  let draft = '过去再看看。'
+  let sent = false
+  let reference: ((text: string, photo?: { messageId: string; quote: string }) => void) | undefined
+  const quote = '照片右边的红色杯子\nsnapshot_id=snap_01，site=second，ts=25'
+  const render = component(undefined, { './agentConversation/ToolActivity.tsx': {
+    ToolActivityGroup({ onReference }: { onReference: typeof reference }) { reference = onReference; return null },
+  } })
+  const picture = { id: 'photo', seq: 1, role: 'tool', turn_id: 'one', kind: 'query_memory', text: '{}' }
+  const selected: string[] = []
+  require('react-dom/server').renderToStaticMarkup(require('react').createElement(render, {
+    locale: 'zh', controller: controller({
+      draft, setDraft(update: (text: string) => string) { draft = update(draft) }, send() { sent = true },
+      setReplyTo(id: string, selection: string) { selected.push(id, selection) },
+      snapshot: { conversation_id: 'current', turns: [{ turn_id: 'one', state: 'completed' }], messages: [picture] },
+    }),
+  }))
+  assert.ok(reference)
+  reference('我说的是这只。', { messageId: 'photo', quote })
+  assert.deepEqual(selected, ['photo', quote])
+  assert.equal(draft, '过去再看看。')
+  assert.equal(sent, false)
+  const markup = html({ draft, replyTo: 'photo', replyQuote: quote, snapshot: { messages: [], turns: [] } })
+  const summary = markup.match(/<summary title="展开或收起引用">([\s\S]*?)<\/summary>/)![1]
+  assert.match(summary, /照片右边的红色杯子/)
+  assert.doesNotMatch(summary, /snapshot_id|site=/)
+})
+
+test('a specific find approval describes the reference and the visit', () => {
+  const markup = html({ snapshot: { messages: [], turns: [{ turn_id: 't', state: 'running' }], approvals: [
+    { approval_id: 'visit', turn_id: 't', tool_name: 'find_object', arguments: {
+      target: '杯子', snapshot_id: 'snap_02', reference: { snapshot_id: 'snap_01', site: 'right' },
+    }, state: 'pending' },
+  ] } })
+  assert.match(markup, /现场核对/)
+  assert.match(markup, /参照照片/)
+  assert.match(markup, /换个角度/)
+  assert.doesNotMatch(markup, /已找到/)
 })
 

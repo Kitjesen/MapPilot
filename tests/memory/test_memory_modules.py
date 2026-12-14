@@ -746,6 +746,107 @@ class TestTemporalMemoryOperations(unittest.TestCase):
         m.setup()
         return m
 
+    def test_queued_photos(self):
+        from memory.storage.temporal_store import TemporalStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            module = self._make(save_dir=folder, max_records=3)
+            transactions = []
+            writes = []
+
+            def trace(sql):
+                if "INSERT INTO visual_frames" in sql:
+                    writes.append("photo")
+                if "INSERT INTO search_attempts" in sql:
+                    writes.append("receipt")
+                if sql == "COMMIT" and writes:
+                    transactions.append(tuple(writes))
+                    writes.clear()
+
+            module.store._get_conn().set_trace_callback(trace)
+            for i in range(1, 5):
+                pixels = np.full((8, 8, 3), i, dtype=np.uint8)
+                module.save_view(i, "home", 1, {"ts": float(i)}, pixels, crops={"cup": pixels})
+                if i == 2:
+                    module.save_attempt({
+                        "attempt_id": "a", "map_id": "home", "map_content_epoch": 1, "started": 2.0,
+                        "label": "cup", "run_id": "find", "events": [{"state": "reviewed"}],
+                    })
+            module.start()
+            module.stop()
+            self.assertEqual(transactions, [("photo", "photo"), ("receipt",), ("photo", "photo")])
+            db = TemporalStore(os.path.join(folder, "temporal_memory.db"))
+            try:
+                self.assertIsNone(db.load_crop("home", 1, 1, "cup"))
+                self.assertEqual(db.view_number(), 4)
+                for i in (2, 3, 4):
+                    self.assertIsNotNone(db.load_crop("home", 1, i, "cup"))
+            finally:
+                db.close()
+
+    def test_partial_photo_failure(self):
+        from memory.storage.temporal_store import TemporalStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            module = self._make(save_dir=folder)
+            frame = np.zeros((8, 8, 3), dtype=np.uint8)
+            # One empty crop must not discard either neighbouring frame.
+            for i in range(1, 4):
+                module.save_view(i, "home", 1, {"ts": float(i)}, frame, crops={"cup": frame[:0] if i == 2 else frame})
+            module.start()
+            module.stop()
+            db = TemporalStore(os.path.join(folder, "temporal_memory.db"))
+            try:
+                self.assertIsNotNone(db.load_crop("home", 1, 1, "cup"))
+                self.assertIsNone(db.load_crop("home", 1, 2, "cup"))
+                self.assertIsNotNone(db.load_crop("home", 1, 3, "cup"))
+            finally:
+                db.close()
+
+    def test_close_drains_last_write(self):
+        from memory.storage.temporal_store import TemporalStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            module = self._make(save_dir=folder)
+            module.start()
+            writer = module._write_thread
+            save = module.store.save_view
+            release = threading.Event()
+
+            def busy(**row):
+                release.wait()
+                save(**row)
+
+            # Simulate a backlog that outlasts a timed join without sleeping in the test.
+            join = writer.join
+
+            def wait_for_writer(timeout=None):
+                if timeout is None:
+                    release.set()
+                    join()
+
+            attempt = {
+                "attempt_id": "last", "map_id": "home", "map_content_epoch": 1, "started": 1.0,
+                "label": "cup", "run_id": "find", "events": [{"state": "interrupted"}],
+            }
+            try:
+                with patch.object(module.store, "save_view", busy), patch.object(writer, "join", wait_for_writer):
+                    module.save_view(1, "home", 1, {"ts": 1.0}, np.zeros((8, 8, 3), dtype=np.uint8))
+                    module.save_attempt(attempt)
+                    module.stop()
+                    self.assertFalse(writer.is_alive())
+            finally:
+                release.set()
+                join()
+                module.store.close()
+
+            archive = TemporalStore(os.path.join(folder, "temporal_memory.db"))
+            try:
+                self.assertEqual(archive.view_number(), 1)
+                self.assertEqual(archive.load_attempts("home", 1, label="cup", run_id="find", limit=1), [attempt])
+            finally:
+                archive.close()
+
     def test_on_scene_graph_adds_record(self):
         m = self._make()
         m._on_odom(_odom(1.0, 2.0))

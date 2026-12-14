@@ -1,4 +1,4 @@
-import { conversationToolNames } from '../src/services/agentConversation.ts'
+import { compareSightings, conversationToolNames, reviewMemory } from '../src/services/agentConversation.ts'
 import * as sensors from '../src/services/sensors.ts'
 import * as botProfile from '../src/services/botProfile.ts'
 import * as botMotion from '../src/components/agentConversation/botMotion.ts'
@@ -151,6 +151,16 @@ export function conversationDependency(name: string) {
   }
   if (name.endsWith('/services/agentConversation.ts')) return { conversationToolNames }
   if (name.endsWith('/hooks/useMapSettings.ts')) return { useMapSettings: () => null }
+  if (name.endsWith('/MemoryTimeline') || name.endsWith('/SearchPlanCard')) {
+    const result: Record<string, unknown> = {}
+    const code = ts.transpileModule(readFileSync(new URL(`../src/components/agentConversation/${name.split('/').at(-1)}.tsx`, import.meta.url), 'utf8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText
+    runInNewContext(code, { exports: result, require: (dep: string) => dep.endsWith('/MemoryTimeline')
+      ? conversationDependency(dep) : dep.endsWith('.css')
+      ? { default: new Proxy({}, { get: (_target, key) => key }) } : require(dep) })
+    return result
+  }
   if (name.endsWith('/agentConversation/ToolActivity.tsx')) {
     const exports: Record<string, unknown> = {}
     runInNewContext(source, { exports, require: (dependency: string) => {
@@ -167,6 +177,7 @@ export function conversationDependency(name: string) {
           ? { default: new Proxy({}, { get: (_target, key) => key }) } : require(dep) })
         return result
       }
+      if (dependency.endsWith('/MemoryTimeline') || dependency.endsWith('/SearchPlanCard')) return conversationDependency(dependency)
       if (dependency.endsWith('/SensorResult')) {
         const result: Record<string, unknown> = {}
         runInNewContext(sensorSource, { exports: result, require: (dep: string) => dep.endsWith('/LiveCameraCard') ? conversationDependency(dep) : dep.endsWith('/sensorLabels.ts') ? sensorLabels : dep.endsWith('/services/sensors.ts') ? sensors : dep.endsWith('/hooks/useSensorMonitor.ts') ? { useSensorMonitor: () => null } : dep.endsWith('/hooks/useImuMonitor.ts') ? { useImuMonitor: () => null } : dep.endsWith('.css')
@@ -184,7 +195,7 @@ export function conversationDependency(name: string) {
         return result
       }
       if (dependency.endsWith('/Modal')) return { ModalShell: () => null }
-      if (dependency.endsWith('/services/agentConversation.ts')) return { conversationToolNames }
+      if (dependency.endsWith('/services/agentConversation.ts')) return { compareSightings, conversationToolNames, reviewMemory }
       if (dependency.endsWith('/hooks/useMapSettings.ts')) return { useMapSettings: () => null }
       if (dependency.endsWith('/services/api.ts') || dependency.endsWith('/services/mapEdit.ts')) return {}
       if (dependency.endsWith('/icons/IconGlyph.tsx')) return { IconGlyph: ({ name, size = 24 }: { name: string; size?: number }) => require('react').createElement('span', { 'data-icon': name, 'aria-hidden': true, style: { width: size, height: size } }) }

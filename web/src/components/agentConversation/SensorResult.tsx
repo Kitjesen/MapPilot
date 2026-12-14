@@ -37,12 +37,39 @@ const signedFmt = (value: unknown, digits = 2) => {
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 
-function formatStamp(stamp: unknown): string {
+function formatStamp(stamp: unknown, includeDate = false): string {
   if (typeof stamp !== 'number' || !Number.isFinite(stamp)) return ''
   if (stamp > 1_000_000_000) {
-    return new Date(stamp * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    const date = new Date(stamp * 1000)
+    const time = date.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    return includeDate ? `${date.toLocaleDateString('zh-CN')} ${time}` : time
   }
   return `${stamp.toFixed(1)} s`
+}
+
+const reviewLabels: Record<string, string> = {
+  clear: '原位置已空出',
+  appearance_changed: '原位置外观变化',
+  blocked: '视线可能受阻',
+  partial: '只看清部分区域',
+  surface: '可见表面，物体未确认',
+  unknown: '缺少有效深度',
+  unresolved: '位置变化待确认',
+}
+
+function memoryCaption(view: Record<string, unknown>) {
+  const details = [String(view.snapshot_id), formatStamp(view.ts, true)]
+  if (view.archived) details.push('存档')
+  if (object(view.verification).confirmed === true) details.push('当时已确认')
+  const reviews = Array.isArray(view.reviews) ? view.reviews.map(object) : []
+  for (const review of reviews) {
+    const state = reviewLabels[String(review.state)]
+    if (state) details.push(`${String(review.label)} ${state}`)
+  }
+  if (view.label_match === false && typeof view.image_score === 'number' && !reviews.length) {
+    details.push('相似画面候选')
+  }
+  return details.filter(Boolean).join(' · ')
 }
 
 function barStyle(value: unknown, metric: JointMetricKey) {
@@ -188,12 +215,15 @@ const NAV_MODE_LABELS: Record<string, string> = {
   estop: '急停锁定',
 }
 
-export function SensorResult({ result, monitorLink = true, showHeader = true }: { result: Record<string, unknown>; monitorLink?: boolean; showHeader?: boolean }) {
+export function SensorResult({ result, monitorLink = true, showHeader = true, memoryImage }: {
+  result: Record<string, unknown>; monitorLink?: boolean; showHeader?: boolean; memoryImage?: React.ReactNode
+}) {
   const [open, setOpen] = useState(false)
   const [metric, setMetric] = useState<JointMetricKey>('position_rad')
   const monitor = useImuMonitor()
   const sensors = useSensorMonitor()
   const sensor = String(result.sensor ?? '')
+  const history = result.source === 'visual_history' && Array.isArray(result.views) ? result.views.map(object) : []
   const values = object(result.values)
   const jointRows = Array.isArray(values.joints) ? values.joints.map(object) : []
   const motorRows = Array.isArray(values.motors) ? values.motors.map(object) : []
@@ -220,11 +250,11 @@ export function SensorResult({ result, monitorLink = true, showHeader = true }: 
   }
 
   return (
-    <section className={`${styles.card} ${!showHeader ? styles.embedded : ''}`} aria-label={sensor ? `${labels[sensor] ?? sensor}观测` : '机器人能力'}>
+    <section className={`${styles.card} ${!showHeader ? styles.embedded : ''}`} aria-label={history.length ? '历史画面' : sensor ? `${labels[sensor] ?? sensor}观测` : '机器人能力'}>
       {showHeader && (
         <header className={styles.header}>
           <Activity size={14} />
-          <strong>{labels[sensor] ?? '硬件通道'}</strong>
+          <strong>{history.length ? '历史画面' : labels[sensor] ?? '硬件通道'}</strong>
           {itemCount > 0 && <span className={styles.metaBadge}>{itemCount}</span>}
           {stampText && <span className={styles.stamp}>{stampText}</span>}
           <div className={styles.headerActions}>{monitorBtn}</div>
@@ -291,7 +321,10 @@ export function SensorResult({ result, monitorLink = true, showHeader = true }: 
           ))}
         </div>
       )}
-      {image && <img className={styles.image} src={image} alt="机器人相机快照" />}
+      {memoryImage ?? (image && <img className={styles.image} src={image} alt={history.length ? '机器人历史画面' : '机器人相机快照'} />)}
+      {history.length > 0 && <div className={styles.inlinePills}>
+        {history.map(view => <span key={String(view.snapshot_id)}>{memoryCaption(view)}</span>)}
+      </div>}
       {sensor === 'camera' && <LiveCameraCard />}
       {sensor === 'lidar' && (
         <>

@@ -31,7 +31,9 @@ def agent(monkeypatch):
     planner = SimpleNamespace(
         instruction_revision=lambda: 1,
         submit_owned_pose=lambda pose, instruction, owner, **kwargs: goals.append(pose) or completed,
-        submit_owned_instruction=Mock(return_value=completed),
+        submit_owned_instruction=Mock(return_value={
+            **completed, "state": "COMPLETED", "confirmed_target": {"label": "chair", "position": [2, 0, 1]},
+        }),
         owned_instruction_status=lambda owner: completed,
         cancel_owned_instruction=Mock(return_value=True),
     )
@@ -99,6 +101,100 @@ def test_single_target_find_preserves_the_users_original_instruction(agent):
     assert json.loads(result)["success"] is True
     assert run.requires_object_confirmation is True
     assert run.object_confirmed is True
+
+
+def test_arrival_without_confirmation(agent):
+    run = agent.module._new_run("find the chair")
+    asyncio.run(agent.module._tool_find_object("chair", run=run))
+    assert run.object_confirmed and len(run.completed_targets) == 1
+    agent.planner.submit_owned_instruction.return_value = {
+        "owned": True, "terminal": True, "success": True, "state": "reached",
+    }
+    result = json.loads(asyncio.run(agent.module._tool_find_object("rack", run=run)))
+    assert result["state"] == "TARGET_UNCONFIRMED"
+    assert not result["success"] and not run.object_confirmed and not run.motion_success
+    assert len(run.completed_targets) == 1
+
+
+@pytest.mark.parametrize(("text", "first", "second"), [
+    ("先找红色工具车，再找橙色货架。", "红色工具车", "橙色货架"),
+    ("找红色工具车；找橙色货架", "红色工具车", "橙色货架"),
+    ("find the bed; find the chair", "bed", "chair"),
+    ("First find the bed, then find the chair, using persistent spatial memory to plan efficiently, "
+     "and summarize what room each is in.", "bed", "chair"),
+    ("Find the red chair, then find the blue chair.", "red chair", "blue chair"),
+])
+def test_ordered_object_receipts(agent, text, first, second):
+    module = agent.module
+    run = module._new_run(text)
+
+    def find(label):
+        return json.loads(asyncio.run(module._tool_find_object(label, run=run)))
+
+    assert not find(second)["success"]
+    assert module._completion_refusal(run)
+    agent.planner.submit_owned_instruction.assert_not_called()
+    assert find(first)["success"]
+    assert module._completion_refusal(run)
+    assert not run.clause_ledger.update_clause(2, "reached")["accepted"]
+    assert not find(first)["success"]
+    assert len(run.completed_targets) == 1
+    assert find(second)["success"]
+    assert module._completion_refusal(run) is None
+    assert [call.args[0] for call in agent.planner.submit_owned_instruction.call_args_list] == [
+        f"find {first}", f"find {second}",
+    ]
+
+
+@pytest.mark.parametrize("event", [True, False])
+def test_partial_domain_completion(agent, event):
+    module = agent.module
+    run = module._new_run("Find the tool cart, then navigate to the rack.")
+    module._record_domain_task(run, "start_navigation", {"accepted": True, "task_id": "nav-1"})
+    status = {"task_id": "nav-1", "state_name": "REACHED", "terminal": True}
+    if event:
+        module._sync_domain_task_status(status)
+    else:
+        module._record_domain_task(run, "get_navigation_status", {"task_id": "nav-1", "status": status})
+    assert run.motion_success and run.state != "done"
+    assert module._completion_refusal(run)
+
+
+def test_cancel_after_native_leg(agent):
+    module = agent.module
+    run = module._new_run("先去会议室，然后找到桌子旁边的箱子。")
+    agent.planner.cancel_owned_instruction.reset_mock()
+    run.future = Mock()
+    run.future.done.return_value = False
+    module._record_domain_task(run, "start_navigation", {"accepted": True, "task_id": "to-room"})
+    module._sync_domain_task_status({"task_id": "to-room", "state_name": "REACHED", "terminal": True})
+    assert run.state == "running"
+    assert run.clause_ledger.active_clause().clause_id == 2
+    searching = {"owned": True, "terminal": False, "state": "SEARCHING"}
+    agent.planner.submit_owned_instruction.return_value = searching
+    agent.planner.owned_instruction_status = lambda owner: searching
+
+    async def search():
+        pending = asyncio.create_task(module._tool_find_object("箱子", run=run))
+        await asyncio.sleep(0)
+        assert run.state == "running" and not run.domain_task_id
+        result = json.loads(module.cancel_agent_task(run.run_id))
+        assert not result["stop_confirmed"]
+        agent.planner.cancel_owned_instruction.assert_called_once_with(run.run_id, "agent_user_cancel")
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    asyncio.run(search())
+
+
+def test_waypoint_does_not_finish(agent):
+    module = agent.module
+    run = module._new_run("Find the tool cart, then navigate to the rack.")
+    asyncio.run(module._tool_find_object("tool cart", run=run))
+    asyncio.run(module._tool_navigate_to_deg(1.0, 0.0, 0.0, z=0.3, run=run, waypoint=True))
+    assert module._completion_refusal(run)
+    asyncio.run(module._tool_navigate_to(4.0, 0.0, z=0.3, run=run))
+    assert module._completion_refusal(run) is None
 
 
 def test_follow_selection_does_not_use_object_search_confirmation_gate(agent):

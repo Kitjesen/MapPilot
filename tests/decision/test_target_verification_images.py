@@ -14,7 +14,7 @@ from decision.vision import vlm_scene
 @pytest.mark.parametrize("fallback", [False, True])
 def test_verification_jpeg_preserves_red_with_both_encoders(monkeypatch, fallback):
     if fallback:
-        monkeypatch.setattr(vlm_scene, "_encode_image", lambda image: None)
+        monkeypatch.setattr(vlm_scene, "_encode_image", lambda image, max_dim: None)
     bgr = np.zeros((16, 16, 3), dtype=np.uint8)
     bgr[:, :, 2] = 255
     encoded = vlm_scene.encode_image_b64(bgr)

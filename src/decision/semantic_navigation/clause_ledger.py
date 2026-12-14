@@ -114,6 +114,8 @@ class ClauseEntry:
     updated_pose: tuple[float, float, float] | None = None
     note: str = ""
     audit_issues: list[str] = field(default_factory=list)
+    target: str = ""
+    requires_visual: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -200,6 +202,13 @@ class ClauseLedger:
     def all_completed(self) -> bool:
         return bool(self.entries) and all(entry.state in _COMPLETED_STATES for entry in self.entries)
 
+    def record_arrival(self, *, visual: bool, robot_pose: Sequence[float] | None = None) -> None:
+        """Advance a bound object step only from its execution receipt."""
+        entry = self.active_clause()
+        if entry is None or not entry.target or (entry.requires_visual and not visual):
+            return
+        self.update_clause(entry.clause_id, "reached", robot_pose=robot_pose, reached_target=entry.target)
+
     def update_clause(
         self,
         clause_id: int,
@@ -209,6 +218,7 @@ class ClauseLedger:
         snapshot_ids: Sequence[str] = (),
         available_snapshot_ids: Collection[str] | None = None,
         note: str = "",
+        reached_target: str = "",
     ) -> dict[str, Any]:
         """Validate evidence and motion consistency before updating a clause state."""
         entry = self.get_entry(clause_id)
@@ -238,6 +248,8 @@ class ClauseLedger:
                 warnings.append("missing_visual_evidence")
 
         if norm_state in _COMPLETED_STATES:
+            if entry.target and entry.state not in _COMPLETED_STATES and reached_target != entry.target:
+                issues.append("target_receipt_required")
             if any(
                 prev.clause_id < entry.clause_id and prev.state in {"pending", "contradicted"}
                 for prev in self.entries
@@ -245,7 +257,11 @@ class ClauseLedger:
                 issues.append("prior_clause_unverified")
 
         valid_pose = _valid_pose3(robot_pose)
-        if norm_state in _COMPLETED_STATES and entry.anchor_pose is not None and valid_pose is not None:
+        # A room or doorway can describe the object, without ordering a crossing.
+        if (
+            not entry.requires_visual and norm_state in _COMPLETED_STATES
+            and entry.anchor_pose is not None and valid_pose is not None
+        ):
             xy_dist = math.hypot(valid_pose[0] - entry.anchor_pose[0], valid_pose[1] - entry.anchor_pose[1])
             dz = abs(valid_pose[2] - entry.anchor_pose[2])
             if _contains_term(entry.text, _VERTICAL_TERMS) and dz < _VERTICAL_MIN_DZ_M:

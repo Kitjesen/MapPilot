@@ -48,7 +48,7 @@ from decision.semantic_navigation.intent import HybridSemanticIntentParser, Sema
 from decision.semantic_navigation.intent import normalize_floor_id as normalize_semantic_floor_id
 from decision.semantic_navigation.observation import ObjectTarget, ObservationRequest, observation_candidates
 from decision.semantic_navigation.query import parse_object_query
-from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+from decision.semantic_navigation.scene_memory import ObjectReference, OnlineSceneMemory, ViewSnapshot
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -102,7 +102,6 @@ class _MapdPlaceQueries:
         return response
 
 
-from .grounding import _GroundingMixin
 from .instruction import _InstructionMixin
 from .observation import _ObservationMixin
 from .ownership import _OwnershipMixin
@@ -114,7 +113,6 @@ class SemanticPlannerModule(
     _InstructionMixin,
     _ObservationMixin,
     _VerificationMixin,
-    _GroundingMixin,
     _OwnershipMixin,
     Module,
     layer=4,
@@ -134,7 +132,7 @@ class SemanticPlannerModule(
       abort                -cancel owned tasks through nav_command
     """
 
-    SOFT_DEPENDS = ["VectorMemoryModule", "SemanticMapperModule", "LLMModule"]
+    SOFT_DEPENDS = ["VectorMemoryModule", "TemporalMemoryModule", "SemanticMapperModule", "LLMModule"]
 
     # -- Inputs --
     instruction: In[str]  # single-shot resolve (Fast->Frontier->VisualServo)
@@ -185,6 +183,10 @@ class SemanticPlannerModule(
         fast_vision_url: str = "",
         vla_policy_url: str = "",
         persist_scene_memory: bool = True,
+        fast_vision_verify_only: bool = False,
+        fast_vision_local: bool = False,
+        verification_min_interval_s: float = 0.5,
+        max_visual_candidates: int = 6,
         **kw,
     ):
         super().__init__(**kw)
@@ -197,7 +199,14 @@ class SemanticPlannerModule(
         self._visual_search_step_callback = visual_search_step_callback
         self._streaming_visual_search = bool(streaming_visual_search)
         self._visual_search_prefetch_m = max(0.5, float(visual_search_prefetch_m))
-        self._fast_vision = FastVisionClient(fast_vision_url) if str(fast_vision_url or "").strip() else None
+        self._fast_vision = (
+            FastVisionClient(fast_vision_url, local_lan=True if fast_vision_local else None)
+            if str(fast_vision_url or "").strip()
+            else None
+        )
+        self._fast_vision_verify_only = bool(fast_vision_verify_only)
+        self._verification_min_interval_s = max(0.0, float(verification_min_interval_s))
+        self._max_visual_candidates = max(1, int(max_visual_candidates))
         self._vla_policy = HTTPVLAPolicyClient(vla_policy_url) if str(vla_policy_url or "").strip() else None
         self._latest_observation_sequence = 0
         self._latest_observation_source_ts = 0.0
@@ -238,7 +247,7 @@ class SemanticPlannerModule(
         self._backend_errors: dict[str, str] = {}
 
         # Map-frame pose published with perception, not raw odometry.
-        self._robot_pos = [0.0, 0.0, 0.0]
+        self._robot_pos = (0.0, 0.0, 0.0)
         self._current_robot_pose: PoseStamped | None = None
 
         # Scene graph -keep both JSON string (for GoalResolver) and
@@ -249,6 +258,7 @@ class SemanticPlannerModule(
         # Active instruction + resolved goal
         self._current_instruction: str = ""
         self._instruction_owner = ""
+        self._attempt_id = ""
         self._instruction_failure = ""
         self._instruction_cancel_requested = False
         self._instruction_cancel_reason = ""
@@ -303,10 +313,12 @@ class SemanticPlannerModule(
         self._visual_grounded_targets: dict[str, ObjectTarget] = {}
         self._visual_rejected_positions: list[tuple[float, float, float]] = []
         self._visual_demoted_targets: list[tuple[tuple[float, float, float], float, float]] = []
+        self._failed_approach_poses: dict[str, list[tuple[float, float]]] = {}
         self._visual_history_poses: list[tuple[float, float, float]] = []
         self._visual_search_memory: list[str] = []
-        self._view_snapshots: list[Any] = []
         self._scene_memory = OnlineSceneMemory()
+        self._memory_view: ViewSnapshot | None = None
+        self._target_reference: ObjectReference | None = None
         self._persist_scene_memory = bool(persist_scene_memory)
         self._active_target_standoff_m: float = float(self._approach_dist)
         self._last_visual_search_reason: str = ""
@@ -322,7 +334,10 @@ class SemanticPlannerModule(
         self._execution_critic = ExecutionCritic()
         self._critic_notes: list[str] = []
         self._critic_last_pose_key: tuple[float, float, float, float] | None = None
+        self._critic_doorways_rev: int = -1
+        self._critic_doorways_cache: list[tuple[str, tuple[float, float, float], bool]] = []
         self._critic_wake_pending: bool = False
+        self._visual_search_preparing: bool = False
         self._route_review_last_mono: float = -100.0
 
         # Stats
@@ -344,6 +359,9 @@ class SemanticPlannerModule(
 
     def setup(self) -> None:
         self._init_backends()
+        if self._visual_search and self._backends is not None:
+            temporal = self._backends.get("TemporalMemoryModule") if self._persist_scene_memory else None
+            self._scene_memory.use_history(temporal, self._product_session_id, self._backends.vector_memory)
         self.instruction.subscribe(self._on_instruction)
         self.observation.subscribe(self._on_observation)
         self.navigation_state.subscribe(self._on_navigation_state)
@@ -354,10 +372,12 @@ class SemanticPlannerModule(
         self.llm_response.subscribe(self._on_llm_response)
 
     def stop(self) -> None:
+        self._scene_memory.interrupt_attempt(self._attempt_id, "semantic_planner_stopped")
         self._begin_symbolic_llm_instruction_epoch()
         self._current_instruction = ""
         self._cancel_owned_goals("semantic_planner_stopped")
         self._stop_visual_handoff()
+        self._scene_memory.finish_visit()
         super().stop()
 
     def _init_backends(self) -> None:

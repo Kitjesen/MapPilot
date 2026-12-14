@@ -39,8 +39,38 @@ fn percentile_pos(n: usize, pct: f64) -> (usize, usize, f64) {
     (lo, hi, pos - (lo as f64))
 }
 
-/// Compute `p20` and `p75` in O(N) and return `p15 + 0.60` depth cutoff only when spread > 0.70m.
-fn bbox_fg_cutoff(ds: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
+#[cfg(any(feature = "extension-module", test))]
+fn patch_p25(
+    width: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    depth_at: impl Fn(usize) -> f64,
+    scale: f32,
+    min_valid: usize,
+) -> Option<f64> {
+    let mut values = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        for idx in (y * width + x0)..(y * width + x1) {
+            // The verification reference converts samples to float32 before scaling.
+            let depth = depth_at(idx) as f32 * scale;
+            if depth.is_finite() && depth >= 0.25 {
+                values.push(depth);
+            }
+        }
+    }
+    if values.len() < min_valid.max(1) {
+        return None;
+    }
+    let (lo, hi, frac) = percentile_pos(values.len(), 25.0);
+    let (lower, upper, _) = values.select_nth_unstable_by(hi, f32::total_cmp);
+    if lo == hi {
+        return Some(f64::from(*upper));
+    }
+    let left = lower.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    Some(f64::from(left) * (1.0 - frac) + f64::from(*upper) * frac)
+}
+
+/// Compute `p10`, `p15`, `p20`, and `p75` in O(N), returning `(d_cutoff, slender)` when depth spread > 0.70m.
+fn bbox_fg_cutoff(ds: &[f64], scratch: &mut Vec<f64>) -> Option<(f64, bool)> {
     let n = ds.len();
     if n < 5 {
         return None;
@@ -49,10 +79,18 @@ fn bbox_fg_cutoff(ds: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
     scratch.extend_from_slice(ds);
     if n < 32 {
         scratch.sort_unstable_by(f64::total_cmp);
+        let p10 = percentile_linear(scratch, 10.0);
         let p15 = percentile_linear(scratch, 15.0);
         let p20 = percentile_linear(scratch, 20.0);
         let p75 = percentile_linear(scratch, 75.0);
-        return ((p75 - p20) > 0.70).then_some(p15 + 0.60);
+        if (p75 - p10) <= 0.70 {
+            return None;
+        }
+        return if (p75 - p20) > 0.70 {
+            Some((p15 + 0.60, false))
+        } else {
+            Some((p10 + 0.60, true))
+        };
     }
     let (lo75, hi75, frac75) = percentile_pos(n, 75.0);
     let (left75, mid75, right75) = scratch.select_nth_unstable_by(lo75, f64::total_cmp);
@@ -75,12 +113,9 @@ fn bbox_fg_cutoff(ds: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
         right20.iter().copied().fold(f64::INFINITY, f64::min)
     };
     let p20 = v_lo20 + frac20 * (v_hi20 - v_lo20);
-    if (p75 - p20) <= 0.70 {
-        return None;
-    }
 
     let (lo15, hi15, frac15) = percentile_pos(n, 15.0);
-    let (_, mid15, right15) = left20.select_nth_unstable_by(lo15, f64::total_cmp);
+    let (left15, mid15, right15) = left20.select_nth_unstable_by(lo15, f64::total_cmp);
     let v_lo15 = *mid15;
     let v_hi15 = if hi15 == lo15 {
         v_lo15
@@ -90,7 +125,22 @@ fn bbox_fg_cutoff(ds: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
         right15.iter().copied().fold(f64::INFINITY, f64::min)
     };
     let p15 = v_lo15 + frac15 * (v_hi15 - v_lo15);
-    Some(p15 + 0.60)
+    if (p75 - p20) > 0.70 {
+        return Some((p15 + 0.60, false));
+    }
+
+    let (lo10, hi10, frac10) = percentile_pos(n, 10.0);
+    let (_, mid10, right10) = left15.select_nth_unstable_by(lo10, f64::total_cmp);
+    let v_lo10 = *mid10;
+    let v_hi10 = if hi10 == lo10 {
+        v_lo10
+    } else if hi10 >= lo15 {
+        v_lo15
+    } else {
+        right10.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let p10 = v_lo10 + frac10 * (v_hi10 - v_lo10);
+    ((p75 - p10) > 0.70).then_some((p10 + 0.60, true))
 }
 
 #[inline]
@@ -399,26 +449,28 @@ pub fn project_bbox_target_core<D: Fn(usize) -> f64>(
     let inv_fx = 1.0 / fx;
     let inv_fy = 1.0 / fy;
     let roi_area = (iy1 - iy0) * (ix1 - ix0);
-    let mut xs: Vec<f64> = Vec::with_capacity(roi_area);
-    let mut ys: Vec<f64> = Vec::with_capacity(roi_area);
-    let mut zs: Vec<f64> = Vec::with_capacity(roi_area);
+    let has_z_bounds = min_z.is_some() || max_z.is_some();
+    let mut keep_x: Vec<u16> = Vec::with_capacity(roi_area);
+    let mut keep_y: Vec<u16> = Vec::with_capacity(roi_area);
     let mut ds: Vec<f64> = Vec::with_capacity(roi_area);
 
+    // Defer wx/wy computation until after foreground cutoff while keeping bit-exact math.
     for y in iy0..iy1 {
         let row_off = y * w;
         let y_unit = ((y as f64) - cy) * inv_fy;
         for x in ix0..ix1 {
             let d = depth_at(row_off + x);
             if d.is_finite() && d >= min_depth && d <= max_depth {
-                let px = ((x as f64) - cx) * inv_fx * d;
-                let py = y_unit * d;
-                let wz = mat[8] * px + mat[9] * py + mat[10] * d + mat[11];
-                if min_z.is_some_and(|mz| wz < mz) || max_z.is_some_and(|mz| wz > mz) {
-                    continue;
+                if has_z_bounds {
+                    let px = ((x as f64) - cx) * inv_fx * d;
+                    let py = y_unit * d;
+                    let wz = mat[8] * px + mat[9] * py + mat[10] * d + mat[11];
+                    if min_z.is_some_and(|mz| wz < mz) || max_z.is_some_and(|mz| wz > mz) {
+                        continue;
+                    }
                 }
-                xs.push(mat[0] * px + mat[1] * py + mat[2] * d + mat[3]);
-                ys.push(mat[4] * px + mat[5] * py + mat[6] * d + mat[7]);
-                zs.push(wz);
+                keep_x.push(x as u16);
+                keep_y.push(y as u16);
                 ds.push(d);
             }
         }
@@ -428,22 +480,27 @@ pub fn project_bbox_target_core<D: Fn(usize) -> f64>(
     }
 
     let mut scratch: Vec<f64> = Vec::new();
-    if let Some(d_cutoff) = bbox_fg_cutoff(&ds, &mut scratch) {
+    let cutoff = bbox_fg_cutoff(&ds, &mut scratch).and_then(|(d_cutoff, slender)| {
+        let min_fg = if slender { 5_usize.max((ds.len() * 8 + 99) / 100) } else { 5 };
         let fg_cnt = ds.iter().filter(|&&d| d <= d_cutoff).count();
-        if fg_cnt >= 5 {
-            let mut keep = 0usize;
-            for i in 0..ds.len() {
-                if ds[i] <= d_cutoff {
-                    xs[keep] = xs[i];
-                    ys[keep] = ys[i];
-                    zs[keep] = zs[i];
-                    keep += 1;
-                }
-            }
-            xs.truncate(keep);
-            ys.truncate(keep);
-            zs.truncate(keep);
+        (fg_cnt >= min_fg).then_some((d_cutoff, fg_cnt))
+    });
+    let out_cap = cutoff.map_or(ds.len(), |(_, cnt)| cnt);
+    let mut xs: Vec<f64> = Vec::with_capacity(out_cap);
+    let mut ys: Vec<f64> = Vec::with_capacity(out_cap);
+    let mut zs: Vec<f64> = Vec::with_capacity(out_cap);
+    for i in 0..ds.len() {
+        let d = ds[i];
+        if cutoff.is_some_and(|(d_cut, _)| d > d_cut) {
+            continue;
         }
+        let x = keep_x[i] as f64;
+        let y = keep_y[i] as f64;
+        let px = (x - cx) * inv_fx * d;
+        let py = ((y - cy) * inv_fy) * d;
+        xs.push(mat[0] * px + mat[1] * py + mat[2] * d + mat[3]);
+        ys.push(mat[4] * px + mat[5] * py + mat[6] * d + mat[7]);
+        zs.push(mat[8] * px + mat[9] * py + mat[10] * d + mat[11]);
     }
 
     let wx = median_f64(&mut xs);
@@ -453,6 +510,114 @@ pub fn project_bbox_target_core<D: Fn(usize) -> f64>(
         return None;
     }
     Some(([wx, wy, wz], [x0 as i64, y0 as i64, x1 as i64, y1 as i64]))
+}
+
+#[allow(dead_code)]
+pub(crate) fn invert_4x4(m: &[f64; 16]) -> Option<[f64; 16]> {
+    let s0 = m[0] * m[5] - m[4] * m[1];
+    let s1 = m[0] * m[6] - m[4] * m[2];
+    let s2 = m[0] * m[7] - m[4] * m[3];
+    let s3 = m[1] * m[6] - m[5] * m[2];
+    let s4 = m[1] * m[7] - m[5] * m[3];
+    let s5 = m[2] * m[7] - m[6] * m[3];
+
+    let c5 = m[10] * m[15] - m[14] * m[11];
+    let c4 = m[9] * m[15] - m[13] * m[11];
+    let c3 = m[9] * m[14] - m[13] * m[10];
+    let c2 = m[8] * m[15] - m[12] * m[11];
+    let c1 = m[8] * m[14] - m[12] * m[10];
+    let c0 = m[8] * m[13] - m[12] * m[9];
+
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let out = [
+        (m[5] * c5 - m[6] * c4 + m[7] * c3) * inv_det,
+        (-m[1] * c5 + m[2] * c4 - m[3] * c3) * inv_det,
+        (m[13] * s5 - m[14] * s4 + m[15] * s3) * inv_det,
+        (-m[9] * s5 + m[10] * s4 - m[11] * s3) * inv_det,
+        (-m[4] * c5 + m[6] * c2 - m[7] * c1) * inv_det,
+        (m[0] * c5 - m[2] * c2 + m[3] * c1) * inv_det,
+        (-m[12] * s5 + m[14] * s2 - m[15] * s1) * inv_det,
+        (m[8] * s5 - m[10] * s2 + m[11] * s1) * inv_det,
+        (m[4] * c4 - m[5] * c2 + m[7] * c0) * inv_det,
+        (-m[0] * c4 + m[1] * c2 - m[3] * c0) * inv_det,
+        (m[12] * s4 - m[13] * s2 + m[15] * s0) * inv_det,
+        (-m[8] * s4 + m[9] * s2 - m[11] * s0) * inv_det,
+        (-m[4] * c3 + m[5] * c1 - m[6] * c0) * inv_det,
+        (m[0] * c3 - m[1] * c1 + m[2] * c0) * inv_det,
+        (-m[12] * s3 + m[13] * s1 - m[14] * s0) * inv_det,
+        (m[8] * s3 - m[9] * s1 + m[10] * s0) * inv_det,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+const COMPASS_DIRS: [&str; 8] = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"];
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn project_view_candidates_core(
+    raw_vals: &[f64],
+    visible_cells: &[i64],
+    robot_xyzyaw: [f64; 4],
+    cam_from_map: Option<&[f64; 16]>,
+    intrinsics: Option<[f64; 6]>, // fx, fy, cx, cy, width, height
+    max_candidates: usize,
+) -> Vec<(char, f64, f64, f64, f64, f64, i64, f64, f64, &'static str, Option<(i64, i64)>, f64)> {
+    let n = (raw_vals.len() / 7).min(visible_cells.len()).min(max_candidates.max(1));
+    let [rx, ry, _rz, ryaw] = robot_xyzyaw;
+    let mut in_view = Vec::with_capacity(n);
+    let mut off_screen = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let row = &raw_vals[i * 7..i * 7 + 7];
+        let (cx, cy, cz, cyaw, route_cost, score, sem_val) =
+            (row[0], row[1], row[2], row[3], row[4], row[5], row[6]);
+        let vis = visible_cells[i];
+        let dx = cx - rx;
+        let dy = cy - ry;
+        let rel_angle = (dy.atan2(dx) - ryaw).sin().atan2((dy.atan2(dx) - ryaw).cos());
+        let bearing_deg = rel_angle.to_degrees();
+        let compass_ang = dy.atan2(dx).to_degrees();
+        let compass_idx = (((compass_ang + 22.5) / 45.0).floor() as isize).rem_euclid(8) as usize;
+        let compass = COMPASS_DIRS[compass_idx];
+
+        let mut pixel_uv: Option<(i64, i64)> = None;
+        if let (Some(c_mat), Some([fx, fy, icx, icy, iw, ih])) = (cam_from_map, intrinsics) {
+            if fx > 0.0 && fy > 0.0 {
+                let pc_x = c_mat[0] * cx + c_mat[1] * cy + c_mat[2] * cz + c_mat[3];
+                let pc_y = c_mat[4] * cx + c_mat[5] * cy + c_mat[6] * cz + c_mat[7];
+                let pc_z = c_mat[8] * cx + c_mat[9] * cy + c_mat[10] * cz + c_mat[11];
+                if pc_z > 0.5 {
+                    let u = (fx * pc_x / pc_z + icx).round_ties_even() as i64;
+                    let v = (fy * pc_y / pc_z + icy).round_ties_even() as i64;
+                    let w_lim = (iw as i64) - 20;
+                    let h_lim = (ih as i64) - 20;
+                    if u >= 20 && u <= w_lim && v >= 20 && v <= h_lim {
+                        pixel_uv = Some((u, v));
+                    }
+                }
+            }
+        }
+        let item = (cx, cy, cz, cyaw, route_cost, vis, score, bearing_deg, compass, pixel_uv, sem_val);
+        if pixel_uv.is_some() {
+            in_view.push(item);
+        } else {
+            off_screen.push(item);
+        }
+    }
+
+    in_view.sort_by_key(|it| it.9.unwrap().0);
+    off_screen.sort_by(|a, b| a.7.abs().total_cmp(&b.7.abs()));
+    in_view.into_iter()
+        .chain(off_screen)
+        .enumerate()
+        .map(|(idx, it)| {
+            let lbl = char::from(b'A' + (idx as u8).min(25));
+            (lbl, it.0, it.1, it.2, it.3, it.4, it.5, it.6, it.7, it.8, it.9, it.10)
+        })
+        .collect()
 }
 
 #[cfg(feature = "extension-module")]
@@ -466,10 +631,12 @@ fn depth_2d_dims(depth_arr: &Bound<'_, PyAny>) -> PyResult<Option<(usize, usize)
 
 #[cfg(feature = "extension-module")]
 macro_rules! dispatch_depth_roi {
-    ($py:expr, $depth_arr:expr, $h:expr, $w:expr, $roi:expr, $depth_at:ident => $body:expr) => {{
+    ($py:expr, $depth_arr:expr, $h:expr, $w:expr, $roi:expr, $depth_scale:expr, $depth_at:ident => $body:expr) => {{
         let (h, w) = ($h, $w);
         let total = h * w;
         let (ry0, ry1, rx0, rx1) = $roi;
+        let scale: f64 = $depth_scale;
+        let has_scale = (scale - 1.0).abs() > 1e-12;
         let mut handled: Option<_> = None;
         #[allow(deprecated)]
         if let Ok(untyped) = PyUntypedBuffer::get($depth_arr) {
@@ -479,8 +646,13 @@ macro_rules! dispatch_depth_roi {
                         if let Ok(buf) = untyped.into_typed::<f32>() {
                             if let Some(s) = buf.as_slice($py) {
                                 if s.len() >= total {
-                                    let $depth_at = |idx: usize| s[idx].get() as f64;
-                                    handled = Some($body);
+                                    if has_scale {
+                                        let $depth_at = |idx: usize| (s[idx].get() as f64) * scale;
+                                        handled = Some($body);
+                                    } else {
+                                        let $depth_at = |idx: usize| s[idx].get() as f64;
+                                        handled = Some($body);
+                                    }
                                 }
                             }
                         }
@@ -489,7 +661,24 @@ macro_rules! dispatch_depth_roi {
                         if let Ok(buf) = untyped.into_typed::<f64>() {
                             if let Some(s) = buf.as_slice($py) {
                                 if s.len() >= total {
-                                    let $depth_at = |idx: usize| s[idx].get();
+                                    if has_scale {
+                                        let $depth_at = |idx: usize| s[idx].get() * scale;
+                                        handled = Some($body);
+                                    } else {
+                                        let $depth_at = |idx: usize| s[idx].get();
+                                        handled = Some($body);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ElementType::UnsignedInteger { bytes: 2 } => {
+                        if let Ok(buf) = untyped.into_typed::<u16>() {
+                            if let Some(s) = buf.as_slice($py) {
+                                if s.len() >= total {
+                                    // Convert via f32 intermediate to match full-frame u16->f32*scale semantics.
+                                    let scale_f32 = scale as f32;
+                                    let $depth_at = |idx: usize| ((s[idx].get() as f32) * scale_f32) as f64;
                                     handled = Some($body);
                                 }
                             }
@@ -509,10 +698,16 @@ macro_rules! dispatch_depth_roi {
                 if roi_vec.len() < (ry1.saturating_sub(ry0)) * rw {
                     return Err(PyValueError::new_err("depth ROI buffer smaller than expected"));
                 }
+                let scale_f32 = scale as f32;
                 let $depth_at = |idx: usize| -> f64 {
                     let y = idx / w;
                     let x = idx % w;
-                    roi_vec[(y - ry0) * rw + (x - rx0)] as f64
+                    let raw = roi_vec[(y - ry0) * rw + (x - rx0)];
+                    if has_scale {
+                        (raw * scale_f32) as f64
+                    } else {
+                        raw as f64
+                    }
                 };
                 $body
             }
@@ -520,9 +715,121 @@ macro_rules! dispatch_depth_roi {
     }};
 }
 
+/// Counts are in surface, foreground, background, unknown and outside order.
+/// The Host decides what these samples mean for an object and its history.
+/// The half-open rectangle encloses on-screen samples in the new camera, including depth holes.
+pub type SurfaceReading = ([usize; 5], Option<(f64, f64)>, Option<[usize; 4]>);
+
+pub struct SurfaceView {
+    pub size: (usize, usize),
+    pub intrinsics: [f64; 4],
+    pub map_from_camera: [f64; 16],
+    pub bounds: (f64, f64),
+    pub scale: f64,
+}
+
+impl SurfaceView {
+    pub fn measure(&self, points: &[f64], margin: f64, depth_at: &impl Fn(usize) -> f64) -> SurfaceReading {
+        let (height, width) = self.size;
+        let [fx, fy, cx, cy] = self.intrinsics;
+        let m = &self.map_from_camera;
+        let (lo, hi) = self.bounds;
+        let mut counts = [0; 5];
+        let mut rect = [width, height, 0, 0];
+        let (mut min_delta, mut max_delta) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in points.chunks_exact(3) {
+            // Invert the rigid camera pose with R^T, using optical depth rather than ray length.
+            let dx = p[0] - m[3];
+            let dy = p[1] - m[7];
+            let dz = p[2] - m[11];
+            let axis = |i: usize| dx * m[i] + dy * m[i + 4] + dz * m[i + 8];
+            let z = axis(2);
+            if z <= 0.0 {
+                counts[4] += 1;
+                continue;
+            }
+            let u = ((fx * axis(0) + cx * z) / z).round_ties_even();
+            let v = ((fy * axis(1) + cy * z) / z).round_ties_even();
+            if !(u >= 0.0 && u < width as f64 && v >= 0.0 && v < height as f64) {
+                counts[4] += 1;
+                continue;
+            }
+            let (u, v) = (u as usize, v as usize);
+            rect[0] = rect[0].min(u);
+            rect[1] = rect[1].min(v);
+            rect[2] = rect[2].max(u + 1);
+            rect[3] = rect[3].max(v + 1);
+            let depth = depth_at(v * width + u) * self.scale;
+            if !(z <= hi && depth > lo && depth <= hi) {
+                counts[3] += 1;
+                continue;
+            }
+            let delta = depth - z;
+            min_delta = min_delta.min(delta);
+            max_delta = max_delta.max(delta);
+            let kind = if delta < -margin { 1 } else if delta > margin { 2 } else { 0 };
+            counts[kind] += 1;
+        }
+        let delta = min_delta.is_finite().then_some((min_delta, max_delta));
+        (counts, delta, (rect[2] > 0).then_some(rect))
+    }
+}
+
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (iu_c, iv_c, rad, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0))]
+pub fn measure_surfaces(
+    py: Python<'_>,
+    depth: &Bound<'_, PyAny>,
+    map_from_camera: &Bound<'_, PyAny>,
+    intrinsics: [f64; 4],
+    bounds: (f64, f64),
+    scale: f64,
+    patches: Vec<(Bound<'_, PyAny>, f64)>,
+) -> PyResult<Vec<SurfaceReading>> {
+    let size = depth_2d_dims(depth)?.ok_or_else(|| PyValueError::new_err("expected a depth image"))?;
+    let pose = valid_mat4(&read_f64_vec(map_from_camera)?)
+        .ok_or_else(|| PyValueError::new_err("expected a calibrated camera pose"))?;
+    let camera = SurfaceView { size, intrinsics, map_from_camera: pose, bounds, scale };
+    let samples: Vec<_> = patches
+        .into_iter()
+        .map(|(points, margin)| {
+            let xyz = read_f64_vec(&points)?;
+            if xyz.len() % 3 != 0 {
+                return Err(PyValueError::new_err("surface points must be XYZ triples"));
+            }
+            Ok((xyz, margin))
+        })
+        .collect::<PyResult<_>>()?;
+    let (h, w) = size;
+    Ok(dispatch_depth_roi!(py, depth, h, w, (0, h, 0, w), 1.0, getter => {
+        samples.iter().map(|(points, margin)| camera.measure(points, *margin, &getter)).collect()
+    }))
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+pub fn depth_patch_p25(
+    py: Python<'_>,
+    depth: &Bound<'_, PyAny>,
+    roi: (usize, usize, usize, usize),
+    scale: f32,
+    min_valid: usize,
+) -> PyResult<Option<f64>> {
+    let Some((h, w)) = depth_2d_dims(depth)? else {
+        return Ok(None);
+    };
+    let (x0, y0, x1, y1) = roi;
+    if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h {
+        return Ok(None);
+    }
+    Ok(dispatch_depth_roi!(py, depth, h, w, (y0, y1, x0, x1), 1.0, getter => {
+        patch_p25(w, roi, getter, scale, min_valid)
+    }))
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (iu_c, iv_c, rad, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0, depth_scale=1.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn project_patch_world_points(
     py: Python<'_>,
@@ -537,6 +844,7 @@ pub fn project_patch_world_points(
     map_from_camera: &Bound<'_, PyAny>,
     min_depth: f64,
     max_depth: f64,
+    depth_scale: f64,
 ) -> PyResult<Py<PyAny>> {
     let mat_vals = read_f64_vec(map_from_camera)?;
     let Some(mat) = valid_mat4(&mat_vals) else {
@@ -552,7 +860,7 @@ pub fn project_patch_world_points(
     if x1 <= x0 || y1 <= y0 {
         return make_f64_array2(py, 0, 3, &[]);
     }
-    let pts = dispatch_depth_roi!(py, depth_f32, h, w, (y0, y1, x0, x1), getter => {
+    let pts = dispatch_depth_roi!(py, depth_f32, h, w, (y0, y1, x0, x1), depth_scale, getter => {
         project_patch_world_core(
             iu_c, iv_c, rad, &getter, h, w, fx, fy, cx, cy, &mat, min_depth, max_depth,
         )
@@ -567,7 +875,7 @@ pub fn project_patch_world_points(
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (u_norm, v_norm, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0, min_z=None, max_z=None, max_depth_iqr_m=Some(0.85)))]
+#[pyo3(signature = (u_norm, v_norm, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0, min_z=None, max_z=None, max_depth_iqr_m=Some(0.85), depth_scale=1.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn project_visual_point_coords(
     py: Python<'_>,
@@ -584,6 +892,7 @@ pub fn project_visual_point_coords(
     min_z: Option<f64>,
     max_z: Option<f64>,
     max_depth_iqr_m: Option<f64>,
+    depth_scale: f64,
 ) -> PyResult<Option<((f64, f64, f64), (i64, i64, i64, i64))>> {
     let mat_vals = read_f64_vec(map_from_camera)?;
     let Some(mat) = valid_mat4(&mat_vals) else {
@@ -603,7 +912,7 @@ pub fn project_visual_point_coords(
     let ry1 = (iv + 19).max(0).min(h as isize) as usize;
     let rx0 = (iu - 18).max(0).min(w as isize) as usize;
     let rx1 = (iu + 19).max(0).min(w as isize) as usize;
-    let res = dispatch_depth_roi!(py, depth_f32, h, w, (ry0, ry1, rx0, rx1), getter => {
+    let res = dispatch_depth_roi!(py, depth_f32, h, w, (ry0, ry1, rx0, rx1), depth_scale, getter => {
         project_visual_point_core(
             u_norm,
             v_norm,
@@ -627,7 +936,7 @@ pub fn project_visual_point_coords(
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (x0, y0, x1, y1, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0, min_z=None, max_z=None))]
+#[pyo3(signature = (x0, y0, x1, y1, depth_f32, fx, fy, cx, cy, map_from_camera, min_depth=0.35, max_depth=20.0, min_z=None, max_z=None, depth_scale=1.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn project_bbox_target_coords(
     py: Python<'_>,
@@ -645,6 +954,7 @@ pub fn project_bbox_target_coords(
     max_depth: f64,
     min_z: Option<f64>,
     max_z: Option<f64>,
+    depth_scale: f64,
 ) -> PyResult<Option<((f64, f64, f64), (i64, i64, i64, i64))>> {
     let mat_vals = read_f64_vec(map_from_camera)?;
     let Some(mat) = valid_mat4(&mat_vals) else {
@@ -672,7 +982,7 @@ pub fn project_bbox_target_coords(
     if ix1 <= ix0 || iy1 <= iy0 {
         return Ok(None);
     }
-    let res = dispatch_depth_roi!(py, depth_f32, h, w, (iy0, iy1, ix0, ix1), getter => {
+    let res = dispatch_depth_roi!(py, depth_f32, h, w, (iy0, iy1, ix0, ix1), depth_scale, getter => {
         project_bbox_target_core(
             [x0, y0, x1, y1],
             &getter,
@@ -692,9 +1002,72 @@ pub fn project_bbox_target_coords(
     Ok(res.map(|(p, b)| ((p[0], p[1], p[2]), (b[0], b[1], b[2], b[3]))))
 }
 
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (raw_vals, visible_cells, rx, ry, rz, ryaw, map_from_camera=None, intrinsics=None, max_candidates=6))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn project_view_candidates(
+    raw_vals: &Bound<'_, PyAny>,
+    visible_cells: Vec<i64>,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    ryaw: f64,
+    map_from_camera: Option<&Bound<'_, PyAny>>,
+    intrinsics: Option<[f64; 6]>,
+    max_candidates: usize,
+) -> PyResult<Vec<(String, f64, f64, f64, f64, f64, i64, f64, f64, String, Option<(i64, i64)>, f64)>> {
+    let vals = read_f64_vec(raw_vals)?;
+    let cam_from_map = match map_from_camera {
+        Some(obj) if !obj.is_none() => {
+            let m = read_f64_vec(obj)?;
+            valid_mat4(&m).and_then(|arr| invert_4x4(&arr))
+        }
+        _ => None,
+    };
+    let rows = project_view_candidates_core(
+        &vals,
+        &visible_cells,
+        [rx, ry, rz, ryaw],
+        cam_from_map.as_ref(),
+        intrinsics,
+        max_candidates,
+    );
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.0.to_string(), r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9.to_owned(), r.10, r.11))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_depth_evidence() {
+        let view = SurfaceView {
+            size: (1, 4),
+            intrinsics: [1.0, 1.0, 0.0, 0.0],
+            map_from_camera: [1., 0., 0., 1., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+            bounds: (0.25, 3.0),
+            scale: 0.001,
+        };
+        let points = [1., 0., 1., 2., 0., 1., 3., 0., 1., 4., 0., 1., 5., 0., 1., 1., 0., -1.];
+        let (counts, delta, rect) = view.measure(&points, 0.02, &|i| [1000., 500., 1500., 0.][i]);
+        assert_eq!(rect, Some([0, 0, 4, 1]));
+        assert_eq!(view.measure(&points[12..], 0.02, &|_| unreachable!()).2, None);
+        assert_eq!(counts, [1, 1, 1, 1, 2]);
+        assert_eq!(delta, Some((-0.5, 0.5)));
+    }
+
+    #[test]
+    fn verification_depth_quartile() {
+        let depth = [0.0, 1000.0, 3000.0, 9.0, 0.0, f64::NAN, 2000.0, 4000.0];
+        let sample = |i: usize| depth[i];
+        let roi = (1, 0, 4, 2);
+        assert_eq!(patch_p25(4, roi, sample, 0.001, 4), Some(1.75));
+        assert_eq!(patch_p25(4, roi, sample, 0.001, 5), None);
+    }
 
     #[test]
     fn visual_point_rejects_mixed_bleed_and_isolates_foreground() {
@@ -725,5 +1098,78 @@ mod tests {
         )
         .unwrap();
         assert!((fg_res.0[0] - 2.4).abs() < 0.1);
+
+        let inv = invert_4x4(&mat).unwrap();
+        let proj = project_view_candidates_core(
+            &[4.0, 1.0, 0.5, 0.1, 4.1, 30.0, 0.7, 4.0, -1.0, 0.5, -0.1, 4.2, 25.0, 0.5],
+            &[40, 25],
+            [0.0, 0.0, 0.5, 0.0],
+            Some(&inv),
+            Some([500.0, 500.0, 320.0, 240.0, 640.0, 480.0]),
+            6,
+        );
+        assert_eq!(proj.len(), 2);
+        assert_eq!(proj[0].0, 'A');
+        assert!(proj[0].10.unwrap().0 < proj[1].10.unwrap().0);
+    }
+
+    #[test]
+    fn slender_bbox_isolates_foreground_and_ignores_sparse_noise() {
+        let (h, w) = (480usize, 640usize);
+        let mat = [
+            0.0, 0.0, 1.0, 0.0,
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.5,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        // 14% slender foreground (14 rows of 100) at 2.0m against 5.5m back wall -> ~2.0m
+        let mut slender = vec![5.5_f64; h * w];
+        for y in 200..214 {
+            for x in 270..370 {
+                slender[y * w + x] = 2.0;
+            }
+        }
+        let s_res = project_bbox_target_core(
+            [250.0, 180.0, 390.0, 320.0],
+            &|i| slender[i],
+            h,
+            w,
+            520.0,
+            520.0,
+            320.0,
+            240.0,
+            &mat,
+            0.35,
+            20.0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!((s_res.0[0] - 2.0).abs() < 0.05);
+
+        // 2% stray noise at 1.2m on 4.5m wall -> stays near 4.5m
+        let mut noisy = vec![4.5_f64; h * w];
+        for y in 200..202 {
+            for x in 270..370 {
+                noisy[y * w + x] = 1.2;
+            }
+        }
+        let n_res = project_bbox_target_core(
+            [250.0, 180.0, 390.0, 320.0],
+            &|i| noisy[i],
+            h,
+            w,
+            520.0,
+            520.0,
+            320.0,
+            240.0,
+            &mat,
+            0.35,
+            20.0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!((n_res.0[0] - 4.5).abs() < 0.05);
     }
 }

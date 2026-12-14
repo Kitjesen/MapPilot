@@ -108,11 +108,19 @@ def test_rejected_previews_never_fall_back_to_object_center(harness, response):
     h.client.preview_plan.side_effect = lambda *args, **kwargs: response
     h.module.instruction._deliver("find chair")
     h.join()
-    assert h.client.preview_plan.call_count == 8
+    # The ordinary chair uses three standoffs. Each ring must check all eight
+    # bearings once, with no extra retry at the object centre.
+    positions = [call.args for call in h.client.preview_plan.call_args_list]
+    assert len(set(positions)) == len(positions) == 24
+    assert [math.hypot(x - 2.0, y) for x, y, _ in positions] == pytest.approx(
+        [0.5] * 8 + [0.8] * 8 + [1.0] * 8
+    )
     assert h.commands == h.servo == []
     assert h.statuses[-1] == "OBSERVATION_PATH_BLOCKED"
     h.module._on_scene_graph(_scene())
-    assert h.client.preview_plan.call_count == 8
+    h.join()
+    assert h.client.preview_plan.call_count == len(positions)
+    assert h.commands == h.servo == []
 
 
 @pytest.mark.parametrize("reason", ["navigation_busy", "planner_busy", "odometry_not_ready", "map_odom_tf_not_ready"])

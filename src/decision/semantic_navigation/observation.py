@@ -11,6 +11,7 @@ class ObjectTarget:
     object_id: str
     label: str
     position: tuple[float, float, float]
+    site: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,26 +48,68 @@ def dynamic_standoff_radii(
     del robot
     base = max(0.35, float(base_standoff))
     lbl = str(target.label or "").strip().lower()
-    is_elevated = math.isfinite(float(target.position[2])) and float(target.position[2]) >= 1.15
+    is_elevated = (
+        math.isfinite(float(target.position[2]))
+        and float(target.position[2]) >= 1.30
+        and not any(tok in lbl for tok in ("refrigerator", "fridge"))
+    )
+    is_stand_screen = (
+        not is_elevated
+        and math.isfinite(float(target.position[2]))
+        and float(target.position[2]) >= 0.95
+        and any(tok in lbl for tok in ("television", "tv", "monitor"))
+    )
+    is_tall_lamp = (
+        not is_elevated
+        and math.isfinite(float(target.position[2]))
+        and float(target.position[2]) >= 1.05
+        and "lamp" in lbl
+    )
     is_large = any(tok in lbl for tok in _LARGE_OR_MOUNTED_HINTS)
 
-    if is_elevated or is_large:
+    raw: tuple[float, ...]
+    if is_elevated:
+        z = float(target.position[2])
+        is_screen = any(tok in lbl for tok in ("television", "tv", "monitor"))
+        if not is_screen and z >= 1.35:
+            # High tabletop/dresser objects are occluded by the furniture edge at <= 1.05 m.
+            fov_d = min(1.26, max(base + 0.48, 1.20, (z - 0.87) * 1.95))
+            raw = (fov_d, min(base + 0.60, 1.32), min(base + 0.26, 0.98), base)
+        else:
+            fov_d = min(1.18, max(base + 0.26, 0.98, (z - 0.90) * 1.20))
+            alt_d = min(base + 0.26, 0.98) if fov_d >= 1.10 else min(base + 0.48, 1.20)
+            raw = (fov_d, alt_d, base, min(base + 0.60, 1.32))
+    elif is_stand_screen:
+        raw = (
+            min(base + 0.33, 1.08),
+            min(base + 0.48, 1.20),
+            base,
+            min(base + 0.60, 1.32),
+        )
+    elif is_tall_lamp:
+        raw = (
+            min(base + 0.48, 1.20),
+            min(base + 0.60, 1.32),
+            min(base + 0.26, 0.98),
+            base,
+        )
+    elif is_large:
         raw = (
             base,
-            min(base + 0.30, 1.10),
-            min(base + 0.72, 1.48),
-            min(base + 1.10, 1.85),
+            min(base + 0.30, 1.05),
+            min(base + 0.50, 1.22),
+            min(base + 0.68, 1.40),
         )
     else:
         raw = (
             base,
-            min(base + 0.30, 1.08),
-            min(base + 0.72, 1.45),
+            min(base + 0.30, 1.05),
+            min(base + 0.50, 1.22),
         )
 
     radii: list[float] = []
     for dist_m in raw:
-        if not radii or abs(dist_m - radii[-1]) >= 0.08:
+        if all(abs(dist_m - prev) >= 0.08 for prev in radii):
             radii.append(round(dist_m, 3))
     return tuple(radii)
 

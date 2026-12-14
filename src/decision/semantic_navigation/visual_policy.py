@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import base64
+import http.client
+import ipaddress
 import json
 import math
+import os
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,25 +43,32 @@ class VisualPolicyOutput:
     landmarks: tuple[dict[str, Any], ...] = ()
 
 
+def _resize_image(bgr: np.ndarray, max_width: int) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    if not 0 < max_width < w:
+        return bgr
+    new_h = max(1, round(h * (max_width / w)))
+    return cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_LINEAR)
+
+
+def _encode_jpeg_bytes(bgr: np.ndarray, *, quality: int) -> bytes:
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        raise ValueError("failed to JPEG-encode image for visual policy")
+    return buf.tobytes()
+
+
 def _encode_jpeg_b64(bgr: np.ndarray, *, max_width: int = 512, quality: int = 80) -> str:
     if bgr is None or bgr.size == 0:
         raise ValueError("empty image for visual policy encoding")
-    img = bgr
-    h, w = img.shape[:2]
-    if w > max_width > 0:
-        new_h = max(1, int(round(h * (max_width / float(w)))))
-        img = cv2.resize(img, (max_width, new_h), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-    if not ok:
-        raise ValueError("failed to JPEG-encode image for visual policy")
-    return base64.b64encode(buf.tobytes()).decode("ascii")
+    return base64.b64encode(_encode_jpeg_bytes(_resize_image(bgr, max_width), quality=quality)).decode("ascii")
 
 
-def _parse_bbox(raw: Any) -> tuple[int, int, int, int] | None:
+def _parse_bbox(raw: Any, scale_x: float, scale_y: float) -> tuple[int, int, int, int] | None:
     if not isinstance(raw, (list, tuple)) or len(raw) < 4:
         return None
     try:
-        vals = [int(round(float(v))) for v in raw[:4]]
+        vals = [round(float(value) * scale) for value, scale in zip(raw[:4], (scale_x, scale_y, scale_x, scale_y))]
     except (TypeError, ValueError):
         return None
     if vals[2] <= vals[0] or vals[3] <= vals[1]:
@@ -64,19 +76,44 @@ def _parse_bbox(raw: Any) -> tuple[int, int, int, int] | None:
     return vals[0], vals[1], vals[2], vals[3]
 
 
-class _BaseHTTPClient:
-    """Shared JSON POST/GET helper with non-blocking error backoff."""
+def _ip_flags(host: str) -> tuple[bool, bool]:
+    """Return (is_loopback_or_link_local, is_private) for literal IP hosts."""
+    if not host:
+        return False, False
+    try:
+        addr = ipaddress.ip_address(host.strip("[]"))
+        return bool(addr.is_loopback or addr.is_link_local), bool(addr.is_private)
+    except ValueError:
+        return False, False
 
-    def __init__(self, base_url: str, *, timeout_s: float) -> None:
+
+class _BaseHTTPClient:
+    """Shared HTTP/1.1 keep-alive JSON/binary helper with non-blocking error backoff."""
+
+    def __init__(self, base_url: str, *, timeout_s: float, local_lan: bool | None = None) -> None:
         self._base_url = str(base_url or "").strip().rstrip("/")
         self._timeout_s = max(0.1, float(timeout_s))
         self._backoff_until_s: float = 0.0
-        host = (urllib.parse.urlparse(self._base_url).hostname or "").strip().lower()
+        parsed = urllib.parse.urlparse(self._base_url)
+        host = (parsed.hostname or "").strip().lower()
+        is_lp_ll, is_priv = _ip_flags(host)
+        bypassed = bool(host and urllib.request.proxy_bypass(host))
+        auto_local = host in {"127.0.0.1", "localhost", "::1"} or is_lp_ll or (is_priv and bypassed)
+        is_local = bool(local_lan) if local_lan is not None else auto_local
+        self._is_local: bool = is_local
         self._opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in {"127.0.0.1", "localhost", "::1"}
+            if is_local
             else None
         )
+        self._netloc = parsed.netloc
+        self._base_path = parsed.path.rstrip("/")
+        has_proxy = any(os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")) and not bypassed
+        self._use_keepalive = bool(
+            self._base_url and parsed.scheme == "http" and parsed.netloc and (is_local or not has_proxy)
+        )
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
 
     @property
     def base_url(self) -> str:
@@ -88,54 +125,230 @@ class _BaseHTTPClient:
     def _trip_backoff(self, duration_s: float = 1.0) -> None:
         self._backoff_until_s = time.monotonic() + duration_s
 
+    def _close_conn_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close the cached persistent HTTP connection if open."""
+        with self._conn_lock:
+            self._close_conn_locked()
+
     def _open(self, req: urllib.request.Request, *, timeout_s: float | None = None):
         timeout = timeout_s or self._timeout_s
         if self._opener is not None:
             return self._opener.open(req, timeout=timeout)
         return urllib.request.urlopen(req, timeout=timeout)
 
+    def _request_keepalive(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        *,
+        timeout_s: float,
+    ) -> tuple[int, bytes]:
+        full_path = f"{self._base_path}{path}"
+        req_headers = {"Connection": "keep-alive", **headers}
+        with self._conn_lock:
+            for attempt in range(2):
+                try:
+                    if self._conn is None:
+                        conn = http.client.HTTPConnection(self._netloc, timeout=timeout_s)
+                        conn.connect()
+                        if conn.sock is not None:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self._conn = conn
+                    else:
+                        self._conn.timeout = timeout_s
+                        if self._conn.sock is not None:
+                            self._conn.sock.settimeout(timeout_s)
+                    self._conn.request(method, full_path, body=body, headers=req_headers)
+                    resp = self._conn.getresponse()
+                    raw = resp.read()
+                    status = int(resp.status)
+                    if resp.will_close:
+                        self._close_conn_locked()
+                    return status, raw
+                except (http.client.HTTPException, OSError, TimeoutError):
+                    self._close_conn_locked()
+                    if attempt == 1:
+                        raise
+        raise OSError("unreachable keepalive retry")
+
     def _get_json(self, path: str, *, timeout_s: float | None = None) -> dict[str, Any] | None:
         if not self._base_url:
             return None
+        timeout = timeout_s or self._timeout_s
+        if self._use_keepalive:
+            try:
+                status, raw = self._request_keepalive("GET", path, None, {}, timeout_s=timeout)
+                if status != 200:
+                    return None
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
         req = urllib.request.Request(f"{self._base_url}{path}", method="GET")
         try:
-            with self._open(req, timeout_s=timeout_s) as resp:
+            with self._open(req, timeout_s=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return data if isinstance(data, dict) else None
         except Exception:
             return None
 
+    def _post_bytes_raw(
+        self,
+        path: str,
+        body: bytes,
+        headers: dict[str, str],
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        if not self._base_url or self._in_backoff():
+            return 0, None
+        timeout = timeout_s or self._timeout_s
+        if self._use_keepalive:
+            try:
+                status, raw = self._request_keepalive("POST", path, body, headers, timeout_s=timeout)
+                if status == 404:
+                    return 404, None
+                if status >= 400:
+                    self._trip_backoff()
+                    return status, None
+                data = json.loads(raw.decode("utf-8"))
+                return status, (data if isinstance(data, dict) else None)
+            except (http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+                self._trip_backoff()
+                return 0, None
+        req = urllib.request.Request(
+            f"{self._base_url}{path}",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._open(req, timeout_s=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                data = json.loads(resp.read().decode("utf-8"))
+                return status, (data if isinstance(data, dict) else None)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return 404, None
+            self._trip_backoff()
+            return int(exc.code), None
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+            self._trip_backoff()
+            return 0, None
+
     def _post_json(self, path: str, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any] | None:
         if not self._base_url or self._in_backoff():
             return None
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        _status, data = self._post_bytes_raw(
+            path,
+            body,
+            {"Content-Type": "application/json"},
+            timeout_s=timeout_s,
         )
-        try:
-            with self._open(req, timeout_s=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data if isinstance(data, dict) else None
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
-            self._trip_backoff()
-            return None
+        return data
 
 
 class FastVisionClient(_BaseHTTPClient):
     """Client for the local CUDA YOLO-World + CLIP fast-vision server."""
 
-    def __init__(self, base_url: str, timeout_s: float = 8.0) -> None:
-        super().__init__(base_url, timeout_s=timeout_s)
+    def __init__(self, base_url: str, timeout_s: float = 8.0, *, local_lan: bool | None = None) -> None:
+        super().__init__(base_url, timeout_s=timeout_s, local_lan=local_lan)
+        self._use_raw: bool = bool(self._is_local)
+        self._use_binary: bool = True
+        self._room_prior_cache: dict[str, dict[str, float]] = {}
+
+    def _post_image(
+        self,
+        bin_path: str,
+        json_path: str,
+        jpeg_bytes: bytes,
+        instruction: str,
+        *,
+        json_field: str = "image_b64",
+        timeout_s: float | None = None,
+    ) -> dict[str, Any] | None:
+        if self._use_binary:
+            status, data = self._post_bytes_raw(
+                bin_path,
+                jpeg_bytes,
+                {
+                    "Content-Type": "image/jpeg",
+                    "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
+                },
+                timeout_s=timeout_s,
+            )
+            if status == 404:
+                self._use_binary = False
+            else:
+                return data
+        return self._post_json(
+            json_path,
+            {json_field: base64.b64encode(jpeg_bytes).decode("ascii"), "instruction": instruction},
+            timeout_s=timeout_s,
+        )
+
+    def _post_image_auto(
+        self,
+        raw_path: str,
+        bin_path: str,
+        json_path: str,
+        bgr: np.ndarray,
+        instruction: str,
+        *,
+        quality: int,
+        json_field: str = "image_b64",
+        timeout_s: float | None = None,
+    ) -> dict[str, Any] | None:
+        if self._use_raw:
+            arr = np.ascontiguousarray(bgr, dtype=np.uint8)
+            ih, iw = arr.shape[:2]
+            status, data = self._post_bytes_raw(
+                raw_path,
+                arr.tobytes(),
+                {
+                    "Content-Type": "application/octet-stream",
+                    "X-Shape": f"{ih},{iw},3",
+                    "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
+                },
+                timeout_s=timeout_s,
+            )
+            if status == 404:
+                self._use_raw = False
+            else:
+                return data
+        try:
+            jpeg_bytes = _encode_jpeg_bytes(bgr, quality=quality)
+        except ValueError:
+            return None
+        return self._post_image(
+            bin_path,
+            json_path,
+            jpeg_bytes,
+            instruction,
+            json_field=json_field,
+            timeout_s=timeout_s,
+        )
 
     def health(self) -> bool:
         data = self._get_json("/health", timeout_s=min(1.0, self._timeout_s))
         return bool(data and data.get("ok"))
 
     @staticmethod
-    def _parse_detect_output(data: dict[str, Any], t0: float) -> VisualPolicyOutput:
+    def _parse_detect_output(
+        data: dict[str, Any], t0: float, scale_x: float, scale_y: float,
+    ) -> VisualPolicyOutput:
         detected = bool(data.get("detected", False))
         point = _clamp_norm_point(data.get("point_norm")) if detected else None
         score = float(data.get("score", 0.0) or 0.0)
@@ -150,7 +363,7 @@ class FastVisionClient(_BaseHTTPClient):
                 lbl = str(item.get("label") or "").strip().lower()
                 if not lbl:
                     continue
-                bbox = _parse_bbox(item.get("bbox"))
+                bbox = _parse_bbox(item.get("bbox"), scale_x, scale_y)
                 pt = _clamp_norm_point(item.get("point_norm"))
                 if bbox is None and pt is None:
                     continue
@@ -171,24 +384,34 @@ class FastVisionClient(_BaseHTTPClient):
             confidence=prob if detected else 0.0,
             score=score,
             prob=prob,
-            bbox=_parse_bbox(data.get("bbox")),
+            bbox=_parse_bbox(data.get("bbox"), scale_x, scale_y),
             reason=str(data.get("reason") or "")[:120],
             latency_ms=lat_ms,
             source="fast_vision",
             landmarks=tuple(landmarks),
         )
 
+    def _detect_image(
+        self, path: str, bgr: np.ndarray, instruction: str,
+    ) -> tuple[VisualPolicyOutput | None, dict[str, Any]]:
+        if bgr is None or bgr.size == 0:
+            return None, {}
+        t0 = time.monotonic()
+        image = _resize_image(bgr, 640)
+        data = self._post_image_auto(
+            f"{path}_raw", f"{path}_bin", path, image, instruction, quality=85,
+        )
+        if data is None:
+            return None, {}
+        h, w = bgr.shape[:2]
+        ih, iw = image.shape[:2]
+        # Detection boxes use transmitted pixels; grounding uses the source RGB-D frame.
+        return self._parse_detect_output(data, t0, w / iw, h / ih), data
+
     def detect(self, bgr: np.ndarray, instruction: str) -> VisualPolicyOutput | None:
         """Run open-vocabulary region proposals + CLIP attribute scoring on one frame."""
-        try:
-            img_b64 = _encode_jpeg_b64(bgr, max_width=640, quality=85)
-        except ValueError:
-            return None
-        t0 = time.monotonic()
-        data = self._post_json("/detect", {"image_b64": img_b64, "instruction": instruction})
-        if data is None:
-            return None
-        return self._parse_detect_output(data, t0)
+        out, _ = self._detect_image("/detect", bgr, instruction)
+        return out
 
     def detect_and_value(
         self,
@@ -196,15 +419,7 @@ class FastVisionClient(_BaseHTTPClient):
         instruction: str,
     ) -> tuple[VisualPolicyOutput | None, tuple[float, float, float] | None]:
         """Run open-vocab detection and 3-sector directional CLIP semantic value in one call."""
-        try:
-            img_b64 = _encode_jpeg_b64(bgr, max_width=640, quality=85)
-        except ValueError:
-            return None, None
-        t0 = time.monotonic()
-        data = self._post_json("/detect_and_value", {"image_b64": img_b64, "instruction": instruction})
-        if data is None:
-            return None, None
-        out = self._parse_detect_output(data, t0)
+        out, data = self._detect_image("/detect_and_value", bgr, instruction)
         raw_vals = data.get("values_lcr")
         values_lcr: tuple[float, float, float] | None = None
         if isinstance(raw_vals, (list, tuple)) and len(raw_vals) == 3:
@@ -229,19 +444,82 @@ class FastVisionClient(_BaseHTTPClient):
             return None
         h, w = bgr.shape[:2]
         x0, y0, x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1])), min(w, int(bbox[2])), min(h, int(bbox[3]))
-        crop = bgr[y0:y1, x0:x1] if x1 - x0 >= 8 and y1 - y0 >= 8 else bgr
-        try:
-            crop_b64 = _encode_jpeg_b64(crop, max_width=448, quality=85)
-        except ValueError:
-            return None
-        data = self._post_json(
+        bw, bh = x1 - x0, y1 - y0
+        if bw >= 8 and bh >= 8:
+            side = min(float(max(w, h)), max(float(bw), float(bh)) * 1.18)
+            cx, cy = 0.5 * float(x0 + x1), 0.5 * float(y0 + y1)
+            rx0 = int(round(max(0.0, min(float(w) - side, cx - 0.5 * side)) if side < w else 0.0))
+            ry0 = int(round(max(0.0, min(float(h) - side, cy - 0.5 * side)) if side < h else 0.0))
+            rx1 = min(w, max(rx0 + 1, int(round(rx0 + side))))
+            ry1 = min(h, max(ry0 + 1, int(round(ry0 + side))))
+            crop = bgr[ry0:ry1, rx0:rx1]
+        else:
+            rx0, ry0, rx1, ry1 = 0, 0, w, h
+            crop = bgr
+        image = _resize_image(crop, 448)
+        data = self._post_image_auto(
+            "/verify_raw",
+            "/verify_bin",
             "/verify",
-            {"crop_b64": crop_b64, "instruction": instruction},
+            image,
+            instruction,
+            quality=85,
+            json_field="crop_b64",
             timeout_s=max(self._timeout_s, 1.0),
         )
         if data is None or data.get("verdict") not in {"match", "mismatch", "uncertain"}:
             return None
+        raw_sub = data.get("sub_bbox")
+        if isinstance(raw_sub, (list, tuple)) and len(raw_sub) == 4:
+            shape = data.get("crop_shape")
+            if isinstance(shape, (list, tuple)) and len(shape) == 2 and float(shape[0]) > 0 and float(shape[1]) > 0:
+                sh, sw = float(shape[0]), float(shape[1])
+            else:
+                sh, sw = image.shape[:2]
+            scale_x = float(max(1, rx1 - rx0)) / sw
+            scale_y = float(max(1, ry1 - ry0)) / sh
+            fx0 = max(0, min(w, int(round(rx0 + float(raw_sub[0]) * scale_x))))
+            fy0 = max(0, min(h, int(round(ry0 + float(raw_sub[1]) * scale_y))))
+            fx1 = max(fx0, min(w, int(round(rx0 + float(raw_sub[2]) * scale_x))))
+            fy1 = max(fy0, min(h, int(round(ry0 + float(raw_sub[3]) * scale_y))))
+            data = dict(data)
+            data["full_sub_bbox"] = [fx0, fy0, fx1, fy1]
         return data
+
+    def room_prior(self, instruction: str) -> dict[str, float] | None:
+        """Fetch zero-shot CLIP/SigLIP2 room affinity deltas for an unseen instruction."""
+        key = str(instruction or "").strip().lower()
+        if not key or not self._base_url:
+            return None
+        cached = self._room_prior_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        data = self._post_json(
+            "/room_prior",
+            {"instruction": str(instruction or "")},
+            timeout_s=min(self._timeout_s, 3.0),
+        )
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("priors", data)
+        if not isinstance(raw, dict):
+            return None
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if k in {"latency_ms", "instruction", "model"}:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                out[str(k)] = fv
+        if not out:
+            return None
+        if len(self._room_prior_cache) > 128:
+            self._room_prior_cache.clear()
+        self._room_prior_cache[key] = out
+        return dict(out)
 
 
 class HTTPVLAPolicyClient(_BaseHTTPClient):

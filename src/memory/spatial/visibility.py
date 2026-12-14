@@ -1,0 +1,192 @@
+"""Relate a stored surface to the measured depths of another calibrated view."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
+from runtime.msgs.scene import BELIEF_SIGMA_BASE, BELIEF_SIGMA_DEPTH_COEFF
+
+_measure_surfaces = load_vision_fn("measure_surfaces", None)
+
+
+def _status(counts: dict[str, int]) -> str:
+    # One ray through a gap cannot clear the entire sampled patch.
+    return next(iter(counts), "unknown") if len(counts) <= 1 else "partial"
+
+
+def reference_points(
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    map_from_camera: np.ndarray,
+    patch: tuple[int, int, int, int],
+    side: int = 5,
+    *,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """Back-project a grid on a known surface patch, excluding holes in the first depth image."""
+    x0, y0, x1, y1 = patch
+    height, width = depth_m.shape
+    if not (0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height):
+        raise ValueError("reference patch must lie inside the depth image")
+    u, v = np.meshgrid(np.linspace(x0, x1, side).round().astype(int), np.linspace(y0, y1, side).round().astype(int))
+    uv = np.unique(np.column_stack((v.ravel(), u.ravel())), axis=0)
+    v, u = uv.T
+    z = depth_m[v, u] * scale
+    valid = np.isfinite(z) & (z > 0)
+    rays = np.column_stack((u[valid], v[valid], np.ones(valid.sum()))) @ np.linalg.inv(intrinsics).T
+    world: np.ndarray = (rays * z[valid, None]) @ map_from_camera[:3, :3].T + map_from_camera[:3, 3]
+    return world
+
+
+def review_surface(
+    points: np.ndarray,
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    map_from_camera: np.ndarray,
+    *,
+    margin_m: float,
+    range_m: float,
+    scale: float = 1.0,
+    min_depth: float = 0.0,
+) -> dict[str, Any]:
+    """Classify each old surface sample against the new camera's axial depth in metres."""
+    camera = (points - map_from_camera[:3, 3]) @ map_from_camera[:3, :3]
+    z = camera[:, 2]
+    front = z > 0
+    uv = np.full((len(z), 2), -1, dtype=int)
+    projected = camera[front] @ intrinsics.T
+    uv[front] = np.rint(projected[:, :2] / z[front, None]).astype(int)
+    u, v = uv.T
+    height, width = depth_m.shape
+    inside = front & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    observed = np.zeros_like(z)
+    observed[inside] = depth_m[v[inside], u[inside]] * scale
+    valid = inside & (z <= range_m) & (observed > min_depth) & (observed <= range_m)
+    delta = observed - z
+    samples = np.full(len(z), "unknown", dtype=object)
+    samples[~inside] = "outside"
+    samples[valid & (delta < -margin_m)] = "blocked"
+    samples[valid & (delta > margin_m)] = "through"
+    samples[valid & (np.abs(delta) <= margin_m)] = "surface"
+
+    counts = dict(Counter(samples.tolist()))
+    rect = None
+    if inside.any():
+        visible = uv[inside]
+        rect = visible.min(axis=0).tolist() + (visible.max(axis=0) + 1).tolist()
+    return {
+        "box": rect,
+        "status": _status(counts),
+        "counts": counts,
+        "samples": samples.tolist(),
+        "uv": uv.tolist(),
+        "delta_m": [float(delta[valid].min()), float(delta[valid].max())] if valid.any() else None,
+    }
+
+
+def review_change(target: dict[str, Any], nearby: dict[str, Any], *, margin_m: float) -> str:
+    """Distinguish a local clearance from a shared projection error on the reference surface."""
+    if target["status"] != "through":
+        return str(target["status"])
+    if not nearby["counts"] or set(nearby["counts"]) - {"surface", "through"}:
+        return "unresolved"
+    # A common pose bias can shift both depth patches in the same direction.
+    shift = max(abs(x) for x in nearby["delta_m"])
+    return "clear_patch" if target["delta_m"][0] > shift + margin_m else "unresolved"
+
+
+@dataclass
+class Surface:
+    points: np.ndarray
+    nearby: np.ndarray
+    margin_m: float
+
+
+@dataclass
+class DepthView:
+    depth: np.ndarray
+    scale: float
+    intrinsics: np.ndarray
+    map_from_camera: np.ndarray
+    bounds: tuple[float, float]
+
+    def sample(self, box: tuple[int, int, int, int]) -> Surface | None:
+        """Sample a visible surface and one complete reference patch outside its box."""
+        x, y, right, bottom = box
+        width, height = right - x, bottom - y
+        left, right = round(x + width / 3), round(x + 2 * width / 3)
+        lo, hi = self.bounds
+
+        top, end = round(y + height / 3), round(y + 2 * height / 3)
+        points = reference_points(
+            self.depth, self.intrinsics, self.map_from_camera, (left, top, right, end), scale=self.scale
+        )
+        if not len(points):
+            return None
+        z = (points - self.map_from_camera[:3, 3]) @ self.map_from_camera[:3, 2]
+        if z.min() < lo or z.max() > hi:
+            return None
+        # The registered depth often ends above the bottom of the RGB image.
+        # Never infer clearance from a few surviving pixels at that edge.
+        nearby = np.empty((0, 3))
+        if len(points) == 25:
+            for rect in (
+                (left, round(bottom + height * 0.15), right, round(bottom + height * 0.45)),
+                (left - width, top, right - width, end),
+                (left + width, top, right + width, end),
+            ):
+                if rect[0] < 0 or rect[2] >= self.depth.shape[1] or rect[3] >= self.depth.shape[0]:
+                    continue
+                patch = reference_points(self.depth, self.intrinsics, self.map_from_camera, rect, scale=self.scale)
+                if len(patch) == 25:
+                    nearby = patch
+                    break
+        margin = BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * float(np.median(z))
+        return Surface(points, nearby, margin)
+
+    def review_many(self, surfaces: list[Surface]) -> list[tuple[str, dict[str, int], list[int] | None]]:
+        """Measure the whole frame once and apply the same site decisions on either backend."""
+        if not surfaces:
+            return []
+        readings = []
+        if not is_vision_core_disabled() and _measure_surfaces is not None:
+            k = self.intrinsics
+            patches = [(p, s.margin_m) for s in surfaces for p in (s.points, s.nearby)]
+            batch = _measure_surfaces(
+                self.depth,
+                self.map_from_camera,
+                [k[0, 0], k[1, 1], k[0, 2], k[1, 2]],
+                self.bounds,
+                self.scale,
+                patches,
+            )
+            names = ("surface", "blocked", "through", "unknown", "outside")
+            for raw, delta, box in batch:
+                counts = {name: n for name, n in zip(names, raw) if n}
+                readings.append({"status": _status(counts), "counts": counts, "delta_m": delta, "box": box})
+        else:
+            for s in surfaces:
+                for p in (s.points, s.nearby):
+                    readings.append(
+                        review_surface(
+                            p,
+                            self.depth,
+                            self.intrinsics,
+                            self.map_from_camera,
+                            margin_m=s.margin_m,
+                            range_m=self.bounds[1],
+                            scale=self.scale,
+                            min_depth=self.bounds[0],
+                        )
+                    )
+
+        results = []
+        for s, target, nearby in zip(surfaces, readings[::2], readings[1::2]):
+            state = review_change(target, nearby, margin_m=s.margin_m)
+            results.append(("clear" if state == "clear_patch" else state, target["counts"], target["box"]))
+        return results

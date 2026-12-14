@@ -600,6 +600,10 @@ dialog.toolDetailDialog { width: min(900px, calc(100vw - 32px)); max-width: none
 
 .approval[data-state='approved'] .approvalTitle > svg, .approval[data-state='approved'] .approvalTitle > span { color: #427c67; }
 .approval[data-state='denied'] .approvalTitle > span { color: var(--red); }
+.referencePhoto { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.referencePhoto img { width: 72px; height: 72px; object-fit: contain; border-radius: 6px; background: var(--hud-field); }
+.referencePhoto figcaption { display: grid; gap: 4px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.referencePhoto span, .referencePhoto small { color: var(--text-dim); }
 .approvalFields { display: grid; gap: 5px; margin: 10px 0 6px; font-size: 12px; }
 .approvalFields > div { display: flex; gap: 12px; }
 .approvalFields dt { color: var(--text-dim); min-width: 56px; flex-shrink: 0; }

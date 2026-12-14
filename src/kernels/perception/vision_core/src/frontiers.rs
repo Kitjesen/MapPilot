@@ -10,6 +10,10 @@ use pyo3::types::PyBytes;
 #[cfg(feature = "extension-module")]
 use crate::py_array::{ensure_array, read_f64_vec, read_i64_vec, read_u8_vec};
 
+#[cfg(any(feature = "extension-module", test))]
+#[expect(clippy::approx_constant, reason = "Match the exact configured default in decision/frontiers/scorer.py")]
+const DEFAULT_GROUNDING_ANGLE: f64 = 0.7854;
+
 /// Build a frontier indicator grid (`1` = free cell adjacent to unknown) from signed int8 cells.
 pub fn build_frontier_state_i8(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let total = rows * cols;
@@ -627,7 +631,7 @@ fn read_optional_xy(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>) -> PyResult<
     sticky_ages=None,
     novelty_distance=5.0,
     nearby_object_radius=3.0,
-    grounding_angle_threshold=0.7854,
+    grounding_angle_threshold=DEFAULT_GROUNDING_ANGLE,
     grounding_spatial_bonus=0.1,
     grounding_keyword_bonus=0.4,
     grounding_relation_bonus=0.15,
@@ -793,7 +797,7 @@ mod tests {
             &sticky_ages,
             5.0,
             3.0,
-            0.7854,
+            DEFAULT_GROUNDING_ANGLE,
             0.1,
             0.4,
             0.15,

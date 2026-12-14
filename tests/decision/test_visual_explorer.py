@@ -1580,5 +1580,138 @@ def test_fast_vision_client_timeout_backoff_and_localhost_proxy():
     assert 0.5 <= (local_fv._backoff_until_s - t0) <= 1.2
 
 
+def test_fast_vision_local_verify_only_and_approach_failure_resume(visual_planner, monkeypatch):
+    """Verify fast_vision_verify_only skips midroute check, local Shot1/2 avoids LLM, and FAILED resumes search."""
+    h = visual_planner
+    mod = h.module
+    mod._fast_vision_verify_only = True
+    called_detect = []
+
+    class _LocalVerifyStub:
+        def detect(self, bgr, inst):
+            called_detect.append(inst)
+            return None
+
+        def verify_crop(self, bgr, bbox, inst):
+            return {
+                "verdict": "match",
+                "prob": 0.94,
+                "margin": 0.05,
+                "model": "fast-vision:siglip2-vit-b-16",
+                "reason": "clear match",
+            }
+
+    mod._fast_vision = _LocalVerifyStub()
+    mod.submit_owned_instruction("find dining table", "fv-local-1")
+    h.observe(100.1, x=0.0, depth_m=5.0)
+    h.join()
+    # Dispatch search move, then verify midroute does NOT launch _run_fast_vision_check.
+    mod.llm_response._deliver(LLMResponse(
+        request_id=h.requests[-1].request_id,
+        model="fast-vision:siglip2",
+        text=json.dumps({"target_visible": False, "candidate_id": "A", "reason": "go A"}),
+    ))
+    h.join()
+    h.observe(102.0, x=0.5, depth_m=5.0)
+    h.join()
+    assert called_detect == []
+
+    # Simulate visual-grounded target whose approach fails -> demotes target and resumes frontier search.
+    tgt = ObjectTarget("vis-blocked", "dining table", (4.0, 0.0, 0.5))
+    mod._visual_grounded_targets[tgt.object_id] = tgt
+    mod._queue_observation_goal("find dining table", tgt.object_id)
+    h.native(NavigationGoalState.CANCELLED)
+    h.observe(102.5, x=0.5, depth_m=5.0)
+    h.join()
+    h.native(NavigationGoalState.FAILED)
+    h.join()
+    assert mod._object_candidates[tgt.object_id] == "path_blocked"
+    owned = mod.owned_instruction_status("fv-local-1")
+    assert owned["terminal"] is False
+
+    # Now test is_fast_vision_local two-shot verify via FastVisionClient with 0 extra LLM requests.
+    mod2_llm = mod._backends.llm_module
+    mod2_llm.client = SimpleNamespace(supports_vision=True, is_fast_vision_local=True)
+    mod._verification_min_interval_s = 0.0
+    tgt2 = ObjectTarget("vis-ok", "dining table", (6.5, 0.0, 0.5))
+    mod._visual_grounded_targets[tgt2.object_id] = tgt2
+    req_count_before = len(h.requests)
+    mod._queue_observation_goal("find dining table", tgt2.object_id)
+    h.join()
+    h.native(NavigationGoalState.REACHED)
+    h.observe(110.0, x=5.6, depth_m=1.0)
+    h.join()
+    h.observe(110.5, x=5.6, depth_m=1.0)
+    h.join()
+    owned_done = mod.owned_instruction_status("fv-local-1")
+    assert owned_done["terminal"] is True and owned_done["success"] is True
+    assert len(h.requests) == req_count_before
+    assert mod._fast_vision_verify_hits == 2
+
+
+def test_observation_dispatch_and_status_no_deadlock(visual_planner):
+    """Concurrent owned_instruction_status polling and terminal verification dispatch must not deadlock."""
+    import threading
+    from types import SimpleNamespace
+
+    from decision.semantic_navigation.observation import ObjectTarget
+    from decision.semantic_navigation.verification import TargetVerification
+
+    h = visual_planner
+    mod = h.module
+    mod.submit_owned_instruction("find television", "deadlock-test")
+    h.observe(100.1, x=0.0, depth_m=5.0)
+    h.join()
+
+    tgt1 = ObjectTarget("vis-1", "television", (4.0, 0.0, 1.0))
+    tgt2 = ObjectTarget("vis-2", "television", (5.0, 1.5, 1.0))
+    mod._visual_grounded_targets[tgt1.object_id] = tgt1
+    mod._visual_grounded_targets[tgt2.object_id] = tgt2
+    prev = TargetVerification("t1", mod._symbolic_llm_instruction_epoch, "find television", tgt1, 99.0, 200.0, state="mismatch")
+    mod._verification = prev
+
+    pose = mod._current_robot_pose
+    assert pose is not None
+    req = SimpleNamespace(
+        instruction="find television",
+        instruction_epoch=mod._symbolic_llm_instruction_epoch,
+        target=tgt2,
+        robot_pose=pose,
+        verification_task_id="t1",
+    )
+    mod._pending_observation = req
+
+    errors: list[Exception] = []
+    stop_flag = threading.Event()
+
+    def _poll_status() -> None:
+        try:
+            while not stop_flag.is_set():
+                mod.owned_instruction_status("deadlock-test")
+        except Exception as exc:
+            errors.append(exc)
+
+    def _dispatch_obs() -> None:
+        try:
+            for _ in range(25):
+                mod._pending_observation = req
+                mod._select_observation_goal(req, lambda *_a: {
+                    "feasible": True, "start_valid": True, "frame_id": "map",
+                    "path": [{"x": 0.0, "y": 0.0, "z": 0.0}, {"x": 3.0, "y": 0.0, "z": 0.0}],
+                })
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_poll_status, daemon=True)
+    t2 = threading.Thread(target=_dispatch_obs, daemon=True)
+    t1.start()
+    t2.start()
+    t2.join(timeout=2.0)
+    stop_flag.set()
+    t1.join(timeout=2.0)
+    assert not t2.is_alive() and not t1.is_alive()
+    assert not errors
+
+
 
 

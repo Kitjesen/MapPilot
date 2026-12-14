@@ -19,6 +19,7 @@ class VerificationSample:
     robot_position: tuple[float, float, float]
     bbox: tuple[int, int, int, int]
     bgr: np.ndarray = field(repr=False, compare=False)
+    snapshot_id: str = ""
 
 
 @dataclass
@@ -75,13 +76,15 @@ def image_bbox(values: list[float], width: int, height: int) -> tuple[int, int, 
     return (x0, y0, x1, y1) if x1 - x0 >= 2 and y1 - y0 >= 2 else None
 
 
-def verification_messages(instruction: str, target: ObjectTarget, sample: VerificationSample) -> list[dict]:
+def verification_messages(
+    instruction: str, target: ObjectTarget, sample: VerificationSample, *, reference_url: str = "",
+) -> list[dict]:
     x0, y0, x1, y1 = sample.bbox
     full_image = encode_image_b64(sample.bgr)
     crop = encode_image_b64(sample.bgr[y0:y1, x0:x1])
     if not full_image or not crop:
         raise ValueError("verification image encoding failed")
-    return [
+    messages: list[dict] = [
         {"role": "system", "content": (
             "Verify only the indicated object or landmark against the user's complete navigation instruction. "
             "The first image is scene context; the second is the candidate crop. "
@@ -110,7 +113,18 @@ def verification_messages(instruction: str, target: ObjectTarget, sample: Verifi
     ]
 
 
-def parse_verdict(text: str, target_id: str) -> tuple[str, str]:
+    if reference_url:
+        messages[0]["content"] += (
+            " The third image is the historical crop selected by the user. Compare it with the current candidate. "
+            "Also return identity as distinctive_match, different, or indistinguishable. Describe the visible "
+            "distinguishing detail in reason. A shared class, color, screen side or position alone is insufficient. "
+            "Use uncertain if the instance cannot be distinguished, even when the category matches."
+        )
+        messages[1]["content"].append({"type": "image_url", "image_url": {"url": reference_url, "detail": "high"}})
+    return messages
+
+
+def parse_verdict(text: str, target_id: str, *, specific: bool = False) -> tuple[str, str]:
     payload = text.strip()
     if payload.startswith("```") and payload.endswith("```"):
         lines = payload.splitlines()
@@ -124,4 +138,6 @@ def parse_verdict(text: str, target_id: str) -> tuple[str, str]:
     reason = result.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("verification reason is missing")
+    if specific and verdict == "match" and result.get("identity") != "distinctive_match":
+        return "uncertain", "instance_not_distinguished"
     return verdict, reason[:500]

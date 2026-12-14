@@ -188,6 +188,26 @@ class TaskDecomposer(TaskRulesMixin):
             return None
         return self.decompose_with_rules(text)
 
+    def ordered_targets(self, clauses: list[str]) -> list[SubGoal]:
+        """Recognize named stops containing at least one explicit object search."""
+        steps = []
+        for clause in clauses:
+            text = re.sub(r"^(?:first\s+|先)", "", clause, flags=re.IGNORECASE)
+            text = re.split(
+                r"[,，]\s*(?:using\b|(?:and\s+)?(?:report|summarize)\b|并(?:汇报|报告))",
+                text, maxsplit=1, flags=re.IGNORECASE,
+            )[0]
+            plan = self.decompose(text)
+            if not plan or not plan.subgoals:
+                return []
+            goal = plan.subgoals[0]
+            if goal.action not in {SubGoalAction.FIND, SubGoalAction.NAVIGATE}:
+                return []
+            if any(g.action is SubGoalAction.FOLLOW for g in plan.subgoals):
+                return []
+            steps.append(goal)
+        return steps if any(g.action is SubGoalAction.FIND for g in steps) else []
+
     def build_decomposition_prompt(
         self,
         instruction: str,

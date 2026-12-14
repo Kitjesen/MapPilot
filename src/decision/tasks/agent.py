@@ -132,12 +132,59 @@ _PLANNER_HANDLER_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "plan_search",
+            "description": (
+                "Read earlier attempts and independent visits for one object. Returns the next evidence to inspect. "
+                "Pass snapshot_id and site after reviewing a detection. No movement or current confirmation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "minLength": 1, "description": "Object phrase with modifiers."},
+                    "snapshot_id": {"type": "string"},
+                    "site": {"type": "string"},
+                    "other_snapshot_id": {"type": "string", "description": "Second detection for an identity question."},
+                    "other_site": {"type": "string"},
+                    "run_id": {"type": "string", "description": "Restrict past attempts to this Agent run."},
+                },
+                "required": ["target"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "query_memory",
-            "description": "Query spatial memory for a previously seen location.",
+            "description": (
+                "Review earlier camera views without moving. Inspect the images even if label_match is false. "
+                "Cite snapshot_id and time. observed_from is the robot's old viewpoint. "
+                "For changes, use timeline=true with a short object phrase. Read events in capture order. "
+                "change_window bounds the observed change, not the exact moment of movement. "
+                "A surface supports geometry only. Clear means that sampled location was empty. "
+                "comparison.distance_m measures separation of two observations. Never infer travel from it. "
+                "last_occlusion separates detections at a site without proving the object stayed the same. "
+                "Blocked, partial, unknown or unconfirmed surfaces do not establish absence. "
+                "A similar object at a different location may be a different instance. "
+                "If indexing is returned, images are being prepared. Report progress, not absence. "
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "Natural-language memory query"},
+                    "snapshot_id": {"type": "string", "description": "Open a photo, or focus on its sites. In a timeline the reference may predate since."},
+                    "timeline": {"type": "boolean", "description": "Return chronological key evidence instead of similarity ranking. Omit similar_to."},
+                    "all_frames": {"type": "boolean", "description": "Expand the timeline to all retained detection and review photos within the filters, six per page. Omit detail and similar_to."},
+                    "site": {"type": "string", "description": "Trace a single site from an earlier evidence entry, even among identical objects."},
+                    "since": {"type": "number", "description": "Trace changes starting at this inclusive Unix timestamp in seconds."},
+                    "detail": {"type": "boolean", "description": "With snapshot_id and site, open a direct detection crop. Omit timeline, relative, after, since and similar_to."},
+                    "relative": {"type": "string", "enum": ["before", "through", "after"],
+                                 "description": "Refine an earlier answer around snapshot_id. Only through includes that capture. Set site to pick a single region."},
+                    "after": {"type": "string", "description": "Pagination only. Use next_after with the same filters."},
+                    "as_of": {"type": "number", "description": "Only include captures through this Unix timestamp in seconds."},
+                    "similar_to": {"type": "string", "description": "Use this photo ID instead of snapshot_id. With site, rank other records by a detection crop. The first image is the example. Further images are candidates in view order, never proof of identity."},
+                    "exclude_sites": {"type": "array", "items": {"type": "string"},
+                                      "description": "For similar_to with site, exclude the records the user rejected in this search."},
                 },
                 "required": ["text"],
             },
@@ -186,7 +233,18 @@ _PLANNER_HANDLER_TOOLS.extend([
             "and category modifiers from the task (e.g. 'orange warehouse storage rack', never drop 'warehouse' or 'tall'). "
             "The result is a JSON execution record; admission, arrival, and visual confirmation are separate states."
         ),
-        "parameters": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}}},
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string"},
+            "snapshot_id": {"type": "string", "description": (
+                "Optional camera viewpoint to revisit, independent of the selected object. "
+                "Never pass a view solely because a similarity search ranked it first."
+            )},
+            "reference": {
+                "type": "object", "description": "Original detection chosen by the user. Keep it when changing views.",
+                "properties": {"snapshot_id": {"type": "string"}, "site": {"type": "string"}},
+                "required": ["snapshot_id", "site"], "additionalProperties": False,
+            },
+        }, "required": ["target"]}}},
     {"type": "function", "function": {
         "name": "follow_person", "description": (
             "Start an Agent-owned continuous follow task for the described person. The conversation entry "
@@ -268,7 +326,9 @@ Rules:
 - Break complex tasks into steps and execute them one at a time.
 - Choose exactly one available tool per turn; wait for its result before choosing the next action.
 - Use detect_object to check if something is visible before navigating to it.
-- Use query_memory for fuzzy location requests ("the place where I left my backpack last time").
+- For previous sightings use query_memory. For what changed or when, use timeline=true. Distinguish last_seen_ts (detection) from surface_ts (geometry) and the first clear view. State an interval and cite the photos. Review another page if needed.
+- For a repeat search or an ambiguous old sighting, use plan_search. Follow a suggested query_memory call to inspect the evidence. If clarification is needed, ask the operator and stop. Past attempts, visits and operator claims never satisfy the current task.
+- For an authorized search for a specific item, keep its original snapshot_id and site in find_object.reference. The separate top-level snapshot_id is an optional viewpoint. Never navigate to raw memory coordinates.
 - Use navigate_to_object for objects currently in view.
 - Use find_object(target) when the requested object is not currently visible; preserve ALL structural, scale, tier, color, and category modifiers (e.g. "orange warehouse storage rack", never shorten to "storage rack").
   This tool explores using the map and verifies candidates visually; a detection miss is not search failure.
@@ -284,8 +344,9 @@ Rules:
 - Use render_topdown_map(focus_room) to inspect the semantic top-down layout, then select_topdown_point(u_norm, v_norm) when you know a specific room/landmark coordinate to revisit.
 - Use inspect_view(source, bbox_norm, question) to zoom into 'live' or a historical snapshot ('snap_XX') when distinguishing similar objects (e.g. armchair vs sofa).
 - Use backtrack_to_node(node_id, rejected_branch) to return safely to a recorded junction from query_world_map when a branch reaches a dead end.
-- When a multi-step route clause ledger is active in memory context, call update_clause_state(clause_id, state, evidence_snapshot_ids) after physically completing each clause with visual evidence.
-- For multi-step compound tasks (e.g. "find X, then find Y"), execute one subgoal at a time via find_object or navigate_to, verify each result, and reuse spatial memory across steps.
+- For ordered searches, call find_object for the current target. Confirmed targets advance the ledger automatically.
+  If a tool returns next_target, use that description first. Check the ledger before reporting completion.
+- For route steps that require a crossing or other physical evidence, use update_clause_state with the relevant snapshots.
 - Detection, task admission and navigation arrival alone do not prove an object was found.
   Execution tools wait for domain feedback; report success only when that feedback confirms success.
 - Call done(success=true) when the task is complete.
@@ -623,6 +684,7 @@ class AgentLoop:
 
         # Handle done() specially
         visual_images: tuple[tuple[str, Any], ...] = ()
+        image_url = ""
         if name == "done":
             refusal = self._completion_check() if args["success"] else None
             if refusal:
@@ -644,6 +706,9 @@ class AgentLoop:
                 if isinstance(raw_out, ToolVisualOutput):
                     result = raw_out.text
                     visual_images = raw_out.images
+                elif isinstance(raw_out, dict) and raw_out.get("image_data_url"):
+                    image_url = raw_out["image_data_url"]
+                    result = json.dumps({k: v for k, v in raw_out.items() if k != "image_data_url"}, ensure_ascii=False)
                 elif isinstance(raw_out, (dict, list)):
                     result = json.dumps(raw_out, ensure_ascii=False)
                 elif raw_out is not None:
@@ -666,8 +731,11 @@ class AgentLoop:
         )
 
         # Attach rendered visual outputs in a bounded user message when the model supports vision.
-        if visual_images and getattr(self._llm, "supports_vision", False) is True:
+        if (visual_images or image_url) and getattr(self._llm, "supports_vision", False) is True:
             content_parts: list[dict[str, Any]] = []
+            if image_url:
+                content_parts.append({"type": "text", "text": f"[Visual tool output: {name}] Historical evidence only."})
+                content_parts.append({"type": "image_url", "image_url": {"url": image_url, "detail": "high"}})
             for caption, bgr in visual_images[:2]:
                 b64 = encode_image_b64(bgr)
                 if not b64:

@@ -35,6 +35,7 @@ _LANDMARK_COLORS: dict[str, tuple[int, int, int]] = {
     "refrigerator": (220, 220, 220),
     "houseplant": (90, 225, 110),
 }
+_LANDMARK_COLORS_LIST: list[tuple[str, tuple[int, int, int]]] = list(_LANDMARK_COLORS.items())
 
 
 def _pose_xy_z_yaw(robot_pose: PoseStamped | Sequence[float] | None) -> tuple[float, float, float, float]:
@@ -183,8 +184,6 @@ def render_semantic_topdown(
     """Render a north-up (+X up, +Y left) metric top-down map over semantic memory."""
     sz = max(256, int(size_px))
     rx, ry, _rz, ryaw = _pose_xy_z_yaw(robot_pose)
-    cx, cy, eff_range = _choose_topdown_viewport(memory, rx, ry, focus_xy, range_m)
-    meta = WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=sz)
 
     if occ_grid is None:
         occ_hook = getattr(memory, "occupancy_overlay", None)
@@ -209,6 +208,40 @@ def render_semantic_topdown(
         else np.empty((0, 3), dtype=np.float64)
     )
     snap_tags = [s.snapshot_id.replace("snap_", "S") for s in snapshots]
+
+    occ_arr: np.ndarray | None = None
+    if occ_grid is not None and float(occ_res_m) > 0.0:
+        cand_occ = np.asarray(occ_grid)
+        if cand_occ.ndim == 2 and cand_occ.shape[0] > 0 and cand_occ.shape[1] > 0:
+            occ_arr = cand_occ
+
+    frontier_arr = _to_xy2_array(frontier_xy)
+    rejected_arr = _to_xy2_array(rejected_xy)
+
+    core = memory._active_rust_core()
+    if core is not None:
+        canvas, cx, cy, eff_range, out_sz = core.render_semantic_topdown(
+            rx,
+            ry,
+            ryaw,
+            focus_xy,
+            float(range_m),
+            sz,
+            snap_xyyaw,
+            snap_tags,
+            _LANDMARK_COLORS_LIST,
+            (200, 185, 135),
+            occ_grid=occ_arr,
+            occ_origin_x=float(occ_origin_x),
+            occ_origin_y=float(occ_origin_y),
+            occ_res_m=float(occ_res_m),
+            frontier_xy=frontier_arr,
+            rejected_xy=rejected_arr,
+        )
+        return canvas, WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=out_sz)
+
+    cx, cy, eff_range = _choose_topdown_viewport(memory, rx, ry, focus_xy, range_m)
+    meta = WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=sz)
 
     clusters = memory.room_clusters(anchor_xy=(rx, ry))[:6]
     cluster_xy = (
@@ -251,12 +284,6 @@ def render_semantic_topdown(
         else np.empty((0,), dtype=np.int64)
     )
 
-    occ_arr: np.ndarray | None = None
-    if occ_grid is not None and float(occ_res_m) > 0.0:
-        cand_occ = np.asarray(occ_grid)
-        if cand_occ.ndim == 2 and cand_occ.shape[0] > 0 and cand_occ.shape[1] > 0:
-            occ_arr = cand_occ
-
     canvas = _rk.render_semantic_topdown(
         rx,
         ry,
@@ -279,8 +306,8 @@ def render_semantic_topdown(
         occ_origin_x=float(occ_origin_x),
         occ_origin_y=float(occ_origin_y),
         occ_res_m=float(occ_res_m),
-        frontier_xy=_to_xy2_array(frontier_xy),
-        rejected_xy=_to_xy2_array(rejected_xy),
+        frontier_xy=frontier_arr,
+        rejected_xy=rejected_arr,
     )
     return canvas, meta
 

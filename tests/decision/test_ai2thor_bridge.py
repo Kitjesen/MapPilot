@@ -257,3 +257,328 @@ def test_extract_frontiers_tsp_and_room_prior():
     assert len(cands) >= 2
     assert cands[0]["y"] < 0.0
     assert cands[0]["semantic_value"] > cands[-1]["semantic_value"]
+
+
+def test_pretty_names_aliases_and_oracle_osr():
+    """CamelCase names format cleanly, aliases isolate SideTable, and track_pose computes OSR."""
+    from sim.evaluation.ai2thor.bridge import match_object_type
+    from sim.evaluation.ai2thor.runner import _pretty_target_name
+
+    assert _pretty_target_name("DiningTable") == "dining table"
+    assert _pretty_target_name("GarbageCan") == "garbage can"
+    assert _pretty_target_name("DeskLamp") == "desk lamp"
+    assert _pretty_target_name("TVStand") == "tv stand"
+    assert _pretty_target_name("Fridge") == "refrigerator"
+
+    assert match_object_type("SideTable", "DiningTable") is False
+    assert match_object_type("TrashCan", "GarbageCan") is True
+
+    reachable = [{"x": 0.0, "y": 0.0, "z": round(i * 0.25, 2)} for i in range(17)]
+    objects = [{"objectId": "Bed|1", "objectType": "Bed", "position": {"x": 0.0, "y": 0.3, "z": 3.0}, "visible": True}]
+    evaluator = ObjectNavEvaluator(reachable, objects, "Bed", {"x": 0.0, "y": 0.0, "z": 0.0})
+    evaluator.track_pose({"x": 0.0, "y": 0.0, "z": 2.1})
+    scored = evaluator.score_episode(
+        found_verified=False,
+        final_pos_unity={"x": 0.0, "y": 0.0, "z": 0.2},
+        path_length_m=4.0,
+    )
+    assert scored["oracle_success_1_5m"] is True
+    assert scored["success_1_5m"] is False
+    assert scored["min_dist_to_target_m"] <= 1.0
+
+
+def test_runner_frame_validity_guard():
+    """Black frames and NaN depth arrays fail pre-episode Unity health checks."""
+    from types import SimpleNamespace
+
+    from sim.evaluation.ai2thor.runner import _frame_is_valid
+
+    black = SimpleNamespace(
+        frame=np.zeros((16, 16, 3), dtype=np.uint8),
+        depth_frame=np.ones((16, 16), dtype=np.float32) * 2.0,
+    )
+    nan_depth = SimpleNamespace(
+        frame=np.random.default_rng(0).integers(0, 255, size=(16, 16, 3), dtype=np.uint8),
+        depth_frame=np.full((16, 16), np.nan, dtype=np.float32),
+    )
+    good = SimpleNamespace(
+        frame=np.random.default_rng(1).integers(0, 255, size=(16, 16, 3), dtype=np.uint8),
+        depth_frame=np.full((16, 16), 2.5, dtype=np.float32),
+    )
+    assert _frame_is_valid(black) is False
+    assert _frame_is_valid(nan_depth) is False
+    assert _frame_is_valid(good) is True
+
+
+def test_enclosed_room_fallback_views():
+    """Enclosed mapped rooms yield reachable fallback inspection viewpoints."""
+    w, h = 640, 480
+    intr = ai2thor_intrinsics(w, h, 79.0)
+    wall = np.full((h, w), 2.0, dtype=np.float32)
+    room = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    for ry in (0.0, 90.0, 180.0, 270.0):
+        mat = ai2thor_map_from_camera({"x": 0.0, "y": 0.87, "z": 0.0}, ry, 0.0)
+        room.integrate_depth(wall, intr, mat, (0.0, 0.0), max_range=5.5)
+    cands = room.extract_frontiers((0.0, 0.0), 0.0, 0.87)
+    assert len(cands) >= 2
+    assert all(room.plan_path((0.0, 0.0), (c["x"], c["y"])) is not None for c in cands)
+
+
+def test_blocked_streak_lateral_wall():
+    """Second consecutive MoveAhead(blocked) widens the obstacle barrier laterally."""
+    from types import SimpleNamespace
+
+    class _BlockedCtrl:
+        def step(self, **kwargs):
+            return SimpleNamespace(
+                metadata={
+                    "agent": {"position": {"x": 0.0, "y": 0.0, "z": 0.0}, "rotation": {"x": 0.0, "y": 0.0, "z": 0.0}},
+                    "lastActionSuccess": False,
+                }
+            )
+
+    ctrl = _BlockedCtrl()
+    ev = ctrl.step(action="Pass")
+    dmap = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    stepper = MotionStepper(rotate_deg=30.0)
+    goal = {"task_id": "t-lat", "request_id": "r-lat", "x": 4.0, "y": 0.0, "yaw": 0.0}
+
+    ev, _, _, act1 = stepper.step(ctrl, ev, dmap, goal)
+    assert act1 == "MoveAhead(blocked)"
+    ix_mid, iy_mid = dmap.world_to_cell(0.28, 0.0)
+    ix_side, iy_side = dmap.world_to_cell(0.28, 0.22)
+    assert dmap.grid[iy_mid, ix_mid] == 2
+    assert dmap.grid[iy_side, ix_side] == 0
+
+    _ev, _, _, act2 = stepper.step(ctrl, ev, dmap, goal)
+    assert act2 == "MoveAhead(blocked)"
+    assert dmap.grid[iy_side, ix_side] == 2
+
+
+# _wait_planner_settle blocks until in-flight planner flags clear and exits cleanly on timeout.
+def test_wait_planner_settle_blocks():
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from sim.evaluation.ai2thor.runner import _wait_planner_settle
+
+    stub = SimpleNamespace(
+        _pending_observation=object(),
+        _visual_search_preparing=True,
+        _visual_search_pending={"midroute": False},
+        _search=SimpleNamespace(pending=True),
+        _verification=SimpleNamespace(terminal=False, request_id="r1"),
+        _fast_vision_pending=True,
+    )
+
+    def _clear() -> None:
+        time.sleep(0.035)
+        stub._pending_observation = None
+        stub._visual_search_preparing = False
+        stub._visual_search_pending = None
+        stub._search.pending = False
+        stub._verification.request_id = ""
+        stub._fast_vision_pending = False
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=_clear, daemon=True)
+    th.start()
+    _wait_planner_settle(stub, timeout_s=1.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.025
+    assert stub._search.pending is False
+
+    stuck = SimpleNamespace(_search=SimpleNamespace(pending=True))
+    t1 = time.monotonic()
+    _wait_planner_settle(stuck, timeout_s=0.03)
+    assert time.monotonic() - t1 < 0.5
+
+
+# Stationary verification drain completes VERIFYING_TARGET when no motion goal is active.
+def test_stationary_verify_drain():
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from sim.evaluation.ai2thor.runner import _finish_stationary_verify
+
+    class _StubPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def owned_instruction_status(self, _owner_id: str) -> dict[str, object]:
+            if self.calls >= 2:
+                return {"state": "COMPLETED", "terminal": True}
+            return {"state": "VERIFYING_TARGET", "terminal": False}
+
+    class _StubCmd:
+        def __init__(self, active_goal: object | None = None) -> None:
+            self._lock = threading.Lock()
+            self.active_goal = active_goal
+
+    planner = _StubPlanner()
+    cmd = _StubCmd(active_goal=None)
+
+    def _deliver() -> None:
+        planner.calls += 1
+
+    owned = _finish_stationary_verify(
+        planner,
+        "o1",
+        cmd,
+        _deliver,
+        settle_timeout_s=0.1,
+        deadline=time.monotonic() + 2.0,
+    )
+    assert owned["state"] == "COMPLETED"
+    assert owned["terminal"] is True
+    assert planner.calls == 2
+
+    planner_busy = _StubPlanner()
+    owned_busy = _finish_stationary_verify(
+        planner_busy,
+        "o1",
+        _StubCmd(active_goal={"task_id": "t1"}),
+        lambda: setattr(planner_busy, "calls", planner_busy.calls + 1),
+        settle_timeout_s=0.1,
+        deadline=time.monotonic() + 2.0,
+    )
+    assert owned_busy["state"] == "VERIFYING_TARGET"
+    assert planner_busy.calls == 0
+
+
+# Drop < 0.35m in-place frontiers so enclosed rooms fall back to wider viewpoints.
+def test_short_frontier_falls_back():
+    dmap = OnlineDepthMap(resolution=0.20, half_extent_m=6.0)
+    ix0, iy0 = dmap.world_to_cell(0.0, 0.0)
+    dmap.grid[iy0 - 6 : iy0 + 7, ix0 - 6 : ix0 + 7] = 2
+    dmap.grid[iy0 - 5 : iy0 + 6, ix0 - 5 : ix0 + 6] = 1
+    # Trap a single unknown cell directly ahead of the robot so only dist=0 touches unknown.
+    dmap.grid[iy0, ix0 + 1] = 0
+    dmap.grid[iy0, ix0 + 2] = 2
+    dmap.grid[iy0 - 1, ix0 + 1] = 2
+    dmap.grid[iy0 + 1, ix0 + 1] = 2
+
+    cands = dmap.extract_frontiers((0.0, 0.0), 0.0, 0.87)
+    assert len(cands) >= 1
+    assert all(c["route_cost_m"] >= 0.60 for c in cands)
+    assert all(math.hypot(c["x"], c["y"]) >= 0.45 for c in cands)
+
+
+# Cumulative blocked MoveAhead count aborts a persistent unreachable goal even when streak resets.
+def test_goal_blocked_total_aborts():
+    from types import SimpleNamespace
+
+    class _AlternatingCtrl:
+        def __init__(self) -> None:
+            self.rot_y = 0.0
+            self.moves = 0
+
+        def step(self, **kwargs):
+            act = kwargs.get("action", "")
+            deg = float(kwargs.get("degrees", 30.0))
+            ok = True
+            if act == "RotateLeft":
+                self.rot_y = (self.rot_y - deg) % 360.0
+            elif act == "RotateRight":
+                self.rot_y = (self.rot_y + deg) % 360.0
+            elif act == "MoveAhead":
+                self.moves += 1
+                ok = self.moves in (2, 4, 6, 8)
+            return SimpleNamespace(
+                metadata={
+                    "agent": {"position": {"x": 0.0, "y": 0.0, "z": 0.0}, "rotation": {"x": 0.0, "y": self.rot_y, "z": 0.0}},
+                    "lastActionSuccess": ok,
+                }
+            )
+
+    ctrl = _AlternatingCtrl()
+    ev = ctrl.step(action="Pass")
+    dmap = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    stepper = MotionStepper(rotate_deg=30.0)
+    goal1 = {"task_id": "t-cap", "request_id": "r-1", "x": 4.0, "y": 0.0, "yaw": 0.0}
+
+    state, reason, act = None, "", ""
+    for _ in range(30):
+        ev, state, reason, act = stepper.step(ctrl, ev, dmap, goal1)
+        if state is not None:
+            break
+    assert state == int(NavigationGoalState.FAILED)
+    assert reason == "motion_blocked"
+    assert act == "MoveAhead(blocked)"
+    assert stepper._blocked_streak == 1
+    assert stepper._goal_blocked_total == 5
+
+    # Switching request_id resets cumulative blocked count so the next goal does not abort immediately.
+    ctrl.moves = 0
+    goal2 = {"task_id": "t-cap", "request_id": "r-2", "x": 4.0, "y": 0.0, "yaw": 0.0}
+    for _ in range(12):
+        ev, state, _reason, act = stepper.step(ctrl, ev, dmap, goal2)
+        if act == "MoveAhead(blocked)":
+            break
+    assert state is None
+    assert act == "MoveAhead(blocked)"
+    assert stepper._goal_blocked_total == 1
+
+
+# Near-obstacle arrival caps prevent declaring REACHED outside 1.50m target verification envelope.
+def test_near_obstacle_radius_cap():
+    from types import SimpleNamespace
+
+    class _BlockedCtrl:
+        def step(self, **kwargs):
+            return SimpleNamespace(
+                metadata={
+                    "agent": {"position": {"x": 0.0, "y": 0.0, "z": 0.0}, "rotation": {"x": 0.0, "y": 0.0, "z": 0.0}},
+                    "lastActionSuccess": False,
+                }
+            )
+
+    ctrl = _BlockedCtrl()
+    ev = ctrl.step(action="Pass")
+    dmap1 = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    dmap1.mark_blocked(0.75, 0.0)
+    stepper1 = MotionStepper(rotate_deg=30.0)
+    _, state1, reason1, _ = stepper1.step(
+        ctrl,
+        ev,
+        dmap1,
+        {"task_id": "t-cap1", "request_id": "r-cap1", "x": 0.75, "y": 0.0, "yaw": 0.0},
+    )
+    assert state1 == int(NavigationGoalState.FAILED)
+    assert reason1 == "no_path"
+
+    dmap2 = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    stepper2 = MotionStepper(rotate_deg=30.0)
+    goal2 = {"task_id": "t-cap2", "request_id": "r-cap2", "x": 0.85, "y": 0.0, "yaw": 0.0}
+    for _ in range(2):
+        ev, state2, reason2, act2 = stepper2.step(ctrl, ev, dmap2, goal2)
+        assert state2 is None
+        assert reason2 != "goal_reached_near_obstacle"
+        assert act2 == "MoveAhead(blocked)"
+
+
+# All-invalid depth skips footprint writes, while far open-room rays (>= 18.5m) still carve free space.
+def test_invalid_and_far_depth_carving():
+    from sim.evaluation.ai2thor.bridge import _FREE, _OCCUPIED
+
+    w, h = 640, 480
+    intr = ai2thor_intrinsics(w, h, 79.0)
+    mat = ai2thor_map_from_camera({"x": 0.0, "y": 0.87, "z": 0.0}, 0.0, 0.0)
+
+    dmap_invalid = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    too_near = np.full((h, w), 0.10, dtype=np.float32)
+    dmap_invalid.integrate_depth(too_near, intr, mat, (0.0, 0.0), max_range=4.5)
+    dmap_invalid.update_semantic_value((0.9, 0.9, 0.9), intr, mat, too_near, (0.0, 0.0), max_range=4.5)
+    assert int(np.count_nonzero(dmap_invalid.grid)) == 0
+    assert float(dmap_invalid.weight_sum.max()) == 0.0
+
+    dmap_far = OnlineDepthMap(resolution=0.20, half_extent_m=12.0)
+    far_open = np.full((h, w), 19.99, dtype=np.float32)
+    dmap_far.integrate_depth(far_open, intr, mat, (0.0, 0.0), max_range=4.5)
+    assert int(np.count_nonzero(dmap_far.grid == _FREE)) > 5
+    assert int(np.count_nonzero(dmap_far.grid == _OCCUPIED)) == 0
+
+
+

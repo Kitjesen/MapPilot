@@ -2,18 +2,44 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+import re
+import time
+import uuid
+from bisect import bisect_right
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import cv2
 
 from decision.semantic_navigation import _rust_kernels as _rk
+from decision.semantic_navigation.active_viewpoints import (
+    MemorySiteHint,
+    estimate_mark_normal,
+    propose_inspection_views,
+    score_frontiers_with_memory,
+)
+from decision.semantic_navigation.observation import ObjectTarget
 from decision.semantic_navigation.route_review import select_uniform_history
+from memory.spatial.episodic import SiteEvent, compare_sites, in_time_range, summarize_episode
+from memory.spatial.identity import (
+    AppearanceCue,
+    assess_site_identity,
+    extract_crop_patches,
+    extract_lab_hist,
+    patch_mnn_score,
+)
+from memory.spatial.relations import LocatedEntity, TemporalRelationGraph
+from memory.spatial.visibility import DepthView, Surface
+from memory.storage.temporal_store import encode_jpeg, thumbnail_crop
+from runtime.msgs.geometry import PoseStamped
 from runtime.msgs.numpy_compat import np
+from runtime.msgs.scene import BELIEF_SIGMA_BASE, BELIEF_SIGMA_DEPTH_COEFF
+from runtime.msgs.sensor import Image
 
 _ROOM_WEIGHTS: dict[str, dict[str, float]] = {
     "bathroom": {"toilet": 2.2, "sink": 1.3, "bathtub": 1.8, "shower": 1.8},
@@ -89,6 +115,7 @@ _TARGET_ROOM_AFFINITY: dict[str, dict[str, float]] = {
     "shower": {"bathroom": 0.25, "bedroom": 0.04, "kitchen": -0.25, "living_room": -0.18},
     "bed": {"bedroom": 0.25, "living_room": -0.12, "kitchen": -0.25, "bathroom": -0.22},
     "sofa": {"living_room": 0.25, "office": 0.18, "bedroom": -0.05, "kitchen": -0.22, "bathroom": -0.25},
+    "armchair": {"living_room": 0.22, "office": 0.16, "bedroom": 0.12, "dining": 0.10, "bathroom": -0.22},
     "television": {"living_room": 0.22, "office": 0.16, "bedroom": 0.10, "kitchen": -0.20, "bathroom": -0.25},
     "chair": {"dining": 0.22, "living_room": 0.16, "office": 0.18, "bedroom": 0.08, "bathroom": -0.22},
     "houseplant": {"living_room": 0.20, "office": 0.16, "dining": 0.12, "bedroom": 0.10, "bathroom": -0.18},
@@ -119,37 +146,50 @@ _TARGET_ROOM_AFFINITY: dict[str, dict[str, float]] = {
 }
 
 _TARGET_SYNONYMS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("desk lamp", "desklamp", "table lamp", "tablelamp", "bedside lamp", "bedsidelamp", "台灯"), "desk lamp"),
+    (("floor lamp", "floorlamp", "standing lamp", "standinglamp", "落地灯"), "floor lamp"),
+    (("tv stand", "tvstand", "tv cabinet", "tvcabinet", "电视柜"), "tv stand"),
+    (("side table", "sidetable", "coffee table", "coffeetable", "nightstand", "end table", "endtable", "边桌", "茶几", "床头柜"), "side table"),
+    (("laptop", "notebook computer", "笔记本", "笔记本电脑"), "laptop"),
+    (("water bottle", "water_bottle", "bottle", "水瓶", "矿泉水"), "water bottle"),
+    (("cup", "mug", "杯子", "水杯", "马克杯", "红杯", "绿杯", "蓝杯"), "cup"),
+    (("toaster", "烤面包机", "面包机"), "toaster"),
+    (("dresser", "chest of drawers", "梳妆台", "斗柜"), "dresser"),
+    (("garbage can", "garbagecan", "trash can", "trashcan", "wastebasket", "垃圾桶"), "garbage can"),
+    (("coffee machine", "coffeemachine", "coffee maker", "coffeemaker", "咖啡机"), "coffee machine"),
     (("toilet", "马桶", "坐便器"), "toilet"),
     (("bathtub", "bath tub", "浴缸"), "bathtub"),
     (("shower", "淋浴"), "shower"),
     (("bed", "床"), "bed"),
     (("sofa", "couch", "沙发"), "sofa"),
     (("television", "tv", "monitor", "电视"), "television"),
-    (("houseplant", "potted plant", "plant", "绿植", "盆栽"), "houseplant"),
-    (("armchair", "chair", "stool", "椅子", "座椅"), "chair"),
+    (("houseplant", "potted plant", "pottedplant", "plant", "绿植", "盆栽"), "houseplant"),
+    (("armchair", "lounge chair", "loungechair", "扶手椅", "单人沙发"), "armchair"),
+    (("chair", "stool", "椅子", "座椅"), "chair"),
     (("refrigerator", "fridge", "冰箱"), "refrigerator"),
     (("microwave", "微波炉"), "microwave"),
     (("stove", "oven", "灶台"), "stove"),
     (("sink", "洗手池", "水槽"), "sink"),
     (("desk", "书桌", "办公桌"), "desk"),
-    (("dining table", "table", "餐桌", "桌子", "茶几"), "table"),
-    (("tool cart", "rolling cart", "工具车", "工具柜", "cart"), "tool cart"),
-    (("server rack", "服务器机柜", "机柜"), "server rack"),
-    (("storage rack", "warehouse rack", "货架", "储物架", "shelf", "rack"), "storage rack"),
+    (("dining table", "diningtable", "table", "餐桌", "桌子"), "table"),
+    (("tool cart", "toolcart", "rolling cart", "rollingcart", "工具车", "工具柜", "cart"), "tool cart"),
+    (("server rack", "serverrack", "服务器机柜", "机柜"), "server rack"),
+    (("storage rack", "storagerack", "warehouse rack", "shelving unit", "shelvingunit", "货架", "储物架", "shelf", "rack"), "storage rack"),
     (("workbench", "workstation", "工作台", "实验台"), "workbench"),
-    (("cmm machine", "三坐标", "测量机", "质检仪", "metrology"), "cmm machine"),
-    (("cnc machine", "industrial machine", "machining center", "machining", "数控机床", "机床", "machine"), "cnc machine"),
-    (("electrical cabinet", "switchgear", "配电柜", "开关柜", "高压柜"), "electrical cabinet"),
-    (("charging station", "充电桩", "充电站", "充电位"), "charging station"),
+    (("cmm machine", "cmmmachine", "三坐标", "测量机", "质检仪", "metrology"), "cmm machine"),
+    (("cnc machine", "cncmachine", "industrial machine", "machining center", "machining", "数控机床", "机床", "machine"), "cnc machine"),
+    (("electrical cabinet", "electricalcabinet", "switchgear", "配电柜", "开关柜", "高压柜"), "electrical cabinet"),
+    (("charging station", "chargingstation", "充电桩", "充电站", "充电位"), "charging station"),
     (("forklift", "叉车"), "forklift"),
     (("barrel", "drum", "油桶", "原料桶"), "barrel"),
     (("pallet", "栈板", "托盘"), "pallet"),
-    (("conveyor belt", "conveyor", "传送带", "流水线"), "conveyor belt"),
-    (("fire extinguisher", "灭火器"), "fire extinguisher"),
-    (("vending machine", "售货机", "自动售货机"), "vending machine"),
+    (("conveyor belt", "conveyorbelt", "conveyor", "传送带", "流水线"), "conveyor belt"),
+    (("fire extinguisher", "fireextinguisher", "灭火器"), "fire extinguisher"),
+    (("vending machine", "vendingmachine", "售货机", "自动售货机"), "vending machine"),
     (("staircase", "stairs", "楼梯"), "staircase"),
-    (("shipping container", "集装箱", "货柜", "container"), "shipping container"),
+    (("shipping container", "shippingcontainer", "集装箱", "货柜", "container"), "shipping container"),
     (("delivery truck", "truck", "卡车", "货车"), "truck"),
+    (("cardboard box", "box", "箱子", "纸箱"), "box"),
     (("parked car", "car", "汽车", "轿车"), "car"),
 )
 
@@ -162,6 +202,66 @@ def _match_target_key(instruction: str) -> str:
     return ""
 
 
+_SUPPORT_LABELS = frozenset(
+    {
+        "desk",
+        "table",
+        "side table",
+        "workbench",
+        "storage rack",
+        "shelf",
+        "dresser",
+        "tv stand",
+        "counter",
+    }
+)
+
+
+def _region_extent(obj: FrameObject) -> tuple[float, float, float]:
+    if obj.surface is not None and obj.surface.points.shape[0] >= 6:
+        span = np.ptp(np.asarray(obj.surface.points, dtype=np.float64), axis=0)
+        if span.shape == (3,) and np.isfinite(span).all():
+            return (
+                max(0.05, float(span[0])),
+                max(0.05, float(span[1])),
+                max(0.05, float(span[2])),
+            )
+    if obj.target.label.strip().lower() in _SUPPORT_LABELS:
+        return (1.0, 0.6, 0.08)
+    return (0.12, 0.12, 0.12)
+
+
+def _region_crop_bgr(snap: ViewSnapshot, obj: FrameObject) -> np.ndarray | None:
+    if obj.detail is not None and obj.detail.size:
+        return obj.detail
+    if obj.box is None:
+        return None
+    if snap.full_bgr is not None and snap.full_bgr.size:
+        h, w = snap.full_bgr.shape[:2]
+        x0, y0, x1, y1 = obj.box
+        cx0, cy0 = max(0, min(w, int(x0))), max(0, min(h, int(y0)))
+        cx1, cy1 = max(cx0, min(w, int(x1))), max(cy0, min(h, int(y1)))
+        if cx1 > cx0 and cy1 > cy0:
+            return snap.full_bgr[cy0:cy1, cx0:cx1]
+    if snap.frame_size is not None:
+        crop = thumbnail_crop(snap.bgr, snap.frame_size, obj.box)
+        if crop.size:
+            return crop
+    return None
+
+
+_RUST_ROOM_NAMES: list[str] = list(_ROOM_NAMES)
+_RUST_ROOM_WEIGHTS: list[tuple[str, list[tuple[str, float]]]] = [
+    (room, list(weights.items())) for room, weights in _ROOM_WEIGHTS.items()
+]
+_RUST_TARGET_AFFINITIES: list[tuple[str, list[tuple[str, float]]]] = [
+    (target, list(affs.items())) for target, affs in _TARGET_ROOM_AFFINITY.items()
+]
+_RUST_SYNONYMS: list[tuple[str, str]] = [
+    (alias, key) for aliases, key in _TARGET_SYNONYMS for alias in aliases
+]
+
+
 def _label_matches_query(label: str, query: str) -> bool:
     lbl = str(label or "").strip().lower()
     q = str(query or "").strip().lower()
@@ -169,14 +269,98 @@ def _label_matches_query(label: str, query: str) -> bool:
         return True
     if not lbl:
         return False
-    if q in lbl or lbl in q:
+    if lbl == q:
         return True
     q_key = _match_target_key(q)
     lbl_key = _match_target_key(lbl)
-    return bool(q_key and lbl_key and q_key == lbl_key)
+    if q_key or lbl_key:
+        return bool(
+            q_key
+            and lbl_key
+            and (q_key == lbl_key or (q_key == "chair" and lbl_key == "armchair"))
+        )
+    return lbl.endswith(" " + q) or q.endswith(" " + lbl)
+
+
+def _query_colour(text: str) -> str:
+    # Only the three dominant channels measured by FrameObject are searchable attributes.
+    tokens = re.findall(r"\b(?:red|green|blue)\b|[红绿蓝](?=色|杯|水杯|马克杯)", text.lower())
+    colours = {{"红": "red", "绿": "green", "蓝": "blue"}.get(token, token) for token in tokens}
+    return colours.pop() if len(colours) == 1 else ""
 
 
 MIN_CONFIRMED_HITS = 2
+
+
+@dataclass
+class FrameObject:
+    """One located region of the current capture, before any cross-frame association."""
+
+    target: ObjectTarget
+    conf: float
+    box: tuple[int, int, int, int] | None = None
+    surface: Surface | None = None
+    colour: str = ""
+    site: str = ""
+    detail: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+    def saved_region(self, *, with_depth: bool = True) -> dict[str, Any]:
+        s = self.surface if with_depth else None
+        return {
+            "site": self.site, "label": self.target.label, "position": self.target.position,
+            "conf": self.conf, "colour": self.colour, "box": self.box,
+            "patch": (s.points.tolist(), s.nearby.tolist(), s.margin_m) if s else None,
+        }
+
+    @classmethod
+    def from_region(cls, obj: dict[str, Any]) -> FrameObject:
+        surface = None
+        if obj["patch"]:
+            points, nearby, margin = obj["patch"]
+            surface = Surface(np.asarray(points), np.asarray(nearby).reshape(-1, 3), margin)
+        return cls(
+            ObjectTarget("", obj["label"], tuple(obj["position"])), obj["conf"],
+            tuple(obj["box"]) if obj["box"] else None, surface, obj["colour"], obj["site"],
+        )
+
+    def measure(self, bgr: np.ndarray, camera: DepthView | None) -> None:
+        if self.box is None:
+            return
+        x, y, right, bottom = self.box
+        # A small region can lose most of its pixels in the scene thumbnail.
+        if bgr.shape[1] > 320 or bgr.shape[0] > 240:
+            patch = bgr[y:bottom, x:right]
+            height, width = patch.shape[:2]
+            if max(height, width) > 320:
+                scale = 320 / max(height, width)
+                size = max(1, round(width * scale)), max(1, round(height * scale))
+                self.detail = cv2.resize(patch, size, interpolation=cv2.INTER_AREA)
+            else:
+                self.detail = patch.copy()
+        dx, dy = (right - x) // 3, (bottom - y) // 3
+        crop = bgr[y + dy:bottom - dy, x + dx:right - dx]
+        # Only a strongly dominant channel supplies a colour cue. Neutral surfaces
+        # and illumination changes alone should not establish object identity.
+        channels = np.median(crop[::max(1, dy // 5), ::max(1, dx // 5)], axis=(0, 1))
+        if channels.max() * 2 > channels.sum():
+            self.colour = ("blue", "green", "red")[int(channels.argmax())]
+        if camera is not None:
+            self.surface = camera.sample(self.box)
+
+    def covers(
+        self, point: tuple[float, float, float], camera: DepthView | None, state: str, track: str,
+    ) -> bool:
+        # A reused detector ID or a nearby class label cannot establish continuity alone.
+        if camera is None or self.box is None:
+            return bool(track and self.target.object_id == track and math.dist(self.target.position, point) <= BELIEF_SIGMA_BASE)
+        relative = camera.map_from_camera[:3, :3].T @ (point - camera.map_from_camera[:3, 3])
+        if relative[2] <= 0:
+            return False
+        u, v, z = camera.intrinsics @ relative
+        x0, y0, x1, y1 = self.box
+        if not (x0 <= u / z < x1 and y0 <= v / z < y1):
+            return False
+        return state == "surface" or math.dist(self.target.position, point) <= BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * z
 
 
 @dataclass
@@ -189,6 +373,13 @@ class LandmarkNode:
     z: float
     conf: float
     hits: int = 1
+    last_seen: float = 0.0
+    sequence: int = 0
+    track: str = ""
+    surface: Surface | None = field(default=None, repr=False, compare=False)
+    colour: str = ""
+    review: str = ""
+    site: str = ""
 
     @property
     def confirmed(self) -> bool:
@@ -207,6 +398,19 @@ class LandmarkNode:
         }
 
 
+@dataclass(frozen=True)
+class ObjectReference:
+    """One selected detection, independent of the next camera viewpoint."""
+
+    snapshot_id: str
+    site: str
+    image_url: str = field(repr=False)
+
+    @property
+    def citation(self) -> dict[str, str]:
+        return {"snapshot_id": self.snapshot_id, "site": self.site}
+
+
 @dataclass
 class ViewSnapshot:
     """Sparse camera snapshot anchored to a map pose and inferred room."""
@@ -221,10 +425,42 @@ class ViewSnapshot:
     ts: float
     bgr: np.ndarray
     full_bgr: np.ndarray | None = None
+    sequence: int = 0
+    objects: tuple[ObjectTarget, ...] = ()
+    verification: dict[str, Any] | None = None
+    reviews: tuple[dict[str, Any], ...] = ()
+    regions: tuple[FrameObject, ...] = ()
+    session_id: str = ""
+    source_generation: int = 0
+    visit: tuple[int, int] | None = None
+    archived: bool = False
+    frame_size: tuple[int, int] | None = None
+    _b64_cache: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    @classmethod
+    def restore(cls, meta: dict[str, Any], bgr: np.ndarray) -> ViewSnapshot:
+        return cls(
+            snapshot_id=meta["snapshot_id"], x=meta["x"], y=meta["y"], z=meta["z"],
+            yaw=meta["yaw"], room=meta["room"], labels=tuple(meta["labels"]), ts=meta["ts"],
+            bgr=bgr, sequence=meta["sequence"], verification=meta["verification"],
+            objects=tuple(ObjectTarget("", o["label"], tuple(o["object_position"])) for o in meta["objects"]),
+            reviews=tuple(meta["reviews"]), regions=tuple(FrameObject.from_region(obj) for obj in meta["regions"]), archived=True,
+            session_id=meta["session_id"], source_generation=meta["source_generation"],
+            visit=tuple(meta["visit"]) if meta["visit"] else None,
+            frame_size=tuple(meta["frame_size"]) if meta.get("frame_size") else None,
+        )
 
     @property
     def note(self) -> str:
         return ",".join(self.labels[:3])
+
+    def jpeg_b64(self) -> str | None:
+        """Return cached base64 JPEG encoding of the snapshot thumbnail."""
+        if self._b64_cache is None:
+            from decision.vision.vlm_scene import encode_image_b64
+
+            self._b64_cache = encode_image_b64(self.bgr)
+        return self._b64_cache
 
     def to_meta(self) -> dict[str, Any]:
         return {
@@ -235,9 +471,39 @@ class ViewSnapshot:
             "yaw_deg": round(math.degrees(self.yaw), 1),
             "room": self.room,
             "labels": list(self.labels),
-            "ts": round(self.ts, 3),
+            "ts": self.ts,
+            "sequence": self.sequence,
+            "objects": [
+                {"label": obj.label, "object_position": list(obj.position)} for obj in self.objects
+            ],
             "has_highres": self.full_bgr is not None,
+            "verification": self.verification,
+            "reviews": list(self.reviews),
+            "archived": self.archived,
+            "session_id": self.session_id,
+            "source_generation": self.source_generation,
+            "visit": list(self.visit) if self.visit else None,
         }
+
+
+def _history_sheet(views: Sequence[ViewSnapshot]) -> tuple[np.ndarray, list[list[int]]]:
+    """Use one JPEG for the model and return each photo's crop without the caption strip."""
+    if len(views) == 1:
+        view = views[0]
+        frame = view.full_bgr if view.full_bgr is not None else view.bgr
+        return frame, [[0, 0, frame.shape[1], frame.shape[0]]]
+    rects = []
+    cols = 3 if len(views) > 4 else 2
+    rows = math.ceil(len(views) / cols)
+    h, w = views[0].bgr.shape[:2]
+    sheet = np.full((rows * (h + 24), cols * w, 3), 28, dtype=np.uint8)
+    for index, view in enumerate(views):
+        y, x = (index // cols) * (h + 24), (index % cols) * w
+        cv2.putText(sheet, view.snapshot_id, (x + 8, y + 17), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52, (230, 240, 240), 1, cv2.LINE_AA)
+        sheet[y + 24:y + 24 + h, x:x + w] = view.bgr
+        rects.append([x, y + 24, w, h])
+    return sheet, rects
 
 
 @dataclass
@@ -284,11 +550,21 @@ class OnlineSceneMemory:
         self._max_highres = max(2, int(max_highres_snapshots))
         self._map_context: tuple[str, str, int] | None = None
         self._nodes: list[LandmarkNode] = []
+        self._room_affinity_overrides: dict[str, dict[str, float]] = {}
         self._snapshots: list[ViewSnapshot] = []
+        self._attempts: dict[str, dict[str, Any]] = {}
+        self._support_tail: ViewSnapshot | None = None
         self._snapshot_seq: int = 0
+        self._history: Any | None = None
+        self._vectors: Any | None = None
+        self._session_id = ""
+        self._archive: list[ViewSnapshot] = []
+        self._prior_sites: list[LandmarkNode] = []
+        self._last_capture: tuple[float, int] | None = None
         self._trajectory: list[tuple[float, float, float, float]] = []
         self._visited_nodes: list[VisitedNode] = []
         self._visited_edges: dict[tuple[int, int], float] = {}
+        self._relations: TemporalRelationGraph | None = None
         self._current_node_id: int | None = None
         self._left_path_index: int = 0
         self._segment_arc_m: float = 0.0
@@ -305,6 +581,18 @@ class OnlineSceneMemory:
         self._visited_pidx_cache: np.ndarray | None = None
         self._traj_cache_sig: tuple[int, int] | None = None
         self._traj_xy_cache: np.ndarray | None = None
+        self._rust_core: Any | None = _rk.create_scene_memory_core(
+            _RUST_ROOM_NAMES,
+            _RUST_ROOM_WEIGHTS,
+            _RUST_TARGET_AFFINITIES,
+            _RUST_SYNONYMS,
+            self._max_nodes,
+        )
+
+    def _active_rust_core(self) -> Any | None:
+        if _rk.is_vision_core_disabled():
+            return None
+        return self._rust_core
 
     @property
     def revision(self) -> int:
@@ -332,16 +620,25 @@ class OnlineSceneMemory:
 
     def reset(self) -> None:
         self._nodes.clear()
+        self._room_affinity_overrides.clear()
+        # Keep the counter across maps so old conversation references expire.
         self._snapshots.clear()
-        self._snapshot_seq = 0
+        self._attempts.clear()
+        self._support_tail = None
+        self._last_capture = None
+        self._archive.clear()
+        self._prior_sites.clear()
         self._trajectory.clear()
         self._visited_nodes.clear()
         self._visited_edges.clear()
+        self._relations = None
         self._current_node_id = None
         self._left_path_index = 0
         self._segment_arc_m = 0.0
         self._revision += 1
         self._traj_rev += 1
+        if self._rust_core is not None:
+            self._rust_core.reset()
 
     def _ensure_nodes_cache(
         self,
@@ -454,6 +751,18 @@ class OnlineSceneMemory:
         if not all(math.isfinite(float(v)) for v in (x, y, z, yaw)):
             return None
         rx, ry, rz, ryaw = float(x), float(y), float(z), float(yaw)
+        if self._rust_core is not None:
+            self._rust_core.record_pose(
+                rx,
+                ry,
+                rz,
+                ryaw,
+                snapshot_id=snapshot_id,
+                spacing_m=float(spacing_m),
+                snap_frac=float(snap_frac),
+                max_floor_dz=float(max_floor_dz),
+                max_visited=int(max_visited),
+            )
         if not self._trajectory:
             self._trajectory.append((rx, ry, rz, ryaw))
             room, _ = self.infer_zone_room(rx, ry, radius_m=3.0)
@@ -577,16 +886,23 @@ class OnlineSceneMemory:
             node.rejected_branches.append(tag)
             del node.rejected_branches[:-8]
             self._revision += 1
+        if self._rust_core is not None:
+            self._rust_core.mark_branch_rejected(int(node_id), tag)
         return True
 
-    def visited_node_table(self, robot_pose: Sequence[float] | Any, *, limit: int = 12) -> list[dict[str, Any]]:
+    def visited_node_table(self, robot_pose: Sequence[float] | PoseStamped, *, limit: int = 12) -> list[dict[str, Any]]:
         """Summarize visited junction nodes relative to the current robot pose."""
 
-        if hasattr(robot_pose, "x"):
+        if isinstance(robot_pose, PoseStamped):
             rx, ry, ryaw = float(robot_pose.x), float(robot_pose.y), float(robot_pose.yaw)
         else:
             rx, ry = float(robot_pose[0]), float(robot_pose[1])
             ryaw = float(robot_pose[3]) if len(robot_pose) >= 4 else 0.0
+
+        core = self._active_rust_core()
+        if core is not None:
+            rows: list[dict[str, Any]] = core.visited_node_table(rx, ry, ryaw, int(limit))
+            return rows
 
         k = min(len(self._visited_nodes), max(1, int(limit)))
         if k == 0:
@@ -645,14 +961,134 @@ class OnlineSceneMemory:
         )
         return select_uniform_history(snaps, max_frames=max_frames, key_indices=key_indices)
 
+    def use_history(self, temporal: Any, session_id: str, vectors: Any = None) -> None:
+        """Bind the existing Host writer. A named view must remain unique across restarts."""
+        self._session_id = session_id
+        self._vectors = vectors
+        if temporal is not None and temporal.store is not None:
+            self._history = temporal
+            self._snapshot_seq = temporal.store.view_number()
+
+    def start_attempt(
+        self, run_id: str, instruction: str, target: str, snapshot_id: str = "",
+        *, reference: ObjectReference | None = None,
+    ) -> str:
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        attempt_id = uuid.uuid4().hex
+        self._attempts[attempt_id] = {
+            "attempt_id": attempt_id, "run_id": run_id, "instruction": instruction,
+            "label": _match_target_key(target) or target.strip().lower(), "snapshot_id": snapshot_id,
+            "map_id": map_id, "map_content_epoch": epoch, "session_id": self._session_id,
+            "started": time.time(), "events": [],
+        }
+        if reference:
+            self._attempts[attempt_id]["reference"] = reference.citation
+        if len(self._attempts) > self._max_snapshots:
+            del self._attempts[next(iter(self._attempts))]
+        self.record_action(attempt_id, "requested")
+        return attempt_id
+
+    def record_action(self, attempt_id: str, state: str, **details: Any) -> None:
+        attempt = self._attempts.get(attempt_id)
+        if attempt is None:
+            return
+        # The background writer must see the same event sequence as the reader.
+        event = {"state": state, "ts": time.time(), **details}
+        attempt = {**attempt, "events": [*attempt["events"], event]}
+        self._attempts[attempt_id] = attempt
+        if self._history is not None and attempt["map_id"] and attempt["map_content_epoch"] > 0:
+            self._history.save_attempt(attempt)
+
+    def interrupt_attempt(self, attempt_id: str, reason: str) -> None:
+        """Explain incomplete work without replacing the last terminal receipt or claiming a stop."""
+        attempt = self._attempts.get(attempt_id)
+        if attempt and attempt["events"][-1]["state"] in {
+            "requested", "preview_rejected", "dispatched", "accepted", "reached", "reviewed",
+        }:
+            state = "superseded" if reason == "semantic_instruction_replaced" else "interrupted"
+            self.record_action(attempt_id, state, reason=reason)
+
+    def recall_attempts(self, text: str = "", *, run_id: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        """Read a search trace without restoring ownership or resuming motion."""
+        label = _match_target_key(text) or text.strip().lower()
+        recent = {
+            key: item for key, item in reversed(self._attempts.copy().items())
+            if (not run_id or item["run_id"] == run_id) and (not label or item["label"] == label)
+        }
+        if self._history is not None and self._map_context and len(recent) < limit:
+            _, map_id, epoch = self._map_context
+            for item in self._history.store.load_attempts(map_id, epoch, label=label, run_id=run_id, limit=limit):
+                recent.setdefault(item["attempt_id"], item)
+        return list(recent.values())[:limit]
+
+    def _store_view(self, view: ViewSnapshot) -> None:
+        if self._history is None or not self._map_context or view.archived:
+            return
+        _, map_id, epoch = self._map_context
+        if not map_id or epoch <= 0:
+            return
+        meta = view.to_meta()
+        meta["yaw"] = view.yaw
+        meta["frame_size"] = view.frame_size
+        meta["regions"] = [obj.saved_region() for obj in view.regions]
+        crops = {r.site: r.detail for r in view.regions if r.detail is not None}
+        self._history.save_view(int(view.snapshot_id[5:]), map_id, epoch, meta, view.bgr, crops=crops)
+
+    def _saved_views(
+        self, as_of: float | None = None, *, snapshot_id: str = "", text: str = "",
+        sites: tuple[str, ...] = (), numbers: tuple[int, ...] = (),
+    ) -> list[ViewSnapshot]:
+        if self._history is None or not self._map_context:
+            return []
+        _, map_id, epoch = self._map_context
+        labels: tuple[str, ...] = ()
+        if text:
+            key = _match_target_key(text)
+            labels = next((aliases for aliases, name in _TARGET_SYNONYMS if name == key), (text.strip().lower(),))
+        records = self._history.store.load_views(
+            map_id, epoch, limit=self._max_snapshots, as_of=as_of, snapshot_id=snapshot_id,
+            labels=labels, sites=sites, numbers=numbers,
+        )
+        return [ViewSnapshot.restore(meta, bgr) for meta, bgr in records]
+
+    def _restore_history(self, frames: Iterable[dict[str, Any]]) -> None:
+        # Restored locations are only checked against a fresh frame. They cannot
+        # become navigation landmarks or contribute hits until observed again.
+        self._archive = self._saved_views()
+        resolved: set[str] = set()
+        self._prior_sites.clear()
+        for frame in frames:
+            for event in frame["reviews"]:
+                if event["state"] in {"clear", "appearance_changed"}:
+                    resolved.add(event["site"])
+            for region in frame["regions"]:
+                if not region["patch"] or region["site"] in resolved:
+                    continue
+                obj = FrameObject.from_region(region)
+                resolved.add(obj.site)
+                self._prior_sites.append(LandmarkNode(
+                    obj.target.label, *obj.target.position, obj.conf, last_seen=frame["ts"],
+                    sequence=frame["sequence"], site=obj.site, surface=obj.surface, colour=obj.colour,
+                ))
+                if len(self._prior_sites) >= self._max_nodes:
+                    return
+
     def bind_context(self, context: tuple[str, str, int] | None) -> bool:
         """Bind memory to a runtime navigation context; clear when map/boot changes."""
         cleared = False
         if self._map_context is not None and context is not None and context != self._map_context:
+            self.finish_visit()
             self.reset()
             cleared = True
-        if context is not None:
+        if context is not None and self._map_context != context:
             self._map_context = (str(context[0]), str(context[1]), int(context[2]))
+            if self._history is not None:
+                _, map_id, epoch = self._map_context
+                self._restore_history(self._history.store.site_history(map_id, epoch))
+                if getattr(self._vectors, "image_model", ""):
+                    self._history.index_history(map_id, epoch, self._vectors)
+                for view in self._snapshots:
+                    self._store_view(view)
         return cleared
 
     def observe_landmark(self, label: str, xyz: tuple[float, float, float], conf: float = 0.5) -> None:
@@ -661,11 +1097,24 @@ class OnlineSceneMemory:
             return
         x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
         c = float(max(0.1, min(1.0, conf)))
+        if self._rust_core is not None:
+            update = self._rust_core.observe_landmark(lbl, x, y, z, c)
+            if update is not None:
+                merged, evicted = update
+                if merged is None:
+                    self._nodes.append(LandmarkNode(lbl, x, y, z, c))
+                    if evicted is not None:
+                        self._nodes.pop(evicted)
+                else:
+                    node = self._nodes[merged[0]]
+                    _, node.x, node.y, node.z, node.conf, node.hits = merged
+                self._revision += 1
+                return
         best: LandmarkNode | None = None
         if len(self._nodes) < 128:
             best_d = 1.2
             for node in self._nodes:
-                if node.label != lbl:
+                if node.label != lbl or abs(node.z - z) > 0.8:
                     continue
                 d = math.hypot(node.x - x, node.y - y)
                 if d <= best_d:
@@ -675,7 +1124,10 @@ class OnlineSceneMemory:
             node_xy, _, _, _, _ = self._ensure_nodes_cache()
             best_idx = _rk.match_landmark_2d(
                 node_xy,
-                np.asarray([1 if n.label == lbl else 0 for n in self._nodes], dtype=np.uint8),
+                np.asarray(
+                    [1 if (n.label == lbl and abs(n.z - z) <= 0.8) else 0 for n in self._nodes],
+                    dtype=np.uint8,
+                ),
                 x,
                 y,
                 1.2,
@@ -694,13 +1146,137 @@ class OnlineSceneMemory:
             return
         self._nodes.append(LandmarkNode(lbl, x, y, z, c, 1))
         if len(self._nodes) > self._max_nodes:
-            self._nodes.sort(key=lambda n: (n.label == "doorway", n.confirmed, n.hits, n.conf))
-            self._nodes.pop(0)
+            weakest = min(self._nodes, key=lambda n: (n.label == "doorway", n.confirmed, n.hits, n.conf))
+            self._nodes.remove(weakest)
         self._revision += 1
+
+    def observe_frame(
+        self,
+        objects: list[FrameObject],
+        camera: DepthView | None,
+        *,
+        ts: float,
+        sequence: int,
+        source_generation: int = 0,
+        supplement: bool = False,
+    ) -> tuple[bool, tuple[dict[str, Any], ...]]:
+        """Associate a whole capture before updating either landmark store."""
+        key = ts, sequence
+        if self._last_capture is not None and key < self._last_capture:
+            # Late recognition enriches the old photograph only.
+            return False, ()
+        same = key == self._last_capture
+        if same and not supplement:
+            return False, ()
+        self._last_capture = key
+
+        reviews = []
+        removed: set[int] = set()
+        updates = []
+        changed = False
+        measurements = {}
+        edges = []
+        active = len(self._nodes)
+        candidates = self._nodes + self._prior_sites
+        patches = {i: n.surface for i, n in enumerate(candidates) if n.surface is not None}
+        checks = dict(zip(patches, camera.review_many(list(patches.values())))) if camera else {}
+        for i, node in enumerate(candidates):
+            point = (node.x, node.y, node.z)
+            state, counts, box = checks.get(i, ("unknown", {}, None))
+            if node.surface is not None and not same and state != "outside":
+                measurements[i] = state, counts, box
+            if state in {"clear", "blocked", "outside"}:
+                continue
+            for j, obj in enumerate(objects):
+                if node.label != obj.target.label:
+                    continue
+                distance = math.dist(obj.target.position, point)
+                if distance == 0 or obj.covers(point, camera, state, node.track):
+                    edges.append((distance, point, obj.target.position, i, j))
+
+        # Prefer the closest compatible observation across the whole frame, independent
+        # of detector order. One detection and one old site can each be used only once.
+        matched: set[int] = set()
+        claimed: set[int] = set()
+        reused: set[int] = set()
+        for _, _, _, i, j in sorted(edges):
+            if i in matched or j in claimed:
+                continue
+            node, obj = candidates[i], objects[j]
+            matched.add(i)
+            if node.colour and obj.colour and node.colour != obj.colour and not same:
+                _, counts, box = checks.get(i, ("", {}, None))
+                measurements[i] = "appearance_changed", counts, box
+                continue
+            claimed.add(j)
+            obj.site = node.site
+            measurements.pop(i, None)
+            if i >= active:
+                continue
+            reused.add(j)
+            if (node.last_seen, node.sequence) == key:
+                continue
+            changed |= bool(node.review)
+            node.review = ""
+            node.x, node.y, node.z = obj.target.position
+            node.conf = max(node.conf, obj.conf)
+            node.hits += 1
+            node.last_seen, node.sequence, node.track = ts, sequence, obj.target.object_id
+            node.colour = obj.colour or node.colour
+            if obj.surface is not None:
+                node.surface = obj.surface
+            updates.append((i, node.x, node.y, node.z, node.conf, node.hits))
+
+        for i, (state, counts, box) in measurements.items():
+            node = candidates[i]
+            if state == node.review and state != "surface":
+                continue
+            changed |= state != node.review
+            node.review = state
+            reviews.append({
+                "label": node.label, "object_position": [node.x, node.y, node.z],
+                "observed_ts": node.last_seen, "observed_sequence": node.sequence,
+                "state": state, "samples": counts, "site": node.site, "colour": node.colour, "box": box,
+            })
+            if state in {"clear", "appearance_changed"}:
+                removed.add(i)
+
+        if self._prior_sites:
+            self._prior_sites = [node for i, node in enumerate(self._prior_sites, active)
+                                 if i not in matched and i not in removed]
+            removed = {i for i in removed if i < active}
+        for j, obj in enumerate(objects):
+            if j in reused:
+                continue
+            if not obj.site:
+                obj.site = f"{self._session_id}:{source_generation}:{ts}:{sequence}:{j}"
+            node = LandmarkNode(
+                obj.target.label, *obj.target.position, obj.conf, last_seen=ts, sequence=sequence,
+                track=obj.target.object_id, surface=obj.surface, colour=obj.colour, site=obj.site,
+            )
+            self._nodes.append(node)
+            changed = True
+            if self._rust_core is not None:
+                self._rust_core.push_landmark(node.label, node.x, node.y, node.z, node.conf)
+
+        excess = len(self._nodes) - len(removed) - self._max_nodes
+        if excess > 0:
+            order = sorted(
+                (n.label == "doorway", n.confirmed, n.hits, n.conf, i)
+                for i, n in enumerate(self._nodes) if i not in removed
+            )
+            removed.update(row[-1] for row in order[:excess])
+        if self._rust_core is not None and (updates or removed):
+            self._rust_core.update_landmarks(updates, list(removed))
+        for i in sorted(removed, reverse=True):
+            self._nodes.pop(i)
+        if changed or updates or removed:
+            self._revision += 1
+        return changed, tuple(reviews)
 
     def record_snapshot(
         self,
-        bgr: np.ndarray | None,
+        bgr: np.ndarray | Image | None,
         x: float,
         y: float,
         z: float,
@@ -708,26 +1284,72 @@ class OnlineSceneMemory:
         *,
         labels: Sequence[str] = (),
         ts: float = 0.0,
+        sequence: int = 0,
+        objects: tuple[ObjectTarget, ...] = (),
+        verification: dict[str, Any] | None = None,
+        reviews: tuple[dict[str, Any], ...] = (),
+        regions: tuple[FrameObject, ...] = (),
+        source_generation: int = 0,
+        changed: bool = False,
         keep_full: bool = True,
     ) -> ViewSnapshot | None:
         """Retain a pose-anchored view thumbnail (plus high-res copy for newest views)."""
-        if bgr is None or getattr(bgr, "size", 0) == 0:
+        if bgr is None:
             return None
         if not all(math.isfinite(float(v)) for v in (x, y, z, yaw)):
             return None
         rx, ry, rz, ryaw = float(x), float(y), float(z), float(yaw)
-        if self._snapshots:
-            last = self._snapshots[-1]
-            ang_delta = abs(math.atan2(math.sin(ryaw - last.yaw), math.cos(ryaw - last.yaw)))
-            if math.hypot(rx - last.x, ry - last.y) < 0.55 and ang_delta < math.radians(22.0):
-                return None
-
         clean_labels = tuple(dict.fromkeys(str(lbl).strip().lower() for lbl in labels if str(lbl).strip()))
-        room, _ = self.infer_zone_room(rx, ry, radius_m=3.0)
-        thumb = cv2.resize(bgr, (320, 240), interpolation=cv2.INTER_AREA)
-        self._snapshot_seq += 1
+        tail = self._support_tail
+        if tail is not None and (ts, sequence) >= (tail.ts, tail.sequence):
+            # A cited photo must remain addressable, even during a continuous sighting.
+            seen = {r.site for r in regions}
+            surfaces = {r["site"] for r in reviews if r["state"] == "surface"}
+            if (tail.snapshot_id or (ts, sequence) == (tail.ts, tail.sequence)
+                    or any(r.site not in seen for r in tail.regions)
+                    or any(r["state"] == "surface" and r["site"] not in surfaces for r in tail.reviews)):
+                self.finish_visit()
+            self._support_tail = None
+        index = len(self._snapshots)
+        redundant = False
+        if index and ts and ts <= self._snapshots[-1].ts:
+            # A clock tick can span several frames. Late labels belong to one capture.
+            index = bisect_right(self._snapshots, (ts, sequence), key=lambda v: (v.ts, v.sequence))
+            if not index:
+                return None
+        if index:
+            last = self._snapshots[index - 1]
+            if ts and (ts, sequence) == (last.ts, last.sequence):
+                merged = tuple(dict.fromkeys((*last.labels, *clean_labels)))
+                targets = tuple(dict.fromkeys((*last.objects, *objects)))
+                if merged != last.labels or targets != last.objects or verification or reviews:
+                    last.reviews = reviews or last.reviews
+                    if regions:
+                        merged_regions = {obj.site: obj for obj in (*last.regions, *regions) if obj.site}
+                        last.regions = tuple(merged_regions.values())
+                    last.labels, last.objects = merged, targets
+                    last.verification = verification or last.verification
+                    if regions or reviews:
+                        self._relations = None
+                    self._store_view(last)
+                    self._revision += 1
+                return last
+            ang_delta = abs(math.atan2(math.sin(ryaw - last.yaw), math.cos(ryaw - last.yaw)))
+            redundant = (not changed and verification is None
+                         and math.hypot(rx - last.x, ry - last.y) < 0.55 and ang_delta < math.radians(22.0)
+                         and not set(clean_labels).difference(last.labels))
+
+        regions = tuple(obj for obj in regions if obj.site)
+        if redundant and (index != len(self._snapshots) or self._support_tail is not None or not (regions or reviews)):
+            return None
+
+        frame: np.ndarray = bgr.to_bgr().data if isinstance(bgr, Image) else bgr
+        if frame.size == 0:
+            return None
+        room = self._snapshots[-1].room if redundant else self.infer_zone_room(rx, ry, radius_m=3.0)[0]
+        thumb = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_LINEAR)
         snap = ViewSnapshot(
-            snapshot_id=f"snap_{self._snapshot_seq:02d}",
+            snapshot_id="",
             x=rx,
             y=ry,
             z=rz,
@@ -735,27 +1357,1085 @@ class OnlineSceneMemory:
             room=room,
             labels=clean_labels,
             ts=float(ts or 0.0),
+            sequence=sequence,
+            objects=objects,
+            verification=verification,
+            reviews=reviews,
+            regions=regions,
+            session_id=self._session_id,
+            source_generation=source_generation,
             bgr=thumb,
-            full_bgr=bgr.copy() if keep_full else None,
+            frame_size=(frame.shape[1], frame.shape[0]),
+            full_bgr=frame.copy() if keep_full and not redundant else None,
         )
-        self._snapshots.append(snap)
+        if redundant:
+            snap.visit = self._snapshots[-1].visit
+            self._support_tail = snap
+            return None
+        self._retain_view(snap, index)
+        return snap
+
+    def finish_visit(self) -> None:
+        """Keep the last supported frame before a transition, map switch or clean shutdown."""
+        if self._support_tail is not None:
+            self._retain_view(self._support_tail, len(self._snapshots))
+            self._support_tail = None
+
+    def _name_view(self, snap: ViewSnapshot) -> None:
+        if not snap.snapshot_id:
+            self._snapshot_seq += 1
+            snap.snapshot_id = f"snap_{self._snapshot_seq:02d}"
+
+    def _retain_view(self, snap: ViewSnapshot, index: int) -> None:
+        self._name_view(snap)
+        self._relations = None
+        self._snapshots.insert(index, snap)
+        self._revision += 1
+        if self._snapshots[-1] is snap and snap is not self._support_tail:
+            node = self.record_pose(snap.x, snap.y, snap.z, snap.yaw, snapshot_id=snap.snapshot_id)
+            if node is not None:
+                snap.visit = (node.node_id, node.visits)
+        # A late capture can fall outside the hot window on insertion. Queue its crops first.
+        self._store_view(snap)
+        cutoff = len(self._snapshots) - self._max_highres
+        if cutoff > 0:
+            expired = self._snapshots[min(index, cutoff - 1)]
+            expired.full_bgr = None
+            for region in expired.regions:
+                region.detail = None
         if len(self._snapshots) > self._max_snapshots:
             del self._snapshots[: -self._max_snapshots]
-        cutoff = len(self._snapshots) - self._max_highres
-        for idx in range(max(0, cutoff)):
-            self._snapshots[idx].full_bgr = None
-        self._revision += 1
-        self.record_pose(rx, ry, rz, ryaw, snapshot_id=snap.snapshot_id)
-        return snap
 
     def get_snapshot(self, snapshot_id: str) -> ViewSnapshot | None:
         key = str(snapshot_id or "").strip().lower()
         if not key:
             return None
-        for snap in reversed(self._snapshots):
+        if self._support_tail is not None and self._support_tail.snapshot_id == key:
+            return self._support_tail
+        for snap in reversed(self._archive + self._snapshots):
             if snap.snapshot_id.lower() == key:
                 return snap
-        return None
+        return next(iter(self._saved_views(snapshot_id=key)), None)
+
+    def sighting_refs(self, selections: Sequence[tuple[str, str]]) -> dict[str, Any]:
+        """Resolve the cited detections without promoting later surface reviews to sightings."""
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        views = []
+        for snapshot_id, site in selections:
+            photo = self.get_snapshot(snapshot_id)
+            if photo is None:
+                return {"error": "snapshot_unavailable"}
+            subject = next((obj for obj in photo.regions if obj.site == site), None)
+            if subject is None or subject.box is None:
+                return {"error": "region_unavailable"}
+            views.append({
+                "snapshot_id": photo.snapshot_id, "site": site, "session_id": photo.session_id,
+                "sequence": photo.sequence, "ts": photo.ts, "label": subject.target.label, "box": list(subject.box),
+            })
+        return {"map_id": map_id, "map_content_epoch": epoch, "views": views}
+
+    def match_snapshot(self, hit: Mapping[str, Any]) -> ViewSnapshot | None:
+        """Join a memory index hit to the exact capture in this navigation context."""
+        if self._map_context is None or self._map_context[1:] != (hit.get("map_id"), hit.get("map_content_epoch")):
+            return None
+        sequence, ts = hit.get("sequence"), hit.get("ts")
+        return next((v for v in reversed(self._snapshots) if v.sequence == sequence and v.ts == ts), None)
+
+    def can_revisit(self, view: ViewSnapshot, query: str) -> bool:
+        """Keep a contradicted sighting readable without letting a label index revive it."""
+        sites = {obj.site for obj in view.regions if _label_matches_query(obj.target.label, query)}
+        if not sites:
+            return True
+        for later in reversed(self._snapshots):
+            if (later.ts, later.sequence) <= (view.ts, view.sequence):
+                break
+            for review in later.reviews:
+                if review["state"] in {"clear", "appearance_changed"}:
+                    sites.discard(review["site"])
+        return bool(sites)
+
+    def review_snapshot(self, snapshot_id: str, target: ObjectTarget, verdict: str, *, confirmed: bool) -> None:
+        """Attach the verdict to the frame actually examined, even if newer views arrived."""
+        snap = self.get_snapshot(snapshot_id)
+        if snap is None or snap.verification is None:
+            return
+        snap.verification.update(verdict=verdict, confirmed=confirmed)
+        if confirmed:
+            snap.labels = tuple(dict.fromkeys((*snap.labels, target.label)))
+            snap.objects = tuple(dict.fromkeys((*snap.objects, target)))
+        self._store_view(snap)
+        self._revision += 1
+
+    def _evidence_frames(
+        self, views: dict[str, ViewSnapshot], sites: set[str] | None, since: float | None, as_of: float | None,
+        *, with_depth: bool = False,
+    ) -> Iterable[dict[str, Any]]:
+        """Merge resident captures with older metadata, giving unsaved edits precedence."""
+        if self._history is not None and self._map_context and (
+            len(self._archive) >= self._max_snapshots or len(self._snapshots) >= self._max_snapshots
+        ):
+            _, map_id, epoch = self._map_context
+            for frame in self._history.store.site_history(
+                map_id, epoch, since=since, as_of=as_of, sites=tuple(sites or ()),
+            ):
+                if frame["snapshot_id"] not in views:
+                    yield frame
+        for view in views.values():
+            if view.regions or view.reviews:
+                meta = view.to_meta()
+                meta["regions"] = [r.saved_region(with_depth=with_depth) for r in view.regions]
+                meta["yaw"] = view.yaw
+                yield meta
+
+    def _site_events(
+        self, text: str = "", sites: set[str] | None = None, *, views: dict[str, ViewSnapshot] | None = None,
+        since: float | None = None, as_of: float | None = None, relative: str = "", pivot: tuple[float, int] | None = None,
+    ) -> dict[str, list[SiteEvent]]:
+        if views is None:
+            views = {v.snapshot_id: v for v in self._retained_views(as_of) if since is None or v.ts >= since}
+        grouped: dict[str, list[SiteEvent]] = {}
+        for frame in self._evidence_frames(views, sites, since, as_of):
+            if not in_time_range((frame["ts"], frame["sequence"]), relative, pivot):
+                continue
+            for event in SiteEvent.from_frame(frame):
+                if (sites is None or event.site in sites) and _label_matches_query(event.label, text):
+                    grouped.setdefault(event.site, []).append(event)
+
+        colour = _query_colour(text)
+        for site, events in list(grouped.items()):
+            events.sort(key=lambda e: (e.ts, e.sequence))
+            if colour:
+                if not any(e.colour == colour for e in events):
+                    del grouped[site]
+                else:
+                    grouped[site] = [e for e in events if e.colour == colour or (e.state != "seen" and not e.colour)]
+        return grouped
+
+    def latest_sighting(
+        self, target: str, *, since: float | None = None, as_of: float | None = None,
+        supports: tuple[str, ...] = (),
+    ) -> tuple[ViewSnapshot | None, set[str]]:
+        """Find the last photographed detection, keeping support evidence tied to that frame."""
+        grouped = self._site_events(target, since=since, as_of=as_of)
+        seen = [e for events in grouped.values() for e in events if e.state == "seen" and e.box]
+        on_surface = set()
+        if supports and seen:
+            on_surface = {
+                (rel.subject_site, sid)
+                for rel in self._relation_graph(as_of).query(predicate="on")
+                if rel.object_label.lower() in supports
+                for sid in rel.support_snapshots
+            }
+            supported = [e for e in seen if (e.site, e.snapshot_id) in on_surface]
+            if supported:
+                seen = supported
+        if not seen:
+            return None, set()
+        latest = max(seen, key=lambda e: (e.ts, e.sequence))
+        return self.get_snapshot(latest.snapshot_id), {s for s, sid in on_surface if sid == latest.snapshot_id}
+
+    def location_history(self, target: str, *, as_of: float | None = None) -> list[dict[str, Any]]:
+        """Rank inspection leads by distinct visits, never by the number of frames."""
+        grouped = self._site_events(target, as_of=as_of)
+        if not grouped:
+            return []
+        # A desk can outlast several separate occupancies. Count only frames which actually
+        # support the relation, without assigning a common identity to the objects on it.
+        supports = {
+            (rel.subject_site, sid): (rel.object_site, rel.object_label)
+            for rel in self._relation_graph(as_of).query(predicate="on")
+            if rel.subject_site in grouped and rel.object_label.lower() in _SUPPORT_LABELS
+            for sid in rel.support_snapshots
+        }
+        arrivals: dict[str, dict[tuple[str, int, int], tuple[float, int, str]]] = {}
+        places: list[dict[str, Any]] = []
+        for site, events in grouped.items():
+            seen = [event for event in events if event.state == "seen"]
+            if not seen:
+                continue
+            # The camera generation can change while the robot stays at one observation point.
+            visits: dict[tuple[str, int, int], str] = {}
+            for event in seen:
+                if event.visit is None:
+                    continue
+                visit = event.visit[0], event.visit[2], event.visit[3]
+                visits[visit] = event.snapshot_id
+                if support := supports.get((site, event.snapshot_id)):
+                    observations = arrivals.setdefault(support[0], {})
+                    sample = event.ts, event.sequence, event.snapshot_id
+                    if visit not in observations or sample > observations[visit]:
+                        observations[visit] = sample
+            last, latest = seen[-1], events[-1]
+            place: dict[str, Any] = {
+                "site": site, "label": last.label, "colour": last.colour, "has_region": last.box is not None,
+                "object_position": list(last.position), "snapshot_id": last.snapshot_id,
+                "last_seen_ts": last.ts, "state": latest.state, "detections": len(seen),
+                "visits": len(visits), "sessions": len({key[0] for key in visits if key[0]}),
+                "examples": list(visits.values())[-3:],
+            }
+            if latest.state != "seen":
+                place.update(review_snapshot_id=latest.snapshot_id, review_ts=latest.ts)
+            places.append(place)
+        # The archive yields newest frames first. Each occupancy can belong to a different site.
+        examples = {
+            surface: [sid for _, _, sid in sorted(seen_at.values())[-3:]]
+            for surface, seen_at in arrivals.items()
+        }
+        for place in places:
+            support = supports.get((place["site"], place["snapshot_id"]))
+            if support and support[0] in arrivals:
+                place["support"] = {
+                    "site": support[0], "label": support[1], "visits": len(arrivals[support[0]]),
+                    "examples": examples[support[0]],
+                }
+        places.sort(key=lambda row: (
+            row["state"] not in {"clear", "appearance_changed"},
+            max(row["visits"], row.get("support", {}).get("visits", 0)), row["last_seen_ts"],
+        ), reverse=True)
+        return places
+
+    def _episodes(
+        self, views: dict[str, ViewSnapshot], text: str, sites: set[str] | None,
+        since: float | None, as_of: float | None, relative: str, pivot: tuple[float, int] | None,
+        *, all_frames: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[SiteEvent]]]:
+        """Project observations and their later reviews independently of the image ranking."""
+        grouped = self._site_events(text, sites, views=views, since=since, as_of=as_of, relative=relative, pivot=pivot)
+        colour = _query_colour(text)
+        evidence: dict[str, dict[str, Any]] = {}
+        steps: dict[str, list[SiteEvent]] = {}
+        for site, events in grouped.items():
+            item, anchors = summarize_episode(events)
+            evidence[site] = item
+            for event in (events if all_frames else anchors):
+                steps.setdefault(event.snapshot_id, []).append(event)
+
+        if as_of is None and since is None and pivot is None:
+            for node in self._nodes:
+                if node.site in evidence and (not colour or node.colour == colour):
+                    evidence[node.site].update(last_seen_ts=node.last_seen, observed_sequence=node.sequence)
+        return sorted(evidence.values(), key=lambda r: r["last_seen_ts"], reverse=True), steps
+
+    def _load_photos(
+        self, by_id: dict[str, ViewSnapshot], ids: Sequence[str], as_of: float | None,
+    ) -> None:
+        missing = tuple(int(key[5:]) for key in ids if key not in by_id)
+        if missing:
+            for view in self._saved_views(as_of, numbers=missing):
+                by_id[view.snapshot_id] = view
+
+    def _image_scores(
+        self, by_id: dict[str, ViewSnapshot], text: str, similar_to: str, as_of: float | None,
+    ) -> dict[str, float]:
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        rank = getattr(self._vectors, "rank_images", None)
+        if callable(rank):
+            images = {v.snapshot_id: (v.ts, v.bgr) for v in by_id.values()}
+            # Expand an object alias without discarding colours and spatial relations.
+            prompt = text.strip()
+            if not prompt.isascii():
+                for aliases, key in _TARGET_SYNONYMS:
+                    if prompt in aliases:
+                        prompt = key
+                        break
+                    if any(alias in prompt for alias in aliases):
+                        prompt = f"{prompt} {key}"
+                        break
+            scores: dict[str, float] = rank(
+                prompt, images, similar_to=similar_to, map_id=map_id, epoch=epoch, as_of=as_of,
+                store=self._history.store if self._history is not None else None,
+            )
+            # Score the whole archive but only decode the best missing photos for display.
+            best = sorted(scores, key=scores.__getitem__, reverse=True)[:self._max_snapshots]
+            self._load_photos(by_id, best, as_of)
+            return scores
+        return {}
+
+    @staticmethod
+    def _rank_photos(
+        by_id: dict[str, ViewSnapshot], text: str, matching: set[str],
+        similar_to: str, scores: dict[str, float],
+    ) -> tuple[list[str], set[str]]:
+        colour = _query_colour(text)
+        views = list(by_id.values())
+        matched = {
+            v.snapshot_id for v in views
+            if (any(o.site in matching and o.colour == colour for o in v.regions) if colour
+                else any(_label_matches_query(lbl, text) for lbl in v.labels))
+        }
+        reviewed = {v.snapshot_id for v in views if any(r["site"] in matching for r in v.reviews)}
+        if similar_to:
+            views = [v for v in views if v.snapshot_id in scores]
+            views.sort(key=lambda v: (scores[v.snapshot_id], v.ts, v.sequence), reverse=True)
+        else:
+            views.sort(key=lambda v: (
+                v.snapshot_id in matched,
+                0.0 if v.snapshot_id in matched else scores.get(v.snapshot_id, -2.0),
+                v.ts, v.sequence,
+            ), reverse=True)
+        if scores:
+            # The best frame from each visit precedes repeats within its match group.
+            visits = set()
+            repeats = set()
+            for v in views:
+                if v.visit is None:
+                    continue
+                group = v.snapshot_id in matched and not similar_to
+                visit = (group, v.session_id, v.source_generation, v.visit)
+                if visit in visits:
+                    repeats.add(v.snapshot_id)
+                visits.add(visit)
+            views.sort(key=lambda v: (
+                not similar_to and v.snapshot_id not in matched, v.snapshot_id in repeats,
+            ))
+        if reviewed and not similar_to:
+            latest = max((by_id[key] for key in reviewed), key=lambda v: (v.ts, v.sequence))
+            if views[0] is not latest:
+                views = views[:1] + [latest] + [v for v in views[1:] if v is not latest]
+        return [v.snapshot_id for v in views], matched
+
+    def _region_photo(self, view: ViewSnapshot, site: str) -> tuple[dict[str, Any], bytes] | None:
+        """Read a direct detection. A projected position cannot supply an object's pixels."""
+        obj = next((o for o in view.regions if o.site == site), None)
+        if obj is None or obj.box is None or view.frame_size is None:
+            return None
+        crop = obj.detail
+        stored = None
+        if crop is None and self._history is not None and self._map_context:
+            _, map_id, epoch = self._map_context
+            stored = self._history.store.load_crop(map_id, epoch, int(view.snapshot_id[5:]), site)
+        source = "capture"
+        if stored:
+            data, width, height = stored
+        else:
+            if crop is None:
+                source = "thumbnail"
+                crop = thumbnail_crop(view.bgr, view.frame_size, obj.box)
+                if not crop.size:
+                    return None
+            height, width = crop.shape[:2]
+            data = encode_jpeg(crop)
+        return {
+            "snapshot_id": view.snapshot_id, "ts": view.ts, "sequence": view.sequence,
+            "session_id": view.session_id, "archived": view.archived, "object_position": list(obj.target.position),
+            "match": {"site": site, "label": obj.target.label, "colour": obj.colour,
+                      "box": list(obj.box), "size": [width, height], "source": source},
+        }, data
+
+    def object_reference(self, reference: dict[str, str]) -> ObjectReference | None:
+        """Read the original pixels once, even if later captures evict the viewpoint."""
+        if not isinstance(reference, dict):
+            return None
+        view = self.get_snapshot(reference.get("snapshot_id", ""))
+        site = reference.get("site", "")
+        photo = self._region_photo(view, site) if view and site else None
+        if not view or not photo:
+            return None
+        url = "data:image/jpeg;base64," + base64.b64encode(photo[1]).decode("ascii")
+        return ObjectReference(view.snapshot_id, site, url)
+
+    def rank_regions(
+        self, snapshot_id: str, site: str, *, companions: Sequence[tuple[ViewSnapshot, str]] = (),
+        views: dict[str, ViewSnapshot] | None = None, relative: str = "after", since: float | None = None,
+        as_of: float | None = None, exclude_sites: Sequence[str] = (), after: str = "", jpeg: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Rank indexed detections. Only a full photo request needs to decode and compare the winners."""
+        if views is None:
+            if self._support_tail is not None:
+                self._name_view(self._support_tail)
+            views = {v.snapshot_id: v for v in self._retained_views(as_of)}
+        selected = views.get(snapshot_id) or self.get_snapshot(snapshot_id)
+        if selected is None:
+            return {"error": "snapshot_unavailable"}
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        result: dict[str, Any] = {}
+        vectors = self._vectors
+        if vectors is None or not vectors.image_model:
+            return {"error": "image_encoder_unavailable"}
+        model = vectors.image_model
+
+        # A different detection in the example frame is an already known alternative.
+        others = [o.site for o in selected.regions if o.site != site]
+        excluded = {site, *others, *exclude_sites}
+        index = {
+            (int(v.snapshot_id[5:]), o.site): (v.ts, v.sequence)
+            for v in views.values() for o in v.regions if o.box and v.frame_size
+        }
+        store = self._history.store if self._history is not None else None
+        features: dict[tuple[int, str], np.ndarray] = {}
+        pivot = selected.ts, selected.sequence
+        query_key = int(selected.snapshot_id[5:]), site
+        unindexed = set()
+        if store is not None:
+            start = min(selected.ts, since) if since is not None else None
+            for number, place, ts, seq, feature in store.region_index(map_id, epoch, model, start, as_of):
+                key = number, place
+                index[key] = ts, seq
+                if feature is None:
+                    unindexed.add(key)
+                else:
+                    features[key] = feature
+        keys = [
+            key for key, clock in index.items()
+            if key[1] not in excluded and (since is None or clock[0] >= since)
+            and in_time_range(clock, relative, pivot)
+        ]
+        # If the example and its co-visible neighbours exhaust the gallery, no encoding is needed.
+        extra = {(int(view.snapshot_id[5:]), place): view for view, place in companions}
+        needed = list(dict.fromkeys([query_key, *extra, *keys])) if keys else []
+        missing = {key: index[key][0] for key in needed if key in unindexed}
+        if missing and self._history is not None:
+            progress = self._history.request_regions(map_id, epoch, missing)
+            if progress == "failed":
+                return {"error": "image_encoder_unavailable"}
+            if progress:
+                return {"indexing": {"ready": sum(key in features for key in needed), "total": len(needed)}}
+        samples = {}
+        for key in needed:
+            if key in features:
+                continue
+            number, place = key
+            if key == query_key and jpeg is not None:
+                samples[key] = selected.ts, jpeg
+            elif key in unindexed and store is not None:
+                data = store.region_jpeg(map_id, epoch, number, place)
+                if data:
+                    samples[key] = index[key][0], data
+            else:
+                source_view = extra.get(key) or views[f"snap_{number:02d}"]
+                crop = self._region_photo(source_view, place)
+                if crop:
+                    samples[key] = source_view.ts, crop[1]
+        if samples:
+            encoded = vectors.region_features(samples)
+            if len(encoded) != len(samples):
+                return {"error": "image_encoder_unavailable"}
+            features.update(encoded)
+            if store is not None:
+                store.cache_regions(model, encoded)
+        keys = [key for key in keys if key in features]
+        # Each reference can match a different face of the same record.
+        matrix = np.stack([features[k] for k in keys]) if keys else None
+
+        def ranked_scores(query: tuple[int, str]) -> list[tuple[int, float]]:
+            if matrix is None:
+                return []
+            scores = vectors.image_scores(features[query], matrix)
+            return sorted(scores, key=lambda pair: (pair[1], index[keys[pair[0]]]), reverse=True)
+
+        def best_views(
+            scores: list[tuple[int, float]], skip: set[str], start: tuple[float, int] | None,
+        ) -> dict[str, tuple[str, float]]:
+            top: dict[str, tuple[str, float]] = {}
+            for i, score in scores:
+                number, place = keys[i]
+                if place not in skip and (start is None or index[keys[i]] > start):
+                    top.setdefault(place, (f"snap_{number:02d}", score))
+            return top
+
+        original = ranked_scores(query_key)
+        winners = best_views(original, set(), None)
+        if companions:
+            skipped = {obj.site for view, _ in companions for obj in view.regions}
+            start_at = max((view.ts, view.sequence) for view, _ in companions)
+            per_view = [best_views(original, skipped, start_at)]
+            per_view.extend(best_views(ranked_scores(k), skipped, start_at) for k in extra)
+            totals = {p: sum(matches[p][1] for matches in per_view) for p in per_view[0]}
+            order = sorted(totals, key=totals.__getitem__, reverse=True)
+            result["multi_view"] = {
+                "references": [
+                    {"snapshot_id": view.snapshot_id, "site": place} for view, place in [(selected, site), *companions]
+                ],
+                "candidates": [
+                    {"site": p, "snapshot_ids": [matches[p][0] for matches in per_view],
+                     "scores": [round(matches[p][1], 5) for matches in per_view],
+                     "image_score": round(totals[p] / len(per_view), 5)}
+                    for p in order[:3]
+                ],
+            }
+        sites = list(winners)
+        result.update(image_model=model, total_sites=len(sites), co_visible=others)
+        if after:
+            if after not in winners:
+                return {"error": "site_unavailable"}
+            sites = sites[sites.index(after) + 1:]
+        if len(sites) > 3:
+            result["next_after"] = sites[2]
+        # A visually strong match can have a later clearance within this search window.
+        page = sites[:3]
+        grouped = self._site_events(
+            sites={site, *page}, views=views, since=since, as_of=as_of, relative=relative, pivot=pivot,
+        )
+        result["events"] = grouped
+        result["candidates"] = [
+            {"site": p, "snapshot_id": winners[p][0], "image_score": round(winners[p][1], 5),
+             "state": grouped[p][-1].state}
+            for p in page
+        ]
+        return result
+
+    def _region_recall(
+        self, selected: ViewSnapshot, site: str, views: dict[str, ViewSnapshot], *,
+        detail: bool, relative: str, since: float | None, as_of: float | None,
+        exclude_sites: Sequence[str], after: str,
+    ) -> dict[str, Any]:
+        photo = self._region_photo(selected, site)
+        if not photo:
+            return {"error": "region_unavailable", "views": []}
+        ref, jpeg = photo
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        result: dict[str, Any] = {
+            "source": "visual_history", "map_id": map_id, "map_content_epoch": epoch, "views": [],
+        }
+        url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        if detail:
+            result.update(detail=ref.pop("match"), views=[ref], image_data_url=url)
+            return result
+        ranking = self.rank_regions(
+            selected.snapshot_id, site, views=views, relative=relative, since=since, as_of=as_of,
+            exclude_sites=exclude_sites, after=after, jpeg=jpeg,
+        )
+        if "error" in ranking:
+            return {"error": ranking["error"], "views": []}
+        if "indexing" in ranking:
+            result.update(
+                indexing=ranking["indexing"], reference={**ref, "site": site, "relative": relative},
+                exclude_sites=list(exclude_sites), since=since, as_of=as_of, after=after,
+            )
+            return result
+        result.update(
+            candidates=True, image_model=ranking["image_model"], total_sites=ranking["total_sites"], image_data_urls=[url],
+            reference={**ref, "site": site, "relative": relative, "co_visible": ranking["co_visible"]},
+            exclude_sites=sorted(exclude_sites), since=since, as_of=as_of,
+        )
+        if "next_after" in ranking:
+            result["next_after"] = ranking["next_after"]
+        grouped = ranking["events"]
+        self._load_photos(views, [v["snapshot_id"] for v in ranking["candidates"]], as_of)
+        ref_img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR) if jpeg else None
+        ref_hist = extract_lab_hist(ref_img) if ref_img is not None and ref_img.size else None
+        ref_patches = extract_crop_patches(ref_img) if ref_img is not None and ref_img.size else None
+        ref_colour = str(ref["match"]["colour"])
+        ref_events = grouped.get(site, [])
+        # The selected example may be outside the search interval.
+        if not any(e.snapshot_id == selected.snapshot_id for e in ref_events):
+            ref_events.append(SiteEvent(
+                selected.snapshot_id, selected.ts, selected.sequence, site,
+                str(ref["match"]["label"]), ref_colour, tuple(ref["object_position"]),
+                "seen", selected.ts, selected.sequence, None, ref["match"].get("box"),
+            ))
+        ref_cue = AppearanceCue(lab_hist=ref_hist, patches=ref_patches, colour_tag=ref_colour)
+        for candidate in ranking["candidates"]:
+            place, sid = candidate["site"], candidate["snapshot_id"]
+            view = views.get(sid)
+            winner = self._region_photo(view, place) if view else None
+            if winner:
+                meta, data = winner
+                distance = math.dist(ref["object_position"], meta["object_position"])
+                cand_img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+                cand_hist = extract_lab_hist(cand_img) if cand_img is not None and cand_img.size else None
+                cand_patches = extract_crop_patches(cand_img) if cand_img is not None and cand_img.size else None
+                cand_colour = str(meta["match"]["colour"])
+                cand_events = grouped[place]
+                latest = cand_events[-1]
+                verdict = assess_site_identity(
+                    ref_events,
+                    cand_events,
+                    ref_cue,
+                    AppearanceCue(lab_hist=cand_hist, patches=cand_patches, colour_tag=cand_colour),
+                )
+                result["views"].append({
+                    **meta, "image_score": candidate["image_score"], "distance_m": round(distance, 3),
+                    "site_status": {"state": latest.state, "snapshot_id": latest.snapshot_id, "ts": latest.ts},
+                    "identity": {
+                        "state": verdict.state,
+                        "is_proven": verdict.is_proven,
+                        "needs_disambiguation": verdict.needs_disambiguation,
+                        "color_sim": verdict.color_sim,
+                        "patch_mnn_frac": verdict.patch_mnn_frac,
+                        "patch_mnn_sim": verdict.patch_mnn_sim,
+                        "reasons": list(verdict.reasons),
+                    },
+                })
+                result["image_data_urls"].append("data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"))
+        return result
+
+    def recall(
+        self, text: str, *, snapshot_id: str = "", after: str = "", as_of: float | None = None,
+        similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
+        relative: str = "", detail: bool = False, exclude_sites: Sequence[str] = (), all_frames: bool = False,
+    ) -> dict[str, Any]:
+        """Read historical photos or a chronological account of changes at the requested sites."""
+        from decision.vision.vlm_scene import encode_image_b64
+
+        timeline = timeline or all_frames
+        if detail:
+            if not snapshot_id or not site:
+                return {"error": "detail_reference_required", "views": []}
+            if relative or timeline or similar_to or after or since is not None:
+                return {"error": "detail_filters_conflict", "views": []}
+        if relative and relative not in ("before", "through", "after"):
+            return {"error": "invalid_relative", "views": []}
+        region_search = bool(similar_to and site)
+        if relative and not (snapshot_id or region_search):
+            return {"error": "snapshot_required", "views": []}
+        if exclude_sites and not region_search:
+            return {"error": "region_reference_required", "views": []}
+        if region_search and snapshot_id:
+            return {"error": "choose_one_reference", "views": []}
+        timeline = timeline or (not region_search and (since is not None or bool(site or relative)))
+        if timeline and similar_to:
+            return {"error": "choose_timeline_or_similarity", "views": []}
+        if since is not None and as_of is not None and since > as_of:
+            return {"error": "invalid_time_range", "views": []}
+        saved = self._archive if timeline or region_search or as_of is None else self._saved_views(as_of)
+        by_id = {
+            v.snapshot_id: v for v in (*saved, *self._snapshots)
+            if (as_of is None or v.ts <= as_of) and (since is None or v.ts >= since)
+        }
+        pinned = snapshot_id or similar_to
+        tail = self._support_tail
+        if (tail is not None and (timeline or region_search or (pinned and pinned == tail.snapshot_id))
+                and (as_of is None or tail.ts <= as_of) and (since is None or tail.ts >= since)):
+            self._name_view(tail)
+            by_id[tail.snapshot_id] = tail
+        sites = {site} if site else None
+        pivot = None
+        if pinned:
+            selected = by_id.get(pinned) or self.get_snapshot(pinned)
+            if selected is None or (as_of is not None and selected.ts > as_of):
+                return {"error": "snapshot_unavailable", "views": []}
+            if detail or region_search:
+                return self._region_recall(selected, site, by_id, detail=detail, relative=relative,
+                                           since=since, as_of=as_of, exclude_sites=exclude_sites, after=after)
+            # A prior photo may identify the site without contributing to this interval.
+            if since is None or selected.ts >= since:
+                by_id[selected.snapshot_id] = selected
+            if snapshot_id:
+                snapshot_id = selected.snapshot_id
+                focus = {region.site for region in selected.regions}
+                focus.update(review["site"] for review in selected.reviews)
+                if site and site not in focus:
+                    return {"error": "site_unavailable", "views": []}
+                sites = sites or focus
+                if relative:
+                    pivot = selected.ts, selected.sequence
+            else:
+                similar_to = selected.snapshot_id
+        elif not timeline and text and len(by_id) >= self._max_snapshots:
+            for view in self._saved_views(as_of, text=text):
+                by_id.setdefault(view.snapshot_id, view)
+        _, map_id, epoch = self._map_context or ("", "", 0)
+        scores: dict[str, float] = {}
+        if not timeline and not snapshot_id and (similar_to or text.strip()) and by_id:
+            scores = self._image_scores(by_id, text, similar_to, as_of)
+            if similar_to and len(by_id) > 1 and not scores:
+                return {"error": "image_encoder_unavailable", "views": []}
+
+        evidence, steps = self._episodes(by_id, text, sites, since, as_of, relative, pivot, all_frames=all_frames)
+        if timeline:
+            ids = sorted(steps, key=lambda key: (steps[key][0].ts, steps[key][0].sequence))
+            matched = {key for key, events in steps.items() if any(e.state == "seen" for e in events)}
+        else:
+            matching = {row["site"] for row in evidence}
+            ids, matched = self._rank_photos(by_id, text, matching, "" if snapshot_id else similar_to, scores)
+            if snapshot_id:
+                ids = [snapshot_id]
+
+        if after and (timeline or not snapshot_id):
+            if after not in ids:
+                return {"error": "snapshot_unavailable", "views": []}
+            ids = ids[ids.index(after) + 1:]
+        self._load_photos(by_id, ids[:6], as_of)
+        page = [by_id[key] for key in ids[:6] if key in by_id]
+        result: dict[str, Any] = {
+            "source": "visual_history", "map_id": map_id, "map_content_epoch": epoch,
+            "query": text, "views": [], "evidence": evidence[:12],
+            "region_search": bool(getattr(self._vectors, "image_model", "")),
+        }
+        if not timeline and as_of is not None:
+            result["as_of"] = as_of
+        if timeline:
+            result.update(timeline=True, since=since, as_of=as_of, total_frames=len(steps))
+            if all_frames:
+                result["all_frames"] = True
+            if pivot is not None:
+                result["reference"] = {"snapshot_id": snapshot_id, "site": site, "relative": relative, "ts": pivot[0]}
+            frames = [steps[view.snapshot_id] for view in page]
+            page_sites = {e.site for frame_events in frames for e in frame_events}
+            result["evidence"] = [row for row in evidence if row["site"] in page_sites]
+            comparison = compare_sites(evidence, frames)
+            if comparison:
+                result["comparison"] = comparison
+        if not page:
+            return result
+        if len(ids) > 6:
+            result["next_after"] = page[-1].snapshot_id
+        frame, rects = _history_sheet(page)
+        result["sheet_size"] = [frame.shape[1], frame.shape[0]]
+        for view, rect in zip(page, rects):
+            meta = view.to_meta()
+            meta["observed_from"] = [meta.pop(axis) for axis in ("x", "y", "z")]
+            meta["label_match"] = view.snapshot_id in matched
+            if timeline or any(obj.box for obj in view.regions):
+                meta["image_rect"] = rect
+                if view.frame_size:
+                    meta["frame_size"] = list(view.frame_size)
+                if view.regions:
+                    # Direct detections remain selectable even if another site's review selected this frame.
+                    meta["subjects"] = [
+                        {"site": obj.site, "label": obj.target.label, "colour": obj.colour,
+                         "box": list(obj.box) if obj.box else None}
+                        for obj in view.regions
+                    ]
+            if timeline:
+                meta["events"] = [
+                    {"site": e.site, "state": e.state, "label": e.label, "colour": e.colour,
+                     "object_position": list(e.position), "box": list(e.box) if e.box else None} for e in steps[view.snapshot_id]
+                ]
+            if view.snapshot_id in scores:
+                meta["image_score"] = round(scores[view.snapshot_id], 5)
+            result["views"].append(meta)
+
+        # The contact sheet is already made of thumbnails. Keep their captions legible.
+        encoded = encode_image_b64(frame, max_dim=max(frame.shape[:2]))
+        if encoded:
+            result["image_data_url"] = f"data:image/jpeg;base64,{encoded}"
+        return result
+
+    def _relation_graph(self, as_of: float | None = None) -> TemporalRelationGraph:
+        """Project relations in capture order, including late labels and archived clearances."""
+        if as_of is None and self._relations is not None:
+            return self._relations
+        views = {v.snapshot_id: v for v in self._retained_views(as_of)}
+        evidence = []
+        for frame in self._evidence_frames(views, None, None, as_of, with_depth=True):
+            endings = [(r["site"], r["state"]) for r in frame["reviews"]
+                       if r["state"] in {"clear", "appearance_changed"}]
+            if not endings and len(frame["regions"]) < 2:
+                continue
+            entities = [
+                LocatedEntity(r["site"], r["label"], tuple(r["position"]), _region_extent(FrameObject.from_region(r)))
+                for r in frame["regions"] if r["site"]
+            ]
+            evidence.append((frame["ts"], frame["sequence"], frame["snapshot_id"], frame["yaw"], entities, endings))
+        graph = TemporalRelationGraph()
+        for ts, _, sid, yaw, entities, endings in sorted(evidence, key=lambda row: row[:2]):
+            if len(entities) >= 2:
+                graph.observe_frame(entities, sid, ts, observer_yaw=yaw)
+            for site, state in endings:
+                graph.retract_site(site, ended_ts=ts, snapshot_id=sid, reason=f"site_{state}")
+        if as_of is None:
+            self._relations = graph
+        return graph
+
+    def _retained_views(self, as_of: float | None = None) -> list[ViewSnapshot]:
+        by_id: dict[str, ViewSnapshot] = {}
+        for view in (*self._archive, *self._snapshots):
+            if as_of is not None and view.ts > as_of:
+                continue
+            by_id[view.snapshot_id] = view
+        if self._support_tail is not None and (as_of is None or self._support_tail.ts <= as_of):
+            if self._support_tail.snapshot_id:
+                by_id[self._support_tail.snapshot_id] = self._support_tail
+        return sorted(by_id.values(), key=lambda v: (v.ts, v.sequence))
+
+    def query_relations(
+        self,
+        *,
+        site: str = "",
+        label: str = "",
+        predicate: str = "",
+        as_of: float | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query temporal spatial relations reconstructed at ``as_of``."""
+        rels = self._relation_graph(as_of).query(
+            site=site or None,
+            label=label or None,
+            predicate=predicate or None,
+            active_only=active_only,
+        )
+        return [rel.to_dict() for rel in rels]
+
+    def _appearance_cue(self, event: SiteEvent) -> AppearanceCue:
+        view = self.get_snapshot(event.snapshot_id)
+        if view is None:
+            return AppearanceCue(colour_tag=event.colour)
+        obj = next(r for r in view.regions if r.site == event.site)
+        crop = _region_crop_bgr(view, obj)
+        return AppearanceCue(
+            lab_hist=extract_lab_hist(crop) if crop is not None else None,
+            patches=extract_crop_patches(crop) if crop is not None else None,
+            extent_m=_region_extent(obj) if obj.surface is not None else None,
+            colour_tag=obj.colour,
+        )
+
+    def compare_sightings(self, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+        """Only the selected detections can establish whether those two subjects were co-visible."""
+        grouped = self._site_events(
+            sites={first["site"], second["site"]},
+            since=min(first["ts"], second["ts"]), as_of=max(first["ts"], second["ts"]),
+        )
+        a, b = (
+            next(e for e in grouped[ref["site"]] if e.snapshot_id == ref["snapshot_id"] and e.state == "seen")
+            for ref in (first, second)
+        )
+        verdict = assess_site_identity([a], [b], self._appearance_cue(a), self._appearance_cue(b))
+        return {**asdict(verdict), "reasons": list(verdict.reasons)}
+
+    def assess_sites(
+        self,
+        site_a: str,
+        site_b: str,
+        *,
+        as_of: float | None = None,
+        cue_a: AppearanceCue | None = None,
+        cue_b: AppearanceCue | None = None,
+        distractor_sim: float | None = None,
+    ) -> dict[str, Any]:
+        """Compare two sites with epistemic non-overclaiming and an advisory disambiguation action."""
+        grouped = self._site_events(sites={site_a, site_b}, as_of=as_of)
+        events_a, events_b = grouped.get(site_a, []), grouped.get(site_b, [])
+        last_a = next((e for e in reversed(events_a) if e.state == "seen"), None)
+        last_b = next((e for e in reversed(events_b) if e.state == "seen"), None)
+        eff_cue_a = cue_a or (self._appearance_cue(last_a) if last_a else None)
+        eff_cue_b = cue_b or (self._appearance_cue(last_b) if last_b else None)
+        eff_distractor = distractor_sim
+        if (
+            eff_distractor is None
+            and eff_cue_a is not None
+            and eff_cue_b is not None
+            and eff_cue_a.patches is not None
+            and eff_cue_b.patches is not None
+        ):
+            for ev in (last_a, last_b):
+                if ev is None:
+                    continue
+                view = self.get_snapshot(ev.snapshot_id)
+                if view is None:
+                    continue
+                query_cue = eff_cue_b if ev is last_a else eff_cue_a
+                for reg in view.regions:
+                    if reg.site in {site_a, site_b} or not _label_matches_query(reg.target.label, ev.label):
+                        continue
+                    other_crop = _region_crop_bgr(view, reg)
+                    other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
+                    if other_patches is None or query_cue.patches is None:
+                        continue
+                    _, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)
+                    eff_distractor = d_sim if eff_distractor is None else max(eff_distractor, d_sim)
+        verdict = assess_site_identity(
+            events_a,
+            events_b,
+            eff_cue_a,
+            eff_cue_b,
+            distractor_sim=eff_distractor,
+        )
+        seen_a = {e.snapshot_id for e in events_a if e.state == "seen"}
+        seen_b = {e.snapshot_id for e in events_b if e.state == "seen"}
+        shared = sorted(seen_a & seen_b)
+        blocked_snaps = sorted(
+            {e.snapshot_id for e in (*events_a, *events_b) if e.state in {"blocked", "partial"}}
+        )
+        if verdict.state == "distinct_co_visible":
+            disambiguation: dict[str, Any] = {
+                "action": "show_co_visible_frame",
+                "requires_authorization": False,
+                "co_visible_snapshot_id": shared[0] if shared else "",
+            }
+        elif verdict.state in {"distinct_geometry", "distinct_appearance"}:
+            disambiguation = {
+                "action": "compare_observations",
+                "requires_authorization": False,
+            }
+        elif verdict.state == "relocated_candidate":
+            disambiguation = {
+                "action": "confirm_relocation_candidate",
+                "requires_authorization": False,
+            }
+        elif blocked_snaps:
+            disambiguation = {
+                "action": "inspect_alternate_view",
+                "requires_authorization": True,
+                "blocked_snapshots": blocked_snaps,
+            }
+        else:
+            disambiguation = {
+                "action": "clarify_visually",
+                "requires_authorization": False,
+                "blocked_snapshots": [],
+            }
+        return {
+            **asdict(verdict),
+            "reasons": list(verdict.reasons),
+            "disambiguation": disambiguation,
+        }
+
+    def alternate_view(self, site: str, failed: set[str]) -> dict[str, Any] | None:
+        """Pick a previously successful line of sight furthest from the blocked one."""
+        grouped = self._site_events()
+        events = grouped.get(site, [])
+        if not events:
+            return None
+        blocked = events[-1]
+        observer = blocked.observer
+        if observer is None:
+            return None
+        ray = np.subtract(observer, blocked.position)
+
+        def separation(a: np.ndarray, b: np.ndarray) -> float:
+            angle = math.atan2(float(np.linalg.norm(np.cross(a, b))), float(a @ b))
+            return round(math.degrees(angle), 1)
+
+        seen = {e.snapshot_id for e in events if e.state == "seen"}
+        candidates = []
+        for candidate_site, history in grouped.items():
+            if candidate_site != site and any(e.snapshot_id in seen and e.state == "seen" for e in history):
+                continue
+            for event in reversed(history):
+                if event.state in {"clear", "appearance_changed"}:
+                    break
+                if event.state != "seen" or event.snapshot_id in failed or event.observer is None:
+                    continue
+                if candidate_site != site:
+                    # Opposite sides of a visible object can produce different surface locations.
+                    # Overlap licenses borrowing the view only, never merging the two records.
+                    if event.label != blocked.label:
+                        continue
+                    ranges = math.dist(event.observer, event.position) + math.dist(observer, blocked.position)
+                    if math.dist(event.position, blocked.position) > 2 * BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * ranges:
+                        continue
+                other = np.subtract(event.observer, blocked.position)
+                angle = separation(ray, other)
+                if angle:
+                    candidates.append((angle, event, other))
+        if not candidates:
+            return None
+        angle, chosen, primary = max(candidates, key=lambda row: (row[0], row[1].ts))
+        result: dict[str, Any] = {
+            "snapshot_id": chosen.snapshot_id, "site": chosen.site, "blocked_by": blocked.snapshot_id,
+            "basis": "same_site" if chosen.site == site else "overlapping_observations",
+            "separation_deg": angle,
+        }
+        # A mark can be hidden on just one of two similar objects. A second view
+        # should inspect the other side, not repeat the best first angle.
+        others = [(separation(primary, v), e) for _, e, v in candidates if e.snapshot_id != chosen.snapshot_id]
+        if others:
+            distance, second = max(others, key=lambda row: (row[0], row[1].ts))
+            if distance:
+                result["complement"] = {
+                    "snapshot_id": second.snapshot_id, "site": second.site, "separation_deg": distance,
+                }
+        return result
+
+    def propose_memory_views(
+        self,
+        site: str,
+        grid: np.ndarray,
+        origin: float,
+        res: float,
+        robot_xy: tuple[float, float],
+        *,
+        robot_z: float = 0.0,
+        mark_points_3d: np.ndarray | None = None,
+        mark_observer_xyz: np.ndarray | None = None,
+        radii: Sequence[float] = (1.0, 1.5, 2.0),
+        n_angles: int = 16,
+        dist_weight: float = 0.25,
+        max_views: int = 4,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Propose advisory collision-free viewpoints from blocked history and optional mark normal."""
+        events = self._site_events(sites={site}).get(site, [])
+        if not events:
+            return []
+        summary, _ = summarize_episode(events)
+        blocked_poses = tuple(
+            e.observer[:2] for e in events if e.state in {"blocked", "partial"} and e.observer is not None
+        )
+        mark_normal_xy: tuple[float, float] | None = None
+        if mark_points_3d is not None and mark_observer_xyz is not None:
+            normal = estimate_mark_normal(mark_points_3d, mark_observer_xyz)
+            if normal is not None:
+                mark_normal_xy = (normal[0], normal[1])
+        ref_ts = float(now_ts) if now_ts is not None else float(events[-1].ts)
+        age_s = max(0.0, ref_ts - float(summary.get("last_seen_ts", events[-1].ts)))
+        hint = MemorySiteHint(
+            site=site,
+            label=str(summary.get("label", events[-1].label)),
+            position=events[-1].position,
+            state=str(summary.get("state", "unknown")),
+            age_s=age_s,
+            blocked_observer_poses=blocked_poses,
+            mark_normal_xy=mark_normal_xy,
+        )
+        cands = propose_inspection_views(
+            grid,
+            origin,
+            res,
+            hint,
+            robot_xy,
+            robot_z=robot_z,
+            radii=radii,
+            n_angles=n_angles,
+            dist_weight=dist_weight,
+            max_views=max_views,
+        )
+        return [asdict(cand) for cand in cands]
+
+    def rank_frontiers_with_memory(
+        self,
+        frontiers: Sequence[dict[str, Any]],
+        target_label: str,
+        *,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Re-rank frontiers using site clearance, uncertainty, and P1 support surfaces."""
+        grouped = self._site_events(target_label)
+
+        hints: list[MemorySiteHint] = []
+        latest_ts = max((e.ts for evs in grouped.values() for e in evs), default=0.0)
+        ref_ts = float(now_ts) if now_ts is not None else float(latest_ts)
+        for site, events in grouped.items():
+            summary, _ = summarize_episode(events)
+            hints.append(
+                MemorySiteHint(
+                    site=site,
+                    label=str(summary.get("label", events[-1].label)),
+                    position=events[-1].position,
+                    state=str(summary.get("state", "unknown")),
+                    age_s=max(0.0, ref_ts - float(summary.get("last_seen_ts", events[-1].ts))),
+                )
+            )
+
+        relations = self._relation_graph()
+        cleared_supports = {
+            rel.object_site
+            for rel in relations.query(label=target_label, predicate="on", active_only=False)
+            if rel.status != "active"
+        }
+        active_support_sites = {
+            rel.object_site
+            for rel in relations.query(label=target_label, predicate="on", active_only=True)
+        }
+        support_positions: list[tuple[float, float]] = []
+        seen_xy: set[tuple[float, float]] = set()
+        for node in self._nodes:
+            if node.label.strip().lower() not in _SUPPORT_LABELS:
+                continue
+            if node.site and node.site in cleared_supports and node.site not in active_support_sites:
+                continue
+            xy = (float(node.x), float(node.y))
+            if xy not in seen_xy:
+                seen_xy.add(xy)
+                support_positions.append(xy)
+        return score_frontiers_with_memory(
+            frontiers,
+            hints,
+            target_label,
+            support_positions=support_positions,
+        )
 
     def list_snapshots(
         self,
@@ -782,6 +2462,10 @@ class OnlineSceneMemory:
         return out
 
     def infer_zone_room(self, x: float, y: float, radius_m: float = 3.0) -> tuple[str, list[str]]:
+        core = self._active_rust_core()
+        if core is not None:
+            inferred: tuple[str, list[str]] = core.infer_zone_room(float(x), float(y), float(radius_m))
+            return inferred
         nearby = [
             node
             for node in self._nodes
@@ -809,6 +2493,22 @@ class OnlineSceneMemory:
 
     def room_clusters(self, *, anchor_xy: tuple[float, float] = (0.0, 0.0)) -> list[dict[str, Any]]:
         """Group non-doorway 3D landmarks into room-level semantic zones."""
+        core = self._active_rust_core()
+        if core is not None:
+            return [
+                {
+                    "room": room,
+                    "x": round(float(gx), 3),
+                    "y": round(float(gy), 3),
+                    "labels": labels,
+                    "count": count,
+                    "confirmed_count": confirmed_count,
+                    "provisional": provisional,
+                }
+                for room, gx, gy, labels, count, confirmed_count, provisional in core.room_clusters(
+                    float(anchor_xy[0]), float(anchor_xy[1]), 3.5
+                )
+            ]
         if not any(n.label != "doorway" for n in self._nodes):
             return []
         node_xy, node_confs, node_hits, node_is_doorway, node_room_weights = self._ensure_nodes_cache()
@@ -847,6 +2547,21 @@ class OnlineSceneMemory:
             })
         return result
 
+    def matching_sites(self, query: str) -> list[LandmarkNode]:
+        """Return observed positions without rounding or discarding their source sites."""
+        return sorted(
+            (n for n in self._nodes if _label_matches_query(n.label, query)),
+            key=lambda n: (n.confirmed, n.hits, n.conf), reverse=True,
+        )
+
+    def has_site(self, site: str) -> bool:
+        return any(n.site == site for n in self._nodes)
+
+    def seen_together(self, first: str, second: str) -> bool:
+        if not first or not second or first == second:
+            return False
+        return any({first, second} <= {obj.site for obj in view.regions} for view in reversed(self._snapshots))
+
     def query_landmarks(
         self,
         query: str = "",
@@ -855,12 +2570,27 @@ class OnlineSceneMemory:
         limit: int = 8,
     ) -> list[dict[str, Any]]:
         """Query persisted 3D landmarks by target alias/substring or inferred room."""
+        core = self._active_rust_core()
+        if core is not None:
+            return [
+                {
+                    "label": lbl,
+                    "x": round(float(x), 3),
+                    "y": round(float(y), 3),
+                    "z": round(float(z), 3),
+                    "room": n_room,
+                    "conf": round(float(conf), 3),
+                    "hits": int(hits),
+                    "confirmed": bool(confirmed),
+                    "provisional": not bool(confirmed),
+                }
+                for lbl, x, y, z, n_room, conf, hits, confirmed in core.query_landmarks(
+                    str(query or ""), str(room or ""), int(limit)
+                )
+            ]
         room_f = str(room or "").strip().lower()
         hits: list[dict[str, Any]] = []
-        ordered = sorted(self._nodes, key=lambda n: (n.confirmed, n.hits, n.conf), reverse=True)
-        for node in ordered:
-            if not _label_matches_query(node.label, query):
-                continue
+        for node in self.matching_sites(query):
             n_room, _ = self.infer_zone_room(node.x, node.y, radius_m=3.0)
             if room_f and n_room.lower() != room_f:
                 continue
@@ -879,7 +2609,34 @@ class OnlineSceneMemory:
                 break
         return hits
 
+    def set_room_affinity_override(self, instruction: str, affinity: Mapping[str, float]) -> None:
+        """Register zero-shot room affinity deltas for an unseen instruction."""
+        key = str(instruction or "").strip().lower()
+        if not key or not affinity:
+            return
+        cleaned = {
+            str(room): float(max(-0.30, min(0.30, float(val))))
+            for room, val in affinity.items()
+            if math.isfinite(float(val))
+        }
+        if not cleaned:
+            return
+        if len(self._room_affinity_overrides) >= 64:
+            self._room_affinity_overrides.clear()
+        self._room_affinity_overrides[key] = cleaned
+
     def frontier_room_prior(self, x: float, y: float, instruction: str) -> float:
+        key = str(instruction or "").strip().lower()
+        override = self._room_affinity_overrides.get(key)
+        if override is not None:
+            room, _ = self.infer_zone_room(x, y, radius_m=3.0)
+            adj = float(override.get(room, 0.0)) if room != "unknown" else 0.0
+            if any(node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.4 for node in self._nodes):
+                adj += 0.10
+            return float(max(-0.25, min(0.35, adj)))
+        core = self._active_rust_core()
+        if core is not None:
+            return float(core.frontier_room_prior(float(x), float(y), str(instruction or "")))
         target_key = _match_target_key(instruction)
         room, _ = self.infer_zone_room(x, y, radius_m=3.0)
         adj = 0.0
@@ -889,7 +2646,33 @@ class OnlineSceneMemory:
             adj += 0.10
         return float(max(-0.25, min(0.35, adj)))
 
+    def frontier_room_priors(self, points_xy: Sequence[tuple[float, float]], instruction: str) -> list[float]:
+        """Batch-evaluate frontier room priors for candidate XY coordinates."""
+        pts = [(float(x), float(y)) for x, y in points_xy]
+        key = str(instruction or "").strip().lower()
+        if key not in self._room_affinity_overrides:
+            core = self._active_rust_core()
+            if core is not None:
+                return [float(v) for v in core.frontier_room_priors_batch(pts, str(instruction or ""))]
+        return [self.frontier_room_prior(x, y, instruction) for x, y in pts]
+
     def summarize_for_prompt(self, robot_xy: tuple[float, float], candidates: Sequence[Any] = ()) -> str:
+        core = self._active_rust_core()
+        if core is not None:
+            cands_list = list(candidates)[:6]
+            cand_xy = [
+                (
+                    float(c["x"] if isinstance(c, dict) else c.x),
+                    float(c["y"] if isinstance(c, dict) else c.y),
+                )
+                for c in cands_list
+            ]
+            cand_labels = [
+                str(c.get("label", "") if isinstance(c, dict) else getattr(c, "label", "")).strip()
+                for c in cands_list
+            ]
+            summary: str = core.summarize_for_prompt(float(robot_xy[0]), float(robot_xy[1]), cand_xy, cand_labels)
+            return summary
         if not self._nodes:
             return ""
         clusters = self.room_clusters(anchor_xy=robot_xy)
@@ -976,6 +2759,22 @@ class OnlineSceneMemory:
                 continue
         if mem._visited_nodes:
             mem._current_node_id = mem._visited_nodes[-1].node_id
+        if mem._rust_core is not None:
+            for node in mem._nodes:
+                mem._rust_core.push_landmark(node.label, node.x, node.y, node.z, node.conf, node.hits)
+            for vn in mem._visited_nodes:
+                mem._rust_core.push_visited_node(
+                    vn.node_id,
+                    vn.x,
+                    vn.y,
+                    vn.z,
+                    vn.yaw,
+                    vn.visits,
+                    vn.path_index,
+                    vn.snapshot_id,
+                    vn.room,
+                    vn.rejected_branches,
+                )
         return mem
 
     def save_json(self, path: str | Path) -> Path:

@@ -34,6 +34,9 @@ from typing import Any
 
 from decision.backends import BackendManager
 from decision.semantic_navigation.clause_ledger import ClauseLedger
+from decision.semantic_navigation.query import parse_object_query
+from decision.semantic_navigation.search_memory import search_brief, search_plan
+from decision.tasks.robot_memory import robot_owner
 from decision.tasks.world_tools import AgentWorldToolAdapter
 from runtime.module import Module, skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
@@ -56,6 +59,7 @@ _AGENT_SKILL_BLOCKLIST = {
     "navigate_to",  # keep motion through the planner-owned handler
     "navigate_to_object",
     "query_memory",  # keep memory filtering through the planner-owned handler
+    "plan_search",
     "query_location",  # VectorMemory skill may expose query-only coordinates
     "send_instruction",  # avoid recursive self-triggering from inside the agent loop
     "emergency_stop",  # keep safety-state transitions outside the LLM control path
@@ -296,8 +300,7 @@ class AgentPlannerModule(Module, layer=4):
                 or time.monotonic() - self._scene_rx_mono > _OBSERVATION_MAX_AGE_S):
             return None
         result = scene.to_dict()
-        result["objects"] = [obj for obj in result["objects"]
-                             if -0.2 <= scene.ts - obj["ts"] <= _OBSERVATION_MAX_AGE_S]
+        result["objects"] = [obj for obj in result["objects"] if obj["ts"] == scene.ts]
         ids = {obj["id"] for obj in result["objects"]}
         result["relations"] = [rel for rel in result["relations"]
                                if rel["subject_id"] in ids and rel["object_id"] in ids]
@@ -423,13 +426,24 @@ class AgentPlannerModule(Module, layer=4):
         with self._run_lock:
             self._cancel_active_run("agent_instruction_replaced")
             self._active_run = AgentRun(instruction)
+            pose = self._current_robot_pose
+            start_pose = (float(pose.x), float(pose.y), float(pose.z)) if self._valid_map_pose(pose) else None
+            ledger = ClauseLedger.from_instruction(instruction, start_pose=start_pose)
+            self._active_run.clause_ledger = ledger
             # Reuse the typed task vocabulary for the completion contract. Only
             # an explicit, pure STATUS plan is informational; unknown or
             # unparsed instructions remain execution-gated.
             try:
                 from decision.tasks.decomposition import SubGoalAction, TaskDecomposer
 
-                plan = TaskDecomposer().decompose(instruction)
+                decomposer = TaskDecomposer()
+                entries = ledger.entries if ledger else []
+                steps = decomposer.ordered_targets([entry.text for entry in entries]) if entries else []
+                plan = None if steps else decomposer.decompose(instruction)
+                if steps:
+                    for entry, goal in zip(entries, steps, strict=True):
+                        entry.target = re.sub(r"^(?:the|an?)\s+", "", goal.target, flags=re.IGNORECASE)
+                        entry.requires_visual = goal.action is SubGoalAction.FIND
                 actions = [goal.action for goal in plan.subgoals] if plan is not None else []
                 self._active_run.requires_execution_evidence = not (
                     plan is not None
@@ -454,12 +468,6 @@ class AgentPlannerModule(Module, layer=4):
             if planner is not None:
                 self._active_run.planner = planner
                 self._active_run.planner_revision = planner.instruction_revision()
-            start_pose = (
-                (float(self._current_robot_pose.x), float(self._current_robot_pose.y), float(self._current_robot_pose.z))
-                if self._valid_map_pose(self._current_robot_pose)
-                else None
-            )
-            self._active_run.clause_ledger = ClauseLedger.from_instruction(instruction, start_pose=start_pose)
             self._agent_count += 1
             return self._active_run
 
@@ -1044,6 +1052,14 @@ class AgentPlannerModule(Module, layer=4):
         if not self._run_is_current(run) or self._llm_client is None:
             return
 
+        # Give the first decision the last outcome without replaying tools or restoring ownership.
+        search_hint = ""
+        query = parse_object_query(instruction) if not run.clause_ledger else None
+        if query:
+            plan = await asyncio.to_thread(self.plan_search, query.phrase)
+            if plan["attempts"] or plan["locations"]:
+                search_hint = _json.dumps(search_brief(plan), ensure_ascii=False)
+
         # Tool handlers bound to this module's capabilities
         handlers = {
             "navigate_to": partial(self._tool_navigate_to, run=run),
@@ -1054,8 +1070,9 @@ class AgentPlannerModule(Module, layer=4):
             "stop_servo": partial(self._tool_stop_servo, run=run),
             "detect_object": self._tool_detect_object,
             "query_memory": self._tool_query_memory,
+            "plan_search": self.plan_search,
             "say": partial(self._tool_say, run=run),
-            **self._world_tools.handlers(run, navigate_fn=partial(self._tool_navigate_to_deg, run=run)),
+            **self._world_tools.handlers(run, navigate_fn=partial(self._tool_navigate_to_deg, run=run, waypoint=True)),
         }
 
         agent = AgentLoop(
@@ -1063,7 +1080,7 @@ class AgentPlannerModule(Module, layer=4):
             tool_registry=self._agent_tool_registry,
             tool_list=self._agent_tool_list,
             tool_handlers=handlers,
-            context_fn=self._agent_context,
+            context_fn=partial(self._agent_context, search_hint=search_hint),
             max_steps=self._max_steps,
             timeout=self._timeout,
             llm_timeout=self._llm_timeout_sec,
@@ -1089,13 +1106,37 @@ class AgentPlannerModule(Module, layer=4):
             return "The requested motion has not completed successfully."
         if run.requires_object_confirmation and not run.object_confirmed:
             return "The requested object has not been visually confirmed."
-        if run.clause_ledger is not None:
-            if run.clause_ledger.has_contradiction():
+        ledger = run.clause_ledger
+        if ledger is not None:
+            if ledger.has_contradiction():
                 return "A route clause is marked contradicted; backtrack or re-verify before completing."
-            if run.clause_ledger.updates_count > 0 and not run.clause_ledger.all_completed():
-                pending = ", ".join(f"C{e.clause_id}" for e in run.clause_ledger.unverified_clauses())
+            if (ledger.updates_count or any(e.target for e in ledger.entries)) and not ledger.all_completed():
+                pending = ", ".join(f"C{e.clause_id}" for e in ledger.unverified_clauses())
                 return f"Multi-step route has unverified clauses: {pending}."
         return None
+
+    @staticmethod
+    def _finish_domain_task(run: AgentRun, status: dict[str, Any]) -> str:
+        """A native terminal event and a status query describe the same motion."""
+        state = str(status.get("state_name") or status.get("current_state") or "").upper()
+        run.motion_success = state in {"SUCCESS", "SUCCEEDED", "REACHED"}
+        run.persistent_task = False
+        run.domain_completion_reported = True
+        run.cancelled = state in {"CANCELLED", "CANCELED"}
+        if run.motion_success:
+            if run.domain_task_type == "navigation" and run.clause_ledger:
+                run.clause_ledger.record_arrival(visual=False)
+            run.failure_reason = AgentPlannerModule._completion_refusal(run) or ""
+        else:
+            run.failure_reason = str(status.get("reason") or state.lower() or "task_failed")
+        if run.motion_success and run.failure_reason and run.future is not None and not run.future.done():
+            run.state = "running"
+            run.summary = "当前路段已到达，任务尚未完成。"
+            run.failure_reason = ""
+            return state
+        run.state = "cancelled" if run.cancelled else ("failed" if run.failure_reason else "done")
+        run.summary = f"任务未完成：{run.failure_reason}。" if run.failure_reason else "任务已按原生反馈完成。"
+        return state
 
     def _sync_domain_task_status(self, status: dict[str, Any]) -> None:
         task_id = str(status.get("task_id") or "").strip()
@@ -1106,16 +1147,10 @@ class AgentPlannerModule(Module, layer=4):
             if (run is None or run.domain_task_id != task_id
                     or run.domain_completion_reported):
                 return
-            state = str(status.get("state_name") or status.get("current_state") or "").upper()
-            success = state in {"SUCCESS", "SUCCEEDED", "REACHED"}
-            cancelled = state in {"CANCELLED", "CANCELED"}
-            run.motion_success = success
-            run.persistent_task = False
-            run.domain_completion_reported = True
-            run.state = "done" if success else "cancelled" if cancelled else "failed"
-            run.cancelled = cancelled
-            run.failure_reason = "" if success else str(status.get("reason") or state.lower() or "task_failed")
-            run.summary = "任务已按原生反馈完成。" if success else f"原生任务未完成：{run.failure_reason}。"
+            state = self._finish_domain_task(run, status)
+            if run.state == "running":
+                return
+            success = run.state == "done"
             completion = {
                 "run_id": run.run_id,
                 "conversation_id": run.conversation_id,
@@ -1131,7 +1166,8 @@ class AgentPlannerModule(Module, layer=4):
 
     def _publish_domain_completion(self, run: AgentRun, completion: dict[str, Any]) -> None:
         text = (
-            "导航已到达目标。" if completion["task_type"] == "navigation" and completion["success"]
+            "当前步骤已完成，整项任务仍未完成。" if run.motion_success and not completion["success"]
+            else "导航已到达目标。" if completion["task_type"] == "navigation" and completion["success"]
             else "巡检任务已完成。" if completion["task_type"] == "inspection" and completion["success"]
             else f"{('导航' if completion['task_type'] == 'navigation' else '巡检')}任务未完成，"
                  f"状态为 {completion['state']}。"
@@ -1199,28 +1235,14 @@ class AgentPlannerModule(Module, layer=4):
         if name not in {"get_navigation_status", "get_inspection_status"}:
             return
         task_id = str(payload.get("task_id") or "")
-        if not run.domain_task_id or task_id != run.domain_task_id:
+        if not run.domain_task_id or task_id != run.domain_task_id or run.domain_completion_reported:
             return
         status = payload.get("status") if name == "get_navigation_status" else payload
         if name == "get_inspection_status" and isinstance(payload.get("latest_event"), dict):
             status = {**payload, **payload["latest_event"]}
         if not isinstance(status, dict) or status.get("terminal") is not True:
             return
-        state = str(status.get("state_name") or status.get("current_state") or "").upper()
-        success = state in {"SUCCEEDED", "SUCCESS", "REACHED"}
-        cancelled = state in {"CANCELLED", "CANCELED"}
-        run.motion_success = success
-        run.persistent_task = False
-        run.domain_completion_reported = True
-        run.state = "done" if success else "cancelled" if cancelled else "failed"
-        run.cancelled = cancelled
-        run.failure_reason = "" if success else str(
-            status.get("reason") or state.lower() or "task_failed"
-        )
-        run.summary = (
-            "任务已按原生反馈完成。" if success
-            else f"原生任务未完成：{run.failure_reason}。"
-        )
+        AgentPlannerModule._finish_domain_task(run, status)
 
     def stop(self) -> None:
         self._cancel_active_run("agent_stopped")
@@ -1436,6 +1458,7 @@ class AgentPlannerModule(Module, layer=4):
                 "run_id": run.run_id, "instruction": run.instruction,
                 "state": run.state, "motion_attempted": run.motion_attempted,
                 "motion_success": run.motion_success,
+                "completed_targets": run.completed_targets,
                 "follow_submitted": run.follow_submitted,
                 "persistent_task": run.persistent_task,
                 "domain_task_id": run.domain_task_id,
@@ -1451,7 +1474,7 @@ class AgentPlannerModule(Module, layer=4):
                 "clause_ledger": run.clause_ledger.to_dict() if run.clause_ledger is not None else None,
             })
 
-    def _agent_context(self) -> dict:
+    def _agent_context(self, *, search_hint: str = "") -> dict:
         """Build context dict for the agent loop."""
         visible = ""
         scene_graph = self._fresh_scene()
@@ -1476,6 +1499,8 @@ class AgentPlannerModule(Module, layer=4):
             clause_note = run.clause_ledger.summary_line() if (run is not None and run.clause_ledger is not None) else ""
         if clause_note:
             memory_context = clause_note if memory_context == "none" else f"{memory_context} | {clause_note}"
+        if search_hint:
+            memory_context += " | Prior search evidence (historical only) " + search_hint
         camera_image = None
         image, pose = self._observation_image, self._current_robot_pose
         if (image is not None and scene_graph is not None and self._valid_map_pose(pose)
@@ -1503,7 +1528,7 @@ class AgentPlannerModule(Module, layer=4):
     # ------------------------------------------------------------------
 
     async def _tool_navigate_to(self, x: float, y: float, yaw: float = 0.0, z: float | None = None,
-                                *, run: AgentRun | None = None) -> str:
+                                *, run: AgentRun | None = None, waypoint: bool = False) -> str:
         """Navigate to map coordinates in the global frame."""
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
@@ -1524,7 +1549,10 @@ class AgentPlannerModule(Module, layer=4):
             ),
             frame_id=AGENT_PLANNER_MAP_FRAME_ID,
         )
-        return await self._submit_motion(run, pose=pose)
+        result = await self._submit_motion(run, pose=pose)
+        if run.motion_success and run.clause_ledger and not waypoint:
+            run.clause_ledger.record_arrival(visual=False, robot_pose=self._robot_pos)
+        return result
 
     @staticmethod
     def _enrich_target_modifiers(label: str, instruction: str) -> str:
@@ -1556,29 +1584,42 @@ class AgentPlannerModule(Module, layer=4):
             return matches[0]
         return clean_lbl
 
-    async def _tool_navigate_to_object(self, label: str, *, run: AgentRun | None = None) -> str:
+    async def _tool_navigate_to_object(
+        self, label: str, *, run: AgentRun | None = None, snapshot_id: str = "",
+        reference: dict[str, str] | None = None,
+    ) -> str:
         """Use the same observation preview and visual verification as other semantic requests."""
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
+        enriched = label if reference is not None or run.object_query_instruction else self._enrich_target_modifiers(
+            label, run.instruction,
+        )
+        entry = run.clause_ledger.active_clause() if run.clause_ledger else None
+        if entry and entry.target:
+            requested = parse_object_query(f"find {enriched}")
+            expected = parse_object_query(f"find {entry.target}")
+            if not requested or not expected or requested.label not in expected.label:
+                return _json.dumps({
+                    "success": False, "reason": "target_out_of_order",
+                    "next_target": entry.target, "clause_id": entry.clause_id,
+                }, ensure_ascii=False)
+            enriched = entry.target
         run.motion_attempted, run.motion_success = True, False
-        enriched = self._enrich_target_modifiers(label, run.instruction) if not run.object_query_instruction else label
-        instruction = run.object_query_instruction or f"find {enriched}"
-        result = await self._submit_motion(run, instruction=instruction)
-        if run.motion_success:
-            run.object_confirmed = True
-            run.completed_targets.append({
-                "label": enriched or label,
-                "position": [round(float(v), 3) for v in self._robot_pos],
-            })
-        return result
+        run.object_confirmed = False
+        instruction = run.object_query_instruction if reference is None else ""
+        instruction = instruction or f"find {enriched}"
+        return await self._submit_motion(
+            run, instruction=instruction, expect_target=True, snapshot_id=snapshot_id, reference=reference,
+        )
 
     async def _submit_motion(self, run: AgentRun, *, pose: PoseStamped | None = None,
-                             instruction: str = "") -> str:
+                             instruction: str = "", expect_target: bool = False, snapshot_id: str = "",
+                             reference: dict[str, str] | None = None) -> str:
         with self._run_lock:
             if not self._run_is_current(run) or self._motion_was_superseded(run):
                 raise asyncio.CancelledError
-            if run.follow_ref is not None:
+            if run.follow_ref is not None or run.persistent_task:
                 return _json.dumps({"accepted": False, "reason": "task_active"})
             planner = self._backends.get("SemanticPlannerModule") if self._backends else None
             if planner is None:
@@ -1588,28 +1629,48 @@ class AgentPlannerModule(Module, layer=4):
             run.planner = planner
             result = (planner.submit_owned_pose(pose, run.instruction, run.run_id,
                                                 expected_revision=run.planner_revision) if pose is not None
-                      else planner.submit_owned_instruction(instruction, run.run_id,
-                                                            expected_revision=run.planner_revision))
+                      else planner.submit_owned_instruction(
+                          instruction, run.run_id, expected_revision=run.planner_revision,
+                          **({"snapshot_id": snapshot_id} if snapshot_id else {}),
+                          **({"reference": reference} if reference is not None else {}),
+                      ))
             run.motion_submitted = result.get("owned") is True
+            if run.motion_submitted and run.domain_completion_reported:
+                # Cancellation now belongs to the semantic task, not the finished native leg.
+                run.domain_task_id = run.domain_task_type = ""
+                run.domain_completion_reported = False
+                run.state, run.summary, run.failure_reason = "running", "", ""
         while True:
             if not self._run_is_current(run):
                 raise asyncio.CancelledError
             if result.get("state") == "SUPERSEDED":
                 raise asyncio.CancelledError
             if result.get("terminal") is True:
-                run.motion_success = result.get("success") is True
                 if run.follow_submitted and str(result.get("state") or "").lower() == "cancelled":
                     raise asyncio.CancelledError
+                if expect_target and result.get("success") is True:
+                    target = result.get("confirmed_target")
+                    if target is None:
+                        result = {**result, "success": False, "state": "TARGET_UNCONFIRMED",
+                                  "reason": "arrival_without_visual_confirmation"}
+                    else:
+                        run.completed_targets.append(target)
+                        run.object_confirmed = True
+                        if run.clause_ledger:
+                            run.clause_ledger.record_arrival(visual=True, robot_pose=target.get("robot_position"))
+                run.motion_success = result.get("success") is True
                 return _json.dumps(result)
             await asyncio.sleep(0.05)
             result = planner.owned_instruction_status(run.run_id)
 
     async def _tool_navigate_to_deg(self, x: float, y: float, yaw_deg: float = 0.0,
-                                   z: float | None = None, *, run: AgentRun) -> str:
-        return await self._tool_navigate_to(x, y, math.radians(yaw_deg), z, run=run)
+                                   z: float | None = None, *, run: AgentRun, waypoint: bool = False) -> str:
+        return await self._tool_navigate_to(x, y, math.radians(yaw_deg), z, run=run, waypoint=waypoint)
 
-    async def _tool_find_object(self, target: str, *, run: AgentRun) -> str:
-        return await self._tool_navigate_to_object(target, run=run)
+    async def _tool_find_object(
+        self, target: str, *, run: AgentRun, snapshot_id: str = "", reference: dict[str, str] | None = None,
+    ) -> str:
+        return await self._tool_navigate_to_object(target, run=run, snapshot_id=snapshot_id, reference=reference)
 
     def _start_owned_follow(
         self,
@@ -1698,32 +1759,123 @@ class AgentPlannerModule(Module, layer=4):
             return f"Found {len(matches)}: {', '.join(positions)}"
         return f"'{label}' not visible"
 
-    def _tool_query_memory(self, text: str) -> str:
-        """Query spatial memory for a previously seen location."""
-        if self._backends is None or self._backends.vector_memory is None:
-            return "Vector memory not available"
+    def review_memory(
+        self, snapshot_id: str, site: str, relative: str = "", after: str = "",
+        since: float | None = None, as_of: float | None = None, detail: bool = False,
+        similar: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+    ) -> dict[str, Any]:
+        """Revisit a selected region in the current map's archive without starting an Agent run."""
+        history = self._tool_query_memory(
+            "", snapshot_id="" if similar else snapshot_id, similar_to=snapshot_id if similar else "",
+            site=site, relative=relative, after=after, since=since, as_of=as_of,
+            detail=detail, exclude_sites=exclude_sites, all_frames=all_frames,
+        )
+        error = history.get("error")
+        if error in ("snapshot_unavailable", "site_unavailable"):
+            raise ValueError("memory_reference_not_found")
+        if error:
+            raise ValueError(error)
+        return history
+
+    @skill(output_schema={"type": "object"}, read_only=True)
+    def plan_search(
+        self, target: str, snapshot_id: str = "", site: str = "", run_id: str = "",
+        other_snapshot_id: str = "", other_site: str = "",
+    ) -> dict:
+        """Plan a search from recorded visits and past attempts without moving or confirming a target.
+        Pass snapshot_id and site to inspect a detection, plus other_snapshot_id and other_site to
+        compare a second one. run_id filters earlier task receipts.
+        """
+        memory = self._world_tools.get_memory()
+        selections = []
+        if snapshot_id or site or other_snapshot_id or other_site:
+            selections.append((snapshot_id, site))
+            if other_snapshot_id or other_site:
+                selections.append((other_snapshot_id, other_site))
+            if not all(photo and subject for photo, subject in selections):
+                return {"error": "include_snapshot_id_and_site"}
+            if len(set(selections)) != len(selections):
+                return {"error": "choose_two_sightings"}
+        refs = memory.sighting_refs(selections)
+        if "error" in refs:
+            return refs
+        feedback = []
+        companions: list[dict[str, Any]] = []
+        if selections:
+            store = self._conversation_store()
+            records = store.read_robot_memory(layer="episodic", domain="robot", owner_id=robot_owner(), visual_refs=refs)
+            first = refs["views"][0]
+            for note in records["memories"]:
+                cited = note["visual_refs"]
+                if "identity_relation" not in cited:
+                    continue
+                other = next(v for v in cited["views"] if (v["snapshot_id"], v["site"]) !=
+                             (first["snapshot_id"], first["site"]))
+                feedback.append({
+                    "id": note["id"], "relation": cited["identity_relation"], "source": "operator",
+                    "updated_at": note["updated_at"],
+                    "other": {key: other[key] for key in ("snapshot_id", "site", "ts", "session_id", "sequence")},
+                })
+            if len(selections) == 1:
+                # Keep a direct link to the selected photo for each extra view.
+                known = {
+                    (r["other"]["snapshot_id"], r["other"]["site"]): r["other"]
+                    for r in feedback if r["relation"] == "same"
+                }
+                companions = sorted(known.values(), key=lambda v: (v["ts"], v["sequence"]), reverse=True)[:2]
+                if len(companions) == 2:
+                    pair = store.read_robot_memory(
+                        layer="episodic", domain="robot", owner_id=robot_owner(),
+                        visual_refs={**refs, "views": companions},
+                    )
+                    for note in pair["memories"]:
+                        if note["visual_refs"].get("identity_relation") == "different":
+                            feedback.append({
+                                "id": note["id"], "relation": "different", "source": "operator",
+                                "updated_at": note["updated_at"], "between": companions,
+                            })
+        return search_plan(
+            memory, target, run_id=run_id, sightings=refs["views"], feedback=feedback, companions=companions,
+        )
+
+    def _tool_query_memory(
+        self, text: str, snapshot_id: str = "", after: str = "", as_of: float | None = None,
+        similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
+        relative: str = "", detail: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+    ) -> dict:
+        """Read historical views and keep fuzzy location hints separate from sightings."""
+        memory = self._world_tools.get_memory()
+        history = memory.recall(
+            text, snapshot_id=snapshot_id, after=after, as_of=as_of, similar_to=similar_to,
+            timeline=timeline, since=since, site=site, relative=relative, detail=detail, exclude_sites=exclude_sites or (),
+            all_frames=all_frames,
+        )
+        if (timeline or all_frames or site or relative or detail or exclude_sites or since is not None
+                or snapshot_id or after or similar_to or as_of is not None
+                or self._backends is None or self._backends.vector_memory is None):
+            return history
         raw = self._backends.vector_memory.query_location(text)
         result = _json.loads(raw) if isinstance(raw, str) else raw
         if not result.get("found"):
-            return f"No memory match for '{text}'"
+            return history
         best = result["best"]
         coordinates_are_safe = (
             result.get("navigable") is True
             and result.get("semantic_encoder_ready") is True
             and result.get("degraded") is False
         )
-        if not coordinates_are_safe:
-            labels = best.get("labels", "")
-            return (
-                f"Found a query-only memory match for '{text}'"
-                f" (score={best['score']:.2f}, labels={labels}); "
-                "coordinates are withheld because semantic memory is degraded"
-            )
-        return (
-            f"Found: ({best['x']:.1f}, {best['y']:.1f}, "
-            f"{best.get('z', 0.0):.1f}) score={best['score']:.2f} "
-            f"labels={best.get('labels', '')}"
-        )
+        hint = {"labels": best.get("labels", ""), "score": best.get("score", 0),
+                "query_only": not coordinates_are_safe}
+        if coordinates_are_safe:
+            hint["observed_from"] = [best["x"], best["y"], best.get("z", 0.0)]
+            view = memory.match_snapshot(best)
+            if view is not None:
+                hint["snapshot_id"] = view.snapshot_id
+                if not memory.can_revisit(view, text):
+                    hint["query_only"] = True
+                    hint["reason"] = "site_changed"
+        history["vector_hint"] = hint
+        return history
 
     def _tool_say(self, text: str, *, run: AgentRun | None = None) -> str:
         """Emit a short message for the operator."""

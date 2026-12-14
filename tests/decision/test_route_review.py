@@ -57,6 +57,14 @@ def test_visited_nodes_spacing_floors():
     assert restored.get_visited_node(1).rejected_branches == ["east_hall_dead_end"]
 
 
+def test_uniform_history_spacing():
+    assert select_uniform_history(range(16), 4) == [0, 5, 10, 15]
+    assert select_uniform_history(range(9), 4) == [0, 2, 5, 8]
+    assert select_uniform_history(range(16), 4, key_indices=(0, 4, 4)) == [0, 4, 10, 15]
+    assert select_uniform_history(range(16), 4, key_indices=(11,)) == [0, 5, 11, 15]
+    assert select_uniform_history(range(16), 1) == [15]
+
+
 def test_uniform_history_keeps_start():
     seq = list(range(10))
     picked = select_uniform_history(seq, max_frames=4, key_indices=(3,))

@@ -39,6 +39,44 @@ def _scene_graph(labels: list[str]) -> SceneGraph:
 # 1. Instantiation & Ports
 # ===========================================================================
 
+class TestImageModel(unittest.TestCase):
+    def test_registered_image_encoder(self):
+        from lingtu.assembly.host.plugin_catalog import install_builtin_plugin_catalog
+        from memory.modules.vector import VectorMemoryModule
+        from perception.encoding.clip_encoder import CLIPEncoder
+        from perception.encoding.mobileclip_encoder import MobileCLIPEncoder
+
+        install_builtin_plugin_catalog()
+        for name, encoder in (("mobileclip", MobileCLIPEncoder), ("clip", CLIPEncoder)):
+            with self.subTest(backend=name), patch.object(encoder, "load_model"), patch.object(
+                encoder, "encode_text", return_value=np.ones((1, 512))
+            ):
+                memory = VectorMemoryModule(encoder_model_name="ViT-B/16", encoder_device="cpu")
+                self.assertTrue(memory._init_registry_encoder(name))
+                self.assertEqual(memory._encoder._model_name, "ViT-B/16")
+                self.assertEqual(memory._encoder._device, "cpu")
+                self.assertEqual(memory.image_model, f"{name}:ViT-B/16:512")
+
+    def test_local_image_weights(self):
+        from perception.encoding.mobileclip_encoder import MobileCLIPEncoder
+
+        # Stop at the library boundary, before any weights are opened.
+        library = types.SimpleNamespace(create_model_and_transforms=MagicMock(side_effect=StopIteration))
+        with patch.dict(sys.modules, {"open_clip": library, "torch": types.SimpleNamespace()}), patch(
+            "glob.glob", return_value=["cached-base32"]
+        ):
+            for model, requested, expected in (
+                ("ViT-B/32", "openai", "cached-base32"),
+                ("ViT-B/32", "specified-path", "specified-path"),
+                ("ViT-B/16", "openai", "openai"),
+            ):
+                with self.subTest(model=model, requested=requested):
+                    encoder = MobileCLIPEncoder(model_name=model, pretrained=requested, device="cpu")
+                    with self.assertRaises(StopIteration):
+                        encoder.load_model()
+                    self.assertEqual(library.create_model_and_transforms.call_args.kwargs["pretrained"], expected)
+
+
 class TestVectorMemoryInstantiation(unittest.TestCase):
     """Test VectorMemoryModule creation and configuration."""
 
@@ -258,6 +296,39 @@ class TestVectorMemoryEncoderSelection(unittest.TestCase):
         self.assertEqual(vector.dtype, np.float32)
         self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=5)
         self.assertEqual(module.health()["encoder_type"], "sentence_transformers")
+
+    def test_reuses_query_embedding(self):
+        module = self._module()
+        sentence_transformers = types.ModuleType("sentence_transformers")
+        encoded = []
+
+        class SentenceTransformer:
+            def __init__(self, _model_name):
+                pass
+
+            def encode(self, text, normalize_embeddings=False):
+                encoded.append(text)
+                embedding = np.zeros(384, dtype=np.float32)
+                embedding[0] = 1.0
+                return embedding
+
+        sentence_transformers.SentenceTransformer = SentenceTransformer
+        with (
+            patch("memory.modules.vector.get", side_effect=KeyError),
+            patch("runtime.plugin_seed.seed_registered_plugins"),
+            patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}),
+        ):
+            module._init_encoder()
+            self.assertFalse(json.loads(module.query_location("find chair"))["found"])
+            module._store_snapshot(["chair"])
+            self.assertTrue(json.loads(module.query_location("find chair"))["found"])
+            self.assertEqual(encoded, ["find chair", "chair"])
+
+            module._init_encoder()
+            module.query_location("find chair")
+            module.query_location("find table")
+            module.query_location("find chair")
+            self.assertEqual(encoded, ["find chair", "chair", "find chair", "find table", "find chair"])
 
     def test_missing_encoders_use_lexical_hash(self):
         module = self._module()

@@ -229,6 +229,36 @@ def test_new_frame_received_during_model_call_is_used_after_reply(harness):
     assert h.statuses[-1] == "COMPLETED"
 
 
+def test_crop_keeps_source_depth(harness, monkeypatch):
+    h = harness
+    h.reach()
+    mod = h.module
+    mod._visual_search = True
+    mod._visual_grounded_targets["chair-1"] = mod._verification.target
+    replies = []
+    received = threading.Event()
+
+    def verify_crop(*_args):
+        h.observe(100.7)
+        return {"verdict": "match", "prob": 0.99, "margin": 0.1, "full_sub_bbox": [5, 5, 20, 20]}
+
+    def depth_context(_state, obs):
+        depth = 1.0 if obs.source_ts == 100.1 else 6.0
+        return 1.0, np.full((32, 32), depth, np.float32), 1.0
+
+    def receive(response):
+        replies.append(json.loads(response.text))
+        received.set()
+
+    monkeypatch.setattr(mod, "_fast_vision", SimpleNamespace(verify_crop=verify_crop))
+    monkeypatch.setattr(mod, "_target_depth_context", depth_context)
+    monkeypatch.setattr(mod, "_on_verification_response", receive)
+    h.observe(100.1)
+    assert received.wait(1.0)
+    assert mod._latest_observation.source_ts == 100.7
+    assert replies[0]["verdict"] == "match"
+
+
 def test_visible_mismatch_finishes_without_reporting_success(harness):
     h = harness
     h.reach()

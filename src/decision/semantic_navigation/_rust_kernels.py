@@ -8,7 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_core, load_vision_fn
 
 
 def _py_project_patch_world_points(
@@ -23,6 +23,7 @@ def _py_project_patch_world_points(
     map_from_camera: np.ndarray,
     min_depth: float = 0.35,
     max_depth: float = 20.0,
+    depth_scale: float = 1.0,
 ) -> np.ndarray:
     mat = np.asarray(map_from_camera, dtype=np.float64)
     if mat.shape != (4, 4) or not np.isfinite(mat).all():
@@ -31,6 +32,8 @@ def _py_project_patch_world_points(
     x0_p, x1_p = max(0, iu_c - rad), min(w, iu_c + rad + 1)
     y0_p, y1_p = max(0, iv_c - rad), min(h, iv_c + rad + 1)
     patch = np.asarray(depth_f32[y0_p:y1_p, x0_p:x1_p], dtype=np.float64)
+    if depth_scale != 1.0:
+        patch = patch * float(depth_scale)
     ys, xs = np.nonzero(np.isfinite(patch) & (patch >= min_depth) & (patch <= max_depth))
     if ys.size == 0:
         return np.empty((0, 3), dtype=np.float64)
@@ -55,6 +58,7 @@ def _py_project_visual_point_coords(
     min_z: float | None = None,
     max_z: float | None = None,
     max_depth_iqr_m: float | None = 0.85,
+    depth_scale: float = 1.0,
 ) -> tuple[tuple[float, float, float], tuple[int, int, int, int]] | None:
     if depth_f32 is None or depth_f32.ndim != 2 or fx <= 0.0 or fy <= 0.0:
         return None
@@ -73,7 +77,7 @@ def _py_project_visual_point_coords(
             (min(w, iu + rad + 1) - max(0, iu - rad))
             * (min(h, iv + rad + 1) - max(0, iv - rad)),
         )
-        pts = _py_project_patch_world_points(iu, iv, rad, depth_f32, fx, fy, cx, cy, mat, min_depth, max_depth)
+        pts = _py_project_patch_world_points(iu, iv, rad, depth_f32, fx, fy, cx, cy, mat, min_depth, max_depth, depth_scale)
         if pts.shape[0] >= 5 and (pts.shape[0] / patch_area) >= 0.05:
             world_pts = pts
             break
@@ -88,7 +92,7 @@ def _py_project_visual_point_coords(
             if iv <= dy // 2:
                 continue
             up_pts = _py_project_patch_world_points(
-                iu, max(0, iv - dy), 12, depth_f32, fx, fy, cx, cy, mat, min_depth, max_depth
+                iu, max(0, iv - dy), 12, depth_f32, fx, fy, cx, cy, mat, min_depth, max_depth, depth_scale
             )
             if up_pts.shape[0] == 0:
                 continue
@@ -142,6 +146,7 @@ def _py_project_bbox_target_coords(
     max_depth: float = 20.0,
     min_z: float | None = None,
     max_z: float | None = None,
+    depth_scale: float = 1.0,
 ) -> tuple[tuple[float, float, float], tuple[int, int, int, int]] | None:
     if depth_f32 is None or depth_f32.ndim != 2 or fx <= 0.0 or fy <= 0.0:
         return None
@@ -161,6 +166,8 @@ def _py_project_bbox_target_coords(
     iy0 = max(y0, int(round(y0 + 0.15 * bh))) if bh >= 8 else y0
     iy1 = min(y1, int(round(y1 - 0.15 * bh))) if bh >= 8 else y1
     patch = np.asarray(depth_f32[iy0:iy1, ix0:ix1], dtype=np.float64)
+    if depth_scale != 1.0:
+        patch = patch * float(depth_scale)
     ys, xs = np.nonzero(np.isfinite(patch) & (patch >= min_depth) & (patch <= max_depth))
     if ys.size == 0:
         return None
@@ -180,10 +187,15 @@ def _py_project_bbox_target_coords(
     ds = ds[z_mask]
     selected = world_pts
     if ds.size >= 5:
-        p15, p20, p75 = np.percentile(ds, [15.0, 20.0, 75.0])
+        p10, p15, p20, p75 = np.percentile(ds, [10.0, 15.0, 20.0, 75.0])
         if (p75 - p20) > 0.70:
             fg_mask = ds <= (p15 + 0.60)
             if int(np.count_nonzero(fg_mask)) >= 5:
+                selected = world_pts[fg_mask]
+        elif (p75 - p10) > 0.70:
+            fg_mask = ds <= (p10 + 0.60)
+            min_fg = max(5, (int(ds.size) * 8 + 99) // 100)
+            if int(np.count_nonzero(fg_mask)) >= min_fg:
                 selected = world_pts[fg_mask]
     world_pt = np.median(selected, axis=0)
     if not np.isfinite(world_pt).all():
@@ -603,6 +615,13 @@ _fn_cluster_rooms = load_vision_fn("cluster_room_nodes", _py_cluster_room_nodes)
 _fn_nearest_visited = load_vision_fn("nearest_visited_node", _py_nearest_visited_node)
 _fn_visited_metrics = load_vision_fn("visited_node_metrics", _py_visited_node_metrics)
 _fn_cosine_top_k = load_vision_fn("cosine_top_k", _py_cosine_top_k)
+_cls_scene_memory_core = load_vision_fn("SceneMemoryCore", None)
+_NATIVE_FNS: dict[str, Any] = {
+    "project_view_candidates": load_vision_fn("project_view_candidates", None),
+    "annotate_som_bgr": load_vision_fn("annotate_som_bgr", None),
+    "render_frontier_collage": load_vision_fn("render_frontier_collage", None),
+    "extract_hue_proposals": load_vision_fn("extract_hue_proposals", None),
+}
 
 
 def project_patch_world_points(*args: Any, **kwargs: Any) -> np.ndarray:
@@ -663,3 +682,33 @@ def cosine_top_k(*args: Any, **kwargs: Any) -> list[tuple[int, float]]:
     """Return top-K cosine similarity indices and scores."""
     fn = _py_cosine_top_k if is_vision_core_disabled() else _fn_cosine_top_k
     return fn(*args, **kwargs)
+
+
+def get_vision_fn(name: str) -> Any | None:
+    """Return native PyO3 function ``name`` when ``lingtu_vision_core`` is enabled."""
+    if is_vision_core_disabled():
+        return None
+    fn = _NATIVE_FNS.get(name)
+    if fn is not None:
+        return fn
+    mod = load_vision_core()
+    return getattr(mod, name, None) if mod is not None else None
+
+
+def create_scene_memory_core(
+    room_names: list[str],
+    room_weight_entries: list[tuple[str, list[tuple[str, float]]]],
+    target_affinities: list[tuple[str, list[tuple[str, float]]]],
+    target_synonyms: list[tuple[str, str]],
+    max_nodes: int = 96,
+) -> Any | None:
+    """Create a Rust SceneMemoryCore instance when enabled, or None for Python fallback."""
+    if is_vision_core_disabled() or _cls_scene_memory_core is None:
+        return None
+    return _cls_scene_memory_core(
+        room_names,
+        room_weight_entries,
+        target_affinities,
+        target_synonyms,
+        int(max_nodes),
+    )

@@ -9,7 +9,7 @@ Usage:
 
     class MyEncoder:
         def encode_image(self, image: np.ndarray) -> np.ndarray: ...
-        def encode_text(self, text: str) -> np.ndarray: ...
+        def encode_text(self, texts: list[str]) -> np.ndarray: ...
 
     encoder: EncoderProtocol = MyEncoder()
     assert isinstance(encoder, EncoderProtocol)  # runtime_checkable
@@ -42,13 +42,13 @@ class EncoderProtocol(Protocol):
         """
         ...
 
-    def encode_text(self, text: str) -> Any:
-        """Encode a text string into a feature vector.
+    def encode_text(self, texts: list[str]) -> Any:
+        """Encode a batch of strings into one feature vector per string.
 
         Args:
-            text: Natural language query string.
+            texts: Natural language queries.
 
         Returns:
-            L2-normalized feature vector of shape (D,), or empty array on failure.
+            L2-normalized feature matrix of shape (N, D), or empty array on failure.
         """
         ...

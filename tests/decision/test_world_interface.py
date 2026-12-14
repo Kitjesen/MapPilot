@@ -145,8 +145,27 @@ def test_dynamic_standoff_and_multigoal_evaluator():
 
     r_small = dynamic_standoff_radii(small, robot, 0.72)
     r_tv = dynamic_standoff_radii(elevated_tv, robot, 0.72)
+    r_high_tv = dynamic_standoff_radii(ObjectTarget("o2b", "television", (3.0, 1.0, 1.89)), robot, 0.72)
+    r_bed = dynamic_standoff_radii(ObjectTarget("o3", "bed", (3.0, 0.0, 0.45)), robot, 0.72)
+    r_fridge = dynamic_standoff_radii(ObjectTarget("o4", "refrigerator", (3.0, 0.0, 1.35)), robot, 0.72)
     assert r_small[0] == pytest.approx(0.72)
-    assert len(r_tv) == 4 and r_tv[-1] > 1.5
+    assert len(r_tv) == 4 and r_tv[0] == pytest.approx(0.98) and max(r_tv) <= 1.35
+    assert r_high_tv[0] == pytest.approx(1.18) and r_high_tv[1] < r_high_tv[0] and max(r_high_tv) <= 1.35
+    assert max(r_bed) <= 1.45 and max(r_fridge) <= 1.45
+
+    stand_tv = ObjectTarget("o2c", "television", (3.0, 1.0, 1.03))
+    r_stand_tv = dynamic_standoff_radii(stand_tv, robot, 0.72)
+    assert len(r_stand_tv) == 4 and r_stand_tv[0] == pytest.approx(1.05) and 0.72 in r_stand_tv and max(r_stand_tv) <= 1.35
+
+    high_lamp = ObjectTarget("o2d", "desklamp", (3.0, 1.0, 1.52))
+    r_high_lamp = dynamic_standoff_radii(high_lamp, robot, 0.72)
+    assert r_high_lamp[0] == pytest.approx(1.26) and max(r_high_lamp) <= 1.35
+    tall_lamp = ObjectTarget("o2e", "desklamp", (3.0, 1.0, 1.17))
+    r_tall_lamp = dynamic_standoff_radii(tall_lamp, robot, 0.72)
+    assert r_tall_lamp[0] == pytest.approx(1.20) and max(r_tall_lamp) <= 1.35
+    low_lamp = ObjectTarget("o2f", "desklamp", (3.0, 1.0, 0.92))
+    r_low_lamp = dynamic_standoff_radii(low_lamp, robot, 0.72)
+    assert r_low_lamp[0] == pytest.approx(0.72)
 
     reachable = [{"x": 0.0, "y": 0.0, "z": round(i * 0.25, 2)} for i in range(25)]
     objects = [
@@ -250,6 +269,17 @@ def test_factory_workshop_assess_single_and_compound(tmp_path: Path):
     assert len(comp_res["subgoals"]) == 2
     assert comp_res["subgoals"][0]["nearest_target_name"] == "equip_cart_manual_east"
     assert comp_res["subgoals"][1]["nearest_target_name"] == "storage_0"
+    assert comp_res["subgoals"][1]["verified"] is True
+
+    # Recorded factory run: a drawer cart was reported as the warehouse rack.
+    compound_report["completed_targets"][1].update(x=57.781, y=42.771)
+    (tmp_path / "rgbd-explore-report.json").write_text(json.dumps(compound_report), encoding="utf-8")
+    result = assess(tmp_path, target_preset="compound_cart_rack")
+    rack = result["subgoals"][1]
+    assert rack["surface_dist_m"] == 13.519
+    assert rack["agent_confirmed"] is True
+    assert rack["verified"] is False and result["ok"] is False
+    assert "compound_subgoal_failed:storage_rack" in result["blockers"]
 
 
 # Verify scene memory Rust vs Python parity, including MIN_CONFIRMED_HITS=2 gating.
@@ -461,3 +491,52 @@ def test_video_render_disables_physics_only(tmp_path: Path, monkeypatch: pytest.
         )
     assert seen_flags == ["0"]
     assert os.environ.get("LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY") == "1"
+
+
+# Close-up changing_view re-observation prioritizes wider standoffs before base distance.
+def test_changing_view_steps_back_when_close():
+    import time
+
+    from decision.modules.semantic_planner import SemanticPlannerModule
+    from decision.semantic_navigation.observation import ObservationRequest
+    from decision.semantic_navigation.verification import TargetVerification
+
+    mod = SemanticPlannerModule(
+        map_query=SimpleNamespace(),
+        allow_live_mapless=True,
+        visual_search=True,
+        approach_distance=0.72,
+        scene_graph_max_age_s=0.0,
+    )
+    now = time.time()
+    target = ObjectTarget("tv-1", "television", (3.0, 0.0, 1.03))
+    robot = PoseStamped(Pose(Vector3(2.28, 0.0, 0.87), Quaternion.from_yaw(0.0)), frame_id="map", ts=now)
+    mod._current_instruction = "find the television"
+    mod._current_robot_pose = robot
+    mod._visual_grounded_targets["tv-1"] = target
+    state = TargetVerification(
+        "task-1",
+        mod._symbolic_llm_instruction_epoch,
+        "find the television",
+        target,
+        now,
+        now + 60.0,
+    )
+    state.state = "repositioning"
+    state.viewpoints = [(3.0, 0.72, 0.87)]
+    mod._verification = state
+    req = ObservationRequest(mod._symbolic_llm_instruction_epoch, "find the television", target, robot, "task-1")
+    mod._pending_observation = req
+    mod._finish_target_verification = lambda *_a, **_kw: None
+
+    seen_dists: list[float] = []
+
+    def _preview(px: float, py: float, _pz: float):
+        seen_dists.append(round(math.hypot(px - 3.0, py - 0.0), 3))
+        return {"feasible": False, "start_valid": True, "frame_id": "map", "path": []}
+
+    mod._select_observation_goal(req, _preview)
+    assert seen_dists and seen_dists[0] >= 1.05
+    close_idx = min(i for i, d in enumerate(seen_dists) if d < 0.85)
+    wide_idx = max(i for i, d in enumerate(seen_dists) if d >= 1.05)
+    assert wide_idx < close_idx

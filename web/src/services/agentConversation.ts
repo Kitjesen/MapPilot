@@ -346,6 +346,9 @@ async function request(url: string, body?: object, timeout = 15_000, method = bo
       conversation_active: '会话仍有执行中的任务，请先结束任务并等待停止确认。',
       conversation_archived: '此会话已归档，恢复后可以继续对话。',
       share_empty: '暂无可分享的已结束对话。',
+      memory_reference_not_found: '当前地图中找不到这张照片或所选位置。原聊天记录仍可查看。',
+      region_unavailable: '这张照片没有可单独查看的物体区域。',
+      image_encoder_unavailable: '当前未启用图像编码器，仍可查看原位置的记录。',
       workspace_not_found: '工作区不存在',
       workspace_unavailable: '工作区不可用',
     }
@@ -355,6 +358,44 @@ async function request(url: string, body?: object, timeout = 15_000, method = bo
   }
   if (!data || typeof data !== 'object') throw new Error('会话服务返回了无效数据。')
   return data
+}
+
+export type MemoryQuery = {
+  snapshot_id: string
+  site: string
+  relative: 'before' | 'through' | 'after' | ''
+  detail?: boolean
+  similar?: boolean
+  all_frames?: boolean
+  exclude_sites?: string[]
+  since?: number
+  as_of?: number
+  after?: string
+}
+
+export type SightingPair = {
+  target: string
+  snapshot_id: string
+  site: string
+  other_snapshot_id: string
+  other_site: string
+}
+
+export function compareSightings(pair: SightingPair) {
+  return request(`/api/v1/agent/search-plan?${new URLSearchParams(pair)}`)
+}
+
+export function reviewMemory(query: MemoryQuery) {
+  const params = new URLSearchParams({ snapshot_id: query.snapshot_id, site: query.site })
+  if (query.detail) params.set('detail', 'true')
+  if (query.similar) params.set('similar', 'true')
+  if (query.all_frames) params.set('all_frames', 'true')
+  if (query.relative) params.set('relative', query.relative)
+  for (const site of query.exclude_sites ?? []) params.append('exclude_sites', site)
+  if (query.since != null) params.set('since', String(query.since))
+  if (query.as_of != null) params.set('as_of', String(query.as_of))
+  if (query.after) params.set('after', query.after)
+  return request(`/api/v1/agent/memory?${params}`)
 }
 
 export function isConversationAttachment(value: unknown): value is ConversationAttachment {
@@ -638,7 +679,7 @@ export const conversationToolNames: Record<string, string> = {
   forget_bot_memory: '忘记 Bot 记忆',
   skill_view: '读取技能',
   navigate_to: '前往目标位置', navigate_to_object: '前往目标物体', navigate_to_deg: '转向目标方向',
-  find_object: '查找物体', detect_object: '识别物体', query_memory: '查询记忆', ask_user: '补充信息', done: '提交结果',
+  find_object: '查找物体', detect_object: '识别物体', query_memory: '查询记忆', plan_search: '查找建议', ask_user: '补充信息', done: '提交结果',
   list_saved_maps: '查询地图库', inspect_saved_map: '检查地图状态', view_saved_map: '查看三维地图',
   find_inspection_points: '查找巡检点', get_inspection_status: '巡检状态', preview_map_edits: '预览点云编辑',
   save_map_copy: '另存地图', set_navigation_region: '保存导航区域',
