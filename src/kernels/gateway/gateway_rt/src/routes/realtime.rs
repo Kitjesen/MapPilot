@@ -64,7 +64,12 @@ pub async fn sse_events(
                             } else {
                                 ev.event.as_str()
                             };
-                            let envelope = json!({
+                            let top_fields = if matches!(event_type, "global_path" | "local_path") {
+                                ev.data.as_object().cloned()
+                            } else {
+                                None
+                            };
+                            let mut envelope = json!({
                                 "type": event_type,
                                 "schema_version": 1,
                                 "event_id": ev.seq,
@@ -72,6 +77,11 @@ pub async fn sse_events(
                                 "ts": unix_now_s(),
                                 "data": ev.data,
                             });
+                            if let (Some(dst), Some(src)) = (envelope.as_object_mut(), top_fields) {
+                                for (k, v) in src {
+                                    dst.entry(k).or_insert(v);
+                                }
+                            }
                             let sse = Event::default()
                                 .id(ev.seq.to_string())
                                 .data(envelope.to_string());

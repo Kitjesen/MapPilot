@@ -314,7 +314,7 @@ function snapshotOdometry(snapshot: StateResponse): OdometryEvent | null {
       : null,
     frame_id: optionalString(raw.frame_id),
     child_frame_id: optionalString(raw.child_frame_id),
-    ts: finiteNumber(raw.ts),
+    ts: finiteNumber(raw.ts ?? raw.stamp_s),
   }
 }
 

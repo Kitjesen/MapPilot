@@ -2106,21 +2106,80 @@ impl GatewayState {
         (scan_pts, map_pts, epoch, seq, fresh)
     }
 
+    fn parse_map_odom_tf(v: &Value) -> Option<([f64; 3], [f64; 4])> {
+        if v.is_null() || v.get("valid").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let pose = v.get("pose").filter(|p| p.is_object());
+        let tx = json_f64(v, "tx").or_else(|| pose.and_then(|p| json_f64(p, "x")))?;
+        let ty = json_f64(v, "ty").or_else(|| pose.and_then(|p| json_f64(p, "y")))?;
+        let tz = json_f64(v, "tz").or_else(|| pose.and_then(|p| json_f64(p, "z")))?;
+        let qx = json_f64(v, "qx")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qx")))
+            .unwrap_or(0.0);
+        let qy = json_f64(v, "qy")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qy")))
+            .unwrap_or(0.0);
+        let qz = json_f64(v, "qz")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qz")))
+            .unwrap_or(0.0);
+        let qw = json_f64(v, "qw")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qw")))
+            .unwrap_or(1.0);
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+        if !norm.is_finite() || norm < 1e-9 {
+            return None;
+        }
+        Some(([tx, ty, tz], [qx / norm, qy / norm, qz / norm, qw / norm]))
+    }
+
+    fn rotate_vec3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+        let [qx, qy, qz, qw] = q;
+        let [vx, vy, vz] = v;
+        let tx = 2.0 * (qy * vz - qz * vy);
+        let ty = 2.0 * (qz * vx - qx * vz);
+        let tz = 2.0 * (qx * vy - qy * vx);
+        [
+            vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx),
+        ]
+    }
+
+    /// Resolve odometry into `map` frame using `map_odom_tf` when incoming odometry is in `odom`.
+    fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, &str) {
+        let raw_fid = tel.odom.frame_id.trim();
+        if raw_fid.is_empty() || raw_fid == "map" {
+            return (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, "map");
+        }
+        if raw_fid == "odom" {
+            if let Some(([tx, ty, tz], q)) = tel
+                .localization
+                .map_odom_tf
+                .as_ref()
+                .and_then(Self::parse_map_odom_tf)
+            {
+                let p = Self::rotate_vec3(q, [tel.odom.x, tel.odom.y, tel.odom.z]);
+                let fwd = Self::rotate_vec3(q, [tel.odom.yaw.cos(), tel.odom.yaw.sin(), 0.0]);
+                let yaw = fwd[1].atan2(fwd[0]);
+                return (tx + p[0], ty + p[1], tz + p[2], yaw, "map");
+            }
+        }
+        (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_fid)
+    }
+
     fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
-        let frame_id = if tel.odom.frame_id.is_empty() {
-            "map"
-        } else {
-            &tel.odom.frame_id
-        };
+        let (x, y, z, yaw, frame_id) = Self::resolved_odom_pose(tel);
         json!({
-            "x": tel.odom.x,
-            "y": tel.odom.y,
-            "z": tel.odom.z,
-            "yaw": tel.odom.yaw,
+            "x": x,
+            "y": y,
+            "z": z,
+            "yaw": yaw,
             "vx": tel.odom.vx,
             "vy": tel.odom.vy,
             "wz": tel.odom.wz,
             "frame_id": frame_id,
+            "ts": tel.odom.stamp_s,
             "stamp_s": tel.odom.stamp_s,
             "fresh": tel.odom.is_fresh(freshness),
             "age_ms": tel.odom.age_ms(),
@@ -2221,9 +2280,38 @@ impl GatewayState {
         let can_relocalize =
             loc.saved_map_relocalization_supported.unwrap_or(false) && has_odometry;
 
+        let reloc_active = loc
+            .relocalization_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("RELOCALIZING"))
+            || upper_state == "RELOCALIZING";
+        let normalized_state = if reloc_active {
+            "relocalizing"
+        } else if ready {
+            "ready"
+        } else if is_tracking && pose_fresh {
+            "tracking"
+        } else if matches!(
+            upper_state.as_str(),
+            "LOST" | "DIVERGED" | "FAILED" | "ERROR"
+        ) {
+            "lost"
+        } else if matches!(upper_state.as_str(), "DEGRADED" | "WARN" | "WARNING") {
+            "degraded"
+        } else if !has_odometry {
+            "no_odometry"
+        } else if matches!(
+            upper_state.as_str(),
+            "UNINIT" | "UNINITIALIZED" | "INIT" | "INITIALIZING"
+        ) {
+            "initializing"
+        } else {
+            "unknown"
+        };
+
         let mut payload = json!({
             "schema_version": 1,
-            "state": loc.state,
+            "state": normalized_state,
             "reported_state": loc.state,
             "ready": ready,
             "has_odometry": has_odometry,
@@ -2246,10 +2334,10 @@ impl GatewayState {
             "track_against_map_supported": loc.track_against_map_supported,
             "track_against_map_enabled": loc.track_against_map_enabled,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "fresh": loc_fresh,
             "pose_fresh": pose_fresh,
@@ -2355,10 +2443,10 @@ impl GatewayState {
             "yunzhuo": yunzhuo,
             "robot": odom_json,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "localization": localization,
             "navigation": navigation,
@@ -2764,4 +2852,51 @@ fn build_follow_runtime(
         FollowRuntime::new(follow_cfg, detector, appearance, vlm, sink),
         remote,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odom_transforms_into_map_frame_with_valid_tf() {
+        let mut tel = LiveTelemetry::default();
+        tel.odom.x = 1.0;
+        tel.odom.y = 0.0;
+        tel.odom.z = 0.44;
+        tel.odom.yaw = 0.25;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.stamp_s = 1234.5;
+
+        // Without TF, frame stays "odom" so callers do not treat raw odom as map.
+        let raw = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(raw["frame_id"], "odom");
+        assert_eq!(raw["ts"], 1234.5);
+
+        // With 90 deg CCW map->odom TF at (10, 20, 2), (1, 0, 0.44) -> (10, 21, 2.44).
+        let half = std::f64::consts::FRAC_PI_4;
+        tel.localization.map_odom_tf = Some(json!({
+            "valid": true,
+            "tx": 10.0,
+            "ty": 20.0,
+            "tz": 2.0,
+            "qx": 0.0,
+            "qy": 0.0,
+            "qz": half.sin(),
+            "qw": half.cos(),
+        }));
+        let mapped = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(mapped["frame_id"], "map");
+        assert!((mapped["x"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        assert!((mapped["y"].as_f64().unwrap() - 21.0).abs() < 1e-6);
+        assert!((mapped["z"].as_f64().unwrap() - 2.44).abs() < 1e-6);
+        assert!(
+            (mapped["yaw"].as_f64().unwrap() - (std::f64::consts::FRAC_PI_2 + 0.25)).abs() < 1e-6
+        );
+
+        // Invalid TF falls back to raw odom frame.
+        tel.localization.map_odom_tf = Some(json!({"valid": false, "tx": 0.0, "ty": 0.0, "tz": 0.0}));
+        let fallback = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(fallback["frame_id"], "odom");
+    }
 }

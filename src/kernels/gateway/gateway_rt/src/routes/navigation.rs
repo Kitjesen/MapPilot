@@ -578,6 +578,53 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
     )
 }
 
+fn plan_preview_json(
+    plan: &crate::state::PlanPreviewOutcome,
+    requested_goal: [f64; 3],
+    ts: f64,
+) -> Value {
+    let distance_m: f64 = plan
+        .path
+        .windows(2)
+        .map(|seg| {
+            let dx = seg[1][0] - seg[0][0];
+            let dy = seg[1][1] - seg[0][1];
+            let dz = seg[1][2] - seg[0][2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum();
+    let path: Vec<Value> = plan
+        .path
+        .iter()
+        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+        .collect();
+    let reasons = if plan.reason.is_empty() {
+        json!([])
+    } else {
+        json!([plan.reason])
+    };
+    json!({
+        "schema_version": 1,
+        "ok": true,
+        "read_only": true,
+        "motion_published": false,
+        "frame_id": "map",
+        "feasible": plan.feasible,
+        "start_valid": plan.start_valid,
+        "reason": plan.reason,
+        "reasons": reasons,
+        "elapsed_ms": plan.elapsed_ms,
+        "planner": plan.planner,
+        "start": {"x": plan.start[0], "y": plan.start[1], "z": plan.start[2]},
+        "goal": {"x": requested_goal[0], "y": requested_goal[1], "z": requested_goal[2]},
+        "path": path,
+        "path_points": plan.path.len(),
+        "count": plan.path.len(),
+        "distance_m": distance_m,
+        "ts": ts,
+    })
+}
+
 pub async fn post_nav_plan(
     State(state): State<Arc<GatewayState>>,
     JsonBody(req): JsonBody<PlanPreviewRequest>,
@@ -606,23 +653,7 @@ pub async fn post_nav_plan(
     match res {
         Ok(Ok(plan)) => json_response(
             StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "read_only": true,
-                "motion_published": false,
-                "feasible": plan.feasible,
-                "start_valid": plan.start_valid,
-                "reason": plan.reason,
-                "reasons": if plan.reason.is_empty() { json!([]) } else { json!([plan.reason]) },
-                "elapsed_ms": plan.elapsed_ms,
-                "planner": plan.planner,
-                "start": {"x": plan.start[0], "y": plan.start[1], "z": plan.start[2]},
-                "goal": {"x": plan.goal[0], "y": plan.goal[1], "z": plan.goal[2]},
-                "path": plan.path.iter().map(|p| json!({"x": p[0], "y": p[1], "z": p[2]})).collect::<Vec<_>>(),
-                "path_points": plan.path.len(),
-                "ts": unix_now_s(),
-            }),
+            plan_preview_json(&plan, [x, y, z], unix_now_s()),
         ),
         Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "plan_preview_failed", err),
         Err(err) => error_response(
@@ -703,15 +734,7 @@ pub async fn post_nav_goal_candidate(
             } else {
                 vec![plan.reason.clone()]
             };
-            let preview = json!({
-                "ok": true,
-                "feasible": plan.feasible,
-                "start_valid": plan.start_valid,
-                "reason": plan.reason,
-                "elapsed_ms": plan.elapsed_ms,
-                "planner": plan.planner,
-                "path_points": plan.path.len(),
-            });
+            let preview = plan_preview_json(&plan, [x, y, z], ts);
             json_response(
                 StatusCode::OK,
                 json!({
@@ -1289,5 +1312,33 @@ pub async fn post_explore_directed_clear(
             "directed_clear_error",
             format!("directed clear failed: {err}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PlanPreviewOutcome;
+
+    #[test]
+    fn plan_preview_includes_map_frame_and_endpoints() {
+        let plan = PlanPreviewOutcome {
+            feasible: true,
+            start_valid: true,
+            reason: "ok".to_owned(),
+            elapsed_ms: 1.25,
+            planner: "octoplanner3d_rs".to_owned(),
+            start: [1.0, 2.0, 0.45],
+            goal: [4.0, 6.0, 0.45],
+            path: vec![[1.0, 2.0, 0.45], [4.0, 6.0, 0.45]],
+        };
+        let out = plan_preview_json(&plan, [4.0, 6.0, 0.45], 100.0);
+        assert_eq!(out["frame_id"], "map");
+        assert_eq!(out["feasible"], true);
+        assert_eq!(out["start"]["x"], 1.0);
+        assert_eq!(out["goal"]["y"], 6.0);
+        assert_eq!(out["path"].as_array().map(Vec::len), Some(2));
+        assert_eq!(out["count"], 2);
+        assert!((out["distance_m"].as_f64().unwrap() - 5.0).abs() < 1e-6);
     }
 }

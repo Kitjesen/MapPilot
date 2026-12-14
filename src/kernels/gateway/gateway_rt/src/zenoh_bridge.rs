@@ -1556,6 +1556,9 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
     let odom_sub = session
         .declare_typed_subscriber::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos)
         .ok();
+    let tf_sub = session
+        .declare_typed_subscriber::<msg::TFMessage>(topics::TF.wire_key, topics::TF.qos)
+        .ok();
     let nav_sub = session
         .declare_typed_subscriber::<msg::NavigationState>(
             topics::NAV_STATE.wire_key,
@@ -1651,6 +1654,30 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
     while !stop.load(Ordering::Relaxed) {
         let mut dirty = false;
+
+        if let Some(sub) = &tf_sub {
+            if let Ok(Some((tf_msg, _, _))) = sub.take_latest() {
+                for t in &tf_msg.transforms {
+                    let parent = t.header.frame_id.trim();
+                    let child = t.child_frame_id.trim();
+                    if parent == "map" && child == "odom" {
+                        let mut tel = state.telemetry.write();
+                        tel.localization.map_odom_tf = Some(json!({
+                            "valid": true,
+                            "tx": t.transform.translation.x,
+                            "ty": t.transform.translation.y,
+                            "tz": t.transform.translation.z,
+                            "qx": t.transform.rotation.x,
+                            "qy": t.transform.rotation.y,
+                            "qz": t.transform.rotation.z,
+                            "qw": t.transform.rotation.w,
+                        }));
+                        dirty = true;
+                        break;
+                    }
+                }
+            }
+        }
 
         if let Some(sub) = &odom_sub {
             if let Ok(Some((odom, _, _))) = sub.take_latest() {
@@ -1799,24 +1826,62 @@ fn run_subscription_loop(domain_id: i32, stop: Arc<AtomicBool>, state: Arc<Gatew
 
         if let Some(sub) = &global_path_sub {
             if let Ok(Some((path, _, _))) = sub.take_latest() {
-                let pts = path
+                let frame_id = if path.header.frame_id.is_empty() {
+                    "map".to_owned()
+                } else {
+                    path.header.frame_id.clone()
+                };
+                let stamp_s = path.header.stamp.sec as f64
+                    + (path.header.stamp.nanosec as f64) * 1e-9;
+                let pts: Vec<[f64; 3]> = path
                     .poses
                     .iter()
                     .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
                     .collect();
+                let json_pts: Vec<Value> = pts
+                    .iter()
+                    .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+                    .collect();
                 state.telemetry.write().nav.global_path = pts;
+                state.emit_event(
+                    "global_path",
+                    json!({
+                        "points": json_pts,
+                        "frame_id": frame_id,
+                        "stamp_s": if stamp_s > 0.0 { stamp_s } else { unix_now_s() },
+                    }),
+                );
                 dirty = true;
             }
         }
 
         if let Some(sub) = &local_path_sub {
             if let Ok(Some((path, _, _))) = sub.take_latest() {
-                let pts = path
+                let frame_id = if path.header.frame_id.is_empty() {
+                    "map".to_owned()
+                } else {
+                    path.header.frame_id.clone()
+                };
+                let stamp_s = path.header.stamp.sec as f64
+                    + (path.header.stamp.nanosec as f64) * 1e-9;
+                let pts: Vec<[f64; 3]> = path
                     .poses
                     .iter()
                     .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
                     .collect();
+                let json_pts: Vec<Value> = pts
+                    .iter()
+                    .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+                    .collect();
                 state.telemetry.write().nav.local_path = pts;
+                state.emit_event(
+                    "local_path",
+                    json!({
+                        "points": json_pts,
+                        "frame_id": frame_id,
+                        "stamp_s": if stamp_s > 0.0 { stamp_s } else { unix_now_s() },
+                    }),
+                );
                 dirty = true;
             }
         }
