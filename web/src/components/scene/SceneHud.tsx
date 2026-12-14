@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
-import { Camera, ChevronDown, Compass, Crosshair, Gamepad2, Info, Layers2, LocateFixed, Map as MapIcon, MapPin, MapPinned, Maximize2, Minus, Plus, RefreshCw, Route, Save, UserCheck } from 'lucide-react'
+import { Camera, ChevronDown, Command, Compass, Crosshair, Gamepad2, Info, Layers, Layers2, LocateFixed, Map as MapIcon, MapPin, MapPinned, Maximize2, Minus, Plus, RefreshCw, Route, Ruler, Save, Square, UserCheck, Video } from 'lucide-react'
 import type { CameraMediaStatus, OdometryEvent, ProductName, RobotStatusEvent } from '../../types'
 import type { MotionTelemetryStream } from '../../services/motionTelemetryStream.ts'
 import { freshScenePose, projectScenePose } from '../../services/sceneTelemetry.ts'
@@ -10,6 +10,8 @@ import type { ElevationLayerState } from '../scene3d/layers/elevationLayer.ts'
 import type { MapFloorLevel } from '../scene3d/goalPicking.ts'
 import type { NativeTraversabilityLayerState } from '../scene3d/layers/traversabilityLayer.ts'
 import type { SafetyEnvelope } from '../scene3d/layers/safetyEnvelope.ts'
+import type { CameraViewMode } from '../scene3d/cameraRig.ts'
+import type { SpatialRulerMetrics } from '../scene3d/layers/spatialRuler.ts'
 import { formatTelemetryValue, type SceneLayers } from './sceneFormat.ts'
 import styles from '../SceneView.module.css'
 
@@ -139,6 +141,19 @@ export interface SceneHudProps {
   activeFloorIndex?: number | null
   robotFloorIndex?: number | null
   onSelectFloor?: (floor: MapFloorLevel | null) => void
+  explodedView?: boolean
+  onToggleExplodedView?: () => void
+  cameraViewMode?: CameraViewMode
+  onToggleChaseCam?: () => void
+  rulerMode?: boolean
+  rulerMetrics?: SpatialRulerMetrics | null
+  rulerPointCount?: number
+  onToggleRuler?: () => void
+  onClearRuler?: () => void
+  onOpenCommandPalette?: () => void
+  hasActiveGoal?: boolean
+  activeGoalFloorLabel?: string | null
+  onStopActiveGoal?: () => void
   notificationBell?: ReactNode
   teleopDock?: ReactNode
 }
@@ -480,11 +495,22 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
     onOpenSavedMap, onGlobalRelocalize, onToggleQuickReloc, onOpenLocalizationDrawer, onOpenLocationsDrawer,
     onRecenterRobot, onToggleTopView, onFitMap, onZoomIn, onZoomOut,
     mapFloors = [], activeFloorIndex = null, robotFloorIndex = null, onSelectFloor,
+    explodedView = false, onToggleExplodedView,
+    cameraViewMode = 'orbit', onToggleChaseCam,
+    rulerMode = false, rulerMetrics = null, rulerPointCount = 0, onToggleRuler, onClearRuler,
+    onOpenCommandPalette,
+    hasActiveGoal = false, activeGoalFloorLabel = null, onStopActiveGoal,
     notificationBell, teleopDock,
   } = props
 
   const showSpatialRail = !mapEditing && !stairEditing && !inspectorOpen && !(drawerOpen && !observe)
   const orderedFloors = mapFloors.length >= 2 ? [...mapFloors].reverse() : []
+  const showStatusIsland = !mapEditing && !stairEditing && (
+    rulerMode
+    || explodedView
+    || cameraViewMode === 'chase'
+    || (hasActiveGoal && !observe)
+  )
 
   return (
     <>
@@ -686,6 +712,56 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
         />
       )}
 
+      {showStatusIsland && (
+        <div className={styles.statusIsland} role="status" aria-live="polite" onPointerDown={event => event.stopPropagation()}>
+          {rulerMode ? (
+            <>
+              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
+              <span className={styles.islandText}>
+                {rulerMetrics
+                  ? `${rulerMetrics.directDistanceM.toFixed(2)}m · ΔZ ${rulerMetrics.deltaZM >= 0 ? '+' : ''}${rulerMetrics.deltaZM.toFixed(2)}m · ${rulerMetrics.slopeDeg.toFixed(1)}°`
+                  : rulerPointCount === 1 ? '点选第二点' : '点选两点测距'}
+              </span>
+              {rulerPointCount > 0 && onClearRuler && (
+                <button type="button" className={styles.islandBtn} onClick={onClearRuler}>清空</button>
+              )}
+              {onToggleRuler && (
+                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleRuler}>完成</button>
+              )}
+            </>
+          ) : explodedView ? (
+            <>
+              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
+              <span className={styles.islandText}>分层展开</span>
+              {onToggleExplodedView && (
+                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleExplodedView}>合拢</button>
+              )}
+            </>
+          ) : cameraViewMode === 'chase' ? (
+            <>
+              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
+              <span className={styles.islandText}>追尾视角</span>
+              {onToggleChaseCam && (
+                <button type="button" className={styles.islandBtn} onClick={onToggleChaseCam}>退出</button>
+              )}
+            </>
+          ) : (
+            <>
+              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
+              <span className={styles.islandText}>
+                {activeGoalFloorLabel ? `前往 ${activeGoalFloorLabel}` : '导航中'}
+                {selectedGoalDistance != null && Number.isFinite(selectedGoalDistance) ? ` · ${selectedGoalDistance.toFixed(1)}m` : ''}
+              </span>
+              {onStopActiveGoal && (
+                <button type="button" className={styles.islandBtnDanger} onClick={onStopActiveGoal}>
+                  <Square size={11} aria-hidden="true" /><span>停止</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {showSpatialRail && (
         <aside className={styles.spatialRail} aria-label="视角与楼层控制" onPointerDown={event => event.stopPropagation()}>
           {orderedFloors.length >= 2 && onSelectFloor && (
@@ -693,7 +769,7 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
               <button
                 type="button"
                 className={styles.railFloorBtn}
-                aria-pressed={activeFloorIndex === null}
+                aria-pressed={activeFloorIndex === null && !explodedView}
                 title="显示全部楼层"
                 onClick={() => onSelectFloor(null)}
               >
@@ -704,7 +780,7 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
                   key={floor.index}
                   type="button"
                   className={styles.railFloorBtn}
-                  aria-pressed={activeFloorIndex === floor.index}
+                  aria-pressed={activeFloorIndex === floor.index && !explodedView}
                   title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
                   onClick={() => onSelectFloor(floor)}
                 >
@@ -714,15 +790,42 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
                   )}
                 </button>
               ))}
+              {onToggleExplodedView && (
+                <>
+                  <span className={styles.railDivider} aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={styles.railBtn}
+                    aria-pressed={explodedView}
+                    aria-label={explodedView ? '合拢楼层' : '分层展开'}
+                    title={explodedView ? '合拢楼层 (E)' : '分层展开 (E)'}
+                    onClick={onToggleExplodedView}
+                  >
+                    <Layers size={16} aria-hidden="true" />
+                  </button>
+                </>
+              )}
             </div>
           )}
-          {(onRecenterRobot || onToggleTopView || onFitMap || onZoomIn || onZoomOut) && (
+          {(onRecenterRobot || onToggleChaseCam || onToggleTopView || onFitMap || onZoomIn || onZoomOut) && (
             <div className={styles.railGroup} role="group" aria-label="视角控制">
+              {onToggleChaseCam && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={cameraViewMode === 'chase'}
+                  aria-label="追尾视角"
+                  title="追尾视角 (V)"
+                  onClick={onToggleChaseCam}
+                >
+                  <Video size={16} aria-hidden="true" />
+                </button>
+              )}
               {onRecenterRobot && (
                 <button
                   type="button"
                   className={styles.railBtn}
-                  aria-pressed={followRobot}
+                  aria-pressed={followRobot && cameraViewMode !== 'chase'}
                   aria-label="居中跟随"
                   title="居中跟随 (R)"
                   onClick={onRecenterRobot}
@@ -774,6 +877,33 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
                   onClick={onZoomOut}
                 >
                   <Minus size={16} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+          {(onToggleRuler || onOpenCommandPalette) && (
+            <div className={styles.railGroup} role="group" aria-label="空间工具">
+              {onToggleRuler && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-pressed={rulerMode}
+                  aria-label="三维测距"
+                  title="三维测距 (M)"
+                  onClick={onToggleRuler}
+                >
+                  <Ruler size={16} aria-hidden="true" />
+                </button>
+              )}
+              {onOpenCommandPalette && (
+                <button
+                  type="button"
+                  className={styles.railBtn}
+                  aria-label="快捷命令"
+                  title="快捷命令 (Ctrl+K)"
+                  onClick={onOpenCommandPalette}
+                >
+                  <Command size={15} aria-hidden="true" />
                 </button>
               )}
             </div>

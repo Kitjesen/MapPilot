@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Crosshair, LocateFixed, MapPinned, Navigation, Pencil, Route, Save, X } from 'lucide-react'
+import { Crosshair, Layers, LocateFixed, MapPinned, Navigation, Pencil, Route, Ruler, Save, Video, X } from 'lucide-react'
 import type { Locale } from '../i18n'
 import type {
   AgentTaskStatusResponse,
@@ -85,10 +85,13 @@ import { ConfirmModal, PromptModal } from './Modal'
 import { Scene3D, type BinaryCloudStream, type EgoCausalStatus, type Scene3DHandle, type Scene3DLayers } from './Scene3D'
 import type { SceneContextMenuHit } from './scene3d/useScenePointers.ts'
 import { SceneHud } from './scene/SceneHud.tsx'
+import { CommandPalette, type PaletteCommand } from './scene/CommandPalette.tsx'
 import { GoalConfirmCard } from './scene/GoalConfirmCard.tsx'
 import { RouteDraftCard } from './scene/RouteDraftCard.tsx'
 import { SceneInspector } from './scene/SceneInspector.tsx'
 import type { CameraPipState } from './scene/CameraPip.tsx'
+import type { CameraViewMode } from './scene3d/cameraRig.ts'
+import { computeSpatialRulerMetrics, type RulerPoint3D } from './scene3d/layers/spatialRuler.ts'
 import {
   shouldShowSavedMapForProduct,
   showSceneDebugTools,
@@ -264,7 +267,13 @@ function SceneViewComponent(props: SceneViewProps) {
   const [maps, setMaps] = useState<MapInfo[]>([])
   const [mapListStatus, setMapListStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [pointSize, setPointSize] = useState(0.10)
-  const [cloudColorMode, setCloudColorMode] = useState<'structure' | 'height' | 'neutral'>('height')
+  const [cloudColorMode, setCloudColorMode] = useState<'structure' | 'height' | 'neutral'>('structure')
+  const [edlEnabled, setEdlEnabled] = useState(true)
+  const [explodedView, setExplodedView] = useState(false)
+  const [cameraViewMode, setCameraViewMode] = useState<CameraViewMode>('orbit')
+  const [rulerMode, setRulerMode] = useState(false)
+  const [rulerPoints, setRulerPoints] = useState<RulerPoint3D[]>([])
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [cloudHeightModePreference, setCloudHeightModePreference] = useState<'all' | 'follow' | 'fixed' | null>(null)
   const [cloudHeightAboveBase, setCloudHeightAboveBase] = useState(1)
   const [cloudHeightBelowBase, setCloudHeightBelowBase] = useState(1)
@@ -629,6 +638,10 @@ function SceneViewComponent(props: SceneViewProps) {
     prevMapContextRef.current = contextKey
     setCloudHeightModePreference(null)
     setFixedCloudHeight(null)
+    setExplodedView(false)
+    setCameraViewMode('orbit')
+    setRulerMode(false)
+    setRulerPoints([])
     setSavedRoutes([])
     setLocationsOverride(null)
     setSaveStatus(null)
@@ -659,12 +672,14 @@ function SceneViewComponent(props: SceneViewProps) {
     return matching.length === 1 ? matching[0].index : null
   }, [cloudHeightMode, cloudMinZ, cloudMaxZ, mapFloors])
   const handleSelectFloor = useCallback((floor: MapFloorLevel | null) => {
+    setExplodedView(false)
     if (!floor) {
       setCloudHeightModePreference('all')
       return
     }
     const mid = (floor.minZ + floor.maxZ) / 2
     setFollowRobot(false)
+    setCameraViewMode('orbit')
     setCloudHeightModePreference('fixed')
     setFixedCloudHeight({
       epoch: cloudHeightKey,
@@ -675,6 +690,50 @@ function SceneViewComponent(props: SceneViewProps) {
     })
     scene3DRef.current?.focusFloor(floor.z)
   }, [cloudHeightKey])
+
+  const handleToggleExplodedView = useCallback(() => {
+    if (mapFloors.length < 2) return
+    setExplodedView(prev => {
+      const next = !prev
+      if (next) {
+        setCloudHeightModePreference('all')
+        setFollowRobot(false)
+        setCameraViewMode('orbit')
+        setIsTopView(false)
+      }
+      return next
+    })
+  }, [mapFloors.length])
+
+  const handleToggleChaseCam = useCallback(() => {
+    setCameraViewMode(prev => {
+      const next: CameraViewMode = prev === 'chase' ? 'orbit' : 'chase'
+      if (next === 'chase') {
+        setFollowRobot(true)
+        setIsTopView(false)
+      }
+      return next
+    })
+  }, [])
+
+  const handleToggleRuler = useCallback(() => {
+    setRulerMode(prev => {
+      const next = !prev
+      if (!next) setRulerPoints([])
+      return next
+    })
+  }, [])
+
+  const handleClearRuler = useCallback(() => { setRulerPoints([]) }, [])
+
+  const handleRulerPoint = useCallback((x: number, y: number, z: number) => {
+    setRulerPoints(prev => (prev.length >= 2 ? [{ x, y, z }] : [...prev, { x, y, z }]))
+  }, [])
+
+  const rulerMetrics = useMemo(
+    () => (rulerPoints.length === 2 ? computeSpatialRulerMetrics(rulerPoints[0], rulerPoints[1]) : null),
+    [rulerPoints],
+  )
   const pickingPlaneZ = useMemo(() => {
     const support = navigationSupportHeight
     if (cloudHeightMode === 'fixed' && activeFloorIndex !== null && mapFloors[activeFloorIndex]) {
@@ -706,8 +765,12 @@ function SceneViewComponent(props: SceneViewProps) {
       : !telemetryFresh ? '定位已过期'
         : !poseAvailable ? '等待地图位姿' : ''
 
-  const disableFollowRobot = useCallback(() => setFollowRobot(false), [])
+  const disableFollowRobot = useCallback(() => {
+    setFollowRobot(false)
+    setCameraViewMode(prev => (prev === 'chase' ? 'orbit' : prev))
+  }, [])
   const handleGoalConfirmed = useCallback(() => {
+    setExplodedView(false)
     setFollowRobot(true)
     if (
       cloudHeightMode === 'fixed'
@@ -1238,11 +1301,13 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const handleRecenterRobot = useCallback(() => {
     setFollowRobot(true)
+    setCameraViewMode('orbit')
     setIsTopView(false)
     scene3DRef.current?.resetCamera()
   }, [])
 
   const handleToggleTopView = useCallback(() => {
+    setCameraViewMode('orbit')
     setIsTopView(prev => {
       const next = !prev
       if (next) scene3DRef.current?.topView()
@@ -1253,9 +1318,24 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const handleFitMap = useCallback(() => {
     setFollowRobot(false)
+    setCameraViewMode('orbit')
     setIsTopView(false)
     scene3DRef.current?.fitMap()
   }, [])
+
+  const handleStopActiveGoal = useCallback(() => {
+    void api.cancelNavigation('hud_stop').then(
+      () => showToast('已停止导航', 'info'),
+      (err: unknown) => showToast(api.formatCommandError(err, '停止失败'), 'error'),
+    )
+  }, [showToast])
+
+  const activeGoalFloorLabel = useMemo(() => {
+    if (!hasGoal || path.length === 0 || mapFloors.length < 2) return null
+    const endPt = path[path.length - 1]
+    if (typeof endPt.z !== 'number' || !Number.isFinite(endPt.z)) return null
+    return matchFloorLabel(endPt.z, mapFloors, navigationSupportHeight)
+  }, [hasGoal, mapFloors, navigationSupportHeight, path])
 
   const handleZoomIn = useCallback(() => { scene3DRef.current?.zoomIn() }, [])
   const handleZoomOut = useCallback(() => { scene3DRef.current?.zoomOut() }, [])
@@ -1293,12 +1373,22 @@ function SceneViewComponent(props: SceneViewProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      if (event.defaultPrevented) return
+      const key = event.key.toLowerCase()
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'k') {
+        event.preventDefault()
+        setCommandPaletteOpen(open => !open)
+        return
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target as HTMLElement | null
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
       if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return
-      const key = event.key.toLowerCase()
-      if (key === 'r') {
+      if (key === 'escape' && rulerMode) {
+        event.preventDefault()
+        setRulerMode(false)
+        setRulerPoints([])
+      } else if (key === 'r') {
         event.preventDefault()
         handleRecenterRobot()
       } else if (key === 't') {
@@ -1307,11 +1397,163 @@ function SceneViewComponent(props: SceneViewProps) {
       } else if (key === 'f') {
         event.preventDefault()
         handleFitMap()
+      } else if (key === 'v') {
+        event.preventDefault()
+        handleToggleChaseCam()
+      } else if (key === 'e' && mapFloors.length >= 2) {
+        event.preventDefault()
+        handleToggleExplodedView()
+      } else if (key === 'm') {
+        event.preventDefault()
+        handleToggleRuler()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [handleRecenterRobot, handleToggleTopView, handleFitMap])
+  }, [handleRecenterRobot, handleToggleTopView, handleFitMap, handleToggleChaseCam, handleToggleExplodedView, handleToggleRuler, mapFloors.length, rulerMode])
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const cmds: PaletteCommand[] = []
+    if (mapFloors.length >= 2) {
+      cmds.push({
+        id: 'explode-floors',
+        group: '楼层',
+        label: explodedView ? '合拢楼层' : '建筑分层展开',
+        keywords: 'explode floor 3d 展开 合拢',
+        shortcut: 'E',
+        active: explodedView,
+        icon: <Layers size={14} />,
+        onSelect: handleToggleExplodedView,
+      })
+      cmds.push({
+        id: 'floor-all',
+        group: '楼层',
+        label: '显示全部楼层',
+        keywords: 'all floors 全层',
+        active: activeFloorIndex === null && !explodedView,
+        onSelect: () => handleSelectFloor(null),
+      })
+      for (const floor of [...mapFloors].reverse()) {
+        cmds.push({
+          id: `floor-${floor.index}`,
+          group: '楼层',
+          label: `切换到 ${floor.label}`,
+          keywords: `${floor.label} floor 楼层`,
+          active: activeFloorIndex === floor.index && !explodedView,
+          onSelect: () => handleSelectFloor(floor),
+        })
+      }
+    }
+    cmds.push(
+      {
+        id: 'cam-chase',
+        group: '视角',
+        label: cameraViewMode === 'chase' ? '退出追尾视角' : '开启追尾视角',
+        keywords: 'chase fsd follow 追尾 跟随',
+        shortcut: 'V',
+        active: cameraViewMode === 'chase',
+        icon: <Video size={14} />,
+        onSelect: handleToggleChaseCam,
+      },
+      {
+        id: 'cam-recenter',
+        group: '视角',
+        label: '居中跟随机器人',
+        keywords: 'recenter robot 居中 跟随',
+        shortcut: 'R',
+        active: followRobot && cameraViewMode !== 'chase',
+        icon: <Crosshair size={14} />,
+        onSelect: handleRecenterRobot,
+      },
+      {
+        id: 'cam-top',
+        group: '视角',
+        label: isTopView ? '恢复透视视角' : '切换俯视视角',
+        keywords: 'top view 俯视',
+        shortcut: 'T',
+        active: isTopView,
+        onSelect: handleToggleTopView,
+      },
+      {
+        id: 'cam-fit',
+        group: '视角',
+        label: '缩放查看全图',
+        keywords: 'fit map 全图',
+        shortcut: 'F',
+        onSelect: handleFitMap,
+      },
+      {
+        id: 'tool-ruler',
+        group: '工具',
+        label: rulerMode ? '结束三维测距' : '开启三维测距',
+        keywords: 'ruler measure distance slope 测距 坡度',
+        shortcut: 'M',
+        active: rulerMode,
+        icon: <Ruler size={14} />,
+        onSelect: handleToggleRuler,
+      },
+      {
+        id: 'visual-edl',
+        group: '渲染',
+        label: edlEnabled ? '关闭立体轮廓增强' : '开启立体轮廓增强',
+        keywords: 'edl shading outline 轮廓 立体',
+        active: edlEnabled,
+        onSelect: () => setEdlEnabled(v => !v),
+      },
+      {
+        id: 'color-structure',
+        group: '渲染',
+        label: '切换建筑结构配色',
+        keywords: 'structure palette 结构 建筑',
+        active: cloudColorMode === 'structure',
+        onSelect: () => setCloudColorMode('structure'),
+      },
+      {
+        id: 'color-height',
+        group: '渲染',
+        label: '切换高度色阶配色',
+        keywords: 'height rainbow 高度',
+        active: cloudColorMode === 'height',
+        onSelect: () => setCloudColorMode('height'),
+      },
+      {
+        id: 'open-layers',
+        group: '面板',
+        label: '打开图层设置',
+        keywords: 'layers 图层',
+        onSelect: () => { setDrawerOpen(false); setInspectorOpen(true) },
+      },
+      {
+        id: 'open-maps',
+        group: '面板',
+        label: '打开地图管理',
+        keywords: 'maps 地图',
+        onSelect: () => openWorkspaceTool('maps'),
+      },
+      {
+        id: 'open-locations',
+        group: '面板',
+        label: '打开常用位置',
+        keywords: 'locations 位置',
+        onSelect: () => openWorkspaceTool('locations'),
+      },
+    )
+    if (modeCaps.canRelocalize && !observe) {
+      cmds.push({
+        id: 'open-reloc',
+        group: '定位',
+        label: '打开手动重定位',
+        keywords: 'relocalize 定位 重定位',
+        onSelect: () => openWorkspaceTool('localization'),
+      })
+    }
+    return cmds
+  }, [
+    activeFloorIndex, cameraViewMode, cloudColorMode, edlEnabled, explodedView, followRobot,
+    handleFitMap, handleRecenterRobot, handleSelectFloor, handleToggleChaseCam,
+    handleToggleExplodedView, handleToggleRuler, handleToggleTopView, isTopView, mapFloors,
+    modeCaps.canRelocalize, observe, openWorkspaceTool, rulerMode,
+  ])
 
   const handleClearTrail = useCallback(() => {
     trailBufferRef.current = { key: trailKey, points: [] }
@@ -1720,6 +1962,19 @@ function SceneViewComponent(props: SceneViewProps) {
               activeFloorIndex={activeFloorIndex}
               robotFloorIndex={robotFloorIndex}
               onSelectFloor={handleSelectFloor}
+              explodedView={explodedView}
+              onToggleExplodedView={handleToggleExplodedView}
+              cameraViewMode={cameraViewMode}
+              onToggleChaseCam={handleToggleChaseCam}
+              rulerMode={rulerMode}
+              rulerMetrics={rulerMetrics}
+              rulerPointCount={rulerPoints.length}
+              onToggleRuler={handleToggleRuler}
+              onClearRuler={handleClearRuler}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              hasActiveGoal={hasGoal}
+              activeGoalFloorLabel={activeGoalFloorLabel}
+              onStopActiveGoal={handleStopActiveGoal}
               notificationBell={notificationBell}
             />
 
@@ -1825,6 +2080,14 @@ function SceneViewComponent(props: SceneViewProps) {
               routeDraftPoints={modeCaps.canUseRoutes && navigationSelectionMode === 'route' && showRouteDraft ? routeDraft.points : undefined}
               onCanvasContextMenu={setContextMenu}
               egoCausalStatus={egoCausalStatus}
+              edlEnabled={edlEnabled}
+              explodedView={explodedView}
+              cameraViewMode={cameraViewMode}
+              activeFloorIndex={activeFloorIndex}
+              robotFloorIndex={robotFloorIndex}
+              rulerMode={rulerMode}
+              rulerPoints={rulerPoints}
+              onRulerPoint={handleRulerPoint}
             />
 
             {contextMenu && (
@@ -1866,6 +2129,21 @@ function SceneViewComponent(props: SceneViewProps) {
                     setContextMenu(null)
                   }}>
                     <LocateFixed size={14} aria-hidden="true" /><span>重定位</span>
+                  </button>
+                )}
+                <button type="button" role="menuitem" onClick={() => {
+                  setRulerMode(true)
+                  setRulerPoints([{ x: contextMenu.worldX, y: contextMenu.worldY, z: contextMenu.worldZ }])
+                  setContextMenu(null)
+                }}>
+                  <Ruler size={14} aria-hidden="true" /><span>三维测距</span>
+                </button>
+                {mapFloors.length >= 2 && (
+                  <button type="button" role="menuitem" onClick={() => {
+                    handleToggleExplodedView()
+                    setContextMenu(null)
+                  }}>
+                    <Layers size={14} aria-hidden="true" /><span>{explodedView ? '合拢楼层' : '分层展开'}</span>
                   </button>
                 )}
                 <button type="button" role="menuitem" onClick={() => {
@@ -2011,6 +2289,7 @@ function SceneViewComponent(props: SceneViewProps) {
             sceneAssets={showSavedMapInScene ? sceneAssets : null}
             layers={layers}
             liveScanVisible={liveScanVisible}
+            edlEnabled={edlEnabled}
             cloudColorMode={cloudColorMode}
             colorHeightRange={colorHeightRange}
             mapColorHeightRange={mapColorHeightRange}
@@ -2031,6 +2310,7 @@ function SceneViewComponent(props: SceneViewProps) {
             onToggleLayer={toggleLayer}
             onToggleMappingView={() => { setMappingView(v => v === 'coverage' ? 'global' : 'coverage'); setLayers(v => ({ ...v, cloud: true })) }}
             onToggleLiveScan={() => setLiveScanPreference(!liveScanVisible)}
+            onToggleEdl={() => setEdlEnabled(v => !v)}
             onCloudColorModeChange={setCloudColorMode}
             onPointSizeChange={setPointSize}
             onCloudHeightModeChange={setCloudHeightModePreference}
@@ -2046,6 +2326,12 @@ function SceneViewComponent(props: SceneViewProps) {
         )}
       </div>
 
+      <CommandPalette
+        open={commandPaletteOpen}
+        commands={paletteCommands}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+
       <ConfirmModal
         open={deleteTarget !== null}
         title="删除地图"
@@ -2054,6 +2340,12 @@ function SceneViewComponent(props: SceneViewProps) {
         danger
         onConfirm={() => void handleDeleteMap()}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        commands={paletteCommands}
+        onClose={() => setCommandPaletteOpen(false)}
       />
 
       <ConfirmModal

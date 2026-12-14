@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { cloudPointIsVisible } from './layers/layerUtils.ts'
+import { computeFloorExplodeOffset } from './layers/floorExplode.ts'
 
 export type GoalPickMode = 'plane' | 'surface'
 
@@ -15,6 +16,9 @@ export interface PickNavigationOptions {
   camera?: THREE.Camera | null
   viewportHeight?: number
   structuralMeshes?: readonly THREE.Object3D[]
+  mapFloors?: readonly MapFloorLevel[]
+  explodeGap?: number
+  outSurfaceNormal?: THREE.Vector3
 }
 
 const SPATIAL_INDEX_MIN_POINTS = 128
@@ -369,16 +373,22 @@ function collectIndexedHits(
   points: THREE.Points,
   index: SpatialCloudIndex,
   maxRadius: number,
-  camera: THREE.Camera | null | undefined,
-  viewportHeight: number | undefined,
+  options: PickNavigationOptions | undefined,
   out: CandidateHit[],
 ): void {
+  const camera = options?.camera
+  const viewportHeight = options?.viewportHeight
+  const floors = options?.mapFloors
+  const explodeGap = options?.explodeGap ?? 0
+  const maxExplode = floors && floors.length >= 2 && explodeGap > 1e-4
+    ? (Math.min(8, floors.length) - 1) * explodeGap
+    : 0
   const invMat = new THREE.Matrix4().copy(points.matrixWorld).invert()
   const localRay = new THREE.Ray().copy(raycaster.ray).applyMatrix4(invMat)
   const pad = maxRadius + 0.05
   const box = new THREE.Box3(
     new THREE.Vector3(index.minX - pad, index.minY - pad, index.minZ - pad),
-    new THREE.Vector3(index.maxX + pad, index.maxY + pad, index.maxZ + pad),
+    new THREE.Vector3(index.maxX + pad, index.maxY + maxExplode + pad, index.maxZ + pad),
   )
 
   const entryPoint = new THREE.Vector3()
@@ -416,17 +426,24 @@ function collectIndexedHits(
         visited.add(key)
         const cell = index.cells.get(key)
         if (!cell) continue
-        // Quick Y-interval rejection against the ray at this cell's approximate distance.
-        const approxT = tStart + (tEnd - tStart) * frac
-        const rayYAtCell = localRay.origin.y + localRay.direction.y * approxT
-        const yMargin = Math.abs(localRay.direction.y) * index.cellSize * 2.5 + maxRadius + 0.35
-        if (cell.maxY < rayYAtCell - yMargin || cell.minY > rayYAtCell + yMargin) continue
+        // Quick Y-interval rejection for oblique rays; near-vertical rays (e.g. Top View) touch only
+        // a handful of columns and span the full building height, so never cull their cells by single-point Y.
+        const horizDir = Math.hypot(localRay.direction.x, localRay.direction.z)
+        if (horizDir > 0.35) {
+          const approxT = tStart + (tEnd - tStart) * frac
+          const rayYAtCell = localRay.origin.y + localRay.direction.y * approxT
+          const yMargin = (Math.abs(localRay.direction.y) / horizDir) * index.cellSize * 2.5 + maxRadius + 0.45
+          if (cell.maxY + maxExplode < rayYAtCell - yMargin || cell.minY > rayYAtCell + yMargin) continue
+        }
 
         for (let i = 0; i < cell.indices.length; i++) {
           const off = cell.indices[i] * 3
           worldVec.set(arr[off], arr[off + 1], arr[off + 2]).applyMatrix4(points.matrixWorld)
+          const visualY = maxExplode > 0
+            ? worldVec.y + computeFloorExplodeOffset(worldVec.y, floors, explodeGap)
+            : worldVec.y
           const vx = worldVec.x - ro.x
-          const vy = worldVec.y - ro.y
+          const vy = visualY - ro.y
           const vz = worldVec.z - ro.z
           const t = vx * rd.x + vy * rd.y + vz * rd.z
           if (t < 0) continue
@@ -450,6 +467,52 @@ function collectIndexedHits(
   }
 }
 
+/** Fit local plane y = a*x + b*z + c around anchor to align hover reticle to ramps & staircases. */
+function estimateSurfaceNormal(anchor: CandidateHit, outNormal: THREE.Vector3): void {
+  outNormal.set(0, 1, 0)
+  const index = anchor.spatial
+  if (!index) return
+  const posAttr = anchor.points.geometry.getAttribute('position') as THREE.BufferAttribute
+  const arr = posAttr.array as Float32Array | number[]
+  const invMat = new THREE.Matrix4().copy(anchor.points.matrixWorld).invert()
+  const localHit = anchor.vertex.clone().applyMatrix4(invMat)
+  const invCell = 1 / index.cellSize
+  const cx = Math.floor(localHit.x * invCell)
+  const cz = Math.floor(localHit.z * invCell)
+  const rSq = 0.42 * 0.42
+  let sxx = 0, szz = 0, sxz = 0, sxy = 0, szy = 0, count = 0
+
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      const cell = index.cells.get(cellHash(cx + dx, cz + dz))
+      if (!cell) continue
+      for (let i = 0; i < cell.indices.length; i++) {
+        const off = cell.indices[i] * 3
+        const ex = arr[off] - localHit.x
+        const ey = arr[off + 1] - localHit.y
+        const ez = arr[off + 2] - localHit.z
+        if (ex * ex + ey * ey + ez * ez > rSq) continue
+        sxx += ex * ex
+        szz += ez * ez
+        sxz += ex * ez
+        sxy += ex * ey
+        szy += ez * ey
+        count++
+      }
+    }
+  }
+  if (count < 6) return
+  const det = sxx * szz - sxz * sxz
+  if (Math.abs(det) < 1e-5) return
+  const a = (szz * sxy - sxz * szy) / det
+  const b = (sxx * szy - sxz * sxy) / det
+  // Ignore near-vertical wall fits and clamp max visual tilt to 45 deg for clean stair hugging.
+  const slopeMag = Math.hypot(a, b)
+  if (!Number.isFinite(slopeMag) || slopeMag > 1.25) return
+  const scale = slopeMag > 1.0 ? 1.0 / slopeMag : 1.0
+  outNormal.set(-a * scale, 1, -b * scale).normalize()
+}
+
 function pickSurfaceHit(
   raycaster: THREE.Raycaster,
   clouds: THREE.Points[],
@@ -462,7 +525,7 @@ function pickSurfaceHit(
     if (!points.visible) continue
     const spatial = getSpatialIndex(points)
     if (spatial) {
-      collectIndexedHits(raycaster, points, spatial, threshold, options?.camera, options?.viewportHeight, candidates)
+      collectIndexedHits(raycaster, points, spatial, threshold, options, candidates)
       continue
     }
     // Small clouds (< 128 pts, including unit-test fixtures) use exact Three.js Points raycast.
@@ -521,6 +584,9 @@ function pickSurfaceHit(
   let anchor = chosenBucket[0]
   for (let i = 1; i < chosenBucket.length; i++) {
     if (chosenBucket[i].distToRay < anchor.distToRay) anchor = chosenBucket[i]
+  }
+  if (options?.outSurfaceNormal) {
+    estimateSurfaceNormal(anchor, options.outSurfaceNormal)
   }
   if (!anchor.spatial || chosenBucket.length < 3) {
     return anchor.vertex
@@ -582,8 +648,12 @@ export function pickNavigationPoint(
     if (cloudHit) return cloudHit
     return pickStructuralMeshHit(raycaster, options?.structuralMeshes)
   }
-  return raycaster.ray.intersectPlane(
-    new THREE.Plane(new THREE.Vector3(0, 1, 0), -referenceHeight),
+  if (options?.outSurfaceNormal) options.outSurfaceNormal.set(0, 1, 0)
+  const explodeOffset = computeFloorExplodeOffset(referenceHeight, options?.mapFloors, options?.explodeGap ?? 0)
+  const hit = raycaster.ray.intersectPlane(
+    new THREE.Plane(new THREE.Vector3(0, 1, 0), -(referenceHeight + explodeOffset)),
     new THREE.Vector3(),
   )
+  if (hit && explodeOffset > 0) hit.y = referenceHeight
+  return hit
 }

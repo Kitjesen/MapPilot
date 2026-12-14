@@ -57,6 +57,7 @@ export interface SceneInspectorProps {
   sceneAssets?: MapSceneAssets | null
   layers: SceneLayers
   liveScanVisible: boolean
+  edlEnabled?: boolean
   cloudColorMode: 'structure' | 'height' | 'neutral'
   colorHeightRange: { min: number; max: number } | null
   mapColorHeightRange: { min: number; max: number } | null
@@ -77,6 +78,7 @@ export interface SceneInspectorProps {
   onToggleLayer: (key: keyof SceneLayers) => void
   onToggleMappingView: () => void
   onToggleLiveScan: () => void
+  onToggleEdl?: () => void
   onCloudColorModeChange: (mode: 'structure' | 'height' | 'neutral') => void
   onPointSizeChange: (size: number) => void
   onCloudHeightModeChange: (mode: 'all' | 'follow' | 'fixed') => void
@@ -92,11 +94,11 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
     inspectorPanelRef, layerTriggerRef, observe, drawerOpen, inspectorOpen,
     isMappingSession, showGlobalMapping, mappingView, cloud,
     savedMapForScene, savedMapLoadError, sceneAssets, layers,
-    liveScanVisible, cloudColorMode, colorHeightRange, mapColorHeightRange, pointSize,
+    liveScanVisible, edlEnabled = true, cloudColorMode, colorHeightRange, mapColorHeightRange, pointSize,
     cloudHeightMode, cloudMinZ, cloudMaxZ, cloudHeightDomain, cloudHeightAboveBase,
     cloudHeightBelowBase, poseAvailable, robotZ, pendingGoalZ, safetyView,
     onCancelLayerDismiss, onLeaveLayers, onClose, onToggleLayer, onToggleMappingView,
-    onToggleLiveScan, onCloudColorModeChange, onPointSizeChange, onCloudHeightModeChange,
+    onToggleLiveScan, onToggleEdl, onCloudColorModeChange, onPointSizeChange, onCloudHeightModeChange,
     onFixedCloudHeightChange, onCloudHeightAboveChange, onCloudHeightBelowChange,
     onSafetyViewChange, onClearTrail,
   } = props
@@ -181,6 +183,15 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
                 <button type="button" aria-pressed={cloudColorMode === 'neutral'} onClick={() => onCloudColorModeChange('neutral')}>单色</button>
               </div>
             </div>
+            {onToggleEdl && (
+              <div className={styles.cloudColorRow}>
+                <span>立体轮廓</span>
+                <div className={styles.colorModeSwitch} role="group" aria-label="立体轮廓增强">
+                  <button type="button" aria-pressed={edlEnabled} onClick={() => { if (!edlEnabled) onToggleEdl() }}>开启</button>
+                  <button type="button" aria-pressed={!edlEnabled} onClick={() => { if (edlEnabled) onToggleEdl() }}>关闭</button>
+                </div>
+              </div>
+            )}
             {cloudColorMode !== 'neutral' && (
               <div className={styles.cloudHeightLegend} aria-label="高度色阶">
                 <span>≤ {(colorHeightRange?.min ?? CLOUD_HEIGHT_MIN).toFixed(2)} m</span>

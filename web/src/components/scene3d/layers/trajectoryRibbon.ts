@@ -4,6 +4,8 @@ import { GO2_URDF } from '../robot/go2UrdfSpec.ts'
 import { THUNDER_V4_DISPLAY_SCALE, THUNDER_V4_PHYSICAL_SIZE_M } from '../robot/thunderV4ModelSpec.ts'
 import type { SafetyEnvelope } from './safetyEnvelope.ts'
 import type { DisplayPathPoint } from './pathDisplay.ts'
+import type { MapFloorLevel } from '../goalPicking.ts'
+import { FLOOR_EXPLODE_GLSL, MAX_EXPLODE_FLOORS, packFloorElevations } from './floorExplode.ts'
 
 export type TrajectoryRibbonKind = 'global' | 'local' | 'preview' | 'agent'
 export type TrajectoryRibbonTone = 'default' | 'ready' | 'pending' | 'blocked' | 'error'
@@ -48,6 +50,7 @@ interface SmoothedVertex {
   dist: number
   progress: number
   turn: number
+  slope: number
 }
 
 const DARK_PALETTES: Record<TrajectoryRibbonKind, RibbonPalette> = {
@@ -96,18 +99,28 @@ attribute float aSide;
 attribute float aDist;
 attribute float aProgress;
 attribute float aTurn;
+attribute float aSlope;
+
+uniform vec4 uFloorExplode;
+uniform float uFloorZs[${MAX_EXPLODE_FLOORS}];
+${FLOOR_EXPLODE_GLSL}
 
 varying float vSide;
 varying float vDist;
 varying float vProgress;
 varying float vTurn;
+varying float vSlope;
 
 void main() {
   vSide = aSide;
   vDist = aDist;
   vProgress = aProgress;
   vTurn = aTurn;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vSlope = aSlope;
+  vec3 pos = position;
+  int floorCount = int(uFloorExplode.y + 0.5);
+  pos.y += computeFloorExplodeOffset(pos.y, uFloorZs, floorCount, uFloorExplode.x);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }
 `
 
@@ -119,11 +132,13 @@ uniform float uSpatialFreq;
 uniform vec3 uColorOuter;
 uniform vec3 uColorCore;
 uniform vec3 uColorPulse;
+uniform vec3 uColorClimb;
 
 varying float vSide;
 varying float vDist;
 varying float vProgress;
 varying float vTurn;
+varying float vSlope;
 
 void main() {
   float side = abs(vSide);
@@ -141,6 +156,11 @@ void main() {
   float secondary = 0.5 + 0.5 * sin(vDist * 0.52 * 6.2831853 - uPhase * 0.45 * 6.2831853);
   float flow = mix(0.74, 1.0, wave) * mix(0.90, 1.0, secondary);
 
+  // Crisp directional chevron highlight on stairs/ramps so multi-floor climbs read immediately.
+  float chevronCoord = vDist - side * 0.48;
+  float chevron = pow(0.5 + 0.5 * sin(chevronCoord * 3.2 * 6.2831853 - uPhase * 1.4 * 6.2831853), 4.0);
+  float climbMix = smoothstep(0.18, 0.65, vSlope);
+
   // Emerge softly from beneath the robot paws and bloom smoothly into the destination terminus.
   float startFade = smoothstep(0.0, min(0.32, max(0.08, uTotalLength * 0.24)), vDist);
   float endFade = smoothstep(1.0, 0.95, vProgress);
@@ -149,13 +169,14 @@ void main() {
 
   float turnBoost = clamp(vTurn, 0.0, 1.0) * 0.22;
   vec3 baseColor = mix(uColorOuter, uColorCore, clamp(bodyBand * 0.65 + centerSpine * 0.40 + turnBoost, 0.0, 1.0));
-  vec3 finalColor = mix(baseColor, uColorPulse, clamp((centerSpine * 0.42 + bodyBand * 0.28) * wave + tipBloom * 0.65, 0.0, 1.0));
+  baseColor = mix(baseColor, uColorClimb, climbMix * 0.52);
+  vec3 finalColor = mix(baseColor, uColorPulse, clamp((centerSpine * 0.42 + bodyBand * 0.28) * wave + climbMix * chevron * 0.45 + tipBloom * 0.65, 0.0, 1.0));
 
-  float alpha = (outerAura * 0.20 + bodyBand * 0.46 * flow + centerSpine * 0.24 * (0.65 + 0.45 * wave) + tipBloom)
+  float alpha = (outerAura * 0.20 + bodyBand * 0.46 * flow + centerSpine * 0.24 * (0.65 + 0.45 * wave) + climbMix * chevron * 0.16 * bodyBand + tipBloom)
     * startFade * endFade * uOpacity;
 
   if (alpha < 0.004) discard;
-  gl_FragColor = vec4(finalColor, clamp(alpha, 0.0, 0.92));
+  gl_FragColor = vec4(finalColor, clamp(alpha, 0.0, 0.94));
 }
 `
 
@@ -298,6 +319,10 @@ export function smoothTrajectoryPoints(
     const prevTurn = rawTurn[Math.max(0, i - 1)]
     const nextTurn = rawTurn[Math.min(dense.length - 1, i + 1)]
     const smoothTurn = (prevTurn + rawTurn[i] * 2 + nextTurn) * 0.25
+    const prevPt = dense[Math.max(0, i - 1)]
+    const nextPt = dense[Math.min(dense.length - 1, i + 1)]
+    const horizSpan = Math.hypot(nextPt.x - prevPt.x, nextPt.z - prevPt.z)
+    const slope = horizSpan > 0.02 ? Math.min(1, Math.abs(nextPt.y - prevPt.y) / horizSpan * 1.4) : 0
     out[i] = {
       x: dense[i].x,
       y: dense[i].y,
@@ -305,6 +330,7 @@ export function smoothTrajectoryPoints(
       dist: dists[i],
       progress: dists[i] / totalLength,
       turn: smoothTurn,
+      slope,
     }
   }
   return out
@@ -334,7 +360,9 @@ export class TrajectoryRibbonPool {
   private dists = new Float32Array(0)
   private progresses = new Float32Array(0)
   private turns = new Float32Array(0)
+  private slopes = new Float32Array(0)
   private indices = new Uint32Array(0)
+  private readonly floorZs = new Float32Array(MAX_EXPLODE_FLOORS).fill(1e6)
   private lastSignature = ''
   private lastTickMs = 0
   private darkTheme = true
@@ -364,6 +392,9 @@ export class TrajectoryRibbonPool {
         uColorOuter: { value: new THREE.Color(palette.outer) },
         uColorCore: { value: new THREE.Color(palette.core) },
         uColorPulse: { value: new THREE.Color(palette.pulse) },
+        uColorClimb: { value: new THREE.Color(0xf59e0b) },
+        uFloorExplode: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uFloorZs: { value: this.floorZs },
       },
       transparent: true,
       depthTest: true,
@@ -389,6 +420,7 @@ export class TrajectoryRibbonPool {
     this.dists = new Float32Array(vertexCount)
     this.progresses = new Float32Array(vertexCount)
     this.turns = new Float32Array(vertexCount)
+    this.slopes = new Float32Array(vertexCount)
     this.indices = new Uint32Array(indexCount)
     for (let i = 0; i < samples - 1; i++) {
       const v = i * 2
@@ -406,6 +438,7 @@ export class TrajectoryRibbonPool {
     nextGeometry.setAttribute('aDist', new THREE.BufferAttribute(this.dists, 1))
     nextGeometry.setAttribute('aProgress', new THREE.BufferAttribute(this.progresses, 1))
     nextGeometry.setAttribute('aTurn', new THREE.BufferAttribute(this.turns, 1))
+    nextGeometry.setAttribute('aSlope', new THREE.BufferAttribute(this.slopes, 1))
     nextGeometry.setIndex(new THREE.BufferAttribute(this.indices, 1))
     nextGeometry.setDrawRange(0, 0)
     const oldGeometry = this.geometry
@@ -441,6 +474,12 @@ export class TrajectoryRibbonPool {
     if (Math.abs(this.opacityScale - clamped) < 1e-3) return
     this.opacityScale = clamped
     this.syncUniformColors()
+  }
+
+  setFloorExplode(floors: readonly MapFloorLevel[] | undefined, explodeGap: number) {
+    const count = packFloorElevations(floors, this.floorZs)
+    const u = this.material.uniforms.uFloorExplode.value as THREE.Vector4
+    u.set(count >= 2 && Number.isFinite(explodeGap) && explodeGap > 0 ? explodeGap : 0, count, 0, 0)
   }
 
   /** Advance travelling light phase smoothly without phase jumps when velocity changes. */
@@ -608,6 +647,8 @@ export class TrajectoryRibbonPool {
       this.progresses[vRight] = cur.progress
       this.turns[vLeft] = cur.turn
       this.turns[vRight] = cur.turn
+      this.slopes[vLeft] = cur.slope
+      this.slopes[vRight] = cur.slope
     }
 
     const activeVertices = n * 2
@@ -616,10 +657,11 @@ export class TrajectoryRibbonPool {
     const distAttr = this.geometry.getAttribute('aDist') as THREE.BufferAttribute
     const progAttr = this.geometry.getAttribute('aProgress') as THREE.BufferAttribute
     const turnAttr = this.geometry.getAttribute('aTurn') as THREE.BufferAttribute
+    const slopeAttr = this.geometry.getAttribute('aSlope') as THREE.BufferAttribute
     if (typeof posAttr.clearUpdateRanges === 'function') {
       posAttr.clearUpdateRanges()
       posAttr.addUpdateRange(0, activeVertices * 3)
-      for (const attr of [sideAttr, distAttr, progAttr, turnAttr]) {
+      for (const attr of [sideAttr, distAttr, progAttr, turnAttr, slopeAttr]) {
         attr.clearUpdateRanges()
         attr.addUpdateRange(0, activeVertices)
       }
@@ -629,6 +671,7 @@ export class TrajectoryRibbonPool {
     distAttr.needsUpdate = true
     progAttr.needsUpdate = true
     turnAttr.needsUpdate = true
+    slopeAttr.needsUpdate = true
     this.geometry.setDrawRange(0, (n - 1) * 6)
 
     this.group.visible = true
