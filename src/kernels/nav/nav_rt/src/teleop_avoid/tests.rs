@@ -167,6 +167,188 @@ fn dead_end_falls_back_to_stop() {
     assert!(!out.active, "dead-end must not fabricate an unsafe detour: {out:?}");
 }
 
+fn alcove_cloud(face: f32, side: f32, now: f64) -> msg::PointCloud2 {
+    let mut pts = Vec::new();
+    for iz in 2..=7 {
+        let z = iz as f32 * 0.1;
+        for i in -15..=15 {
+            pts.push([face, i as f32 * 0.1, z]);
+        }
+        for i in -24..=(face * 10.0).ceil() as i32 {
+            pts.push([i as f32 * 0.1, side, z]);
+            pts.push([i as f32 * 0.1, -side, z]);
+        }
+    }
+    make_cloud(&pts, now)
+}
+
+// A steady stick at a U-shaped wall must settle, even as scans cross a cell face.
+#[test]
+fn dead_end_settles() {
+    use crate::navd::build_final_eval_input;
+    use lingtu_zenoh_bus::generated::enums::NavigationControlMode;
+
+    let mut cfg = NavdConfig {
+        tick_hz: 100.0,
+        collision_cylinder_radius_m: 0.25,
+        collision_cylinder_offset_m: 0.19,
+        collision_clearance_below_m: 0.10,
+        collision_clearance_above_m: 0.24,
+        turn_half_extents_m: Some([0.43, 0.205]),
+        smoother_x_decel_mps2: Some(4.0),
+        smoother_y_decel_mps2: Some(4.0),
+        ..NavdConfig::default()
+    };
+    cfg.octo_options.support_height_m = 0.35;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+    let stick = LtNavTwist { vx: 0.25, ..Default::default() };
+    let mut measured = LtNavTwist::default();
+    let mut pos = [0.0, 0.0, 0.35];
+    let mut changes = 0;
+    let mut direction = 0.0;
+    let mut brake_ticks = 0;
+    for tick in 0..250 {
+        let now = 1.0 + tick as f64 * 0.01;
+        if tick % 10 == 0 {
+            let face = 0.77 + (0.035 * (tick as f64 * 0.194).sin()) as f32;
+            scene.ingest_cloud([pos[0] + 0.24, pos[1], 0.55], &alcove_cloud(face, 0.53, now), now, now);
+        }
+        let out = planner.assist(stick, pos, 0.0, measured, true, now, &cfg, &mut scene, &fence, None);
+        let input = build_final_eval_input(
+            &cfg, NavigationControlMode::TELEOP_AVOID, false, false, false, false,
+            out.cmd, measured, true, Some((pos, 0.0)), None, out.margin_escaping,
+        );
+        let decision = scene.evaluate_safety(&input, &fence, false, now);
+        planner.observe_safety(stick, &decision, &cfg);
+        if decision.stopped != 0 {
+            brake_ticks += usize::from(linear_speed(out.cmd) > 1e-4);
+        }
+        measured = decision.cmd;
+        if measured.vx.abs() > 0.03 {
+            if measured.vx * direction < 0.0 {
+                changes += 1;
+            }
+            direction = measured.vx.signum();
+        }
+        pos[0] += 0.01 * measured.vx;
+        pos[1] += 0.01 * measured.vy;
+    }
+    assert!(pos[0] > 0.1 && pos[0] < 0.39, "expected an approach and stop: {pos:?}");
+    assert!(changes <= 1 && brake_ticks <= 1, "reversals={changes}, brake ticks={brake_ticks}");
+    assert!(linear_speed(measured) <= 0.03);
+
+    // A later scan puts the stopped front bumper back inside the buffer.
+    let cloud = alcove_cloud(pos[0] as f32 + 0.395, 0.53, 3.5);
+    scene.ingest_cloud([pos[0], pos[1], 0.55], &cloud, 3.5, 3.5);
+    let held = planner.assist(stick, pos, 0.0, measured, true, 3.5, &cfg, &mut scene, &fence, None);
+    assert_eq!(held.cmd, LtNavTwist::default(), "rearmed on a held stick: {held:?}");
+    planner.assist(LtNavTwist::default(), pos, 0.0, measured, true, 3.51, &cfg, &mut scene, &fence, None);
+    let fresh = planner.assist(stick, pos, 0.0, measured, true, 3.52, &cfg, &mut scene, &fence, None);
+    assert!(fresh.margin_escaping && fresh.cmd.vx < 0.0, "fresh input: {fresh:?}");
+}
+
+// Only the safety-limited target describes available motion. The first, small
+// output of the velocity smoother must never be interpreted as a blocked stick.
+#[test]
+fn limited_stick_settles() {
+    let cfg = NavdConfig::default();
+    let stick = LtNavTwist { vx: 0.25, ..Default::default() };
+    for (vx, slowed, hold) in [(0.039, 1, true), (0.039, 0, false), (0.20, 1, false)] {
+        let mut planner = TeleopAvoidPlanner { anchor_yaw: Some(0.0), ..Default::default() };
+        let decision = LtNavCmdSafetyDecision {
+            cmd: LtNavTwist { vx, ..Default::default() },
+            slowed,
+            ..Default::default()
+        };
+        planner.observe_safety(stick, &decision, &cfg);
+        assert_eq!(planner.blocked_stick.is_some(), hold, "vx={vx}, slowed={slowed}");
+    }
+}
+
+fn wide_body_config() -> NavdConfig {
+    let mut cfg = NavdConfig {
+        tick_hz: 100.0,
+        collision_cylinder_radius_m: 0.31,
+        collision_cylinder_offset_m: 0.17,
+        collision_clearance_below_m: 0.05,
+        collision_clearance_above_m: 0.35,
+        turn_half_extents_m: Some([0.55, 0.35]),
+        smoother_x_decel_mps2: Some(4.0),
+        smoother_y_decel_mps2: Some(4.0),
+        smoother_yaw_decel_rad_s2: Some(4.0),
+        teleop_max_yaw_rate: 1.0,
+        ..NavdConfig::default()
+    };
+    cfg.octo_options.support_height_m = 0.39;
+    cfg
+}
+
+// An oblique approach can make the first steering side infeasible. Repeatedly
+// favouring it over the selected arc reverses yaw every one or two ticks.
+#[test]
+fn steering_side_settles() {
+    let cfg = wide_body_config();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+    let stick = LtNavTwist { vx: 0.2584, ..Default::default() };
+    let mut measured = LtNavTwist::default();
+    let mut pos = [0.0, 0.0004, 0.39];
+    let mut yaw = 0.06326_f64;
+    let mut reversals = 0;
+    let mut reused = false;
+    for tick in 0..100 {
+        let now = 1.0 + tick as f64 * 0.01;
+        if tick % 20 == 0 {
+            let face = 1.318 + (0.035 * (tick as f64 * 0.097).sin()) as f32;
+            let origin = [pos[0] + 0.403 * yaw.cos(), pos[1] + 0.403 * yaw.sin(), 0.45];
+            scene.ingest_cloud(origin, &alcove_cloud(face, 0.8312, now), now, now);
+        }
+        let out = planner.assist(stick, pos, yaw, measured, true, now, &cfg, &mut scene, &fence, None);
+        if out.reason == "teleop_3d_steer" && !out.replanned {
+            assert_eq!(out.cmd, measured);
+            reused = true;
+        }
+        if out.cmd.wz * measured.wz < 0.0 {
+            reversals += 1;
+        }
+        measured = out.cmd;
+        let (s, c) = (yaw + 0.005 * measured.wz).sin_cos();
+        pos[0] += 0.01 * (c * measured.vx - s * measured.vy);
+        pos[1] += 0.01 * (s * measured.vx + c * measured.vy);
+        yaw += 0.01 * measured.wz;
+    }
+    assert!(pos[0] > 0.1, "no approach: {pos:?}");
+    assert!(reversals <= 2, "steering reversals={reversals}");
+    assert!(reused, "reselected the steering arc every tick");
+}
+
+// A front-only scan leaves the rear corners unseen. An A* guide around
+// those blind corners must not turn a forward stick into a local backout.
+#[test]
+fn blind_corner_detour() {
+    let cfg = wide_body_config();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+    let pos = [0.0, 0.0, 0.39];
+    let stick = LtNavTwist { vx: 0.35, ..Default::default() };
+    let mut pts = Vec::new();
+    for k in -450..450 {
+        let (s, c) = ((k as f64 + 0.5) * std::f64::consts::PI / 900.0).sin_cos();
+        let d = (0.45 / c).min(0.55 / s.abs());
+        pts.push([(0.40 + d * c) as f32, (d * s) as f32, 0.45]);
+    }
+    scene.ingest_cloud([0.40, 0.0, 0.45], &make_cloud(&pts, 1.0), 1.0, 1.0);
+    let out = planner.assist(
+        stick, pos, 0.0, LtNavTwist::default(), true, 1.0, &cfg, &mut scene, &fence, None,
+    );
+    assert!(out.cmd.vx >= 0.0);
+    assert_eq!(out.cmd.wz, 0.0, "turn despite a blocked front and no observed exit");
+}
+
 // Close-range person standing 0.70 m straight ahead still steers smoothly around them.
 #[test]
 fn detours_around_close_person_ahead() {
@@ -239,6 +421,56 @@ fn reverse_passthrough() {
     );
     assert!(!out.active);
     assert!((out.cmd.vx + 0.4).abs() < 1e-9);
+}
+
+// The bumper starts inside the margin. The operator must be able to back out,
+// unless the rear swept volume also contains an obstacle.
+#[test]
+fn reverse_from_margin() {
+    use crate::navd::build_final_eval_input;
+    use lingtu_nav_core::control::evaluate_final_safety_with_grid_pitched;
+    use lingtu_zenoh_bus::generated::enums::NavigationControlMode;
+
+    let cfg = NavdConfig {
+        turn_half_extents_m: Some([0.55, 0.35]),
+        collision_cylinder_radius_m: 0.31,
+        collision_cylinder_offset_m: 0.17,
+        collision_clearance_below_m: 0.05,
+        collision_clearance_above_m: 0.35,
+        ..NavdConfig::default()
+    };
+    let fence = GeofenceStore::new(None);
+    let stick = LtNavTwist { vx: -0.25, ..Default::default() };
+    let pos = [0.0, 0.0, 0.39];
+    for (rear_post, ledge) in [(false, false), (true, false), (false, true)] {
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let mut pts = pillar_points(0.535, 0.0, 0.02);
+        if rear_post {
+            pts.extend(pillar_points(-0.65, 0.3, 0.02));
+        }
+        for x in (if ledge { 0 } else { -12 })..=4 {
+            for y in -4..=4 {
+                pts.push([x as f32 * 0.05, y as f32 * 0.05, 0.0]);
+            }
+        }
+        scene.ingest_cloud([0.0, 0.0, 0.35], &make_cloud(&pts, 1.0), 1.0, 1.0);
+        let mut planner = TeleopAvoidPlanner::default();
+        let out = planner.assist(
+            stick, pos, 0.0, LtNavTwist::default(), true, 1.0, &cfg, &mut scene, &fence, None,
+        );
+        assert!(!out.active && out.cmd.vx == stick.vx);
+        let input = build_final_eval_input(
+            &cfg, NavigationControlMode::TELEOP_AVOID, false, false, false, false,
+            out.cmd, LtNavTwist::default(), true, Some((pos, 0.0)), None, out.margin_escaping,
+        );
+        let dec = scene.with_predicted_grid_view(pos, 0.0, &fence, out.margin_escaping, 1.0, |v| {
+            let g = v.as_ref().unwrap();
+            assert!(g.has_ground_support(pos, 0.39));
+            assert_eq!(g.has_ground_support([-0.20, 0.0, 0.39], 0.39), !ledge);
+            evaluate_final_safety_with_grid_pitched(&input, Some(g), 0.0, 0.39)
+        });
+        assert_eq!(dec.cmd.vx < -0.03, !rear_post && !ledge, "post={rear_post}, ledge={ledge}, {dec:?}");
+    }
 }
 
 // After rounding a centered pillar, robot rejoins the original line and aligns heading.
@@ -734,6 +966,53 @@ fn wide_desk_laggy_yaw_no_stall() {
     );
 }
 
+// Forward Euler put this 0.70 m steering preview about 4.4 cm off the circular arc.
+#[test]
+fn steering_arc_endpoint() {
+    let cfg = wide_body_config();
+    let fence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let pos = [0.0, 0.0, 0.39];
+    scene.ingest_cloud(pos, &alcove_cloud(2.0, 1.5, 1.0), 1.0, 1.0);
+    scene.with_grid_view(pos, 0.0, &fence, false, |view| {
+        let grid = view.expect("grid");
+        for wz in [-0.30, 0.30] {
+            let cmd = LtNavTwist { vx: 0.173025, vy: 0.0, wz };
+            let (distance, end, yaw, _) = rollout_arc(&grid, pos, 0.0, cmd, MIN_ARC_FREE_M, 0.39);
+            assert!(distance >= MIN_ARC_FREE_M);
+            let radius = cmd.vx / wz;
+            let dx = end[0] - radius * yaw.sin();
+            let dy = end[1] - radius * (1.0 - yaw.cos());
+            assert!(dx.hypot(dy) < 0.001, "arc error = {} m", dx.hypot(dy));
+        }
+    });
+}
+
+
+// The next pose can make a previously clear arc unsafe even between scans.
+#[test]
+fn steer_rechecks_arc() {
+    let cfg = wide_body_config();
+    let fence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    scene.ingest_cloud([0.0, 0.0, 0.6], &alcove_cloud(2.0, 1.5, 1.0), 1.0, 1.0);
+    let prior = LtNavTwist { vx: 0.60 * 0.85, vy: 0.0, wz: -0.30 };
+    let mut choose = |x, speed| {
+        let pos = [x, 0.0, 0.39];
+        scene.with_grid_view(pos, 0.0, &fence, false, |view| {
+            select_3d_steer_arc(
+                &view.expect("grid"), pos, 0.0, 0.0, pos, false, speed, 0.0, 1.0,
+                0.8, 0.4, 1.0, 0.35, 0.10, 4.0, 4.0, 0.39, Some(prior),
+            )
+            .map(|(cmd, _, _)| cmd)
+        })
+    };
+    assert_eq!(choose(0.0, 0.60), Some(prior));
+    assert_ne!(choose(0.0, 0.30), Some(prior));
+    assert_ne!(choose(1.30, 0.60), Some(prior));
+}
+
+
 // Tier 2 steer arc never picks a backward world sidestep near a desk corner.
 #[test]
 fn steer_arc_rejects_backward_sidestep() {
@@ -758,7 +1037,7 @@ fn steer_arc_rejects_backward_sidestep() {
         let g = view.expect("grid view");
         select_3d_steer_arc(
             &g, pos, yaw, 0.0, [0.0, 0.0, 0.0], false, 0.55, 0.0, -1.0,
-            0.8, 0.4, 1.0, 0.35, 0.10, 4.0, 4.0, 0.38,
+            0.8, 0.4, 1.0, 0.35, 0.10, 4.0, 4.0, 0.38, None,
         )
     });
     if let Some((cmd, preview, _)) = chosen {
@@ -830,6 +1109,16 @@ fn margin_graze_escapes_without_deadlock() {
     });
     assert_eq!(dec.stopped, 0, "expected final safety margin escape to allow exit, reason={}", dec.reason_code);
     assert!(linear_speed(dec.cmd) > 0.05);
+    let next = planner.assist(op, pos, yaw, measured, true, 1.01, &cfg, &mut scene, &geofence, None);
+    assert!(out.replanned && !next.replanned && next.margin_escaping);
+    assert_eq!(next.cmd, out.cmd);
+
+    // New returns in the selected exit invalidate that direction on the next tick.
+    let end = *out.local_path.as_ref().unwrap().last().unwrap();
+    pts.extend(pillar_points(end[0] as f32, end[1] as f32, 0.12));
+    scene.ingest_cloud([pos[0], pos[1], 0.35], &make_cloud(&pts, 1.1), 1.1, 1.1);
+    let blocked = planner.assist(op, pos, yaw, measured, true, 1.1, &cfg, &mut scene, &geofence, None);
+    assert!(!blocked.margin_escaping || (blocked.replanned && blocked.cmd != out.cmd));
 }
 
 // Ultra-wide 2.8 m desk preserves wide lateral virtual carrots (+/-1.4 m) and bypasses without starving.
@@ -1180,6 +1469,87 @@ fn stair_slope_teleop_follows_elevation() {
         op, [0.0, 0.0, 1.79], 0.0, LtNavTwist::default(), true, 1.1, &cfg, &mut desc_scene, &geofence, None,
     );
     assert!(!down.active && (down.cmd.vx - 0.45).abs() < 1e-6, "25 deg descent must stay passthrough: {down:?}");
+}
+
+// Flat-floor approach to discrete 16 cm risers stays passthrough, while a box on the stairs triggers avoidance.
+#[test]
+fn discrete_stairs_climb_and_block_box() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.collision_clearance_below_m = 0.05;
+    cfg.octo_options.support_height_m = 0.39;
+    let geofence = GeofenceStore::new(None);
+
+    let mut pts = Vec::new();
+    for ix in -8..=70 {
+        let x = ix as f32 * 0.05;
+        let step = if x < 0.30 {
+            0
+        } else {
+            (((x - 0.30) / 0.30).floor() as i32 + 1).min(8)
+        };
+        let z = step as f32 * 0.16;
+        for iy in -16..=16 {
+            let y = iy as f32 * 0.05;
+            pts.push([x, y, z]);
+            // Add vertical riser face points at each tread transition.
+            if step > 0 && ((x - 0.30) % 0.30).abs() < 0.03 {
+                for rz in 1..=3 {
+                    pts.push([x, y, (step - 1) as f32 * 0.16 + rz as f32 * 0.04]);
+                }
+            }
+        }
+    }
+    let mut scene = ObstacleScene3D::new(&cfg);
+    scene.ingest_cloud([0.0, 0.0, 0.39], &make_cloud(&pts, 1.0), 1.0, 1.0);
+    let mut planner = TeleopAvoidPlanner::default();
+    let op = LtNavTwist { vx: 0.45, vy: 0.0, wz: 0.0 };
+    let climb = planner.assist(
+        op,
+        [0.0, 0.0, 0.39],
+        0.0,
+        LtNavTwist::default(),
+        true,
+        1.1,
+        &cfg,
+        &mut scene,
+        &geofence,
+        None,
+    );
+    assert!(
+        !climb.active && (climb.cmd.vx - 0.45).abs() < 1e-6,
+        "discrete 16 cm staircase entry must stay passthrough: {climb:?}"
+    );
+
+    // Place a 0.60 m tall box sitting on step 2 (x = 0.65..0.95) -> must trigger avoidance/brake.
+    let mut blocked_pts = pts;
+    for ix in 13..=19 {
+        for iy in -6..=6 {
+            for iz in 0..=12 {
+                blocked_pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.32 + iz as f32 * 0.05]);
+            }
+        }
+    }
+    let mut blocked_scene = ObstacleScene3D::new(&cfg);
+    blocked_scene.ingest_cloud([0.0, 0.0, 0.39], &make_cloud(&blocked_pts, 1.0), 1.0, 1.0);
+    let mut blocked_planner = TeleopAvoidPlanner::default();
+    let avoid = blocked_planner.assist(
+        op,
+        [0.0, 0.0, 0.39],
+        0.0,
+        LtNavTwist::default(),
+        true,
+        1.1,
+        &cfg,
+        &mut blocked_scene,
+        &geofence,
+        None,
+    );
+    assert!(
+        avoid.active || avoid.cmd.vx < 0.44,
+        "box placed on staircase must still trigger avoidance/braking: {avoid:?}"
+    );
 }
 
 // Failed A* detour must honor the 0.70 s cooldown and reserve a slot for side carrots.

@@ -9,7 +9,6 @@ pub mod explore;
 pub mod geofence;
 pub mod glass_guard;
 pub mod navd;
-pub mod scan_local;
 pub mod specular_glass;
 pub mod teleop_avoid;
 pub mod traversability;

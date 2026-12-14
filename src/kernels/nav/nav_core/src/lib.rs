@@ -2,12 +2,11 @@
 //! LingTu unified navigation core (`lingtu_nav_core`, ABI v7).
 //!
 //! Compatibility facade re-exporting acyclic sub-crates (`lingtu_nav_geom`,
-//! `lingtu_nav_local`, `lingtu_nav_traj`, `lingtu_nav_ctrl`).
+//! `lingtu_nav_local`, `lingtu_nav_ctrl`).
 
-pub use lingtu_nav_ctrl::{control, mppi_3d, nav_fsm, nav_gates, plan_manage, recovery};
-pub use lingtu_nav_geom::{body, bspline, scan_grid, terrain};
-pub use lingtu_nav_local::{dynamic_clear, esdf_3d, local_map, motion_layer};
-pub use lingtu_nav_traj::{bspline_opt, dyn_astar, lbfgs, poly_traj};
+pub use lingtu_nav_ctrl::{control, mppi_3d, nav_fsm, nav_gates, recovery};
+pub use lingtu_nav_geom::{body, scan_grid, terrain};
+pub use lingtu_nav_local::{dyn_astar, dynamic_clear, esdf_3d, local_map, motion_layer};
 
 pub const LT_NAV_CORE_ABI_VERSION: u32 = 7;
 
@@ -189,7 +188,7 @@ mod w6_bench {
             predictions: std::ptr::null(),
             prediction_count: 0,
         };
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds, None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds);
         let view = grid.view(ScanBitmaps {
             inflated: &inf2,
             measured: &meas2,

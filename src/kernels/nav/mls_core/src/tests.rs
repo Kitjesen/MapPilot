@@ -1153,6 +1153,42 @@ fn polyline_len(route: &[LtMlsPose]) -> f64 {
     route.windows(2).map(|w| dist3(w[0].point, w[1].point)).sum()
 }
 
+// A 70 cm opening is passable but tight. When available, the second door has room to turn.
+#[test]
+fn smoothing_keeps_wide_door() {
+    let mut cfg = session::default_planner_config();
+    cfg.robot_radius = 0.31;
+    cfg.body_offset_m = 0.17;
+    cfg.body_clearance_below_m = 0.20;
+    cfg.body_clearance_above_m = 0.40;
+    cfg.support_height_m = 0.40;
+    cfg.support_height_tolerance_m = 0.05;
+    cfg.obstacle_clearance_radius_cells = 4;
+    cfg.obstacle_clearance_weight = 3.0;
+    let start = pt_pose(0.7, 0.05, 0.4);
+    let goal = pt_pose(5.3, 0.05, 0.4);
+    for wide in [false, true] {
+        let mut cells = Vec::new();
+        for x in 0_i32..=60 {
+            for y in -15_i32..=32 {
+                cells.push(SurfaceCell::new(x, y, -1));
+                if (x - 30).abs() <= 2 && y.abs() > 3 && !(wide && (y - 16).abs() <= 7) {
+                    cells.extend((0..10).map(|z| SurfaceCell::new(x, y, z)));
+                }
+            }
+        }
+        let (state, bounds) = planner_state_from_cells(cells, Vec::new(), &cfg, 0.10);
+        let (route, _) =
+            planner::plan_route(&state, &cfg, 0.10, bounds, start, goal, &[], &[], || false).unwrap();
+        let crossing = route.windows(2).find_map(|pair| {
+            let (a, b) = (pair[0].point, pair[1].point);
+            (a.x <= 3.0 && b.x > 3.0).then(|| a.y + (b.y - a.y) * (3.0 - a.x) / (b.x - a.x))
+        }).expect("the soft preference must leave a valid route through the wall");
+        let door = if wide { 0.90..2.40 } else { -0.30..0.40 };
+        assert!(door.contains(&crossing), "wide={wide}, route crossed at y={crossing:.3}");
+    }
+}
+
 // Migrated from test_mls_backend::runMlsBackendChecks (wall clearance & exact multiples)
 // and runSurfaceRepair (stacked floors, grazing free rays, narrow slots, exact headroom).
 #[test]

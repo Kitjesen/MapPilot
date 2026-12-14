@@ -2,9 +2,9 @@
 //!
 //! Combines intensity-peak glass detection with tangential plane extrapolation
 //! (TOPGN, arXiv:2408.05608) and multi-return / behind-plane transmission
-//! verification (Zhao et al., arXiv:2406.10494) to detect transparent glass walls
-//! 1-4 m before physical contact without false positives on matte walls, glossy
-//! solid walls, wall-mounted retro-reflectors, or thin metal poles.
+//! verification (Zhao et al., arXiv:2406.10494). These are hypotheses: an
+//! isolated reflector can resemble glass, and a pane without returns or
+//! structural cues cannot be distinguished from an opening by this detector.
 //!
 //! Confirmed glass segments are emitted as a non-destructive 3D overlay applied
 //! during `LocalObstacleMap` bitmap packing so oblique rays penetrating the glass
@@ -36,7 +36,6 @@ const MIN_GLASS_OBS_SPAN_M: f64 = 0.13;
 const MIN_SLIDE_CONFIRM_M: f64 = 0.10;
 const MAX_NORMAL_INCIDENCE_SLOPE: f64 = 0.27; // |tan(theta_inc)| <= tan(15 deg)
 const MAX_PLANE_FLATNESS_M: f64 = 0.08;
-const EXTRAP_HALF_M: f64 = 0.55;
 const MAX_PLANE_HALF_SPAN_M: f64 = 6.00;
 
 const CONFIRM_HITS: u32 = 2;
@@ -99,12 +98,15 @@ struct GlassPlaneTrack {
     /// Extrapolated glass segment bounds clipped against solid walls/frames.
     t_min_ext: f64,
     t_max_ext: f64,
+    /// Persistent normal-incidence doorway carve bounds so subsequent scans cannot re-seal
+    /// an open doorway via speculative overhang extrapolation.
+    carved_min: f64,
+    carved_max: f64,
     z_lo: f64,
     z_hi: f64,
     hits: u32,
     dual_return: bool,
-    last_robot_side: f64,
-    expires_s: f64,
+    last_seen_s: f64,
     points: Vec<[f64; 3]>,
 }
 
@@ -128,14 +130,23 @@ impl GlassPlaneTrack {
     #[inline]
     fn is_confirmed(&self) -> bool {
         let obs_span = self.t_max_obs - self.t_min_obs;
-        // Require physical planar span (>= 11 cm, or >= 7 cm with multi-frame / dual-return
-        // evidence) so thin shiny poles (<= 5 cm) can never masquerade as glass walls.
+        // A narrow glint needs extra evidence to distinguish it from a shiny pole.
         self.hits >= CONFIRM_HITS
             && (obs_span >= MIN_GLASS_OBS_SPAN_M
                 || (obs_span >= MIN_SLIDE_CONFIRM_M && (self.hits >= 3 || self.dual_return)))
     }
 
-    fn rasterize(&mut self) {
+    // Compare with the published segment so sub-threshold motion accumulates across scans.
+    fn raster_stale(&self, tolerance: f64) -> bool {
+        let (Some(a), Some(b)) = (self.points.first(), self.points.last()) else {
+            return true;
+        };
+        (self.t_min_ext - self.tangent_coord([a[0], a[1]])).abs() > tolerance
+            || (self.t_max_ext - self.tangent_coord([b[0], b[1]])).abs() > tolerance
+            || (self.z_lo - a[2]).abs() > tolerance
+    }
+
+    fn rasterize(&mut self, half_voxel: f64) {
         self.points.clear();
         if !self.is_confirmed() {
             return;
@@ -147,14 +158,21 @@ impl GlassPlaneTrack {
         let z_span = (self.z_hi - self.z_lo).clamp(0.30, 0.70);
         let n_z = 5usize;
         let dz = z_span / ((n_z - 1) as f64);
-        self.points.reserve((n_lat + 1) * n_z);
+        self.points.reserve(2 * (n_lat + 1) * n_z);
+        let [dx, dy] = self.normal.map(|n| n * half_voxel);
         for li in 0..=n_lat {
             let frac = (li as f64) / (n_lat as f64);
             let s = self.t_min_ext + frac * span;
             let x = self.anchor[0] + s * t_axis[0];
             let y = self.anchor[1] + s * t_axis[1];
             for zi in 0..n_z {
-                self.points.push([x, y, z0 + (zi as f64) * dz]);
+                // A pane on a voxel face can otherwise move half a cell away from
+                // the approaching body when represented by the occupied cell center.
+                let z = z0 + (zi as f64) * dz;
+                self.points.push([x - dx, y - dy, z]);
+                if half_voxel > 0.0 {
+                    self.points.push([x + dx, y + dy, z]);
+                }
             }
         }
     }
@@ -162,6 +180,10 @@ impl GlassPlaneTrack {
 
 pub struct SpecularGlassDetector {
     enabled: bool,
+    last_body: Option<[f64; 3]>,
+    pub(crate) peak_points: usize,
+    overhang_m: f64,
+    half_voxel_m: f64,
     planes: Vec<GlassPlaneTrack>,
     flat_points: Vec<[f64; 3]>,
     confirmed_planes_total: u64,
@@ -170,27 +192,38 @@ pub struct SpecularGlassDetector {
 
 impl Default for SpecularGlassDetector {
     fn default() -> Self {
+        // Standalone point-cloud users have no robot profile or voxel grid.
+        Self::new(0.55, 0.0)
+    }
+}
+
+impl SpecularGlassDetector {
+    pub(crate) fn new(half_width_m: f64, voxel_m: f64) -> Self {
         Self {
             enabled: true,
+            last_body: None,
+            peak_points: 0,
+            // TOPGN extends a hotspot by the robot radius. Here the observed
+            // segment already has width, and its endpoints have cell uncertainty.
+            overhang_m: half_width_m + std::f64::consts::FRAC_1_SQRT_2 * voxel_m,
+            half_voxel_m: 0.5 * voxel_m,
             planes: Vec::new(),
             flat_points: Vec::new(),
             confirmed_planes_total: 0,
             rev: 0,
         }
     }
-}
 
-impl SpecularGlassDetector {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled && !self.planes.is_empty() {
-            self.planes.clear();
-            self.flat_points.clear();
-            self.rev = self.rev.wrapping_add(1);
+            self.clear();
         }
     }
 
     pub fn clear(&mut self) {
+        self.last_body = None;
+        self.peak_points = 0;
         self.planes.clear();
         self.flat_points.clear();
         self.rev = self.rev.wrapping_add(1);
@@ -234,6 +267,18 @@ impl SpecularGlassDetector {
         pts_xyzi: &[[f32; 4]],
         mono_s: f64,
     ) -> bool {
+        self.ingest_scan_at(sensor_origin, sensor_origin, ground_z, pts_xyzi, mono_s)
+    }
+
+    pub(crate) fn ingest_scan_at(
+        &mut self,
+        sensor_origin: [f64; 3],
+        body: [f64; 3],
+        ground_z: f64,
+        pts_xyzi: &[[f32; 4]],
+        mono_s: f64,
+    ) -> bool {
+        self.peak_points = 0;
         if !self.enabled
             || !mono_s.is_finite()
             || !sensor_origin[0].is_finite()
@@ -245,26 +290,15 @@ impl SpecularGlassDetector {
 
         // 1. Prune expired planes and self-heal if the robot physically walked through a plane
         //    on the same vertical floor (never evict a lower-floor glass wall from a mezzanine).
-        let robot_xy = [sensor_origin[0], sensor_origin[1]];
-        let robot_z = sensor_origin[2];
+        let previous = self.last_body.replace(body);
         let before_n = self.planes.len();
-        self.planes.retain_mut(|p| {
-            if mono_s > p.expires_s {
-                return false;
-            }
-            if robot_z < p.z_lo - 0.55 || robot_z > p.z_hi + 0.55 {
-                return true;
-            }
-            let sd = p.signed_dist(robot_xy);
-            let tc = p.tangent_coord(robot_xy);
-            let in_span = tc >= p.t_min_ext - 0.10 && tc <= p.t_max_ext + 0.10;
-            if in_span && p.last_robot_side.abs() > 0.12 && sd * p.last_robot_side < 0.0 {
-                return false;
-            }
-            if sd.abs() > 0.12 {
-                p.last_robot_side = sd;
-            }
-            true
+        self.planes.retain(|p| {
+            mono_s <= p.last_seen_s + PLANE_TTL_S && !previous.is_some_and(|from| {
+                crate::glass_guard::crosses_pane(
+                    from, body, p.anchor, p.tangent(),
+                    [p.t_min_ext, p.t_max_ext], [p.z_lo - 0.55, p.z_hi + 0.55],
+                )
+            })
         });
         if self.planes.len() != before_n {
             changed = true;
@@ -280,7 +314,6 @@ impl SpecularGlassDetector {
 
         // 2. Single-pass 2-degree azimuth histogram (zero heap allocation).
         let mut bins = [AzBin::default(); N_BINS];
-        let mut any_specular = false;
         let mut any_rail = false;
         let ox = sensor_origin[0];
         let oy = sensor_origin[1];
@@ -312,12 +345,21 @@ impl SpecularGlassDetector {
             if in_rail {
                 if (0.40..=MAX_RANGE_M).contains(&r) {
                     any_rail = true;
-                    bin.rail_count = bin.rail_count.saturating_add(1);
-                    if r < bin.rail_min_r {
+                    // Keep only foreground floor-track returns per 2-deg bin so background walls
+                    // or baseboards seen behind transparent AR glass never pull the rail backward.
+                    if bin.rail_count == 0 || r < bin.rail_min_r - 0.25 {
+                        bin.rail_count = 1;
                         bin.rail_min_r = r;
+                        bin.rail_sum_x = wx as f64;
+                        bin.rail_sum_y = wy as f64;
+                    } else if (r - bin.rail_min_r).abs() <= 0.25 {
+                        bin.rail_count = bin.rail_count.saturating_add(1);
+                        if r < bin.rail_min_r {
+                            bin.rail_min_r = r;
+                        }
+                        bin.rail_sum_x += wx as f64;
+                        bin.rail_sum_y += wy as f64;
                     }
-                    bin.rail_sum_x += wx as f64;
-                    bin.rail_sum_y += wy as f64;
                 }
                 continue;
             }
@@ -356,7 +398,7 @@ impl SpecularGlassDetector {
                 bin.max_intensity = inten;
             }
             if inten >= SPEC_INTENSITY_MIN && r <= MAX_RANGE_M {
-                any_specular = true;
+                self.peak_points += 1;
                 bin.spec_count = bin.spec_count.saturating_add(1);
                 if r < bin.spec_min_r {
                     bin.spec_min_r = r;
@@ -378,15 +420,15 @@ impl SpecularGlassDetector {
         // back to the observed glass edge so open doorways stay full width. Never erases the
         // directly observed specular core `[t_min_obs, t_max_obs]`.
         for p in &mut self.planes {
-            if !p.is_confirmed() || robot_z < p.z_lo - 0.55 || robot_z > p.z_hi + 0.55 {
+            if !p.is_confirmed() || body[2] < p.z_lo - 0.55 || body[2] > p.z_hi + 0.55 {
                 continue;
             }
-            let sd = p.signed_dist(robot_xy);
+            let sd = p.signed_dist([ox, oy]);
             let r_perp = sd.abs();
             if !(0.55..=3.80).contains(&r_perp) {
                 continue;
             }
-            let tc_r = p.tangent_coord(robot_xy);
+            let tc_r = p.tangent_coord([ox, oy]);
             let in_pos_ext = tc_r > p.t_max_obs + 0.08 && tc_r <= p.t_max_ext + 0.08;
             let in_neg_ext = tc_r < p.t_min_obs - 0.08 && tc_r >= p.t_min_ext - 0.08;
             if !in_pos_ext && !in_neg_ext {
@@ -411,25 +453,28 @@ impl SpecularGlassDetector {
                 {
                     hit_on_plane = true;
                 }
-                if off == 0 && (b.count == 0 || b.min_r > r_perp + BEHIND_MARGIN_M) {
+                if off == 0 && b.count > 0 && b.min_r > r_perp + BEHIND_MARGIN_M {
                     clear_through = true;
                 }
             }
             if clear_through && !hit_on_plane {
-                let prev = (p.t_min_ext, p.t_max_ext);
                 if in_pos_ext {
-                    p.t_max_ext = (tc_r - 0.06).max(p.t_max_obs + 0.04).min(p.t_max_ext);
+                    let carved = (tc_r - 0.06).max(p.t_max_obs + 0.04).min(p.t_max_ext);
+                    p.t_max_ext = carved;
+                    p.carved_max = p.carved_max.min(carved);
                 } else if in_neg_ext {
-                    p.t_min_ext = (tc_r + 0.06).min(p.t_min_obs - 0.04).max(p.t_min_ext);
+                    let carved = (tc_r + 0.06).min(p.t_min_obs - 0.04).max(p.t_min_ext);
+                    p.t_min_ext = carved;
+                    p.carved_min = p.carved_min.max(carved);
                 }
-                if (p.t_min_ext - prev.0).abs() > 0.03 || (p.t_max_ext - prev.1).abs() > 0.03 {
-                    p.rasterize();
+                if p.raster_stale(0.03) {
+                    p.rasterize(self.half_voxel_m);
                     changed = true;
                 }
             }
         }
 
-        if !any_specular && !any_rail {
+        if self.peak_points == 0 && !any_rail {
             if changed {
                 self.rebuild_flat();
                 self.rev = self.rev.wrapping_add(1);
@@ -459,7 +504,7 @@ impl SpecularGlassDetector {
                     }
                     guard += 1;
                 }
-                let mut rbins = [0usize; 56];
+                let mut rbins = [0usize; 96];
                 let mut rlen = 0usize;
                 let mut cur = s;
                 let mut gap = 0usize;
@@ -586,7 +631,6 @@ impl SpecularGlassDetector {
                 let z_lo = ground_z + 0.22;
                 let z_hi = ground_z + 0.92;
                 if self.upsert_plane(
-                    robot_xy,
                     [cx, cy],
                     [nx, ny],
                     -half_span,
@@ -604,7 +648,7 @@ impl SpecularGlassDetector {
             }
         }
 
-        if !any_specular {
+        if self.peak_points == 0 {
             if changed {
                 self.rebuild_flat();
                 self.rev = self.rev.wrapping_add(1);
@@ -742,6 +786,7 @@ impl SpecularGlassDetector {
 
             for side in [-1isize, 1isize] {
                 let edge = if side > 0 { last_bin } else { first_bin };
+                let mut side_solid = 0usize;
                 for step in 2..=12isize {
                     let bi = ((edge as isize + side * step).rem_euclid(N_BINS as isize)) as usize;
                     let ang = -PI + (bi as f64 + 0.5) * BIN_RAD;
@@ -759,14 +804,22 @@ impl SpecularGlassDetector {
                     let r_plane = r0 / c_dphi;
                     let lat_t = r0 * dphi.tan();
                     let b = &bins[bi];
+                    // An absent flank can support a narrow glint in an open hall.
+                    // It cannot, by itself, carve a door in an established pane.
                     if b.count == 0 || b.min_r > r_plane + BEHIND_MARGIN_M {
                         trans_bins += 1;
                     } else if (b.min_r - r_plane).abs() <= COPLANAR_TOL_M {
                         solid_coplanar += 1;
+                        side_solid += 1;
                         if lat_t > 0.0 {
                             clip_pos = clip_pos.min((lat_t - 0.08).max(obs_t_max));
                         } else {
                             clip_neg = clip_neg.max((lat_t + 0.08).min(obs_t_min));
+                        }
+                        // Stop once the flanking scan reaches the solid doorframe/wall boundary
+                        // so walls outside a 0.9-2.0 m framed glass door do not swamp `trans_bins`.
+                        if side_solid >= 2 {
+                            break;
                         }
                     } else if b.min_r < r_plane - 0.15 {
                         // Foreground obstacle occluding this side — stop clipping further.
@@ -787,12 +840,11 @@ impl SpecularGlassDetector {
 
             let z_lo = (ground_z + 0.22).max(min_z - 0.08);
             let z_hi = (z_lo + 0.55).max(max_z + 0.08).min(ground_z + 1.20);
-            let ext_lo = (obs_t_min - EXTRAP_HALF_M).max(clip_neg);
-            let ext_hi = (obs_t_max + EXTRAP_HALF_M).min(clip_pos);
+            let ext_lo = (obs_t_min - self.overhang_m).max(clip_neg);
+            let ext_hi = (obs_t_max + self.overhang_m).min(clip_pos);
 
             // 5. Associate with existing glass plane track or spawn a new track.
             if self.upsert_plane(
-                robot_xy,
                 [cx, cy],
                 [nx, ny],
                 obs_t_min,
@@ -819,7 +871,6 @@ impl SpecularGlassDetector {
     #[allow(clippy::too_many_arguments)]
     fn upsert_plane(
         &mut self,
-        robot_xy: [f64; 2],
         center: [f64; 2],
         normal: [f64; 2],
         obs_t_min: f64,
@@ -834,7 +885,6 @@ impl SpecularGlassDetector {
     ) -> bool {
         let [cx, cy] = center;
         let [nx, ny] = normal;
-        let r0 = (cx - robot_xy[0]).hypot(cy - robot_xy[1]);
         let mut changed = false;
         let mut matched_idx = None;
         for (pi, p) in self.planes.iter().enumerate() {
@@ -856,8 +906,11 @@ impl SpecularGlassDetector {
                 continue;
             }
             let tc = p.tangent_coord([cx, cy]);
-            let max_tc_gap = if single_bin_ext_only { 0.45 } else { 1.10 };
-            if tc >= p.t_min_ext - max_tc_gap && tc <= p.t_max_ext + max_tc_gap {
+            // Coplanar panels on opposite sides of an opening are distinct. Only join
+            // direct observations that intersect the existing, possibly carved segment.
+            let a = tc + ndot * obs_t_min;
+            let b = tc + ndot * obs_t_max;
+            if a.min(b) <= p.t_max_ext && a.max(b) >= p.t_min_ext {
                 matched_idx = Some(pi);
                 break;
             }
@@ -866,7 +919,6 @@ impl SpecularGlassDetector {
         if let Some(pi) = matched_idx {
             let p = &mut self.planes[pi];
             let was_confirmed = p.is_confirmed();
-            let prev_ext = (p.t_min_ext, p.t_max_ext);
             let tc = p.tangent_coord([cx, cy]);
             let t_sign = if (p.normal[0] * nx + p.normal[1] * ny) >= 0.0 {
                 1.0
@@ -885,27 +937,30 @@ impl SpecularGlassDetector {
             };
             p.t_min_obs = p.t_min_obs.min(o_lo).max(-MAX_PLANE_HALF_SPAN_M);
             p.t_max_obs = p.t_max_obs.max(o_hi).min(MAX_PLANE_HALF_SPAN_M);
-            p.t_min_ext = p.t_min_ext.min(e_lo).max(-MAX_PLANE_HALF_SPAN_M);
-            p.t_max_ext = p.t_max_ext.max(e_hi).min(MAX_PLANE_HALF_SPAN_M);
+            p.t_min_ext = p
+                .t_min_ext
+                .min(e_lo.max(p.carved_min))
+                .min(p.t_min_obs)
+                .max(-MAX_PLANE_HALF_SPAN_M);
+            p.t_max_ext = p
+                .t_max_ext
+                .max(e_hi.min(p.carved_max))
+                .max(p.t_max_obs)
+                .min(MAX_PLANE_HALF_SPAN_M);
             p.z_lo = p.z_lo.min(z_lo);
             p.z_hi = p.z_hi.max(z_hi);
-            p.hits = p.hits.saturating_add(1);
-            p.dual_return |= has_dual;
-            p.expires_s = mono_s + PLANE_TTL_S;
-            let sd = p.signed_dist(robot_xy);
-            if sd.abs() > 0.12 {
-                p.last_robot_side = sd;
+            // Rail and glint candidates in one scan share a single confirmation vote.
+            if mono_s > p.last_seen_s {
+                p.hits = p.hits.saturating_add(1);
+                p.last_seen_s = mono_s;
             }
+            p.dual_return |= has_dual;
             let now_confirmed = p.is_confirmed();
-            if now_confirmed
-                && (!was_confirmed
-                    || (p.t_min_ext - prev_ext.0).abs() > 0.04
-                    || (p.t_max_ext - prev_ext.1).abs() > 0.04)
-            {
+            if now_confirmed && p.raster_stale(0.04) {
                 if !was_confirmed {
                     self.confirmed_planes_total += 1;
                 }
-                p.rasterize();
+                p.rasterize(self.half_voxel_m);
                 changed = true;
             }
         } else if !single_bin_ext_only {
@@ -917,7 +972,7 @@ impl SpecularGlassDetector {
                     .min_by(|(_, a), (_, b)| {
                         a.is_confirmed()
                             .cmp(&b.is_confirmed())
-                            .then_with(|| a.expires_s.total_cmp(&b.expires_s))
+                            .then_with(|| a.last_seen_s.total_cmp(&b.last_seen_s))
                     })
                     .map(|(i, _)| i)
                     .unwrap_or(0);
@@ -931,16 +986,17 @@ impl SpecularGlassDetector {
                 t_max_obs: obs_t_max,
                 t_min_ext: ext_lo,
                 t_max_ext: ext_hi,
+                carved_min: f64::NEG_INFINITY,
+                carved_max: f64::INFINITY,
                 z_lo,
                 z_hi,
                 hits: 1,
                 dual_return: has_dual,
-                last_robot_side: -r0,
-                expires_s: mono_s + PLANE_TTL_S,
+                last_seen_s: mono_s,
                 points: Vec::new(),
             };
             if trk.is_confirmed() {
-                trk.rasterize();
+                trk.rasterize(self.half_voxel_m);
                 self.confirmed_planes_total += 1;
                 changed = true;
             }
@@ -984,6 +1040,83 @@ mod tests {
             }
         }
         pts
+    }
+
+    #[test]
+    fn glass_requires_distinct_scans() {
+        let origin = [0.0, 0.0, 0.45];
+        let mut points = Vec::new();
+        for deg in -28_i32..=28 {
+            let slope = (deg as f32).to_radians().tan();
+            points.push([5.0, 5.0 * slope, 0.55, 45.0]);
+            if (4..=7).contains(&deg.abs()) {
+                for z in [0.3, 0.5, 0.7] {
+                    points.push([2.5, 2.5 * slope, z, 215.0]);
+                }
+            }
+        }
+        let mut det = SpecularGlassDetector::default();
+        for t in [1.0, 1.0] {
+            det.ingest_scan(origin, 0.0, &points, t);
+            assert!(det.points().is_empty(), "two glints in one scan are one observation");
+        }
+        det.ingest_scan(origin, 0.0, &points, 1.1);
+        // The two distinct patches can each confirm only on the second scan.
+        assert_eq!(det.active_plane_count(), 2);
+    }
+
+    #[test]
+    fn glass_without_back_wall() {
+        let origin = [0.0, 0.0, 0.45];
+        let mut scan = synth_glass_scan(origin, 2.5, -1.5, 1.5, 5.5);
+        scan.retain(|p| p[0] < 3.0);
+        let mut det = SpecularGlassDetector::default();
+        for t in [1.0, 1.1, 1.2] {
+            det.ingest_scan(origin, 0.0, &scan, t);
+        }
+        assert_eq!(det.active_plane_count(), 1, "a distant wall can lie beyond LiDAR range");
+    }
+
+    // Two short fixed side panels with an open sliding door in between.
+    #[test]
+    fn glass_keeps_panel_gap() {
+        let mut points = Vec::new();
+        for side in [-1.0_f32, 1.0] {
+            for i in 0..=24 {
+                let y = side * (0.35 + i as f32 * 0.025);
+                points.extend([
+                    [2.0, y, 0.08, 0.0],
+                    [2.0, y, 2.05, 0.0],
+                    [4.0, 2.0 * y, 0.55, 50.0],
+                ]);
+            }
+        }
+        let mut det = SpecularGlassDetector::default();
+        for t in [1.0, 1.1] {
+            det.ingest_scan([0.0, 0.0, 0.45], 0.0, &points, t);
+        }
+        assert_eq!(det.active_plane_count(), 2);
+        assert!(det.points().iter().all(|p| p[1].abs() >= 0.35));
+    }
+
+    #[test]
+    fn glass_tracks_slow_slide() {
+        let mut det = SpecularGlassDetector::default();
+        let edge = |d: &SpecularGlassDetector| {
+            d.points().iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut initial = 0.0;
+        for i in 0..=16 {
+            let origin = [0.5, 0.02 * i as f64, 0.45];
+            let scan = synth_glass_scan(origin, 2.5, -1.5, 1.5, 5.5);
+            det.ingest_scan(origin, 0.0, &scan, 1.0 + 0.1 * i as f64);
+            if i == 1 {
+                assert_eq!(det.active_plane_count(), 1);
+                initial = edge(&det);
+            }
+        }
+        // Fifteen small updates move the hotspot 30 cm along the pane.
+        assert!(edge(&det) >= initial + 0.25, "{} -> {}", initial, edge(&det));
     }
 
     // Normal-incidence specular peak + flanking transmission must confirm a glass barrier
@@ -1202,5 +1335,98 @@ mod tests {
         det.ingest_scan([3.2, 0.0, 3.65], 3.2, &[], 1.8);
         assert_eq!(det.active_plane_count(), 1, "Floor 2 traversal must preserve Floor 1 glass");
         assert!(det.points().iter().all(|p| p[2] < 1.30));
+    }
+
+    // Verifies: (1) 1.2 m framed glass door flanked by solid walls confirms on single-return LiDAR;
+    // (2) normal-incidence doorway carving stays carved across subsequent specular scans;
+    // (3) AR floor-rail detector ignores background baseboards behind transparent glass.
+    #[test]
+    fn framed_door_carve_and_rail_fg_gate() {
+        // 1) 1.2 m framed glass door (`y in [-0.6, 0.6]`) set in a continuous solid wall at x = 2.5 m.
+        let mut door_det = SpecularGlassDetector::default();
+        let origin = [0.0, 0.0, 0.45];
+        let mut door_scan = Vec::new();
+        for bi in 0..360 {
+            let ang = (bi as f64) * (2.0 * PI / 360.0);
+            let (dy, dx) = ang.sin_cos();
+            if dx <= 0.25 {
+                continue;
+            }
+            let t = 2.5 / dx;
+            let y = t * dy;
+            if y.abs() <= 0.60 {
+                if y.abs() <= 0.16 {
+                    for z in [0.35_f32, 0.55, 0.75] {
+                        door_scan.push([2.5, y as f32, z, 210.0]);
+                    }
+                } else {
+                    let tb = 5.5 / dx;
+                    door_scan.push([5.5, (tb * dy) as f32, 0.55, 45.0]);
+                }
+            } else if y.abs() <= 3.0 {
+                for z in [0.35_f32, 0.55, 0.75] {
+                    door_scan.push([2.5, y as f32, z, 45.0]);
+                }
+            }
+        }
+        door_det.ingest_scan(origin, 0.0, &door_scan, 1.0);
+        door_det.ingest_scan([0.05, 0.0, 0.45], 0.0, &door_scan, 1.2);
+        assert_eq!(
+            door_det.active_plane_count(),
+            1,
+            "1.2 m framed glass door set in a solid wall must confirm cleanly"
+        );
+
+        // 2) Normal-incidence doorway carving must stay carved even when the adjacent glass pane
+        //    keeps producing specular glints on the same and subsequent scans.
+        let mut carve_det = SpecularGlassDetector::default();
+        let s1 = synth_glass_scan([0.5, 0.0, 0.45], 2.5, -1.2, 0.15, 5.5);
+        carve_det.ingest_scan([0.5, 0.0, 0.45], 0.0, &s1, 1.0);
+        carve_det.ingest_scan([0.55, 0.0, 0.45], 0.0, &s1, 1.2);
+        assert_eq!(carve_det.active_plane_count(), 1);
+        let max_y_before = carve_det
+            .points()
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        // A side return alone says nothing about the unobserved sector ahead.
+        let side = [[0.55, 2.0, 0.55, 45.0]];
+        assert!(!carve_det.ingest_scan([0.55, 0.48, 0.45], 0.0, &side, 1.3));
+        // Move perpendicular to the open doorway at y = 0.48 while glass at y <= 0.15 still glints.
+        let mut s_carve = synth_glass_scan([0.55, 0.0, 0.45], 2.5, -1.2, 0.15, 5.5);
+        s_carve.push([5.5, 0.48, 0.55, 45.0]);
+        carve_det.ingest_scan([0.55, 0.48, 0.45], 0.0, &s_carve, 1.4);
+        let max_y_after = carve_det
+            .points()
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_y_after < max_y_before - 0.15 && max_y_after <= 0.44,
+            "carved doorway must stay open across same-scan specular upsert: before={max_y_before:.2}, after={max_y_after:.2}"
+        );
+
+        // 3) AR floor-rail with background baseboard at x = 4.2 m behind glass rail at x = 2.0 m
+        //    must keep the rail anchored at x ~ 2.0 m (foreground-gated).
+        let mut rail_det = SpecularGlassDetector::default();
+        let mut rail_scan = Vec::new();
+        for iy in -18..=18 {
+            let y = iy as f32 * 0.05;
+            rail_scan.push([2.0, y, 0.08, 0.0]);
+            rail_scan.push([2.0, y, 2.05, 0.0]);
+            // Background room baseboard within MAX_RANGE_M (4.2 m) behind transparent glass.
+            rail_scan.push([4.2, y * 2.1, 0.08, 0.0]);
+            rail_scan.push([4.2, y * 2.1, 0.65, 0.0]);
+        }
+        for k in 0..3 {
+            rail_det.ingest_scan(origin, 0.0, &rail_scan, 1.0 + k as f64 * 0.15);
+        }
+        assert_eq!(rail_det.active_plane_count(), 1, "background baseboard must not defeat AR rail");
+        let mean_x = rail_det.points().iter().map(|p| p[0]).sum::<f64>()
+            / rail_det.points().len().max(1) as f64;
+        assert!(
+            (mean_x - 2.0).abs() < 0.12,
+            "AR glass barrier must stay at foreground rail x=2.0 m, got {mean_x:.2}"
+        );
     }
 }

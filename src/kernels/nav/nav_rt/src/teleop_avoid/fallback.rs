@@ -33,6 +33,33 @@ pub(super) fn surface_z_along(
     z
 }
 
+#[inline]
+fn pitched_step_occ(
+    g: &ScanGridView<'_>,
+    pos: [f64; 3],
+    yaw: f64,
+    prev_z: f64,
+    step_xy: f64,
+    base_pitch_sin: f64,
+) -> i32 {
+    let slope_sin = if step_xy > 1e-4 {
+        let dz = pos[2] - prev_z;
+        if dz.abs() > 1e-4 {
+            (dz / step_xy.hypot(dz)).clamp(-0.65, 0.65)
+        } else {
+            base_pitch_sin
+        }
+    } else {
+        base_pitch_sin
+    };
+    if slope_sin.abs() > 0.08 {
+        let (s, c) = yaw.sin_cos();
+        g.cylinder_occupancy_pitched(pos, yaw, c, s, g.cylinder_offset() * slope_sin)
+    } else {
+        g.cylinder_occupancy(pos, yaw)
+    }
+}
+
 pub(super) fn ray_is_clear(
     g: &ScanGridView<'_>,
     pos: [f64; 3],
@@ -42,7 +69,8 @@ pub(super) fn ray_is_clear(
 ) -> bool {
     let steps = ((dist_m / LOOKAHEAD_STEP_M).ceil() as usize).max(1);
     let step_m = LOOKAHEAD_STEP_M.min(dist_m / steps as f64);
-    let max_dz = (step_m * 0.55 + 0.06).min(0.24);
+    let max_dz = (step_m * 0.65 + 0.20).min(0.26);
+    let entry_sin = g.stair_entry_pitch(pos, heading, support_height_m).sin();
     let c = heading.cos();
     let s = heading.sin();
     let mut prev = pos;
@@ -51,9 +79,10 @@ pub(super) fn ray_is_clear(
         let d = (i as f64) * step_m;
         let nx = pos[0] + d * c;
         let ny = pos[1] + d * s;
+        let prev_z = z;
         z = g.follow_surface_z(nx, ny, z, support_height_m, max_dz);
         let p = [nx, ny, z];
-        if g.cylinder_occupancy(p, heading) != 0
+        if pitched_step_occ(g, p, heading, prev_z, step_m, entry_sin) != 0
             || g.prediction_intersects(prev, heading, p, heading)
         {
             return false;
@@ -79,7 +108,10 @@ pub(super) fn arc_is_clear(
     let total_t = (dist_m / speed).clamp(0.2, 3.0);
     let steps = ((total_t / dt).ceil() as usize).clamp(1, 24);
     let step_xy = speed * dt;
-    let max_dz = (step_xy * 0.55 + 0.06).min(0.24);
+    let max_dz = (step_xy * 0.65 + 0.20).min(0.26);
+    let entry_sin = g
+        .stair_entry_pitch(pos, normalize_angle(yaw + cmd.vy.atan2(cmd.vx)), support_height_m)
+        .sin();
     let mut x = pos[0];
     let mut y = pos[1];
     let mut z = pos[2];
@@ -87,14 +119,15 @@ pub(super) fn arc_is_clear(
     for _ in 0..steps {
         let prev = [x, y, z];
         let prev_psi = psi;
-        let c = psi.cos();
-        let s = psi.sin();
+        let (s, c) = (psi + 0.5 * cmd.wz * dt).sin_cos();
         x += (c * cmd.vx - s * cmd.vy) * dt;
         y += (s * cmd.vx + c * cmd.vy) * dt;
         psi = normalize_angle(psi + cmd.wz * dt);
+        let prev_z = z;
         z = g.follow_surface_z(x, y, z, support_height_m, max_dz);
         let next = [x, y, z];
-        if g.cylinder_occupancy(next, psi) != 0 || g.prediction_intersects(prev, prev_psi, next, psi)
+        if pitched_step_occ(g, next, psi, prev_z, step_xy, entry_sin) != 0
+            || g.prediction_intersects(prev, prev_psi, next, psi)
         {
             return false;
         }
@@ -133,46 +166,33 @@ pub(super) fn cmd_braking_safe_pitched(
     linear_decel: f64,
     yaw_decel: f64,
 ) -> bool {
-    let pitched = pose_pitch.is_finite() && pose_pitch.abs() > 0.08;
-    let blocked_now = if pitched {
-        g.braking_occupancy_pitched(
-            pos, yaw, pose_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s,
-            linear_decel, yaw_decel,
-        ) != 0
-    } else {
-        g.braking_occupancy(
-            pos, yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
-        ) != 0
-    };
-    if blocked_now {
+    let eff_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
+    if g.direct_braking_occupancy(
+        pos, yaw, eff_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel,
+        yaw_decel,
+    ) != 0
+    {
         return false;
     }
     if linear_speed(cmd) <= 0.08 {
         return true;
     }
-    let c = yaw.cos();
-    let s = yaw.sin();
+    let (s, c) = (yaw + 0.5 * cmd.wz * step_dt).sin_cos();
     let nx = pos[0] + (c * cmd.vx - s * cmd.vy) * step_dt;
     let ny = pos[1] + (s * cmd.vx + c * cmd.vy) * step_dt;
-    let nz = if pitched {
+    let nz = if eff_pitch.abs() > 0.08 {
         let step_xy = (nx - pos[0]).hypot(ny - pos[1]);
-        let max_dz = (step_xy * 0.65 + 0.06).min(0.24);
+        let max_dz = (step_xy * 0.65 + 0.20).min(0.26);
         g.follow_surface_z(nx, ny, pos[2], support_height_m, max_dz)
     } else {
         pos[2]
     };
     let next_pos = [nx, ny, nz];
     let next_yaw = normalize_angle(yaw + cmd.wz * step_dt);
-    if pitched {
-        g.braking_occupancy_pitched(
-            next_pos, next_yaw, pose_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s,
-            linear_decel, yaw_decel,
-        ) == 0
-    } else {
-        g.braking_occupancy(
-            next_pos, next_yaw, cmd.vx, cmd.vy, cmd.wz, reaction_s, linear_decel, yaw_decel,
-        ) == 0
-    }
+    g.direct_braking_occupancy(
+        next_pos, next_yaw, eff_pitch, support_height_m, cmd.vx, cmd.vy, cmd.wz, reaction_s,
+        linear_decel, yaw_decel,
+    ) == 0
 }
 
 /// Keeps full steering `cmd.wz` while binary-searching the largest safe linear
@@ -467,6 +487,7 @@ pub(super) fn select_3d_steer_arc(
     linear_decel: f64,
     yaw_decel: f64,
     support_height_m: f64,
+    previous: Option<LtNavTwist>,
 ) -> Option<(LtNavTwist, Vec<[f64; 3]>, f64)> {
     let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(28);
     for &wz_frac in &[0.15, -0.15, 0.30, -0.30, 0.55, -0.55, 0.80, -0.80, 1.0, -1.0] {
@@ -511,6 +532,10 @@ pub(super) fn select_3d_steer_arc(
         ));
     }
 
+    // Recheck the last candidate from the current pose before comparing alternatives.
+    if let Some(i) = candidates.iter().position(|(cmd, _, _)| Some(*cmd) == previous) {
+        candidates[..=i].rotate_right(1);
+    }
     let cur_yaw_err = normalize_angle(anchor_yaw - yaw).abs();
     let (_, cur_lat) = corridor_frame(anchor_pos, anchor_yaw, pos);
     let anc_c = anchor_yaw.cos();
@@ -539,15 +564,17 @@ pub(super) fn select_3d_steer_arc(
             let mut pts = vec![pos];
             let mut prev = pos;
             let mut z = pos[2];
+            let entry_sin = g.stair_entry_pitch(pos, probe_yaw, support_height_m).sin();
             let c = probe_yaw.cos();
             let s = probe_yaw.sin();
             for step in 1..=10 {
                 let d = step as f64 * 0.15;
                 let nx = pos[0] + d * c;
                 let ny = pos[1] + d * s;
-                z = g.follow_surface_z(nx, ny, z, support_height_m, 0.11);
+                let prev_z = z;
+                z = g.follow_surface_z(nx, ny, z, support_height_m, 0.22);
                 let p = [nx, ny, z];
-                if g.cylinder_occupancy(p, probe_yaw) != 0
+                if pitched_step_occ(g, p, probe_yaw, prev_z, 0.15, entry_sin) != 0
                     || g.prediction_intersects(prev, probe_yaw, p, probe_yaw)
                 {
                     break;
@@ -585,6 +612,9 @@ pub(super) fn select_3d_steer_arc(
             (dist, end_pos, end_yaw, fwd_prog, pts)
         };
 
+        if Some(cand) == previous {
+            return Some((cand, preview, side));
+        }
         let fwd_bonus = if is_pivot {
             0.0
         } else {
@@ -649,7 +679,10 @@ pub(super) fn rollout_arc(
     };
     let dt = dt_lin.min(dt_ang).clamp(0.05, 0.45);
     let step_xy = speed * dt;
-    let max_dz = (step_xy * 0.55 + 0.06).min(0.24);
+    let max_dz = (step_xy * 0.65 + 0.20).min(0.26);
+    let entry_sin = g
+        .stair_entry_pitch(pos, normalize_angle(yaw + cmd.vy.atan2(cmd.vx)), support_height_m)
+        .sin();
     let mut x = pos[0];
     let mut y = pos[1];
     let mut z = pos[2];
@@ -661,17 +694,18 @@ pub(super) fn rollout_arc(
     for _ in 0..16 {
         let prev = [x, y, z];
         let prev_psi = psi;
-        let c = psi.cos();
-        let s = psi.sin();
+        let (s, c) = (psi + 0.5 * cmd.wz * dt).sin_cos();
         let dx = (c * cmd.vx - s * cmd.vy) * dt;
         let dy = (s * cmd.vx + c * cmd.vy) * dt;
         x += dx;
         y += dy;
         let dpsi = cmd.wz * dt;
         psi = normalize_angle(psi + dpsi);
+        let prev_z = z;
         z = g.follow_surface_z(x, y, z, support_height_m, max_dz);
         let next = [x, y, z];
-        if g.cylinder_occupancy(next, psi) != 0 || g.prediction_intersects(prev, prev_psi, next, psi)
+        if pitched_step_occ(g, next, psi, prev_z, step_xy, entry_sin) != 0
+            || g.prediction_intersects(prev, prev_psi, next, psi)
         {
             break;
         }
@@ -693,6 +727,7 @@ pub(super) fn select_margin_escape(
     yaw: f64,
     anchor: f64,
     preferred_side: f64,
+    previous: Option<u8>,
     measured: LtNavTwist,
     measured_valid: bool,
     recovery_speed_mps: f64,
@@ -702,7 +737,7 @@ pub(super) fn select_margin_escape(
     reaction_s: f64,
     linear_decel: f64,
     support_height_m: f64,
-) -> Option<(LtNavTwist, [f64; 3])> {
+) -> Option<(u8, LtNavTwist, [f64; 3])> {
     let base_speed = recovery_speed_mps
         .clamp(0.12, 0.30)
         .min(max_vx.max(max_vy));
@@ -720,8 +755,9 @@ pub(super) fn select_margin_escape(
     let anc_c = anchor.cos();
     let anc_s = anchor.sin();
 
-    let mut best: Option<(f64, LtNavTwist, [f64; 3])> = None;
-    for k in 0..12 {
+    let mut best: Option<(f64, u8, LtNavTwist, [f64; 3])> = None;
+    // Recheck the committed direction against this scan before searching alternatives.
+    for k in previous.into_iter().chain((0..12).filter(|&i| Some(i) != previous)) {
         let ang = (k as f64) * std::f64::consts::FRAC_PI_6;
         let mut vx = (base_speed * ang.cos()).clamp(-max_vx, max_vx);
         let mut vy = (base_speed * ang.sin()).clamp(-max_vy, max_vy);
@@ -764,11 +800,12 @@ pub(super) fn select_margin_escape(
             pos[1] + wvy * (proj_dist / spd),
             pos[2],
         ];
-        if !g.boundary_departure_free(pos, yaw, end_pos)
-            || g.cylinder_occupancy(end_pos, yaw) != 0
-            || g.prediction_intersects(pos, yaw, end_pos, yaw)
-        {
+        if !g.supported_departure(pos, yaw, 0.0, end_pos, support_height_m) {
             continue;
+        }
+        let cmd = LtNavTwist { vx, vy, wz: 0.0 };
+        if previous == Some(k) {
+            return Some((k, cmd, end_pos));
         }
         let dx = end_pos[0] - pos[0];
         let dy = end_pos[1] - pos[1];
@@ -790,9 +827,8 @@ pub(super) fn select_margin_escape(
         };
         let score = fwd_prog + 0.55 * lat_prog + open_bonus + align_bonus;
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, LtNavTwist { vx, vy, wz: 0.0 }, end_pos));
+            best = Some((score, k, cmd, end_pos));
         }
     }
-    best.map(|(_, cmd, end_pos)| (cmd, end_pos))
+    best.map(|(_, k, cmd, end_pos)| (k, cmd, end_pos))
 }
-

@@ -7,10 +7,9 @@
 //!    hallucinated depth inside the pane).
 //! 2. Depth-free 2D projective verification enforces horizontal IoU >= 0.72 between the
 //!    reprojected 3D segment and the 2D mask, while LiDAR interior rays must confirm
-//!    transparency (penetration behind the plane or zero-return AR dropout, never a
-//!    dense opaque wall on or in front of the plane).
-//! 3. Multi-view consolidation (>= 2 views) and trajectory/floor-conflict pruning prevent
-//!    free-space contamination across open corridors and adjacent narrow doorways.
+//!    transparency with returns behind the plane. Missing returns alone do not qualify.
+//! 3. Two time-separated observations and same-floor body traversal constrain false
+//!    positives. A convincing false mask between real posts can still pass these checks.
 
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
@@ -200,7 +199,7 @@ pub struct GlassMask2d {
 const MAX_SEMANTIC_MASKS: usize = 16;
 
 fn is_glass_label(label: &str) -> bool {
-    let low = label.trim().to_ascii_lowercase();
+    let low = label.trim().to_ascii_lowercase().replace([' ', '-'], "_");
     matches!(
         low.as_str(),
         "glass"
@@ -208,10 +207,12 @@ fn is_glass_label(label: &str) -> bool {
             | "glass_door"
             | "glass_partition"
             | "glass_panel"
+            | "glass_window"
+            | "sliding_glass_door"
             | "window"
             | "windowpane"
             | "transparent_barrier"
-    ) || (low.contains("glass") && !low.contains("wine") && !low.contains("eyeglass") && !low.contains("sunglass"))
+    )
 }
 
 fn parse_bbox_entry(item: &Value, max_w: f64, max_h: f64) -> Option<GlassMask2d> {
@@ -238,7 +239,7 @@ fn parse_bbox_entry(item: &Value, max_w: f64, max_h: f64) -> Option<GlassMask2d>
     let u_max = x0.max(x1).clamp(0.0, max_w);
     let v_min = y0.min(y1).clamp(0.0, max_h);
     let v_max = y0.max(y1).clamp(0.0, max_h);
-    if (u_max - u_min) < 8.0 || (v_max - v_min) < 8.0 {
+    if (u_max - u_min) < 8.0 * max_w / 640.0 || (v_max - v_min) < 8.0 * max_h / 480.0 {
         return None;
     }
     Some(GlassMask2d {
@@ -257,6 +258,14 @@ pub fn extract_glass_masks_from_semantic(
     img: &msg::SemanticImage,
     default_glass_class_id: u32,
 ) -> Vec<GlassMask2d> {
+    decode_glass_masks(img, default_glass_class_id, None)
+}
+
+pub(crate) fn decode_glass_masks(
+    img: &msg::SemanticImage,
+    default_glass_class_id: u32,
+    camera: Option<&mut CameraModel2d>,
+) -> Vec<GlassMask2d> {
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 3 || h < 3 {
@@ -272,6 +281,31 @@ pub fn extract_glass_masks_from_semantic(
 
     if !img.metadata_json.trim().is_empty() {
         if let Ok(meta) = serde_json::from_str::<Value>(&img.metadata_json) {
+            // The semantic imager can have a different field of view from the
+            // RGB-D CameraInfo, even when the optical mount is shared.
+            if let (Some(cam), Some(model)) =
+                (camera, meta.pointer("/configuration/calibration_model"))
+            {
+                let intr = &meta["configuration"]["calibration"];
+                let (Some(fx), Some(fy), Some(cx), Some(cy)) = (
+                    intr["fx_px"].as_f64(),
+                    intr["fy_px"].as_f64(),
+                    intr["cx_px"].as_f64(),
+                    intr["cy_px"].as_f64(),
+                ) else {
+                    return Vec::new();
+                };
+                if model != "pinhole"
+                    || intr["width"] != img.width
+                    || intr["height"] != img.height
+                    || fx <= 0.0
+                    || fy <= 0.0
+                {
+                    return Vec::new();
+                }
+                (cam.fx, cam.fy, cam.cx, cam.cy) = (fx, fy, cx, cy);
+                (cam.width, cam.height) = (max_w, max_h);
+            }
             if let Some(arr) = meta.get("glass_masks").and_then(Value::as_array) {
                 for item in arr {
                     if masks.len() >= MAX_SEMANTIC_MASKS {
@@ -337,10 +371,12 @@ pub fn extract_glass_masks_from_semantic(
     let stride = if w >= 160 && h >= 120 { 2usize } else { 1usize };
     // Map `(class_id, instance_id)` -> `(u_min, u_max, v_min, v_max, hit_count)`.
     let mut boxes: HashMap<(u32, u32), (usize, usize, usize, usize, usize)> = HashMap::new();
-    for v in (0..h).step_by(stride) {
-        let row = v * w;
-        for u in (0..w).step_by(stride) {
-            let idx = row + u;
+    // Without instance IDs, a single class box can bridge an open doorway.
+    // Scan columns in order and retain separate runs for disconnected panes.
+    let mut entries = Vec::new();
+    for u in (0..w).step_by(stride) {
+        for v in (0..h).step_by(stride) {
+            let idx = v * w + u;
             if has_valid && img.valid_mask[idx] == 0 {
                 continue;
             }
@@ -352,8 +388,12 @@ pub fn extract_glass_masks_from_semantic(
             boxes
                 .entry((cid, inst))
                 .and_modify(|b| {
-                    b.0 = b.0.min(u);
-                    b.1 = b.1.max(u);
+                    if inst == 0 && u > b.1 + stride {
+                        entries.push(*b);
+                        *b = (u, u, v, v, 1);
+                        return;
+                    }
+                    b.1 = u;
                     b.2 = b.2.min(v);
                     b.3 = b.3.max(v);
                     b.4 += 1;
@@ -361,7 +401,7 @@ pub fn extract_glass_masks_from_semantic(
                 .or_insert((u, u, v, v, 1));
         }
     }
-    let mut entries: Vec<_> = boxes.into_values().collect();
+    entries.extend(boxes.into_values());
     entries.sort_by(|a, b| b.4.cmp(&a.4));
     for (u0, u1, v0, v1, count) in entries.into_iter().take(MAX_SEMANTIC_MASKS) {
         if count < 12 {
@@ -403,9 +443,35 @@ struct TrackedGlassPlane {
     points: Vec<[f64; 3]>,
 }
 
+/// A close approach or a crossing of the infinite plane outside the observed
+/// segment does not contradict glass. Intersect consecutive body centers.
+pub(crate) fn crosses_pane(
+    from: [f64; 3],
+    to: [f64; 3],
+    anchor: [f64; 2],
+    [tx, ty]: [f64; 2],
+    [lo, hi]: [f64; 2],
+    [z_lo, z_hi]: [f64; 2],
+) -> bool {
+    if !(z_lo..=z_hi).contains(&from[2]) || !(z_lo..=z_hi).contains(&to[2]) {
+        return false;
+    }
+    let side = |p: [f64; 3]| (p[1] - anchor[1]) * tx - (p[0] - anchor[0]) * ty;
+    let (a, b) = (side(from), side(to));
+    if a == 0.0 || a * b > 0.0 {
+        return false;
+    }
+    let fraction = a / (a - b);
+    let x = from[0] + fraction * (to[0] - from[0]);
+    let y = from[1] + fraction * (to[1] - from[1]);
+    let along = (x - anchor[0]) * tx + (y - anchor[1]) * ty;
+    along > lo && along < hi
+}
+
 /// Verified multi-view depth-free 3D glass plane detector (`GlassGuard`, arXiv:2610.02110).
 pub struct GlassGuardDetector {
     enabled: bool,
+    last_body: Option<[f64; 3]>,
     planes: Vec<TrackedGlassPlane>,
     flat_points: Vec<[f64; 3]>,
     confirmed_total: u64,
@@ -417,6 +483,7 @@ impl Default for GlassGuardDetector {
     fn default() -> Self {
         Self {
             enabled: true,
+            last_body: None,
             planes: Vec::new(),
             flat_points: Vec::new(),
             confirmed_total: 0,
@@ -451,6 +518,7 @@ impl GlassGuardDetector {
     }
 
     pub fn clear(&mut self) {
+        self.last_body = None;
         if !self.planes.is_empty() || !self.flat_points.is_empty() {
             self.planes.clear();
             self.flat_points.clear();
@@ -568,6 +636,11 @@ impl GlassGuardDetector {
 
         // 2. For each 2D glass mask, derive a depth-free 3D plane hypothesis from LiDAR vertical
         //    frame/jamb clusters and run 2D projective + penetration consistency verification.
+        // Pixel gates are calibrated at 640 x 480. Semantic images can be
+        // downsampled independently of the RGB-D camera.
+        let sx = camera.width / 640.0;
+        let sy = camera.height / 480.0;
+        let v_pad = 12.0 * sy;
         let mut accepted: Vec<([f64; 2], [f64; 2])> = Vec::new();
         for mask in masks {
             if !mask.confidence.is_finite() || mask.confidence < Self::MIN_CONFIDENCE {
@@ -579,14 +652,19 @@ impl GlassGuardDetector {
             let v1 = mask.v_min.max(mask.v_max).clamp(0.0, camera.height);
             let mw = u1 - u0;
             let mh = v1 - v0;
-            if mw < Self::MIN_MASK_W_PX || mh < Self::MIN_MASK_H_PX {
+            if mw < Self::MIN_MASK_W_PX * sx || mh < Self::MIN_MASK_H_PX * sy {
                 continue;
             }
-            let border_px = (0.11 * mw).clamp(10.0, 34.0);
-            let Some(p_left) = self.extract_edge_anchor(u0, border_px, v0 - 12.0, v1 + 12.0) else {
+            if u0 == 0.0 || u1 == camera.width {
+                self.refresh_cropped(
+                    robot_pos, robot_yaw, ground_z, camera, [u0, u1, v0, v1], mono_s,
+                );
+            }
+            let border_px = (0.11 * mw).clamp(10.0 * sx, 34.0 * sx);
+            let Some(p_left) = self.extract_edge_anchor(u0, border_px, v0 - v_pad, v1 + v_pad) else {
                 continue;
             };
-            let Some(p_right) = self.extract_edge_anchor(u1, border_px, v0 - 12.0, v1 + 12.0)
+            let Some(p_right) = self.extract_edge_anchor(u1, border_px, v0 - v_pad, v1 + v_pad)
             else {
                 continue;
             };
@@ -647,6 +725,41 @@ impl GlassGuardDetector {
         changed
     }
 
+    // At close range the jambs leave the image before the pane does. Only
+    // refresh existing geometry when its visible span and transmitted rays agree.
+    fn refresh_cropped(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        ground_z: f64,
+        camera: &CameraModel2d,
+        [u0, u1, v0, v1]: [f64; 4],
+        mono_s: f64,
+    ) {
+        for i in 0..self.planes.len() {
+            let p = &self.planes[i];
+            if !p.confirmed || (p.ground_z - ground_z).abs() > 0.80 {
+                continue;
+            }
+            let (mut lo, mut hi) = (camera.width, 0.0_f64);
+            for &point in &p.points {
+                if let Some((u, v, depth)) = camera.project_world(point, robot_pos, robot_yaw) {
+                    if depth <= Self::MAX_ANCHOR_RANGE_M && (v0..=v1).contains(&v) {
+                        lo = lo.min(u.max(0.0));
+                        hi = hi.max(u.min(camera.width));
+                    }
+                }
+            }
+            let overlap = hi.min(u1) - lo.max(u0);
+            let union = hi.max(u1) - lo.min(u0);
+            if overlap >= Self::MIN_PROJECTIVE_IOU * union
+                && self.verify_interior_transparent(p.p0, p.p1, u0, u1, v0, v1, robot_pos)
+            {
+                self.planes[i].expires_s = mono_s + Self::CONFIRMED_TTL_S;
+            }
+        }
+    }
+
     /// Extract the nearest vertically structured LiDAR jamb/frame anchor near pixel column `u_edge`.
     fn extract_edge_anchor(
         &self,
@@ -668,11 +781,12 @@ impl GlassGuardDetector {
 
         // Walk nearest depth clusters and pick the first cluster with real vertical structure
         // (`z_span >= MIN_ANCHOR_Z_SPAN_M`) to reject flat stray points.
+        const DEPTH_BAND_M: f64 = 0.28;
         let mut start = 0usize;
         while start < cands.len() {
             let z0 = cands[start].z_cam;
             let mut end = start + 1;
-            while end < cands.len() && cands[end].z_cam - z0 <= 0.28 {
+            while end < cands.len() && cands[end].z_cam - z0 <= DEPTH_BAND_M {
                 end += 1;
             }
             if end - start >= 2 {
@@ -685,6 +799,21 @@ impl GlassGuardDetector {
                 }
                 if z_max - z_min >= Self::MIN_ANCHOR_Z_SPAN_M {
                     let mid = cluster.len() / 2;
+                    // A tall surface continuing through both sides of the mask edge
+                    // at the same depth is background, not a structural discontinuity.
+                    let mut sides = [0; 2];
+                    for p in &self.proj_scratch {
+                        let du = p.u - u_edge;
+                        if (border_px..=2.0 * border_px).contains(&du.abs())
+                            && (v_lo..=v_hi).contains(&p.v)
+                            && (p.z_cam - cluster[mid].z_cam).abs() <= DEPTH_BAND_M
+                        {
+                            sides[usize::from(du > 0.0)] += 1;
+                            if sides[0] >= 2 && sides[1] >= 2 {
+                                return None;
+                            }
+                        }
+                    }
                     let mut xs: Vec<f64> = cluster.iter().map(|p| p.wx).collect();
                     let mut ys: Vec<f64> = cluster.iter().map(|p| p.wy).collect();
                     xs.sort_by(|a, b| a.total_cmp(b));
@@ -829,7 +958,8 @@ impl GlassGuardDetector {
             let s1 = (p1[0] - pl.p0[0]) * pl.tx + (p1[1] - pl.p0[1]) * pl.ty;
             let lo = s0.min(s1);
             let hi = s0.max(s1);
-            if hi < -0.60 || lo > pl.len_m + 0.60 {
+            // Coplanar panels with disjoint jamb intervals may border an open door.
+            if hi < 0.0 || lo > pl.len_m {
                 continue;
             }
             // If this plane is already at `MAX_SPAN_M` and a new panel lies mostly beyond it
@@ -918,28 +1048,17 @@ impl GlassGuardDetector {
     /// Prune expired planes and any stale hypothesis contradicted by verified robot traversal
     /// (free-space floor-conflict pruning).
     fn prune_expired_and_traversed(&mut self, robot_pos: [f64; 3], mono_s: f64) -> bool {
-        let before = self.planes.len();
+        let previous = self.last_body.replace(robot_pos);
         let before_conf = self.active_plane_count();
         self.planes.retain(|pl| {
-            if mono_s > pl.expires_s {
-                return false;
-            }
-            // If the robot's physical body center passes directly across the plane footprint
-            // on the same floor, it was a false hypothesis and must be evicted immediately.
-            if (robot_pos[2] - (pl.ground_z + 0.45)).abs() <= 0.90 {
-                let rx = robot_pos[0] - pl.p0[0];
-                let ry = robot_pos[1] - pl.p0[1];
-                let s = rx * pl.tx + ry * pl.ty;
-                if s > 0.12 && s < pl.len_m - 0.12 {
-                    let perp = (rx * (-pl.ty) + ry * pl.tx).abs();
-                    if perp < 0.24 {
-                        return false;
-                    }
-                }
-            }
-            true
+            mono_s <= pl.expires_s && !previous.is_some_and(|from| {
+                crosses_pane(
+                    from, robot_pos, pl.p0, [pl.tx, pl.ty],
+                    [0.12, pl.len_m - 0.12], [pl.ground_z - 0.45, pl.ground_z + 1.35],
+                )
+            })
         });
-        self.planes.len() != before && self.active_plane_count() != before_conf
+        self.active_plane_count() != before_conf
     }
 
     fn rebuild_flat(&mut self) {
@@ -1084,6 +1203,127 @@ mod tests {
         assert_eq!(gg_opaque.active_plane_count(), 0);
     }
 
+    #[test]
+    fn compact_semantic_camera() {
+        // The packaged 64 x 48 pinhole camera has a 32 px focal length.
+        // A 1.6 m pane at 2.5 m spans about 20 pixels, with two visible posts.
+        let cam = CameraModel2d {
+            width: 64.0, height: 48.0, fx: 32.0, fy: 32.0, cx: 32.0, cy: 24.0,
+            mount_xyz: [0.0; 3],
+            ..Default::default()
+        };
+        let mut sem = msg::SemanticImage {
+            width: 64, height: 48, class_ids: vec![0; 64 * 48],
+            ..Default::default()
+        };
+        for row in sem.class_ids.chunks_exact_mut(64).skip(16).take(12) {
+            row[22..42].fill(7);
+        }
+        let masks = extract_glass_masks_from_semantic(&sem, 7);
+        assert_eq!(masks.len(), 1);
+        let mut scan = Vec::new();
+        push_pillar(&mut scan, 2.5, -0.8);
+        push_pillar(&mut scan, 2.5, 0.8);
+        for iy in -6..=6 {
+            scan.extend_from_slice(&[5.0, iy as f32 * 0.1, 0.5, 0.5]);
+        }
+        let mut det = GlassGuardDetector::default();
+        for t in [1.0, 1.1] {
+            det.ingest_masks_and_scan([0.0, 0.0, 0.45], 0.0, 0.0, &cam, &masks, &scan, 4, t);
+        }
+        assert_eq!(det.active_plane_count(), 1);
+
+        // With only one post, the far wall crosses the other mask border.
+        // It is background, not a second anchor for an oblique plane.
+        det.clear();
+        scan.clear();
+        push_pillar(&mut scan, 2.5, 0.8);
+        for i in -30..=30 {
+            push_pillar(&mut scan, 4.5, i as f64 * 0.1);
+        }
+        for t in [2.0, 2.1] {
+            det.ingest_masks_and_scan([0.0, 0.0, 0.45], 0.0, 0.0, &cam, &masks, &scan, 4, t);
+        }
+        assert_eq!(det.active_plane_count(), 0, "background used as a jamb");
+    }
+
+    // The jambs leave the camera view during approach. A matching cropped
+    // mask with transmission can refresh, but cannot create or move a pane.
+    #[test]
+    fn cropped_pane_lifetime() {
+        let cam = CameraModel2d::default();
+        let far = [0.0, 0.0, 0.45];
+        let near = [1.78, 0.0, 0.45];
+        let full = GlassMask2d {
+            u_min: 125.0, u_max: 515.0, v_min: 90.0, v_max: 355.0, confidence: 0.9,
+        };
+        let cropped = GlassMask2d {
+            u_min: 0.0, u_max: cam.width, v_min: 0.0, v_max: cam.height, ..full
+        };
+        let side = GlassMask2d { u_max: 185.0, ..cropped };
+        let mut scan = Vec::new();
+        push_pillar(&mut scan, 2.5, -0.85);
+        push_pillar(&mut scan, 2.5, 0.85);
+        let posts = scan.len();
+        for i in -15..=15 {
+            scan.extend_from_slice(&[4.5, 0.10 * i as f32, 0.5, 55.0]);
+        }
+        for (mask, rays, expected) in [
+            (cropped, &scan[..], 1),
+            (cropped, &scan[..posts], 0),
+            (side, &scan[..], 0),
+        ] {
+            let mut det = GlassGuardDetector::default();
+            for t in [1.0, 1.1] {
+                det.ingest_masks_and_scan(far, 0.0, 0.0, &cam, &[full], &scan, 4, t);
+            }
+            assert_eq!(det.active_plane_count(), 1);
+            let original = det.points().to_vec();
+            assert!(!det.ingest_masks_and_scan(near, 0.0, 0.0, &cam, &[mask], rays, 4, 24.0));
+            assert_eq!(det.points(), original);
+            det.prune(near, 26.2);
+            assert_eq!(det.active_plane_count(), expected);
+            det.prune(near, 49.1);
+            assert_eq!(det.active_plane_count(), 0);
+        }
+    }
+
+    #[test]
+    fn semantic_panes_keep_gap() {
+        // Class-only segmentation has no instance IDs to separate two panes.
+        let mut sem = msg::SemanticImage {
+            width: 160,
+            height: 120,
+            class_ids: vec![0; 160 * 120],
+            ..Default::default()
+        };
+        for row in sem.class_ids.chunks_exact_mut(160).skip(10).take(80) {
+            row[10..60].fill(7);
+            row[100..150].fill(7);
+        }
+        let masks = extract_glass_masks_from_semantic(&sem, 7);
+        assert_eq!(masks.len(), 2);
+        assert!(masks.iter().all(|m| m.u_max <= 60.0 || m.u_min >= 100.0));
+    }
+
+    #[test]
+    fn architectural_glass_labels() {
+        let semantic = msg::SemanticImage {
+            width: 640,
+            height: 480,
+            metadata_json: r#"{"detections":[
+                {"label":"drinking glass","bbox":[10,10,60,80]},
+                {"label":"glass bottle","bbox":[10,10,60,80]},
+                {"label":"fiberglass","bbox":[10,10,60,80]},
+                {"label":"Sliding Glass Door","bbox":[120,80,380,410]},
+                {"label":"glass-wall","bbox":[140,120,400,440]}]}"#.to_owned(),
+            ..Default::default()
+        };
+        let masks = extract_glass_masks_from_semantic(&semantic, 0);
+        assert_eq!(masks.len(), 2);
+        assert!(masks.iter().all(|m| m.u_min >= 120.0));
+    }
+
     // SemanticImage parser must extract glass boxes from both metadata_json and pixel class grids,
     // ignore non-glass labels like "wine glass", and derive camera mount yaw from extrinsics.
     #[test]
@@ -1166,6 +1406,36 @@ mod tests {
         assert_eq!(m_pix.len(), 1);
         assert!((m_pix[0].u_min - 16.0).abs() <= 2.0);
         assert!((m_pix[0].u_max - 48.0).abs() <= 2.0);
+    }
+
+    #[test]
+    fn glass_requires_crossing() {
+        let mut gg = GlassGuardDetector::default();
+        for t in [1.0, 1.1] {
+            gg.consolidate_plane([3.0, -1.0], [3.0, 1.0], 0.0, t);
+        }
+        gg.rebuild_flat();
+        // Approach, back off and walk around the end. No segment traverses the pane.
+        for (i, [x, y]) in [[2.4, 0.0], [2.8, 0.0], [2.4, 0.0], [2.4, 1.6],
+            [3.6, 1.6], [3.6, 0.0]].into_iter().enumerate()
+        {
+            assert!(!gg.prune([x, y, 0.45], 1.2 + 0.1 * i as f64), "pose {i}");
+        }
+        // The crossing between samples contradicts the pane even with neither sample near it.
+        assert!(gg.prune([2.6, 0.0, 0.45], 1.9));
+        assert!(gg.points().is_empty());
+    }
+
+    #[test]
+    fn glass_keeps_separate_panels() {
+        let mut gg = GlassGuardDetector::default();
+        for t in [1.0, 1.1] {
+            gg.consolidate_plane([3.0, -1.2], [3.0, -0.29], 0.0, t);
+            gg.consolidate_plane([3.0, 0.29], [3.0, 1.2], 0.0, t);
+        }
+        gg.rebuild_flat();
+        assert_eq!(gg.active_plane_count(), 2);
+        assert!(gg.points().iter().all(|p| p[1].abs() >= 0.29));
     }
 
     // GlassGuard must keep stacked multi-floor planes distinct, bound consolidated span to

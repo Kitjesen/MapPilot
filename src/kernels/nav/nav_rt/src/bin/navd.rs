@@ -51,7 +51,7 @@ use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::depth_shm::DepthShmReader;
 use lingtu_nav_rt::depth_supplement::{DepthFrame, DepthIntrinsics};
 use lingtu_nav_rt::geofence::GeofenceStore;
-use lingtu_nav_rt::glass_guard::{extract_glass_masks_from_semantic, CameraModel2d};
+use lingtu_nav_rt::glass_guard::CameraModel2d;
 use lingtu_nav_rt::navd::{
     build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
     is_tf_jump_at_body,
@@ -62,10 +62,6 @@ use lingtu_nav_rt::navd::{
     SEGMENT_CMD_EXECUTE, SEGMENT_STATE_ACCEPTED, SEGMENT_STATE_CANCELLED,
     SEGMENT_STATE_EXECUTING, SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED,
     SEGMENT_STATE_STALE_BINDING,
-};
-use lingtu_nav_rt::scan_local::{
-    ScanLocalPlanner, ScanPlanRequest, ScanPlanWorker, ScanStepOutcome, ScanWorkerOutcome,
-    EMERGENCY_COLLISION_TIME_S,
 };
 use lingtu_nav_rt::teleop_avoid::TeleopAvoidPlanner;
 use lingtu_nav_rt::traversability::{RigidTransform, TransformBuffer};
@@ -535,12 +531,7 @@ struct NavdRuntime {
     planner: GlobalPlanWorker,
     last_mls_clear_s: f64,
     last_tf_jump_mono_s: f64,
-    scan_worker: ScanPlanWorker,
-    scan_plan_in_flight: Option<u64>,
-    scan_plan_seq: u64,
-    scan_plan_submitted_at_s: f64,
     tracker: PathTracker,
-    scan_local: ScanLocalPlanner,
     mppi_local: Mppi3dController,
     local_esdf: LocalEsdf3d,
     teleop_avoid: TeleopAvoidPlanner,
@@ -552,7 +543,6 @@ struct NavdRuntime {
     recovery: RotateRecovery,
     blockage_gate: BlockageGate,
     proactive_replan: ProactiveReplanGate,
-    last_detour_attempt_s: f64,
     active_goal: Option<ActiveGoal>,
     pending_goal: Option<ActiveGoal>,
     active_segment: Option<ActiveSegment>,
@@ -681,10 +671,6 @@ impl NavdRuntime {
         let map_content_epoch = cfg.map_content_epoch;
         let map_frame = cfg.map_frame.clone();
         let sensor_offset_z_m = cfg.sensor_offset_z_m;
-        let scan_worker = ScanPlanWorker::spawn(
-            cfg.obstacle_voxel_size_m.clamp(0.04, 0.20),
-            cfg.scan_collision_distance_m,
-        );
 
         Self {
             cfg,
@@ -725,12 +711,7 @@ impl NavdRuntime {
             planner: GlobalPlanWorker::spawn(cache_dir),
             last_mls_clear_s: -10.0,
             last_tf_jump_mono_s: -10.0,
-            scan_worker,
-            scan_plan_in_flight: None,
-            scan_plan_seq: 0,
-            scan_plan_submitted_at_s: -10.0,
             tracker: PathTracker::default(),
-            scan_local: ScanLocalPlanner::new(),
             mppi_local: Mppi3dController::new(),
             local_esdf: LocalEsdf3d::default(),
             teleop_avoid: TeleopAvoidPlanner::default(),
@@ -742,7 +723,6 @@ impl NavdRuntime {
             recovery,
             blockage_gate: BlockageGate::default(),
             proactive_replan: ProactiveReplanGate::default(),
-            last_detour_attempt_s: -10.0,
             active_goal: None,
             pending_goal: None,
             active_segment: None,
@@ -1047,7 +1027,6 @@ impl NavdRuntime {
                     let ep = g.goal_epoch;
                     let busy = g.planning || g.replan_in_flight;
                     let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
-                    self.scan_local.reset();
                     self.mppi_local.reset();
                     self.smoother.reset();
                     self.recovery.reset();
@@ -1340,85 +1319,6 @@ impl NavdRuntime {
             self.last_odom_rel_s + dt_since
         } else {
             mono_s
-        }
-    }
-
-    fn drain_scan_replies(
-        &mut self,
-        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
-    ) {
-        let scan_s = self.scan_clock_s(self.start_instant.elapsed().as_secs_f64());
-        while let Some(reply) = self.scan_worker.try_recv() {
-            self.apply_scan_reply(reply, scan_s, Some(local_path_pub));
-        }
-    }
-
-    fn apply_scan_reply(
-        &mut self,
-        reply: lingtu_nav_rt::scan_local::ScanPlanReply,
-        scan_s: f64,
-        local_path_pub: Option<&lingtu_zenoh_bus::TypedPublisher<msg::Path>>,
-    ) {
-        if self.scan_plan_in_flight == Some(reply.job_id) {
-            self.scan_plan_in_flight = None;
-        }
-        if self
-            .active_goal
-            .as_ref()
-            .is_none_or(|g| g.goal_epoch != reply.goal_epoch)
-        {
-            return;
-        }
-        match reply.outcome {
-            ScanWorkerOutcome::Ready(planned) => {
-                match self.scan_local.install_spline(*planned, scan_s) {
-                    Ok(local_path) => {
-                        self.last_local_path_points = local_path.len();
-                        self.last_local_path = local_path.clone();
-                        self.last_local_reason = "scan_execute_trajectory".to_owned();
-                        if let Some(pub_) = local_path_pub {
-                            let _ = pub_.publish(&build_path_msg(&local_path, &self.map_frame));
-                        }
-                        self.last_local_path_pub_s = self.start_instant.elapsed().as_secs_f64();
-                        self.counters.splines_planned += 1;
-                    }
-                    Err(reason) => {
-                        self.scan_local.record_replan_failure();
-                        self.last_local_reason = reason.to_owned();
-                    }
-                }
-            }
-            ScanWorkerOutcome::TooShort => {
-                let z_mismatch = self
-                    .pose
-                    .zip(self.active_goal.as_ref())
-                    .is_some_and(|((pos, _), g)| {
-                        (g.goal_xyz[2] - pos[2]).abs() > self.cfg.goal_height_tolerance_m
-                    });
-                if z_mismatch {
-                    if self.scan_local.has_trajectory() && self.scan_local.is_finished() {
-                        self.scan_local.reset();
-                        self.clear_local_path(local_path_pub);
-                    }
-                    self.scan_local.record_replan_failure();
-                    self.last_local_reason = "goal_z_mismatch".to_owned();
-                }
-            }
-            ScanWorkerOutcome::Blocked(reason) => {
-                self.last_local_reason = reason.to_owned();
-                self.scan_local.record_replan_failure();
-                let imminent_hit = reply.collision_hit.is_some_and(|t| {
-                    t < EMERGENCY_COLLISION_TIME_S || self.scan_local.execution_frozen()
-                });
-                let deadend_or_repeated = matches!(
-                    reason,
-                    "collision_no_free_exit" | "reference_deadend_retreat"
-                ) || self.scan_local.replan_failures() >= 3;
-                if self.scan_local.is_finished() || imminent_hit || deadend_or_repeated {
-                    self.scan_local.reset();
-                    self.clear_local_path(local_path_pub);
-                }
-            }
         }
     }
 
@@ -1739,7 +1639,6 @@ impl NavdRuntime {
         scan_blocked: bool,
         blocked_linear: bool,
         measured_valid: bool,
-        awaiting_scan: bool,
         local_blocked: bool,
     ) -> (LtNavBlockageGateOutput, Option<([f64; 3], f64)>) {
         let fallback_flat;
@@ -1763,7 +1662,7 @@ impl NavdRuntime {
             cmd_speed
         };
         let proactive_goal_dist = (!self.nav_fsm.attempt_active())
-            .then(|| self.active_goal.as_ref())
+            .then_some(self.active_goal.as_ref())
             .flatten()
             .filter(|g| {
                 !g.paused && !g.planning && !g.replan_in_flight && !g.reference_path_flat.is_empty()
@@ -1811,9 +1710,8 @@ impl NavdRuntime {
             has_stair_override: 0,
             stair_ordinary: 1,
             execution_frozen: u8::from(aligning_heading),
-            awaiting_trajectory: u8::from(awaiting_scan),
-            has_reference_route: u8::from(!ref_flat.is_empty()),
-            _pad: [0; 3],
+            awaiting_trajectory: 0,
+            _pad: [0; 4],
         };
 
         let mut on_stair_cache = None;
@@ -1989,6 +1887,7 @@ impl NavdRuntime {
     fn compute_control(
         &mut self,
         wall_s: f64,
+        period_s: f64,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         global_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
@@ -2082,10 +1981,9 @@ impl NavdRuntime {
 
         let mut recovery_escaping = false;
         let mut recovery_active = false;
-        let mut using_scan_spline = false;
+        let mut teleop_shaped = false;
         let mut using_mppi = false;
         let mut mppi_margin_escaping = false;
-        let mut awaiting_scan = false;
         let mut scan_blocked = false;
         let mut gate_blocked = false;
 
@@ -2138,7 +2036,7 @@ impl NavdRuntime {
                                 self.task_speed_limit,
                             );
                             recovery_escaping = assist.margin_escaping;
-                            using_scan_spline = assist.using_spline;
+                            teleop_shaped = assist.using_spline;
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
@@ -2200,10 +2098,8 @@ impl NavdRuntime {
             );
             recovery_escaping = step.recovery_escaping;
             recovery_active = step.recovery_active;
-            using_scan_spline = step.using_scan_spline;
             using_mppi = step.using_mppi;
             mppi_margin_escaping = step.mppi_margin_escaping;
-            awaiting_scan = step.awaiting_scan;
             scan_blocked = step.scan_blocked;
             gate_blocked = step.gate_blocked;
             (step.raw_cmd, false, step.is_autonomy_path)
@@ -2227,7 +2123,6 @@ impl NavdRuntime {
                     scan_blocked,
                     scan_blocked,
                     measured_valid,
-                    awaiting_scan,
                     local_blocked,
                 );
                 if gate_out.action == LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP {
@@ -2244,7 +2139,7 @@ impl NavdRuntime {
         }
 
         // Run unified 3D safety gate (`LocalObstacleMap` + `ScanGridView` + `evaluate_final_safety_with_grid`).
-        let eval_in = build_final_eval_input(
+        let mut eval_in = build_final_eval_input(
             &self.cfg,
             self.control_mode,
             self.tracker.has_path(),
@@ -2258,22 +2153,21 @@ impl NavdRuntime {
             self.task_speed_limit,
             recovery_escaping,
         );
+        if (in_teleop_mode || operator_takeover) && !manual_mode && self.pose.is_some() {
+            // Only the braking projection changes. Operator and driver deadlines stay fixed.
+            let odom_age_s = self.start_instant.elapsed().as_secs_f64() - self.last_odom_mono_s;
+            eval_in.params.teleop_cmd_max_age_s += braking_delay(&self.cfg, odom_age_s, period_s);
+        }
         // For 50 Hz `Mppi3dController`, every emitted command is already verified in 3D against
         // live static voxels AND timed dynamic predictions (`eval_exact`); forcing straight-line
         // deceleration braking during an active dynamic dodge pins the robot in the actor's path.
-        // Keep straight-line dynamic braking enforced for legacy async `ScanLocalPlanner` and
-        // `teleop_avoid` (and whenever MPPI is blocked or aligning in place).
+        // Keep straight-line dynamic braking enforced for exploration segments, `teleop_avoid`,
+        // recovery turns, and in-place heading alignment.
         let enforce_autonomy_braking = (is_autonomy_path
-            && ((using_mppi
-                && !mppi_margin_escaping
-                && self.mppi_local.last_yaw_error_rad().abs()
-                    > self.cfg.heading_align_enter_rad)
-                || (!using_mppi
-                    && (!using_scan_spline
-                        || self.scan_local.replan_failures() > 0
-                        || self.scan_local.last_yaw_error_rad().abs()
-                            > self.cfg.heading_align_enter_rad
-                        || self.scene.predicted_volume_count() > 0))))
+            && (!using_mppi
+                || (!mppi_margin_escaping
+                    && self.mppi_local.last_yaw_error_rad().abs()
+                        > self.cfg.heading_align_enter_rad)))
             || (recovery_active && !recovery_escaping);
         // Safety gate cylinder tilt expects nose-up > 0, opposite to REP-103 +Y Euler pitch.
         let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
@@ -2293,15 +2187,6 @@ impl NavdRuntime {
 
         let safety_stopped = decision.stopped != 0
             && (linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4);
-        if let Some((pos, yaw)) = self.pose {
-            self.scene.submit_proprioceptive_feedback(
-                pos,
-                yaw,
-                decision.cmd,
-                decision.stopped != 0,
-                mono_s,
-            );
-        }
         self.last_safety_stopped = decision.stopped != 0;
         self.last_safety_reason = cstr_str(cmd_safety_reason_cstr(decision.reason_code)).to_owned();
         self.last_raw_cmd = raw_cmd;
@@ -2338,9 +2223,6 @@ impl NavdRuntime {
                     None => {
                         let blocked_linear = scan_blocked
                             || (decision.stopped != 0 && linear_speed(raw_cmd) > 1e-4);
-                        if blocked_linear && !self.cfg.scan_local_enabled {
-                            let _ = self.try_local_3d_detour(pos, yaw, mono_s, local_path_pub);
-                        }
                         self.step_blockage_gate(
                             pos,
                             yaw,
@@ -2349,7 +2231,6 @@ impl NavdRuntime {
                             scan_blocked,
                             blocked_linear,
                             measured_valid,
-                            awaiting_scan,
                             local_blocked,
                         )
                     }
@@ -2410,17 +2291,15 @@ impl NavdRuntime {
             }
         }
 
-        // Apply velocity smoother (SCAN ClosedLoopController already shapes dynamically
-        // feasible B-spline commands; bypass a redundant second smoother while spline-active).
+        // Apply velocity smoother (MPPI-3D already shapes commands; bypass redundant double-smoothing).
         // Fail-closed to zero on invalid smoother state and never allow smoother lag to
         // exceed an active safety-braking speed cap.
+        self.teleop_avoid.observe_safety(self.last_teleop_cmd, &decision, &self.cfg);
         let final_cmd = if decision.stopped != 0 {
             self.smoother.reset();
-            self.scan_local.reset_command_shaper();
             self.mppi_local.reset_shaper();
-            self.teleop_avoid.reset_command_shaper();
             LtNavTwist::default()
-        } else if self.cfg.velocity_smoother_enabled && !using_scan_spline && !using_mppi {
+        } else if self.cfg.velocity_smoother_enabled && !teleop_shaped && !using_mppi {
             if self.smoother.set_target(decision.cmd, mono_s) == LT_SMOOTHER_ERR_OK {
                 let out = self.smoother.step(mono_s);
                 if out.valid != 0 {
@@ -2450,6 +2329,17 @@ impl NavdRuntime {
             decision.cmd
         };
 
+        // During launch the target can be much faster than the smoothed command.
+        // Integrating that target creates a false contact behind a backing robot.
+        if let Some((pos, yaw)) = self.pose {
+            self.scene.submit_proprioceptive_feedback(
+                pos,
+                yaw,
+                final_cmd,
+                decision.stopped != 0,
+                mono_s,
+            );
+        }
         self.last_final_cmd = final_cmd;
         final_cmd
     }
@@ -2560,7 +2450,7 @@ impl NavdRuntime {
             "last_accepted": self.last_command_accepted,
         });
         let last_local = json!({
-            "path_found": self.last_local_path_points >= 2 || self.scan_local.has_trajectory(),
+            "path_found": self.last_local_path_points >= 2,
             "local_path_points": self.last_local_path_points,
             "goal_reached": goal_reached,
             "near_field_stop": self.last_near_field_stop,
@@ -2720,17 +2610,16 @@ impl NavdRuntime {
             "global_planner": "octoplanner3d",
             "planner_map": self.map_path,
             "local_planner": "scan",
-            "local_controller": if self.cfg.mppi_local_enabled && self.cfg.scan_local_enabled {
-                "mppi_3d"
-            } else {
-                "scan"
-            },
-            "mppi_local_enabled": self.cfg.mppi_local_enabled,
+            "local_controller": "mppi_3d",
             "mppi_disturb_gain": self.mppi_local.disturbance_gain(),
             "mppi_disturb_rms": self.mppi_local.disturbance_rms(),
             "mppi_disturb_bias_y": self.mppi_local.disturbance_bias_y(),
             "glass_shield": {
                 "glass_guard_enabled": self.cfg.glass_guard_enabled,
+                "glass_guard_class_id": self.cfg.glass_guard_class_id,
+                "lidar_peak_points": self.scene.lidar_peak_points(),
+                "semantic_age_s": self.scene.semantic_input().map(|(t, _)| (mono_s - t).max(0.0)),
+                "semantic_masks": self.scene.semantic_input().map(|(_, count)| count),
                 "specular_planes": self.scene.specular_glass_plane_count(),
                 "glass_guard_planes": self.scene.glass_guard_plane_count(),
                 "proprio_barriers": self.scene.virtual_barrier_inject_count(),
@@ -2763,7 +2652,6 @@ impl NavdRuntime {
                 "ground_delta_z_m": depth_stats.ground_delta_z_m,
                 "ground_pitch_err_deg": depth_stats.ground_pitch_err_deg,
             },
-            "scan_spline_active": self.scan_local.has_trajectory(),
             "local_path_role": "dds_telemetry_and_preview",
             "path_follower_role": "embedded_before_cmd_vel_gate",
             "global_path_points": self.last_global_path_points,
@@ -2795,6 +2683,16 @@ impl NavdRuntime {
             }
         }
     }
+}
+
+fn braking_delay(cfg: &NavdConfig, odom_age_s: f64, period_s: f64) -> f64 {
+    // The nominal cycle is already covered. Reserve overrun since the pose sample
+    // and use the last interval to estimate how late the next correction may be.
+    let tick_s = 1.0 / cfg.tick_hz;
+    let overrun = (odom_age_s - tick_s).max(0.0) + (period_s - tick_s).max(0.0);
+    // First-order coasting during an overrun is bounded by both its length and tau.
+    let lag = cfg.mppi_config(cfg.goal_reached_m, None).actuator.tau_s;
+    overrun + overrun.min(lag)
 }
 
 fn evaluate_control_loop_health(
@@ -3152,8 +3050,8 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             }
         }
         let loop_start = Instant::now();
-        let actual_period_ms = prev_loop_start
-            .map(|prev| loop_start.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+        let actual_period_s = prev_loop_start
+            .map(|prev| loop_start.saturating_duration_since(prev).as_secs_f64());
         prev_loop_start = Some(loop_start);
         let now_s = now_seconds();
         let mono_s = rt.start_instant.elapsed().as_secs_f64();
@@ -3462,8 +3360,6 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                                     .flatten()
                             });
                         if let Some((pos, yaw)) = pose_2d {
-                            let masks =
-                                extract_glass_masks_from_semantic(&sem, rt.cfg.glass_guard_class_id);
                             let intr_eff = cached_cam_info.unwrap_or_else(|| {
                                 let (w, h) = if sem.width >= 3 && sem.height >= 3 {
                                     (sem.width, sem.height)
@@ -3491,9 +3387,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                                 cam = cam.with_map_body(tf);
                             }
                             let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                            rt.scene
-                                .submit_glass_masks(pos, yaw, cam, masks, glass_mono_s);
-                            last_glass_ingest_s = mono_s;
+                            if rt.scene.submit_glass_frame(
+                                pos, yaw, cam, &sem, rt.cfg.glass_guard_class_id, glass_mono_s,
+                            ) {
+                                last_glass_ingest_s = mono_s;
+                            }
                         }
                     }
                 }
@@ -3761,7 +3659,6 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             &local_path_pub,
             &plan_result_pub,
         );
-        rt.drain_scan_replies(&local_path_pub);
         rt.tick_inspection(
             now_s,
             &goal_status_pub,
@@ -3775,6 +3672,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         // 4. Compute safe final velocity command & publish `/nav/cmd_vel`.
         let final_cmd = rt.compute_control(
             now_s,
+            actual_period_s.unwrap_or_default(),
             &goal_status_pub,
             &global_path_pub,
             &local_path_pub,
@@ -3833,11 +3731,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         rt.loop_overrun_history.push_back(overrun_ms);
         rt.loop_util_history.push_back(util);
         if rt.counters.ticks > 3 {
-            if let Some(period_ms) = actual_period_ms {
+            if let Some(period_s) = actual_period_s {
                 if rt.loop_period_history.len() >= 512 {
                     rt.loop_period_history.pop_front();
                 }
-                rt.loop_period_history.push_back(period_ms);
+                rt.loop_period_history.push_back(period_s * 1000.0);
             }
         }
 
@@ -3899,6 +3797,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_input_status() {
+        let mut rt = NavdRuntime::new(NavdConfig {
+            glass_guard_enabled: true,
+            glass_guard_class_id: 7,
+            ..Default::default()
+        });
+        let sem = msg::SemanticImage { width: 64, height: 48, ..Default::default() };
+        rt.scene.submit_glass_frame([0.0; 3], 0.0, CameraModel2d::default(), &sem, 7, 0.0);
+        let path = std::env::temp_dir().join(format!("nav-glass-{}.json", std::process::id()));
+        rt.write_status_file(&path);
+        let data = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let glass = &status["glass_shield"];
+        assert_eq!(glass["glass_guard_class_id"], 7);
+        assert!(glass["semantic_age_s"].is_number());
+        assert_eq!(glass["semantic_masks"], 0);
+        assert!(glass.get("lidar_peak_points").unwrap().is_null());
+    }
 
     #[test]
     fn recovery_hint_uses_local_path() {
@@ -4002,6 +3921,18 @@ mod tests {
         assert_eq!(rt.evaluate_gate(3.0), (true, "ready", false));
     }
 
+    #[test]
+    fn delayed_teleop_braking() {
+        let cfg = NavdConfig {
+            tick_hz: 100.0,
+            ..NavdConfig::default()
+        };
+        assert_eq!(braking_delay(&cfg, 0.006, 0.010), 0.0);
+        assert!((braking_delay(&cfg, 0.015, 0.010) - 0.010).abs() < 1e-9);
+        let lag = cfg.mppi_config(cfg.goal_reached_m, None).actuator.tau_s;
+        assert!((braking_delay(&cfg, 0.100, 0.150) - (0.230 + lag)).abs() < 1e-9);
+    }
+
     // Control loop health honors configured miss-ratio and P95 utilization thresholds.
     #[test]
     fn control_loop_health_flags_overrun_and_p95_util() {
@@ -4046,92 +3977,6 @@ mod tests {
         assert!((max_ms - 24.0).abs() < 1e-9);
     }
 
-    // Wrong-floor TooShort reply must clear an installed finished spline and record a
-    // failure so blockage escalation cannot be starved by back-to-back awaiting cycles.
-    #[test]
-    fn too_short_z_mismatch_clears_spline() {
-        let cfg = NavdConfig::default();
-        let mut rt = NavdRuntime::new(cfg);
-        let spline = lingtu_nav_rt::scan_local::PlannedSpline {
-            pos_controls: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
-            pos_cols: 4,
-            pos_knots: vec![-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0],
-            vel_controls: vec![0.0; 9],
-            vel_cols: 3,
-            vel_knots: vec![-1.0, -0.5, 0.0, 0.5, 1.0, 1.5],
-            interval_s: 0.5,
-            duration_s: 0.5,
-            local_path: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
-            is_final_segment: true,
-            rolling_target: false,
-            goal_yaw: None,
-            align_terminal_yaw: false,
-            acceptance_radius_m: 0.25,
-            height_tolerance_m: 0.75,
-            total_length_m: 2.0,
-            from_spline: false,
-            submit_s: 0.0,
-            detour_side: 0,
-            departure_window: None,
-        };
-        let installed = rt.scan_local.install_spline(spline, 0.0).unwrap();
-        assert_eq!(installed.len(), 2);
-        assert!(rt.scan_local.has_trajectory());
-        // Step past duration_s so the installed spline is genuinely finished.
-        let _ = rt
-            .scan_local
-            .step([2.0, 0.0, 0.0], 0.0, [2.0, 0.0, 1.5], 1.0, &rt.cfg, None);
-        assert!(rt.scan_local.is_finished());
-
-        rt.pose = Some(([2.0, 0.0, 0.0], 0.0));
-        rt.active_goal = Some(ActiveGoal {
-            task_id: "t-z".to_owned(),
-            request_id: "r-z".to_owned(),
-            goal_epoch: 7,
-            plan_job_id: 1,
-            goal_xyz: [2.0, 0.0, 1.5],
-            goal_yaw: 0.0,
-            align_terminal_yaw: false,
-            acceptance_radius_m: 0.25,
-            paused: false,
-            planning: false,
-            replan_in_flight: false,
-            spline_dirty: false,
-            from_inspection: false,
-            reference_path: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
-            reference_path_flat: vec![0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-        });
-        rt.scan_plan_in_flight = Some(11);
-        rt.apply_scan_reply(
-            lingtu_nav_rt::scan_local::ScanPlanReply {
-                job_id: 11,
-                goal_epoch: 7,
-                outcome: ScanWorkerOutcome::TooShort,
-                collision_hit: None,
-            },
-            1.0,
-            None,
-        );
-        assert_eq!(rt.scan_plan_in_flight, None);
-        assert!(!rt.scan_local.has_trajectory());
-        assert_eq!(rt.last_local_reason, "goal_z_mismatch");
-        assert_eq!(rt.scan_local.replan_failures(), 1);
-        // A second TooShort reply without a trajectory must keep accumulating replan failures.
-        rt.scan_plan_in_flight = Some(12);
-        rt.apply_scan_reply(
-            lingtu_nav_rt::scan_local::ScanPlanReply {
-                job_id: 12,
-                goal_epoch: 7,
-                outcome: ScanWorkerOutcome::TooShort,
-                collision_hit: None,
-            },
-            1.3,
-            None,
-        );
-        assert_eq!(rt.scan_local.replan_failures(), 2);
-    }
-
     // Verifies rear pedestrians do not mask static corridor blockages, smooth cruise detours
     // never trigger proactive replans, forward corridor actors suppress static replans, and
     // sustained slow/blocked corridor barricades trigger proactively within ~0.5 s with cooldown.
@@ -4144,7 +3989,7 @@ mod tests {
         let (sx, sy, sz, res) = (100_i32, 80_i32, 20_i32, 0.10_f64);
         let aabb_min = [-5.0, -4.0, 0.0];
         let aabb_max = [5.0, 4.0, 2.0];
-        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let bytes = ((sx * sy * sz) as usize).div_ceil(8);
         let mut inf = vec![0u8; bytes];
         for z in 1..12 {
             for y in 30..=50 {
@@ -4195,7 +4040,7 @@ mod tests {
                 predictions: std::ptr::null(),
                 prediction_count: 0,
             };
-            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), preds, None, None)
+            ScanGrid::from_parts(&cfg, Vec::new(), preds)
         };
 
         let pos = [0.0, 0.0, 0.45];

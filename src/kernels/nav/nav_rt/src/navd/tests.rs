@@ -1163,6 +1163,62 @@ fn make_test_cloud(pts: &[[f32; 3]], stamp_s: f64) -> msg::PointCloud2 {
     }
 }
 
+// A 0.80 m doorway permits translation, but the wheels sweep into its sides on a 30° turn.
+#[test]
+fn doorway_turn_clearance() {
+    let args = [
+        "--vehicle-length-m",
+        "1.0",
+        "--vehicle-width-m",
+        "0.60",
+        "--collision-cylinder-radius-m",
+        "0.31",
+        "--collision-cylinder-offset-m",
+        "0.17",
+        "--collision-clearance-below-m",
+        "0.05",
+        "--collision-clearance-above-m",
+        "0.35",
+        "--obstacle-voxel-size-m",
+        "0.05",
+        "--check-obstacle",
+        "true",
+    ]
+    .map(String::from);
+    let cfg = NavdConfig::parse_args(&args).unwrap().unwrap();
+    assert_eq!(cfg.collision_cylinder_radius_m, 0.31);
+    assert_eq!(cfg.collision_cylinder_offset_m, 0.17);
+    let pos = [0., 0., 0.39];
+    let fence = GeofenceStore::new(None);
+    // Returns above and below the configured body band must not seal the opening.
+    for (edge, z, clear) in [
+        (0.425, 0.475, false),
+        (0.825, 0.475, true),
+        (0.425, 0.925, true),
+        (0.425, 0.175, true),
+    ] {
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let mut points = Vec::new();
+        for i in -6..6 {
+            for y in [-edge, edge] {
+                points.push([(i as f32 + 0.5) * 0.05, y, z]);
+            }
+        }
+        scene.ingest_cloud(pos, &make_test_cloud(&points, 1.0), 1.0, 1.0);
+        let check = |grid: ScanGridView<'_>| {
+            assert_eq!(
+                grid.segment_inflated_occupancy([-0.8, 0., 0.39], 0., [0.8, 0., 0.39], 0.),
+                0
+            );
+            for yaw in [-PI / 6., PI / 6.] {
+                assert_eq!(grid.turn_clear(pos, 0., yaw), clear, "edge={edge}, z={z}, yaw={yaw}");
+            }
+        };
+        scene.with_grid_view(pos, 0., &fence, false, |v| check(v.unwrap()));
+        scene.with_predicted_grid_view(pos, 0., &fence, false, 1., |v| check(v.unwrap()));
+    }
+}
+
 // Depth points require consecutive-frame confirmation, never mark cloud_fresh (P0-1),
 // block forward teleop safety once confirmed, and clear cleanly after TTL expiry.
 #[test]
@@ -1521,6 +1577,205 @@ fn proprioceptive_glass_barrier() {
     assert!(clear_expired, "expired virtual barrier must clear cleanly");
 }
 
+#[test]
+fn mppi_uses_platform_box() {
+    for dims in [None, Some([0.55, 0.35]), Some([0.43, 0.205])] {
+        let cfg = NavdConfig { turn_half_extents_m: dims, ..Default::default() };
+        assert_eq!(cfg.mppi_config(0.25, Some(0.3)).rect_half_extents, dims);
+    }
+}
+
+#[test]
+fn recovery_uses_hit_bounds() {
+    let cfg = NavdConfig {
+        obstacle_voxel_size_m: 0.05,
+        sensor_offset_z_m: 0.45,
+        turn_half_extents_m: Some([0.55, 0.35]),
+        ..Default::default()
+    };
+    let fence = GeofenceStore::new(None);
+    let mut scene = AsyncObstacleScene::new(&cfg);
+    let p = [0.018, 0.0, 0.45];
+    let check = |scene: &mut AsyncObstacleScene, t: f64, x: f32, rail: bool| {
+        let mut hits = vec![[x, 0.32, 0.50]];
+        if rail {
+            for i in -18..=18 {
+                let y = i as f32 * 0.05;
+                hits.extend([[2.0, y, 0.08], [2.0, y, 2.05], [4.2, y * 2.1, 0.65]]);
+            }
+        }
+        let cloud = make_test_cloud(&hits, t);
+        scene.submit_cloud_transformed([0.0, 0.0, 0.45], cloud, None, None, t, t);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && scene.last_cloud_mono_s() != Some(t) {
+            scene.poll_snapshot();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(scene.last_cloud_mono_s(), Some(t));
+        scene.with_recovery_view(p, 0.0, &fence, true, t, |view| {
+            let v = view.unwrap();
+            assert!(!v.escape_clear_supported(p, 0.0, [0.26, 0.0, 0.45], 0.45));
+            v.escape_clear_supported(p, 0.0, [-0.23, 0.0, 0.45], 0.45)
+        })
+    };
+    // The same 5 cm cell spans the bumper at x=0.568. Its first return is outside.
+    assert!(!check(&mut scene, 1.0, 0.592, false));
+    assert!(check(&mut scene, 1.1, 0.592, false));
+    // A return inside the actual footprint must still veto the initial overlap.
+    assert!(!check(&mut scene, 1.2, 0.556, false));
+
+    // Raw LiDAR bounds cannot clear cells supplied by a virtual overlay.
+    scene.clear();
+    assert!(!check(&mut scene, 2.0, 0.592, true));
+    assert!(!check(&mut scene, 2.1, 0.592, true));
+    assert_eq!(scene.specular_glass_plane_count(), 1);
+}
+
+#[test]
+fn reversals_are_not_contact() {
+    let mut scene = ObstacleScene3D::new(&NavdConfig::default());
+    let origin = [0.0, 0.0, 0.45];
+    let cloud = make_test_cloud(&[[2.6, 0.0, 0.5]], 1.0);
+    scene.ingest_cloud(origin, &cloud, 1.0, 1.0);
+    let mut pos = origin;
+    for k in 0..40 {
+        // Small forward/reverse corrections track the command exactly.
+        let vx = if (k / 2) % 2 == 0 { 0.5 } else { -0.48 };
+        let cmd = LtNavTwist { vx, vy: 0.0, wz: 0.0 };
+        pos[0] += vx * 0.02;
+        scene.record_proprioceptive_feedback(pos, 0.0, cmd, false, 1.0 + k as f64 * 0.02);
+    }
+    assert_eq!(scene.virtual_barrier_inject_count(), 0);
+}
+
+#[test]
+fn contact_tracks_executed_motion() {
+    let mut scene = ObstacleScene3D::new(&NavdConfig::default());
+    let pos = [0.0, 0.0, 0.45];
+    let cloud = make_test_cloud(&[[2.6, 0.0, 0.5]], 1.0);
+    for lateral in [false, true] {
+        scene.clear();
+        scene.ingest_cloud(pos, &cloud, 1.0, 1.0);
+        for dt in [0.0, 0.01, 0.10, 0.20, 0.32] {
+            // The new fast command has not run yet. A 0.5 m/s strafe executes at 45% gain.
+            let cmd = if lateral {
+                LtNavTwist { vx: 0.0, vy: 0.5, wz: 0.0 }
+            } else {
+                let vx = if dt < 0.32 { 0.25 } else { 0.7 };
+                LtNavTwist { vx, vy: 0.0, wz: 0.0 }
+            };
+            scene.record_proprioceptive_feedback(pos, 0.0, cmd, false, 1.0 + dt);
+        }
+        assert!(scene.virtual_barrier_points().is_empty(), "premature contact, lateral={lateral}");
+        let cmd = LtNavTwist { vx: 0.5, vy: 0.0, wz: 0.0 };
+        assert!(scene.record_proprioceptive_feedback(pos, 0.0, cmd, false, 1.5));
+        let patch = scene.virtual_barrier_points()[5];
+        assert_eq!(patch[0].abs() < 1e-6, lateral);
+    }
+}
+
+#[test]
+fn contact_preserves_retreat() {
+    let fence = GeofenceStore::new(None);
+    for (size, r, off, voxel, z) in [
+        ([0.55, 0.35], 0.31, 0.17, 0.05, 0.39),
+        ([0.43, 0.205], 0.25, 0.19, 0.10, 0.35),
+    ] {
+        let cfg = NavdConfig {
+            turn_half_extents_m: Some(size),
+            collision_cylinder_radius_m: r,
+            collision_cylinder_offset_m: off,
+            live_obstacle_inflation_radius_m: r,
+            sensor_offset_z_m: z,
+            obstacle_voxel_size_m: voxel,
+            ..Default::default()
+        };
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let cloud = make_test_cloud(&[[2.6, 0.0, 0.5]], 1.0);
+        for angle in [0.0_f64, 30.0, 90.0, -150.0] {
+            scene.clear();
+            scene.ingest_cloud([0.0, 0.0, z], &cloud, 1.0, 1.0);
+            let p = [0.0, 0.8 * voxel, z];
+            let (s, c) = angle.to_radians().sin_cos();
+            let cmd = LtNavTwist { vx: 0.5 * c, vy: 0.5 * s, wz: 0.0 };
+            for k in 0..12 {
+                scene.record_proprioceptive_feedback(p, 0.0, cmd, false, 1.0 + k as f64 * 0.05);
+            }
+            assert!(!scene.virtual_barrier_points().is_empty());
+            scene.with_grid_view(p, 0.0, &fence, true, |view| {
+                let g = view.unwrap();
+                let free = |d| g.escape_clear_supported(p, 0.0, [p[0] + c * d, p[1] + s * d, z], z);
+                assert!(free(-0.25), "self-blocked at {angle} degrees, {size:?}");
+                assert!(!free(0.25), "missed contact at {angle} degrees, {size:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn contact_blocks_short_retry() {
+    let cfg = NavdConfig {
+        turn_half_extents_m: Some([0.43, 0.205]),
+        collision_cylinder_radius_m: 0.25,
+        collision_cylinder_offset_m: 0.19,
+        obstacle_voxel_size_m: 0.05,
+        sensor_offset_z_m: 0.35,
+        ..Default::default()
+    };
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let p = [0.0135, 0.0265, 0.35];
+    let cloud = make_test_cloud(&[[2.6, 0.0, 0.5]], 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
+    let (s, c) = (-105.0_f64).to_radians().sin_cos();
+    let cmd = LtNavTwist { vx: 0.5 * c, vy: 0.5 * s, wz: 0.0 };
+    for k in 0..12 {
+        scene.record_proprioceptive_feedback(p, 0.0, cmd, false, 1.0 + k as f64 * 0.05);
+    }
+    let drive = cfg.mppi_config(cfg.goal_reached_m, None).actuator;
+    let [x, y, _] = drive.effective_twist([cmd.vx, cmd.vy, 0.0]);
+    let d = x.hypot(y);
+    let fence = GeofenceStore::new(None);
+    scene.with_grid_view(p, 0.0, &fence, true, |v| {
+        let grid = v.unwrap();
+        let can_move = |m| grid.escape_clear_supported(
+            p, 0.0, [p[0] + m * x / d, p[1] + m * y / d, p[2]], p[2],
+        );
+        assert!(can_move(-0.25));
+        assert!(!can_move(0.12));
+    });
+}
+
+#[test]
+fn glass_expires_on_ground_scans() {
+    let mut cfg = NavdConfig::default();
+    cfg.sensor_offset_z_m = 0.45;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let origin = [0.0, 0.0, 0.45];
+    let mut points = Vec::new();
+    for i in -18..=18 {
+        let y = i as f32 * 0.05;
+        points.extend([[2.0, y, 0.08], [2.0, y, 2.05], [4.2, y * 2.1, 0.65]]);
+    }
+    for t in [1.0, 1.1] {
+        scene.ingest_cloud(origin, &make_test_cloud(&points, t), t, t);
+    }
+    let blocked = |scene: &mut ObstacleScene3D| {
+        scene.with_grid_view(origin, 0.0, &fence, true, |v| {
+            !v.unwrap().pose_clear([2.0, 0.0, 0.45], 0.0)
+        })
+    };
+    assert_eq!(scene.specular_glass_plane_count(), 1);
+    assert!(blocked(&mut scene));
+
+    // A valid ground-only scan has no returns in the detector's height bands.
+    for t in [20.0, 22.0] {
+        scene.ingest_cloud(origin, &make_test_cloud(&[[1.0, 0.0, 0.0]], t), t, t);
+        assert_eq!(scene.specular_glass_plane_count(), usize::from(t == 20.0));
+        assert_eq!(blocked(&mut scene), t == 20.0);
+    }
+}
+
 // Pre-contact LiDAR specular glass overlay blocks pose_clear, resists penetrating ray-clear, and
 // ignores glossy solid walls / oblique retro-signs / thin shiny poles.
 #[test]
@@ -1534,7 +1789,10 @@ fn specular_glass_blocks_before_contact() {
         }
         msg::PointCloud2 {
             header: msg::Header {
-                stamp: msg::Time { sec: stamp_s.floor() as i32, nanosec: 0 },
+                stamp: msg::Time {
+                    sec: stamp_s.floor() as i32,
+                    nanosec: (stamp_s.fract() * 1e9).round() as u32,
+                },
                 frame_id: "map".into(),
             },
             height: 1,
@@ -1576,12 +1834,21 @@ fn specular_glass_blocks_before_contact() {
     let cloud1 = make_xyzi_cloud(&glass_pts, 1.0);
     let cloud2 = make_xyzi_cloud(&glass_pts, 1.1);
     scene.ingest_cloud([0.0, 0.0, 0.45], &cloud1, 1.0, 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.45], &cloud1, 1.05, 1.05);
+    assert_eq!(scene.specular_glass_plane_count(), 0, "duplicate cloud");
     scene.ingest_cloud([0.0, 0.0, 0.45], &cloud2, 1.1, 1.1);
     assert!(scene.specular_glass_plane_count() >= 1, "glass wall must confirm in 2 scans");
     let blocked_glass = scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
         !v.unwrap().pose_clear([2.45, 0.0, 0.45], 0.0)
     });
     assert!(blocked_glass, "confirmed specular glass must block pose_clear on glass plane");
+    // The pane lies on a voxel face. The front cylinder reaches 5 mm into it.
+    let touch_x = 2.5 - cfg.collision_cylinder_offset_m - cfg.collision_cylinder_radius_m + 0.005;
+    scene.with_grid_view([0.5, 0.0, 0.45], 0.0, &geofence, true, |v| {
+        let view = v.unwrap();
+        assert!(!view.pose_clear([touch_x, 0.0, 0.45], 0.0));
+        assert!(view.pose_clear([touch_x - 0.15, 0.0, 0.45], 0.0));
+    });
 
     // 2) Subsequent penetrating oblique scans (zero hits at x = 2.5, all rays hit x = 5.5) must NOT
     //    erase the confirmed glass overlay via LiDAR ray-clearing.
@@ -1603,6 +1870,35 @@ fn specular_glass_blocks_before_contact() {
         !v.unwrap().pose_clear([2.45, 0.0, 0.45], 0.0)
     });
     assert!(still_blocked, "penetrating oblique scans must not erase confirmed glass overlay");
+
+    let mut live = AsyncObstacleScene::new(&cfg);
+    let mut peaks = |c: msg::PointCloud2, t: f64| {
+        live.submit_cloud_transformed([0.0, 0.0, 0.45], c, None, None, t, t);
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < end && live.last_cloud_mono_s() != Some(t) {
+            live.poll_snapshot();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(live.last_cloud_mono_s(), Some(t));
+        live.lidar_peak_points()
+    };
+    let count = peaks(cloud1, 1.0);
+    assert!(count.is_some_and(|n| n > 0));
+    assert_eq!(peaks(make_xyzi_cloud(&oblique_pts, 1.0), 1.05), count);
+    assert_eq!(peaks(make_xyzi_cloud(&oblique_pts, 1.1), 1.1), Some(0));
+    assert_eq!(peaks(make_test_cloud(&[[2.0, 0.0, 0.5]], 1.2), 1.2), None);
+
+    // A forward-mounted scanner can cross the plane before the body center.
+    for (t, x, present) in [(1.8, 2.23, true), (1.9, 2.6, false)] {
+        let body = RigidTransform {
+            tx: x, ty: 0.0, tz: 0.45, qx: 0.0, qy: 0.0, qz: 0.0, qw: 1.0, stamp_s: t,
+        };
+        scene.ingest_cloud_transformed(
+            [x + 0.30, 0.0, 0.45], &make_test_cloud(&[[4.1, 0.0, 0.0]], t),
+            Some(&body), None, t, t,
+        );
+        assert_eq!(scene.specular_glass_plane_count() > 0, present, "body x={x}");
+    }
 
     // 3) Glossy solid wall + oblique retro sign + thin 5 cm shiny pole -> zero false glass planes.
     let mut decoy_scene = ObstacleScene3D::new(&cfg);
@@ -1677,7 +1973,7 @@ fn async_scene_glass_guard_wiring() {
 
     let (u_l, v_t, _) = cam.project_world([3.25, 0.35, 1.05], robot_pos, robot_yaw).unwrap();
     let (u_r, v_b, _) = cam.project_world([3.25, -1.25, 0.18], robot_pos, robot_yaw).unwrap();
-    let sem = msg::SemanticImage {
+    let mut sem = msg::SemanticImage {
         width: 640,
         height: 480,
         metadata_json: format!(
@@ -1689,15 +1985,22 @@ fn async_scene_glass_guard_wiring() {
         ),
         ..Default::default()
     };
+    sem.header.stamp.sec = 1;
     let masks = extract_glass_masks_from_semantic(&sem, 0);
     assert_eq!(masks.len(), 1);
 
-    scene.submit_glass_masks(robot_pos, robot_yaw, cam, masks.clone(), 1.05);
-    thread::sleep(Duration::from_millis(30));
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.05));
+    scene.flush_plan_columns(robot_pos, 0.0, true, false);
     scene.poll_snapshot();
     assert_eq!(scene.glass_guard_plane_count(), 0, "single view must stay tentative");
 
-    scene.submit_glass_masks(robot_pos, robot_yaw, cam, masks, 1.25);
+    assert!(!scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.15));
+    assert_eq!(scene.semantic_input(), Some((1.05, 1)));
+    scene.poll_snapshot();
+    assert_eq!(scene.glass_guard_plane_count(), 0, "replayed semantic image");
+
+    sem.header.stamp.nanosec = 200_000_000;
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.25));
     let dl2 = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl2 && scene.glass_guard_plane_count() == 0 {
         scene.poll_snapshot();
@@ -1724,8 +2027,36 @@ fn async_scene_glass_guard_wiring() {
         "expired GlassGuard plane must prune on LiDAR clouds even when semantic_sub is silent"
     );
 
+    // The semantic rig can have a wider FOV than the RGB-D CameraInfo.
+    let mut wide = msg::SemanticImage {
+        width: 64,
+        height: 48,
+        class_ids: vec![0; 64 * 48],
+        metadata_json: r#"{"configuration":{"calibration_model":"pinhole",
+            "calibration":{"width":64,"height":48,"fx_px":32,"fy_px":32,
+            "cx_px":32,"cy_px":24}}}"#.to_owned(),
+        ..Default::default()
+    };
+    for row in wide.class_ids.chunks_exact_mut(64).skip(17).take(13) {
+        row[27..49].fill(7);
+    }
+    for n in 1..=2 {
+        wide.header.stamp = msg::Time { sec: 30, nanosec: n * 100_000_000 };
+        let t = 30.0 + n as f64 * 0.1;
+        scene.submit_glass_frame(robot_pos, robot_yaw, cam.scaled_to(64, 48), &wide, 7, t);
+        scene.flush_plan_columns(robot_pos, 0.0, true, false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && scene.glass_guard_plane_count() == 0 {
+        scene.poll_snapshot();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(scene.glass_guard_plane_count(), 1, "semantic camera calibration");
+
     // Stale LiDAR (> 0.50 s old) or post-clear empty scan must not confirm a glass plane.
     scene.clear();
+    assert_eq!(scene.semantic_input(), None);
+    assert_eq!(scene.lidar_peak_points(), None);
     scene.submit_glass_masks(robot_pos, robot_yaw, cam, extract_glass_masks_from_semantic(&sem, 0), 5.00);
     scene.submit_glass_masks(robot_pos, robot_yaw, cam, extract_glass_masks_from_semantic(&sem, 0), 5.20);
     thread::sleep(Duration::from_millis(40));
@@ -1842,4 +2173,451 @@ fn async_proprio_skips_visible_wall() {
         v.unwrap().pose_clear([0.45, 0.0, 0.45], 0.0)
     });
     assert!(cleared, "expired VP-Nav patch must clear snapshot immediately on prune");
+}
+
+// Verifies: (1) NavScene::map_generation advances on overlay updates while ObstacleScene3D::generation
+// preserves raw LiDAR generation; (2) duplicate sensor timestamps keep dynamic tracks alive using
+// monotonic elapsed dt; (3) plan_local_detour never appends a colliding raw target endpoint.
+#[test]
+fn scene_overlay_gen_dup_ts_and_detour() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.08;
+    cfg.sensor_offset_z_m = 0.45;
+    let geofence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+
+    // Build open corridor plus a solid wall block at x = [2.2, 2.5], y = [-0.4, 0.4].
+    let mut pts = Vec::new();
+    for iy in -5..=5 {
+        for iz in 2..=8 {
+            pts.push([2.30_f32, iy as f32 * 0.08, iz as f32 * 0.10]);
+        }
+    }
+    let c0 = make_test_cloud(&pts, 1.0);
+    scene.ingest_cloud([0.0, 0.0, 0.45], &c0, 1.0, 1.0);
+    let lidar_gen = scene.generation();
+    let map_gen_before = NavScene::map_generation(&scene);
+
+    // 1) Proprioceptive barrier injection leaves raw LiDAR generation untouched but bumps
+    //    `NavScene::map_generation()` so `LocalEsdf3d` rebuilds immediately.
+    let fwd = LtNavTwist { vx: 0.45, vy: 0.0, wz: 0.0 };
+    for k in 0..25 {
+        if scene.record_proprioceptive_feedback([0.0, 0.0, 0.45], 0.0, fwd, false, 1.2 + k as f64 * 0.02) {
+            break;
+        }
+    }
+    assert_eq!(scene.generation(), lidar_gen);
+    assert_ne!(
+        NavScene::map_generation(&scene),
+        map_gen_before,
+        "NavScene::map_generation must advance when overlay barrier changes"
+    );
+
+    // 2) plan_local_detour toward a wall-occupied target must not append the colliding target.
+    let mut detour_scene = ObstacleScene3D::new(&cfg);
+    detour_scene.ingest_cloud([0.0, 0.0, 0.45], &c0, 1.0, 1.0);
+    if let Some(path) = detour_scene.plan_local_detour([0.0, 0.0, 0.45], 0.0, [2.30, 0.0, 0.45], &geofence) {
+        let end = *path.last().unwrap();
+        let end_clear = detour_scene.with_grid_view([0.0, 0.0, 0.45], 0.0, &geofence, false, |v| {
+            v.unwrap().pose_clear(end, 0.0)
+        });
+        assert!(end_clear, "detour must not append colliding raw target {end:?}");
+    }
+
+    // 3) Duplicate LiDAR header timestamp must advance MotionLayer by monotonic elapsed dt instead
+    //    of +1 ms so confirmed dynamic tracks are not wiped by a bogus >2.5 m/s velocity spike.
+    let mut dyn_scene = ObstacleScene3D::new(&cfg);
+    let mut bg = Vec::new();
+    for iy in -12..=12 {
+        for iz in 2..=8 {
+            bg.push([4.8_f32, iy as f32 * 0.10, iz as f32 * 0.10]);
+        }
+    }
+    for k in 0..3 {
+        let t = 1.0 + k as f64 * 0.1;
+        dyn_scene.ingest_cloud([0.0, 0.0, 0.45], &make_test_cloud(&bg, t), t, t);
+    }
+    let actor_cloud = |cx: f32, hdr_t: f64| {
+        let mut p = bg.clone();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                for dz in [0.30_f32, 0.46, 0.62] {
+                    p.push([cx + dx, dy, dz]);
+                }
+            }
+        }
+        make_test_cloud(&p, hdr_t)
+    };
+    let mut mono = 1.4;
+    let mut cx = 3.8_f32;
+    for _ in 0..8 {
+        dyn_scene.ingest_cloud([0.0, 0.0, 0.45], &actor_cloud(cx, mono), mono, mono);
+        cx -= 0.08;
+        mono += 0.10;
+    }
+    assert!(dyn_scene.dynamic_cluster_count() >= 1, "actor must confirm before dup stamp");
+    // Repeat the previous header timestamp (`mono - 0.10`) while real `mono` advances by +0.10 s.
+    dyn_scene.ingest_cloud([0.0, 0.0, 0.45], &actor_cloud(cx, mono - 0.10), mono, mono);
+    assert!(
+        dyn_scene.dynamic_cluster_count() >= 1,
+        "duplicate LiDAR header stamp must not wipe confirmed dynamic tracks"
+    );
+}
+
+// Verifies MotionLayer confirms a moving 3D obstacle, feeds predicted volumes into
+// final safety evaluation, and triggers safety braking ahead of an oncoming obstacle.
+#[test]
+fn motion_layer_predicts_moving_obstacle_for_safety_braking() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.10;
+    cfg.live_obstacle_inflation_radius_m = 0.20;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let origin = [0.0, 0.0, 0.35];
+
+    let mut far_wall = Vec::new();
+    for iy in -4..=4 {
+        for iz in 2..=6 {
+            far_wall.push([3.5_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+        }
+    }
+    for (idx, t) in [0.1, 0.2, 0.3, 0.4].iter().enumerate() {
+        let cloud = make_test_cloud(&far_wall, *t);
+        scene.ingest_cloud(origin, &cloud, *t, 0.1 * (idx as f64 + 1.0));
+    }
+
+    let cluster_pts = |cx: f32| -> Vec<[f32; 3]> {
+        let mut pts = Vec::new();
+        for ix in 0..=1 {
+            for iy in -1..=1 {
+                for iz in 2..=6 {
+                    pts.push([
+                        cx + (ix as f32) * 0.08,
+                        (iy as f32) * 0.10,
+                        (iz as f32) * 0.10,
+                    ]);
+                }
+            }
+        }
+        pts
+    };
+    for (i, cx) in [2.2_f32, 2.0, 1.8, 1.6, 1.4].iter().enumerate() {
+        let t = 1.0 + (i as f64) * 0.2;
+        let cloud = make_test_cloud(&cluster_pts(*cx), t);
+        scene.ingest_cloud(origin, &cloud, t, t);
+    }
+    assert!(
+        scene.dynamic_cluster_count() >= 1,
+        "MotionLayer should confirm moving cluster"
+    );
+    assert!(
+        scene.predicted_volume_count() >= 1,
+        "MotionLayer should emit predicted volumes for oncoming obstacle"
+    );
+
+    let raw_cmd = LtNavTwist { vx: 0.8, vy: 0.0, wz: 0.0 };
+    let eval_in = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        false,
+        false,
+        raw_cmd,
+        LtNavTwist::default(),
+        true,
+        Some(([0.0, 0.0, 0.0], 0.0)),
+        None,
+        false,
+    );
+    let decision = scene.evaluate_safety(&eval_in, &geofence, true, 1.85);
+    assert!(
+        decision.stopped != 0 || decision.cmd.vx < raw_cmd.vx,
+        "oncoming dynamic prediction should brake or stop forward command, got {:?}",
+        decision
+    );
+}
+
+#[test]
+fn blocked_forward_allows_inplace_turn() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut wall = Vec::new();
+    for iy in -4..=4 {
+        for iz in 3..=7 {
+            wall.push([0.48_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+        }
+    }
+    let cloud = make_test_cloud(&wall, 1.0);
+    scene.ingest_cloud([0.048, 0.0, 0.45], &cloud, 1.0, 1.0);
+
+    let raw_cmd = LtNavTwist { vx: 0.8, vy: 0.0, wz: 0.8 };
+    let eval_in = build_final_eval_input(
+        &cfg,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        false,
+        false,
+        raw_cmd,
+        LtNavTwist::default(),
+        true,
+        Some(([0.048, 0.0, 0.45], 0.0)),
+        None,
+        false,
+    );
+    let decision = scene.evaluate_safety(&eval_in, &geofence, true, 1.0);
+    assert_eq!(decision.cmd.vx, 0.0);
+    assert_eq!(decision.cmd.vy, 0.0);
+    assert!(
+        decision.cmd.wz > 0.1,
+        "expected in-place yaw command when forward path is blocked, got {:?}",
+        decision
+    );
+}
+
+#[test]
+fn tracker_projects_cursor_forward() {
+    let cfg = NavdConfig::default();
+    let mut tracker = PathTracker::default();
+    tracker.set_path(
+        vec![
+            [3.0, 4.0, 0.45],
+            [24.5, 17.5, 0.45],
+            [38.3, 17.5, 0.45],
+            [56.0, 32.0, 0.45],
+        ],
+        0.25,
+        0.75,
+    );
+    assert_eq!(tracker.cursor, 0);
+    match tracker.step([34.69, 17.94, 0.45], 0.0, &cfg, None) {
+        TrackOutcome::Follow { twist, .. } => {
+            assert!(tracker.cursor >= 2, "cursor stayed stale: {}", tracker.cursor);
+            assert!(twist.vx > 0.3, "expected forward vx, got {:?}", twist);
+            assert!(!tracker.aligning_heading, "unexpected backward turn alignment");
+        }
+        TrackOutcome::Reached => panic!("expected Follow, got Reached"),
+    }
+}
+
+// Verifies confirmed moving clusters clear earlier open-sky static ghost voxels while
+// keeping unrelated static walls occupied in LocalObstacleMap.
+#[test]
+fn dynamic_clears_ghost_voxels() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.10;
+    cfg.live_obstacle_inflation_radius_m = 0.20;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let origin = [0.0, 0.0, 0.35];
+
+    let static_wall = || -> Vec<[f32; 3]> {
+        let mut pts = Vec::new();
+        for iy in 6..=12 {
+            for iz in 2..=6 {
+                pts.push([3.5_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+            }
+        }
+        pts
+    };
+
+    let mut prime_pts = static_wall();
+    for iy in -3..=3 {
+        for iz in 2..=6 {
+            prime_pts.push([4.0_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+        }
+    }
+    for (idx, t) in [0.1, 0.2, 0.3, 0.4].iter().enumerate() {
+        let cloud = make_test_cloud(&prime_pts, *t);
+        scene.ingest_cloud(origin, &cloud, *t, 0.1 * (idx as f64 + 1.0));
+    }
+
+    for (i, cx) in [2.4_f32, 2.1, 1.8, 1.5, 1.2].iter().enumerate() {
+        let t = 1.0 + (i as f64) * 0.2;
+        let mut pts = static_wall();
+        for ix in 0..=1 {
+            for iy in -1..=1 {
+                for iz in 2..=6 {
+                    pts.push([
+                        *cx + (ix as f32) * 0.08,
+                        (iy as f32) * 0.10,
+                        (iz as f32) * 0.10,
+                    ]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&pts, t);
+        scene.ingest_cloud(origin, &cloud, t, t);
+    }
+
+    assert!(scene.dynamic_cluster_count() >= 1, "expected confirmed dynamic cluster");
+    assert!(scene.predicted_volume_count() >= 1, "expected predicted volumes for confirmed cluster");
+
+    let (vacated_clear, current_clear, wall_clear) =
+        scene.with_grid_view(origin, 0.0, &geofence, false, |view| {
+            let g = view.expect("static grid view");
+            (
+                g.pose_clear([1.8, 0.0, 0.45], 0.0),
+                g.pose_clear([1.2, 0.0, 0.45], 0.0),
+                g.pose_clear([3.5, 0.9, 0.45], 0.0),
+            )
+        });
+    assert!(vacated_clear, "vacated trail in static map should be clear");
+    assert!(current_clear, "current dynamic actor should be excluded from static map");
+    assert!(!wall_clear, "unrelated static wall should remain occupied");
+}
+
+// Verifies body-pose ingest uses floor elevation (tz - support_height_m) so
+// open-sky clearing rays (z = 0.10..0.48 m) confirm a crossing pedestrian.
+#[test]
+fn body_pose_dynamic_separation() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.10;
+    cfg.live_obstacle_inflation_radius_m = 0.20;
+    cfg.sensor_offset_x_m = 0.40;
+    cfg.sensor_offset_y_m = 0.0;
+    cfg.sensor_offset_z_m = 0.06;
+    cfg.octo_options.support_height_m = 0.45;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    let yaw = std::f64::consts::FRAC_PI_2;
+    let half = 0.5 * yaw;
+    let map_body = RigidTransform {
+        tx: 42.0,
+        ty: 6.0,
+        tz: 0.44,
+        qx: 0.0,
+        qy: 0.0,
+        qz: half.sin(),
+        qw: half.cos(),
+        stamp_s: 1.0,
+    };
+    let origin = map_body.transform_point([
+        cfg.sensor_offset_x_m,
+        cfg.sensor_offset_y_m,
+        cfg.sensor_offset_z_m,
+    ]);
+
+    let static_bg = || -> Vec<[f32; 3]> {
+        let mut pts = Vec::new();
+        for iy in 0..=4 {
+            for iz in 2..=8 {
+                pts.push([40.0_f32, 7.6 + (iy as f32) * 0.10, (iz as f32) * 0.10]);
+            }
+        }
+        for ix in 0..=24 {
+            let x = 40.2 + (ix as f32) * 0.10;
+            for &y in &[8.8_f32, 9.6, 10.6, 12.0, 14.0] {
+                pts.push([x, y, 0.0]);
+            }
+        }
+        pts
+    };
+
+    for (idx, t) in [1.2, 1.4, 1.6, 1.8].iter().enumerate() {
+        let cloud = make_test_cloud(&static_bg(), *t);
+        scene.ingest_cloud_transformed(
+            origin,
+            &cloud,
+            Some(&map_body),
+            None,
+            *t,
+            1.2 + 0.2 * (idx as f64),
+        );
+    }
+
+    for (i, cx) in [40.8_f32, 41.0, 41.2, 41.4, 41.6, 41.8, 42.0].iter().enumerate() {
+        let t = 2.0 + (i as f64) * 0.2;
+        let mut pts = static_bg();
+        for ix in -1..=1 {
+            for iy in -1..=1 {
+                for iz in 1..=15 {
+                    pts.push([
+                        *cx + (ix as f32) * 0.08,
+                        8.0 + (iy as f32) * 0.08,
+                        (iz as f32) * 0.10,
+                    ]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&pts, t);
+        scene.ingest_cloud_transformed(origin, &cloud, Some(&map_body), None, t, t);
+    }
+
+    assert!(
+        scene.dynamic_cluster_count() >= 1,
+        "expected confirmed dynamic pedestrian cluster with body_pose height"
+    );
+    assert!(
+        scene.predicted_volume_count() >= 1,
+        "expected predicted volumes for crossing pedestrian"
+    );
+
+    let (vacated_clear, current_clear, wall_clear) =
+        scene.with_grid_view([42.0, 6.0, 0.44], yaw, &geofence, false, |view| {
+            let g = view.expect("static grid view");
+            (
+                g.pose_clear([41.4, 8.0, 0.44], yaw),
+                g.pose_clear([42.0, 8.0, 0.44], yaw),
+                g.pose_clear([40.0, 7.8, 0.44], yaw),
+            )
+        });
+    assert!(vacated_clear, "vacated trail in static map should be clear");
+    assert!(current_clear, "current pedestrian should be excluded from static map");
+    assert!(!wall_clear, "unrelated static wall should remain occupied");
+}
+
+// Verifies tight under-belly leg/wheel self-hits from a nose-mounted LiDAR
+// are filtered out without suppressing close external obstacles.
+#[test]
+fn chassis_core_filters_self_hit() {
+    let mut cfg = NavdConfig::default();
+    cfg.sensor_offset_x_m = 0.40;
+    cfg.sensor_offset_y_m = 0.0;
+    cfg.sensor_offset_z_m = 0.06;
+    cfg.octo_options.support_height_m = 0.45;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    let map_body = RigidTransform {
+        tx: 10.51,
+        ty: 7.50,
+        tz: 0.44,
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 15.0,
+    };
+    let origin = map_body.transform_point([
+        cfg.sensor_offset_x_m,
+        cfg.sensor_offset_y_m,
+        cfg.sensor_offset_z_m,
+    ]);
+
+    let self_hit = map_body.transform_point([0.24, 0.05, -0.28]);
+    let ext_hit = map_body.transform_point([0.45, 0.22, 0.0]);
+    let cloud = make_test_cloud(
+        &[
+            [self_hit[0] as f32, self_hit[1] as f32, self_hit[2] as f32],
+            [ext_hit[0] as f32, ext_hit[1] as f32, ext_hit[2] as f32],
+        ],
+        15.0,
+    );
+    scene.ingest_cloud_transformed(origin, &cloud, Some(&map_body), None, 15.0, 15.0);
+
+    assert!(scene.occupied_cells() >= 1, "external obstacle should remain occupied");
+    let (pose_ok, ext_ok) =
+        scene.with_grid_view([10.51, 7.50, 0.44], 0.0, &geofence, false, |view| {
+            let g = view.expect("grid view");
+            (
+                g.pose_clear([10.51, 7.50, 0.44], 0.0),
+                g.pose_clear([ext_hit[0], ext_hit[1], 0.44], 0.0),
+            )
+        });
+    assert!(pose_ok, "robot pose should remain clear of under-chassis self-hit");
+    assert!(!ext_ok, "external obstacle near robot must still block");
 }

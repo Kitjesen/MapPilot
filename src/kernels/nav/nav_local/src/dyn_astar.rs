@@ -286,18 +286,8 @@ impl DynAStar {
     }
 
     #[inline]
-    pub fn pool_size(&self) -> [i32; 3] {
-        self.pool_size
-    }
-
-    #[inline]
     pub fn path(&self) -> &[[f64; 3]] {
         &self.path_coords
-    }
-
-    #[inline]
-    pub fn expanded_nodes(&self) -> i32 {
-        self.expanded_nodes
     }
 
     #[inline(always)]
@@ -458,25 +448,6 @@ impl DynAStar {
             }
         }
         Some((start_idx, end_idx))
-    }
-
-    pub fn search_with_grid(
-        &mut self,
-        step_size: f64,
-        start: [f64; 3],
-        end: [f64; 3],
-        grid_view: ScanGridView<'_>,
-        custom_time: Option<&mut dyn FnMut() -> f64>,
-    ) -> i32 {
-        self.search_fn_with_budget(
-            step_size,
-            start,
-            end,
-            i32::MAX,
-            TIMEOUT_S,
-            |pos, yaw| grid_view.cylinder_occupancy(pos, yaw),
-            custom_time,
-        )
     }
 
     pub fn search_with_grid_budget(
@@ -722,6 +693,19 @@ impl DynAStar {
         }
         LT_SCAN_ASTAR_SEARCH_ERROR
     }
+}
+
+/// Search pool sizing keeping a 10 m XY physical span on finer grids.
+pub fn search_pool_size(resolution: f64) -> [i32; 3] {
+    const POOL_SPAN_M: f64 = 10.0;
+    const MIN_CELLS: i32 = 100;
+    const MAX_CELLS: i32 = 256;
+    let xy = if resolution > 1e-6 {
+        ((POOL_SPAN_M / resolution).ceil() as i32).clamp(MIN_CELLS, MAX_CELLS)
+    } else {
+        MIN_CELLS
+    };
+    [xy, xy, MIN_CELLS]
 }
 
 #[cfg(test)]

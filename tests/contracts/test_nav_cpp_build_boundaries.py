@@ -111,21 +111,20 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
 def test_navigation_algorithms_follow_domain_boundaries() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     assert (ROOT / "src/kernels/nav/mls_core/src/session.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_core/src/local_map.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_core/src/mppi_3d/mod.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_core/src/bspline.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_core/src/control.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_core/src/nav_fsm.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_local/src/local_map.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_ctrl/src/mppi_3d/mod.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_ctrl/src/control.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_ctrl/src/nav_fsm.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_rt/src/bin/navd.rs").is_file()
 
 
 def test_follower_uses_one_tracking_interface() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
-    control = _read("src/kernels/nav/nav_core/src/control.rs")
+    mppi = _read("src/kernels/nav/nav_ctrl/src/mppi_3d/mod.rs")
     goal_flow = _read("src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs")
 
-    assert "pub struct SplineFollower" in control
-    assert "pub fn step(" in control
+    assert "pub struct Mppi3dController" in mppi
+    assert "pub fn step(" in mppi
     assert "self.tracker.set_path_with_yaw(" in goal_flow
 
 

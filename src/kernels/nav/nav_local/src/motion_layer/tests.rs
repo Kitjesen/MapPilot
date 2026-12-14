@@ -50,7 +50,6 @@ fn dynamic_cluster_confirmation_and_prediction_roundtrip() {
     assert_eq!(layer.prepare_dynamic_clusters(8, 1.2), 1);
     assert!(layer.last_clusters_scratch[0].vx > 0.5);
     assert_eq!(layer.prepare_predicted_volumes(1.2), 1);
-    assert_eq!(layer.prepare_snapshot_predicted_dynamic(7, 1.2), 7);
 }
 
 // Confirmed dynamic actor making a sudden 90 deg juke stays tracked and snaps velocity immediately.
@@ -137,12 +136,10 @@ fn bench_20k_lidar_scan_pipeline() {
         let s = 1.0 + (f as f64) * 0.1;
         layer.update_from_scan(origin, &points, s, None);
         let _ = layer.prepare_dynamic_clusters(32, s);
-        let _ = layer.prepare_snapshot(20_000, s);
-        let _ = layer.prepare_snapshot_predicted_dynamic(MAX_DYNAMIC_PREDICTION_POINTS, s);
         let _ = layer.prepare_predicted_volumes(s);
     }
     let frames = 20usize;
-    let (mut t_upd, mut t_clu, mut t_snap, mut t_pred, mut t_vol) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut t_upd, mut t_clu, mut t_vol) = (0.0, 0.0, 0.0);
     for f in 0..frames {
         let s = 10.0 + (f as f64) * 0.1;
         let a = Instant::now();
@@ -150,27 +147,19 @@ fn bench_20k_lidar_scan_pipeline() {
         let b = Instant::now();
         let _ = layer.prepare_dynamic_clusters(32, s);
         let c = Instant::now();
-        let _ = layer.prepare_snapshot(20_000, s);
-        let d = Instant::now();
-        let _ = layer.prepare_snapshot_predicted_dynamic(MAX_DYNAMIC_PREDICTION_POINTS, s);
-        let e = Instant::now();
         let _ = layer.prepare_predicted_volumes(s);
         let g = Instant::now();
         t_upd += (b - a).as_secs_f64() * 1e3;
         t_clu += (c - b).as_secs_f64() * 1e3;
-        t_snap += (d - c).as_secs_f64() * 1e3;
-        t_pred += (e - d).as_secs_f64() * 1e3;
-        t_vol += (g - e).as_secs_f64() * 1e3;
+        t_vol += (g - c).as_secs_f64() * 1e3;
     }
     let nf = frames as f64;
-    let ms_per_frame = (t_upd + t_clu + t_snap + t_pred + t_vol) / nf;
+    let ms_per_frame = (t_upd + t_clu + t_vol) / nf;
     println!(
-        "[motion_layer bench] 20k LiDAR frame full pipeline: {ms_per_frame:.3} ms/frame \
-         (upd={:.3}, clu={:.3}, snap={:.3}, pred={:.3}, vol={:.3} | cells={}, obstacles={}, rays={})",
+        "[motion_layer bench] 20k LiDAR frame pipeline: {ms_per_frame:.3} ms/frame \
+         (upd={:.3}, clu={:.3}, vol={:.3} | cells={}, obstacles={}, rays={})",
         t_upd / nf,
         t_clu / nf,
-        t_snap / nf,
-        t_pred / nf,
         t_vol / nf,
         layer.stats().cells,
         layer.stats().obstacle_cells,
@@ -563,85 +552,6 @@ fn ray_clear_preserves_exact_free_cells() {
     assert_eq!(q2.free_frames, 1);
 }
 
-// Codex witness: coarsening 8x8x8 block (512 cells) to max_points=64 must keep 64 (cbrt), not 27.
-#[test]
-fn coarsen_cbrt_keeps_full_64_coverage() {
-    let mut cfg = LtMotionLayerConfig::default();
-    cfg.voxel_size_m = 0.125;
-    cfg.inflation_radius_m = 0.01;
-    cfg.min_hits = 1;
-    cfg.ray_clear_max_range_m = 0.0;
-    let mut layer = MotionLayer::new(cfg);
-    let origin = LtSensorOrigin {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-        valid: 0,
-    };
-    let mut pts = Vec::with_capacity(512 * 4);
-    for ix in 0..8 {
-        for iy in 0..8 {
-            for iz in 0..8 {
-                let x = (ix as f32 + 0.5) * 0.125;
-                let y = (iy as f32 + 0.5) * 0.125;
-                let z = (iz as f32 + 0.5) * 0.125;
-                pts.extend_from_slice(&[x, y, z, 0.5]);
-            }
-        }
-    }
-    layer.update_from_scan(origin, &pts, 1.0, None);
-    let kept = layer.prepare_snapshot(64, 1.0);
-    assert_eq!(kept, 64, "cbrt(512/64)=2 coarsening must retain all 64 representatives");
-}
-
-// Direct coarse-inflated snapshot stays <= max_points while preserving nearest
-// obstacle coverage and max-height tie-breaking when raw obstacle_cells > max_points.
-#[test]
-fn coarse_snapshot_bounds_and_coverage() {
-    let mut cfg = LtMotionLayerConfig::default();
-    cfg.voxel_size_m = 0.08;
-    cfg.inflation_radius_m = 0.12;
-    cfg.decay_s = 10.0;
-    cfg.ray_clearing_enabled = 0;
-    let mut layer = MotionLayer::new(cfg);
-
-    let origin = LtSensorOrigin {
-        x: 0.0,
-        y: 0.0,
-        z: 0.50,
-        valid: 1,
-    };
-    // Build a dense 60x50 wall (> 3000 obstacle cells) to trigger direct coarse inflation at max_points=500.
-    let mut cloud = Vec::with_capacity(3000 * 4);
-    for ix in 0..60 {
-        for iy in 0..50 {
-            let x = 1.0 + ix as f32 * 0.08;
-            let y = -2.0 + iy as f32 * 0.08;
-            let z = 0.40 + ((ix + iy) % 4) as f32 * 0.10;
-            cloud.extend_from_slice(&[x, y, z, z + 0.25]);
-        }
-    }
-    layer.update_from_scan(origin, &cloud, 1.0, None);
-    assert!(layer.stats().obstacle_cells > 500);
-
-    let count = layer.prepare_snapshot(500, 1.0);
-    assert!(count > 0 && count <= 500, "unexpected snapshot count: {count}");
-    let pts = &layer.last_points_scratch;
-    assert_eq!(pts.len(), count * 4);
-    // Inflated nearest front face must reach x <= 1.0 - 0.08 (from 0.12 m inflation).
-    let min_x = pts
-        .chunks_exact(4)
-        .map(|p| p[0])
-        .fold(f32::INFINITY, f32::min);
-    assert!(
-        min_x <= 0.93,
-        "inflated front boundary missing in coarse snapshot: min_x={min_x}"
-    );
-    // Unbounded snapshot (max_points = 0) takes the exact fine-inflation path.
-    let fine_count = layer.prepare_snapshot(0, 1.0);
-    assert!(fine_count > layer.stats().obstacle_cells);
-}
-
 // Downward-scanning multi-beam LiDAR adapts its vertical FoV envelope so mid-FoV actors at
 // -5 deg confirm after entering persistent void (> decay_s), while wide flat road wafers do not.
 #[test]
@@ -935,4 +845,96 @@ fn conformal_quantile_tracks_juke() {
 
     layer.set_conformal_max_pad_m(0.0);
     assert_eq!(layer.conformal_quantile_m(), 0.0);
+}
+
+// Transitioning a voxel to `Cleared` must reset `hit_frames` so later pedestrians traversing the
+// same corridor cell are not promoted straight to `Static` on frame 1.
+#[test]
+fn cleared_cell_resets_hit_frames() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.10;
+    cfg.static_min_frames = 3;
+    cfg.static_free_min_frames = 2;
+    cfg.decay_s = 10.0;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.5, valid: 1 };
+    let hit = [2.05_f32, 0.05, 0.55, 0.55];
+    let pass_through = [4.05_f32, 0.05, 0.55, 0.55];
+
+    for k in 0..3 {
+        layer.update_from_scan(origin, &hit, 1.0 + k as f64 * 0.1, None);
+    }
+    assert_eq!(layer.query(2.05, 0.05, 0.55, 1.2).state, 3, "3 hits must reach Static");
+
+    for k in 0..2 {
+        layer.update_from_scan(origin, &pass_through, 1.4 + k as f64 * 0.1, None);
+    }
+    let cleared = layer.query(2.05, 0.05, 0.55, 1.5);
+    assert_eq!(cleared.state, 4, "ray clear must reach Cleared");
+    assert_eq!(cleared.hit_frames, 0, "Cleared cell must reset hit_frames");
+
+    layer.update_from_scan(origin, &hit, 1.7, None);
+    assert_eq!(
+        layer.query(2.05, 0.05, 0.55, 1.7).state,
+        2,
+        "first re-hit after Cleared must be Occupied, not immediately Static"
+    );
+}
+
+// Stale conformal inflation must expire after > 8 s even when a stopped/unconfirmed bystander
+// remains visible in `cluster_tracks`.
+#[test]
+fn conformal_expires_with_stopped_actor() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.ray_clear_max_range_m = 6.0;
+    cfg.max_clearing_rays = 2048;
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.6, valid: 1 };
+    let mut clear_rays = Vec::new();
+    for iy in -14..=14 {
+        for iz in 2..=8 {
+            clear_rays.extend_from_slice(&[5.8, iy as f32 * 0.12, iz as f32 * 0.10, iz as f32 * 0.10]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+    let make_box = |cx: f32, cy: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.08_f32, 0.0, 0.08] {
+            for dy in [-0.08_f32, 0.0, 0.08] {
+                for dz in [0.30_f32, 0.46, 0.62] {
+                    pts.extend_from_slice(&[cx + dx, cy + dy, dz, dz]);
+                }
+            }
+        }
+        pts
+    };
+    let mut t = 0.4;
+    for k in 0..10 {
+        layer.update_from_scan(origin, &make_box(4.6 - k as f32 * 0.10, 0.0), t, None);
+        let _ = layer.prepare_predicted_volumes(t);
+        t += 0.1;
+    }
+    let (mut x, mut y) = (3.6_f32, 0.0_f32);
+    for _ in 0..8 {
+        x -= 0.08;
+        y += 0.12;
+        layer.update_from_scan(origin, &make_box(x, y), t, None);
+        let _ = layer.prepare_predicted_volumes(t);
+        t += 0.1;
+    }
+    assert!(layer.conformal_quantile_m() > 0.05);
+    // Actor now stands still for 10 s (unconfirmed track stays alive on every scan).
+    for _ in 0..20 {
+        t += 0.5;
+        layer.update_from_scan(origin, &make_box(x, y), t, None);
+        let _ = layer.prepare_predicted_volumes(t);
+    }
+    assert_eq!(
+        layer.conformal_quantile_m(),
+        0.0,
+        "stale conformal quantile must expire when only stopped unconfirmed tracks remain"
+    );
 }

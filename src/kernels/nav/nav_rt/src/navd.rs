@@ -32,23 +32,21 @@ use lingtu_nav_core::control::{
     LtNavCmdSafetyConfig, LtNavCmdSafetyDecision, LtNavFinalEvalInput, LtNavFinalSafetyParams,
     LtNavSmootherConfig, LtNavTwist, LT_NAV_FEEDBACK_OPEN_LOOP, LT_SAFETY_REASON_CMD_LIMITED,
 };
-use lingtu_nav_core::dyn_astar::{DynAStar, LT_SCAN_ASTAR_SUCCESS};
+use lingtu_nav_core::dyn_astar::{search_pool_size, DynAStar, LT_SCAN_ASTAR_SUCCESS};
 use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap};
 use lingtu_nav_core::motion_layer::{
     LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
 };
 use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
-use lingtu_nav_core::plan_manage::search_pool_size;
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
 use lingtu_nav_core::scan_grid::{
-    LtScanGridConfig, LtScanNoGoBox, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
+    LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 use crate::depth_supplement::{DepthConfig, DepthFrame, DepthIntrinsics, DepthStats};
 use crate::geofence::GeofenceStore;
-use crate::scan_local::{ScanLocalPlanner, ScanPlanOutcome};
 use crate::traversability::RigidTransform;
 
 
@@ -115,15 +113,14 @@ pub struct NavdConfig {
     pub recovery_rotate_speed: f64,
     pub recovery_escape_distance_m: f64,
     pub recovery_timeout_s: f64,
-    pub scan_local_enabled: bool,
-    pub mppi_local_enabled: bool,
-    pub scan_collision_distance_m: f64,
     pub velocity_smoother_enabled: bool,
     pub obstacle_voxel_size_m: f64,
     pub live_obstacle_inflation_radius_m: f64,
     pub live_obstacle_ray_clear_max_range_m: f64,
     pub collision_cylinder_radius_m: f64,
     pub collision_cylinder_offset_m: f64,
+    /// Half-length and half-width for turns and MPPI, including the platform's XY margin.
+    pub turn_half_extents_m: Option<[f64; 2]>,
     pub collision_clearance_below_m: f64,
     pub collision_clearance_above_m: f64,
     pub sensor_offset_x_m: f64,
@@ -198,15 +195,13 @@ impl Default for NavdConfig {
             recovery_rotate_speed: 0.85,
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
-            scan_local_enabled: true,
-            mppi_local_enabled: true,
-            scan_collision_distance_m: 0.12,
             velocity_smoother_enabled: true,
             obstacle_voxel_size_m: 0.05,
             live_obstacle_inflation_radius_m: 0.0,
             live_obstacle_ray_clear_max_range_m: 5.0,
             collision_cylinder_radius_m: 0.28,
             collision_cylinder_offset_m: 0.15,
+            turn_half_extents_m: None,
             collision_clearance_below_m: 0.20,
             collision_clearance_above_m: 0.80,
             sensor_offset_x_m: 0.0,
@@ -427,17 +422,6 @@ impl NavdConfig {
                 cfg.smoother_yaw_decel_rad_s2 = Some(v.clamp(0.5, 15.0));
             }
         }
-        if let Some(v) = env_opt("LINGTU_NAV_SCAN_LOCAL_ENABLED") {
-            cfg.scan_local_enabled = parse_bool(&v, "LINGTU_NAV_SCAN_LOCAL_ENABLED")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_MPPI_LOCAL_ENABLED") {
-            cfg.mppi_local_enabled = parse_bool(&v, "LINGTU_NAV_MPPI_LOCAL_ENABLED")?;
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_SCAN_COLLISION_DISTANCE_M")? {
-            if v.is_finite() && v > 0.0 {
-                cfg.scan_collision_distance_m = v.clamp(0.05, 0.50);
-            }
-        }
         if let Some(v) = env_f64("LINGTU_NAV_GOAL_REACHED_M")?
             .or(env_f64("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M")?)
         {
@@ -461,18 +445,21 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_SENSOR_YAW_RAD")? {
             cfg.sensor_yaw_rad = v;
         }
+        let mut length = env_f64("LINGTU_NAV_VEHICLE_LENGTH_M")?;
+        let mut width = env_f64("LINGTU_NAV_VEHICLE_WIDTH_M")?;
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M")? {
             cfg.collision_cylinder_radius_m = v;
-        } else if let Some(w) = env_f64("LINGTU_NAV_VEHICLE_WIDTH_M")? {
+        } else if let Some(w) = width {
             if w > 0.0 {
                 cfg.collision_cylinder_radius_m = (0.5 * w).max(0.15);
             }
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M")? {
             cfg.collision_cylinder_offset_m = v;
-        } else if let Some(l) = env_f64("LINGTU_NAV_VEHICLE_LENGTH_M")? {
+        } else if let Some(l) = length {
             if l > 0.0 {
-                cfg.collision_cylinder_offset_m = (0.25 * l).clamp(0.0, 0.5);
+                cfg.collision_cylinder_offset_m =
+                    (0.5 * l - cfg.collision_cylinder_radius_m).clamp(0.0, 0.5);
             }
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M")? {
@@ -782,9 +769,6 @@ impl NavdConfig {
                         .parse()
                         .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
                 }
-                "--mppi-local" => {
-                    cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
-                }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
                 }
@@ -810,6 +794,8 @@ impl NavdConfig {
                 "--live-obstacle-ray-clear-max-range-m" => {
                     cfg.live_obstacle_ray_clear_max_range_m = parse_f64(&mut i, a)?;
                 }
+                "--vehicle-length-m" => length = Some(parse_f64(&mut i, a)?),
+                "--vehicle-width-m" => width = Some(parse_f64(&mut i, a)?),
                 "--collision-cylinder-radius-m" => {
                     cfg.collision_cylinder_radius_m = parse_f64(&mut i, a)?;
                 }
@@ -985,8 +971,6 @@ impl NavdConfig {
                 | "--traversability-weight"
                 | "--local-planner-obstacle-height-min-m"
                 | "--local-planner-obstacle-height-max-m"
-                | "--vehicle-length-m"
-                | "--vehicle-width-m"
                 | "--teleop-traversability-soft-cost"
                 | "--teleop-traversability-hard-cost"
                 | "--teleop-planner-horizon-m"
@@ -998,6 +982,20 @@ impl NavdConfig {
             i += 1;
         }
 
+        if let (Some(l), Some(w)) = (length, width) {
+            // RunPlan exports RobotConfig.collision_hard_margin under this existing name.
+            let margin = env_f64("LINGTU_TELEOP_OBSTACLE_MARGIN_M")?.unwrap_or(0.0);
+            if !l.is_finite()
+                || l <= 0.0
+                || !w.is_finite()
+                || w <= 0.0
+                || !margin.is_finite()
+                || margin < 0.0
+            {
+                return Err("invalid vehicle dimensions or collision margin".into());
+            }
+            cfg.turn_half_extents_m = Some([0.5 * l + margin, 0.5 * w + margin]);
+        }
         cfg.tick_hz = cfg.tick_hz.clamp(2.0, 100.0);
         cfg.status_s = cfg.status_s.clamp(0.05, 10.0);
         cfg.max_speed_mps = cfg.max_speed_mps.max(0.05);
@@ -1120,6 +1118,12 @@ impl NavdConfig {
         cfg
     }
 
+    fn support_height_m(&self) -> f64 {
+        self.octo_options
+            .support_height_m
+            .max(self.collision_clearance_below_m + 0.18)
+    }
+
     pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
         let max_speed = task_speed_limit
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -1137,6 +1141,8 @@ impl NavdConfig {
             heading_align_exit_rad: self.heading_align_exit_rad,
             acceptance_radius_m: acceptance_radius_m.max(0.05),
             height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
+            rect_half_extents: self.turn_half_extents_m,
+            support_height_m: self.support_height_m(),
             ..Mppi3dConfig::default()
         }
     }

@@ -327,10 +327,10 @@ fn smooth_wall_penalty_idx(surface: &query::Surface, idx: usize) -> f64 {
     if dist + 1e-6 < clearance {
         return f64::INFINITY;
     }
-    // Cap soft wall buffer to <= 2 cells (matching DimOS 0.40 m buffer) so
-    // wide default clearance radii do not freeze narrow stair landing turns.
-    let buffer = cfg.wall_buffer_cells.clamp(0, 2) as f32;
-    let weight = cfg.wall_buffer_weight.clamp(0.0, 0.5);
+    // Match the prepared graph's soft wall cost so a shortcut cannot silently
+    // discard a configured preference for a wider opening.
+    let buffer = cfg.wall_buffer_cells.max(0) as f32;
+    let weight = cfg.wall_buffer_weight.max(0.0);
     if buffer > 0.0 && weight > 0.0 && dist < clearance + buffer {
         let depth = (1.0 - (dist - clearance).max(0.0) / buffer).clamp(0.0, 1.0);
         1.0 + f64::from(depth * weight)
@@ -757,7 +757,7 @@ fn chord_metrics_spec(
     let clear_wall_thresh = {
         let cfg = surface.graph_config();
         let clearance = cfg.wall_clearance_cells.max(0) as f32;
-        let buffer = cfg.wall_buffer_cells.clamp(0, 2) as f32;
+        let buffer = cfg.wall_buffer_cells.max(0) as f32;
         clearance + buffer
     };
     let flat_tiles = if is_flat { surface.flat_tiles() } else { None };
@@ -1005,7 +1005,7 @@ fn wall_push(
 ) -> Option<(f64, f64)> {
     let cfg = surface.graph_config();
     let clearance = cfg.wall_clearance_cells.max(0) as f32;
-    let buffer = cfg.wall_buffer_cells.clamp(0, 2) as f32;
+    let buffer = cfg.wall_buffer_cells.max(0) as f32;
     if buffer <= 0.0 || cfg.wall_buffer_weight <= 0.0 {
         return None;
     }

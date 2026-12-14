@@ -962,7 +962,8 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "last_sensor_origin" in status
     assert "dynamic_clusters" in status
     assert "predicted_volumes" in status
-    assert "scan_spline_active" in status
+    assert '"local_controller": "mppi_3d"' in status
+    assert "mppi_steps" in status
     assert "local_planner_footprint" not in status
     assert '"input_gate":' in status
     assert '"control_mode":' in status

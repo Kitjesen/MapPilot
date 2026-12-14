@@ -2025,7 +2025,6 @@ dependencies = [
  "lingtu_nav_ctrl",
  "lingtu_nav_geom",
  "lingtu_nav_local",
- "lingtu_nav_traj",
 ]
 
 [[package]]
@@ -2034,7 +2033,6 @@ version = "0.1.0"
 dependencies = [
  "lingtu_nav_geom",
  "lingtu_nav_local",
- "lingtu_nav_traj",
 ]
 
 [[package]]
@@ -2062,14 +2060,6 @@ dependencies = [
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "lingtu_nav_traj"
-version = "0.1.0"
-dependencies = [
- "lingtu_nav_geom",
- "lingtu_nav_local",
 ]
 
 [[package]]

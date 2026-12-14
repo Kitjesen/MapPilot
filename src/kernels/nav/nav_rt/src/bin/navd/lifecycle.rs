@@ -213,10 +213,8 @@ impl NavdRuntime {
         }
         self.map_odom_buf.clear();
         self.tracker.clear();
-        self.scan_local.reset();
         self.mppi_local.reset();
         self.local_esdf.invalidate();
-        self.scan_plan_in_flight = None;
         self.clear_global_path(global_path_pub);
         self.last_local_path.clear();
         self.last_local_path_points = 0;
@@ -570,7 +568,6 @@ impl NavdRuntime {
 
     pub(super) fn reset_goal_executors(&mut self) {
         self.tracker.clear();
-        self.scan_local.reset();
         self.mppi_local.reset();
         self.nav_fsm.reset();
         self.recovery.reset_history();
@@ -698,7 +695,6 @@ impl NavdRuntime {
                     self.fail_active_goal("stair_blocked_no_spin", goal_pub);
                     return;
                 }
-                self.scan_local.reset();
                 self.mppi_local.reset();
                 self.recovery.reset();
                 self.blockage_gate.clear_blocked_timer();
@@ -743,7 +739,6 @@ impl NavdRuntime {
                 reason: reason.to_owned(),
             });
             self.tracker.clear();
-            self.scan_local.reset();
             self.mppi_local.reset();
             if self.active_goal.is_none() {
                 self.clear_global_path(None);

@@ -447,9 +447,54 @@ fn pure_rust_navd_full_stack_e2e() {
         "teleop_avoid should move robot forward in open space, got x={robot_x}"
     );
 
-    // Inject a 3D wall right in front of the robot and keep commanding forward velocity.
+    // Inject an impassable 3D dead-end wall pocket ahead so teleop_avoid cannot detour
+    // around it and must engage the ScanGridView braking gate.
     let wall_x = (robot_x + 0.55) as f32;
-    let wall_cloud = build_wall_cloud(wall_x);
+    let wall_cloud = {
+        let mut pts = Vec::new();
+        let mut y = -0.9_f32;
+        while y <= 0.91 {
+            let mut z = 0.25_f32;
+            while z <= 0.70 {
+                pts.push([wall_x, y, z]);
+                z += 0.05;
+            }
+            y += 0.05;
+        }
+        for side_y in [-0.75_f32, 0.75] {
+            let mut x = (robot_x as f32 - 0.50).min(wall_x - 0.10);
+            while x <= wall_x + 0.01 {
+                let mut z = 0.25_f32;
+                while z <= 0.70 {
+                    pts.push([x, side_y, z]);
+                    z += 0.05;
+                }
+                x += 0.05;
+            }
+        }
+        let mut data = Vec::with_capacity(pts.len() * 12);
+        for p in &pts {
+            data.extend_from_slice(&p[0].to_le_bytes());
+            data.extend_from_slice(&p[1].to_le_bytes());
+            data.extend_from_slice(&p[2].to_le_bytes());
+        }
+        msg::PointCloud2 {
+            header: now_header("map"),
+            height: 1,
+            width: pts.len() as u32,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: (pts.len() * 12) as u32,
+            data,
+            is_dense: true,
+        }
+    };
+    let mut last_status = String::new();
     let mut braked = false;
     let dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl {
@@ -474,6 +519,7 @@ fn pure_rust_navd_full_stack_e2e() {
             robot_x = od.pose.pose.position.x;
         }
         if let Ok(raw) = fs::read_to_string(&navd_status) {
+            last_status = raw.clone();
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if v["counters"]["safety_brakes"].as_u64().unwrap_or(0) > 0 {
                     braked = true;
@@ -485,7 +531,7 @@ fn pure_rust_navd_full_stack_e2e() {
     }
     assert!(
         braked,
-        "3D LocalObstacleMap + ScanGridView braking gate must trigger safety_brakes on wall"
+        "3D LocalObstacleMap + ScanGridView braking gate must trigger safety_brakes on wall (robot_x={robot_x:.3}, wall_x={wall_x:.3}, status={last_status})"
     );
     assert!(
         robot_x < (wall_x as f64) + 0.15,
@@ -906,15 +952,15 @@ fn navd_follow_and_recovery_e2e() {
     }
     assert!(
         recovered_or_detoured,
-        "navd should trigger RotateRecovery, 3D DynAStar detour, or SCAN B-spline replan when blocked"
+        "navd should trigger RotateRecovery, 3D DynAStar detour, or MPPI-3D local replan when blocked"
     );
 
-    // Verify SCAN B-spline planner actually produced local splines during the run.
+    // Verify MPPI-3D local planner actually executed local plans during the run.
     let status_raw = fs::read_to_string(&navd_status).expect("read navd status");
     let status_json: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
     assert!(
         status_json["counters"]["splines_planned"].as_u64().unwrap_or(0) >= 1,
-        "navd should run SCAN B-spline planner (splines_planned >= 1), got: {status_json}"
+        "navd should run MPPI-3D local planner (splines_planned >= 1), got: {status_json}"
     );
 
     navd_guard.stop_and_wait();

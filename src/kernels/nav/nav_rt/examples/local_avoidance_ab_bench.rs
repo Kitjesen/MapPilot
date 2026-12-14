@@ -504,7 +504,7 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -652,7 +652,7 @@ fn run_s1b_cluttered_slalom(dial_enabled: bool, tag: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -847,7 +847,7 @@ fn run_s2_dynamic_pedestrians(erratic: bool, conformal_enabled: bool, label: &st
         let pred_age = (now_s - last_pred_t).max(0.0);
         let pred_h = if preds.is_empty() { 0.0 } else { DYNAMIC_PREDICTION_HORIZON_S };
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, pred_age, pred_h);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds.clone(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds.clone());
         let view = grid
             .view(ScanBitmaps {
                 inflated: &inf,
@@ -1052,7 +1052,7 @@ fn run_s2c_sudden_juke(conformal_enabled: bool, label: &str) {
         let pred_age = (now_s - last_pred_t).max(0.0);
         let pred_h = if preds.is_empty() { 0.0 } else { DYNAMIC_PREDICTION_HORIZON_S };
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, pred_age, pred_h);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds.clone(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds.clone());
         let view = grid
             .view(ScanBitmaps {
                 inflated: &inf,
@@ -1234,7 +1234,7 @@ fn run_s3_blind_corner(
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1294,7 +1294,7 @@ fn run_s4_glass_wall(with_glass: bool, wall_half_y: f64, proprio_enabled: bool, 
         Box2d { x0: -0.5, y0: -(wall_half_y + 0.20), x1: 9.0, y1: -wall_half_y },
         Box2d { x0: 8.8, y0: -(wall_half_y + 0.20), x1: 9.0, y1: wall_half_y + 0.20 },
     ];
-    // Glass spans y in [-wall_half_y, +0.35] at x = 3.20..3.30; open doorway at y in [+0.35, +wall_half_y].
+    // The clear doorway spans y = 0.55..wall_half_y (1.05 m in S4a and 0.80 m in S4c).
     let glass = Box2d { x0: 3.20, y0: -wall_half_y, x1: 3.30, y1: 0.55 };
 
     let mut ncfg = NavdConfig::default();
@@ -1534,7 +1534,7 @@ fn run_s3e_high_speed_blind_corner(backup_enabled: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -2625,7 +2625,7 @@ fn run_s7a_3d_overhang_lintel(true_3d: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, meta.generation, 0);
         let out = mppi.step(
@@ -3012,7 +3012,7 @@ fn run_s7d_negative_obstacle_pit(neg_enabled: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, meta.generation, 0);
         let out = mppi.step(
@@ -3163,7 +3163,7 @@ fn run_s7e_mixed_gauntlet(upgraded: bool, label: &str) {
         let pred_age = (now_s - last_pred_t).max(0.0);
         let pred_h = if preds.is_empty() { 0.0 } else { DYNAMIC_PREDICTION_HORIZON_S };
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, pred_age, pred_h);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), preds.clone(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds.clone());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas })
             .with_conformal_pad(if upgraded { motion.conformal_quantile_m() } else { 0.0 });
         esdf.rebuild(&view, pos, meta.generation, 0);
@@ -3290,7 +3290,7 @@ fn run_s7f_3d_sloped_ramp(upgraded: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, meta.generation, 0);
         let out = mppi.step(
@@ -3393,7 +3393,7 @@ fn run_s7g_slam_degraded(upgraded: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, est_pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, est_pos, meta.generation, 0);
         let out = mppi.step(
@@ -3483,7 +3483,7 @@ fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
         }
         let meta = lm.meta();
         let gcfg = make_scan_grid_cfg(&meta, pos, yaw, 0.0, 0.0);
-        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new(), Vec::new(), None, None);
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, meta.generation, 0);
         let out = mppi.step(
@@ -3540,8 +3540,8 @@ fn main() {
         run_s3_blind_corner(true, true, false, upgraded, &format!("{label} S3d blind_corner_close_popout"));
         run_s3e_high_speed_blind_corner(upgraded, &format!("{label} S3e high_speed_blind_corner"));
         run_s3_blind_corner(false, false, true, upgraded, &format!("{label} S3c open_corridor_ctrl"));
-        run_s4_glass_wall(true, 1.60, upgraded, &format!("{label} S4a ar_glass_125cm_door"));
-        run_s4_glass_wall(true, 1.35, upgraded, &format!("{label} S4c ar_glass_100cm_door"));
+        run_s4_glass_wall(true, 1.60, upgraded, &format!("{label} S4a ar_glass_105cm_door"));
+        run_s4_glass_wall(true, 1.35, upgraded, &format!("{label} S4c ar_glass_80cm_door"));
         run_s4_glass_wall(false, 1.60, upgraded, &format!("{label} S4b open_glass_ctrl"));
         run_s5_optical_glass(true, false, 1.60, upgraded, upgraded, &format!("{label} S5a optical_glass_wide_door"));
         run_s5b_glass_corridor_turn(upgraded, upgraded, &format!("{label} S5b optical_glass_room_wall"));

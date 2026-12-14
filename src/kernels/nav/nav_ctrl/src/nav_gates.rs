@@ -837,8 +837,8 @@ impl CorridorDynamicFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtu_nav_geom::body::{LtNavBodyPart, LtNavVec3, LT_NAV_SHAPE_BOX};
-    use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanBody, ScanGrid};
+    use lingtu_nav_geom::body::ObbBox;
+    use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
 
     fn make_test_grid(
         sx: i32,
@@ -848,7 +848,7 @@ mod tests {
         robot_pos: [f64; 3],
         robot_yaw: f64,
         preds: Vec<LtScanPrediction>,
-        body: Option<ScanBody>,
+        obb: Option<ObbBox>,
     ) -> ScanGrid {
         let cfg = LtScanGridConfig {
             valid: 1,
@@ -892,7 +892,7 @@ mod tests {
             predictions: std::ptr::null(),
             prediction_count: 0,
         };
-        ScanGrid::from_parts(&cfg, Vec::new(), Vec::new(), preds, body, None)
+        ScanGrid::from_parts(&cfg, Vec::new(), preds).with_obb_box(obb)
     }
 
     fn paint_box(
@@ -1006,26 +1006,10 @@ mod tests {
         let (sx, sy, sz, res) = (80, 80, 20, 0.05);
         let bytes = ((sx * sy * sz) as usize + 7) / 8;
         let inf = vec![0u8; bytes];
-        let body_parts = vec![
-            LtNavBodyPart {
-                center: LtNavVec3 { x: 0.0, y: 0.0, z: 0.0 },
-                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                half_size: LtNavVec3 { x: 0.18, y: 0.14, z: 0.10 },
-                radius_m: 0.0,
-                half_length_m: 0.0,
-                shape: LT_NAV_SHAPE_BOX,
-                support_contact: 0,
-            },
-            LtNavBodyPart {
-                center: LtNavVec3 { x: 0.40, y: 0.0, z: 0.02 },
-                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                half_size: LtNavVec3 { x: 0.14, y: 0.08, z: 0.08 },
-                radius_m: 0.0,
-                half_length_m: 0.0,
-                shape: LT_NAV_SHAPE_BOX,
-                support_contact: 0,
-            },
-        ];
+        let obb = ObbBox {
+            center: [0.18, 0.0, 0.0],
+            half_size: [0.36, 0.10, 0.10],
+        };
 
         // Front-left pillar blocks CCW (+0.25) boom sweep while CW opposite sweep to +2.2 is clear.
         let mut wall_meas = vec![0u8; bytes];
@@ -1038,7 +1022,7 @@ mod tests {
             [0.0, 0.0, 0.44],
             0.0,
             Vec::new(),
-            ScanBody::new(body_parts.clone(), 0.02, 0.02),
+            Some(obb),
         );
         let v_wall = g_wall.view(ScanBitmaps {
             inflated: &inf,
@@ -1145,10 +1129,12 @@ mod tests {
         assert!(pc.is_stalled());
 
         // 2x 20 ms clear_opening flicker while still stationary must NOT release the stall latch.
-        assert!(!pc.try_resume(true, 3.12));
-        assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 3.14, false, false), ProgressStatus::Stalled);
-        assert!(!pc.try_resume(true, 3.14));
-        assert!(!pc.try_resume(false, 3.16));
+        let first = 3.12;
+        let second = first + 0.02;
+        assert!(!pc.try_resume(true, first));
+        assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, second, false, false), ProgressStatus::Stalled);
+        assert!(!pc.try_resume(true, second));
+        assert!(!pc.try_resume(false, second + 0.02));
         assert!(pc.is_stalled());
 
         // Sustained clear_opening across 50 Hz update ticks releases stall after >= 0.30 s and
