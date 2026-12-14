@@ -808,3 +808,33 @@ def test_closed_loop_occlusion_escape_approval_to_recheck(tmp_path):
     assert any(r["predicate"] == "on" and r["status"] == "ended" for r in rel_after["relations"])
 
 
+def test_rank_frontiers_chinese_alias() -> None:
+    """Chinese target aliases like '杯子' must preserve blocked-ray suppression on English 'cup' sites."""
+    mem = OnlineSceneMemory()
+    mem.bind_context(("b1", "map-a", 1))
+    cup = _obj("site_cup", "cup", (0.0, 0.0, 0.81), colour="red", box=(130, 80, 190, 140))
+    mem.record_snapshot(
+        _solid_frame(), 0.0, -1.5, 1.1, math.pi / 2.0, labels=("cup",),
+        ts=100.0, sequence=1, objects=(cup.target,), regions=(cup,), changed=True,
+    )
+    mem.record_snapshot(
+        _solid_frame((80, 80, 80)), 0.0, -1.5, 1.1, math.pi / 2.0, labels=(),
+        ts=110.0, sequence=2,
+        reviews=({"label": "cup", "object_position": [0.0, 0.0, 0.81],
+                  "observed_ts": 100.0, "observed_sequence": 1, "state": "blocked",
+                  "samples": {"blocked": 25}, "site": "site_cup", "colour": "red",
+                  "box": [130, 80, 190, 140]},),
+        changed=True,
+    )
+    ranked = mem.rank_frontiers_with_memory(
+        [
+            {"x": 0.0, "y": -1.2, "z": 0.0, "yaw": math.pi / 2.0, "score": 0.90},
+            {"x": 0.0, "y": 1.2, "z": 0.0, "yaw": -math.pi / 2.0, "score": 0.70},
+        ],
+        "杯子",
+    )
+    assert ranked[0]["y"] == 1.2 and ranked[0]["memory_reason"] == "occlusion_escape_frontier"
+    assert ranked[1]["y"] == -1.2 and ranked[1]["memory_reason"] == "blocked_view_direction"
+
+
+

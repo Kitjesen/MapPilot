@@ -2535,15 +2535,13 @@ class OnlineSceneMemory:
             )
 
         relations = self._relation_graph()
-        cleared_supports = {
-            rel.object_site
-            for rel in relations.query(label=target_label, predicate="on", active_only=False)
-            if rel.status != "active"
-        }
-        active_support_sites = {
-            rel.object_site
-            for rel in relations.query(label=target_label, predicate="on", active_only=True)
-        }
+        on_rels = [
+            rel
+            for rel in relations.query(predicate="on", active_only=False)
+            if _label_matches_query(rel.subject_label, target_label)
+        ]
+        cleared_supports = {rel.object_site for rel in on_rels if rel.status != "active"}
+        active_support_sites = {rel.object_site for rel in on_rels if rel.status == "active"}
         support_positions: list[tuple[float, float]] = []
         seen_xy: set[tuple[float, float]] = set()
         for node in self._nodes:
@@ -2555,10 +2553,11 @@ class OnlineSceneMemory:
             if xy not in seen_xy:
                 seen_xy.add(xy)
                 support_positions.append(xy)
+        # Hints are already synonym-filtered by _site_events; pass "" so active_viewpoints preserves non-ASCII aliases.
         return score_frontiers_with_memory(
             frontiers,
             hints,
-            target_label,
+            "",
             support_positions=support_positions,
         )
 
