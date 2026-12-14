@@ -74,7 +74,29 @@ CREATE TABLE IF NOT EXISTS visual_region_vectors (
     vector BLOB NOT NULL,
     PRIMARY KEY(frame_id, site)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS visual_frame_sites (
+    map_id   TEXT    NOT NULL,
+    epoch    INTEGER NOT NULL,
+    site     TEXT    NOT NULL,
+    frame_id INTEGER NOT NULL REFERENCES visual_frames(id) ON DELETE CASCADE,
+    captured REAL    NOT NULL,
+    PRIMARY KEY(map_id, epoch, site, frame_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_vfs_frame ON visual_frame_sites(frame_id);
+CREATE TABLE IF NOT EXISTS visual_frame_labels (
+    map_id   TEXT    NOT NULL,
+    epoch    INTEGER NOT NULL,
+    label    TEXT    NOT NULL,
+    frame_id INTEGER NOT NULL REFERENCES visual_frames(id) ON DELETE CASCADE,
+    captured REAL    NOT NULL,
+    PRIMARY KEY(map_id, epoch, label, frame_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_vfl_frame ON visual_frame_labels(frame_id);
 """
+
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
+
+_rust_cosine_top_k = load_vision_fn("cosine_top_k", None)
 
 DEFAULT_DB_PATH = "~/.lingtu/temporal_memory.db"
 
@@ -100,16 +122,43 @@ def thumbnail_crop(
     return bgr[round(y * sy):round(bottom * sy), round(x * sx):round(right * sx)]
 
 
+def _extract_frame_index_rows(
+    frame_id: int,
+    map_id: str,
+    epoch: int,
+    captured: float,
+    meta: dict[str, Any],
+) -> tuple[list[tuple[str, int, str, int, float]], list[tuple[str, int, str, int, float]]]:
+    sites = {
+        str(item.get("site") or "")
+        for group in (meta.get("regions") or (), meta.get("reviews") or ())
+        for item in group
+        if isinstance(item, dict) and "site" in item
+    }
+    labels = {
+        *(str(lbl) for lbl in (meta.get("labels") or ())),
+        *(
+            str(item.get("label") or "")
+            for item in (meta.get("reviews") or ())
+            if isinstance(item, dict) and item.get("label") is not None
+        ),
+    }
+    return (
+        [(map_id, epoch, site, frame_id, captured) for site in sites],
+        [(map_id, epoch, label, frame_id, captured) for label in labels],
+    )
+
+
 def _frame_match(terms: tuple[str, ...], *, by_site: bool) -> str:
-    """A clearance or occlusion can be the only mention of the requested site in a frame."""
+    """Indexed B-tree lookup on retained frame sites/labels (including negative reviews)."""
     slots = ",".join("?" for _ in terms)
-    field = "site" if by_site else "label"
-    items = "regions" if by_site else "labels"
-    value = "json_extract(value, '$.site')" if by_site else "value"
-    return f""" AND (
-        EXISTS (SELECT 1 FROM json_each(metadata, '$.{items}') WHERE {value} IN ({slots}))
-        OR EXISTS (SELECT 1 FROM json_each(metadata, '$.reviews')
-                   WHERE json_extract(value, '$.{field}') IN ({slots})))"""
+    table = "visual_frame_sites" if by_site else "visual_frame_labels"
+    col = "site" if by_site else "label"
+    return (
+        f" AND EXISTS (SELECT 1 FROM {table} idx"
+        f" WHERE idx.map_id=visual_frames.map_id AND idx.epoch=visual_frames.epoch"
+        f" AND idx.frame_id=visual_frames.id AND idx.{col} IN ({slots}))"
+    )
 
 
 class TemporalStore:
@@ -147,8 +196,38 @@ class TemporalStore:
                     Path(self._path).parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(self._path, check_same_thread=False)
                 conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-16384")
+                conn.execute("PRAGMA busy_timeout=5000")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.executescript(_DDL)
+                ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if ver < 2:
+                    rows = conn.execute(
+                        "SELECT id, map_id, epoch, captured, metadata FROM visual_frames"
+                    ).fetchall()
+                    site_rows: list[tuple[str, int, str, int, float]] = []
+                    label_rows: list[tuple[str, int, str, int, float]] = []
+                    for fid, mid, ep, cap, raw_meta in rows:
+                        try:
+                            meta = json.loads(raw_meta)
+                        except Exception:
+                            continue
+                        s_r, l_r = _extract_frame_index_rows(fid, mid, ep, cap, meta)
+                        site_rows.extend(s_r)
+                        label_rows.extend(l_r)
+                    if site_rows:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO visual_frame_sites VALUES (?,?,?,?,?)",
+                            site_rows,
+                        )
+                    if label_rows:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO visual_frame_labels VALUES (?,?,?,?,?)",
+                            label_rows,
+                        )
+                    conn.execute("PRAGMA user_version = 2")
                 conn.commit()
                 self._conn = conn
             return self._conn
@@ -218,6 +297,15 @@ class TemporalStore:
             (v["number"], site, encode_jpeg(image), image.shape[1], image.shape[0])
             for v in views for site, image in (v["crops"] or {}).items()
         ]
+        frame_ids = [(v["number"],) for v in views]
+        site_rows: list[tuple[str, int, str, int, float]] = []
+        label_rows: list[tuple[str, int, str, int, float]] = []
+        for v in views:
+            s_r, l_r = _extract_frame_index_rows(
+                v["number"], v["map_id"], v["epoch"], v["meta"]["ts"], v["meta"],
+            )
+            site_rows.extend(s_r)
+            label_rows.extend(l_r)
         with self._lock, self._get_conn() as conn:
             conn.executemany(
                 """INSERT INTO visual_frames (id, map_id, epoch, captured, metadata, jpeg)
@@ -225,6 +313,12 @@ class TemporalStore:
                    ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata""",
                 frames,
             )
+            conn.executemany("DELETE FROM visual_frame_sites WHERE frame_id=?", frame_ids)
+            conn.executemany("DELETE FROM visual_frame_labels WHERE frame_id=?", frame_ids)
+            if site_rows:
+                conn.executemany("INSERT OR IGNORE INTO visual_frame_sites VALUES (?,?,?,?,?)", site_rows)
+            if label_rows:
+                conn.executemany("INSERT OR IGNORE INTO visual_frame_labels VALUES (?,?,?,?,?)", label_rows)
             if details:
                 conn.executemany(
                     "INSERT OR REPLACE INTO visual_crops(frame_id,site,jpeg,width,height) VALUES (?,?,?,?,?)",
@@ -338,9 +432,9 @@ class TemporalStore:
                              as_of if as_of is not None else float("inf")]
         if sites:
             sql += _frame_match(sites, by_site=True)
-            params.extend((*sites, *sites))
+            params.extend(sites)
         else:
-            sql += " AND (json_array_length(metadata, '$.regions') > 0 OR json_array_length(metadata, '$.reviews') > 0)"
+            sql += " AND EXISTS (SELECT 1 FROM visual_frame_sites idx WHERE idx.frame_id=visual_frames.id)"
         with self._lock:
             rows = self._get_conn().execute(sql + " ORDER BY captured DESC, id DESC", params)
         while True:
@@ -372,7 +466,7 @@ class TemporalStore:
         if sites or labels:
             terms = sites or labels
             sql += _frame_match(terms, by_site=bool(sites))
-            params.extend((*terms, *terms))
+            params.extend(terms)
         sql += " ORDER BY captured DESC, id DESC LIMIT ?"
         params.append(limit)
         with self._lock:
@@ -520,30 +614,47 @@ class TemporalStore:
             return []
 
         q = np.asarray(query_embedding, dtype=np.float32)
-        q_norm = q / (np.linalg.norm(q) + 1e-8)
-
-        scored: list[tuple[float, dict[str, Any]]] = []
         emb_dim = len(q)
-        for row in rows:
-            lbl, conf, px, py, rx, ry, ts_val, emb_blob = row
+        q_nrm = float(np.linalg.norm(q))
+        if emb_dim == 0 or q_nrm <= 1e-8:
+            return []
+
+        valid_meta: list[tuple[str, float, float, float, float, float, float]] = []
+        vecs: list[np.ndarray] = []
+        for lbl, conf, px, py, rx, ry, ts_val, emb_blob in rows:
             if not emb_blob:
                 continue
-            try:
-                vec = np.frombuffer(emb_blob, dtype=np.float32)
-                if vec.shape[0] != emb_dim:
-                    continue
-                sim = float(np.dot(q_norm, vec / (np.linalg.norm(vec) + 1e-8)))
-            except Exception:
+            vec = np.frombuffer(emb_blob, dtype=np.float32)
+            if vec.shape[0] != emb_dim:
                 continue
-            scored.append((sim, {
-                "label": lbl, "confidence": conf,
-                "pos_x": px, "pos_y": py,
-                "robot_x": rx, "robot_y": ry,
-                "ts": ts_val, "similarity": sim,
-            }))
+            valid_meta.append((lbl, conf, px, py, rx, ry, ts_val))
+            vecs.append(vec)
+        if not vecs:
+            return []
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [d for _, d in scored[:top_k]]
+        mat = np.stack(vecs, axis=0)
+        if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
+            hits = _rust_cosine_top_k(mat, q, k=top_k, min_score=-2.0, normalize=True)
+        else:
+            norms = np.linalg.norm(mat, axis=1) + 1e-8
+            sims = (mat @ (q / (q_nrm + 1e-8))) / norms
+            k = min(top_k, sims.shape[0])
+            order = np.argsort(-sims, kind="mergesort")[:k]
+            hits = [(int(idx), float(sims[idx])) for idx in order]
+
+        return [
+            {
+                "label": valid_meta[idx][0],
+                "confidence": valid_meta[idx][1],
+                "pos_x": valid_meta[idx][2],
+                "pos_y": valid_meta[idx][3],
+                "robot_x": valid_meta[idx][4],
+                "robot_y": valid_meta[idx][5],
+                "ts": valid_meta[idx][6],
+                "similarity": float(score),
+            }
+            for idx, score in hits
+        ]
 
     def count(self, label: str | None = None) -> int:
         """Return total observation count (optionally filtered by label)."""

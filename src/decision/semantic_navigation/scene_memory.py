@@ -11,6 +11,7 @@ import uuid
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from memory.spatial.identity import (
     bhattacharyya_sim,
     depth_foreground_mask,
     extract_crop_patches,
+    extract_frame_appearances,
     extract_lab_hist,
     patch_mnn_score,
 )
@@ -197,12 +199,16 @@ _TARGET_SYNONYMS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
-def _match_target_key(instruction: str) -> str:
-    lower = str(instruction or "").lower()
+@lru_cache(maxsize=512)
+def _match_target_key_cached(lower: str) -> str:
     for aliases, key in _TARGET_SYNONYMS:
         if any(tok in lower for tok in aliases):
             return key
     return ""
+
+
+def _match_target_key(instruction: str) -> str:
+    return _match_target_key_cached(str(instruction or "").lower())
 
 
 _SUPPORT_LABELS = frozenset(
@@ -221,14 +227,18 @@ _SUPPORT_LABELS = frozenset(
 
 
 def _region_extent(obj: FrameObject) -> tuple[float, float, float]:
+    if obj._extent_cache is not None:
+        return obj._extent_cache
     if obj.surface is not None and obj.surface.points.shape[0] >= 6:
         span = np.ptp(np.asarray(obj.surface.points, dtype=np.float64), axis=0)
         if span.shape == (3,) and np.isfinite(span).all():
-            return (
+            ext = (
                 max(0.05, float(span[0])),
                 max(0.05, float(span[1])),
                 max(0.05, float(span[2])),
             )
+            obj._extent_cache = ext
+            return ext
     if obj.target.label.strip().lower() in _SUPPORT_LABELS:
         return (1.0, 0.6, 0.08)
     return (0.12, 0.12, 0.12)
@@ -265,17 +275,16 @@ _RUST_SYNONYMS: list[tuple[str, str]] = [
 ]
 
 
-def _label_matches_query(label: str, query: str) -> bool:
-    lbl = str(label or "").strip().lower()
-    q = str(query or "").strip().lower()
+@lru_cache(maxsize=2048)
+def _label_matches_norm(lbl: str, q: str) -> bool:
     if not q:
         return True
     if not lbl:
         return False
     if lbl == q:
         return True
-    q_key = _match_target_key(q)
-    lbl_key = _match_target_key(lbl)
+    q_key = _match_target_key_cached(q)
+    lbl_key = _match_target_key_cached(lbl)
     if q_key or lbl_key:
         return bool(
             q_key
@@ -283,6 +292,10 @@ def _label_matches_query(label: str, query: str) -> bool:
             and (q_key == lbl_key or (q_key == "chair" and lbl_key == "armchair"))
         )
     return lbl.endswith(" " + q) or q.endswith(" " + lbl)
+
+
+def _label_matches_query(label: str, query: str) -> bool:
+    return _label_matches_norm(str(label or "").strip().lower(), str(query or "").strip().lower())
 
 
 def _query_colour(text: str) -> str:
@@ -308,14 +321,27 @@ class FrameObject:
     detail: np.ndarray | None = field(default=None, repr=False, compare=False)
     patches: np.ndarray | None = field(default=None, repr=False, compare=False)
     lab_hist: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _extent_cache: tuple[float, float, float] | None = field(default=None, repr=False, compare=False)
 
     def saved_region(self, *, with_depth: bool = True) -> dict[str, Any]:
         s = self.surface if with_depth else None
-        return {
+        out: dict[str, Any] = {
             "site": self.site, "label": self.target.label, "position": self.target.position,
             "conf": self.conf, "colour": self.colour, "box": self.box,
             "patch": (s.points.tolist(), s.nearby.tolist(), s.margin_m) if s else None,
         }
+        if with_depth:
+            if self.lab_hist is not None and self.lab_hist.size:
+                h16 = np.asarray(self.lab_hist, dtype=np.float16).ravel()
+                out["lab_hist_f16"] = base64.b64encode(h16.tobytes()).decode("ascii")
+            if self.patches is not None and self.patches.ndim == 2 and self.patches.shape[0] > 0:
+                p16 = np.asarray(self.patches, dtype=np.float16)
+                out["patches_f16"] = [
+                    int(p16.shape[0]),
+                    int(p16.shape[1]),
+                    base64.b64encode(p16.tobytes()).decode("ascii"),
+                ]
+        return out
 
     @classmethod
     def from_region(cls, obj: dict[str, Any]) -> FrameObject:
@@ -323,45 +349,69 @@ class FrameObject:
         if obj["patch"]:
             points, nearby, margin = obj["patch"]
             surface = Surface(np.asarray(points), np.asarray(nearby).reshape(-1, 3), margin)
+        lab_hist = None
+        if raw_hist := obj.get("lab_hist_f16"):
+            lab_hist = np.frombuffer(base64.b64decode(raw_hist), dtype=np.float16).astype(np.float32).copy()
+        patches = None
+        if raw_patches := obj.get("patches_f16"):
+            rows, cols, payload = int(raw_patches[0]), int(raw_patches[1]), raw_patches[2]
+            patches = (
+                np.frombuffer(base64.b64decode(payload), dtype=np.float16)
+                .astype(np.float32)
+                .reshape(rows, cols)
+                .copy()
+            )
         return cls(
             ObjectTarget("", obj["label"], tuple(obj["position"])), obj["conf"],
             tuple(obj["box"]) if obj["box"] else None, surface, obj["colour"], obj["site"],
+            patches=patches, lab_hist=lab_hist,
         )
 
-    def measure(self, bgr: np.ndarray, camera: DepthView | None) -> None:
-        if self.box is None:
+    @staticmethod
+    def measure_many(objects: Sequence[FrameObject], bgr: np.ndarray, camera: DepthView | None) -> None:
+        """Batch-extract detail crops, 3D depth surfaces, and appearance descriptors for a frame."""
+        boxed = [obj for obj in objects if obj.box is not None]
+        if not boxed:
             return
-        x, y, right, bottom = self.box
-        # A small region can lose most of its pixels in the scene thumbnail.
-        if bgr.shape[1] > 320 or bgr.shape[0] > 240:
-            patch = bgr[y:bottom, x:right]
-            height, width = patch.shape[:2]
-            if max(height, width) > 320:
-                scale = 320 / max(height, width)
-                size = max(1, round(width * scale)), max(1, round(height * scale))
-                self.detail = cv2.resize(patch, size, interpolation=cv2.INTER_AREA)
-            else:
-                self.detail = patch.copy()
-        dx, dy = (right - x) // 3, (bottom - y) // 3
-        crop = bgr[y + dy:bottom - dy, x + dx:right - dx]
-        # Only a strongly dominant channel supplies a colour cue. Neutral surfaces
-        # and illumination changes alone should not establish object identity.
-        channels = np.median(crop[::max(1, dy // 5), ::max(1, dx // 5)], axis=(0, 1))
-        if channels.max() * 2 > channels.sum():
-            self.colour = ("blue", "green", "red")[int(channels.argmax())]
+        highres = bgr.shape[1] > 320 or bgr.shape[0] > 240
+        for obj in boxed:
+            x, y, right, bottom = obj.box
+            obj._extent_cache = None
+            if highres:
+                patch = bgr[y:bottom, x:right]
+                height, width = patch.shape[:2]
+                if max(height, width) > 320:
+                    scale = 320 / max(height, width)
+                    size = max(1, round(width * scale)), max(1, round(height * scale))
+                    obj.detail = cv2.resize(patch, size, interpolation=cv2.INTER_AREA)
+                else:
+                    obj.detail = patch.copy()
+        boxes = [obj.box for obj in boxed]
+        has_depth = camera is not None and camera.depth is not None
         if camera is not None:
-            self.surface = camera.sample(self.box)
-            if camera.depth is not None:
-                h_lim = min(bgr.shape[0], camera.depth.shape[0])
-                w_lim = min(bgr.shape[1], camera.depth.shape[1])
+            for obj, surf in zip(boxed, camera.sample_many(boxes)):
+                obj.surface = surf
+        appearances = extract_frame_appearances(
+            bgr,
+            camera.depth if has_depth else None,
+            float(camera.scale) if camera is not None else 1.0,
+            boxes,
+        )
+        h_lim = min(bgr.shape[0], camera.depth.shape[0]) if has_depth else 0
+        w_lim = min(bgr.shape[1], camera.depth.shape[1]) if has_depth else 0
+        for obj, (colour, hist, patches) in zip(boxed, appearances):
+            if colour:
+                obj.colour = colour
+            if has_depth:
+                x, y, right, bottom = obj.box
                 x0, y0 = max(0, int(x)), max(0, int(y))
                 x1, y1 = min(w_lim, int(right)), min(h_lim, int(bottom))
                 if x1 - x0 >= 4 and y1 - y0 >= 4:
-                    box_crop = bgr[y0:y1, x0:x1]
-                    depth_crop = np.asarray(camera.depth[y0:y1, x0:x1], dtype=np.float32) * float(camera.scale)
-                    fg_mask = depth_foreground_mask(depth_crop)
-                    self.lab_hist = extract_lab_hist(box_crop, fg_mask=fg_mask)
-                    self.patches = extract_crop_patches(box_crop, fg_mask=fg_mask)
+                    obj.lab_hist = hist if (hist is not None and hist.size) else None
+                    obj.patches = patches
+
+    def measure(self, bgr: np.ndarray, camera: DepthView | None) -> None:
+        FrameObject.measure_many([self], bgr, camera)
 
     def covers(
         self,
@@ -604,12 +654,17 @@ class OnlineSceneMemory:
         self._vectors: Any | None = None
         self._session_id = ""
         self._archive: list[ViewSnapshot] = []
+        self._snapshot_by_id: dict[str, ViewSnapshot] = {}
         self._prior_sites: list[LandmarkNode] = []
         self._last_capture: tuple[float, int] | None = None
         self._trajectory: list[tuple[float, float, float, float]] = []
         self._visited_nodes: list[VisitedNode] = []
         self._visited_edges: dict[tuple[int, int], float] = {}
         self._relations: TemporalRelationGraph | None = None
+        self._relations_dirty: bool = True
+        self._relations_tail_clock: tuple[float, int] | None = None
+        self._relations_tail_id: str = ""
+        self._site_events_cache: tuple[tuple[int, int, str], dict[str, list[SiteEvent]]] | None = None
         self._current_node_id: int | None = None
         self._left_path_index: int = 0
         self._segment_arc_m: float = 0.0
@@ -672,11 +727,16 @@ class OnlineSceneMemory:
         self._support_tail = None
         self._last_capture = None
         self._archive.clear()
+        self._snapshot_by_id.clear()
         self._prior_sites.clear()
         self._trajectory.clear()
         self._visited_nodes.clear()
         self._visited_edges.clear()
         self._relations = None
+        self._relations_dirty = True
+        self._relations_tail_clock = None
+        self._relations_tail_id = ""
+        self._site_events_cache = None
         self._current_node_id = None
         self._left_path_index = 0
         self._segment_arc_m = 0.0
@@ -1100,6 +1160,16 @@ class OnlineSceneMemory:
         # Restored locations are only checked against a fresh frame. They cannot
         # become navigation landmarks or contribute hits until observed again.
         self._archive = self._saved_views()
+        self._snapshot_by_id = {
+            v.snapshot_id.lower(): v
+            for v in (*self._archive, *self._snapshots)
+            if v.snapshot_id
+        }
+        self._relations = None
+        self._relations_dirty = True
+        self._relations_tail_clock = None
+        self._relations_tail_id = ""
+        self._site_events_cache = None
         resolved: set[str] = set()
         self._prior_sites.clear()
         for frame in frames:
@@ -1110,10 +1180,13 @@ class OnlineSceneMemory:
                 if not region["patch"] or region["site"] in resolved:
                     continue
                 obj = FrameObject.from_region(region)
+                if obj.surface is not None and obj.surface.observer is None:
+                    obj.surface.observer = (float(frame["x"]), float(frame["y"]), float(frame["z"]))
                 resolved.add(obj.site)
                 self._prior_sites.append(LandmarkNode(
                     obj.target.label, *obj.target.position, obj.conf, last_seen=frame["ts"],
                     sequence=frame["sequence"], site=obj.site, surface=obj.surface, colour=obj.colour,
+                    lab_hist=obj.lab_hist,
                 ))
                 if len(self._prior_sites) >= self._max_nodes:
                     return
@@ -1386,6 +1459,9 @@ class OnlineSceneMemory:
                     last.verification = verification or last.verification
                     if regions or reviews:
                         self._relations = None
+                        self._relations_dirty = True
+                        self._relations_tail_clock = None
+                        self._relations_tail_id = ""
                     self._store_view(last)
                     self._revision += 1
                 return last
@@ -1443,8 +1519,10 @@ class OnlineSceneMemory:
 
     def _retain_view(self, snap: ViewSnapshot, index: int) -> None:
         self._name_view(snap)
-        self._relations = None
+        appending_tail = index == len(self._snapshots)
         self._snapshots.insert(index, snap)
+        if snap.snapshot_id:
+            self._snapshot_by_id[snap.snapshot_id.lower()] = snap
         self._revision += 1
         if self._snapshots[-1] is snap and snap is not self._support_tail:
             node = self.record_pose(snap.x, snap.y, snap.z, snap.yaw, snapshot_id=snap.snapshot_id)
@@ -1458,18 +1536,48 @@ class OnlineSceneMemory:
             expired.full_bgr = None
             for region in expired.regions:
                 region.detail = None
+        evicted_items: list[ViewSnapshot] = []
         if len(self._snapshots) > self._max_snapshots:
+            evicted_items = self._snapshots[: -self._max_snapshots]
             del self._snapshots[: -self._max_snapshots]
+            for old in evicted_items:
+                k = old.snapshot_id.lower()
+                if k and self._snapshot_by_id.get(k) is old:
+                    self._snapshot_by_id.pop(k, None)
+                    archived_match = next(
+                        (v for v in reversed(self._archive) if v.snapshot_id.lower() == k),
+                        None,
+                    )
+                    if archived_match is not None:
+                        self._snapshot_by_id[k] = archived_match
+        if evicted_items and self._history is None:
+            self._relations = None
+            self._relations_dirty = True
+            self._relations_tail_clock = None
+            self._relations_tail_id = ""
+        elif (
+            appending_tail
+            and self._relations is not None
+            and not self._relations_dirty
+            and not self._relations_tail_id
+            and (
+                self._relations_tail_clock is None
+                or (snap.ts, snap.sequence) >= self._relations_tail_clock
+            )
+        ):
+            self._apply_view_to_relations(self._relations, snap)
+            self._relations_tail_clock = (snap.ts, snap.sequence)
+        else:
+            self._relations_dirty = True
 
     def get_snapshot(self, snapshot_id: str) -> ViewSnapshot | None:
         key = str(snapshot_id or "").strip().lower()
         if not key:
             return None
-        if self._support_tail is not None and self._support_tail.snapshot_id == key:
+        if self._support_tail is not None and self._support_tail.snapshot_id.lower() == key:
             return self._support_tail
-        for snap in reversed(self._archive + self._snapshots):
-            if snap.snapshot_id.lower() == key:
-                return snap
+        if hit := self._snapshot_by_id.get(key):
+            return hit
         return next(iter(self._saved_views(snapshot_id=key)), None)
 
     def sighting_refs(self, selections: Sequence[tuple[str, str]]) -> dict[str, Any]:
@@ -1542,21 +1650,73 @@ class OnlineSceneMemory:
                 meta["yaw"] = view.yaw
                 yield meta
 
+    def _full_site_events_index(self) -> dict[str, list[SiteEvent]]:
+        tail_id = self._support_tail.snapshot_id if self._support_tail is not None else ""
+        sig = (self._revision, len(self._archive), tail_id)
+        if self._site_events_cache is not None and self._site_events_cache[0] == sig:
+            return self._site_events_cache[1]
+        views = {v.snapshot_id: v for v in self._retained_views(None)}
+        grouped: dict[str, list[SiteEvent]] = {}
+        if self._history is not None and self._map_context and (
+            len(self._archive) >= self._max_snapshots or len(self._snapshots) >= self._max_snapshots
+        ):
+            _, map_id, epoch = self._map_context
+            for frame in self._history.store.site_history(map_id, epoch):
+                if frame["snapshot_id"] not in views:
+                    for event in SiteEvent.from_frame(frame):
+                        grouped.setdefault(event.site, []).append(event)
+        for view in views.values():
+            if view.regions or view.reviews:
+                for event in SiteEvent.from_snapshot(view):
+                    grouped.setdefault(event.site, []).append(event)
+        for events in grouped.values():
+            events.sort(key=lambda e: (e.ts, e.sequence))
+        self._site_events_cache = (sig, grouped)
+        return grouped
+
     def _site_events(
         self, text: str = "", sites: set[str] | None = None, *, views: dict[str, ViewSnapshot] | None = None,
         since: float | None = None, as_of: float | None = None, relative: str = "", pivot: tuple[float, int] | None = None,
     ) -> dict[str, list[SiteEvent]]:
-        if views is None:
-            views = {v.snapshot_id: v for v in self._retained_views(as_of) if since is None or v.ts >= since}
-        grouped: dict[str, list[SiteEvent]] = {}
-        for frame in self._evidence_frames(views, sites, since, as_of):
-            if not in_time_range((frame["ts"], frame["sequence"]), relative, pivot):
-                continue
-            for event in SiteEvent.from_frame(frame):
-                if (sites is None or event.site in sites) and _label_matches_query(event.label, text):
-                    grouped.setdefault(event.site, []).append(event)
-
         colour = _query_colour(text)
+        grouped: dict[str, list[SiteEvent]] = {}
+        if views is None:
+            index = self._full_site_events_index()
+            cand_sites = [s for s in sites if s in index] if sites is not None else index.keys()
+            for site in cand_sites:
+                filtered = [
+                    e for e in index[site]
+                    if (since is None or e.ts >= since)
+                    and (as_of is None or e.ts <= as_of)
+                    and in_time_range((e.ts, e.sequence), relative, pivot)
+                    and _label_matches_query(e.label, text)
+                ]
+                if not filtered:
+                    continue
+                if colour:
+                    if not any(e.colour == colour for e in filtered):
+                        continue
+                    filtered = [e for e in filtered if e.colour == colour or (e.state != "seen" and not e.colour)]
+                grouped[site] = filtered
+            return grouped
+
+        if self._history is not None and self._map_context and (
+            len(self._archive) >= self._max_snapshots or len(self._snapshots) >= self._max_snapshots
+        ):
+            _, map_id, epoch = self._map_context
+            for frame in self._history.store.site_history(
+                map_id, epoch, since=since, as_of=as_of, sites=tuple(sites or ()),
+            ):
+                if frame["snapshot_id"] not in views and in_time_range((frame["ts"], frame["sequence"]), relative, pivot):
+                    for event in SiteEvent.from_frame(frame):
+                        if (sites is None or event.site in sites) and _label_matches_query(event.label, text):
+                            grouped.setdefault(event.site, []).append(event)
+        for view in views.values():
+            if (view.regions or view.reviews) and in_time_range((view.ts, view.sequence), relative, pivot):
+                for event in SiteEvent.from_snapshot(view):
+                    if (sites is None or event.site in sites) and _label_matches_query(event.label, text):
+                        grouped.setdefault(event.site, []).append(event)
+
         for site, events in list(grouped.items()):
             events.sort(key=lambda e: (e.ts, e.sequence))
             if colour:
@@ -1577,7 +1737,7 @@ class OnlineSceneMemory:
         if supports and seen:
             on_surface = {
                 (rel.subject_site, sid)
-                for rel in self._relation_graph(as_of).query(predicate="on")
+                for rel in self._relation_graph().query(predicate="on", as_of=as_of)
                 if rel.object_label.lower() in supports
                 for sid in rel.support_snapshots
             }
@@ -1598,7 +1758,7 @@ class OnlineSceneMemory:
         # support the relation, without assigning a common identity to the objects on it.
         supports = {
             (rel.subject_site, sid): (rel.object_site, rel.object_label)
-            for rel in self._relation_graph(as_of).query(predicate="on")
+            for rel in self._relation_graph().query(predicate="on", as_of=as_of)
             if rel.subject_site in grouped and rel.object_label.lower() in _SUPPORT_LABELS
             for sid in rel.support_snapshots
         }
@@ -2165,31 +2325,104 @@ class OnlineSceneMemory:
             result["image_data_url"] = f"data:image/jpeg;base64,{encoded}"
         return result
 
+    @staticmethod
+    def _apply_view_to_relations(graph: TemporalRelationGraph, view: ViewSnapshot) -> None:
+        endings = [
+            (r["site"], r["state"])
+            for r in view.reviews
+            if r["state"] in {"clear", "appearance_changed"}
+        ]
+        if not endings and len(view.regions) < 2:
+            return
+        entities = [
+            LocatedEntity(r.site, r.target.label, tuple(r.target.position), _region_extent(r))
+            for r in view.regions
+            if r.site
+        ]
+        if len(entities) >= 2:
+            graph.observe_frame(entities, view.snapshot_id, view.ts, observer_yaw=view.yaw)
+        for site, state in endings:
+            graph.retract_site(site, ended_ts=view.ts, snapshot_id=view.snapshot_id, reason=f"site_{state}")
+
     def _relation_graph(self, as_of: float | None = None) -> TemporalRelationGraph:
         """Project relations in capture order, including late labels and archived clearances."""
-        if as_of is None and self._relations is not None:
-            return self._relations
-        views = {v.snapshot_id: v for v in self._retained_views(as_of)}
-        evidence = []
-        for frame in self._evidence_frames(views, None, None, as_of, with_depth=True):
-            endings = [(r["site"], r["state"]) for r in frame["reviews"]
-                       if r["state"] in {"clear", "appearance_changed"}]
-            if not endings and len(frame["regions"]) < 2:
-                continue
-            entities = [
-                LocatedEntity(r["site"], r["label"], tuple(r["position"]), _region_extent(FrameObject.from_region(r)))
-                for r in frame["regions"] if r["site"]
-            ]
-            evidence.append((frame["ts"], frame["sequence"], frame["snapshot_id"], frame["yaw"], entities, endings))
-        graph = TemporalRelationGraph()
-        for ts, _, sid, yaw, entities, endings in sorted(evidence, key=lambda row: row[:2]):
-            if len(entities) >= 2:
-                graph.observe_frame(entities, sid, ts, observer_yaw=yaw)
-            for site, state in endings:
-                graph.retract_site(site, ended_ts=ts, snapshot_id=sid, reason=f"site_{state}")
-        if as_of is None:
+        tail_id = (
+            self._support_tail.snapshot_id
+            if (self._support_tail is not None and self._support_tail.snapshot_id)
+            else ""
+        )
+        if self._relations is None or self._relations_dirty or tail_id != self._relations_tail_id:
+            views = self._retained_views(None)
+            by_id = {v.snapshot_id: v for v in views}
+            graph = TemporalRelationGraph()
+            spilled: list[tuple[float, int, str, float, list[LocatedEntity], list[tuple[str, str]]]] = []
+            if self._history is not None and self._map_context and (
+                len(self._archive) >= self._max_snapshots or len(self._snapshots) >= self._max_snapshots
+            ):
+                _, map_id, epoch = self._map_context
+                for frame in self._history.store.site_history(map_id, epoch):
+                    if frame["snapshot_id"] in by_id:
+                        continue
+                    endings = [
+                        (r["site"], r["state"])
+                        for r in frame["reviews"]
+                        if r["state"] in {"clear", "appearance_changed"}
+                    ]
+                    if not endings and len(frame["regions"]) < 2:
+                        continue
+                    entities = [
+                        LocatedEntity(
+                            r["site"],
+                            r["label"],
+                            tuple(r["position"]),
+                            _region_extent(FrameObject.from_region(r)),
+                        )
+                        for r in frame["regions"]
+                        if r["site"]
+                    ]
+                    spilled.append((frame["ts"], frame["sequence"], frame["snapshot_id"], frame["yaw"], entities, endings))
+
+            if spilled:
+                spilled.sort(key=lambda row: row[:2])
+                si, vi = 0, 0
+                while si < len(spilled) and vi < len(views):
+                    s_row = spilled[si]
+                    v_row = views[vi]
+                    if (s_row[0], s_row[1]) <= (v_row.ts, v_row.sequence):
+                        ts, _, sid, yaw, entities, endings = s_row
+                        if len(entities) >= 2:
+                            graph.observe_frame(entities, sid, ts, observer_yaw=yaw)
+                        for site, state in endings:
+                            graph.retract_site(site, ended_ts=ts, snapshot_id=sid, reason=f"site_{state}")
+                        si += 1
+                    else:
+                        self._apply_view_to_relations(graph, v_row)
+                        vi += 1
+                for ts, _, sid, yaw, entities, endings in spilled[si:]:
+                    if len(entities) >= 2:
+                        graph.observe_frame(entities, sid, ts, observer_yaw=yaw)
+                    for site, state in endings:
+                        graph.retract_site(site, ended_ts=ts, snapshot_id=sid, reason=f"site_{state}")
+                for v_row in views[vi:]:
+                    self._apply_view_to_relations(graph, v_row)
+            else:
+                for view in views:
+                    self._apply_view_to_relations(graph, view)
+
             self._relations = graph
-        return graph
+            self._relations_dirty = False
+            self._relations_tail_id = tail_id
+            self._relations_tail_clock = (views[-1].ts, views[-1].sequence) if views else None
+
+        if as_of is None:
+            return self._relations
+
+        sliced = TemporalRelationGraph()
+        for rel in self._relations.query(as_of=as_of):
+            key = (rel.subject_site, rel.predicate, rel.object_site, None if rel.viewpoint_yaw is None else round(math.degrees(rel.viewpoint_yaw) / 20.0))
+            sliced._edges.setdefault(key, []).append(rel)
+            sliced._index_relation(rel)
+        return sliced
 
     def _retained_views(self, as_of: float | None = None) -> list[ViewSnapshot]:
         by_id: dict[str, ViewSnapshot] = {}
@@ -2212,10 +2445,11 @@ class OnlineSceneMemory:
         active_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Query temporal spatial relations reconstructed at ``as_of``."""
-        rels = self._relation_graph(as_of).query(
+        rels = self._relation_graph().query(
             site=site or None,
             label=None,
             predicate=predicate or None,
+            as_of=as_of,
             active_only=active_only,
         )
         label_query = str(label or "").strip()
@@ -2242,8 +2476,10 @@ class OnlineSceneMemory:
             if crop is not None:
                 if lab_hist is None:
                     lab_hist = extract_lab_hist(crop)
+                    obj.lab_hist = lab_hist
                 if patches is None:
                     patches = extract_crop_patches(crop)
+                    obj.patches = patches
         return AppearanceCue(
             lab_hist=lab_hist,
             patches=patches,
@@ -2313,6 +2549,8 @@ class OnlineSceneMemory:
                 if other_patches is None:
                     other_crop = _region_crop_bgr(view, reg)
                     other_patches = extract_crop_patches(other_crop) if other_crop is not None else None
+                    if other_patches is not None:
+                        reg.patches = other_patches
                 if other_patches is None:
                     continue
                 d_frac, d_sim, _ = patch_mnn_score(query_cue.patches, other_patches)

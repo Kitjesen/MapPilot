@@ -14,6 +14,8 @@ from memory.spatial.episodic import SiteEvent
 
 _rust_patch_mnn = load_vision_fn("patch_mnn_similarity", None)
 _rust_patch_mnn_batch = load_vision_fn("patch_mnn_batch", None)
+_rust_extract_crop_features = load_vision_fn("extract_crop_features", None)
+_rust_extract_crop_appearances_batch = load_vision_fn("extract_crop_appearances_batch", None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,9 @@ def extract_crop_patches(
     mask = np.asarray(fg_mask, dtype=bool) if fg_mask is not None else None
     if mask is not None and mask.shape != (h, w):
         raise ValueError("fg_mask shape must match crop_bgr")
+    if not is_vision_core_disabled() and _rust_extract_crop_features is not None:
+        _, patches = _rust_extract_crop_features(img, mask, int(grid), 16)
+        return patches
     if mask is None or int(np.count_nonzero(mask)) < 16:
         y0, y1 = int(round(0.15 * h)), max(1, int(round(0.85 * h)))
         x0, x1 = int(round(0.15 * w)), max(1, int(round(0.85 * w)))
@@ -169,6 +174,13 @@ def extract_lab_hist(
         if mask.shape != (h, w):
             raise ValueError("fg_mask shape must match crop_bgr")
     else:
+        mask = None
+
+    if not is_vision_core_disabled() and _rust_extract_crop_features is not None:
+        hist, _ = _rust_extract_crop_features(img, mask, 0, int(bins))
+        return hist
+
+    if mask is None:
         mask = np.zeros((h, w), dtype=bool)
 
     if int(np.count_nonzero(mask)) < 4:
@@ -190,6 +202,51 @@ def extract_lab_hist(
     total = float(out.sum())
     if total > 0.0:
         out = out / total
+    return out
+
+
+def extract_frame_appearances(
+    bgr: np.ndarray,
+    depth: np.ndarray | None,
+    depth_scale: float,
+    boxes: Sequence[tuple[int, int, int, int]],
+    grid: int = 4,
+    bins: int = 16,
+) -> list[tuple[str, np.ndarray | None, np.ndarray | None]]:
+    """Extract dominant colour tag, Lab histogram, and patches for frame boxes in one pass."""
+    if not boxes:
+        return []
+    if not is_vision_core_disabled() and _rust_extract_crop_appearances_batch is not None:
+        return _rust_extract_crop_appearances_batch(
+            bgr,
+            depth,
+            float(depth_scale),
+            [[int(b[0]), int(b[1]), int(b[2]), int(b[3])] for b in boxes],
+            int(grid),
+            int(bins),
+        )
+    out: list[tuple[str, np.ndarray | None, np.ndarray | None]] = []
+    img_h, img_w = bgr.shape[:2]
+    d_h = min(img_h, depth.shape[0]) if depth is not None else img_h
+    d_w = min(img_w, depth.shape[1]) if depth is not None else img_w
+    for box in boxes:
+        x0, y0, right, bottom = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        dx, dy = (right - x0) // 3, (bottom - y0) // 3
+        crop = bgr[y0 + dy : bottom - dy, x0 + dx : right - dx]
+        channels = np.median(crop[:: max(1, dy // 5), :: max(1, dx // 5)], axis=(0, 1))
+        colour = ("blue", "green", "red")[int(channels.argmax())] if channels.max() * 2 > channels.sum() else ""
+        cx0, cy0 = max(0, x0), max(0, y0)
+        cx1, cy1 = min(d_w, right), min(d_h, bottom)
+        if depth is not None and cx1 - cx0 >= 4 and cy1 - cy0 >= 4:
+            box_crop = bgr[cy0:cy1, cx0:cx1]
+            depth_crop = np.asarray(depth[cy0:cy1, cx0:cx1], dtype=np.float32) * float(depth_scale)
+            fg_mask = depth_foreground_mask(depth_crop)
+            hist = extract_lab_hist(box_crop, fg_mask=fg_mask, bins=bins)
+            patches = extract_crop_patches(box_crop, fg_mask=fg_mask, grid=grid)
+        else:
+            hist = None
+            patches = None
+        out.append((colour, hist, patches))
     return out
 
 

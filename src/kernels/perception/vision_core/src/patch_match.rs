@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 
 use crate::online_grid::{CELL_FREE, CELL_OCCUPIED};
 #[cfg(feature = "extension-module")]
-use crate::py_array::{ensure_array, read_f32_vec, read_u8_vec};
+use crate::py_array::{ensure_array, read_f32_vec, read_f64_vec, read_u8_vec};
 use crate::vector_search::dot_f32;
 
 fn normalize_valid_rows(src: &[f32], n_rows: usize, dim: usize) -> (Vec<f32>, usize) {
@@ -699,6 +699,171 @@ pub fn score_nbv_ring<'py>(
     }))
 }
 
+#[inline]
+fn round5(val: f64) -> f64 {
+    (val * 100_000.0).round_ties_even() / 100_000.0
+}
+
+#[inline]
+fn push_unique_reason(reasons: &mut Vec<u8>, code: u8) {
+    if !reasons.contains(&code) {
+        reasons.push(code);
+    }
+}
+
+/// Score exploration frontiers against memory hints (`0=clear, 1=blocked, 2=partial, 3=stale, 4=unknown, 5=other`).
+/// Reason codes: `0=refuted_clear_site`, `1=relocation_near_support`, `2=relocation_halo`,
+/// `3=blocked_view_direction`, `4=occlusion_escape_frontier`, `5=uncertain_blocked_site`,
+/// `6=uncertain_partial_site`, `7=uncertain_stale_site`, `8=uncertain_unknown_site`.
+#[allow(clippy::too_many_arguments)]
+pub fn score_frontiers_memory_core(
+    frontiers_xy_score: &[f64],
+    hints_xy: &[f64],
+    hint_states: &[u8],
+    blocked_az_flat: &[f64],
+    blocked_offsets: &[usize],
+    support_xy: &[f64],
+    clear_suppress_r: f64,
+    relocation_r: f64,
+    relocation_bonus: f64,
+    stale_bonus: f64,
+) -> Vec<(f64, f64, Vec<u8>)> {
+    let n_f = frontiers_xy_score.len() / 3;
+    let n_h = hint_states.len().min(hints_xy.len() / 2);
+    let n_s = support_xy.len() / 2;
+    let span = (relocation_r - clear_suppress_r).max(1e-6);
+    let max_u = relocation_r + 1.5;
+    let max_u_den = max_u.max(1e-6);
+
+    let mut out = Vec::with_capacity(n_f);
+    for fi in 0..n_f {
+        let fx = frontiers_xy_score[fi * 3];
+        let fy = frontiers_xy_score[fi * 3 + 1];
+        let base = frontiers_xy_score[fi * 3 + 2];
+
+        let near_support = (0..n_s)
+            .any(|si| (fx - support_xy[si * 2]).hypot(fy - support_xy[si * 2 + 1]) <= 1.5);
+
+        let mut suppress_pen = 0.0_f64;
+        let mut reloc_boost = 0.0_f64;
+        let mut stale_boost = 0.0_f64;
+        let mut reasons: Vec<u8> = Vec::with_capacity(4);
+
+        for hi in 0..n_h {
+            let hx = hints_xy[hi * 2];
+            let hy = hints_xy[hi * 2 + 1];
+            let dist = (fx - hx).hypot(fy - hy);
+            let st = hint_states[hi];
+            if st == 0 {
+                if dist <= clear_suppress_r {
+                    suppress_pen = suppress_pen.max(0.45);
+                    push_unique_reason(&mut reasons, 0);
+                } else if dist <= relocation_r {
+                    let decay = (1.0 - (dist - clear_suppress_r) / span).max(0.0);
+                    let cand_boost = if n_s > 0 {
+                        if near_support {
+                            push_unique_reason(&mut reasons, 1);
+                            relocation_bonus * (0.45 + 0.55 * decay) * 1.35
+                        } else {
+                            push_unique_reason(&mut reasons, 2);
+                            relocation_bonus * decay * 0.45
+                        }
+                    } else {
+                        push_unique_reason(&mut reasons, 2);
+                        relocation_bonus * decay
+                    };
+                    reloc_boost = reloc_boost.max(cand_boost);
+                }
+            } else if (1..=4).contains(&st) && dist <= max_u {
+                let decay = (1.0 - dist / max_u_den).max(0.25);
+                let b_start = blocked_offsets.get(hi).copied().unwrap_or(0);
+                let b_end = blocked_offsets
+                    .get(hi + 1)
+                    .copied()
+                    .unwrap_or(b_start)
+                    .min(blocked_az_flat.len());
+                let blocked_az = if (st == 1 || st == 2) && b_end > b_start {
+                    &blocked_az_flat[b_start..b_end]
+                } else {
+                    &[]
+                };
+                if !blocked_az.is_empty() && dist > 1e-4 {
+                    let f_az = (fy - hy).atan2(fx - hx);
+                    let occ_esc = blocked_az
+                        .iter()
+                        .map(|&b| 0.5 * (1.0 - (f_az - b).cos()))
+                        .fold(f64::INFINITY, f64::min);
+                    if occ_esc < 0.15 {
+                        suppress_pen = suppress_pen.max(0.25);
+                        push_unique_reason(&mut reasons, 3);
+                    } else if occ_esc >= 0.45 {
+                        stale_boost =
+                            stale_boost.max(stale_bonus * decay * (0.65 + 0.70 * occ_esc));
+                        push_unique_reason(&mut reasons, 4);
+                    } else {
+                        stale_boost = stale_boost.max(stale_bonus * decay * 0.50);
+                        push_unique_reason(&mut reasons, 4 + st);
+                    }
+                } else {
+                    stale_boost = stale_boost.max(stale_bonus * decay);
+                    push_unique_reason(&mut reasons, 4 + st);
+                }
+            }
+        }
+
+        let delta = if suppress_pen > 0.0 {
+            -suppress_pen + stale_boost
+        } else {
+            reloc_boost + stale_boost
+        };
+        out.push((round5(base + delta), round5(delta), reasons));
+    }
+    out
+}
+
+#[cfg(feature = "extension-module")]
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (frontiers_xy_score, hints_xy, hint_states, blocked_az_flat, blocked_offsets, support_xy, clear_suppress_r=1.0, relocation_r=3.5, relocation_bonus=0.35, stale_bonus=0.25))]
+pub fn score_frontiers_memory(
+    py: Python<'_>,
+    frontiers_xy_score: &Bound<'_, PyAny>,
+    hints_xy: &Bound<'_, PyAny>,
+    hint_states: Vec<u8>,
+    blocked_az_flat: Vec<f64>,
+    blocked_offsets: Vec<usize>,
+    support_xy: &Bound<'_, PyAny>,
+    clear_suppress_r: f64,
+    relocation_r: f64,
+    relocation_bonus: f64,
+    stale_bonus: f64,
+) -> PyResult<Vec<(f64, f64, Vec<u8>)>> {
+    let f_arr = ensure_array(py, frontiers_xy_score)?;
+    let h_arr = ensure_array(py, hints_xy)?;
+    let s_arr = ensure_array(py, support_xy)?;
+    let f_vec = read_f64_vec(&f_arr)?;
+    let h_vec = if hint_states.is_empty() {
+        Vec::new()
+    } else {
+        read_f64_vec(&h_arr)?
+    };
+    let s_vec = read_f64_vec(&s_arr)?;
+    Ok(py.detach(|| {
+        score_frontiers_memory_core(
+            &f_vec,
+            &h_vec,
+            &hint_states,
+            &blocked_az_flat,
+            &blocked_offsets,
+            &s_vec,
+            clear_suppress_r,
+            relocation_r,
+            relocation_bonus,
+            stale_bonus,
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1031,29 @@ mod tests {
         assert!(cands[0].1 > 0.5);
         assert!(cands[0].5 > 0.9);
         assert!(cands[0].6 > 0.8);
+    }
+
+    #[test]
+    fn frontier_memory_scoring_handles_clear_support_and_blocked_ray() {
+        let frontiers = [0.0, -1.2, 0.80, 0.0, 1.2, 0.65, 2.2, 0.0, 0.50];
+        let hints = [0.0, 0.0];
+        let states = [1_u8]; // blocked at (0, 0) from south
+        let blocked_az = [-std::f64::consts::FRAC_PI_2];
+        let offsets = [0_usize, 1_usize];
+        let res = score_frontiers_memory_core(
+            &frontiers,
+            &hints,
+            &states,
+            &blocked_az,
+            &offsets,
+            &[],
+            1.0,
+            3.5,
+            0.35,
+            0.25,
+        );
+        assert!(res[0].2.contains(&3)); // blocked_view_direction
+        assert!(res[1].2.contains(&4)); // occlusion_escape_frontier
+        assert!(res[1].0 > res[0].0);
     }
 }

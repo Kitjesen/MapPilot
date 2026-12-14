@@ -7,6 +7,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
+
+_rust_extract_frame_relations = load_vision_fn("extract_frame_relations_3d", None)
+_PREDICATE_NAMES = ("on", "under", "next_to", "left_of", "right_of")
+
 
 @dataclass(frozen=True, slots=True)
 class LocatedEntity:
@@ -36,6 +43,7 @@ class TemporalRelation:
     ended_ts: float | None = None
     ended_by_snapshot: str = ""
     end_reason: str = ""
+    _support_ts: list[float] = field(default_factory=list, repr=False, compare=False)
 
     def as_of(self, ts: float | None) -> TemporalRelation:
         """Return a snapshot view of this relation truncated to `ts`."""
@@ -45,17 +53,30 @@ class TemporalRelation:
             eff_ended_ts = ended_at
             eff_ended_snap = self.ended_by_snapshot
             eff_reason = self.end_reason
-        elif ended_at is not None and ended_at <= float(ts):
-            eff_status = "ended"
-            eff_ended_ts = ended_at
-            eff_ended_snap = self.ended_by_snapshot
-            eff_reason = self.end_reason
+            snaps = list(self.support_snapshots)
+            support_ts = list(self._support_ts)
+            eff_last = self.last_ts
         else:
-            eff_status = "active"
-            eff_ended_ts = None
-            eff_ended_snap = ""
-            eff_reason = ""
-        eff_last = min(self.last_ts, float(ts)) if ts is not None else self.last_ts
+            cutoff = float(ts)
+            if ended_at is not None and ended_at <= cutoff:
+                eff_status = "ended"
+                eff_ended_ts = ended_at
+                eff_ended_snap = self.ended_by_snapshot
+                eff_reason = self.end_reason
+            else:
+                eff_status = "active"
+                eff_ended_ts = None
+                eff_ended_snap = ""
+                eff_reason = ""
+            if len(self._support_ts) == len(self.support_snapshots) and self._support_ts:
+                kept = [(s, t) for s, t in zip(self.support_snapshots, self._support_ts) if t <= cutoff]
+                snaps = [s for s, _ in kept]
+                support_ts = [t for _, t in kept]
+                eff_last = max(support_ts, default=min(self.first_ts, cutoff))
+            else:
+                snaps = list(self.support_snapshots)
+                support_ts = list(self._support_ts)
+                eff_last = min(self.last_ts, cutoff)
         return TemporalRelation(
             subject_site=self.subject_site,
             subject_label=self.subject_label,
@@ -64,13 +85,14 @@ class TemporalRelation:
             object_label=self.object_label,
             first_ts=self.first_ts,
             last_ts=eff_last,
-            support_snapshots=list(self.support_snapshots),
+            support_snapshots=snaps,
             distance_m=self.distance_m,
             viewpoint_yaw=self.viewpoint_yaw,
             status=eff_status,
             ended_ts=eff_ended_ts,
             ended_by_snapshot=eff_ended_snap,
             end_reason=eff_reason,
+            _support_ts=support_ts,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -169,6 +191,42 @@ def extract_frame_relations(
         return rels
 
     snaps = [snapshot_id] if snapshot_id else []
+    support_ts = [float(ts)] if snapshot_id else []
+    if not is_vision_core_disabled() and _rust_extract_frame_relations is not None:
+        positions = np.array([e.position for e in entities], dtype=np.float64)
+        extents = np.array([e.extent_m for e in entities], dtype=np.float64)
+        sites = [e.site for e in entities]
+        labels = [e.label for e in entities]
+        raw = _rust_extract_frame_relations(
+            positions,
+            extents,
+            sites,
+            labels,
+            None if observer_yaw is None else float(observer_yaw),
+            float(near_m),
+            float(contact_tol_m),
+        )
+        yaw_r = None if observer_yaw is None else round(float(observer_yaw), 4)
+        for si, pred_code, oi, dist in raw:
+            a, b = entities[si], entities[oi]
+            pred = _PREDICATE_NAMES[pred_code]
+            rels.append(
+                TemporalRelation(
+                    a.site,
+                    a.label,
+                    pred,
+                    b.site,
+                    b.label,
+                    ts,
+                    ts,
+                    list(snaps),
+                    dist,
+                    viewpoint_yaw=yaw_r if pred_code >= 3 else None,
+                    _support_ts=list(support_ts),
+                )
+            )
+        return rels
+
     for i in range(n):
         for j in range(i + 1, n):
             a, b = entities[i], entities[j]
@@ -182,13 +240,13 @@ def extract_frame_relations(
             under_ba = _is_under(b, a, contact_tol_m)
 
             if on_ab:
-                rels.append(TemporalRelation(a.site, a.label, "on", b.site, b.label, ts, ts, list(snaps), dist))
+                rels.append(TemporalRelation(a.site, a.label, "on", b.site, b.label, ts, ts, list(snaps), dist, _support_ts=list(support_ts)))
             if on_ba:
-                rels.append(TemporalRelation(b.site, b.label, "on", a.site, a.label, ts, ts, list(snaps), dist))
+                rels.append(TemporalRelation(b.site, b.label, "on", a.site, a.label, ts, ts, list(snaps), dist, _support_ts=list(support_ts)))
             if under_ab:
-                rels.append(TemporalRelation(a.site, a.label, "under", b.site, b.label, ts, ts, list(snaps), dist))
+                rels.append(TemporalRelation(a.site, a.label, "under", b.site, b.label, ts, ts, list(snaps), dist, _support_ts=list(support_ts)))
             if under_ba:
-                rels.append(TemporalRelation(b.site, b.label, "under", a.site, a.label, ts, ts, list(snaps), dist))
+                rels.append(TemporalRelation(b.site, b.label, "under", a.site, a.label, ts, ts, list(snaps), dist, _support_ts=list(support_ts)))
 
             if not (on_ab or on_ba or under_ab or under_ba):
                 gap = _horiz_gap_m(a, b)
@@ -200,7 +258,7 @@ def extract_frame_relations(
                     rels.append(
                         TemporalRelation(
                             first.site, first.label, "next_to", second.site, second.label,
-                            ts, ts, list(snaps), dist,
+                            ts, ts, list(snaps), dist, _support_ts=list(support_ts),
                         )
                     )
 
@@ -214,6 +272,7 @@ def extract_frame_relations(
                             TemporalRelation(
                                 a.site, a.label, pred, b.site, b.label,
                                 ts, ts, list(snaps), dist, viewpoint_yaw=round(float(observer_yaw), 4),
+                                _support_ts=list(support_ts),
                             )
                         )
     return rels
@@ -229,6 +288,14 @@ class TemporalRelationGraph:
 
     def __init__(self) -> None:
         self._edges: dict[tuple[str, str, str, int | None], list[TemporalRelation]] = {}
+        self._by_site: dict[str, list[TemporalRelation]] = {}
+        self._by_pred: dict[str, list[TemporalRelation]] = {}
+
+    def _index_relation(self, rel: TemporalRelation) -> None:
+        self._by_site.setdefault(rel.subject_site, []).append(rel)
+        if rel.object_site != rel.subject_site:
+            self._by_site.setdefault(rel.object_site, []).append(rel)
+        self._by_pred.setdefault(rel.predicate.lower(), []).append(rel)
 
     def observe_frame(
         self,
@@ -259,8 +326,10 @@ class TemporalRelationGraph:
                     active.viewpoint_yaw = rel.viewpoint_yaw
                 if snapshot_id and snapshot_id not in active.support_snapshots:
                     active.support_snapshots.append(snapshot_id)
+                    active._support_ts.append(float(ts))
             else:
                 bucket.append(rel)
+                self._index_relation(rel)
         return frame_rels
 
     def retract_site(
@@ -272,14 +341,13 @@ class TemporalRelationGraph:
     ) -> int:
         """Retract every active relation involving a cleared/missing site while keeping history."""
         retracted = 0
-        for bucket in self._edges.values():
-            for rel in bucket:
-                if rel.status == "active" and (rel.subject_site == site or rel.object_site == site):
-                    rel.status = "ended"
-                    rel.ended_ts = float(ended_ts)
-                    rel.ended_by_snapshot = snapshot_id
-                    rel.end_reason = reason
-                    retracted += 1
+        for rel in self._by_site.get(site, ()):
+            if rel.status == "active":
+                rel.status = "ended"
+                rel.ended_ts = float(ended_ts)
+                rel.ended_by_snapshot = snapshot_id
+                rel.end_reason = reason
+                retracted += 1
         return retracted
 
     def query(
@@ -295,20 +363,29 @@ class TemporalRelationGraph:
         q_lbl = label.strip().lower() if label else ""
         pred_f = predicate.strip().lower() if predicate else ""
         matched: list[TemporalRelation] = []
-        for bucket in self._edges.values():
-            for rel in bucket:
-                if as_of is not None and rel.first_ts > float(as_of):
-                    continue
-                if site and rel.subject_site != site and rel.object_site != site:
-                    continue
-                if q_lbl and q_lbl not in rel.subject_label.lower() and q_lbl not in rel.object_label.lower():
-                    continue
-                if pred_f and rel.predicate.lower() != pred_f:
-                    continue
-                view = rel.as_of(as_of)
-                if active_only and view.status != "active":
-                    continue
-                matched.append(view)
+        if site and pred_f:
+            site_list = self._by_site.get(site, ())
+            pred_list = self._by_pred.get(pred_f, ())
+            candidates = site_list if len(site_list) <= len(pred_list) else pred_list
+        elif site:
+            candidates = self._by_site.get(site, ())
+        elif pred_f:
+            candidates = self._by_pred.get(pred_f, ())
+        else:
+            candidates = (rel for bucket in self._edges.values() for rel in bucket)
+        for rel in candidates:
+            if as_of is not None and rel.first_ts > float(as_of):
+                continue
+            if site and rel.subject_site != site and rel.object_site != site:
+                continue
+            if q_lbl and q_lbl not in rel.subject_label.lower() and q_lbl not in rel.object_label.lower():
+                continue
+            if pred_f and rel.predicate.lower() != pred_f:
+                continue
+            view = rel.as_of(as_of)
+            if active_only and view.status != "active":
+                continue
+            matched.append(view)
         matched.sort(key=lambda r: (r.first_ts, r.subject_site, r.predicate, r.object_site))
         return matched
 
@@ -323,4 +400,5 @@ class TemporalRelationGraph:
         for raw in data.get("edges", ()):
             rel = TemporalRelation.from_dict(raw)
             graph._edges.setdefault(_edge_key(rel), []).append(rel)
+            graph._index_relation(rel)
         return graph

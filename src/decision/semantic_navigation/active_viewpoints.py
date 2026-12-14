@@ -12,9 +12,22 @@ import numpy as np
 from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
 
 _rust_score_nbv = load_vision_fn("score_nbv_ring", None)
+_rust_score_frontiers_memory = load_vision_fn("score_frontiers_memory", None)
 
 _CELL_FREE = 1
 _CELL_OCCUPIED = 2
+_HINT_STATE_CODE = {"clear": 0, "blocked": 1, "partial": 2, "stale": 3, "unknown": 4}
+_FRONTIER_REASON_LABELS = (
+    "refuted_clear_site",
+    "relocation_near_support",
+    "relocation_halo",
+    "blocked_view_direction",
+    "occlusion_escape_frontier",
+    "uncertain_blocked_site",
+    "uncertain_partial_site",
+    "uncertain_stale_site",
+    "uncertain_unknown_site",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,8 +307,65 @@ def score_frontiers_with_memory(
     support_positions: Sequence[tuple[float, float]] = (),
 ) -> list[dict[str, Any]]:
     """Re-rank frontier candidates using site refutation, relocation halos, and uncertainty."""
+    if not frontiers:
+        return []
     matching_hints = [h for h in hints if _label_matches(h.label, target_label)]
-    ranked: list[dict[str, Any]] = []
+    if not is_vision_core_disabled() and _rust_score_frontiers_memory is not None:
+        f_arr = np.array(
+            [[float(f.get("x", 0.0)), float(f.get("y", 0.0)), float(f.get("score", 0.0))] for f in frontiers],
+            dtype=np.float64,
+        )
+        if matching_hints:
+            h_arr = np.array(
+                [[float(h.position[0]), float(h.position[1])] for h in matching_hints],
+                dtype=np.float64,
+            )
+            h_states: list[int] = []
+            blocked_az_flat: list[float] = []
+            blocked_offsets: list[int] = [0]
+            for h in matching_hints:
+                st = h.state.strip().lower()
+                h_states.append(_HINT_STATE_CODE.get(st, 5))
+                if st in {"blocked", "partial"} and h.blocked_observer_poses:
+                    for ox, oy in h.blocked_observer_poses:
+                        dx, dy = float(ox) - float(h.position[0]), float(oy) - float(h.position[1])
+                        if math.hypot(dx, dy) > 1e-4:
+                            blocked_az_flat.append(math.atan2(dy, dx))
+                blocked_offsets.append(len(blocked_az_flat))
+        else:
+            h_arr = np.empty((0, 2), dtype=np.float64)
+            h_states = []
+            blocked_az_flat = []
+            blocked_offsets = [0]
+        s_arr = (
+            np.array([[float(sx), float(sy)] for sx, sy in support_positions], dtype=np.float64)
+            if support_positions
+            else np.empty((0, 2), dtype=np.float64)
+        )
+        scored = _rust_score_frontiers_memory(
+            f_arr,
+            h_arr,
+            h_states,
+            blocked_az_flat,
+            blocked_offsets,
+            s_arr,
+            float(clear_suppress_r),
+            float(relocation_r),
+            float(relocation_bonus),
+            float(stale_bonus),
+        )
+        ranked: list[dict[str, Any]] = []
+        for frontier, (score_val, delta_val, codes) in zip(frontiers, scored):
+            item = dict(frontier)
+            item["score"] = score_val
+            item["memory_delta"] = delta_val
+            if codes:
+                item["memory_reason"] = ",".join(_FRONTIER_REASON_LABELS[c] for c in codes)
+            ranked.append(item)
+        ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
+        return ranked
+
+    ranked = []
 
     for frontier in frontiers:
         item = dict(frontier)

@@ -329,3 +329,90 @@ def test_multicolor_tag_flip_defers_to_lab_hist():
         cue_b=AppearanceCue(lab_hist=hist_blue, patches=patches, extent_m=(0.09, 0.09, 0.13), colour_tag="blue"),
     )
     assert v_low_sim.state == "distinct_appearance" and "colour_tag_mismatch" in v_low_sim.reasons
+
+
+# Rust and Python appearance extraction agree closely on Lab histograms, patches, and dominant colour.
+def test_appearance_rust_py_parity(monkeypatch: pytest.MonkeyPatch):
+    import cv2
+
+    from memory.spatial.identity import extract_crop_patches, extract_frame_appearances
+
+    rng = np.random.default_rng(19)
+    bgr = rng.integers(15, 235, size=(96, 96, 3), dtype=np.uint8)
+    bgr[20:76, 24:72] = (20, 30, 210)
+    cv2.rectangle(bgr, (34, 34), (62, 56), (245, 245, 245), -1)
+    cv2.rectangle(bgr, (38, 38), (58, 52), (225, 85, 20), -1)
+    depth = np.full((96, 96), 3.2, dtype=np.float32)
+    depth[20:76, 24:72] = 1.25
+    crop = bgr[20:76, 24:72]
+    fg = np.ones((56, 48), dtype=bool)
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    rs_hist = extract_lab_hist(crop, fg)
+    rs_patch = extract_crop_patches(crop, fg)
+    rs_batch = extract_frame_appearances(bgr, depth, 1.0, [(24, 20, 72, 76)])
+
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    py_hist = extract_lab_hist(crop, fg)
+    py_patch = extract_crop_patches(crop, fg)
+    py_batch = extract_frame_appearances(bgr, depth, 1.0, [(24, 20, 72, 76)])
+
+    assert bhattacharyya_sim(rs_hist, py_hist) > 0.995
+    assert rs_patch is not None and py_patch is not None
+    assert np.allclose(rs_patch, py_patch, atol=1e-3)
+    _, sim, _ = patch_mnn_score(rs_patch, py_patch)
+    assert sim > 0.99
+    assert rs_batch[0][0] == py_batch[0][0] == "blue"
+    assert bhattacharyya_sim(rs_batch[0][1], py_batch[0][1]) > 0.995
+
+    tex = rng.integers(20, 235, size=(56, 48, 3), dtype=np.uint8)
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    rs_tex = extract_crop_patches(tex, fg)
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    py_tex = extract_crop_patches(tex, fg)
+    assert rs_tex is not None and py_tex is not None
+    tex_frac, tex_sim, _ = patch_mnn_score(rs_tex, py_tex)
+    assert tex_frac == 1.0 and tex_sim > 0.999
+
+
+# Legacy SQLite DBs without visual_frame_sites/labels backfill automatically on open.
+def test_sqlite_index_backfill(tmp_path):
+    from memory.storage.temporal_store import TemporalStore
+
+    db_path = str(tmp_path / "legacy.db")
+    store = TemporalStore(db_path)
+    img = np.full((24, 32, 3), 80, dtype=np.uint8)
+    meta = {
+        "snapshot_id": "snap_01",
+        "ts": 100.0,
+        "sequence": 1,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.8,
+        "yaw": 0.0,
+        "room": "office",
+        "labels": ["cup"],
+        "verification": None,
+        "objects": [],
+        "reviews": [],
+        "session_id": "s1",
+        "source_generation": 1,
+        "visit": None,
+        "frame_size": [32, 24],
+        "regions": [{"site": "site:1", "label": "cup", "position": [1.0, 0.0, 0.8], "conf": 0.9, "colour": "red", "box": [2, 2, 16, 16], "patch": None}],
+    }
+    store.save_view(number=1, map_id="map-a", epoch=1, meta=meta, thumbnail=img, capacity=10)
+    conn = store._get_conn()
+    conn.execute("DELETE FROM visual_frame_sites")
+    conn.execute("DELETE FROM visual_frame_labels")
+    conn.execute("PRAGMA user_version = 0")
+    conn.commit()
+    store.close()
+
+    reopened = TemporalStore(db_path)
+    try:
+        assert reopened._get_conn().execute("PRAGMA user_version").fetchone()[0] == 2
+        assert len(list(reopened.site_history("map-a", 1, sites=("site:1",)))) == 1
+        assert len(reopened.load_views("map-a", 1, limit=4, labels=("cup",))) == 1
+    finally:
+        reopened.close()
