@@ -60,7 +60,7 @@ from .grounding import _GroundingMixin
 
 logger = logging.getLogger("decision.modules.semantic_planner")
 SEMANTIC_PLANNER_MAP_FRAME_ID = map_frame_id()
-_DepthContext = tuple[float, np.ndarray, float]
+_DepthContext = tuple[float, "np.ndarray", float]
 
 
 def _pkg() -> Any:
