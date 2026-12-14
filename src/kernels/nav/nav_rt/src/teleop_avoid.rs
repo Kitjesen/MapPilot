@@ -51,6 +51,15 @@ pub struct TeleopAvoidOutcome {
     pub using_spline: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StoppedSearch {
+    map_gen: u64,
+    gf_rev: u64,
+    pose_q: [i32; 4],
+    op_cmd: LtNavTwist,
+    astar_checked: bool,
+}
+
 #[derive(Default)]
 pub struct TeleopAvoidPlanner {
     /// Committed turn sign (+1.0 = CCW/left, -1.0 = CW/right) to prevent oscillation.
@@ -64,8 +73,9 @@ pub struct TeleopAvoidPlanner {
     /// Body-frame stick angle stopped by final safety or opposed by a margin escape.
     blocked_stick: Option<f64>,
     escape_sector: Option<u8>,
-    steer_arc: Option<(u64, LtNavTwist)>,
-    stopped_search: Option<(u64, u64, LtNavTwist)>,
+    /// Preserve a flat steering arc only in the same bypass or rejoin phase.
+    steer_arc: Option<(bool, LtNavTwist)>,
+    stopped_search: Option<StoppedSearch>,
     /// Unified 3D ESDF + 3D twin-cylinder MPPI local controller.
     mppi: Mppi3dController,
     esdf: LocalEsdf3d,
@@ -76,6 +86,7 @@ pub struct TeleopAvoidPlanner {
     last_detour_plan_s: f64,
     last_detour_failed: bool,
     detour_retry_count: usize,
+    guide_attempts: u64,
     last_rejoin_probe_s: f64,
     last_avoid_s: f64,
     rejoin_blocked_until_s: Option<f64>,
@@ -118,6 +129,7 @@ impl TeleopAvoidPlanner {
     }
 
     pub fn reset_command_shaper(&mut self) {
+        self.steer_arc = None;
         self.mppi.reset_shaper();
         self.last_cmd = Some(LtNavTwist::default());
     }
@@ -228,6 +240,12 @@ impl TeleopAvoidPlanner {
             && cfg.mppi_config(cfg.goal_reached_m, None).actuator
                 .effective_twist([cmd.vx, cmd.vy, cmd.wz]) == [0.0; 3];
         if decision.stopped == 0 && !limited_stop {
+            self.last_cmd = Some(cmd);
+            // The outer assist ramp already tracks its own output. Only a
+            // safety cap on MPPI should feed back into the inner ramp.
+            if self.last_mode == "teleop_3d_detour" && decision.slowed != 0 {
+                self.mppi.record_applied(cmd);
+            }
             return;
         }
         self.reset_command_shaper();
@@ -235,6 +253,11 @@ impl TeleopAvoidPlanner {
         if self.is_active() {
             self.blocked_stick = Some(stick.vy.atan2(stick.vx));
         }
+    }
+
+    /// Lifetime calls to the reference planner and MPPI's local escape solver.
+    pub fn search_counts(&self) -> (u64, u64) {
+        (self.guide_attempts, self.mppi.escape_searches())
     }
 
     pub fn is_active(&self) -> bool {
@@ -292,6 +315,7 @@ impl TeleopAvoidPlanner {
             if is_center {
                 center_tries += 1;
             }
+            self.guide_attempts += 1;
             let Some(raw_path) = scene.plan_local_detour_at(pos, yaw, target, geofence, mono_s)
             else {
                 continue;
@@ -731,9 +755,26 @@ impl TeleopAvoidPlanner {
         // braking path above every tick, even while the same scan is current.
         let map_gen = scene.map_generation();
         let gf_rev = geofence.revision();
-        let stationary = self.blocked_stick.is_some() && measured_valid && !has_preds
-            && linear_speed(measured) < 0.03 && measured.wz.abs() < 0.08;
-        if stationary && stopped_search == Some((map_gen, gf_rev, op_cmd)) {
+        let pose_q = [
+            (pos[0] * 50.0).round() as i32,
+            (pos[1] * 50.0).round() as i32,
+            (pos[2] * 50.0).round() as i32,
+            (yaw / 0.03).round() as i32,
+        ];
+        let stationary = self.blocked_stick.is_some()
+            && measured_valid
+            && !has_preds
+            && linear_speed(measured) < 0.03
+            && measured.wz.abs() < 0.08;
+        if stationary
+            && stopped_search.is_some_and(|s| {
+                s.map_gen == map_gen
+                    && s.gf_rev == gf_rev
+                    && s.pose_q == pose_q
+                    && s.op_cmd == op_cmd
+                    && (s.astar_checked || mono_s - self.last_detour_plan_s < MIN_DETOUR_REPLAN_S)
+            })
+        {
             self.stopped_search = stopped_search;
             return passthrough(fallback);
         }
@@ -1059,6 +1100,48 @@ impl TeleopAvoidPlanner {
             }
         }
 
+        // A still-valid steering arc owns the next step. Recheck its braking
+        // sweep and current geometry before letting it keep control.
+        let hold = !has_layers && !dir_changed && !replanned && op_cmd.wz == 0.0
+            && eff_pitch.abs() <= 0.08 && !has_preds;
+        let prior = previous_arc
+            .filter(|(clear, _)| hold && *clear == anchor_clear)
+            .map(|(_, cmd)| cmd);
+        let choose = |scene: &mut S| {
+            scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+                select_3d_steer_arc(
+                    &view?,
+                    pos,
+                    yaw,
+                    eff_pitch,
+                    detour_pitch,
+                    anchor,
+                    anchor_pos,
+                    anchor_clear,
+                    cmd_speed,
+                    op_cmd.wz,
+                    self.preferred_side,
+                    max_vx,
+                    max_vy,
+                    max_wz,
+                    reaction_s,
+                    step_dt,
+                    linear_decel,
+                    yaw_decel,
+                    support_h,
+                    prior,
+                    self.last_cmd,
+                )
+            })
+        };
+        let mut checked = prior.and_then(|_| choose(scene));
+        if let Some((cmd, path, _)) = checked.take_if(|(cmd, ..)| Some(*cmd) == prior) {
+            self.steer_arc = previous_arc;
+            self.last_cmd = Some(cmd);
+            self.last_cmd_s = mono_s;
+            return steering(cmd, path, false);
+        }
+
         let mppi_cfg = Mppi3dConfig {
             max_speed_mps: cmd_speed.min(max_vx.hypot(max_vy)).max(0.15),
             min_speed_mps: safety.min_motion_speed_mps,
@@ -1234,7 +1317,16 @@ impl TeleopAvoidPlanner {
             } else {
                 MIN_ARC_FREE_M
             };
-            if self.active_path.len() >= 2 || lp_disp >= min_disp {
+            // A speculative rollout can reach far while its actual first
+            // command repeatedly cancels the stick's launch inside deadband.
+            let idle_launch = !has_layers && measured_valid
+                && linear_speed(measured) < 0.06
+                && measured.wz.abs() < 0.12
+                && self.blocked_stick.is_none()
+                && !has_preds
+                && !margin_escaping
+                && mppi_cfg.actuator.effective_twist([raw_cmd.vx, raw_cmd.vy, raw_cmd.wz]) == [0.0; 3];
+            if self.active_path.len() >= 2 || (lp_disp >= min_disp && !idle_launch) {
                 if self.preferred_side == 0.0 && self.mppi.detour_side() != 0 {
                     self.preferred_side = self.mppi.detour_side() as f64;
                 }
@@ -1266,83 +1358,37 @@ impl TeleopAvoidPlanner {
         }
 
         if !has_layers {
-        // Tier 2: 3D swept-arc & close-range turn/sidestep fallback on ScanGridView.
-        let prev_cmd = self.last_cmd;
-        let steer_choice = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
-            let g = view?;
-            let hold = !anchor_clear && !replanned && op_cmd.wz == 0.0
-                && eff_pitch.abs() <= 0.08 && g.grid.predictions().is_empty();
-            let prior = previous_arc
-                .filter(|(generation, _)| hold && *generation == map_gen)
-                .map(|(_, cmd)| cmd);
-            let (cmd, path, side) = select_3d_steer_arc(
-                &g,
-                pos,
-                yaw,
-                eff_pitch,
-                detour_pitch,
-                anchor,
-                anchor_pos,
-                anchor_clear,
-                cmd_speed,
-                op_cmd.wz,
-                self.preferred_side,
-                max_vx,
-                max_vy,
-                max_wz,
-                reaction_s,
-                step_dt,
-                linear_decel,
-                yaw_decel,
-                support_h,
-                prior,
-                prev_cmd,
-            )?;
-            self.steer_arc = hold.then_some((map_gen, cmd));
-            Some((cmd, path, side, prior != Some(cmd), hold))
-        });
-
-        if let Some((raw_cmd, preview, chosen_side, changed, held)) = steer_choice {
-            let side_flipped = !anchor_clear
-                && chosen_side != 0.0
-                && self.preferred_side != 0.0
-                && chosen_side != self.preferred_side;
-            if !anchor_clear && chosen_side != 0.0 && (self.preferred_side == 0.0 || side_flipped)
-            {
-                self.preferred_side = chosen_side;
+            let steer = if prior.is_some() { checked } else { choose(scene) };
+            if let Some((raw, path, side)) = steer {
+                self.steer_arc = hold.then_some((anchor_clear, raw));
+                let flipped = !anchor_clear && side != 0.0 && self.preferred_side * side < 0.0;
+                if !anchor_clear && side != 0.0 {
+                    self.preferred_side = side;
+                }
+                let replanned = hold || self.last_mode != "teleop_3d_steer" || flipped;
+                let cmd = if hold {
+                    self.last_cmd = Some(raw);
+                    self.last_cmd_s = mono_s;
+                    raw
+                } else {
+                    self.shape_assist_cmd(
+                        raw, mono_s, linear_decel, yaw_decel, safety.min_motion_speed_mps,
+                    )
+                };
+                self.dead_end_since_s = None;
+                self.last_mode = "teleop_3d_steer";
+                return steering(cmd, path, replanned);
             }
-            let was_steer = self.last_mode == "teleop_3d_steer";
-            let cmd = if held {
-                self.last_cmd = Some(raw_cmd);
-                self.last_cmd_s = mono_s;
-                raw_cmd
-            } else {
-                self.shape_assist_cmd(
-                    raw_cmd,
-                    mono_s,
-                    linear_decel,
-                    yaw_decel,
-                    safety.min_motion_speed_mps,
-                )
-            };
-            self.dead_end_since_s = None;
-            self.last_mode = "teleop_3d_steer";
-            return TeleopAvoidOutcome {
-                cmd,
-                active: true,
-                replanned: if held { changed } else { !was_steer || side_flipped },
-                local_path: Some(preview),
-                reason: "teleop_3d_steer",
-                margin_escaping: false,
-                using_spline: false,
-            };
-        }
-        }
 
-        if !has_layers {
             // A guide without an executable first step must observe the same retry
             // interval as a failed search, even if A* itself reached the carrot.
-            self.stopped_search = stationary.then_some((map_gen, gf_rev, op_cmd));
+            self.stopped_search = stationary.then_some(StoppedSearch {
+                map_gen,
+                gf_rev,
+                pose_q,
+                op_cmd,
+                astar_checked: !need_refresh || can_astar,
+            });
             self.last_detour_failed = true;
             self.clear_detour();
             self.last_mode = "";

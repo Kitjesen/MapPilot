@@ -68,7 +68,7 @@ use lingtu_nav_rt::navd::{
     SEGMENT_STATE_EXECUTING, SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED,
     SEGMENT_STATE_STALE_BINDING,
 };
-use lingtu_nav_rt::teleop_avoid::TeleopAvoidPlanner;
+use lingtu_nav_rt::teleop_avoid::{TeleopAvoidOutcome, TeleopAvoidPlanner};
 use lingtu_nav_rt::traversability::{RigidTransform, TransformBuffer};
 
 #[path = "lingtu_explore_dds.rs"]
@@ -437,6 +437,10 @@ struct Counters {
     goals_reached: u64,
     safety_brakes: u64,
     safety_brake_events: u64,
+    teleop_hold_ticks: u64,
+    teleop_guide_updates: u64,
+    teleop_steer_picks: u64,
+    teleop_escape_picks: u64,
     recoveries: u64,
     local_detours: u64,
     replans: u64,
@@ -444,6 +448,19 @@ struct Counters {
     mppi_steps: u64,
 }
 
+
+impl Counters {
+    fn note_detour(&mut self, assist: &TeleopAvoidOutcome) {
+        self.local_detours += 1;
+        if assist.using_spline {
+            self.teleop_guide_updates += 1;
+        } else if assist.margin_escaping {
+            self.teleop_escape_picks += 1;
+        } else {
+            self.teleop_steer_picks += 1;
+        }
+    }
+}
 
 enum InspectionPersistJob {
     Checkpoint(InspectionTaskEvent),
@@ -2395,7 +2412,7 @@ impl NavdRuntime {
                             if assist.active {
                                 self.last_local_reason = assist.reason.to_owned();
                                 if assist.replanned {
-                                    self.counters.local_detours += 1;
+                                    self.counters.note_detour(&assist);
                                 }
                                 if let Some(pts) = assist.local_path {
                                     self.last_local_path_points = pts.len();
@@ -2611,6 +2628,9 @@ impl NavdRuntime {
             self.hold_reason = "turn_blocked".to_owned();
         } else if safety_stopped {
             self.counters.safety_brakes += 1;
+            if !eval_safety_stopped {
+                self.counters.teleop_hold_ticks += 1;
+            }
             if !was_safety_stopped {
                 self.counters.safety_brake_events += 1;
             }
@@ -2720,7 +2740,9 @@ impl NavdRuntime {
             self.teleop_avoid.reset_command_shaper();
             LtNavTwist::default()
         } else {
-            self.teleop_avoid.observe_safety(self.last_teleop_cmd, &decision, &self.cfg);
+            if (in_teleop_mode || operator_takeover) && !manual_mode && self.pose.is_some() {
+                self.teleop_avoid.observe_safety(self.last_teleop_cmd, &decision, &self.cfg);
+            }
             if hard_stop {
                 self.smoother.reset();
                 self.mppi_local.reset_shaper();
@@ -2813,6 +2835,7 @@ impl NavdRuntime {
             .driver_fresh(mono_s, self.cfg.driver_control_max_age_s);
         let goal_reached = self.execution_state == enums::NavigationExecutionState::REACHED
             || self.lifecycle_state == enums::NavigationLifecycle::SUCCESS;
+        let (guide_attempts, teleop_searches) = self.teleop_avoid.search_counts();
         let counters = json!({
             "ticks": self.counters.ticks,
             "odom": self.counters.odom_rx,
@@ -2834,8 +2857,15 @@ impl NavdRuntime {
             "goals_reached": self.counters.goals_reached,
             "safety_brakes": self.counters.safety_brakes,
             "safety_brake_events": self.counters.safety_brake_events,
+            "teleop_hold_ticks": self.counters.teleop_hold_ticks,
             "recoveries": self.counters.recoveries,
             "local_detours": self.counters.local_detours,
+            "teleop_guide_updates": self.counters.teleop_guide_updates,
+            "teleop_steer_picks": self.counters.teleop_steer_picks,
+            "teleop_escape_picks": self.counters.teleop_escape_picks,
+            "teleop_guide_attempts": guide_attempts,
+            "teleop_escape_searches": teleop_searches,
+            "autonomy_escape_searches": self.mppi_local.escape_searches(),
             "replans": self.counters.replans,
             "splines_planned": self.counters.splines_planned,
             "mppi_steps": self.counters.mppi_steps,
@@ -4289,6 +4319,39 @@ fn apply_safety_stop_hysteresis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_counters() {
+        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let mut assist = TeleopAvoidOutcome {
+            cmd: LtNavTwist::default(),
+            active: true,
+            replanned: true,
+            local_path: None,
+            reason: "teleop_3d_steer",
+            margin_escaping: false,
+            using_spline: false,
+        };
+        rt.counters.note_detour(&assist);
+        assist.margin_escaping = true;
+        rt.counters.note_detour(&assist);
+        assist.using_spline = true;
+        rt.counters.note_detour(&assist);
+        let path = std::env::temp_dir().join(format!("nav-counts-{}.json", std::process::id()));
+        rt.write_status_file(&path);
+        let data = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let c = &status["counters"];
+        assert_eq!(c["teleop_hold_ticks"], 0);
+        assert_eq!(c["local_detours"], 3);
+        assert_eq!(c["teleop_steer_picks"], 1);
+        assert_eq!(c["teleop_escape_picks"], 1);
+        assert_eq!(c["teleop_guide_updates"], 1);
+        assert_eq!(c["teleop_guide_attempts"], 0);
+        assert_eq!(c["teleop_escape_searches"], 0);
+        assert_eq!(c["autonomy_escape_searches"], 0);
+    }
 
     #[test]
     fn glass_input_status() {

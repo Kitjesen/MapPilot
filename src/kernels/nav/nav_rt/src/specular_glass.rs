@@ -40,6 +40,7 @@ const MAX_PLANE_HALF_SPAN_M: f64 = 6.00;
 
 const CONFIRM_HITS: u32 = 2;
 const PLANE_TTL_S: f64 = 20.0;
+const MIN_CARVE_RANGE_M: f64 = 0.55;
 const MAX_PLANES: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -89,6 +90,16 @@ impl Default for AzBin {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Glint {
+    Rail,
+    Visible,
+    // Normal ray coordinate when the moving highlight first clipped on one side.
+    Clipped(f64),
+    // Save the pre-loss bounds so a temporary occlusion leaves no new barrier.
+    Missing([f64; 2]),
+}
+
 struct GlassPlaneTrack {
     anchor: [f64; 2],
     normal: [f64; 2],
@@ -102,6 +113,7 @@ struct GlassPlaneTrack {
     /// an open doorway via speculative overhang extrapolation.
     carved_min: f64,
     carved_max: f64,
+    glint: Glint,
     z_lo: f64,
     z_hi: f64,
     hits: u32,
@@ -134,6 +146,70 @@ impl GlassPlaneTrack {
         self.hits >= CONFIRM_HITS
             && (obs_span >= MIN_GLASS_OBS_SPAN_M
                 || (obs_span >= MIN_SLIDE_CONFIRM_M && (self.hits >= 3 || self.dual_return)))
+    }
+
+    // Only speculative overhang can shrink. Keep one sector and the voxel uncertainty.
+    fn trim_edge(&mut self, ray: f64, pad: f64) {
+        if ray > 0.0 {
+            self.carved_max = self.carved_max.min(self.t_max_obs + pad);
+            self.t_max_ext = self.t_max_ext.min(self.carved_max);
+        } else {
+            self.carved_min = self.carved_min.max(self.t_min_obs - pad);
+            self.t_min_ext = self.t_min_ext.max(self.carved_min);
+        }
+    }
+
+    // An abrupt loss over the observed core also removes the evidence for a
+    // doorway. Protect the current crossing until we can see the pane again.
+    fn missing_glint(&mut self, ray: f64, body_t: f64, overhang: f64, pad: f64) {
+        if !matches!(self.glint, Glint::Missing(_)) {
+            if (self.t_min_obs..=self.t_max_obs).contains(&ray) {
+                self.glint = Glint::Missing([self.t_min_ext, self.t_max_ext]);
+            } else if let Glint::Clipped(prev) = self.glint {
+                if (prev > 0.0 && ray > self.t_max_obs.max(prev))
+                    || (prev < 0.0 && ray < self.t_min_obs.min(prev))
+                {
+                    self.trim_edge(ray, pad);
+                    self.glint = Glint::Visible;
+                }
+            }
+        }
+        // Without new optical evidence a lateral motion cannot reopen the
+        // side we just protected. Restore the saved bounds on reacquisition.
+        if matches!(self.glint, Glint::Missing(_)) {
+            self.t_min_ext = self.t_min_ext.min((body_t.min(ray) - overhang).max(self.carved_min))
+                .max(-MAX_PLANE_HALF_SPAN_M);
+            self.t_max_ext = self.t_max_ext.max((body_t.max(ray) + overhang).min(self.carved_max))
+                .min(MAX_PLANE_HALF_SPAN_M);
+        }
+    }
+
+    // Use paired, vertically supported jambs only when a confirmed pane loses
+    // its normal return. A real measured endpoint always takes precedence.
+    fn bracket_loss(&mut self, bins: &[AzBin; N_BINS], origin: [f64; 2]) {
+        let (mut left, mut right) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (i, b) in bins.iter().enumerate() {
+            if b.count < 2 || b.torso_max_z - b.torso_min_z < 0.30
+                || b.torso_max_z < self.z_lo || b.torso_min_z > self.z_hi
+            {
+                continue;
+            }
+            let (s, c) = ((i as f64 + 0.5) * BIN_RAD - PI).sin_cos();
+            let xy = [origin[0] + b.min_r * c, origin[1] + b.min_r * s];
+            if self.signed_dist(xy).abs() > COPLANAR_TOL_M {
+                continue;
+            }
+            let t = self.tangent_coord(xy);
+            if t < self.t_min_obs {
+                left = left.max(t);
+            } else if t > self.t_max_obs {
+                right = right.min(t);
+            }
+        }
+        if left.is_finite() && right.is_finite() {
+            self.t_min_ext = self.t_min_ext.min(left.max(self.carved_min)).max(-MAX_PLANE_HALF_SPAN_M);
+            self.t_max_ext = self.t_max_ext.max(right.min(self.carved_max)).min(MAX_PLANE_HALF_SPAN_M);
+        }
     }
 
     // Compare with the published segment so sub-threshold motion accumulates across scans.
@@ -293,7 +369,16 @@ impl SpecularGlassDetector {
         let previous = self.last_body.replace(body);
         let before_n = self.planes.len();
         self.planes.retain(|p| {
-            mono_s <= p.last_seen_s + PLANE_TTL_S && !previous.is_some_and(|from| {
+            // Inside the normal ray's near limit even a visible edge can lose
+            // its glint while the body is still beside it. Time cannot open it.
+            let near_edge = p.is_confirmed() && !matches!(p.glint, Glint::Rail)
+                && p.signed_dist([sensor_origin[0], sensor_origin[1]]).abs() < MIN_CARVE_RANGE_M
+                && (p.t_min_ext - self.overhang_m..=p.t_max_ext + self.overhang_m)
+                    .contains(&p.tangent_coord([body[0], body[1]]));
+            let near_loss = (near_edge || matches!(p.glint, Glint::Missing(_)))
+                && (p.z_lo - 0.55..=p.z_hi + 0.55).contains(&body[2])
+                && (body[0] - p.anchor[0]).hypot(body[1] - p.anchor[1]) <= MAX_RANGE_M;
+            (near_loss || mono_s <= p.last_seen_s + PLANE_TTL_S) && !previous.is_some_and(|from| {
                 crate::glass_guard::crosses_pane(
                     from, body, p.anchor, p.tangent(),
                     [p.t_min_ext, p.t_max_ext], [p.z_lo - 0.55, p.z_hi + 0.55],
@@ -414,24 +499,22 @@ impl SpecularGlassDetector {
             }
         }
 
-        // 2b. Normal-incidence doorway carving: if the laser aimed straight perpendicular (0 deg)
-        // at an *extrapolated* region beyond `[t_min_obs, t_max_obs]` passes cleanly through to
-        // `> r_perp + BEHIND_MARGIN_M` with zero specular return, trim the speculative overhang
-        // back to the observed glass edge so open doorways stay full width. Never erases the
-        // directly observed specular core `[t_min_obs, t_max_obs]`.
+        // 2b. Distinguish a clipped, sliding highlight from an unobservable pane.
+        // A far return alone cannot open a door after the normal reflection failed.
         for p in &mut self.planes {
             if !p.is_confirmed() || body[2] < p.z_lo - 0.55 || body[2] > p.z_hi + 0.55 {
                 continue;
             }
             let sd = p.signed_dist([ox, oy]);
             let r_perp = sd.abs();
-            if !(0.55..=3.80).contains(&r_perp) {
+            let carve_range = (MIN_CARVE_RANGE_M..=3.80).contains(&r_perp);
+            if !carve_range && !matches!(p.glint, Glint::Missing(_) | Glint::Clipped(_)) {
                 continue;
             }
             let tc_r = p.tangent_coord([ox, oy]);
             let in_pos_ext = tc_r > p.t_max_obs + 0.08 && tc_r <= p.t_max_ext + 0.08;
             let in_neg_ext = tc_r < p.t_min_obs - 0.08 && tc_r >= p.t_min_ext - 0.08;
-            if !in_pos_ext && !in_neg_ext {
+            if matches!(p.glint, Glint::Rail) && !in_pos_ext && !in_neg_ext {
                 continue;
             }
             let sgn = -sd.signum();
@@ -443,21 +526,33 @@ impl SpecularGlassDetector {
             } else if bi_c >= N_BINS as isize {
                 bi_c = (N_BINS - 1) as isize;
             }
-            let mut hit_on_plane = false;
+            // A foreground occluder can also hide the reflection. In that case
+            // this scan provides neither a new opening nor evidence of signal loss.
+            let mut normal_blocked = false;
             let mut clear_through = false;
             for off in -1..=1isize {
                 let bi = ((bi_c + off).rem_euclid(N_BINS as isize)) as usize;
                 let b = &bins[bi];
                 if (b.spec_count > 0 && (b.spec_min_r - r_perp).abs() <= 0.24)
-                    || (b.count > 0 && (b.min_r - r_perp).abs() <= 0.22)
+                    || (b.count > 0 && b.min_r <= r_perp + COPLANAR_TOL_M)
                 {
-                    hit_on_plane = true;
+                    normal_blocked = true;
                 }
                 if off == 0 && b.count > 0 && b.min_r > r_perp + BEHIND_MARGIN_M {
                     clear_through = true;
                 }
             }
-            if clear_through && !hit_on_plane {
+            if normal_blocked && !matches!(p.glint, Glint::Missing(_)) {
+                continue;
+            }
+            if !matches!(p.glint, Glint::Rail) && mono_s > p.last_seen_s {
+                let pad = r_perp * BIN_RAD.tan() + std::f64::consts::SQRT_2 * self.half_voxel_m;
+                if !normal_blocked && matches!(p.glint, Glint::Missing(_)) {
+                    p.bracket_loss(&bins, [ox, oy]);
+                }
+                p.missing_glint(tc_r, p.tangent_coord([body[0], body[1]]), self.overhang_m, pad);
+            }
+            if carve_range && clear_through && !normal_blocked && !matches!(p.glint, Glint::Missing(_)) {
                 if in_pos_ext {
                     let carved = (tc_r - 0.06).max(p.t_max_obs + 0.04).min(p.t_max_ext);
                     p.t_max_ext = carved;
@@ -467,10 +562,10 @@ impl SpecularGlassDetector {
                     p.t_min_ext = carved;
                     p.carved_min = p.carved_min.max(carved);
                 }
-                if p.raster_stale(0.03) {
-                    p.rasterize(self.half_voxel_m);
-                    changed = true;
-                }
+            }
+            if p.raster_stale(0.03) {
+                p.rasterize(self.half_voxel_m);
+                changed = true;
             }
         }
 
@@ -639,6 +734,7 @@ impl SpecularGlassDetector {
                     half_span,
                     z_lo,
                     z_hi,
+                    None,
                     true,
                     false,
                     mono_s,
@@ -853,6 +949,7 @@ impl SpecularGlassDetector {
                 ext_hi,
                 z_lo,
                 z_hi,
+                Some(r0),
                 has_dual,
                 single_bin_ext_only,
                 mono_s,
@@ -879,6 +976,7 @@ impl SpecularGlassDetector {
         ext_hi: f64,
         z_lo: f64,
         z_hi: f64,
+        glint_range: Option<f64>,
         has_dual: bool,
         single_bin_ext_only: bool,
         mono_s: f64,
@@ -935,8 +1033,39 @@ impl SpecularGlassDetector {
             } else {
                 (tc - ext_hi, tc - ext_lo)
             };
-            p.t_min_obs = p.t_min_obs.min(o_lo).max(-MAX_PLANE_HALF_SPAN_M);
-            p.t_max_obs = p.t_max_obs.max(o_hi).min(MAX_PLANE_HALF_SPAN_M);
+            let (old_min, old_max) = (p.t_min_obs, p.t_max_obs);
+            p.t_min_obs = old_min.min(o_lo).max(-MAX_PLANE_HALF_SPAN_M);
+            p.t_max_obs = old_max.max(o_hi).min(MAX_PLANE_HALF_SPAN_M);
+            if o_hi > p.carved_max {
+                p.carved_max = f64::INFINITY;
+            }
+            if o_lo < p.carved_min {
+                p.carved_min = f64::NEG_INFINITY;
+            }
+            if let Some(r) = glint_range.filter(|_| mono_s > p.last_seen_s) {
+                if let Glint::Missing([lo, hi]) = p.glint {
+                    p.t_min_ext = lo;
+                    p.t_max_ext = hi;
+                }
+                // The normal ray moves along the track while the measured edge stays put.
+                // Require a second scan advancing toward the same edge before trimming it.
+                let skew = p.normal[0] * ny - p.normal[1] * nx;
+                let ray = tc - r * skew;
+                let bin = r * BIN_RAD.tan();
+                let clipped = was_confirmed && tc.abs() > MIN_SLIDE_CONFIRM_M
+                    && skew * tc.signum() < -(0.5 * BIN_RAD).sin()
+                    && if tc > 0.0 { (o_hi - old_max).abs() <= bin } else { (o_lo - old_min).abs() <= bin };
+                if clipped {
+                    if let Glint::Clipped(prev) = p.glint {
+                        if prev * ray > 0.0 && ray.abs() > prev.abs() {
+                            p.trim_edge(ray, bin + std::f64::consts::SQRT_2 * self.half_voxel_m);
+                        }
+                    }
+                    p.glint = Glint::Clipped(ray);
+                } else {
+                    p.glint = Glint::Visible;
+                }
+            }
             p.t_min_ext = p
                 .t_min_ext
                 .min(e_lo.max(p.carved_min))
@@ -988,6 +1117,7 @@ impl SpecularGlassDetector {
                 t_max_ext: ext_hi,
                 carved_min: f64::NEG_INFINITY,
                 carved_max: f64::INFINITY,
+                glint: if glint_range.is_some() { Glint::Visible } else { Glint::Rail },
                 z_lo,
                 z_hi,
                 hits: 1,
@@ -1097,6 +1227,160 @@ mod tests {
         }
         assert_eq!(det.active_plane_count(), 2);
         assert!(det.points().iter().all(|p| p[1].abs() >= 0.35));
+    }
+
+    // The highlight slides along a pane but stops at its edge. The doorway
+    // looks out of lidar range, so a far return is never available for carving.
+    #[test]
+    fn sliding_glass_edge() {
+        for side in [-1.0, 1.0] {
+            let mut det = SpecularGlassDetector::new(0.35, 0.05);
+            let (lo, hi) = if side > 0.0 { (-1.5, 0.5) } else { (-0.5, 1.5) };
+            for i in 0..=11 {
+                let origin = [1.25, side * 0.05 * i as f64, 0.45];
+                let scan = synth_glass_scan(origin, 2.5, lo, hi, 12.0);
+                det.ingest_scan(origin, 0.0, &scan, 1.0 + 0.1 * i as f64);
+            }
+            assert_eq!(det.active_plane_count(), 1);
+            let end = det.points().iter().map(|p| side * p[1]).fold(f64::NEG_INFINITY, f64::max);
+            assert!((0.50..=0.60).contains(&end), "published edge {end}");
+        }
+    }
+
+    #[test]
+    fn glass_loss_and_return() {
+        for side in [-1.0, 1.0] {
+            let mut det = SpecularGlassDetector::new(0.35, 0.05);
+            let tip = |d: &SpecularGlassDetector| {
+                d.points().iter().map(|p| side * p[1]).fold(f64::NEG_INFINITY, f64::max)
+            };
+            let observe = |d: &mut SpecularGlassDetector, y: f64, frame: i32, limit: f64| {
+                let origin = [1.25, side * y, 0.45];
+                let mut scan = synth_glass_scan(origin, 2.5, -2.0, 2.0, 4.8);
+                scan.retain(|p| p[3] < 150.0 || side * p[1] as f64 <= limit);
+                d.ingest_scan(origin, 0.0, &scan, 1.0 + 0.1 * frame as f64);
+            };
+            for i in 0..=8 {
+                observe(&mut det, 0.05 * i as f64, i, 2.0);
+            }
+            let prev = tip(&det);
+            // One asymmetric scan on a continuous pane cannot certify an edge.
+            observe(&mut det, 0.45, 9, 0.50);
+            assert!(tip(&det) >= prev - 0.01, "one missing flank {} -> {}", prev, tip(&det));
+            for i in 10..=13 {
+                observe(&mut det, 0.05 * i as f64, i, 2.0);
+            }
+            assert!(tip(&det) > 1.0, "direct reflections return {}", tip(&det));
+            // An unobservable return at the center of a confirmed pane is not an opening.
+            for i in 14..=24 {
+                observe(&mut det, 0.05 * i as f64, i, -5.0);
+            }
+            assert!(tip(&det) > 1.4, "uncertain pane side {}", tip(&det));
+            for i in 25..=32 {
+                let y = 0.65 + (i - 25) as f64 * 0.05;
+                observe(&mut det, y, i, 0.88);
+            }
+            assert!((0.87..=1.0).contains(&tip(&det)), "reobserved edge {}", tip(&det));
+        }
+    }
+
+    #[test]
+    fn sliding_rotated_panes() {
+        for theta in [0.7_f64, 2.1, std::f64::consts::PI, -2.7] {
+            let (s, c) = theta.sin_cos();
+            let mut det = SpecularGlassDetector::new(0.35, 0.05);
+            for i in 0..=11 {
+                let origin = [1.25, 0.05 * i as f64, 0.45];
+                let mut scan = synth_glass_scan(origin, 2.5, -1.5, 0.5, 12.0);
+                for p in &mut scan {
+                    let (x, y) = (p[0] as f64, p[1] as f64);
+                    p[0] = (x*c-y*s) as f32;
+                    p[1] = (x*s+y*c) as f32;
+                }
+                let [x,y,z] = origin;
+                det.ingest_scan([x*c-y*s, x*s+y*c,z], 0.0, &scan, 1.0 + 0.1 * i as f64);
+            }
+            let end = det.points().iter().map(|p| -s*p[0]+c*p[1]).fold(f64::NEG_INFINITY, f64::max);
+            assert!((0.5..=0.60).contains(&end), "theta={theta} edge {end}");
+        }
+    }
+
+    // A dropout between upright returns must not make the inferred ends
+    // oscillate with body yaw. Reacquiring the highlight restores the bounds.
+    #[test]
+    fn dropout_between_posts() {
+        let mut det = SpecularGlassDetector::new(0.35, 0.05);
+        let origin = [1.0, 0.0, 0.45];
+        let glints = synth_glass_scan(origin, 2.5, -1.5, 1.5, 8.0);
+        for t in [1.0, 1.1] {
+            det.ingest_scan(origin, 0.0, &glints, t);
+        }
+        let end = |d: &SpecularGlassDetector| {
+            d.points().iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max)
+        };
+        let initial = end(&det);
+        assert!(initial.is_finite() && initial < 0.8);
+        let mut posts = vec![[4.5, 0.0, 0.45, 40.0]];
+        for sign in [-1.0, 1.0] {
+            for z in [0.25, 0.45, 0.65] {
+                posts.push([2.5, sign * 1.2, z, 55.0]);
+            }
+        }
+        det.ingest_scan(origin, 0.0, &posts, 1.2);
+        assert_eq!(end(&det), initial);
+        det.ingest_scan(origin, 0.0, &posts, 1.3);
+        let uncertain_end = end(&det);
+        assert!((1.15..1.25).contains(&uncertain_end), "extent {uncertain_end}");
+        // Lack of evidence does not certify that it is safe to cross after the TTL.
+        det.ingest_scan(origin, 0.0, &posts, 22.0);
+        assert_eq!(end(&det), uncertain_end);
+        det.ingest_scan(origin, 0.0, &glints, 22.1);
+        assert!((end(&det) - initial).abs() < 0.01);
+        det.ingest_scan(origin, 0.0, &[], 43.0);
+        assert!(det.points().is_empty());
+    }
+
+    // The front sensor can be too close for normal-incidence carving while
+    // the body is still waiting beside the measured edge.
+    #[test]
+    fn close_pane_survives_wait() {
+        let mut det = SpecularGlassDetector::new(0.35, 0.05);
+        let origin = [1.0, 0.0, 0.45];
+        let glints = synth_glass_scan(origin, 2.5, -1.5, 1.5, 8.0);
+        for t in [1.0, 1.1] {
+            det.ingest_scan(origin, 0.0, &glints, t);
+        }
+        let before = det.points().to_vec();
+        assert!(!before.is_empty());
+        let wall = [[2.1, 1.4, 0.55, 50.0]];
+        let eye = [2.15, 0.8, 0.45];
+        let body = [1.9, 0.5, 0.39];
+        for t in [1.2, 15.0, 22.0] {
+            det.ingest_scan_at(eye, body, 0.0, &wall, t);
+            assert_eq!(det.points().len(), before.len(), "lost pane at {t}");
+        }
+        assert_eq!(det.points(), before);
+        // Moving away along the wall leaves the old edge outside the body.
+        det.ingest_scan_at([2.15, 2.5, 0.45], [1.9, 2.2, 0.39], 0.0, &wall, 22.1);
+        assert!(det.points().is_empty());
+    }
+
+    #[test]
+    fn occlusion_keeps_extent() {
+        let mut det = SpecularGlassDetector::new(0.35, 0.05);
+        let origin = [1.0, 0.0, 0.45];
+        let glints = synth_glass_scan(origin, 2.5, -1.5, 1.5, 8.0);
+        for t in [1.0, 1.1] {
+            det.ingest_scan(origin, 0.0, &glints, t);
+        }
+        let before = det.points().to_vec();
+        assert!(!before.is_empty());
+        for i in 0..=8 {
+            let y = i as f32 * 0.08;
+            let fore = [[1.6, y, 0.4, 40.0], [1.6, y, 0.8, 40.0]];
+            det.ingest_scan([1.0, y as f64, 0.45], 0.0, &fore, 1.2 + 0.1 * i as f64);
+        }
+        assert_eq!(det.points(), before);
     }
 
     #[test]

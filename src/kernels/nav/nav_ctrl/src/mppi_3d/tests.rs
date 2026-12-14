@@ -3644,6 +3644,22 @@ fn hard_stall_stays_latched() {
         );
     }
 
+    // A plausible detour can launch once. If the vehicle does not move
+    // through another stall timeout, the same guess cannot keep restarting.
+    let mut starts = 0;
+    let mut waiting = true;
+    for i in 1..=96 {
+        let t = 3.15 + i as f64 * 0.05;
+        let out = ctrl.step(pos, yaw, LtNavTwist::default(), &ref_path, goal, None, false, t, &cfg, &view, &esdf);
+        let moving = matches!(out, Mppi3dStepOutcome::Command { .. });
+        if moving && waiting {
+            starts += 1;
+        }
+        waiting = !moving;
+    }
+    assert_eq!(starts, 1);
+    assert!(waiting);
+
     // Case B: non-zero vibration velocity without progress latches at >= 1.5x stall_timeout (3.0 s).
     let mut ctrl2 = Mppi3dController::new();
     let jitter_vel = LtNavTwist { vx: 0.12, vy: 0.0, wz: 0.0 };
@@ -5410,5 +5426,65 @@ fn terminal_pivot_clearance() {
                 Mppi3dStepOutcome::Blocked(_)
             ));
         }
+    }
+}
+
+// An unreachable local guide is still a completed search for this map snapshot.
+#[test]
+fn escape_search_refresh() {
+    let pos = [0.0, 0.0, 0.45];
+    let goal = [2.0, 0.0, 0.45];
+    let mut pts = Vec::new();
+    push_wall(&mut pts, 1.0, -3.0, 1.0, 3.0);
+    let (grid, inf, meas, mut esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let mut ctrl = Mppi3dController::new();
+    ctrl.extract_local_reference(pos, &[pos, goal], goal);
+    let search = |ctrl: &mut Mppi3dController, map: &LocalEsdf3d, now| {
+        let (_, found, _) = ctrl.append_local_escape_seeds(
+            0, pos, 0.0, 0.0, 1.0, 0.0, 0.31, 0.17, None, false,
+            0.8, 0.3, 1.0, now, true, None, None, &view, map,
+        );
+        assert!(!found);
+        ctrl.escape_searches()
+    };
+    assert_eq!(search(&mut ctrl, &esdf, 1.0), 1);
+    assert_eq!(search(&mut ctrl, &esdf, 1.01), 1);
+    esdf.rebuild(&view, pos, 2, 0);
+    assert_eq!(search(&mut ctrl, &esdf, 1.02), 2);
+    assert_eq!(search(&mut ctrl, &esdf, 1.25), 3);
+    ctrl.on_new_path();
+    assert_eq!(search(&mut ctrl, &esdf, 1.26), 4);
+}
+
+// Only the checked velocity reached the base. Future slew and delay
+// compensation must both start from that velocity, even after an arc.
+#[test]
+fn shaper_tracks_output() {
+    let mut ctrl = Mppi3dController::new();
+    let fast = LtNavTwist { vx: 0.68, ..Default::default() };
+    let checked = LtNavTwist { vx: 0.08, ..Default::default() };
+    ctrl.shape_command(fast, 0.09, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0, false);
+    ctrl.record_applied(checked);
+    assert_eq!(ctrl.cmd_hist[0], (checked, 0.09));
+    ctrl.reset_shaper();
+    ctrl.record_applied(fast);
+    let next = ctrl.shape_command(fast, 0.01, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0, false);
+    assert_eq!(next, fast);
+}
+
+// At 100 Hz the braking step is smaller than the launch floor. Reapplying
+// that floor to the old direction used to prevent a reversal indefinitely.
+#[test]
+fn shaper_crosses_zero() {
+    for sign in [-1.0, 1.0] {
+        let mut ctrl = Mppi3dController::default();
+        ctrl.last_cmd.vx = sign * 0.08;
+        let raw = LtNavTwist { vx: -sign * 0.17, ..Default::default() };
+        let mut step = || {
+            ctrl.shape_command(raw, 0.01, -0.3, 1.0, 0.35, 1.0, 0.08, 0.75, 4.0, false)
+        };
+        assert_eq!(step().vx, 0.0);
+        assert!(sign * step().vx < 0.0);
     }
 }

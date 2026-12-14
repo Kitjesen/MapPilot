@@ -2130,6 +2130,9 @@ impl LocalObstacleMap {
         self.occupied_count = 0;
         self.inflated_count = 0;
         self.known_free_count = 0;
+        if self.generation > 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     pub fn clear_occupied_box(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
@@ -3008,6 +3011,7 @@ impl LocalObstacleMap {
         self.hit_cells.clear();
         self.ray_targets.clear();
         self.far_targets.clear();
+        let prev_kf = self.known_free_count;
 
         let min_r_sq = (self.cfg.min_range_m * self.cfg.min_range_m).max(1e-12);
         let max_r = self.cfg.max_ray_range_m;
@@ -3985,10 +3989,16 @@ impl LocalObstacleMap {
                 self.apply_hit_phys_deferred(t.p as usize, t.lz as usize);
             }
         }
+        let geom_changed = self.generation < 2
+            || self.all_slices_dirty
+            || self.occ_z_dirty.iter().any(|&w| w != 0)
+            || self.known_free_count != prev_kf;
         self.flush_inflation();
 
         self.scan_seq = next_scan;
-        self.generation += 1;
+        if geom_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.meta()
     }
 

@@ -57,10 +57,13 @@ pub(super) struct EscapeGridScratch {
     cell_clr: Vec<f32>,
     stamp: Vec<u32>,
     cur_stamp: u32,
+    pub(super) searches: u64,
     heap: BinaryHeap<HeapNode>,
     cached_path: Vec<[f64; 2]>,
     cached_at_s: f64,
-    cached_origin: [f64; 2],
+    cached_origin: [f64; 3],
+    cached_revision: u64,
+    pub(super) resuming: bool,
 }
 
 impl EscapeGridScratch {
@@ -72,15 +75,19 @@ impl EscapeGridScratch {
             cell_clr: vec![0.0_f32; GRID_CELLS],
             stamp: vec![0u32; GRID_CELLS],
             cur_stamp: 0,
+            searches: 0,
             heap: BinaryHeap::with_capacity(512),
             cached_path: Vec::with_capacity(64),
             cached_at_s: -10.0,
-            cached_origin: [0.0; 2],
+            cached_origin: [0.0; 3],
+            cached_revision: 0,
+            resuming: false,
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.cached_path.clear();
+        self.resuming = false;
         self.cached_at_s = -10.0;
     }
 
@@ -154,6 +161,7 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
         now_s: f64,
+        stationary: bool,
         flat_plane: Option<EsdfFlatPlane<'_>>,
         flat_occ_plane: Option<FlatOccPlane<'_>>,
         grid: &ScanGridView<'_>,
@@ -164,22 +172,27 @@ impl Mppi3dController {
             return (start_idx, false, esc_prog);
         }
 
-        // Reuse fresh cached escape polyline only if robot stayed near its origin, TTL holds, and
-        // every cached waypoint still lies inside the solved ESDF XY window with clear margin
-        // (invalidates immediately if a new obstacle or barricade closes the corridor).
+        // A changed scene or a move beyond half a cell needs fresh clearance
+        // checks before a previous guide can be offered to the rollout verifier.
         let min_cache_clr = if let Some((_, hw, rmin, _)) = rect_corner_guard {
             (hw + rmin - 0.005).max(0.05)
         } else {
             (cyl_rad - 0.04).max(0.10)
         };
-        let cache_valid = !self.escape_scratch.cached_path.is_empty()
-            && now_s.is_finite()
-            && (now_s - self.escape_scratch.cached_at_s) >= 0.0
-            && (now_s - self.escape_scratch.cached_at_s) < CACHE_TTL_S
-            && (pos[0] - self.escape_scratch.cached_origin[0])
-                .hypot(pos[1] - self.escape_scratch.cached_origin[1])
-                < 0.40
-            && self.escape_scratch.cached_path.iter().skip(1).all(|&[px, py]| {
+        let scratch = &self.escape_scratch;
+        let age = now_s - scratch.cached_at_s;
+        let nearby = (pos[0] - scratch.cached_origin[0]).hypot(pos[1] - scratch.cached_origin[1]);
+        // One sub-cell solve per obstacle snapshot, including unreachable goals.
+        // A seed only proposes controls. MPPI verifies the rollout at the live pose.
+        let same_search = stationary && esdf.valid()
+            && scratch.cached_revision == esdf.revision()
+            && nearby < 0.5 * CELL_M
+            && (pos[2] - scratch.cached_origin[2]).abs() < 0.5 * CELL_M;
+        let fresh = (0.0..CACHE_TTL_S).contains(&age);
+        let reuse_guide = fresh
+            && !scratch.cached_path.is_empty()
+            && nearby < 0.40
+            && scratch.cached_path.iter().skip(1).all(|&[px, py]| {
                 if let Some(fp) = flat_plane {
                     let (rx, ry) = ((px - pos[0]) as f32, (py - pos[1]) as f32);
                     if fp.inside_safe_xy(rx, ry, (min_cache_clr + 0.05) as f32) {
@@ -191,7 +204,7 @@ impl Mppi3dController {
                 grid.cylinder_occupancy([px, py, pos[2]], yaw) == 0
             });
 
-        if !cache_valid {
+        if !(reuse_guide || fresh && same_search) {
             self.solve_local_escape_astar(
                 pos, yaw, start_s, start_tan_cos, start_tan_sin, cyl_rad, cyl_off,
                 rect_corner_guard, esdf_exact_rect, now_s, flat_plane, flat_occ_plane, grid, esdf,
@@ -287,7 +300,11 @@ impl Mppi3dController {
         grid: &ScanGridView<'_>,
         esdf: &LocalEsdf3d,
     ) {
+        self.escape_scratch.searches += 1;
         self.escape_scratch.cached_path.clear();
+        self.escape_scratch.cached_at_s = now_s;
+        self.escape_scratch.cached_origin = pos;
+        self.escape_scratch.cached_revision = esdf.revision();
         let origin = [pos[0], pos[1]];
         let z0 = pos[2];
 
@@ -605,8 +622,6 @@ impl Mppi3dController {
         }
 
         scratch.cached_path = smooth;
-        scratch.cached_at_s = now_s;
-        scratch.cached_origin = origin;
     }
 }
 

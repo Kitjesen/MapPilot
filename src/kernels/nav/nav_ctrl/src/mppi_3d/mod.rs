@@ -286,6 +286,7 @@ pub struct Mppi3dController {
     align_turn_dir: i8,
     goal_checker: GoalChecker,
     progress_checker: ProgressChecker,
+    detour_restart: Option<[f64; 3]>,
     detour_side: i8,
     detour_hold_until_s: f64,
     consecutive_blocked: u32,
@@ -335,6 +336,7 @@ impl Mppi3dController {
             align_turn_dir: 0,
             goal_checker: GoalChecker::default(),
             progress_checker: ProgressChecker::default(),
+            detour_restart: None,
             detour_side: 0,
             detour_hold_until_s: -1.0,
             consecutive_blocked: 0,
@@ -377,6 +379,7 @@ impl Mppi3dController {
         self.align_turn_dir = 0;
         self.goal_checker.reset();
         self.progress_checker.reset();
+        self.detour_restart = None;
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
@@ -390,12 +393,21 @@ impl Mppi3dController {
         self.cmd_hist_len = 0;
     }
 
+    /// Match the next acceleration step to the command actually sent after arbitration.
+    pub fn record_applied(&mut self, applied: LtNavTwist) {
+        self.last_cmd = applied;
+        if let Some((cmd, _)) = self.cmd_hist[..self.cmd_hist_len as usize].last_mut() {
+            *cmd = applied;
+        }
+    }
+
     /// Clear path-indexed state on replan while keeping actuator continuity.
     pub fn on_new_path(&mut self) {
         self.path_cursor = 0;
         self.align_turn_dir = 0;
         self.goal_checker.on_new_path();
         self.progress_checker.on_new_path();
+        self.detour_restart = None;
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
@@ -405,6 +417,8 @@ impl Mppi3dController {
     #[inline] pub fn last_yaw_error_rad(&self) -> f64 { self.last_yaw_error_rad }
     #[inline] pub fn consecutive_blocked(&self) -> u32 { self.consecutive_blocked }
     #[inline] pub fn detour_side(&self) -> i8 { self.detour_side }
+    /// Lifetime solves, including failed targets. Cached guidance is not a solve.
+    #[inline] pub fn escape_searches(&self) -> u64 { self.escape_scratch.searches }
     #[inline] pub fn disturbance_gain(&self) -> [f64; 3] { self.disturb_gain }
     #[inline] pub fn disturbance_rms(&self) -> [f64; 3] { self.disturb_rms }
     #[inline] pub fn disturbance_bias_y(&self) -> f64 { self.disturb_bias_y }
@@ -536,6 +550,7 @@ impl Mppi3dController {
                 let (raw, next) = if let Some(step) = shift {
                     if !was_aligning {
                         self.progress_checker.reset();
+                        self.detour_restart = None;
                     }
                     let speed = measured_vel.vx.hypot(measured_vel.vy);
                     if self.progress_checker.update(pos, yaw, yaw_err, speed, now_s, false, false).is_stalled() {
@@ -980,6 +995,7 @@ impl Mppi3dController {
         d_goal_xy: f64,
         acc_rad: f64,
         start_yaw_err: f64,
+        start_cross: f64,
         start_tan_cos: f64,
         start_tan_sin: f64,
         cyl_rad: f64,
@@ -1012,7 +1028,10 @@ impl Mppi3dController {
             && start_yaw_err.abs() > 1.5
             && !grid.turn_clear(pos, yaw, yaw + 0.5 * PI)
             && !grid.turn_clear(pos, yaw, yaw - 0.5 * PI);
-        let low_static_progress = best.best_k.is_none()
+        // Keep the selected exit through actuator startup after leaving a stall.
+        let starting_escape = nearly_still && self.escape_scratch.resuming
+            && self.escape_scratch.is_recently_active(now_s);
+        let low_static_progress = starting_escape || best.best_k.is_none()
             || best_stalled_spin
             || (d_goal_xy > acc_rad * 1.4
                 && (best.best_eval.end_s - start_s) < 0.24
@@ -1026,9 +1045,13 @@ impl Mppi3dController {
             && low_static_progress
         {
             let esc_start = *total_k;
+            // The multi-heading lattice does not depend on body yaw. Rotating
+            // in place changes rollout tracking, but not the static search.
+            let stationary = nearly_still || ((cyl_off > 0.06 || ctx.rect_corner_guard.is_some())
+                && ctx.init_exec_u[0].hypot(ctx.init_exec_u[1]) < 0.06);
             let (esc_end, found, esc_prog) = self.append_local_escape_seeds(
                 esc_start, pos, yaw, start_s, start_tan_cos, start_tan_sin, cyl_rad, cyl_off,
-                ctx.rect_corner_guard, ctx.esdf_exact_rect, v_max, vy_max, w_max, now_s,
+                ctx.rect_corner_guard, ctx.esdf_exact_rect, v_max, vy_max, w_max, now_s, stationary,
                 flat_plane, flat_occ_plane, grid, esdf,
             );
             escape_path_found = found;
@@ -1071,7 +1094,7 @@ impl Mppi3dController {
                     }
                 }
                 if let Some(ek) = esc.best_k {
-                    let prev_stalled = best.best_k.is_none()
+                    let prev_stalled = starting_escape || best.best_k.is_none()
                         || self.progress_checker.is_stalled()
                         || ((best.best_eval.end_s - start_s) < 0.16 && (d_goal_xy - best.best_eval.end_goal_dist) < 0.14)
                         || (found && best_esc_prog >= 0.22 && (best.best_eval.end_s - start_s) < 0.24);
@@ -1119,12 +1142,17 @@ impl Mppi3dController {
         });
         // Re-evaluate reverse arcs while a new forward launch is still inside actuator deadband.
         let starting_backout = self.last_cmd.vx < 0.0 && nearly_still && escape_path_found && low_static_progress;
+        // A side approach to an opening can make progress across the reference
+        // while its projection along the blocked centerline barely changes.
+        let closing_on_lane = tight_bay_turn_blocked && ctx.bypass_lat != 0.0
+            && (ctx.bypass_lat - start_cross).abs() - (ctx.bypass_lat - best.best_eval.lateral_bias).abs() >= 0.15;
         let in_place_turn_blocked = !has_preds
             && !on_stair_now
             && !in_start_margin
             && !best.best_eval.escaped_margin
             && (starting_backout
                 || ((best.best_eval.end_s - start_s) < 0.15
+                    && !closing_on_lane
                     && (tight_bay_turn_blocked || (escape_path_found && best_frozen_static))));
         if !has_preds && !on_stair_now && (best.best_k.is_none() || in_place_turn_blocked) {
             let saved_seq = best.best_k.map(|k| self.candidates[k]);
@@ -1379,6 +1407,7 @@ impl Mppi3dController {
                 self.detour_hold_until_s = -1.0;
                 self.align_turn_dir = 0;
                 self.cmd_hist_len = 0;
+                self.detour_restart = None;
                 self.reset_disturbance();
                 self.escape_scratch.clear();
             }
@@ -1767,7 +1796,7 @@ impl Mppi3dController {
         let nearly_still = measured_speed < 0.06 && measured_w < 0.12;
         let (escape_path_found, escape_active, best_esc_prog, static_backing_out) =
             self.run_static_escape(
-                &mut ctx, pos, yaw, start_s, d_goal_xy, acc_rad, start_yaw_err,
+                &mut ctx, pos, yaw, start_s, d_goal_xy, acc_rad, start_yaw_err, start_cross,
                 start_tan_cos, start_tan_sin, cyl_rad, cyl_off, v_max, v_back_max, vy_max, w_max,
                 now_s, has_preds, in_stair_regime, on_stair_now, in_start_margin, nearly_still,
                 flat_fast, prune_margin, flat_plane, flat_occ_plane, grid, esdf, &mut best, &mut total_k,
@@ -1850,7 +1879,13 @@ impl Mppi3dController {
         // Only the first command executes; later motion cannot clear a stall inside deadband.
         let first_eff = cfg.actuator.effective_twist(u_star[0]);
         let forward_gain = s_gain >= 0.30 || (!static_backing_out && goal_gain >= 0.25);
-        let clear_opening = !wall_to_wall_blocked
+        if self.detour_restart.is_some_and(|at| self.progress_checker.moved_from(at, pos)) {
+            self.detour_restart = None;
+        }
+        // A speculative detour can restart the same blocked approach once.
+        // A second stall here needs the original route to actually open.
+        let clear_opening = (!ref_blocked_ahead || self.detour_restart.is_none())
+            && !wall_to_wall_blocked
             && !no_motion
             && (first_eff[0].hypot(first_eff[1]) >= 0.03 || first_eff[2].abs() >= 0.08)
             && ((!ref_blocked_ahead && forward_gain)
@@ -1859,6 +1894,11 @@ impl Mppi3dController {
                     && escape_active
                     && (s_gain >= 0.14 || goal_gain >= 0.14 || best_esc_prog >= 0.14 || u_star[0][2].abs() >= 0.25)));
         let stalled = progress_status.is_stalled() && !self.progress_checker.try_resume(clear_opening, now_s);
+        if progress_status.is_stalled() && !stalled && ref_blocked_ahead {
+            self.detour_restart = Some(pos);
+        }
+        self.escape_scratch.resuming = !stalled && escape_active
+            && (progress_status.is_stalled() || (self.escape_scratch.resuming && nearly_still));
         if no_motion && !stalled && !has_preds && !on_stair_now && !wall_to_wall_blocked {
             let look_pt = self.sample_ref_at_s((start_s + 0.85).min(self.ref_total_s));
             let (ldx, ldy) = (look_pt[0] - pos[0], look_pt[1] - pos[1]);
@@ -2536,6 +2576,13 @@ impl Mppi3dController {
                 }
                 vx *= scale;
                 vy *= scale;
+                // At a short control period the launch floor can undo the
+                // entire braking step. Release it for a stationary reversal.
+                if vx * requested[0] + vy * requested[1] < 0.0
+                    && (vx - prev.vx).hypot(vy - prev.vy) < 1e-6
+                {
+                    (vx, vy) = (0.0, 0.0);
+                }
             }
         }
 

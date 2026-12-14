@@ -907,20 +907,11 @@ impl<'a> ScanGridView<'a> {
             let prefer_up = f_iz >= iz_c as f64;
             let max_step = (iz_c - iz_lo).max(iz_hi - iz_c);
             for step in 1..=max_step {
-                let (a_ok, a_iz, b_ok, b_iz) = if prefer_up {
-                    (iz_c + step <= iz_hi, iz_c + step, iz_c >= iz_lo + step, iz_c - step)
-                } else {
-                    (iz_c >= iz_lo + step, iz_c - step, iz_c + step <= iz_hi, iz_c + step)
-                };
-                if a_ok {
-                    if let Some(z_w) = check_iz(a_iz) {
-                        return Some(z_w);
-                    }
-                }
-                if b_ok {
-                    if let Some(z_w) = check_iz(b_iz) {
-                        return Some(z_w);
-                    }
+                let up = (iz_c + step <= iz_hi).then_some(iz_c + step);
+                let down = (step <= iz_c - iz_lo).then(|| iz_c - step);
+                let (a, b) = if prefer_up { (up, down) } else { (down, up) };
+                if let Some(z_w) = a.and_then(check_iz).or_else(|| b.and_then(check_iz)) {
+                    return Some(z_w);
                 }
             }
             None

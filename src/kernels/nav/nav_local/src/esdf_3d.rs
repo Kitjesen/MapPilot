@@ -364,6 +364,7 @@ pub struct LocalEsdf3d {
     last_generation: u64,
     last_geofence_rev: u64,
     rebuild_count: u64,
+    revision: u64,
 }
 
 impl Default for LocalEsdf3d {
@@ -446,6 +447,7 @@ impl LocalEsdf3d {
             last_generation: u64::MAX,
             last_geofence_rev: u64::MAX,
             rebuild_count: 0,
+            revision: 0,
         }
     }
 
@@ -503,6 +505,13 @@ impl LocalEsdf3d {
     #[inline]
     pub fn max_dist_m(&self) -> f32 {
         self.max_dist_m
+    }
+
+    /// Identifies the actual solution, including when switching between two
+    /// prebuilt maps with the same generation or expanding the solved Z band.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[inline]
@@ -743,6 +752,10 @@ impl LocalEsdf3d {
         new_hi: usize,
         fresh_window: bool,
     ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+
         let grid = view.grid;
         let no_go = grid.no_go_boxes();
         let check_obs = grid.valid() && grid.check_obstacle() && grid.collision_valid();

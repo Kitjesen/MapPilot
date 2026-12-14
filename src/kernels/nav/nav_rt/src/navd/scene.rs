@@ -407,6 +407,7 @@ pub struct ObstacleScene3D {
     classifier: LocalSurfaceClassifier,
     scratch_raw_meas: Vec<u8>,
     mapped_support_path: Vec<[f64; 3]>,
+    mapped_path_rev: u64,
 }
 
 type Box3 = ([f64; 3], [f64; 3]);
@@ -582,6 +583,7 @@ impl ObstacleScene3D {
             classifier: LocalSurfaceClassifier::default(),
             scratch_raw_meas: Vec::new(),
             mapped_support_path: Vec::new(),
+            mapped_path_rev: 0,
         }
     }
 
@@ -589,6 +591,7 @@ impl ObstacleScene3D {
         if self.mapped_support_path.as_slice() != path {
             self.mapped_support_path.clear();
             self.mapped_support_path.extend_from_slice(path);
+            self.mapped_path_rev = self.mapped_path_rev.wrapping_add(1);
             self.grid.last_map_gen = u64::MAX;
         }
     }
@@ -1781,6 +1784,7 @@ impl NavScene for ObstacleScene3D {
             .wrapping_add(self.proprio_guard.rev())
             .wrapping_add(self.glass_detector.rev())
             .wrapping_add(self.glass_guard.rev())
+            .wrapping_add(self.mapped_path_rev)
     }
 
     fn with_grid_view<R>(
@@ -2652,6 +2656,7 @@ struct SceneWorkerInput {
 
 struct LiveSceneSnapshot {
     reset_epoch: u64,
+    geom_gen: u64,
     hit_bounds: Option<Arc<NavTerrain>>,
     meta: LocalMapMeta,
     cloud_count: u64,
@@ -2692,6 +2697,7 @@ pub struct AsyncObstacleScene {
     join: Option<JoinHandle<()>>,
     reset_epoch: u64,
     snapshot_gen: u64,
+    last_snap_geom_gen: u64,
     initialized: bool,
     meta: LocalMapMeta,
     cloud_count: u64,
@@ -2884,6 +2890,7 @@ fn run_scene_worker(
             };
             Some(LiveSceneSnapshot {
                 reset_epoch: worker_clear_epoch,
+                geom_gen: worker_scene.map_generation(),
                 // A virtual obstacle can share a cell with a more distant
                 // LiDAR hit. Never let the latter clear the former.
                 hit_bounds: if refine_hits && !has_overlay {
@@ -3027,6 +3034,7 @@ impl AsyncObstacleScene {
             join: Some(join),
             reset_epoch: 0,
             snapshot_gen: 1,
+            last_snap_geom_gen: u64::MAX,
             initialized: false,
             meta: init_meta_gen,
             cloud_count: 0,
@@ -3081,6 +3089,7 @@ impl AsyncObstacleScene {
             (oz + self.meta.size_z as i32) as f64 * res,
         ];
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        self.last_snap_geom_gen = u64::MAX;
         self.meta.generation = self.snapshot_gen;
         self.initialized = true;
         self.grid.last_map_gen = u64::MAX;
@@ -3103,6 +3112,7 @@ impl AsyncObstacleScene {
         self.proprio_barrier_injects = 0;
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        self.last_snap_geom_gen = u64::MAX;
         self.meta.generation = self.snapshot_gen;
         self.live_obstacle_cols.clear();
         self.pending_clear_cols.clear();
@@ -3338,7 +3348,11 @@ impl AsyncObstacleScene {
         let Some(snap) = snap else {
             return false;
         };
-        self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        let geom_changed = snap.geom_gen != self.last_snap_geom_gen;
+        if geom_changed {
+            self.last_snap_geom_gen = snap.geom_gen;
+            self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
+        }
         self.meta = snap.meta;
         self.hit_bounds = snap.hit_bounds;
         self.meta.generation = self.snapshot_gen;
@@ -3375,7 +3389,9 @@ impl AsyncObstacleScene {
         self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
         self.live_obstacle_cols.clear();
         self.debug_points = snap.debug_points;
-        self.grid.last_map_gen = u64::MAX;
+        if geom_changed {
+            self.grid.last_map_gen = u64::MAX;
+        }
         true
     }
 

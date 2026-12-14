@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn steering(cmd: LtNavTwist, path: Vec<[f64; 3]>, replanned: bool) -> TeleopAvoidOutcome {
+    TeleopAvoidOutcome {
+        cmd,
+        active: true,
+        replanned,
+        local_path: Some(path),
+        reason: "teleop_3d_steer",
+        margin_escaping: false,
+        using_spline: false,
+    }
+}
+
 pub(super) fn passthrough(cmd: LtNavTwist) -> TeleopAvoidOutcome {
     TeleopAvoidOutcome {
         cmd,
@@ -651,7 +663,7 @@ pub(super) fn select_3d_steer_arc(
     previous: Option<LtNavTwist>,
     prev_cmd: Option<LtNavTwist>,
 ) -> Option<(LtNavTwist, Vec<[f64; 3]>, f64)> {
-    let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(28);
+    let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(29);
     for &wz_frac in &[0.15, -0.15, 0.30, -0.30, 0.55, -0.55, 0.80, -0.80, 1.0, -1.0] {
         let wz = (wz_frac * max_wz).clamp(-max_wz, max_wz);
         let side = wz_frac.signum();
@@ -694,6 +706,12 @@ pub(super) fn select_3d_steer_arc(
         ));
     }
 
+    // When a small correction runs out of room, also score coasting straight
+    // through a narrow approach before committing to the opposite curvature.
+    if !anchor_clear && previous.is_some_and(|cmd| cmd.vx > 0.0 && cmd.vy == 0.0) {
+        let vx = (cmd_speed * 0.85).min(max_vx);
+        candidates.push((LtNavTwist { vx, vy: 0.0, wz: 0.0 }, 0.0, false));
+    }
     // Recheck the last candidate from the current pose before comparing alternatives.
     if let Some(i) = candidates.iter().position(|(cmd, _, _)| Some(*cmd) == previous) {
         candidates[..=i].rotate_right(1);
@@ -758,6 +776,12 @@ pub(super) fn select_3d_steer_arc(
             let is_pure_sidestep = cand.vx.abs() < 0.05 && cand.vy.abs() > 0.05;
             let min_dist = if is_pure_sidestep {
                 (cmd_speed * 0.65).clamp(0.35, 0.55)
+            } else if !anchor_clear && side * preferred_side < 0.0 && op_wz == 0.0
+                && g.grid.predictions().is_empty()
+            {
+                // A static side change needs the same opening as a turn. An arc
+                // that barely reaches the preview cutoff can reverse again next tick.
+                MIN_PIVOT_OPEN_M
             } else {
                 MIN_ARC_FREE_M
             };
@@ -869,6 +893,9 @@ pub(super) fn rollout_arc(
     for _ in 0..20 {
         let prev = [x, y, z];
         let prev_psi = psi;
+        let cutoff = if dist < MIN_ARC_FREE_M { MIN_ARC_FREE_M.min(max_dist_m) } else { max_dist_m };
+        let ds = step_xy.min(cutoff - dist);
+        let dt = ds / speed;
         let (s, c) = (psi + 0.5 * cmd.wz * dt).sin_cos();
         let dx = (c * cmd.vx - s * cmd.vy) * dt;
         let dy = (s * cmd.vx + c * cmd.vy) * dt;
@@ -882,10 +909,11 @@ pub(super) fn rollout_arc(
         if pose_occ_pitched(g, next, psi, pitch) != 0
             || g.prediction_intersects(prev, prev_psi, next, psi)
         {
+            psi = prev_psi;
             break;
         }
         prev2 = prev;
-        dist += dx.hypot(dy);
+        dist += ds;
         turned += dpsi.abs();
         pts.push(next);
         if dist >= max_dist_m || turned >= 1.65 {

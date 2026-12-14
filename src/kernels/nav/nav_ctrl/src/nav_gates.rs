@@ -454,6 +454,10 @@ impl ProgressChecker {
         false
     }
 
+    pub(crate) fn moved_from(&self, from: [f64; 3], pos: [f64; 3]) -> bool {
+        (pos[0] - from[0]).hypot(pos[1] - from[1]) >= self.cfg.progress_dist_m
+    }
+
     /// Advance the physical progress watchdog for one control tick.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -493,7 +497,7 @@ impl ProgressChecker {
         self.last_t = Some(now_s);
 
         let anchor = self.anchor_pos.unwrap();
-        let moved_physically = (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.cfg.progress_dist_m;
+        let moved_physically = self.moved_from(anchor, pos);
         let yaw_improved = (self.anchor_yaw_err > self.cfg.yaw_progress_min_err_rad
             && (self.anchor_yaw_err - abs_yaw_err) >= self.cfg.progress_yaw_rad)
             || (abs_yaw_err > 1.8
