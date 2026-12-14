@@ -19,6 +19,7 @@ import struct
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -81,8 +82,17 @@ _POINT_FIELDS = [
     ("flags", "<u2"),
 ]
 
-# Message classes remain importable when an optional NumPy DLL cannot load.
-POINT_DTYPE = np.dtype(_POINT_FIELDS) if numpy_import_is_safe() else None
+
+@cache
+def _point_dtype() -> Any:
+    return np.dtype(_POINT_FIELDS)
+
+
+def __getattr__(name: str) -> Any:
+    # Importing scalar messages must not probe NumPy or pin an unavailable dtype.
+    if name == "POINT_DTYPE":
+        return _point_dtype() if numpy_import_is_safe() else None
+    raise AttributeError(name)
 
 
 @dataclass
@@ -94,7 +104,7 @@ class LivoxPointFrame:
     sequence: int = 0
 
     def __post_init__(self) -> None:
-        self.points = np.asarray(self.points, dtype=POINT_DTYPE)
+        self.points = np.asarray(self.points, dtype=_point_dtype())
 
     @property
     def point_count(self) -> int:

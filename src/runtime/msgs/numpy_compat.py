@@ -12,7 +12,7 @@ import importlib.util
 import subprocess
 import sys
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 class LazyNumpy:
@@ -27,7 +27,10 @@ class LazyNumpy:
         return value
 
 
-np = LazyNumpy()
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = LazyNumpy()
 
 
 def is_numpy_array(value: Any) -> bool:
@@ -41,12 +44,15 @@ def is_numpy_array(value: Any) -> bool:
     return cls.__module__.startswith("numpy") and hasattr(value, "shape") and hasattr(value, "dtype")
 
 
-@lru_cache(maxsize=1)
 def numpy_import_is_safe() -> bool:
     """Return whether importing NumPy is safe in this host interpreter."""
 
-    if "numpy" in sys.modules:
-        return True
+    # An explicit import can succeed after the child probe timed out.
+    return sys.modules.get("numpy") is not None or _probe_numpy()
+
+
+@lru_cache(maxsize=1)
+def _probe_numpy() -> bool:
     # Only Windows needs crash isolation (CPython 3.13 wheel / broken DLLs).
     # On POSIX/Linux, avoid spawning a child interpreter during module import.
     if sys.platform != "win32":
