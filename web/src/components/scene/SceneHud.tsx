@@ -775,21 +775,28 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
               >
                 全层
               </button>
-              {orderedFloors.map(floor => (
-                <button
-                  key={floor.index}
-                  type="button"
-                  className={styles.railFloorBtn}
-                  aria-pressed={activeFloorIndex === floor.index && !explodedView}
-                  title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
-                  onClick={() => onSelectFloor(floor)}
-                >
-                  <span>{floor.label}</span>
-                  {robotFloorIndex === floor.index && (
-                    <i className={styles.railRobotDot} aria-label="机器人所在楼层" />
-                  )}
-                </button>
-              ))}
+              {orderedFloors.map(floor => {
+                const storyColor = floor.index === 0 ? '#3b82f6'
+                  : floor.index === 1 ? '#14b8a6'
+                    : floor.index === 2 ? '#f59e0b'
+                      : '#818cf8'
+                return (
+                  <button
+                    key={floor.index}
+                    type="button"
+                    className={styles.railFloorBtn}
+                    aria-pressed={activeFloorIndex === floor.index && !explodedView}
+                    title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
+                    onClick={() => onSelectFloor(floor)}
+                  >
+                    <i className={styles.railFloorSwatch} style={{ background: storyColor }} aria-hidden="true" />
+                    <span>{floor.label}</span>
+                    {robotFloorIndex === floor.index && (
+                      <i className={styles.railRobotDot} aria-label="机器人所在楼层" />
+                    )}
+                  </button>
+                )
+              })}
               {onToggleExplodedView && (
                 <>
                   <span className={styles.railDivider} aria-hidden="true" />

@@ -80,7 +80,7 @@ if (uFloorExplode.z > 1.5 && mod(float(gl_VertexID), uFloorExplode.z) >= 1.0) {
       )
       .replace(
         '#include <logdepthbuf_vertex>',
-        `gl_PointSize = clamp(gl_PointSize, 2.0, 7.5);
+        `gl_PointSize = clamp(gl_PointSize, 2.5, 9.0);
 #include <logdepthbuf_vertex>`,
       )
 
@@ -120,19 +120,19 @@ if (heightColorRange.z > 0.5) {
     }
     diffuseColor.rgb = baseC * (0.86 + 0.14 * surfelLit);
   } else if (heightColorRange.z > 1.5) {
-    // Dark theme: deep quiet floor -> high-contrast story-coded obstacles/stairs -> recessed charcoal upper walls (no white washout).
+    // Dark theme: readable slate floor -> vibrant per-story walls/stairs -> recessed charcoal upper walls.
     vec3 archRef = cloudStructureColor(clamp(t * 0.65, 0.0, 1.0));
-    vec3 floorDark = vec3(0.12, 0.16, 0.23);
-    vec3 upperRecede = vec3(0.26, 0.31, 0.39);
-    vec3 storyAccent = fCount < 2 ? vec3(0.24, 0.56, 0.78)
-      : vFloorIndex < 0.5 ? vec3(0.26, 0.54, 0.86)
-      : vFloorIndex < 1.5 ? vec3(0.13, 0.68, 0.61)
-      : vFloorIndex < 2.5 ? vec3(0.84, 0.56, 0.26)
-      : vec3(0.56, 0.48, 0.84);
-    float wallRise = smoothstep(0.05, 0.22, t);
-    float ceilingFade = smoothstep(0.58, 0.92, t);
-    vec3 c = mix(floorDark, mix(archRef, storyAccent, 0.78), wallRise);
-    c = mix(c, upperRecede, ceilingFade * 0.72);
+    vec3 floorDark = vec3(0.16, 0.21, 0.29);
+    vec3 upperRecede = vec3(0.24, 0.29, 0.37);
+    vec3 storyAccent = fCount < 2 ? vec3(0.24, 0.58, 0.86)
+      : vFloorIndex < 0.5 ? vec3(0.24, 0.56, 0.94)
+      : vFloorIndex < 1.5 ? vec3(0.10, 0.72, 0.64)
+      : vFloorIndex < 2.5 ? vec3(0.90, 0.58, 0.20)
+      : vec3(0.58, 0.48, 0.90);
+    float wallRise = smoothstep(0.05, 0.20, t);
+    float ceilingFade = smoothstep(0.60, 0.92, t);
+    vec3 c = mix(floorDark, mix(archRef, storyAccent, 0.84), wallRise);
+    c = mix(c, upperRecede, ceilingFade * 0.68);
     diffuseColor.rgb = c * surfelLit;
   } else {
     diffuseColor.rgb = cloudHeightColor(t) * (0.78 + 0.22 * surfelLit);

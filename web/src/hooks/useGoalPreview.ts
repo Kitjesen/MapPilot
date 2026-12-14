@@ -235,6 +235,73 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     goalPreviewPending, goalSendPending, showToast,
   ])
 
+  const directGoToPoint = useCallback(async (x: number, y: number, selectedZ?: number, mode: GoalPickMode = 'plane') => {
+    if (goalSendPending || goalHeadingEditing || observe || isMappingWorkspace || isMappingSession || isExplorationSession) return
+    const target = selectPendingGoal(x, y, selectedZ, mode)
+    const z = target.z
+    if (previewDisabledReason) {
+      setGoalPreviewError(previewDisabledReason)
+      showToast(previewDisabledReason, 'error')
+      return
+    }
+    if (!canSendGoal) {
+      showToast(goalDisabledReason || '无法下发目标', 'error')
+      return
+    }
+    if (!motionStartAllowed) {
+      showToast(motionStartBlockedReason || '当前禁止移动', 'error')
+      return
+    }
+    if (typeof z !== 'number' || !Number.isFinite(z)) return
+    const request = ++goalPreviewRequest.current
+    setGoalPreviewPending(true)
+    setGoalSendPending(true)
+    try {
+      const candidate = await api.constructGoalCandidate({
+        x, y, z, yaw: undefined,
+        source: 'map_click', target_type: 'map_point', label: 'scene_dblclick',
+        acceptance_radius_m: goalAcceptanceRadius,
+        max_speed_mps: goalMaxSpeed ?? undefined,
+      })
+      if (request !== goalPreviewRequest.current) return
+      if (!candidate.ok || candidate.preview?.feasible === false || !navigationPlanEndpoint(candidate.preview ?? null, { x, y, z })) {
+        const reasons = candidate.reasons.length ? candidate.reasons : candidate.preview?.reasons ?? []
+        const rawReason = [...new Set(reasons)].join('；') || candidate.error || '路线不可达'
+        const errText = rawReason === 'empty_path' ? '无可用路线' : `无法生成路线：${rawReason}`
+        setPendingGoalPreview(null)
+        setGoalPreviewError(errText)
+        showToast(navigationPreviewErrorMessage(errText), 'error')
+        return
+      }
+      const res = await api.sendGoal(x, y, {
+        z, yaw: undefined,
+        source: 'map_click', target_type: 'map_point', label: 'scene_dblclick',
+        acceptance_radius_m: goalAcceptanceRadius,
+        max_speed_mps: goalMaxSpeed ?? undefined,
+      })
+      if (!res.ok) throw new Error(api.formatCommandAck(res, '导航请求'))
+      setPendingGoal(current => (current && current.x === x && current.y === y ? null : current))
+      setPendingGoalPreview(null)
+      setGoalPreviewError(null)
+      if (typeof onGoalConfirmed === 'function') onGoalConfirmed()
+      showToast(`已出发 (${x.toFixed(1)}, ${y.toFixed(1)})`, 'info')
+    } catch (e: unknown) {
+      if (request !== goalPreviewRequest.current) return
+      const message = navigationGoalErrorMessage(e, locale)
+      setPendingGoalPreview(null)
+      setGoalPreviewError(message)
+      showToast(message, 'error')
+    } finally {
+      if (request === goalPreviewRequest.current) setGoalPreviewPending(false)
+      setGoalSendPending(false)
+    }
+  }, [
+    canSendGoal, goalAcceptanceRadius, goalDisabledReason, goalHeadingEditing, goalMaxSpeed,
+    goalSendPending, isExplorationSession, isMappingSession, isMappingWorkspace, locale,
+    motionStartAllowed, motionStartBlockedReason, observe, onGoalConfirmed, previewDisabledReason,
+    selectPendingGoal, showToast,
+  ])
+
   const handleDirectedExploration = useCallback(async () => {
     if (!pendingGoal || !isExplorationSession || directedExplorationBusy) return
     if (!motionStartAllowed) {
@@ -290,7 +357,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     goalAcceptanceRadius, setGoalAcceptanceRadius,
     explorationStatus, explorationStatusLoading, directedExplorationBusy,
     previewCurrent, plannedGoal, previewDistance, selectedGoalDistance, pendingGoalStatus,
-    invalidatePendingGoalPreview, clearPendingGoal, selectPendingGoal,
+    invalidatePendingGoalPreview, clearPendingGoal, selectPendingGoal, directGoToPoint,
     handlePendingGoal, handleGoalHeadingChange, handleConfirmGoal, handleDirectedExploration,
   }
 }

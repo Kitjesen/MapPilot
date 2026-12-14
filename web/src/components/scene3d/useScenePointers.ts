@@ -69,6 +69,7 @@ export interface UseScenePointersOptions {
   rulerMode?: boolean
   onRulerPoint?: (x: number, y: number, z: number) => void
   onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
+  onDirectGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => void
   onRelocalize?: (x: number, y: number, z?: number, mode?: GoalPickMode) => void
   onGoalHeadingChange?: (yaw: number | undefined) => void
   onGoalHeadingComplete?: () => void
@@ -85,7 +86,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
     observationDisplayZ, robotZ, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
-    rulerMode, onRulerPoint, onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
+    rulerMode, onRulerPoint, onPendingGoal, onDirectGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   } = options
 
@@ -95,6 +96,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
   const stairPointerRef = useRef<{ pointerId: number; tool: 'bounds' | 'lower' | 'upper'; rectangle: ScreenRectangle } | null>(null)
   const mouseDownPos = useRef<{ x: number; y: number; shift: boolean; alt: boolean } | null>(null)
   const rightDownPos = useRef<{ x: number; y: number; dragged: boolean } | null>(null)
+  const lastDirectClickRef = useRef<{ timeMs: number; x: number; y: number } | null>(null)
   const cachedRectRef = useRef<DOMRect | null>(null)
   const hoverRafRef = useRef<number>(0)
   const pendingHoverRef = useRef<{ clientX: number; clientY: number; altKey: boolean } | null>(null)
@@ -452,14 +454,14 @@ export function useScenePointers(options: UseScenePointersOptions) {
   }
 
   const handleMouseUp = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if (e.button === 2 && rightDownPos.current) {
+    if (e.button === 2 && typeof rightDownPos !== 'undefined' && rightDownPos.current) {
       if (Math.hypot(e.clientX - rightDownPos.current.x, e.clientY - rightDownPos.current.y) >= 5) {
         rightDownPos.current.dragged = true
       }
       return
     }
     if (stairTool || mapEdit) return
-    if (!onPendingGoal && !onRelocalize && !(rulerMode && onRulerPoint)) return
+    if (!onPendingGoal && !onRelocalize && !(typeof rulerMode !== 'undefined' && rulerMode && typeof onRulerPoint === 'function')) return
     const down = mouseDownPos.current
     mouseDownPos.current = null
     if (!down) return
@@ -476,9 +478,32 @@ export function useScenePointers(options: UseScenePointersOptions) {
       ?? ((relocClick || rulerClick || (!down.alt && !e.altKey)) ? navigationPointAt(e.clientX, e.clientY, 'plane') : null)
     if (!p) return
     const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
-    if (rulerClick && onRulerPoint) onRulerPoint(wx, wy, wz)
-    else if (relocClick && onRelocalize) onRelocalize(wx, wy, wz, mode)
-    else onPendingGoal?.(wx, wy, wz, mode)
+    const clickRef = typeof lastDirectClickRef !== 'undefined' ? lastDirectClickRef : null
+    if (rulerClick && onRulerPoint) {
+      if (clickRef) clickRef.current = null
+      onRulerPoint(wx, wy, wz)
+    } else if (relocClick && onRelocalize) {
+      if (clickRef) clickRef.current = null
+      onRelocalize(wx, wy, wz, mode)
+    } else {
+      const directGo = typeof onDirectGoal === 'function' ? onDirectGoal : undefined
+      const nowMs = Date.now()
+      const prev = clickRef?.current ?? null
+      const isDoubleClick = Boolean(
+        directGo
+        && !goalHeadingEditing
+        && prev
+        && (nowMs - prev.timeMs) <= 320
+        && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 10,
+      )
+      if (isDoubleClick) {
+        if (clickRef) clickRef.current = null
+        directGo?.(wx, wy, wz, mode)
+      } else {
+        if (clickRef) clickRef.current = { timeMs: nowMs, x: e.clientX, y: e.clientY }
+        onPendingGoal?.(wx, wy, wz, mode)
+      }
+    }
   }
 
   return {

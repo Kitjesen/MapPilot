@@ -212,6 +212,7 @@ export interface Scene3DProps {
   cloudHeightStyle?: CloudHeightStyle
   pointSize: number
   onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
+  onDirectGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => void
   goalPickMode?: GoalPickMode
   supportHeightM?: number
   activeFloorZ?: number | null
@@ -267,7 +268,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     jointTelemetry, motionTelemetry, snapshotStampS = null, snapshotReceivedAtMs = null, nativeLocalPathActive = false, showLocalPath = false,
     followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot,
     safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height',
-    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, goalPickMode = 'plane', supportHeightM, activeFloorZ = null, pickingPlaneZ = null, mapFloors,
+    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, onDirectGoal, goalPickMode = 'plane', supportHeightM, activeFloorZ = null, pickingPlaneZ = null, mapFloors,
     onRelocalize, onUserOrbitStart, onTopViewChange, pendingGoal, pendingGoalYaw, pendingGoalStatus = 'pending',
     pendingGoalRadius = 0.45, hoverCoordsRef, plannedGoal = null, goalHeadingEditing = false,
     onGoalHeadingChange, onGoalHeadingComplete, pendingGoalLabel = '待确认目标',
@@ -436,7 +437,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
     observationDisplayZ, robotZ, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
-    rulerMode, onRulerPoint, onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
+    rulerMode, onRulerPoint, onPendingGoal, onDirectGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   })
 
@@ -720,6 +721,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     let lastFrameWallMs = performance.now()
     let emaFrameMs = 12
     let lastJointPositions: Record<string, number> | null = null
+    let lastWheelPose: { x: number; y: number } | null = null
     lastActivityAtRef.current = performance.now()
 
     let lastTopState = false
@@ -928,6 +930,15 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           const ori = pose.orientation
           if (ori) robot.quaternion.set(ori[0], ori[2], -ori[1], ori[3]).normalize()
           else robot.rotation.set(0, pose.yaw, 0)
+          if (lastWheelPose) {
+            const dx = pose.x - lastWheelPose.x
+            const dy = pose.y - lastWheelPose.y
+            const forwardDelta = dx * Math.cos(pose.yaw) + dy * Math.sin(pose.yaw)
+            if (Math.abs(forwardDelta) > 1e-4 && Math.abs(forwardDelta) < 1.5) {
+              ;(robot as THREE.Group & { spinFallbackWheels?: (d: number) => void }).spinFallbackWheels?.(forwardDelta)
+            }
+          }
+          lastWheelPose = { x: pose.x, y: pose.y }
         }
         const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
         robotPulseActive = robotFx.update(position.x, position.y - footOffset, position.z, robotVisibleNow, frameNowMs)
@@ -1156,41 +1167,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       markActivity()
     }
   }, [cameraViewMode])
-
-  useEffect(() => {
-    const canExplode = Boolean(explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2)
-    const targetGap = canExplode ? DEFAULT_EXPLODE_GAP_M : 0
-    const anim = explodeAnimRef.current
-    if (Math.abs(targetGap - anim.target) > 1e-4) {
-      const reduced = typeof window !== 'undefined'
-        && typeof window.matchMedia === 'function'
-        && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      anim.from = anim.current
-      anim.target = targetGap
-      anim.startedAt = performance.now()
-      anim.moving = !reduced
-      if (reduced) {
-        anim.current = targetGap
-        explodeGapRef.current = targetGap
-      }
-      markActivity()
-    }
-    const gap = explodeAnimRef.current.current
-    for (const pts of [savedMapRef.current, liveCloudRef.current]) {
-      if (pts) setCloudFloorExplode(pts.material as THREE.Material, mapFloors, gap, lodStrideRef.current)
-    }
-    if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloors, gap, 1)
-    for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
-      ribbon?.setFloorExplode(mapFloors, gap)
-    }
-    floorPlatesRef.current?.updateState({
-      explodeGap: gap,
-      activeFloorIndex,
-      robotFloorIndex,
-      darkTheme,
-    })
-    markActivity()
-  }, [explodedView, editingMap, mapFloors, activeFloorIndex, robotFloorIndex, darkTheme, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
 
   // Translucent architectural floorplates for multi-story buildings.
   useEffect(() => {
@@ -2166,6 +2142,42 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     }
     markActivity()
   }, [cloudColorRange, liveCloudHeightRange, cloudColorMode, darkTheme, displayMapFlat, cloud, layers.cloud, liveCloudFrameAllowed, pointSize])
+
+  // Sync GPU floor elevations & explode offset AFTER createSavedMapLayer mounts savedMapRef so per-floor coloring works on initial load.
+  useEffect(() => {
+    const canExplode = Boolean(explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2)
+    const targetGap = canExplode ? DEFAULT_EXPLODE_GAP_M : 0
+    const anim = explodeAnimRef.current
+    if (Math.abs(targetGap - anim.target) > 1e-4) {
+      const reduced = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      anim.from = anim.current
+      anim.target = targetGap
+      anim.startedAt = performance.now()
+      anim.moving = !reduced
+      if (reduced) {
+        anim.current = targetGap
+        explodeGapRef.current = targetGap
+      }
+      markActivity()
+    }
+    const gap = explodeAnimRef.current.current
+    for (const pts of [savedMapRef.current, liveCloudRef.current]) {
+      if (pts) setCloudFloorExplode(pts.material as THREE.Material, mapFloors, gap, lodStrideRef.current)
+    }
+    if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloors, gap, 1)
+    for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
+      ribbon?.setFloorExplode(mapFloors, gap)
+    }
+    floorPlatesRef.current?.updateState({
+      explodeGap: gap,
+      activeFloorIndex,
+      robotFloorIndex,
+      darkTheme,
+    })
+    markActivity()
+  }, [explodedView, editingMap, mapFloors, activeFloorIndex, robotFloorIndex, darkTheme, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
 
   useEffect(() => {
     const scene = sceneRef.current

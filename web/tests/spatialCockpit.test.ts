@@ -178,3 +178,55 @@ test('createEdlPostPass falls back cleanly to direct rendering when WebGL2 is un
   assert.equal(directCalls, 1)
   pass.dispose()
 })
+
+test('quadrupedAvatar spins wheels proportionally and Thunder V4 HEAD probe skips SPA HTML fallback', async () => {
+  const { createQuadrupedAvatar } = await import('../src/components/scene3d/robot/quadrupedAvatar.ts')
+  const { createThunderV4Model } = await import('../src/components/scene3d/robot/thunderV4Model.ts')
+
+  const avatar = createQuadrupedAvatar()
+  const wheels: THREE.Object3D[] = []
+  avatar.traverse(obj => {
+    if (obj.children.length === 3 && obj.position.y < -0.25) wheels.push(obj)
+  })
+  assert.equal(wheels.length, 4)
+  const before = wheels[0].rotation.z
+  avatar.spinWheels(0.72)
+  assert.ok(Math.abs(wheels[0].rotation.z - (before - 10)) < 1e-6)
+
+  // Verify single HEAD probe rejects text/html SPA fallback without firing 21 STL GETs.
+  const calls: Array<{ url: string; method: string }> = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), method: init?.method ?? 'GET' })
+    return new Response('<html></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    })
+  }) as typeof fetch
+  try {
+    const model = createThunderV4Model({ loadMeshes: true })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].method, 'HEAD')
+    assert.match(calls[0].url, /base_link\.STL$/)
+    model.cancelLoading()
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('EDL shader encodes output colorspace, Scene3D syncs floor uniforms after map load, and double-click direct-go is wired', async () => {
+  const { readFileSync } = await import('node:fs')
+  const edlSrc = readFileSync(new URL('../src/components/scene3d/layers/edlPass.ts', import.meta.url), 'utf8')
+  const sceneSrc = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
+  const pointersSrc = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
+  const sceneViewSrc = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
+
+  assert.match(edlSrc, /#include <colorspace_fragment>/)
+  const createMapIdx = sceneSrc.indexOf('createSavedMapLayer(displayMapFlat')
+  const explodeEffectIdx = sceneSrc.lastIndexOf('setCloudFloorExplode(pts.material')
+  assert.ok(createMapIdx > 0 && explodeEffectIdx > createMapIdx, 'setCloudFloorExplode effect must run after createSavedMapLayer')
+  assert.match(sceneSrc, /spinFallbackWheels\?\.\(forwardDelta\)/)
+  assert.match(pointersSrc, /directGo\?\.\(wx, wy, wz, mode\)/)
+  assert.equal((sceneViewSrc.match(/<CommandPalette\b/g) ?? []).length, 1, 'CommandPalette must be mounted only once')
+})

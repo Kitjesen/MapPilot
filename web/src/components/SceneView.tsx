@@ -267,7 +267,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [envelopeConfig, setEnvelopeConfig] = useState<{ session: string; shape: SafetyEnvelope | null; supportHeight: number | null } | null>(null)
   const [maps, setMaps] = useState<MapInfo[]>([])
   const [mapListStatus, setMapListStatus] = useState<'loading' | 'ready' | 'error'>('loading')
-  const [pointSize, setPointSize] = useState(0.10)
+  const [pointSize, setPointSize] = useState(0.18)
   const [cloudColorMode, setCloudColorMode] = useState<'structure' | 'height' | 'neutral'>('structure')
   const [edlEnabled, setEdlEnabled] = useState(true)
   const [explodedView, setExplodedView] = useState(false)
@@ -2054,6 +2054,10 @@ function SceneViewComponent(props: SceneViewProps) {
                   : navigationSelectionMode === 'route'
                     ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
+              onDirectGoal={!isMappingWorkspace && !isMappingSession && !isExplorationSession
+                && !observe && !goal.goalSendPending && navigationSelectionMode === 'single' && canScenePick
+                ? (x, y, z, mode) => { void goal.directGoToPoint(x, y, z, mode) }
+                : undefined}
               goalPickMode={goalPickMode}
               supportHeightM={navigationSupportHeight}
               activeFloorZ={activeFloorIndex !== null && mapFloors[activeFloorIndex] ? mapFloors[activeFloorIndex].z : null}
@@ -2341,12 +2345,6 @@ function SceneViewComponent(props: SceneViewProps) {
         danger
         onConfirm={() => void handleDeleteMap()}
         onCancel={() => setDeleteTarget(null)}
-      />
-
-      <CommandPalette
-        open={commandPaletteOpen}
-        commands={paletteCommands}
-        onClose={() => setCommandPaletteOpen(false)}
       />
 
       <ConfirmModal

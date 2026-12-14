@@ -45,10 +45,12 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
   materials.forEach(material => material.dispose())
 }
 
-export function createPoseMarker(): THREE.Group {
-  const group = new THREE.Group()
+export function createPoseMarker(): THREE.Group & { spinFallbackWheels?: (distanceDeltaM: number) => void } {
+  const group = new THREE.Group() as THREE.Group & { spinFallbackWheels?: (distanceDeltaM: number) => void }
   group.name = 'unidentified-robot-pose'
-  group.add(createQuadrupedAvatar())
+  const avatar = createQuadrupedAvatar()
+  group.add(avatar)
+  group.spinFallbackWheels = (distanceDeltaM: number) => avatar.spinWheels(distanceDeltaM)
   group.add(new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0),
     new THREE.Vector3(0.36, 0.14, 0), 0.36, 0x38bdf8, 0.095, 0.055))
   return group
