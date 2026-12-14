@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
@@ -8,6 +9,17 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 // Change ROBOT_HOST to your robot's IP for local development
 const ROBOT_HOST = process.env.ROBOT_HOST || 'localhost:5050'
 const APP_VERSION: string = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
+
+// Capture the source at build time. The gateway serving dist can be in another checkout.
+const { stdout: gitStatus } = spawnSync('git', [
+  '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--no-ahead-behind', '--', '.',
+], { cwd: new URL('.', import.meta.url), encoding: 'utf8', windowsHide: true })
+const branch = gitStatus?.match(/^# branch\.head (.+)$/m)?.[1]
+const revision = gitStatus?.match(/^# branch\.oid ([a-f0-9]{8})/m)?.[1]
+const webBuild = {
+  source: revision ? `${branch} @ ${revision}` : APP_VERSION,
+  modified: Boolean(gitStatus && /^[12u?] /m.test(gitStatus)),
+}
 
 const COMPRESSIBLE_EXTS = new Set(['.js', '.css', '.svg', '.woff2', '.glb'])
 const TEXT_EXTS = new Set(['.js', '.css', '.svg'])
@@ -115,6 +127,7 @@ export default defineConfig({
   plugins: [react(), precompressAssetsPlugin()],
   define: {
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(APP_VERSION),
+    __LINGTU_WEB_BUILD__: JSON.stringify(webBuild),
   },
   server: {
     port: 3000,

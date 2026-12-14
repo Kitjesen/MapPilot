@@ -51,6 +51,31 @@ Python and Web setup alone does not build `slamd`, `mapd`, or `navd`.
 Robot releases use the declared Linux target platform and architecture.
 Windows is a development and simulation target, not an implicit cross-compile host.
 
+### Verify the checkout used for a Windows run
+
+Use one integration checkout for the whole run. Open a shell at its root and
+call its own `.venv\Scripts\python.exe`. After switching branches, rebuild
+the Web app and any changed native executables in that checkout. Existing
+processes keep running the code they loaded at startup.
+
+```powershell
+.\scripts\dev\workspace.ps1
+.\scripts\dev\workspace.ps1 -Source src/decision/tasks/visual_dialogue.py
+```
+
+The first command shows the checkout, its Python package, the process
+listening on port 5050 and the configured Web directory. Supply `-Port` to
+inspect a different local endpoint. The second also compares one file in
+each checked-out branch, including uncommitted edits. Both commands are
+read-only. In the browser, **Settings → General → Web build** identifies the
+source when Vite started or built the page. It only describes the Web app.
+
+Hand off a change by its committed revision. Use
+`git branch -a --contains <commit>` to see which local or fetched branches include that commit.
+A cherry-picked or rewritten fix can have a different revision. Compare the
+file contents before reimplementing it. For shared branches, merge the source
+branch into the integration checkout so Git retains the relationship.
+
 ## Select the robot and mode
 
 The shared delivery workflow uses two Products:

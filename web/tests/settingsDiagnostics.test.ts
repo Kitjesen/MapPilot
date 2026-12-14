@@ -54,6 +54,7 @@ function settings(search = '') {
     },
   }).outputText, {
     exports,
+    __LINGTU_WEB_BUILD__: { source: 'dev/map @ 0123abcd', modified: true },
     document,
     window,
     URLSearchParams,
@@ -149,6 +150,11 @@ function click(view: View | null, name: string) {
   assert.ok(button, `missing button ${name}`)
   button.props.onClick?.()
 }
+
+test('general shows the web build and uncommitted web changes', () => {
+  const view = settings().render()
+  assert.match(label(view), /网页构建.*dev\/map @ 0123abcd.*含未提交改动/)
+})
 
 test('settings renders exactly 4 clean tabs and hides engineering tools without ?debug=1', () => {
   const ui = settings('')

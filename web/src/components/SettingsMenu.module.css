@@ -539,6 +539,7 @@
 
 .content .help {
   margin: 6px 0 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--hud-muted);
 }

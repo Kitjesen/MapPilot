@@ -63,9 +63,13 @@ work below. Domain decisions are distinct from repeated input validation.
 LingTu is an autonomous-navigation system for quadruped robots. Field targets
 are selected through the supported RobotConfig and RunPlan for each real
 platform; do not hard-code one robot model as the product target. The native
-field runtime uses the declared Linux/CycloneDDS platform contract. Python owns
-the Host framework and semantic/API layer; C++ owns field LiDAR, SLAM, maps,
-terrain, navigation, and driver hot paths.
+field runtime uses the pure-Rust Zenoh 1.x + SHM (`lingtu_zenoh_bus`, OMG
+XCDR1) cross-process data plane; historical `dds` names remain in CLI, config,
+and topic contracts, and CycloneDDS (`ddsc`) is linked only inside
+`lingtu_driver --features go2` for Unitree's external `unitree_sdk2`. Rust
+(`src/kernels/`) owns field LiDAR, SLAM, maps, terrain, navigation, recording,
+native gateway, and driver hot paths; Python owns the Host framework and
+semantic/API layer.
 
 Productization currently prioritizes the shared mapping -> map save/reload ->
 localization -> autonomous navigation workflow, including safe task termination.
@@ -83,7 +87,7 @@ Use the following terms with exactly one meaning:
 | `ProductControl` | The complete lifecycle transaction inside one fixed env. | Env switching or domain algorithms. |
 | `Host` | Managed Python application containing Gateway, Agent, adapters, and selected Modules. | Native process ownership. |
 | `Module` | Typed in-process Host runtime unit. | Cross-process lifecycle management. |
-| `DDS` | Native typed cross-process data plane. | Product policy or process lifecycle. |
+| `DDS` | Native typed cross-process data plane (implemented over Zenoh 1.x + SHM + XCDR1 via `lingtu_zenoh_bus`; legacy `dds` names retained). | Product policy or process lifecycle. |
 | `RobotConfig` | Static physical robot, device, and calibration data used by `real`. | Runtime mode selection. |
 | `Endpoint` | Concrete HTTP, DDS, or native-service access point. | An env or Product identity. |
 
@@ -144,13 +148,13 @@ imports. Machine-enforced ownership lives in
 | Sim direct-child execution | `src/lingtu/sim/process.py`, `src/lingtu/sim/identity.py` |
 | Host Module graph | `src/lingtu/assembly/host/`, `src/runtime/host.py` |
 | Physical devices and calibration | `config/robots/<vendor>/<model>/robot.yaml`, `config/devices.yaml` |
-| Native algorithms/services | Their owning C++ tree under `src/` |
+| Native algorithms/services | Their owning Rust crates under `src/kernels/` (and retained C++ seams under `src/`) |
 
 ## Runtime Safety Boundaries
 
-- Product sources are ROS-free. Use native typed DDS at process boundaries and
-  direct calls inside one C++ service. ROS surfaces are explicit compatibility
-  paths only.
+- Product sources are ROS-free. Use native typed Zenoh/XCDR1 (`lingtu_zenoh_bus`)
+  at process boundaries and direct calls inside one native service. ROS surfaces
+  are explicit compatibility paths only.
 - In `real`, native navigation owns final motion arbitration. Only
   `lingtu-driver` may forward the checked command to Brainstem. Do not bypass
   planning, safety, or the declared command owner.
@@ -170,7 +174,7 @@ imports. Machine-enforced ownership lives in
   `/nav/traversability`, and save-time pruning owns persistent-map cleanup.
   Python map layers are development/simulation fallbacks and must not compete
   with field owners.
-- The real `nav` Product consumes native C++ SLAM status through its adapter.
+- The real `nav` Product consumes native `slamd` status through its adapter.
   Do not switch it to a managed localizer without intentionally changing
   process and sensor ownership.
 - A local test does not prove simulation; simulation does not prove the field;
