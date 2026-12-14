@@ -11,6 +11,7 @@ export interface GoalConfirmCardProps {
   pendingGoalPreview: PlanPreviewResponse | null
   pendingGoalStatus: GoalMarkerStatus
   robotZ: number
+  robotFloorLabel?: string | null
   floorLabel?: string | null
   showGoalZ?: boolean
   selectedGoalDistance: number | null
@@ -51,7 +52,7 @@ export interface GoalConfirmCardProps {
 
 export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmCardProps) {
   const {
-    pendingGoal, plannedGoal, pendingGoalPreview, pendingGoalStatus, robotZ, floorLabel = null, showGoalZ = false,
+    pendingGoal, plannedGoal, pendingGoalPreview, pendingGoalStatus, robotZ, robotFloorLabel = null, floorLabel = null, showGoalZ = false,
     selectedGoalDistance, previewDistance, previewCurrent, previewDisabledReason,
     goalPreviewPending, goalPreviewError, goalPreviewMessage, goalSendPending,
     goalHeadingEditing, goalYaw, goalMaxSpeed, goalAcceptanceRadius, canSendGoal,
@@ -108,8 +109,13 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
           <Target size={15} className={styles.goalFocusIcon} aria-hidden="true" />
           <span>新目标</span>
           <span className={styles.goalCoordChip}>
-            {floorLabel ? `${floorLabel} · ` : ''}X {pendingGoal.x.toFixed(2)} · Y {pendingGoal.y.toFixed(2)}
-            {typeof pendingGoal.z === 'number' && (showGoalZ || Math.abs(pendingGoal.z - robotZ) > 0.15) ? ` · Z ${pendingGoal.z.toFixed(2)}` : ''}
+            {floorLabel && robotFloorLabel && robotFloorLabel !== floorLabel
+              ? `${robotFloorLabel} → ${floorLabel} · `
+              : floorLabel ? `${floorLabel} · ` : ''}
+            X {pendingGoal.x.toFixed(2)} · Y {pendingGoal.y.toFixed(2)}
+            {typeof pendingGoal.z === 'number' && (showGoalZ || Math.abs(pendingGoal.z - robotZ) > 0.15)
+              ? ` · Z ${pendingGoal.z.toFixed(2)}${Math.abs(pendingGoal.z - robotZ) >= 0.4 ? ` (Δ${pendingGoal.z - robotZ >= 0 ? '+' : ''}${(pendingGoal.z - robotZ).toFixed(1)}m)` : ''}`
+              : ''}
           </span>
         </button>
         {selectedGoalDistance !== null && (

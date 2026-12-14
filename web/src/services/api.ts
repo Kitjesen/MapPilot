@@ -1754,7 +1754,35 @@ export async function fetchRecordingCatalog(): Promise<RecordingCatalogResponse>
 }
 
 export async function fetchRecordingStreams(): Promise<RecordingStreamsResponse> {
-  return fetchJson<RecordingStreamsResponse>('/api/v1/recordings/streams')
+  const raw = await fetchJson<RecordingStreamsResponse & {
+    zenoh_live?: boolean
+    streams?: Array<{ topic?: string; active?: boolean; age_ms?: number | null; rate_hz?: number; bytes_per_second?: number; message_count?: number }>
+    ts?: number
+  }>('/api/v1/recordings/streams')
+  if (Array.isArray(raw.topics)) return raw
+  // Normalize Rust gateway { available, zenoh_live, streams: [{ topic, active, age_ms }] } payload.
+  const streams = Array.isArray(raw.streams) ? raw.streams : []
+  const topics = streams
+    .filter((item): item is typeof item & { topic: string } => typeof item?.topic === 'string' && item.topic.length > 0)
+    .map(item => ({
+      topic: item.topic,
+      type_name: '',
+      message_count: typeof item.message_count === 'number' ? item.message_count : (item.active ? 1 : 0),
+      bytes_received: 0,
+      rate_hz: typeof item.rate_hz === 'number' ? item.rate_hz : (item.active ? 1 : 0),
+      bytes_per_second: typeof item.bytes_per_second === 'number' ? item.bytes_per_second : 0,
+      last_sample_age_ms: typeof item.age_ms === 'number' && Number.isFinite(item.age_ms) ? item.age_ms : null,
+      source_time_ns: null,
+      preview: {},
+    }))
+  const available = Boolean(raw.available && raw.zenoh_live !== false)
+  return {
+    ok: raw.ok !== false,
+    available,
+    state: raw.state ?? (available ? 'observing' : 'unavailable'),
+    snapshot_age_ms: typeof raw.snapshot_age_ms === 'number' ? raw.snapshot_age_ms : 0,
+    topics,
+  }
 }
 
 export async function fetchRecordingSeries(sessionId: string, query: RecordingSeriesQuery, signal?: AbortSignal): Promise<RecordingSeriesResponse> {

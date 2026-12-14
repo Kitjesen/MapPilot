@@ -15,6 +15,7 @@ export interface SavedCloudOptions {
   chunkRadius?: number
   maxPoints?: number
   streamChunks?: boolean
+  refreshToken?: number
 }
 
 type LoadedCloud = {
@@ -44,7 +45,8 @@ export function useSavedCloud(
   const chunkRadius = options.chunkRadius
   const maxPoints = options.maxPoints
   const useChunks = options.streamChunks ?? (focus !== undefined || lod === 'preview')
-  const key = lod === 'full' ? `${name}:${epoch ?? ''}` : `${name}:${epoch ?? ''}:${lod}`
+  const refreshSuffix = options.refreshToken ? `:r${options.refreshToken}` : ''
+  const key = lod === 'full' ? `${name}:${epoch ?? ''}${refreshSuffix}` : `${name}:${epoch ?? ''}:${lod}${refreshSuffix}`
   const cached = cache.get(key)
   let requestedFocus = chunkRequest?.key === key ? chunkRequest.focus : null
   const referenceFocus = requestedFocus ?? cached?.chunkCenter ?? null

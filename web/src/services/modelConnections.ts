@@ -49,8 +49,8 @@ async function request(url: string, method = 'GET', body?: object) {
   const data = await response.json().catch(() => null)
   if (!response.ok) {
     const reason = data?.detail?.reason ?? data?.error ?? data?.message
-    throw new Error(reason === 'agent_unavailable' ? '当前运行服务未启用对话功能，请先启动支持对话的运行模式。'
-      : typeof reason === 'string' ? reason : `连接服务暂不可用（HTTP ${response.status}）`)
+    throw new Error(reason === 'agent_unavailable' ? '对话未启用'
+      : typeof reason === 'string' ? reason : '连接失败')
   }
   return data
 }
@@ -75,10 +75,10 @@ export async function cancelCodexLogin(id: string) { return login(await request(
 export async function disconnectCodex() { return connection(await request(path, 'DELETE')) }
 export async function getAcpProviders(): Promise<AcpProviderStatus[]> {
   const value = await request('/api/v1/agent/providers')
-  if (!value || !Array.isArray(value.providers)) throw new Error('Agent 提供商状态无效')
+  if (!value || !Array.isArray(value.providers)) throw new Error('模型服务状态无效')
   return value.providers.map((item: AcpProviderStatus) => {
     if (typeof item?.id !== 'string' || item.kind !== 'acp' || typeof item.available !== 'boolean'
-      || typeof item.command_env !== 'string' || !Array.isArray(item.args)) throw new Error('Agent 提供商状态无效')
+      || typeof item.command_env !== 'string' || !Array.isArray(item.args)) throw new Error('模型服务状态无效')
     return item
   })
 }

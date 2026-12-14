@@ -17,7 +17,7 @@ import type {
 } from '../types'
 import * as api from '../services/api'
 import { isObservationMode } from '../services/observationMode.ts'
-import { navigationSupportHeightFromRunPlan, sceneGoalHeight } from '../services/navigationPreview.ts'
+import { navigationSupportHeightFromRunPlan, resolveSupportHeightM, sceneGoalHeight } from '../services/navigationPreview.ts'
 import { mappingObservationPointAt, resolveMappingObservation } from '../services/mappingObservation.ts'
 import {
   activeMapRelocalizationTarget,
@@ -53,8 +53,10 @@ import { cloudColorRange } from '../services/cloudHeightColor.ts'
 import { fetchMapSceneAssets, type MapSceneAssets } from '../services/sceneAssets.ts'
 import { cloudFramesShareCoordinateEpoch, savedMapNeedsSceneRebind } from '../workers/cloudDecoderCore.ts'
 import { useMapSaves } from '../hooks/useMapSaves.ts'
+import { useNoGo } from '../hooks/useNoGo.ts'
 import { useGoalPreview } from '../hooks/useGoalPreview.ts'
 import { supportsWebTeleop } from '../services/teleopControl.ts'
+import type { ModeSnapshot } from '../services/modeControl.ts'
 import { deriveModeCapabilities } from '../services/modeCapabilities.ts'
 import { formatRelocalizationShortLabel, mapLocalizationLabel, mapLocalizationState, readRelocalizationProgress } from '../services/mapLabel.ts'
 import { LOCAL_PLANNER_DIAGNOSTICS_POLL_MS, localPlannerSampleWarning } from '../services/localPlannerDiagnostics'
@@ -101,6 +103,7 @@ const CameraPip = lazy(() => import('./scene/CameraPip.tsx'))
 const SceneToolsDrawer = lazy(() => import('./scene/SceneToolsDrawer.tsx'))
 
 const EMPTY_PATH: PathPoint[] = []
+const UNAVAILABLE_RASTER = { status: 'unavailable' as const, message: '未启用' }
 const EGO_CAUSAL_ESTOP: EgoCausalStatus = { label: '急停已锁', tone: 'danger' }
 const EGO_CAUSAL_PAUSED: EgoCausalStatus = { label: '任务暂停', tone: 'neutral' }
 const EGO_CAUSAL_RECOVERING: EgoCausalStatus = { label: '脱困避让', tone: 'amber' }
@@ -174,6 +177,7 @@ interface SceneViewProps {
   onNavigateMap?: (name: string) => void
   productSwitchAllowed: boolean
   productSwitchReason: string
+  modeSnapshot?: ModeSnapshot | null
   onMapEditorExitGuardChange?: (guard: ((proceed: () => void) => void) | null) => void
   agentGoalPreview?: AgentGoalPreview | null
   agentRecipePoints?: readonly AgentRecipeSpatialMarker[]
@@ -191,7 +195,7 @@ function SceneViewComponent(props: SceneViewProps) {
     onTaskPanelMount, onMissionPanelMount, sseState, showToast, locale, motionStartAllowed,
     motionStartBlockedReason, instructionActive, onElevationSubscriptionChange,
     onOpenSavedMap, initialRoute, onRouteSaved, onStartMapping, onNavigateMap, productSwitchAllowed,
-    productSwitchReason, agentGoalPreview = null, agentRecipePoints, focusRequest = null, notificationBell = null,
+    productSwitchReason, modeSnapshot = null, agentGoalPreview = null, agentRecipePoints, focusRequest = null, notificationBell = null,
     canFollow = false, followActive = false, followBusy = false, onToggleFollow,
   } = props
 
@@ -213,6 +217,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const cameraToggleRef = useRef<HTMLButtonElement>(null)
   const mapListRequestInFlight = useRef(false)
+  const mapListRefreshPending = useRef(false)
   const saveStartedAt = useRef(0)
   const saveWaitAbortRef = useRef<AbortController | null>(null)
   const activeSaveOpRef = useRef<string | null>(null)
@@ -280,7 +285,8 @@ function SceneViewComponent(props: SceneViewProps) {
   const [savedRoutes, setSavedRoutes] = useState<InspectionRoute[]>([])
   const [quickRelocPick, setQuickRelocPick] = useState(false)
   const [quickRelocPending, setQuickRelocPending] = useState(false)
-  const [pickedRelocPoint, setPickedRelocPoint] = useState<{ x: number; y: number; nonce: number } | null>(null)
+  const [pickedRelocPoint, setPickedRelocPoint] = useState<{ x: number; y: number; z?: number; nonce: number } | null>(null)
+  const clearPickedRelocPoint = useCallback(() => setPickedRelocPoint(null), [])
   const [isTopView, setIsTopView] = useState(false)
   const [contextMenu, setContextMenu] = useState<SceneContextMenuHit | null>(null)
   const [agentPreviewPath, setAgentPreviewPath] = useState<PathPoint[] | undefined>(undefined)
@@ -333,15 +339,8 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [])
   useEffect(() => cancelLayerDismiss, [inspectorOpen, cancelLayerDismiss])
 
-  const leaveLayers = useCallback((event: ReactPointerEvent) => {
-    if (event.pointerType !== 'mouse' || !inspectorOpen) return
-    if (event.buttons !== 0) return
-    if (inspectorPanelRef.current?.contains(document.activeElement)) return
-    cancelLayerDismiss()
-    const next = event.relatedTarget instanceof Node ? event.relatedTarget : null
-    if (next && (layerTriggerRef.current?.contains(next) || inspectorPanelRef.current?.contains(next))) return
-    layerDismissTimer.current = setTimeout(() => setInspectorOpen(false), 380)
-  }, [cancelLayerDismiss, inspectorOpen])
+  // Keep SceneInspector open until explicitly dismissed via button, Escape, or canvas click.
+  const leaveLayers = useCallback((_event: ReactPointerEvent) => { void _event }, [])
 
   const openWorkspaceTool = useCallback((tool: 'maps' | 'locations' | 'localization') => {
     setWorkspaceTool(tool)
@@ -396,12 +395,25 @@ function SceneViewComponent(props: SceneViewProps) {
     onFrame: scanCloudStream.emit,
     stateSyncMs: 2500,
   }), [scanCloudStream])
-  const localCloud = useBinaryCloud('/ws/cloud', '/api/v1/map/points?max_points=60000', 4)
-  const liveMappingActive = sseState.session?.product === 'map'
-    || sseState.session?.runtime_mode === 'map'
-    || sseState.session?.mode === 'mapping'
-    || sseState.mode?.mode === 'map'
+  const resolvedMode = modeSnapshot ?? sseState.mode
+  const earlyProduct = resolvedMode?.mode ?? sseState.session?.runtime_mode ?? sseState.session?.product
+  const liveMappingActive = earlyProduct === 'map' || sseState.session?.mode === 'mapping'
   const showGlobalMapping = liveMappingActive && mappingView === 'global'
+  const earlyActiveMap = liveMappingActive
+    ? sseState.session?.active_map
+    : (resolvedMode ? resolvedMode.active_map : sseState.session?.active_map)
+  const savedMapReadyForScene = Boolean(
+    earlyActiveMap
+    && shouldShowSavedMapForProduct(earlyProduct)
+    && savedMapCloud?.mapName === earlyActiveMap
+    && savedMapCloud.points.length >= 3,
+  )
+  const localCloudActive = !showGlobalMapping && !savedMapReadyForScene
+  const localCloud = useBinaryCloud(
+    localCloudActive ? '/ws/cloud' : null,
+    localCloudActive ? '/api/v1/map/points?max_points=60000' : null,
+    4,
+  )
   const globalCloud = useBinaryCloud(null,
     showGlobalMapping ? '/api/v1/map/global/points?max_points=120000&format=binary' : null, 1)
   const cloud = showGlobalMapping ? globalCloud : localCloud
@@ -455,21 +467,44 @@ function SceneViewComponent(props: SceneViewProps) {
   const nativeProduct = nativeStatus?.native_product as { product_session_id?: string; session_id?: string } | undefined
   const nativeSession = nativeProduct?.product_session_id ?? nativeProduct?.session_id ?? ''
   const safetyEnvelope = nativeFresh && envelopeConfig?.session === nativeSession ? envelopeConfig.shape : null
-  const navigationSupportHeight = envelopeConfig?.session === nativeSession ? envelopeConfig.supportHeight : null
+  const rawSupportHeight = envelopeConfig?.session === nativeSession ? envelopeConfig.supportHeight : null
+  const navigationSupportHeight = resolveSupportHeightM(rawSupportHeight, robotModel)
 
   useEffect(() => {
     if (!sseState.connected || !nativeSession) return
     let disposed = false
-    void api.fetchRuntimeDataflow().then(data => {
-      if (disposed) return
-      if (data.runtime_boundary.product_session_id !== nativeSession) { setEnvelopeConfig(null); return }
-      setEnvelopeConfig({
-        session: nativeSession,
-        shape: safetyEnvelopeFromRunPlan(data.run_plan),
-        supportHeight: navigationSupportHeightFromRunPlan(data.run_plan),
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let attempts = 0
+    const loadDataflow = () => {
+      void api.fetchRuntimeDataflow().then(data => {
+        if (disposed) return
+        if (data.runtime_boundary.product_session_id !== nativeSession) {
+          setEnvelopeConfig(null)
+          if (attempts < 4 && typeof setTimeout === 'function') {
+            attempts += 1
+            retryTimer = setTimeout(loadDataflow, 600)
+          }
+          return
+        }
+        setEnvelopeConfig({
+          session: nativeSession,
+          shape: safetyEnvelopeFromRunPlan(data.run_plan),
+          supportHeight: navigationSupportHeightFromRunPlan(data.run_plan),
+        })
+      }).catch(() => {
+        if (disposed) return
+        setEnvelopeConfig(null)
+        if (attempts < 4 && typeof setTimeout === 'function') {
+          attempts += 1
+          retryTimer = setTimeout(loadDataflow, 600)
+        }
       })
-    }).catch(() => { if (!disposed) setEnvelopeConfig(null) })
-    return () => { disposed = true }
+    }
+    loadDataflow()
+    return () => {
+      disposed = true
+      if (retryTimer !== null && typeof clearTimeout === 'function') clearTimeout(retryTimer)
+    }
   }, [nativeSession, sseState.connected])
 
   const sseGlobalPath = useMemo<PathPoint[]>(() => (
@@ -510,9 +545,9 @@ function SceneViewComponent(props: SceneViewProps) {
   const slamDiag = sseState.slamDiag?.data ?? {}
   const session = sseState.session
   const saveBlockedReason = mapSaveBlockedReason(session)
-  const currentProduct = sseState.mode?.mode ?? session?.runtime_mode ?? session?.product
+  const currentProduct = resolvedMode?.mode ?? session?.runtime_mode ?? session?.product
   const avoidModeActive = currentProduct === 'teleop_avoid'
-    || (currentProduct === 'map' && (sseState.mode?.teleop_avoid ?? session?.teleop_avoid) !== false)
+    || (currentProduct === 'map' && (resolvedMode?.teleop_avoid ?? session?.teleop_avoid) !== false)
   const latestLocalPath = sseState.motionTelemetry?.getSnapshot().localPath ?? sseState.localPath
   const requestedMotion = hasRequestedTeleopMotion({
     connected: sseState.connected,
@@ -527,7 +562,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const mappingNotice = (sseState.connected ? mappingFailureNotice(currentProduct, slamDiag) : null) ?? capacityNotice
   const activeMap = currentProduct === 'map'
     ? session?.active_map
-    : (sseState.mode ? sseState.mode.active_map : session?.active_map)
+    : (resolvedMode ? resolvedMode.active_map : session?.active_map)
   const activeMapName = activeMap ?? null
   const trailKey = sceneTrailStorageKey(activeMap, poseEpoch)
   const trail = trailState.key === trailKey ? trailState.points : []
@@ -583,6 +618,22 @@ function SceneViewComponent(props: SceneViewProps) {
     if (cloudHeightMode !== 'fixed' || fixedHeightBase === null) return
     setFixedCloudHeight(current => current?.epoch === cloudHeightKey ? current : { epoch: cloudHeightKey, z: fixedHeightBase, input: fixedHeightBase.toFixed(2) })
   }, [cloudHeightMode, cloudHeightKey, fixedHeightBase])
+  const prevMapContextRef = useRef<string | null>(null)
+  useEffect(() => {
+    const contextKey = `${activeMapName ?? ''}|${currentProduct ?? ''}`
+    if (prevMapContextRef.current === null) {
+      prevMapContextRef.current = contextKey
+      return
+    }
+    if (prevMapContextRef.current === contextKey) return
+    prevMapContextRef.current = contextKey
+    setCloudHeightModePreference(null)
+    setFixedCloudHeight(null)
+    setSavedRoutes([])
+    setLocationsOverride(null)
+    setSaveStatus(null)
+    setFollowRobot(true)
+  }, [activeMapName, currentProduct])
   const colorHeightRange = useMemo(() => cloudMinZ !== null && cloudMaxZ !== null ? { min: cloudMinZ, max: cloudMaxZ } : mapColorHeightRange, [cloudMinZ, cloudMaxZ, mapColorHeightRange])
   const cloudHeightDomain = useMemo(() => {
     let min = -3, max = 3
@@ -594,6 +645,14 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [savedMapForScene?.points])
 
   const mapFloors = useMemo(() => detectMapFloors(savedMapForScene?.points), [savedMapForScene?.points])
+  const robotFloorLabel = useMemo(
+    () => (poseAvailable ? matchFloorLabel(robotZ, mapFloors, navigationSupportHeight) : null),
+    [mapFloors, navigationSupportHeight, poseAvailable, robotZ],
+  )
+  const robotFloorIndex = useMemo(() => {
+    if (!robotFloorLabel) return null
+    return mapFloors.find(floor => floor.label === robotFloorLabel)?.index ?? null
+  }, [mapFloors, robotFloorLabel])
   const activeFloorIndex = useMemo(() => {
     if (cloudHeightMode !== 'fixed' || cloudMinZ === null || cloudMaxZ === null || mapFloors.length < 2) return null
     const matching = mapFloors.filter(floor => floor.z >= cloudMinZ - 0.1 && floor.z <= cloudMaxZ + 0.1)
@@ -605,6 +664,7 @@ function SceneViewComponent(props: SceneViewProps) {
       return
     }
     const mid = (floor.minZ + floor.maxZ) / 2
+    setFollowRobot(false)
     setCloudHeightModePreference('fixed')
     setFixedCloudHeight({
       epoch: cloudHeightKey,
@@ -613,30 +673,18 @@ function SceneViewComponent(props: SceneViewProps) {
       below: mid - floor.minZ,
       above: floor.maxZ - mid,
     })
+    scene3DRef.current?.focusFloor(floor.z)
   }, [cloudHeightKey])
   const pickingPlaneZ = useMemo(() => {
-    const support = navigationSupportHeight ?? 0.48
+    const support = navigationSupportHeight
     if (cloudHeightMode === 'fixed' && activeFloorIndex !== null && mapFloors[activeFloorIndex]) {
       return mapFloors[activeFloorIndex].z + support
     }
     if (cloudHeightMode === 'fixed' && cloudMinZ !== null) {
       return cloudMinZ + 0.25 + support
     }
-    if (mapFloors.length >= 2 && poseAvailable) {
-      const robotSurfaceZ = robotZ - support
-      let nearest = mapFloors[0]
-      let bestDiff = Math.abs(robotSurfaceZ - nearest.z)
-      for (let i = 1; i < mapFloors.length; i++) {
-        const diff = Math.abs(robotSurfaceZ - mapFloors[i].z)
-        if (diff < bestDiff) {
-          bestDiff = diff
-          nearest = mapFloors[i]
-        }
-      }
-      if (bestDiff > 0.35) return nearest.z + support
-    }
     return null
-  }, [activeFloorIndex, cloudHeightMode, cloudMinZ, mapFloors, navigationSupportHeight, poseAvailable, robotZ])
+  }, [activeFloorIndex, cloudHeightMode, cloudMinZ, mapFloors, navigationSupportHeight])
 
   const routeDraftIdentity = useMemo<RouteDraftIdentity | null>(() => {
     const activeRecord = maps.find(map => map.name === activeMapName && map.is_active)
@@ -659,6 +707,19 @@ function SceneViewComponent(props: SceneViewProps) {
         : !poseAvailable ? '等待地图位姿' : ''
 
   const disableFollowRobot = useCallback(() => setFollowRobot(false), [])
+  const handleGoalConfirmed = useCallback(() => {
+    setFollowRobot(true)
+    if (
+      cloudHeightMode === 'fixed'
+      && poseAvailable
+      && (
+        (cloudMinZ !== null && robotZ < cloudMinZ)
+        || (cloudMaxZ !== null && robotZ > cloudMaxZ)
+      )
+    ) {
+      setCloudHeightModePreference('all')
+    }
+  }, [cloudHeightMode, cloudMaxZ, cloudMinZ, poseAvailable, robotZ])
   const goal = useGoalPreview({
     mapOdom, poseAvailable, robotX, robotY, robotZ, hasGoal, observe,
     isMappingWorkspace, isMappingSession, isExplorationSession, navigationSelectionMode,
@@ -666,7 +727,7 @@ function SceneViewComponent(props: SceneViewProps) {
     motionStartAllowed, motionStartBlockedReason,
     sessionResetKey: `${activeMapName ?? ''}:${showSavedMapInScene}:${session?.product_session_id ?? ''}`,
     connectionResetKey: `${activeMapName ?? ''}:${showSavedMapInScene}:${session?.product_session_id ?? ''}:${sseState.connected}`,
-    locale, showToast, onSelectFollowOff: disableFollowRobot,
+    locale, showToast, onSelectFollowOff: disableFollowRobot, onGoalConfirmed: handleGoalConfirmed,
   })
   const { clearPendingGoal, setGoalHeadingEditing } = goal
 
@@ -743,25 +804,40 @@ function SceneViewComponent(props: SceneViewProps) {
   const elevationState = useMemo<ElevationLayerState>(() => (
     layers.elevation
       ? resolveElevationLayer(sseState.mapScene, { nowS: rasterNowS, savedMapFrameId: savedMapForScene?.frameId })
-      : { status: 'unavailable', message: '未启用' }
+      : UNAVAILABLE_RASTER
   ), [layers.elevation, rasterNowS, savedMapForScene?.frameId, sseState.mapScene])
   const nativeTraversabilityState = useMemo<NativeTraversabilityLayerState>(() => (
     layers.nativeTraversability
       ? resolveNativeTraversabilityLayer(sseState.nativeTraversability, {
         nowS: rasterNowS, allowedFrameIds: [sseState.mapScene?.frame_id, savedMapForScene?.frameId],
       })
-      : { status: 'unavailable', message: '未启用' }
+      : UNAVAILABLE_RASTER
   ), [layers.nativeTraversability, rasterNowS, savedMapForScene?.frameId, sseState.nativeTraversability, sseState.mapScene?.frame_id])
   const localPlannerSampleWarningText = localPlannerSampleWarning(localPlannerSnapshot)
-  const savedLocations = locationsOverride ?? sseState.locations?.locations ?? []
+  const savedLocations = useMemo(() => {
+    const raw = locationsOverride ?? sseState.locations?.locations ?? []
+    return activeMapName
+      ? raw.filter(loc => !loc.map_id || loc.map_id === activeMapName)
+      : raw
+  }, [activeMapName, locationsOverride, sseState.locations?.locations])
+  const noGoState = useNoGo(showSavedMapInScene ? (activeMapName ?? undefined) : undefined, activeMapContentEpoch)
 
   const loadMaps = useCallback(async () => {
-    if (mapListRequestInFlight.current) return
+    if (mapListRequestInFlight.current) {
+      mapListRefreshPending.current = true
+      return
+    }
     mapListRequestInFlight.current = true
     setMapListStatus('loading')
     try { setMaps(await api.fetchMaps()); setMapListStatus('ready') }
     catch { setMapListStatus('error') }
-    finally { mapListRequestInFlight.current = false }
+    finally {
+      mapListRequestInFlight.current = false
+      if (mapListRefreshPending.current) {
+        mapListRefreshPending.current = false
+        void loadMaps()
+      }
+    }
   }, [])
 
   useEffect(() => { if (!observe) void loadMaps() }, [activeMapName, loadMaps, observe, session?.product_session_id, sseState.connected])
@@ -906,7 +982,7 @@ function SceneViewComponent(props: SceneViewProps) {
     setLayers(prev => (prev.cloud && !prev.splatScene && !prev.structuralMesh)
       ? prev
       : { ...prev, cloud: true, splatScene: false, structuralMesh: false })
-  }, [activeMapName, showSavedMapInScene, session?.product_session_id, sseState.connected])
+  }, [activeMapName, showSavedMapInScene, session?.product_session_id])
 
   useEffect(() => {
     if (!showSavedMapInScene || !savedMapForScene || savedMapForScene.points.length < 3) return
@@ -1082,14 +1158,23 @@ function SceneViewComponent(props: SceneViewProps) {
     finally { setRouteActionPending(null) }
   }, [routeActionPending, routeTaskId, showToast, sseState.connected])
 
-  const handleSceneRelocalize = useCallback(async (x: number, y: number) => {
+  const handleSceneRelocalize = useCallback(async (x: number, y: number, z?: number, mode: GoalPickMode = 'plane') => {
     if (quickRelocPending) return
     if (!savedMapRelocalizeSupported) { showToast(relocalizeUnavailableMessage, 'error'); return }
     const mapName = activeMapRelocalizationTarget(session, sseState.mode)
     if (!mapName) { showToast('请先加载地图', 'error'); return }
-    const seed = sceneRelocalizationSeed(x, y, mapOdom)
+    const pickedBodyZ = typeof z === 'number' && Number.isFinite(z)
+      ? (mode === 'surface' ? z + navigationSupportHeight : z)
+      : undefined
+    // When manual localization drawer is open (without quick-reloc mode), populate the form instead of firing silently.
+    if (workspaceTool === 'localization' && drawerOpen && !quickRelocPick) {
+      setPickedRelocPoint({ x, y, z: pickedBodyZ, nonce: Date.now() })
+      showToast(`已填入重定位点 (${x.toFixed(2)}, ${y.toFixed(2)})`, 'info')
+      return
+    }
+    const seed = sceneRelocalizationSeed(x, y, mapOdom, pickedBodyZ)
     if (!seed) {
-      setPickedRelocPoint({ x, y, nonce: Date.now() })
+      setPickedRelocPoint({ x, y, z: pickedBodyZ, nonce: Date.now() })
       setWorkspaceTool('localization')
       setDrawerOpen(true)
       setQuickRelocPick(false)
@@ -1104,7 +1189,7 @@ function SceneViewComponent(props: SceneViewProps) {
       showToast(res.message || '重定位已受理', 'success')
     } catch (e: unknown) { showToast(`重定位: ${e instanceof Error ? e.message : String(e)}`, 'error') }
     finally { setQuickRelocPending(false) }
-  }, [quickRelocPending, savedMapRelocalizeSupported, relocalizeUnavailableMessage, session, sseState.mode, mapOdom, showToast])
+  }, [drawerOpen, mapOdom, navigationSupportHeight, quickRelocPending, quickRelocPick, relocalizeUnavailableMessage, savedMapRelocalizeSupported, session, showToast, sseState.mode, workspaceTool])
 
   const handleQuickGlobalRelocalize = useCallback(async () => {
     if (quickRelocPending) return
@@ -1172,9 +1257,43 @@ function SceneViewComponent(props: SceneViewProps) {
     scene3DRef.current?.fitMap()
   }, [])
 
+  const handleZoomIn = useCallback(() => { scene3DRef.current?.zoomIn() }, [])
+  const handleZoomOut = useCallback(() => { scene3DRef.current?.zoomOut() }, [])
+
+  const handleDeleteSavedRoute = useCallback(async (route: InspectionRoute) => {
+    try {
+      await api.deleteInspectionRoute(route.id, route.map_id ?? activeMapName)
+      setSavedRoutes(prev => prev.filter(item => item.id !== route.id))
+      if (routeDraft.source?.id === route.id) {
+        setRouteDraft(EMPTY_ROUTE_DRAFT)
+        setSavedDraftRoute(null)
+        setRouteStartIntent(null)
+        setRouteName('连续点路线')
+      }
+      showToast(`已删除路线「${route.name || route.id}」`, 'success')
+    } catch (error: unknown) {
+      showToast(api.formatCommandError(error, '删除路线失败'), 'error')
+    }
+  }, [activeMapName, routeDraft.source?.id, showToast])
+
+  const handleFocusRoutePoint = useCallback((x: number, y: number, z: number) => {
+    setFollowRobot(false)
+    if (cloudHeightMode === 'fixed' && (
+      (cloudMinZ !== null && z - navigationSupportHeight < cloudMinZ)
+      || (cloudMaxZ !== null && z - navigationSupportHeight > cloudMaxZ)
+    )) {
+      const targetFloor = mapFloors.find(floor => {
+        const surfaceZ = z - navigationSupportHeight
+        return Math.abs(surfaceZ - floor.z) < 0.65
+      })
+      handleSelectFloor(targetFloor ?? null)
+    }
+    scene3DRef.current?.focusPoint(x, y, z - navigationSupportHeight)
+  }, [cloudHeightMode, cloudMaxZ, cloudMinZ, handleSelectFloor, mapFloors, navigationSupportHeight])
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || teleopMode) return
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target as HTMLElement | null
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
       if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return
@@ -1192,7 +1311,7 @@ function SceneViewComponent(props: SceneViewProps) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [teleopMode, handleRecenterRobot, handleToggleTopView, handleFitMap])
+  }, [handleRecenterRobot, handleToggleTopView, handleFitMap])
 
   const handleClearTrail = useCallback(() => {
     trailBufferRef.current = { key: trailKey, points: [] }
@@ -1404,6 +1523,10 @@ function SceneViewComponent(props: SceneViewProps) {
     })
   }, [])
   const handleHudOpenLocalizationDrawer = useCallback(() => openWorkspaceTool('localization'), [openWorkspaceTool])
+  const handleHudOpenLocationsDrawer = useCallback(() => openWorkspaceTool('locations'), [openWorkspaceTool])
+  const handleToggleSavedMapVisibility = useCallback(() => {
+    setLayers(prev => ({ ...prev, cloud: !prev.cloud }))
+  }, [])
 
   const egoCausalStatus = useMemo<EgoCausalStatus | null>(() => {
     if (sseState.safetyState?.estop) return EGO_CAUSAL_ESTOP
@@ -1470,13 +1593,13 @@ function SceneViewComponent(props: SceneViewProps) {
               savedMapRelocalizeSupported={savedMapRelocalizeSupported}
               relocalizeUnavailableMessage={relocalizeUnavailableMessage}
               pickedRelocPoint={pickedRelocPoint}
-              onPickedRelocPointConsumed={() => setPickedRelocPoint(null)}
+              onPickedRelocPointConsumed={clearPickedRelocPoint}
               requiredSavedMapLod={requiredSavedMapLod}
               savedMapChunkFocus={savedMapChunkFocus}
               locale={locale}
               showToast={showToast}
               onClose={() => setDrawerOpen(false)}
-              onClearSavedMap={() => setSavedMapCloud(undefined)}
+              onClearSavedMap={handleToggleSavedMapVisibility}
               onSelectTool={tool => setWorkspaceTool(tool)}
               onLoadMaps={loadMaps}
               onContinueSave={(name, existing) => void confirmSaveMap(name, existing)}
@@ -1587,11 +1710,15 @@ function SceneViewComponent(props: SceneViewProps) {
               onGlobalRelocalize={handleHudGlobalRelocalize}
               onToggleQuickReloc={handleHudToggleQuickReloc}
               onOpenLocalizationDrawer={handleHudOpenLocalizationDrawer}
+              onOpenLocationsDrawer={handleHudOpenLocationsDrawer}
               onRecenterRobot={handleRecenterRobot}
               onToggleTopView={handleToggleTopView}
               onFitMap={handleFitMap}
+              onZoomIn={handleZoomIn}
+              onZoomOut={handleZoomOut}
               mapFloors={mapFloors}
               activeFloorIndex={activeFloorIndex}
+              robotFloorIndex={robotFloorIndex}
               onSelectFloor={handleSelectFloor}
               notificationBell={notificationBell}
             />
@@ -1629,6 +1756,7 @@ function SceneViewComponent(props: SceneViewProps) {
               )}
               savedMapVisible={layers.cloud}
               sceneAssets={showSavedMapInScene ? sceneAssets : null}
+              noGoRegions={showSavedMapInScene ? noGoState.map?.regions : undefined}
               cloudColorRange={colorHeightRange}
               mapEdit={null}
               cloudMaxZ={cloudMaxZ}
@@ -1671,9 +1799,13 @@ function SceneViewComponent(props: SceneViewProps) {
                     ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
               goalPickMode={goalPickMode}
+              supportHeightM={navigationSupportHeight}
+              activeFloorZ={activeFloorIndex !== null && mapFloors[activeFloorIndex] ? mapFloors[activeFloorIndex].z : null}
               pickingPlaneZ={pickingPlaneZ}
               mapFloors={mapFloors}
               onRelocalize={modeCaps.canRelocalize && !observe && ((workspaceTool === 'localization' && drawerOpen) || quickRelocPick) ? handleSceneRelocalize : undefined}
+              onUserOrbitStart={disableFollowRobot}
+              onTopViewChange={setIsTopView}
               pendingGoal={!isMappingWorkspace && isMappingSession ? null
                 : isMappingSession ? currentMappingProbe && { ...currentMappingProbe, z: mappingObservation.status === 'ready' ? mappingObservation.layer.origin[2] : 0 }
                   : canScenePick && navigationSelectionMode === 'single' ? goal.pendingGoal : null}
@@ -1730,7 +1862,7 @@ function SceneViewComponent(props: SceneViewProps) {
                 )}
                 {canContextRelocalize && (
                   <button type="button" role="menuitem" onClick={() => {
-                    void handleSceneRelocalize(contextMenu.worldX, contextMenu.worldY)
+                    void handleSceneRelocalize(contextMenu.worldX, contextMenu.worldY, contextMenu.worldZ, contextMenu.mode)
                     setContextMenu(null)
                   }}>
                     <LocateFixed size={14} aria-hidden="true" /><span>重定位</span>
@@ -1776,7 +1908,8 @@ function SceneViewComponent(props: SceneViewProps) {
                   pendingGoalPreview={goal.pendingGoalPreview}
                   pendingGoalStatus={goal.pendingGoalStatus}
                   robotZ={robotZ}
-                  floorLabel={matchFloorLabel(goal.pendingGoal.z, mapFloors, navigationSupportHeight ?? 0.48)}
+                  robotFloorLabel={robotFloorLabel}
+                  floorLabel={matchFloorLabel(goal.pendingGoal.z, mapFloors, navigationSupportHeight)}
                   showGoalZ={mapFloors.length >= 2}
                   selectedGoalDistance={goal.selectedGoalDistance}
                   previewDistance={goal.previewDistance}
@@ -1828,6 +1961,8 @@ function SceneViewComponent(props: SceneViewProps) {
                   routeName={routeName}
                   routeLoopCount={routeLoopCount}
                   savedRoutes={savedRoutes}
+                  mapFloors={mapFloors}
+                  supportHeightM={navigationSupportHeight}
                   routePointCountLabel={routePointCountLabel}
                   showRouteDraft={showRouteDraft}
                   routeTaskOpen={routeTaskOpen}
@@ -1841,8 +1976,9 @@ function SceneViewComponent(props: SceneViewProps) {
                   onRouteNameChange={name => { setRouteName(name); setRouteStartIntent(null) }}
                   onLoopCountChange={count => { setRouteLoopCount(count); setRouteStartIntent(null) }}
                   onLoadSavedRoute={handleLoadSavedRoute}
+                  onDeleteSavedRoute={route => void handleDeleteSavedRoute(route)}
                   onExitRouteMode={() => setNavigationSelectionMode('single')}
-                  onFocusPoint={(x, y, z) => { setFollowRobot(false); scene3DRef.current?.focusPoint(x, y, z) }}
+                  onFocusPoint={handleFocusRoutePoint}
                   onEditDraft={editRouteDraft}
                   onSaveDraft={() => void saveRouteDraft()}
                   onStartDraft={() => void startRouteDraft()}

@@ -3097,7 +3097,7 @@
 
 @media (max-width: 1100px) {
   .sceneView {
-    padding: 12px;
+    padding: 0;
   }
 
   .workspace,
@@ -3113,7 +3113,7 @@
 
 @media (max-width: 800px) {
   .sceneView {
-    padding: 10px;
+    padding: 0;
     overflow: hidden;
   }
 
@@ -4967,13 +4967,14 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
-  max-width: min(340px, calc(100% - 48px));
-  padding: 0;
+  gap: 6px;
+  max-width: min(320px, calc(100% - 48px));
+  padding: 8px 12px;
   border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
+  border-radius: var(--hud-radius);
+  background: color-mix(in srgb, var(--hud-surface) 78%, transparent);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: var(--hud-shadow);
   pointer-events: none;
   text-shadow: var(--hud-text-shadow);
 }
@@ -4985,7 +4986,7 @@
 .speedHero {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 6px;
   line-height: 1;
 }
 
@@ -4997,22 +4998,22 @@
 }
 
 .speedInt {
-  font-size: 56px;
-  font-weight: 500;
-  letter-spacing: -0.04em;
-  line-height: 0.92;
-}
-
-.speedDec {
   font-size: 32px;
-  font-weight: 450;
+  font-weight: 600;
   letter-spacing: -0.03em;
-  color: var(--hud-muted);
   line-height: 0.96;
 }
 
+.speedDec {
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--hud-muted);
+  line-height: 0.98;
+}
+
 .speedUnit {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--hud-muted);
   letter-spacing: 0.01em;
@@ -5488,4 +5489,193 @@
   max-width: none;
   transform: none;
   z-index: 26;
+}
+
+/* Right-edge vertical Spatial Control Rail (Floor Rail + Camera Controls) */
+.spatialRail {
+  position: absolute;
+  right: var(--scene-tools-inset);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 17;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.railGroup {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--hud-surface);
+  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
+  box-shadow: var(--hud-shadow);
+}
+
+.railFloorBtn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-muted);
+  font: 600 12px/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.railFloorBtn:hover {
+  background: var(--hud-hover);
+  color: var(--hud-fg);
+}
+
+.railFloorBtn[aria-pressed='true'] {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+}
+
+.railRobotDot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--hud-ok);
+  box-shadow: 0 0 6px var(--hud-ok);
+}
+
+.railBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hud-fg);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.railBtn:hover {
+  background: var(--hud-hover);
+}
+
+.railBtn[aria-pressed='true'] {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+}
+
+.railDivider {
+  width: 20px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--hud-sep);
+}
+
+.locPopoverFooterRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.locPopoverFooterRow .locPopoverMore {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.routeSavedDeleteBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--hud-muted);
+  cursor: pointer;
+}
+
+.routeSavedDeleteBtn:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--hud-danger);
+}
+
+.routePointEditor {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 6px 0 2px;
+}
+
+.routePointCoordField {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: var(--hud-field);
+  font-size: 11px;
+  color: var(--hud-muted);
+}
+
+.routePointCoordField input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--hud-fg);
+  font: 500 12px/1.3 var(--font-mono);
+  outline: none;
+}
+
+.routePointFloorRow {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.routePointFloorChip {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--hud-field);
+  color: var(--hud-muted);
+  font: 600 11px/1.2 var(--font-ui);
+  cursor: pointer;
+}
+
+.routePointFloorChip[aria-pressed='true'] {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+}
+
+@media (max-width: 760px) {
+  .spatialRail {
+    top: auto;
+    bottom: 132px;
+    transform: none;
+  }
 }

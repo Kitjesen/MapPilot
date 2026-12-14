@@ -4,7 +4,7 @@ import type { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js
 import { threeToLingtu } from '../../services/coordinateFrame.ts'
 import type { MapEditScene } from '../../types/mapEdit.ts'
 import type { Bounds, StairTool, XYZ } from '../../types/stairs.ts'
-import { matchFloorLabel, pickGoalHeading, pickNavigationPoint, type GoalPickMode, type MapFloorLevel } from './goalPicking.ts'
+import { matchFloorLabel, pickGoalHeading, pickNavigationPoint, queryLocalGroundZ, type GoalPickMode, type MapFloorLevel } from './goalPicking.ts'
 import { updateHoverGoalReticle, type HoverGoalReticle } from './goalMarker.ts'
 import { alignMapEditTopView, mapEditDragBounds } from './mapEditing.ts'
 import { selectSavedMapBounds, type ScreenRectangle } from './stairAnnotations.ts'
@@ -43,6 +43,7 @@ export interface UseScenePointersOptions {
   savedMapRef: RefObject<THREE.Points | null>
   liveCloudRef: RefObject<THREE.Points | null>
   scanCloudRef: RefObject<THREE.Points | null>
+  structuralMeshRef?: RefObject<THREE.Object3D | null>
   hoverGoalRef: RefObject<HoverGoalReticle | null>
   hoverCoordsRef?: RefObject<HTMLSpanElement | null>
   stairSelectionRef: RefObject<HTMLDivElement | null>
@@ -57,13 +58,14 @@ export interface UseScenePointersOptions {
   mappingObservationVisible: boolean
   observationDisplayZ?: number
   robotZ: number
+  supportHeightM?: number
   pickingPlaneZ?: number | null
   mapFloors?: readonly MapFloorLevel[]
   pendingGoal?: { x: number; y: number; z?: number } | null
   pendingGoalYaw?: number
   goalHeadingEditing: boolean
   onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
-  onRelocalize?: (x: number, y: number) => void
+  onRelocalize?: (x: number, y: number, z?: number, mode?: GoalPickMode) => void
   onGoalHeadingChange?: (yaw: number | undefined) => void
   onGoalHeadingComplete?: () => void
   onMapEditBounds?: (bounds: Bounds) => void
@@ -74,11 +76,11 @@ export interface UseScenePointersOptions {
 
 export function useScenePointers(options: UseScenePointersOptions) {
   const {
-    cameraRef, rendererRef, controlsRef, gridRef, savedMapRef, liveCloudRef, scanCloudRef,
+    cameraRef, rendererRef, controlsRef, gridRef, savedMapRef, liveCloudRef, scanCloudRef, structuralMeshRef,
     hoverGoalRef, hoverCoordsRef, stairSelectionRef, mapEditPointerRef, goalHeadingPointerRef,
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
-    observationDisplayZ, robotZ, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
+    observationDisplayZ, robotZ, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
     onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   } = options
@@ -86,9 +88,27 @@ export function useScenePointers(options: UseScenePointersOptions) {
   const raycaster = useRef(new THREE.Raycaster())
   const stairPointerRef = useRef<{ pointerId: number; tool: 'bounds' | 'lower' | 'upper'; rectangle: ScreenRectangle } | null>(null)
   const mouseDownPos = useRef<{ x: number; y: number; shift: boolean; alt: boolean } | null>(null)
-  const rightDownPos = useRef<{ x: number; y: number } | null>(null)
+  const rightDownPos = useRef<{ x: number; y: number; dragged: boolean } | null>(null)
+  const cachedRectRef = useRef<DOMRect | null>(null)
   const hoverRafRef = useRef<number>(0)
   const pendingHoverRef = useRef<{ clientX: number; clientY: number; altKey: boolean } | null>(null)
+
+  useEffect(() => {
+    const el = rendererRef.current?.domElement
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const syncRect = () => { cachedRectRef.current = el.getBoundingClientRect() }
+    syncRect()
+    const observer = new ResizeObserver(syncRect)
+    observer.observe(el)
+    window.addEventListener('resize', syncRect, { passive: true })
+    window.addEventListener('scroll', syncRect, { passive: true, capture: true })
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', syncRect)
+      window.removeEventListener('scroll', syncRect, true)
+      cachedRectRef.current = null
+    }
+  }, [rendererRef])
 
   const clearGoalHeadingPointer = useCallback(() => {
     const pointer = goalHeadingPointerRef.current
@@ -115,21 +135,30 @@ export function useScenePointers(options: UseScenePointersOptions) {
     if (stairSelectionRef.current) stairSelectionRef.current.style.display = 'none'
   }, [mapEdit?.selecting, stairTool, stairSelectionRef, mapEditPointerRef])
 
-  const navigationPointAt = useCallback((clientX: number, clientY: number, mode: GoalPickMode) => {
+  const navigationPointAt = useCallback((clientX: number, clientY: number, mode: GoalPickMode, planeZOverride?: number) => {
     const camera = cameraRef.current, renderer = rendererRef.current
     if (!camera || !renderer) return null
-    const rect = renderer.domElement.getBoundingClientRect()
+    const cached = typeof cachedRectRef !== 'undefined' ? cachedRectRef.current : null
+    const rect = cached && cached.width > 0 && cached.height > 0 ? cached : renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
     raycaster.current.setFromCamera(new THREE.Vector2(
       (clientX - rect.left) / rect.width * 2 - 1, 1 - (clientY - rect.top) / rect.height * 2,
     ), camera)
-    const fallbackZ = typeof pickingPlaneZ === 'number' && Number.isFinite(pickingPlaneZ) ? pickingPlaneZ : robotZ
+    const fallbackZ = typeof planeZOverride === 'number' && Number.isFinite(planeZOverride)
+      ? planeZOverride
+      : typeof pickingPlaneZ === 'number' && Number.isFinite(pickingPlaneZ) ? pickingPlaneZ : robotZ
     const pickingZ = mappingObservationVisible ? observationDisplayZ ?? robotZ : fallbackZ
     // Prefer the saved map for surface picking so live LiDAR wall/railing points do not hijack floor clicks.
     const pickableClouds = mappingObservationVisible ? []
       : savedMapRef.current?.visible ? [savedMapRef.current]
         : [liveCloudRef.current, scanCloudRef.current].filter((object): object is THREE.Points => Boolean(object?.visible))
-    return pickNavigationPoint(raycaster.current, pickableClouds, pickingZ, mode)
-  }, [cameraRef, rendererRef, mappingObservationVisible, observationDisplayZ, robotZ, pickingPlaneZ, savedMapRef, liveCloudRef, scanCloudRef])
+    const meshRoot = typeof structuralMeshRef !== 'undefined' ? structuralMeshRef?.current : null
+    return pickNavigationPoint(raycaster.current, pickableClouds, pickingZ, mode, {
+      camera,
+      viewportHeight: rect.height,
+      structuralMeshes: !mappingObservationVisible && meshRoot?.visible ? [meshRoot] : undefined,
+    })
+  }, [cameraRef, rendererRef, mappingObservationVisible, observationDisplayZ, robotZ, pickingPlaneZ, savedMapRef, liveCloudRef, scanCloudRef, structuralMeshRef])
 
   const clearHoverGoal = useCallback(() => {
     pendingHoverRef.current = null
@@ -321,12 +350,22 @@ export function useScenePointers(options: UseScenePointersOptions) {
     const pending = pendingHoverRef.current
     const reticle = hoverGoalRef.current
     if (!pending || !reticle) return
+    const support = typeof supportHeightM === 'number' && Number.isFinite(supportHeightM) ? supportHeightM : 0.39
     const mode: GoalPickMode = mappingObservationVisible ? 'plane' : pending.altKey ? 'surface' : goalPickMode
     const surfacePoint = navigationPointAt(pending.clientX, pending.clientY, mode)
+    // When falling back to plane intersection on sparse gaps, intersect the surface plane (bodyZ - support)
+    // so the hover reticle stays level with the floor instead of jumping up by supportHeight.
+    const surfacePlaneZ = typeof pickingPlaneZ === 'number' && Number.isFinite(pickingPlaneZ)
+      ? pickingPlaneZ - support
+      : robotZ - support
     const point = surfacePoint
-      ?? (mode === 'surface' && !pending.altKey ? navigationPointAt(pending.clientX, pending.clientY, 'plane') : null)
-    const floorY = gridRef.current?.position.y ?? 0
-    updateHoverGoalReticle(reticle, point, floorY, pendingGoalRadiusRef.current)
+      ?? (mode === 'surface' && !pending.altKey ? navigationPointAt(pending.clientX, pending.clientY, 'plane', surfacePlaneZ) : null)
+    const localGround = point
+      ? (surfacePoint
+        ? point.y
+        : (queryLocalGroundZ(savedMapRef.current, point.x, -point.z, point.y) ?? point.y))
+      : (gridRef.current?.position.y ?? 0)
+    updateHoverGoalReticle(reticle, point, localGround, pendingGoalRadiusRef.current)
     if (hoverCoordsRef?.current) {
       if (!point) {
         hoverCoordsRef.current.textContent = ''
@@ -334,18 +373,21 @@ export function useScenePointers(options: UseScenePointersOptions) {
         const [wx, wy, wz] = threeToLingtu([point.x, point.y, point.z])
         const floors = mapFloors ?? []
         const floorTag = floors.length >= 2
-          ? matchFloorLabel(wz, floors, surfacePoint ? 0 : 0.48)
+          ? matchFloorLabel(wz, floors, 0)
           : null
-        const showZ = floors.length >= 2 || Math.abs(point.y - floorY) > 0.12
+        const showZ = floors.length >= 2 || Math.abs(point.y - (gridRef.current?.position.y ?? 0)) > 0.12
         const coords = showZ
           ? `X ${wx.toFixed(2)} · Y ${wy.toFixed(2)} · Z ${wz.toFixed(2)}`
           : `X ${wx.toFixed(2)} · Y ${wy.toFixed(2)}`
         hoverCoordsRef.current.textContent = floorTag ? `${floorTag} · ${coords}` : coords
       }
     }
-  }, [goalPickMode, gridRef, hoverCoordsRef, hoverGoalRef, mapFloors, mappingObservationVisible, navigationPointAt, pendingGoalRadiusRef])
+  }, [goalPickMode, gridRef, hoverCoordsRef, hoverGoalRef, mapFloors, mappingObservationVisible, navigationPointAt, pendingGoalRadiusRef, pickingPlaneZ, robotZ, savedMapRef, supportHeightM])
 
   const handleMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (rightDownPos.current && Math.hypot(e.clientX - rightDownPos.current.x, e.clientY - rightDownPos.current.y) >= 5) {
+      rightDownPos.current.dragged = true
+    }
     if (!hoverGoalRef.current) return
     if (!onPendingGoal || mapEdit || stairTool || goalHeadingEditing || goalHeadingPointerRef.current || mouseDownPos.current || e.buttons !== 0) {
       clearHoverGoal()
@@ -359,7 +401,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
 
   const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button === 2) {
-      rightDownPos.current = { x: e.clientX, y: e.clientY }
+      rightDownPos.current = { x: e.clientX, y: e.clientY, dragged: false }
       return
     }
     if (stairTool || mapEdit || e.button !== 0 || (goalGestureEnabled && !e.shiftKey && !e.altKey)) return
@@ -371,7 +413,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
     const down = rightDownPos.current
     rightDownPos.current = null
     if (!onCanvasContextMenu || stairTool || mapEdit) return
-    if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return
+    if (down && (down.dragged || Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5)) return
     const requestedMode: GoalPickMode = mappingObservationVisible ? 'plane' : e.altKey ? 'surface' : goalPickMode
     const surfacePoint = requestedMode === 'surface' ? navigationPointAt(e.clientX, e.clientY, 'surface') : null
     const resolvedMode: GoalPickMode = surfacePoint ? 'surface' : 'plane'
@@ -382,6 +424,12 @@ export function useScenePointers(options: UseScenePointersOptions) {
   }
 
   const handleMouseUp = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button === 2 && rightDownPos.current) {
+      if (Math.hypot(e.clientX - rightDownPos.current.x, e.clientY - rightDownPos.current.y) >= 5) {
+        rightDownPos.current.dragged = true
+      }
+      return
+    }
     if (stairTool || mapEdit) return
     if (!onPendingGoal && !onRelocalize) return
     const down = mouseDownPos.current
@@ -398,7 +446,7 @@ export function useScenePointers(options: UseScenePointersOptions) {
       ?? ((relocClick || (!down.alt && !e.altKey)) ? navigationPointAt(e.clientX, e.clientY, 'plane') : null)
     if (!p) return
     const [wx, wy, wz] = threeToLingtu([p.x, p.y, p.z])
-    if (relocClick && onRelocalize) onRelocalize(wx, wy)
+    if (relocClick && onRelocalize) onRelocalize(wx, wy, wz, mode)
     else onPendingGoal?.(wx, wy, wz, mode)
   }
 

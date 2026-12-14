@@ -72,17 +72,15 @@ export function recordNotification(
   if (!message) return [...current]
   const now = entry.now ?? Date.now()
   const source = entry.source ?? 'action'
-  const newest = current[0]
-  if (
-    newest
-    && newest.message === message
-    && newest.kind === entry.kind
-    && now - newest.updatedAt <= NOTIFICATION_DEDUP_MS
-  ) {
-    return [
-      { ...newest, count: newest.count + 1, updatedAt: now, read: false },
-      ...current.slice(1),
-    ]
+  const dupIndex = current.findIndex(
+    item => item.message === message
+      && item.kind === entry.kind
+      && now - item.updatedAt <= NOTIFICATION_DEDUP_MS,
+  )
+  if (dupIndex >= 0) {
+    const matched = current[dupIndex]
+    const updated: AppNotification = { ...matched, count: matched.count + 1, updatedAt: now, read: false }
+    return [updated, ...current.slice(0, dupIndex), ...current.slice(dupIndex + 1)]
   }
   const id = `n-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
   const created: AppNotification = {

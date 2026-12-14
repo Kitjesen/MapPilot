@@ -588,59 +588,63 @@ export function RecordingPanel({
       {view === 'record' && <section id="data-panel-capture" className={styles.card} aria-label={text(locale, 'Recorder controls', '录制控制')}>
         <div className={styles.statusRow}>
           <span className={recoveryRequired ? styles.dotRecovery : active ? styles.dotActive : styles.dot} />
-          <strong>{visibleState}</strong>
+          <strong>{status?.available === false ? text(locale, 'Offline', '录制未连接') : visibleState}</strong>
           {status?.session_id && <code>{status.session_id}</code>}
         </div>
-        {recoveryRequired && (
-          <div className={styles.recoveryNotice} role="alert">
-            <AlertTriangle size={15} />
-            <span>
-              {text(locale, 'Recording unhealthy, stop first', '录制异常，请先停止')}
-              {status?.error && <small>{recordingErrorMessage(status.error, locale, debugMode)}</small>}
-            </span>
-          </div>
-        )}
-        <div className={styles.metrics}>
-          <div><span>{text(locale, 'Duration', '时长')}</span><strong>{formatDuration(status?.duration_s)}</strong></div>
-          <div><span>{text(locale, 'Size', '大小')}</span><strong>{formatBytes(status?.size_bytes)}</strong></div>
-          <div><span>{text(locale, 'Storage', '可用空间')}</span><strong>{diskLabel}</strong></div>
-        </div>
-        <div className={styles.formRow}>
-          <label>{text(locale, 'Duration (s)', '时长（秒）')}<input value={duration} onChange={event => setDuration(event.target.value)} inputMode="numeric" disabled={controlsDisabled} /></label>
-          <label>{text(locale, 'Name', '名称')}<input value={prefix} onChange={event => setPrefix(event.target.value)} maxLength={40} placeholder="web" pattern="[A-Za-z0-9_-]{1,40}" disabled={controlsDisabled} /></label>
-        </div>
-        <div className={styles.captureActions}>
-          <label className={styles.cameraOption}>
-            <input type="checkbox" checked={includeCamera} onChange={event => { setCamera(event.target.checked); writeRecordingPreferences({ topics: selectedTopics ?? [], camera: event.target.checked }) }} disabled={controlsDisabled || !topicCatalog || topicCatalog.camera?.supported === false} />
-            <Camera size={14} />
-            <span>{text(locale, 'Include video', '包含视频')}</span>
-          </label>
-          <button type="button" className={styles.primary} onClick={() => void start()} disabled={startDisabled}><Play size={15} /> {text(locale, 'Start', '开始录制')}</button>
-          <button type="button" className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={14} /> {text(locale, 'Stop', '停止')}</button>
-        </div>
-        {topicCatalog ? (
-          <RecordingTopicPicker topics={topicCatalog.topics} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />
-        ) : <div className={styles.empty}>{text(locale, 'Loading streams…', '正在加载录制项…')}</div>}
-        {topicCatalogError && <div className={styles.error} role="alert">{recordingErrorMessage(topicCatalogError, locale, debugMode)}</div>}
-        <details className={styles.config}>
-          <summary>
-            <Settings2 size={14} />
-            {text(locale, 'Capture configuration', '采集配置')}
-            <ChevronDown size={14} className={styles.configChevron} />
-          </summary>
-          <div className={styles.configGrid}>
-            <label>
-              <span>{text(locale, 'Minimum free space', '最小可用空间')}</span>
-              <input value={minimumFreeGiB} onChange={event => setMinimumFreeGiB(event.target.value)} inputMode="numeric" disabled={controlsDisabled} />
-              <small>GiB</small>
-            </label>
-          </div>
-        </details>
-        {showDiagnostics && (
-          <details className={styles.disclosure} aria-label={text(locale, 'Data diagnostics', '数据诊断')} open={diagnosticsOpen} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
-            <summary>{text(locale, 'Stream monitor', '数据监测')}<ChevronDown size={15} /></summary>
-            {diagnosticsOpen && <RecordingStreams topics={topicCatalog?.topics ?? []} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />}
-          </details>
+        {status?.available === false ? null : (
+          <>
+            {recoveryRequired && (
+              <div className={styles.recoveryNotice} role="alert">
+                <AlertTriangle size={15} />
+                <span>
+                  {text(locale, 'Recording unhealthy, stop first', '录制异常，请先停止')}
+                  {status?.error && <small>{recordingErrorMessage(status.error, locale, debugMode)}</small>}
+                </span>
+              </div>
+            )}
+            <div className={styles.metrics}>
+              <div><span>{text(locale, 'Duration', '时长')}</span><strong>{formatDuration(status?.duration_s)}</strong></div>
+              <div><span>{text(locale, 'Size', '大小')}</span><strong>{formatBytes(status?.size_bytes)}</strong></div>
+              <div><span>{text(locale, 'Storage', '可用空间')}</span><strong>{diskLabel}</strong></div>
+            </div>
+            <div className={styles.formRow}>
+              <label>{text(locale, 'Duration (s)', '时长（秒）')}<input value={duration} onChange={event => setDuration(event.target.value)} inputMode="numeric" disabled={controlsDisabled} /></label>
+              <label>{text(locale, 'Name', '名称')}<input value={prefix} onChange={event => setPrefix(event.target.value)} maxLength={40} placeholder="web" pattern="[A-Za-z0-9_-]{1,40}" disabled={controlsDisabled} /></label>
+            </div>
+            <div className={styles.captureActions}>
+              <label className={styles.cameraOption}>
+                <input type="checkbox" checked={includeCamera} onChange={event => { setCamera(event.target.checked); writeRecordingPreferences({ topics: selectedTopics ?? [], camera: event.target.checked }) }} disabled={controlsDisabled || !topicCatalog || topicCatalog.camera?.supported === false} />
+                <Camera size={14} />
+                <span>{text(locale, 'Include video', '包含视频')}</span>
+              </label>
+              <button type="button" className={styles.primary} onClick={() => void start()} disabled={startDisabled}><Play size={15} /> {text(locale, 'Start', '开始录制')}</button>
+              <button type="button" className={styles.danger} onClick={() => void stop()} disabled={busy !== null || !active}><Square size={14} /> {text(locale, 'Stop', '停止')}</button>
+            </div>
+            {topicCatalog ? (
+              <RecordingTopicPicker topics={topicCatalog.topics} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />
+            ) : <div className={styles.empty}>{text(locale, 'Loading streams…', '正在加载录制项…')}</div>}
+            {topicCatalogError && <div className={styles.error} role="alert">{recordingErrorMessage(topicCatalogError, locale, debugMode)}</div>}
+            <details className={styles.config}>
+              <summary>
+                <Settings2 size={14} />
+                {text(locale, 'Capture configuration', '采集配置')}
+                <ChevronDown size={14} className={styles.configChevron} />
+              </summary>
+              <div className={styles.configGrid}>
+                <label>
+                  <span>{text(locale, 'Minimum free space', '最小可用空间')}</span>
+                  <input value={minimumFreeGiB} onChange={event => setMinimumFreeGiB(event.target.value)} inputMode="numeric" disabled={controlsDisabled} />
+                  <small>GiB</small>
+                </label>
+              </div>
+            </details>
+            {showDiagnostics && (
+              <details className={styles.disclosure} aria-label={text(locale, 'Data diagnostics', '数据诊断')} open={diagnosticsOpen} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
+                <summary>{text(locale, 'Stream monitor', '数据监测')}<ChevronDown size={15} /></summary>
+                {diagnosticsOpen && <RecordingStreams topics={topicCatalog?.topics ?? []} selected={selectedTopics ?? []} disabled={controlsDisabled} locale={locale} onChange={updateSelectedTopics} />}
+              </details>
+            )}
+          </>
         )}
       </section>}
 

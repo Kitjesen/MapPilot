@@ -33,9 +33,9 @@ export function removeFrom(scene: THREE.Scene, obj: THREE.Object3D | undefined |
     if (mesh.material) (Array.isArray(mesh.material) ? mesh.material : [mesh.material])
       .forEach(material => {
         materials.add(material)
-        const mapped = material as THREE.Material & { map?: THREE.Texture | null }
-        if (mapped.map && typeof mapped.map.dispose === 'function') {
-          textures.add(mapped.map)
+        const mapped = material as THREE.MeshStandardMaterial & { alphaMap?: THREE.Texture | null }
+        for (const tex of [mapped.map, mapped.normalMap, mapped.roughnessMap, mapped.metalnessMap, mapped.emissiveMap, mapped.aoMap, mapped.alphaMap]) {
+          if (tex && typeof tex.dispose === 'function') textures.add(tex)
         }
       })
   })
@@ -72,21 +72,52 @@ export function makeGoalLabel(title: string, color: string, textures: THREE.Canv
   return sprite
 }
 
+export interface RouteDraftLayerOptions {
+  supportHeightM?: number
+  cloudMinZ?: number | null
+  cloudMaxZ?: number | null
+  groundAt?: (x: number, y: number, nearZ: number) => number | null
+}
+
 export function createRouteDraftLayer(
   routeDraftPoints: Array<{ x: number; y: number; z: number }>,
+  options: RouteDraftLayerOptions = {},
 ): { group: THREE.Group; textures: THREE.CanvasTexture[] } {
   const group = new THREE.Group()
   const textures: THREE.CanvasTexture[] = []
+  const supportOffset = options.supportHeightM ?? 0
+  const displayPositions: THREE.Vector3[] = []
 
   routeDraftPoints.forEach((point, index) => {
+    const surfaceZ = point.z - supportOffset
+    const inSlice = (options.cloudMinZ == null || surfaceZ >= options.cloudMinZ - 0.35)
+      && (options.cloudMaxZ == null || surfaceZ <= options.cloudMaxZ + 0.35)
+    const opacity = inSlice ? 1.0 : 0.28
+    const [tx, ty, tz] = lingtuToThree([point.x, point.y, surfaceZ + 0.04])
+    displayPositions.push(new THREE.Vector3(tx, ty + 0.005, tz))
+
     const marker = new THREE.Group()
-    marker.position.set(...lingtuToThree([point.x, point.y, point.z + 0.06]))
+    marker.position.set(tx, ty, tz)
     const dot = new THREE.Mesh(
       new THREE.SphereGeometry(0.09, 14, 10),
-      new THREE.MeshBasicMaterial({ color: 0xd7e2ed, depthTest: false }),
+      new THREE.MeshBasicMaterial({ color: 0xd7e2ed, transparent: opacity < 1, opacity, depthTest: false }),
     )
     dot.renderOrder = 48
     marker.add(dot)
+
+    const groundZ = options.groundAt?.(point.x, point.y, surfaceZ)
+    if (typeof groundZ === 'number' && Math.abs(surfaceZ - groundZ) > 0.14) {
+      const dropGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, groundZ - surfaceZ, 0),
+      ])
+      const dropLine = new THREE.Line(dropGeo, new THREE.LineDashedMaterial({
+        color: 0x94a3b8, dashSize: 0.08, gapSize: 0.06, transparent: true, opacity: opacity * 0.65, depthTest: false,
+      }))
+      dropLine.computeLineDistances()
+      dropLine.renderOrder = 47
+      marker.add(dropLine)
+    }
 
     const canvas = document.createElement('canvas')
     canvas.width = 96
@@ -107,7 +138,7 @@ export function createRouteDraftLayer(
       context.fillText(String(index + 1), 48, 50)
       const texture = new THREE.CanvasTexture(canvas)
       textures.push(texture)
-      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false }))
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, opacity, depthTest: false }))
       sprite.position.y = 0.28
       sprite.scale.set(0.28, 0.28, 1)
       sprite.renderOrder = 49
@@ -116,9 +147,8 @@ export function createRouteDraftLayer(
     group.add(marker)
   })
 
-  if (routeDraftPoints.length > 1) {
-    const geometry = new THREE.BufferGeometry().setFromPoints(routeDraftPoints.map(point =>
-      new THREE.Vector3(...lingtuToThree([point.x, point.y, point.z + 0.065]))))
+  if (displayPositions.length > 1) {
+    const geometry = new THREE.BufferGeometry().setFromPoints(displayPositions)
     const line = new THREE.Line(geometry, new THREE.LineDashedMaterial({
       color: 0xd7e2ed,
       dashSize: 0.1,

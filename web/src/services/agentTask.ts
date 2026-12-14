@@ -86,8 +86,8 @@ export function presentAgentTask(status: AgentTaskStatusResponse): AgentTaskView
     return {
       label: '执行结果已确认，正在结束任务',
       detail: (navigation.confirmations ?? 0) >= 2
-        ? '目标已通过视觉核验，正在等待 Agent 完成本次任务。'
-        : '领域执行已经确认成功，正在等待 Agent 完成本次任务。',
+        ? '目标已通过视觉核验，正在结束任务。'
+        : '导航执行已确认完成，正在结束任务。',
       tone: 'active', terminal: false, successful: false, canCancel: true,
     }
   }

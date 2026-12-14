@@ -37,6 +37,7 @@ export interface UseGoalPreviewOptions {
   locale: Locale
   showToast: (msg: string, kind?: ToastKind) => void
   onSelectFollowOff: () => void
+  onGoalConfirmed?: () => void
 }
 
 export function useGoalPreview(options: UseGoalPreviewOptions) {
@@ -45,7 +46,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     isMappingWorkspace, isMappingSession, isExplorationSession, navigationSelectionMode,
     navigationSupportHeight, previewDisabledReason, canSendGoal, goalDisabledReason,
     motionStartAllowed, motionStartBlockedReason, sessionResetKey, connectionResetKey,
-    locale, showToast, onSelectFollowOff,
+    locale, showToast, onSelectFollowOff, onGoalConfirmed,
   } = options
 
   const [pendingGoal, setPendingGoal] = useState<{ x: number; y: number; z?: number } | null>(null)
@@ -218,6 +219,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       if (!res.ok) throw new Error(api.formatCommandAck(res, '导航请求'))
       setPendingGoal(current => (current && current.x === x && current.y === y ? null : current))
       setPendingGoalPreview(null)
+      if (typeof onGoalConfirmed === 'function') onGoalConfirmed()
       showToast(api.formatCommandAck(res, `目标 (${x.toFixed(2)}, ${y.toFixed(2)})`), 'info')
     } catch (e: unknown) {
       const message = navigationGoalErrorMessage(e, locale)
@@ -229,7 +231,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     }
   }, [
     canSendGoal, goalAcceptanceRadius, goalDisabledReason, goalHeadingEditing,
-    goalMaxSpeed, goalYaw, locale, pendingGoal, plannedGoal, previewCurrent,
+    goalMaxSpeed, goalYaw, locale, onGoalConfirmed, pendingGoal, plannedGoal, previewCurrent,
     goalPreviewPending, goalSendPending, showToast,
   ])
 
