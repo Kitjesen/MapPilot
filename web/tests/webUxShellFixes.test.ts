@@ -251,7 +251,6 @@ test('SettingsMenu guards backdrop drag, honors defaultPrevented/IME Esc, and wr
   const exports: Record<string, (props: Record<string, unknown>) => { props: Record<string, unknown> } | null> = {}
   runInNewContext(transpile('components/SettingsMenu.tsx'), {
     exports,
-    __LINGTU_WEB_BUILD__: { source: '0.0.1', modified: false },
     document: doc,
     window: { location: { search: '' } },
     URLSearchParams,

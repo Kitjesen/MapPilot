@@ -45,8 +45,6 @@ import type { ResolvedTheme, Theme } from './useTheme'
 import { text, type Locale } from '../i18n'
 import styles from './SettingsMenu.module.css'
 
-declare const __LINGTU_WEB_BUILD__: { source: string; modified: boolean }
-
 const SlamStatusPanel = lazy(() => import('./SlamStatusPanel').then(module => ({ default: module.SlamStatusPanel })))
 const RuntimeDataflowView = lazy(() => import('./RuntimeDataflowView').then(module => ({ default: module.RuntimeDataflowView })))
 const PlannerTuning = lazy(() => import('./PlannerTuning').then(module => ({ default: module.PlannerTuning })))
@@ -812,10 +810,6 @@ export function SettingsMenu({
                 <RefreshCw size={14} />{text(locale, 'Reset', '恢复默认')}
               </button>
             </div>
-            <p className={styles.help}>
-              {text(locale, 'Web build', '网页构建')} · {__LINGTU_WEB_BUILD__.source}
-              {__LINGTU_WEB_BUILD__.modified && text(locale, ' · uncommitted changes', ' · 含未提交改动')}
-            </p>
           </>}
 
           {section === 'assistant' && (

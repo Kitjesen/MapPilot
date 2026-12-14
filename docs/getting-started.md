@@ -67,8 +67,7 @@ The first command shows the checkout, its Python package, the process
 listening on port 5050 and the configured Web directory. Supply `-Port` to
 inspect a different local endpoint. The second also compares one file in
 each checked-out branch, including uncommitted edits. Both commands are
-read-only. In the browser, **Settings → General → Web build** identifies the
-source when Vite started or built the page. It only describes the Web app.
+read-only.
 
 Hand off a change by its committed revision. Use
 `git branch -a --contains <commit>` to see which local or fetched branches include that commit.
