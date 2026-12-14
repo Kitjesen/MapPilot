@@ -7,3 +7,4 @@ pub mod grids;
 pub mod no_go;
 pub mod pcd;
 pub mod spatial_chunks;
+pub mod terrain_semantics;

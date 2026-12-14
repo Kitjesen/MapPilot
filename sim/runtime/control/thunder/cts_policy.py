@@ -33,12 +33,21 @@ class CtsPolicy:
         self.contract = json.loads(metadata["runtime_contract"])
         inputs = {node.name: tuple(node.shape) for node in session.get_inputs()}
         outputs = session.get_outputs()
-        if (set(inputs) != {"history", "single_obs"}
-                or inputs["history"][1:] != (530,)
-                or inputs["single_obs"][1:] != (53,)
-                or len(outputs) != 1 or tuple(outputs[0].shape)[1:] != (16,)):
-            raise ValueError("CTS ONNX must accept history[N,530] and single_obs[N,53], returning actions[N,16]")
+        if (set(inputs) == {"history", "single_obs"}
+                and inputs["history"][1:] == (530,)
+                and inputs["single_obs"][1:] == (53,)):
+            self._single_input_name = None
+        elif set(inputs) == {"obs"} and inputs["obs"][1:] == (530,):
+            self._single_input_name = "obs"
+        else:
+            raise ValueError(
+                "CTS ONNX must accept history[N,530]+single_obs[N,53] or obs[N,530], returning actions[N,16]"
+            )
+        if len(outputs) != 1 or tuple(outputs[0].shape)[1:] != (16,):
+            raise ValueError("CTS ONNX must return a single actions[N,16] output")
         self.output_name = outputs[0].name
+        layout = str(self.contract.get("history_layout", ""))
+        self._frame_major = layout.startswith("frame_major") or self._single_input_name is not None
         if self.contract["policy_leg_order"] != list(LEG_NAMES):
             raise ValueError("CTS policy leg order differs from the Thunder training contract")
         if self.contract["policy_wheel_order"] != list(WHEEL_NAMES):
@@ -52,7 +61,9 @@ class CtsPolicy:
         self.lower, self.upper = limits[:, 0], limits[:, 1]
         self.position_scale = _vector(self.contract["position_scale"], 12)
         self.clip_actions = self.contract["clip_actions"]
-        self.delta = float(self.contract["actuator_limits"]["leg_target_rate_rad_s"] * self.contract["dt"])
+        rate_lim = self.contract["actuator_limits"].get("leg_target_rate_rad_s")
+        self.delta = None if rate_lim is None else float(rate_lim * self.contract["dt"])
+        self._use_dcmotor_clip = bool(self.contract.get("use_dcmotor_clip", True))
         self.wheel_limit = float(self.contract["actuator_limits"]["wheel_speed_rad_s"])
         self.velocity_scale = float(self.contract["velocity_scale"])
         self.run_at_idle = True
@@ -115,12 +126,20 @@ class CtsPolicy:
         else:
             self._frames[:-1] = self._frames[1:].copy()
             self._frames[-1] = single
-        start, blocks = 0, []
-        for size in TERM_DIMS:
-            blocks.append(self._frames[:, start:start + size].reshape(-1))
-            start += size
-        history = np.concatenate(blocks)[None].astype(np.float32)
-        raw = self.session.run([self.output_name], {"history": history, "single_obs": single[None]})[0]
+        if self._frame_major:
+            history = self._frames.reshape(1, 530).astype(np.float32)
+        else:
+            start, blocks = 0, []
+            for size in TERM_DIMS:
+                blocks.append(self._frames[:, start:start + size].reshape(-1))
+                start += size
+            history = np.concatenate(blocks)[None].astype(np.float32)
+        feeds = (
+            {self._single_input_name: history}
+            if self._single_input_name is not None
+            else {"history": history, "single_obs": single[None]}
+        )
+        raw = self.session.run([self.output_name], feeds)[0]
         action = _vector(np.asarray(raw).reshape(-1), 16)
         if self.clip_actions is not None:
             action = np.clip(action, -self.clip_actions, self.clip_actions)
@@ -128,21 +147,26 @@ class CtsPolicy:
             raise RuntimeError("CTS targets must be initialized from measured joints before inference")
         requested = self.default[:12] + action[:12] * self.position_scale
         bounded = np.clip(requested, self.lower, self.upper)
-        self.previous_target = np.clip(
-            self.previous_target + np.clip(bounded - self.previous_target, -self.delta, self.delta),
-            self.lower, self.upper,
-        )
+        if self.delta is None:
+            self.previous_target = bounded
+        else:
+            self.previous_target = np.clip(
+                self.previous_target + np.clip(bounded - self.previous_target, -self.delta, self.delta),
+                self.lower, self.upper,
+            )
         wheels = np.clip(action[12:] * self.velocity_scale, -self.wheel_limit, self.wheel_limit)
         self.last_action = action.copy()
         return np.concatenate((self.previous_target, wheels)).astype(np.float64)
 
     def clip_torques(self, torques_dart, velocity_dart):
-        """Original DCMotor leg torque-speed envelope; wheel PD has constant caps."""
+        """DCMotor leg torque-speed envelope (or symmetric caps when disabled); wheel PD has constant caps."""
+        limited = np.clip(torques_dart, -self.torque_limit, self.torque_limit)
+        if not self._use_dcmotor_clip:
+            return limited
         velocity = np.clip(
             np.asarray(velocity_dart, dtype=np.float64)[:12], -self.motor_corner_speed, self.motor_corner_speed,
         )
         upper = np.minimum(self.motor_saturation * (1.0 - velocity / self.motor_speed), self.torque_limit[:12])
         lower = np.maximum(self.motor_saturation * (-1.0 - velocity / self.motor_speed), -self.torque_limit[:12])
-        limited = np.clip(torques_dart, -self.torque_limit, self.torque_limit)
         limited[:12] = np.clip(limited[:12], lower, upper)
         return limited

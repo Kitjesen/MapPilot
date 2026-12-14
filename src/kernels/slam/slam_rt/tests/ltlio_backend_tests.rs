@@ -594,6 +594,11 @@ fn save_load_relocalize_track_roundtrip() {
         assert!(loc.process_lidar(&frame).ok);
         lt += 0.10;
     }
+    assert!(
+        loc.outputs().map_odom_tf.is_none() && loc.outputs().map_cloud_map.is_none(),
+        "map_cloud_map must stay None while map_odom_tf is missing"
+    );
+    assert!(loc.outputs().registered_cloud_body.is_some());
 
     // 2a) Manual seeded relocalization with perturbed initial guess (+0.22 m, -0.18 m, +5 deg).
     let (gqx, gqy, gqz, gqw) = yaw_to_quat(0.10 + 5.0_f64.to_radians());
@@ -612,6 +617,7 @@ fn save_load_relocalize_track_roundtrip() {
     assert_eq!(loc_out.state, SlamState::Tracking);
     assert_eq!(loc_out.relocalization_engine, "seeded_gicp");
     assert!(loc_out.map_odom_tf.is_some());
+    assert!(loc_out.map_cloud_map.is_some());
     let map_body = loc_out.relocalization_map_body.expect("relocalized body pose");
     let seed_err = ((map_body.x - true_loc_pose.x).powi(2)
         + (map_body.y - true_loc_pose.y).powi(2)

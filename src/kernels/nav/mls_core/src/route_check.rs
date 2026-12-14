@@ -85,6 +85,10 @@ pub(crate) struct OccZMask {
     pub(crate) height: usize,
     pub(crate) min_z: i32,
     pub(crate) max_z: i32,
+    /// Bit `(z - min_z)` is 1 iff `(x, y, z)` itself is occupied.
+    pub(crate) raw: Vec<u64>,
+    /// Bit `(z - min_z)` is 1 iff any occupied cell in `[x-1..=x+1] x [y-1..=y+1]` sits at `z`.
+    pub(crate) dilated1: Vec<u64>,
     /// Bit `(z - min_z)` is 1 iff any occupied cell in `[x-2..=x+2] x [y-2..=y+2]` sits at `z`.
     pub(crate) dilated2: Vec<u64>,
     /// Bit `(z - min_z)` is 1 iff any occupied cell in `[x-3..=x+3] x [y-3..=y+3]` sits at `z`.
@@ -177,25 +181,26 @@ impl OccZMask {
             raw[slot] = m;
         }
 
-        let dilate = |src: &[u64], r: usize| -> Vec<u64> {
+        let dilate1 = |src: &[u64]| -> Vec<u64> {
             let mut horiz = vec![0u64; n];
             for y in 0..height {
                 let row = y * width;
                 for x in 0..width {
-                    let x0 = x.saturating_sub(r);
-                    let x1 = (x + r).min(width - 1);
-                    let mut m = 0u64;
-                    for xx in x0..=x1 {
-                        m |= src[row + xx];
+                    let mut m = src[row + x];
+                    if x > 0 {
+                        m |= src[row + x - 1];
+                    }
+                    if x + 1 < width {
+                        m |= src[row + x + 1];
                     }
                     horiz[row + x] = m;
                 }
             }
             let mut out = vec![0u64; n];
             for y in 0..height {
-                let y0 = y.saturating_sub(r);
-                let y1 = (y + r).min(height - 1);
                 let dst_row = y * width;
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(height - 1);
                 for yy in y0..=y1 {
                     let src_row = yy * width;
                     for x in 0..width {
@@ -206,8 +211,9 @@ impl OccZMask {
             out
         };
 
-        let dilated2 = dilate(&raw, 2);
-        let dilated3 = dilate(&raw, 3);
+        let dilated1 = dilate1(&raw);
+        let dilated2 = dilate1(&dilated1);
+        let dilated3 = dilate1(&dilated2);
         let min_x = *min_x;
         let min_y = *min_y;
         let tile_x0 = min_x.div_euclid(8);
@@ -237,6 +243,8 @@ impl OccZMask {
             height,
             min_z,
             max_z,
+            raw,
+            dilated1,
             dilated2,
             dilated3,
             tile_x0,

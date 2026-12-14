@@ -58,26 +58,19 @@ fn ray_has_obstacle(grid: &GridView<'_>, x0: f64, y0: f64, x1: f64, y1: f64) -> 
 
 fn grid_from_execution(
     grid: &msg::ExplorationExecutionGrid,
-    risk_stop: f64,
+    risk_limit: f64,
 ) -> Result<(Vec<i8>, usize, usize, f64, f64, f64), &'static str> {
+    let view = ExecutionGrid::new(grid, risk_limit)?;
     let w = grid.info.width as usize;
     let h = grid.info.height as usize;
     let res = grid.info.resolution as f64;
-    if w < 3 || h < 3 || !res.is_finite() || res <= 0.0 || grid.occupancy.len() != w * h {
+    if w < 3 || h < 3 {
         return Err("invalid_execution_grid");
     }
-    let risk_limit = (risk_stop.clamp(0.0, 1.0) * 100.0).round() as u8;
-    let has_cost = grid.terrain_cost.len() == w * h;
     let mut cells = Vec::with_capacity(w * h);
     for (idx, &occ) in grid.occupancy.iter().enumerate() {
         let mapped = match occ {
-            0 => {
-                if has_cost && risk_limit > 0 && grid.terrain_cost[idx] >= risk_limit {
-                    CELL_OCCUPIED
-                } else {
-                    CELL_FREE
-                }
-            }
+            0 if view.is_free(idx) => CELL_FREE,
             255 => CELL_UNKNOWN,
             _ => CELL_OCCUPIED,
         };
@@ -181,7 +174,7 @@ pub(super) fn compute_semantic_view_candidates(
     grid: &msg::ExplorationExecutionGrid,
     pose_pos: [f64; 3],
     pose_yaw: f64,
-    risk_stop: f64,
+    risk_limit: f64,
     camera_range_m: f64,
     camera_horizontal_fov_rad: f64,
     old_views: &[msg::SemanticCameraView],
@@ -192,7 +185,7 @@ pub(super) fn compute_semantic_view_candidates(
         eprintln!("[semantic_views] not ready: terrain_risk_ready=false");
         return Err("semantic_search_inputs_not_ready");
     }
-    let (mut cells, w, h, res, ox, oy) = grid_from_execution(grid, risk_stop)?;
+    let (mut cells, w, h, res, ox, oy) = grid_from_execution(grid, risk_limit)?;
 
     // Clear the LiDAR self-filter/downward blind spot under the robot so Dijkstra
     // reaches surrounding free ground without modifying any obstacle cells.
@@ -554,7 +547,7 @@ impl NavdRuntime {
             let _ = res_pub.publish(&reply);
             return;
         };
-        let max_age_s = self.cfg.segment_map_max_age_s.max(5.0);
+        let max_age_s = self.cfg.segment_map_max_age_s;
         let Some((grid, grid_at)) = self.exec_grid.as_ref() else {
             reply.reason = "semantic_search_inputs_not_ready".to_owned();
             let _ = res_pub.publish(&reply);
@@ -570,7 +563,7 @@ impl NavdRuntime {
             grid,
             pose_pos,
             pose_yaw,
-            self.cfg.segment_risk_stop,
+            self.cfg.segment_risk_resume,
             req.camera_range_m,
             req.camera_horizontal_fov_rad,
             &req.views,

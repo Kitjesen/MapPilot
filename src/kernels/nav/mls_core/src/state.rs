@@ -331,6 +331,26 @@ impl PlannerState {
         ground_query::query_ground(self, start, goal, config, blocked_regions, cancel)
     }
 
+    pub fn query_ground_with_cost(
+        &self,
+        start: LtMlsPose,
+        goal: LtMlsPose,
+        config: LtMlsGroundConfig,
+        blocked_regions: &[LtMlsMetricRegion],
+        cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+        ground_query::query_ground_with_cost(
+            self,
+            start,
+            goal,
+            config,
+            blocked_regions,
+            cost_scale,
+            cancel,
+        )
+    }
+
     /// Prepare a graph from an already extracted surface map.
     ///
     /// The native adapter owns OctoMap extraction. This constructor keeps the

@@ -2,7 +2,7 @@
 name = "lingtu_nav_geom"
 version = "0.1.0"
 edition = "2021"
-description = "LingTu 3D navigation geometry primitives: body, bspline, scan_grid, terrain"
+description = "LingTu 3D navigation geometry primitives: body, scan_grid, terrain"
 license = "Apache-2.0"
 
 [lib]

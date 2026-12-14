@@ -34,6 +34,7 @@ use lingtu_maps_rt::store::{write_text_atomic, MapStore};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{
     process_rss_bytes, sum_publisher_stats, BusPublisher, BusSession, CdrEncode, PublisherStats,
+    QosProfile,
 };
 use serde_json::json;
 
@@ -501,6 +502,8 @@ fn write_status_snapshot(
     write_attempts: u64,
     write_failures: u64,
     shm: PublisherStats,
+    terrain_live_cells: usize,
+    terrain_persistent_cells: usize,
 ) {
     let publications_ready = stats.live && last_cloud_gen > 0;
     let current_generation_published = stats.live && cloud_current;
@@ -517,7 +520,7 @@ fn write_status_snapshot(
     } else {
         "waiting_for_observation"
     };
-    let payload = json!({
+    let mut payload = json!({
         "schema_version": "lingtu.maps.runtime.v1",
         "process": "mapd",
         "runtime": "rust",
@@ -563,6 +566,8 @@ fn write_status_snapshot(
             "alloc_failed": shm.shm_alloc_failed,
         },
     });
+    payload["terrain_live_cells"] = json!(terrain_live_cells);
+    payload["terrain_persistent_cells"] = json!(terrain_persistent_cells);
     let _ = write_text_atomic(path, &format!("{payload}\n"));
 }
 
@@ -655,8 +660,16 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         topics::SLAM_MAP_SNAPSHOT_ACK.wire_key,
         topics::SLAM_MAP_SNAPSHOT_ACK.qos,
     )?;
+    let terrain_sub = session.declare_subscriber(
+        "rt/perception/semantic_terrain",
+        QosProfile::Default,
+    )?;
 
     // Publishers
+    let terrain_pub = session.declare_publisher(
+        "rt/maps/terrain_semantics",
+        QosProfile::MapGrid,
+    )?;
     let act_ack_pub = session.declare_typed_publisher::<msg::MapActivationAck>(
         topics::MAPS_ACTIVATION_ACK.wire_key,
         topics::MAPS_ACTIVATION_ACK.qos,
@@ -768,6 +781,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut last_cloud_gen = 0u64;
     let mut last_map_gen = 0u64;
     let mut last_scene_gen = 0u64;
+    let mut terrain_sent_gen = 0u64;
     let mut live_sent_gen = 0u64;
     let mut voxel_sent_gen = 0u64;
     let mut col_sent_gen = 0u64;
@@ -788,6 +802,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut next_cloud = Instant::now();
     let mut next_map = Instant::now();
     let mut next_scene = Instant::now();
+    let mut next_terrain = Instant::now();
+    let mut next_terrain_decay = Instant::now() + Duration::from_secs(5);
     let mut last_cloud_publish_at: Option<Instant> = None;
     // Observations advance the generation faster than cloud_hz publishes it, so a
     // cloud published within this window still counts as current instead of
@@ -826,7 +842,13 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 }
             }
         }
-        for work in pending_commits {
+        let persistent_terrain = if pending_commits.is_empty() {
+            None
+        } else {
+            engine.snapshot_terrain_persistent()
+        };
+        for mut work in pending_commits {
+            work.terrain_semantics = persistent_terrain.clone();
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
                 let job_id = work.job_id.clone();
@@ -914,9 +936,33 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             };
             engine.ingest_observation_masked(&obs, mask);
         }
+        while let Some(sample) = terrain_sub.take() {
+            let _ = engine.ingest_terrain_observation(&sample.as_bytes());
+        }
 
         let now = Instant::now();
+        if now >= next_terrain_decay {
+            if engine.terrain_live_len() > 0 {
+                engine.decay_terrain_live(0.92, 16);
+            }
+            next_terrain_decay = now + Duration::from_secs(5);
+        }
         let gen = engine.stats().generation;
+
+        // 3b. Publish live 3D terrain semantics snapshot when changed.
+        let terrain_gen = engine.terrain_live_generation();
+        if terrain_gen > 0 && terrain_gen != terrain_sent_gen && now >= next_terrain {
+            if terrain_pub.has_matching_subscribers() {
+                let snap_bytes = engine.encode_terrain_live_snapshot();
+                write_attempts += 1;
+                if terrain_pub.publish_bytes(&snap_bytes).is_ok() {
+                    terrain_sent_gen = terrain_gen;
+                } else {
+                    write_failures += 1;
+                }
+            }
+            next_terrain = now + map_period;
+        }
 
         // 4. Publish realtime clouds + local collision at cloud_hz when matched (plus late-joiner catch-up).
         if gen > 0 {
@@ -1120,6 +1166,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     write_attempts,
                     write_failures,
                     shm,
+                    engine.terrain_live_len(),
+                    engine.terrain_persistent_len(),
                 );
             }
             next_state = now + state_period;
@@ -1165,6 +1213,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             write_attempts,
             write_failures,
             shm,
+            engine.terrain_live_len(),
+            engine.terrain_persistent_len(),
         );
     }
     Ok(())

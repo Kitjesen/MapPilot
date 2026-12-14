@@ -8,12 +8,11 @@ NAVD_LIB = NAV_RT_ROOT / "src/navd.rs"
 NAVD_SCENE = NAV_RT_ROOT / "src/navd/scene.rs"
 NAVD_GATES = NAV_RT_ROOT / "src/navd/gates.rs"
 TRAV_LIB = NAV_RT_ROOT / "src/traversability.rs"
-SCAN_LOCAL = NAV_RT_ROOT / "src/scan_local.rs"
 GEOFENCE_LIB = NAV_RT_ROOT / "src/geofence.rs"
 ZENOH_SESSION = REPO_ROOT / "src/kernels/transport/zenoh_bus/src/session.rs"
 ENDPOINT_BUILD_SCRIPT = REPO_ROOT / "scripts/build/build_nav_endpoint.sh"
 NATIVE_MOTION_WORKFLOW = REPO_ROOT / ".github/workflows/native-motion-build.yml"
-NAV_RT_SOURCES = (NAVD_BIN, NAVD_LIB, TRAV_LIB, SCAN_LOCAL, GEOFENCE_LIB)
+NAV_RT_SOURCES = (NAVD_BIN, NAVD_LIB, TRAV_LIB, GEOFENCE_LIB)
 
 
 def _read(path: Path) -> str:
@@ -221,7 +220,6 @@ def test_projector_owns_sensor_input_projection_only() -> None:
         "pub fn clear(&mut self)",
         "pub fn ingest_cloud_transformed(",
         "pub fn evaluate_safety(",
-        "pub fn plan_scan_spline(",
         "pub fn plan_local_detour(",
         "self.local_map.update(",
         "self.motion_layer",

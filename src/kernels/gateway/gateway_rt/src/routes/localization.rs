@@ -1,7 +1,7 @@
 //! Localization status, relocalization, initial-pose, and reset routes via direct Zenoh RPC.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::response::Response;
@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::http_util::{error_response, json_response, JsonBody, OptionalJsonBody};
 use crate::mode_controller::{is_safe_map_name, InitialPoseInput};
-use crate::state::{GatewayState, DEFAULT_FRESHNESS_SECS};
+use crate::state::GatewayState;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RelocalizeRequest {
@@ -69,27 +69,7 @@ impl Default for MapTrackingRequest {
 }
 
 pub async fn get_localization_status(State(state): State<Arc<GatewayState>>) -> Response {
-    let tel = state.telemetry.read();
-    let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
-    json_response(
-        StatusCode::OK,
-        json!({
-            "state": tel.localization.state,
-            "quality": tel.localization.quality,
-            "map_loaded": tel.localization.map_loaded,
-            "map_name": tel.localization.map_name,
-            "message": tel.localization.message,
-            "track_against_map_supported": tel.localization.track_against_map_supported,
-            "track_against_map_enabled": tel.localization.track_against_map_enabled,
-            "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
-            },
-            "fresh": tel.localization.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-        }),
-    )
+    json_response(StatusCode::OK, state.localization_status_json())
 }
 
 pub async fn post_relocalize(

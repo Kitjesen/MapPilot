@@ -2,10 +2,19 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf};
 
-pub const HELP: &str = "Usage: lingtu up [--profile standard|camera|semantic] [--gateway-impl python|rust] [--robot MODEL]
+pub const HELP: &str = "Usage: lingtu up [--profile standard|camera|semantic] [--robot MODEL]
        lingtu mode MODE [--map NAME] [--initial-pose X Y [Z] YAW] [--avoid|--no-avoid] [--reset-map] [--mapless]
        lingtu status
        lingtu down
+       lingtu catalog <install-services|install-modes|install-unit|retired-units|resolve-batch> ...
+       lingtu platform-overrides [--systemd-dir DIR] [--voice-env FILE] [--pin-rt-irqs] [UNIT...]
+       lingtu robot-info [--robot MODEL] [--repo PATH] [--format defaults|backend|go2-net|json]
+       lingtu build-scripts PRODUCT [--profile NAME] [--camera-driver DRIVER] [--repo PATH]
+       lingtu prepare-profile ROBOT PROFILE [--directory DIR] [--repo PATH]
+       lingtu gen-settings <settings-dir> <output-hpp>
+       lingtu release-version <metadata.json>
+       lingtu hash-manifest --root DIR --out FILE [--jobs N] <targets...>
+       lingtu verify-release --root DIR [--manifest REL] [--jobs N]
 Options: --gateway HTTP_URL  --env real  --state-dir PATH  --dry-run (up/down)  --json
 Modes: teleop, teleop_avoid, map, nav, explore";
 
@@ -56,6 +65,19 @@ fn setting(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.is_empty())
 }
 
+/// Resolve the LingTu repository or installed release root directory.
+pub fn default_repo_root() -> PathBuf {
+    setting("LINGTU_REPO").map(PathBuf::from).unwrap_or_else(|| {
+        if cfg!(target_os = "linux")
+            && std::path::Path::new("/opt/lingtu/current/config/system").is_dir()
+        {
+            "/opt/lingtu/current".into()
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..")
+        }
+    })
+}
+
 impl Args {
     pub fn parse(words: Vec<String>) -> Result<Self> {
         let session =
@@ -73,17 +95,7 @@ impl Args {
             plans: setting("LINGTU_PLANS_DIR")
                 .map_or_else(|| "/etc/lingtu/plans".into(), Into::into),
             session,
-            root: setting("LINGTU_REPO")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "linux")
-                        && std::path::Path::new("/opt/lingtu/current/config/system").is_dir()
-                    {
-                        "/opt/lingtu/current".into()
-                    } else {
-                        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..")
-                    }
-                }),
+            root: default_repo_root(),
             dry: false,
             body: json!({"reason":"cli_mode_switch"}),
         };

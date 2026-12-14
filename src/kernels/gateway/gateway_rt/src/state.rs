@@ -29,7 +29,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::AuthConfig;
 use crate::http_util::{iso_now_utc, unix_now_s};
-use crate::mode_controller::RuntimeModeController;
+use crate::mode_controller::{ModeStatus, RuntimeModeController};
 use crate::proxy::UpstreamTarget;
 use crate::routes::agent::GatewayToolExecutor;
 use crate::static_ui::StaticUi;
@@ -72,6 +72,7 @@ pub struct GatewayConfig {
     pub brainstem_admin_url: Option<String>,
     pub robot_model: String,
     pub no_zenoh: bool,
+    pub slam_status_path: Option<PathBuf>,
     pub domain_id: u32,
     pub api_key: Option<String>,
     pub camera_shm_name: String,
@@ -133,6 +134,11 @@ impl Default for GatewayConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
+        let slam_status_path = std::env::var("LINGTU_SLAM_STATUS_JSON")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let domain_id = std::env::var("LINGTU_DDS_DOMAIN_ID")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -245,6 +251,7 @@ impl Default for GatewayConfig {
             brainstem_admin_url,
             robot_model,
             no_zenoh: false,
+            slam_status_path,
             domain_id,
             api_key: AuthConfig::from_env().api_key,
             camera_shm_name,
@@ -386,7 +393,7 @@ pub trait RuntimeBackend: Send + Sync {
         action: i32,
         ttl_ms: u32,
         reason: &str,
-    ) -> Result<(), String>;
+    ) -> Result<CommandOutcome, String>;
 
     #[allow(clippy::too_many_arguments)]
     fn send_operator_sample(
@@ -405,6 +412,8 @@ pub trait RuntimeBackend: Send + Sync {
     fn send_explore_command(
         &self,
         kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
         route: &str,
         map_id: &str,
         reason: &str,
@@ -414,6 +423,8 @@ pub trait RuntimeBackend: Send + Sync {
     fn send_explore_route(
         &self,
         kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
         route: &str,
         map_id: &str,
         map_content_epoch: i64,
@@ -421,7 +432,14 @@ pub trait RuntimeBackend: Send + Sync {
         reason: &str,
     ) -> Result<CommandOutcome, String> {
         let _ = (map_content_epoch, occupancy_path);
-        self.send_explore_command(kind, route, map_id, reason)
+        self.send_explore_command(
+            kind,
+            exploration_run_id,
+            product_session_id,
+            route,
+            map_id,
+            reason,
+        )
     }
 
     fn send_slam_relocalization(
@@ -486,10 +504,12 @@ pub trait RuntimeBackend: Send + Sync {
 
     fn send_directed_exploration(
         &self,
+        exploration_run_id: &str,
+        product_session_id: &str,
         target: Option<(f64, f64, f64)>,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let _ = (target, reason);
+        let _ = (exploration_run_id, product_session_id, target, reason);
         Err("directed exploration unsupported by backend".to_owned())
     }
 
@@ -532,6 +552,26 @@ impl OdomSnapshot {
     }
 }
 
+fn json_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite())
+}
+
+fn json_u64(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_u64)
+}
+
+fn json_bool(v: &Value, key: &str) -> Option<bool> {
+    v.get(key).and_then(Value::as_bool)
+}
+
+fn json_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalizationSnapshot {
     pub state: String,
@@ -542,6 +582,53 @@ pub struct LocalizationSnapshot {
     pub track_against_map_supported: bool,
     pub track_against_map_enabled: bool,
     pub updated_at: Option<Instant>,
+    pub backend: Option<String>,
+    pub algorithm_profile: Option<String>,
+    pub native_mode: Option<String>,
+    pub reason: Option<String>,
+    pub alive: Option<bool>,
+    pub has_odom: Option<bool>,
+    pub confidence: Option<f64>,
+    pub status_target_hz: Option<f64>,
+    pub imu_input_hz: Option<f64>,
+    pub lidar_input_hz: Option<f64>,
+    pub slam_tick_hz: Option<f64>,
+    pub processed_scan_hz: Option<f64>,
+    pub registered_points: Option<u64>,
+    pub map_points: Option<u64>,
+    pub observation_sequence: Option<u64>,
+    pub source_epoch: Option<u64>,
+    pub imu_buffer: Option<u64>,
+    pub lidar_buffer: Option<u64>,
+    pub imu_batch: Option<u64>,
+    pub dropped_lidar_frames: Option<u64>,
+    pub dropped_imu_frames: Option<u64>,
+    pub scan_start_s: Option<f64>,
+    pub scan_end_s: Option<f64>,
+    pub last_imu_s: Option<f64>,
+    pub sync_wait_count: Option<u64>,
+    pub imu_rollback_count: Option<u64>,
+    pub lidar_rollback_count: Option<u64>,
+    pub stamp_s: Option<f64>,
+    pub snapshot_written_at_s: Option<f64>,
+    pub runtime_instance_id: Option<String>,
+    pub registered_cloud_frame_id: Option<String>,
+    pub map_cloud_frame_id: Option<String>,
+    pub scene_mode: Option<String>,
+    pub map_frame_jump: Option<bool>,
+    pub map_frame_jump_sequence: Option<u64>,
+    pub relocalization_supported: Option<bool>,
+    pub saved_map_relocalization_supported: Option<bool>,
+    pub global_relocalization_supported: Option<bool>,
+    pub relocalization_state: Option<String>,
+    pub relocalization_progress: Option<Value>,
+    pub relocalization_quality: Option<f64>,
+    pub map_odom_tf: Option<Value>,
+    pub map_tracking: Option<Value>,
+    pub ltlio_velocity: Option<Value>,
+    pub ltlio_degeneracy: Option<Value>,
+    pub gnss_fusion_health: Option<Value>,
+    pub snapshot_updated_at: Option<Instant>,
 }
 
 impl Default for LocalizationSnapshot {
@@ -555,7 +642,240 @@ impl Default for LocalizationSnapshot {
             track_against_map_supported: false,
             track_against_map_enabled: false,
             updated_at: None,
+            backend: None,
+            algorithm_profile: None,
+            native_mode: None,
+            reason: None,
+            alive: None,
+            has_odom: None,
+            confidence: None,
+            status_target_hz: None,
+            imu_input_hz: None,
+            lidar_input_hz: None,
+            slam_tick_hz: None,
+            processed_scan_hz: None,
+            registered_points: None,
+            map_points: None,
+            observation_sequence: None,
+            source_epoch: None,
+            imu_buffer: None,
+            lidar_buffer: None,
+            imu_batch: None,
+            dropped_lidar_frames: None,
+            dropped_imu_frames: None,
+            scan_start_s: None,
+            scan_end_s: None,
+            last_imu_s: None,
+            sync_wait_count: None,
+            imu_rollback_count: None,
+            lidar_rollback_count: None,
+            stamp_s: None,
+            snapshot_written_at_s: None,
+            runtime_instance_id: None,
+            registered_cloud_frame_id: None,
+            map_cloud_frame_id: None,
+            scene_mode: None,
+            map_frame_jump: None,
+            map_frame_jump_sequence: None,
+            relocalization_supported: None,
+            saved_map_relocalization_supported: None,
+            global_relocalization_supported: None,
+            relocalization_state: None,
+            relocalization_progress: None,
+            relocalization_quality: None,
+            map_odom_tf: None,
+            map_tracking: None,
+            ltlio_velocity: None,
+            ltlio_degeneracy: None,
+            gnss_fusion_health: None,
+            snapshot_updated_at: None,
         }
+    }
+}
+
+impl LocalizationSnapshot {
+    /// Merge fields from a Zenoh `LOCALIZATION_HEALTH` JSON message or full snapshot.
+    pub fn apply_health_json(&mut self, v: &Value) {
+        if let Some(s) = json_str(v, "state") {
+            self.state = s;
+        }
+        if let Some(q) = json_f64(v, "quality")
+            .or_else(|| json_f64(v, "localization_quality"))
+            .or_else(|| json_f64(v, "confidence"))
+        {
+            self.quality = q;
+        }
+        if let Some(c) = json_f64(v, "confidence").or_else(|| json_f64(v, "quality")) {
+            self.confidence = Some(c);
+        }
+        if let Some(l) = json_bool(v, "map_loaded") {
+            self.map_loaded = l;
+        }
+        if let Some(m) = v.get("message").and_then(Value::as_str) {
+            self.message = m.to_owned();
+        } else if let Some(m) = json_str(v, "last_relocalization_message") {
+            self.message = m;
+        }
+        if let Some(m) = json_str(v, "mode") {
+            self.native_mode = Some(m);
+        }
+        if let Some(r) = v.get("reason").and_then(Value::as_str) {
+            let trimmed = r.trim();
+            self.reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(b) = json_str(v, "backend") {
+            self.backend = Some(b);
+        }
+        if let Some(id) = json_str(v, "runtime_instance_id") {
+            self.runtime_instance_id = Some(id);
+        }
+        if let Some(e) = json_u64(v, "source_epoch") {
+            self.source_epoch = Some(e);
+        }
+        if let Some(seq) = json_u64(v, "map_frame_jump_sequence") {
+            self.map_frame_jump_sequence = Some(seq);
+        }
+        if let Some(ts) = json_f64(v, "ts") {
+            self.stamp_s = Some(ts);
+        }
+        if let Some(tf) = v.get("map_odom_tf") {
+            self.map_odom_tf = (!tf.is_null()).then(|| tf.clone());
+        }
+        if let Some(tm) = v.get("track_against_map") {
+            if let Some(obj) = tm.as_object() {
+                self.track_against_map_supported = true;
+                if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
+                    self.track_against_map_enabled = en;
+                }
+                self.map_tracking = Some(tm.clone());
+            }
+        }
+        if let Some(b) = json_bool(v, "relocalization_supported") {
+            self.relocalization_supported = Some(b);
+        }
+        if let Some(b) = json_bool(v, "saved_map_relocalization_supported") {
+            self.saved_map_relocalization_supported = Some(b);
+        }
+        if let Some(b) = json_bool(v, "global_relocalization_supported") {
+            self.global_relocalization_supported = Some(b);
+        }
+        if let Some(s) = json_str(v, "relocalization_state") {
+            self.relocalization_state = Some(s);
+        }
+        if let Some(p) = v.get("relocalization_progress") {
+            if !p.is_null() {
+                self.relocalization_progress = Some(p.clone());
+            }
+        }
+        if let Some(q) = json_f64(v, "relocalization_quality") {
+            self.relocalization_quality = Some(q);
+        }
+        self.updated_at = Some(Instant::now());
+    }
+
+    /// Merge fields from C++ `slamd` `/tmp/lingtu_slam_status.json` (`lingtu.slam.status_snapshot.v1`).
+    pub fn apply_slam_status_json(&mut self, v: &Value) {
+        self.apply_health_json(v);
+        if let Some(b) = json_str(v, "backend") {
+            self.algorithm_profile = Some(b);
+        }
+        if let Some(a) = json_bool(v, "alive") {
+            self.alive = Some(a);
+        }
+        if let Some(h) = json_bool(v, "has_odom") {
+            self.has_odom = Some(h);
+        }
+        if let Some(w) = json_f64(v, "snapshot_written_at_s") {
+            self.snapshot_written_at_s = Some(w);
+        }
+        if let Some(s) = json_f64(v, "stamp_s") {
+            self.stamp_s = Some(s);
+        }
+        if let Some(hz) = json_f64(v, "status_target_hz") {
+            self.status_target_hz = Some(hz);
+        }
+        if let Some(hz) = json_f64(v, "imu_input_hz") {
+            self.imu_input_hz = Some(hz);
+        }
+        if let Some(hz) = json_f64(v, "lidar_input_hz") {
+            self.lidar_input_hz = Some(hz);
+        }
+        if let Some(hz) = json_f64(v, "slam_tick_hz") {
+            self.slam_tick_hz = Some(hz);
+        }
+        if let Some(hz) = json_f64(v, "processed_scan_hz") {
+            self.processed_scan_hz = Some(hz);
+        }
+        if let Some(n) = json_u64(v, "registered_points") {
+            self.registered_points = Some(n);
+        }
+        if let Some(n) = json_u64(v, "map_points") {
+            self.map_points = Some(n);
+        }
+        if let Some(n) = json_u64(v, "observation_sequence") {
+            self.observation_sequence = Some(n);
+        }
+        if let Some(n) = json_u64(v, "imu_buffer") {
+            self.imu_buffer = Some(n);
+        }
+        if let Some(n) = json_u64(v, "lidar_buffer") {
+            self.lidar_buffer = Some(n);
+        }
+        if let Some(n) = json_u64(v, "imu_batch") {
+            self.imu_batch = Some(n);
+        }
+        if let Some(n) = json_u64(v, "dropped_lidar_frames") {
+            self.dropped_lidar_frames = Some(n);
+        }
+        if let Some(n) = json_u64(v, "dropped_imu_frames") {
+            self.dropped_imu_frames = Some(n);
+        }
+        if let Some(s) = json_f64(v, "scan_start_s") {
+            self.scan_start_s = Some(s);
+        }
+        if let Some(s) = json_f64(v, "scan_end_s") {
+            self.scan_end_s = Some(s);
+        }
+        if let Some(s) = json_f64(v, "last_imu_s") {
+            self.last_imu_s = Some(s);
+        }
+        if let Some(n) = json_u64(v, "sync_wait_count") {
+            self.sync_wait_count = Some(n);
+        }
+        if let Some(n) = json_u64(v, "imu_rollback_count") {
+            self.imu_rollback_count = Some(n);
+        }
+        if let Some(n) = json_u64(v, "lidar_rollback_count") {
+            self.lidar_rollback_count = Some(n);
+        }
+        if let Some(s) = json_str(v, "registered_cloud_frame_id") {
+            self.registered_cloud_frame_id = Some(s);
+        }
+        if let Some(s) = json_str(v, "map_cloud_frame_id") {
+            self.map_cloud_frame_id = Some(s);
+        }
+        if let Some(s) = json_str(v, "scene_mode") {
+            self.scene_mode = Some(s);
+        }
+        if let Some(b) = json_bool(v, "map_frame_jump") {
+            self.map_frame_jump = Some(b);
+        }
+        if let Some(val) = v.get("ltlio_velocity") {
+            if !val.is_null() {
+                self.ltlio_velocity = Some(val.clone());
+            }
+        }
+        if let Some(val) = v.get("ltlio_degeneracy") {
+            if !val.is_null() {
+                self.ltlio_degeneracy = Some(val.clone());
+            }
+        }
+        if let Some(val) = v.get("gnss_fusion_health") {
+            if !val.is_null() {
+                self.gnss_fusion_health = Some(val.clone());
+            }
+        }
+        self.snapshot_updated_at = Some(Instant::now());
     }
 }
 
@@ -979,6 +1299,7 @@ pub struct GatewayState {
     pub config: GatewayConfig,
     pub started_at: Instant,
     pub session_id: String,
+    pub product_session_id: String,
     pub auth: Arc<AuthConfig>,
     pub static_ui: StaticUi,
     pub whep_upstream: Option<UpstreamTarget>,
@@ -1021,7 +1342,8 @@ impl GatewayState {
             .as_deref()
             .and_then(|u| UpstreamTarget::parse(u).ok());
         let cloud_ai = build_cloud_ai_client(&config);
-        let mode_controller = RuntimeModeController::load(&config.modes_dir);
+        let mode_controller =
+            RuntimeModeController::load_with_sync(&config.modes_dir, !backend.is_live_zenoh());
         let yunzhuo = Arc::new(YunzhuoBridgeHandle::new());
         let runtime_logs = RuntimeLogBuffer::default();
         runtime_logs.record(
@@ -1035,6 +1357,11 @@ impl GatewayState {
         let (cloud_tx, _) = broadcast::channel(32);
 
         let session_id = uuid::Uuid::new_v4().to_string();
+        let product_session_id = std::env::var("LINGTU_PRODUCT_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "persistent".to_owned());
 
         Arc::new_cyclic(|weak: &Weak<Self>| {
             let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
@@ -1052,6 +1379,7 @@ impl GatewayState {
             config,
             started_at: Instant::now(),
             session_id,
+            product_session_id,
             auth,
             static_ui,
             whep_upstream,
@@ -1723,24 +2051,68 @@ impl GatewayState {
         })
     }
 
-    pub fn snapshot_json(&self) -> Value {
-        let mode = self.mode_status_json();
-        let control_state = self.control_state_json();
-        let yunzhuo = self.yunzhuo_snapshot_json();
-        let lease = self.lease_json();
-        let tel = self.telemetry.read();
-        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
-        let cloud_points = self.cloud.lock().map_point_count;
-        let now_s = unix_now_s();
+    pub fn apply_slam_status_json(&self, v: &Value) {
+        self.telemetry.write().localization.apply_slam_status_json(v);
+    }
 
-        let safety = self.safety_json_locked(&tel, &control_state, &yunzhuo);
-        let navigation = self.navigation_status_json_locked(&tel, now_s);
+    /// Return live LiDAR point counts and freshness, falling back to a fresh SLAM snapshot when idle.
+    pub fn lidar_point_summary(
+        &self,
+        tel: &LiveTelemetry,
+        freshness: Duration,
+    ) -> (usize, usize, u32, u64, bool) {
+        let (cloud_scan, cloud_map, epoch, scan_seq, cloud_fresh) = {
+            let guard = self.cloud.lock();
+            (
+                guard.scan_point_count,
+                guard.map_point_count,
+                guard.epoch,
+                guard.scan_sequence,
+                guard.updated_at.is_some_and(|t| t.elapsed() <= freshness),
+            )
+        };
+        let snap_fresh = tel
+            .localization
+            .snapshot_updated_at
+            .is_some_and(|t| t.elapsed() <= freshness);
+        let snap_pts = snap_fresh
+            .then_some(tel.localization.registered_points)
+            .flatten()
+            .map(|n| n as usize);
+        let snap_map_pts = snap_fresh
+            .then_some(tel.localization.map_points)
+            .flatten()
+            .map(|n| n as usize);
+        let snap_seq = snap_fresh
+            .then_some(tel.localization.observation_sequence)
+            .flatten()
+            .unwrap_or(0);
+        let scan_pts = if cloud_scan > 0 {
+            cloud_scan
+        } else {
+            snap_pts.unwrap_or(0)
+        };
+        let map_pts = if cloud_map > 0 {
+            cloud_map
+        } else {
+            snap_map_pts.unwrap_or(0)
+        };
+        let seq = if scan_seq > 0 {
+            scan_seq as u64
+        } else {
+            snap_seq
+        };
+        let fresh = cloud_fresh || snap_pts.is_some_and(|n| n > 0);
+        (scan_pts, map_pts, epoch, seq, fresh)
+    }
+
+    fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
         let frame_id = if tel.odom.frame_id.is_empty() {
             "map"
         } else {
             &tel.odom.frame_id
         };
-        let odom_json = json!({
+        json!({
             "x": tel.odom.x,
             "y": tel.odom.y,
             "z": tel.odom.z,
@@ -1752,7 +2124,219 @@ impl GatewayState {
             "stamp_s": tel.odom.stamp_s,
             "fresh": tel.odom.is_fresh(freshness),
             "age_ms": tel.odom.age_ms(),
+        })
+    }
+
+    pub fn localization_status_json(&self) -> Value {
+        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let mode = self.mode_controller.current_status();
+        let cloud_fresh = {
+            let guard = self.cloud.lock();
+            guard.updated_at.is_some_and(|t| t.elapsed() <= freshness)
+        };
+        let tel = self.telemetry.read();
+        let odom_json = Self::odom_json_locked(&tel, freshness);
+        self.localization_status_json_locked(&tel, &mode, &odom_json, freshness, cloud_fresh)
+    }
+
+    fn localization_status_json_locked(
+        &self,
+        tel: &LiveTelemetry,
+        mode: &ModeStatus,
+        odom_json: &Value,
+        freshness: Duration,
+        cloud_fresh: bool,
+    ) -> Value {
+        let loc = &tel.localization;
+        let has_snapshot = loc.snapshot_updated_at.is_some();
+        let snap_fresh = loc
+            .snapshot_updated_at
+            .is_some_and(|t| t.elapsed() <= freshness);
+        let loc_fresh = loc.updated_at.is_some_and(|t| t.elapsed() <= freshness);
+        let odom_fresh = tel.odom.is_fresh(freshness);
+        let has_odometry = tel.odom.updated_at.is_some() || loc.has_odom.unwrap_or(false);
+
+        let upper_state = loc.state.trim().to_ascii_uppercase();
+        let is_lost = matches!(
+            upper_state.as_str(),
+            "LOST" | "DIVERGED" | "FAILED" | "ERROR" | "STALE" | "UNINIT" | "UNINITIALIZED"
+        );
+        let is_tracking = matches!(
+            upper_state.as_str(),
+            "TRACKING" | "LOCKED" | "RECOVERED" | "LOCALIZED" | "OK" | "READY" | "MAPPING"
+        );
+        let (pose_fresh, pose_freshness) =
+            if loc.updated_at.is_none() && tel.odom.updated_at.is_none() {
+                (false, "unknown")
+            } else if is_lost {
+                (false, "lost")
+            } else if (has_snapshot && !snap_fresh)
+                || (tel.odom.updated_at.is_some() && !odom_fresh)
+                || !loc_fresh
+            {
+                (false, "stale")
+            } else if odom_fresh || (snap_fresh && loc.has_odom == Some(true)) || loc_fresh {
+                (true, "fresh")
+            } else {
+                (false, "unknown")
+            };
+
+        let confidence = loc.confidence.unwrap_or(loc.quality);
+        let algorithm_healthy = is_tracking && pose_fresh && (!has_snapshot || confidence >= 0.5);
+        let ready = algorithm_healthy && (loc.map_loaded || mode.mode != "nav");
+        let stale_rate = |val: Option<f64>| -> Option<f64> {
+            if has_snapshot && !snap_fresh {
+                val.map(|_| 0.0)
+            } else {
+                val
+            }
+        };
+        let active_map = mode
+            .map_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(loc.map_name.as_deref());
+        let backend = if has_snapshot {
+            Some("native_dds")
+        } else {
+            loc.backend.as_deref()
+        };
+        let health_source = if snap_fresh || has_snapshot {
+            Some("slam_runtime")
+        } else {
+            None
+        };
+        let has_map_odom_tf = loc
+            .map_odom_tf
+            .as_ref()
+            .is_some_and(|tf| !tf.is_null() && tf.get("valid").and_then(Value::as_bool).unwrap_or(true));
+        let map_cloud_fresh = if has_snapshot {
+            (snap_fresh && loc.map_points.unwrap_or(0) > 0) || cloud_fresh
+        } else {
+            cloud_fresh
+        };
+        let diag_age_ms = loc
+            .snapshot_updated_at
+            .map(|t| t.elapsed().as_millis() as u64);
+        let can_relocalize =
+            loc.saved_map_relocalization_supported.unwrap_or(false) && has_odometry;
+
+        let mut payload = json!({
+            "schema_version": 1,
+            "state": loc.state,
+            "reported_state": loc.state,
+            "ready": ready,
+            "has_odometry": has_odometry,
+            "odometry": odom_json,
+            "session_mode": mode.session_mode,
+            "active_map": active_map,
+            "quality": loc.quality,
+            "icp_quality": loc.quality,
+            "confidence": confidence,
+            "algorithm_healthy": algorithm_healthy,
+            "backend": backend,
+            "algorithm_profile": loc.algorithm_profile,
+            "native_mode": loc.native_mode,
+            "reason": loc.reason,
+            "backend_reason": loc.reason,
+            "health_source": health_source,
+            "message": loc.message,
+            "map_loaded": loc.map_loaded,
+            "map_name": loc.map_name,
+            "track_against_map_supported": loc.track_against_map_supported,
+            "track_against_map_enabled": loc.track_against_map_enabled,
+            "pose": {
+                "x": tel.odom.x,
+                "y": tel.odom.y,
+                "z": tel.odom.z,
+                "yaw": tel.odom.yaw,
+            },
+            "fresh": loc_fresh,
+            "pose_fresh": pose_fresh,
+            "pose_freshness": pose_freshness,
+            "stale_odometry": tel.odom.updated_at.is_some() && !odom_fresh,
+            "odom_age_ms": tel.odom.age_ms(),
+            "map_cloud_fresh": map_cloud_fresh,
         });
+        if let Some(dst) = payload.as_object_mut() {
+            let pairs: [(&str, Value); 41] = [
+                ("status_target_hz", json!(loc.status_target_hz)),
+                ("imu_input_hz", json!(stale_rate(loc.imu_input_hz))),
+                ("lidar_input_hz", json!(stale_rate(loc.lidar_input_hz))),
+                ("slam_tick_hz", json!(stale_rate(loc.slam_tick_hz))),
+                ("processed_scan_hz", json!(stale_rate(loc.processed_scan_hz))),
+                ("registered_points", json!(loc.registered_points)),
+                ("map_points", json!(loc.map_points)),
+                ("observation_sequence", json!(loc.observation_sequence)),
+                ("source_epoch", json!(loc.source_epoch)),
+                ("imu_buffer", json!(loc.imu_buffer)),
+                ("lidar_buffer", json!(loc.lidar_buffer)),
+                ("imu_batch", json!(loc.imu_batch)),
+                ("dropped_lidar_frames", json!(loc.dropped_lidar_frames)),
+                ("dropped_imu_frames", json!(loc.dropped_imu_frames)),
+                ("scan_start_s", json!(loc.scan_start_s)),
+                ("scan_end_s", json!(loc.scan_end_s)),
+                ("last_imu_s", json!(loc.last_imu_s)),
+                ("sync_wait_count", json!(loc.sync_wait_count)),
+                ("imu_rollback_count", json!(loc.imu_rollback_count)),
+                ("lidar_rollback_count", json!(loc.lidar_rollback_count)),
+                ("runtime_instance_id", json!(loc.runtime_instance_id)),
+                ("registered_cloud_frame_id", json!(loc.registered_cloud_frame_id)),
+                ("map_cloud_frame_id", json!(loc.map_cloud_frame_id)),
+                ("scene_mode", json!(loc.scene_mode)),
+                ("map_frame_jump", json!(loc.map_frame_jump)),
+                ("map_frame_jump_sequence", json!(loc.map_frame_jump_sequence)),
+                ("map_odom_tf", json!(loc.map_odom_tf)),
+                ("has_map_odom_tf", json!(has_map_odom_tf)),
+                ("map_tracking", loc.map_tracking.clone().unwrap_or_else(|| json!({}))),
+                ("relocalization_supported", json!(loc.relocalization_supported)),
+                ("saved_map_relocalization_supported", json!(loc.saved_map_relocalization_supported)),
+                ("global_relocalization_supported", json!(loc.global_relocalization_supported)),
+                ("relocalization_state", json!(loc.relocalization_state)),
+                ("relocalization_progress", json!(loc.relocalization_progress)),
+                ("relocalization_quality", json!(loc.relocalization_quality)),
+                ("can_relocalize", json!(can_relocalize)),
+                ("ltlio_velocity", json!(loc.ltlio_velocity)),
+                ("ltlio_degeneracy", json!(loc.ltlio_degeneracy)),
+                ("gnss_fusion_health", json!(loc.gnss_fusion_health)),
+                ("ts", json!(loc.stamp_s)),
+                ("diag_received_ts", json!(loc.snapshot_written_at_s)),
+            ];
+            for (k, v) in pairs {
+                dst.insert(k.to_owned(), v);
+            }
+            dst.insert("diag_age_ms".to_owned(), json!(diag_age_ms));
+        }
+        payload
+    }
+
+    pub fn snapshot_json(&self) -> Value {
+        let mode_status = self.mode_controller.current_status();
+        let mode = self.mode_status_json();
+        let control_state = self.control_state_json();
+        let yunzhuo = self.yunzhuo_snapshot_json();
+        let lease = self.lease_json();
+        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let (cloud_points, cloud_fresh) = {
+            let guard = self.cloud.lock();
+            (
+                guard.map_point_count,
+                guard.updated_at.is_some_and(|t| t.elapsed() <= freshness),
+            )
+        };
+        let tel = self.telemetry.read();
+        let now_s = unix_now_s();
+
+        let safety = self.safety_json_locked(&tel, &control_state, &yunzhuo);
+        let navigation = self.navigation_status_json_locked(&tel, now_s);
+        let odom_json = Self::odom_json_locked(&tel, freshness);
+        let localization = self.localization_status_json_locked(
+            &tel,
+            &mode_status,
+            &odom_json,
+            freshness,
+            cloud_fresh,
+        );
         json!({
             "ts": now_s,
             "timestamp": now_s,
@@ -1776,17 +2360,7 @@ impl GatewayState {
                 "z": tel.odom.z,
                 "yaw": tel.odom.yaw,
             },
-            "localization": {
-                "state": tel.localization.state,
-                "quality": tel.localization.quality,
-                "map_loaded": tel.localization.map_loaded,
-                "map_name": tel.localization.map_name,
-                "message": tel.localization.message,
-                "track_against_map_supported": tel.localization.track_against_map_supported,
-                "track_against_map_enabled": tel.localization.track_against_map_enabled,
-                "fresh": tel.localization.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-                "odometry": odom_json,
-            },
+            "localization": localization,
             "navigation": navigation,
             "safety": safety,
             "exploration": {
@@ -1988,10 +2562,12 @@ impl FollowGoalSink for GatewayFollowSink {
                 &tid,
                 reason,
             );
-            if !state.backend.is_live_zenoh()
-                && !tid.is_empty()
-                && res.as_ref().is_ok_and(|o| o.accepted)
-            {
+            let already_gone = res
+                .as_ref()
+                .is_ok_and(|o| matches!(o.reason.as_str(), "no_active_goal" | "task_id_mismatch"));
+            let offline_ok =
+                !state.backend.is_live_zenoh() && res.as_ref().is_ok_and(|o| o.accepted);
+            if !tid.is_empty() && (offline_ok || already_gone) {
                 let mut gst = lingtu_zenoh_bus::generated::messages::NavigationGoalStatus::default();
                 gst.task_id = tid;
                 gst.state = enums::NavigationGoalState::CANCELLED;

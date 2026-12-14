@@ -86,12 +86,29 @@ fn posture_for_mode(mode: u8) -> Posture {
     }
 }
 
-fn attitude_fault(roll: f32, pitch: f32, tilt_limit_cos: f64) -> Option<&'static str> {
+// Minimum longitudinal pitch allowance so standard 30-35 deg stairs plus gait sway
+// do not trip attitude faults while lateral roll stays bounded by tilt_limit_deg.
+const MIN_PITCH_TILT_LIMIT_DEG: f64 = 45.0;
+
+fn attitude_fault(
+    roll: f32,
+    pitch: f32,
+    roll_limit_rad: f64,
+    pitch_limit_rad: f64,
+) -> Option<&'static str> {
     if !roll.is_finite() || !pitch.is_finite() {
         return Some("imu_attitude_invalid");
     }
-    // Dot product of body up axis with gravity up; yaw is irrelevant.
-    if f64::from(roll).cos() * f64::from(pitch).cos() < tilt_limit_cos {
+    if !roll_limit_rad.is_finite()
+        || roll_limit_rad <= 0.0
+        || !pitch_limit_rad.is_finite()
+        || pitch_limit_rad <= 0.0
+    {
+        return Some("tilt_limit_exceeded");
+    }
+    let rn = f64::from(roll) / roll_limit_rad;
+    let pn = f64::from(pitch) / pitch_limit_rad;
+    if rn * rn + pn * pn > 1.0 {
         Some("tilt_limit_exceeded")
     } else {
         None
@@ -246,7 +263,8 @@ pub trait Go2Transport {
 
 pub struct Go2Body<T: Go2Transport> {
     target: String,
-    tilt_limit_cos: f64,
+    roll_limit_rad: f64,
+    pitch_limit_rad: f64,
     transport: T,
     telemetry: Arc<Go2Telemetry>,
     initial_zero_acknowledged: bool,
@@ -259,9 +277,12 @@ impl<T: Go2Transport> Go2Body<T> {
         transport: T,
         telemetry: Arc<Go2Telemetry>,
     ) -> Self {
+        let roll_limit_deg = cfg.tilt_limit_deg;
+        let pitch_limit_deg = cfg.tilt_limit_deg.max(MIN_PITCH_TILT_LIMIT_DEG);
         Self {
             target: format!("dds://{}/rt/api/sport/request", cfg.network_interface),
-            tilt_limit_cos: (cfg.tilt_limit_deg * PI / 180.0).cos(),
+            roll_limit_rad: roll_limit_deg * PI / 180.0,
+            pitch_limit_rad: pitch_limit_deg * PI / 180.0,
             transport,
             telemetry,
             initial_zero_acknowledged: false,
@@ -286,7 +307,7 @@ impl<T: Go2Transport> Go2Body<T> {
                 s.received,
                 s.mode,
                 s.received_at_ns,
-                attitude_fault(s.roll, s.pitch, self.tilt_limit_cos),
+                attitude_fault(s.roll, s.pitch, self.roll_limit_rad, self.pitch_limit_rad),
             )
         };
         let state_fresh =
@@ -535,7 +556,9 @@ impl<T: Go2Transport> Body for Go2Body<T> {
             out.height_available = true;
             out.telemetry.roll_deg = s.roll.is_finite().then(|| f64::from(s.roll).to_degrees());
             out.telemetry.pitch_deg = s.pitch.is_finite().then(|| f64::from(s.pitch).to_degrees());
-            if let Some(fault) = attitude_fault(s.roll, s.pitch, self.tilt_limit_cos) {
+            if let Some(fault) =
+                attitude_fault(s.roll, s.pitch, self.roll_limit_rad, self.pitch_limit_rad)
+            {
                 out.telemetry.fault_recoverable = Some(fault == "tilt_limit_exceeded");
             }
         }
@@ -564,7 +587,7 @@ impl<T: Go2Transport> Body for Go2Body<T> {
             .unwrap_or_else(|e| e.into_inner());
         let fresh = s.received
             && steady_now_ns().saturating_sub(s.received_at_ns) <= GO2_STATE_MAX_AGE_NS;
-        let fault = attitude_fault(s.roll, s.pitch, self.tilt_limit_cos);
+        let fault = attitude_fault(s.roll, s.pitch, self.roll_limit_rad, self.pitch_limit_rad);
         HealthState {
             fresh,
             healthy: fresh && fault.is_none(),

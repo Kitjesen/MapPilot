@@ -11,7 +11,6 @@ crate-type = ["rlib"]
 [dependencies]
 lingtu_nav_geom = { path = "../nav_geom" }
 lingtu_nav_local = { path = "../nav_local" }
-lingtu_nav_traj = { path = "../nav_traj" }
 
 [lints.clippy]
 field_reassign_with_default = "allow"

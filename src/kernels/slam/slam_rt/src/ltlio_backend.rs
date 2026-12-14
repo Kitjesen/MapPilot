@@ -1321,6 +1321,7 @@ impl LtlioBackend {
         if self.mode == SlamMode::Localization {
             // Switching saved maps invalidates any previous map->odom transform.
             self.outputs.map_odom_tf = None;
+            self.outputs.map_cloud_map = None;
             self.outputs.state = SlamState::Localizing;
             self.outputs.confidence = 0.0;
             self.outputs.reason = "awaiting_relocalization".to_owned();
@@ -1608,18 +1609,19 @@ impl LtlioBackend {
         });
         self.outputs.registered_cloud_body = Some(Arc::clone(&reg_body_cloud));
 
-        let map_body = self
+        let map_body_opt = self
             .outputs
             .map_odom_tf
             .as_ref()
-            .map(|tf| compose_poses(&tf.pose, &scan_body_pose))
-            .unwrap_or(scan_body_pose);
-        self.outputs.map_cloud_map = Some(Arc::new(Self::transform_body_to_map(
-            &self.latest_registered_body,
-            &map_body,
-            scan_out.scan_end_s,
-            &self.slam_config.map_frame,
-        )));
+            .map(|tf| compose_poses(&tf.pose, &scan_body_pose));
+        self.outputs.map_cloud_map = map_body_opt.as_ref().map(|map_body| {
+            Arc::new(Self::transform_body_to_map(
+                &self.latest_registered_body,
+                map_body,
+                scan_out.scan_end_s,
+                &self.slam_config.map_frame,
+            ))
+        });
 
         // State projection.
         if !scan_out.map_ready {
@@ -1702,6 +1704,7 @@ impl LtlioBackend {
                 .should_accept_keyframe(scan_out.scan_end_s, &scan_body_pose, force)
             {
                 let reloc_link = self.pending_relocalized_link;
+                let map_body = map_body_opt.unwrap_or(scan_body_pose);
                 let initial_map_pose = (reloc_link || is_first).then_some(&map_body);
                 if self
                     .online_loop
@@ -1810,6 +1813,7 @@ impl SlamBackend for LtlioBackend {
                 self.mapping_paused = true;
                 self.localizing_since = Some(Instant::now());
                 self.outputs.map_odom_tf = None;
+                self.outputs.map_cloud_map = None;
                 self.outputs.state = SlamState::Localizing;
                 self.outputs.confidence = 0.0;
                 self.outputs.reason = "awaiting_relocalization".to_owned();
@@ -1894,6 +1898,7 @@ impl SlamBackend for LtlioBackend {
         self.mapping_paused = true;
         self.localizing_since = Some(Instant::now());
         self.outputs.map_odom_tf = None;
+        self.outputs.map_cloud_map = None;
         self.outputs.state = SlamState::Localizing;
         self.outputs.reason = "mapping_restored_relocalization_required".to_owned();
         self.sync_online_loop_outputs(self.outputs.stamp_s);

@@ -20,35 +20,36 @@ use std::time::Duration;
 
 use crate::client::now_header;
 
+use lingtu_map_core_rs::terrain_semantics::{
+    CombinedTerrainSemantics, TerrainCostParams, DEFAULT_MIN_OBSERVED,
+};
 use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
 use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use lingtu_mls_core::session::{
     default_planner_config, MapIdentity as MlsMapIdentity, ObservedClearColumn,
     PlanRequest as MlsPlanRequest, PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
-    MAX_TEMPORARY_BLOCKED_REGIONS,
 };
 use lingtu_nav_core::control::{
     apply_braking_scale, evaluate_final_safety_with_grid_pitched, linear_speed, LtNavAxisLimits,
     LtNavCmdSafetyConfig, LtNavCmdSafetyDecision, LtNavFinalEvalInput, LtNavFinalSafetyParams,
     LtNavSmootherConfig, LtNavTwist, LT_NAV_FEEDBACK_OPEN_LOOP, LT_SAFETY_REASON_CMD_LIMITED,
 };
-use lingtu_nav_core::dyn_astar::{DynAStar, LT_SCAN_ASTAR_SUCCESS};
+use lingtu_nav_core::dyn_astar::{search_pool_size, DynAStar, LT_SCAN_ASTAR_SUCCESS};
 use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap};
 use lingtu_nav_core::motion_layer::{
     LtMotionLayerConfig, LtSensorOrigin, MotionLayer, DYNAMIC_PREDICTION_HORIZON_S,
 };
 use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::{LtNavFsmConfig, NavOverlay};
-use lingtu_nav_core::plan_manage::search_pool_size;
 use lingtu_nav_core::recovery::LtNavRecoveryConfig;
 use lingtu_nav_core::scan_grid::{
-    LtScanGridConfig, LtScanNoGoBox, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
+    BodyProfile3d, LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid, ScanGridView,
 };
+use lingtu_nav_core::surface_classify::{LocalSurfaceClassifier, LocalSurfaceConfig};
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 use crate::depth_supplement::{DepthConfig, DepthFrame, DepthIntrinsics, DepthStats};
 use crate::geofence::GeofenceStore;
-use crate::scan_local::{ScanLocalPlanner, ScanPlanOutcome};
 use crate::traversability::RigidTransform;
 
 
@@ -115,17 +116,23 @@ pub struct NavdConfig {
     pub recovery_rotate_speed: f64,
     pub recovery_escape_distance_m: f64,
     pub recovery_timeout_s: f64,
-    pub scan_local_enabled: bool,
-    pub mppi_local_enabled: bool,
-    pub scan_collision_distance_m: f64,
     pub velocity_smoother_enabled: bool,
     pub obstacle_voxel_size_m: f64,
     pub live_obstacle_inflation_radius_m: f64,
     pub live_obstacle_ray_clear_max_range_m: f64,
     pub collision_cylinder_radius_m: f64,
     pub collision_cylinder_offset_m: f64,
+    /// Half-length and half-width for turns and MPPI, including the platform's XY margin.
+    pub turn_half_extents_m: Option<[f64; 2]>,
     pub collision_clearance_below_m: f64,
     pub collision_clearance_above_m: f64,
+    pub max_step_height_m: f64,
+    pub min_tread_depth_m: f64,
+    pub max_climb_pitch_rad: f64,
+    pub lower_body_half_length_m: f64,
+    pub lower_body_half_width_m: f64,
+    pub wheelbase_half_length_m: f64,
+    pub track_half_width_m: f64,
     pub sensor_offset_x_m: f64,
     pub sensor_offset_y_m: f64,
     pub sensor_offset_z_m: f64,
@@ -133,7 +140,9 @@ pub struct NavdConfig {
     pub sensor_pitch_rad: f64,
     pub sensor_yaw_rad: f64,
     pub segment_max_distance_m: f64,
+    pub segment_max_waypoints: usize,
     pub segment_risk_stop: f64,
+    pub segment_risk_resume: f64,
     pub segment_map_max_age_s: f64,
     pub odom_max_age_s: f64,
     pub cloud_max_age_s: f64,
@@ -145,7 +154,12 @@ pub struct NavdConfig {
     pub control_loop_p95_utilization_limit: f64,
     pub local_map_debug_points: usize,
     pub depth_supplement: DepthConfig,
+    pub glass_guard_enabled: bool,
+    pub glass_guard_class_id: u32,
     pub octo_options: LtMlsPlannerConfig,
+    pub terrain_semantics_enabled: bool,
+    pub terrain_cost_params: TerrainCostParams,
+    pub terrain_semantics_bspline_weight: f64,
 }
 
 impl Default for NavdConfig {
@@ -196,26 +210,33 @@ impl Default for NavdConfig {
             recovery_rotate_speed: 0.85,
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
-            scan_local_enabled: true,
-            mppi_local_enabled: true,
-            scan_collision_distance_m: 0.12,
             velocity_smoother_enabled: true,
             obstacle_voxel_size_m: 0.05,
             live_obstacle_inflation_radius_m: 0.0,
             live_obstacle_ray_clear_max_range_m: 5.0,
             collision_cylinder_radius_m: 0.28,
             collision_cylinder_offset_m: 0.15,
+            turn_half_extents_m: None,
             collision_clearance_below_m: 0.20,
             collision_clearance_above_m: 0.80,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            lower_body_half_length_m: 0.0,
+            lower_body_half_width_m: 0.0,
+            wheelbase_half_length_m: 0.0,
+            track_half_width_m: 0.0,
             sensor_offset_x_m: 0.0,
             sensor_offset_y_m: 0.0,
             sensor_offset_z_m: 0.35,
             sensor_roll_rad: 0.0,
             sensor_pitch_rad: 0.0,
             sensor_yaw_rad: 0.0,
-            segment_max_distance_m: 12.0,
-            segment_risk_stop: 0.85,
-            segment_map_max_age_s: 5.0,
+            segment_max_distance_m: 5.0,
+            segment_max_waypoints: 32,
+            segment_risk_stop: 50.0,
+            segment_risk_resume: 40.0,
+            segment_map_max_age_s: 0.35,
             odom_max_age_s: 1.5,
             cloud_max_age_s: 2.0,
             tf_max_age_s: 1.0,
@@ -226,7 +247,12 @@ impl Default for NavdConfig {
             control_loop_p95_utilization_limit: 0.85,
             local_map_debug_points: 0,
             depth_supplement: DepthConfig::default(),
+            glass_guard_enabled: false,
+            glass_guard_class_id: 0,
             octo_options: default_planner_config(),
+            terrain_semantics_enabled: true,
+            terrain_cost_params: TerrainCostParams::default(),
+            terrain_semantics_bspline_weight: 1.5,
         }
     }
 }
@@ -423,17 +449,6 @@ impl NavdConfig {
                 cfg.smoother_yaw_decel_rad_s2 = Some(v.clamp(0.5, 15.0));
             }
         }
-        if let Some(v) = env_opt("LINGTU_NAV_SCAN_LOCAL_ENABLED") {
-            cfg.scan_local_enabled = parse_bool(&v, "LINGTU_NAV_SCAN_LOCAL_ENABLED")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_MPPI_LOCAL_ENABLED") {
-            cfg.mppi_local_enabled = parse_bool(&v, "LINGTU_NAV_MPPI_LOCAL_ENABLED")?;
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_SCAN_COLLISION_DISTANCE_M")? {
-            if v.is_finite() && v > 0.0 {
-                cfg.scan_collision_distance_m = v.clamp(0.05, 0.50);
-            }
-        }
         if let Some(v) = env_f64("LINGTU_NAV_GOAL_REACHED_M")?
             .or(env_f64("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M")?)
         {
@@ -457,18 +472,21 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_SENSOR_YAW_RAD")? {
             cfg.sensor_yaw_rad = v;
         }
+        let mut length = env_f64("LINGTU_NAV_VEHICLE_LENGTH_M")?;
+        let mut width = env_f64("LINGTU_NAV_VEHICLE_WIDTH_M")?;
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M")? {
             cfg.collision_cylinder_radius_m = v;
-        } else if let Some(w) = env_f64("LINGTU_NAV_VEHICLE_WIDTH_M")? {
+        } else if let Some(w) = width {
             if w > 0.0 {
                 cfg.collision_cylinder_radius_m = (0.5 * w).max(0.15);
             }
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M")? {
             cfg.collision_cylinder_offset_m = v;
-        } else if let Some(l) = env_f64("LINGTU_NAV_VEHICLE_LENGTH_M")? {
+        } else if let Some(l) = length {
             if l > 0.0 {
-                cfg.collision_cylinder_offset_m = (0.25 * l).clamp(0.0, 0.5);
+                cfg.collision_cylinder_offset_m =
+                    (0.5 * l - cfg.collision_cylinder_radius_m).clamp(0.0, 0.5);
             }
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M")? {
@@ -476,6 +494,27 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M")? {
             cfg.collision_clearance_above_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MAX_STEP_HEIGHT_M")? {
+            cfg.max_step_height_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MIN_TREAD_DEPTH_M")? {
+            cfg.min_tread_depth_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_MAX_CLIMB_PITCH_RAD")? {
+            cfg.max_climb_pitch_rad = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M")? {
+            cfg.lower_body_half_length_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M")? {
+            cfg.lower_body_half_width_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_WHEELBASE_HALF_LENGTH_M")? {
+            cfg.wheelbase_half_length_m = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_TRACK_HALF_WIDTH_M")? {
+            cfg.track_half_width_m = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")?
             .or(env_f64("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M")?)
@@ -485,8 +524,16 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? {
             cfg.segment_max_distance_m = v;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_SEGMENT_MAX_WAYPOINTS") {
+            cfg.segment_max_waypoints = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_SEGMENT_MAX_WAYPOINTS")?;
+        }
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_RISK_STOP")? {
             cfg.segment_risk_stop = v;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_RISK_RESUME")? {
+            cfg.segment_risk_resume = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S")? {
             cfg.segment_map_max_age_s = v;
@@ -530,6 +577,14 @@ impl NavdConfig {
         if let Some(v) = env_opt("LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED") {
             cfg.depth_supplement.enabled =
                 parse_bool(&v, "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_ENABLED") {
+            cfg.glass_guard_enabled = parse_bool(&v, "LINGTU_NAV_GLASS_GUARD_ENABLED")?;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_CLASS_ID") {
+            cfg.glass_guard_class_id = v
+                .parse()
+                .map_err(|_| "invalid LINGTU_NAV_GLASS_GUARD_CLASS_ID")?;
         }
         if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
             cfg.depth_supplement.camera_to_body =
@@ -762,8 +817,13 @@ impl NavdConfig {
                 "--depth-supplement" => {
                     cfg.depth_supplement.enabled = parse_bool(&next(&mut i)?, a)?;
                 }
-                "--mppi-local" => {
-                    cfg.mppi_local_enabled = parse_bool(&next(&mut i)?, a)?;
+                "--glass-guard" => {
+                    cfg.glass_guard_enabled = parse_bool(&next(&mut i)?, a)?;
+                }
+                "--glass-guard-class-id" => {
+                    cfg.glass_guard_class_id = next(&mut i)?
+                        .parse()
+                        .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
                 }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
@@ -790,6 +850,8 @@ impl NavdConfig {
                 "--live-obstacle-ray-clear-max-range-m" => {
                     cfg.live_obstacle_ray_clear_max_range_m = parse_f64(&mut i, a)?;
                 }
+                "--vehicle-length-m" => length = Some(parse_f64(&mut i, a)?),
+                "--vehicle-width-m" => width = Some(parse_f64(&mut i, a)?),
                 "--collision-cylinder-radius-m" => {
                     cfg.collision_cylinder_radius_m = parse_f64(&mut i, a)?;
                 }
@@ -827,7 +889,13 @@ impl NavdConfig {
                     cfg.recovery_timeout_s = parse_f64(&mut i, a)?;
                 }
                 "--segment-max-distance-m" => cfg.segment_max_distance_m = parse_f64(&mut i, a)?,
+                "--segment-max-waypoints" => {
+                    cfg.segment_max_waypoints = next(&mut i)?
+                        .parse()
+                        .map_err(|_| "invalid --segment-max-waypoints")?;
+                }
                 "--segment-risk-stop" => cfg.segment_risk_stop = parse_f64(&mut i, a)?,
+                "--segment-risk-resume" => cfg.segment_risk_resume = parse_f64(&mut i, a)?,
                 "--segment-map-max-age-s" => cfg.segment_map_max_age_s = parse_f64(&mut i, a)?,
                 "--odom-max-age-s" => cfg.odom_max_age_s = parse_f64(&mut i, a)?,
                 "--cloud-max-age-s" => cfg.cloud_max_age_s = parse_f64(&mut i, a)?,
@@ -943,9 +1011,7 @@ impl NavdConfig {
                     cfg.control_loop_p95_utilization_limit = parse_f64(&mut i, a)?;
                 }
                 "--corridor-lookahead-m"
-                | "--segment-max-waypoints"
                 | "--segment-max-grid-cells"
-                | "--segment-risk-resume"
                 | "--stop-confirmation-timeout-s"
                 | "--max-obstacle-points"
                 | "--local-planner-threads"
@@ -965,8 +1031,6 @@ impl NavdConfig {
                 | "--traversability-weight"
                 | "--local-planner-obstacle-height-min-m"
                 | "--local-planner-obstacle-height-max-m"
-                | "--vehicle-length-m"
-                | "--vehicle-width-m"
                 | "--teleop-traversability-soft-cost"
                 | "--teleop-traversability-hard-cost"
                 | "--teleop-planner-horizon-m"
@@ -978,6 +1042,34 @@ impl NavdConfig {
             i += 1;
         }
 
+        if let (Some(l), Some(w)) = (length, width) {
+            // RunPlan exports RobotConfig.collision_hard_margin under this existing name.
+            let margin = env_f64("LINGTU_TELEOP_OBSTACLE_MARGIN_M")?.unwrap_or(0.0);
+            if !l.is_finite()
+                || l <= 0.0
+                || !w.is_finite()
+                || w <= 0.0
+                || !margin.is_finite()
+                || margin < 0.0
+            {
+                return Err("invalid vehicle dimensions or collision margin".into());
+            }
+            cfg.turn_half_extents_m = Some([0.5 * l + margin, 0.5 * w + margin]);
+        }
+        if !(2..=4096).contains(&cfg.segment_max_waypoints) {
+            return Err("segment-max-waypoints must be in 2..=4096".into());
+        }
+        if !(0.25..=50.0).contains(&cfg.segment_max_distance_m) {
+            return Err("segment-max-distance-m must be in 0.25..=50".into());
+        }
+        if !(0.02..=10.0).contains(&cfg.segment_map_max_age_s) {
+            return Err("segment-map-max-age-s must be in 0.02..=10".into());
+        }
+        if !(0.0..=100.0).contains(&cfg.segment_risk_stop)
+            || !(0.0..=cfg.segment_risk_stop).contains(&cfg.segment_risk_resume)
+        {
+            return Err("expected 0 <= segment-risk-resume <= segment-risk-stop <= 100".into());
+        }
         cfg.tick_hz = cfg.tick_hz.clamp(2.0, 100.0);
         cfg.status_s = cfg.status_s.clamp(0.05, 10.0);
         cfg.max_speed_mps = cfg.max_speed_mps.max(0.05);
@@ -1001,6 +1093,35 @@ impl NavdConfig {
         cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
         cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
         cfg.octo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
+
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_ENABLED") {
+            cfg.terrain_semantics_enabled = parse_bool(&v, "LINGTU_TERRAIN_SEMANTICS_ENABLED")?;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT")? {
+            cfg.terrain_cost_params.risk_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT")? {
+            cfg.terrain_cost_params.non_pref_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS")? {
+            cfg.terrain_cost_params.unsteppable_bonus = v.max(0.0);
+        }
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_MIN_OBS") {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| "invalid LINGTU_TERRAIN_SEMANTICS_MIN_OBS".to_owned())?;
+            cfg.terrain_cost_params.min_observed = parsed.clamp(1, 255) as u8;
+        } else {
+            cfg.terrain_cost_params.min_observed = DEFAULT_MIN_OBSERVED;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M")? {
+            cfg.terrain_cost_params.support_height_m = v.max(0.0);
+        } else if cfg.octo_options.support_height_m > 0.0 {
+            cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT")? {
+            cfg.terrain_semantics_bspline_weight = v.max(0.0);
+        }
 
         if cfg.map_id.is_empty() && !cfg.map_path.is_empty() {
             cfg.map_id = Path::new(&cfg.map_path)
@@ -1100,16 +1221,113 @@ impl NavdConfig {
         cfg
     }
 
+    pub fn effective_support_height_m(&self) -> f64 {
+        if self.octo_options.support_height_m.is_finite() && self.octo_options.support_height_m > 0.05 {
+            self.octo_options.support_height_m
+        } else {
+            self.collision_clearance_below_m + 0.18
+        }
+    }
+
+    pub fn effective_lower_half_length_m(&self) -> f64 {
+        let base = if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
+            self.lower_body_half_length_m
+        } else {
+            (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25)
+        };
+        self.turn_half_extents_m.map_or(base, |e| base.max(e[0]))
+    }
+
+    pub fn effective_lower_half_width_m(&self) -> f64 {
+        let base = if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
+            self.lower_body_half_width_m
+        } else {
+            self.collision_cylinder_radius_m.max(0.18)
+        };
+        self.turn_half_extents_m.map_or(base, |e| base.max(e[1]))
+    }
+
+    pub fn body_profile_3d(&self) -> BodyProfile3d {
+        let base_hl = if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
+            self.lower_body_half_length_m
+        } else {
+            (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25)
+        };
+        let base_hw = if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
+            self.lower_body_half_width_m
+        } else {
+            self.collision_cylinder_radius_m.max(0.18)
+        };
+        let lower_hl = self.effective_lower_half_length_m();
+        let lower_hw = self.effective_lower_half_width_m();
+        let wheelbase_half_m = if self.wheelbase_half_length_m.is_finite() && self.wheelbase_half_length_m > 0.0 {
+            self.wheelbase_half_length_m
+        } else {
+            (base_hl * 0.80).max(0.18)
+        };
+        let track_half_m = if self.track_half_width_m.is_finite() && self.track_half_width_m > 0.0 {
+            self.track_half_width_m
+        } else {
+            (base_hw * 0.72).max(0.14)
+        };
+        let support_h = self.effective_support_height_m();
+        let upper_hl = (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.30);
+        let upper_hw = self.collision_cylinder_radius_m.max(0.20);
+        let (upper_half_length_m, upper_half_width_m) = self
+            .turn_half_extents_m
+            .map_or((upper_hl, upper_hw), |e| (upper_hl.max(e[0]), upper_hw.max(e[1])));
+        BodyProfile3d {
+            support_height_m: support_h,
+            upper_half_length_m,
+            upper_half_width_m,
+            upper_clearance_below_m: self.collision_clearance_below_m.max(0.05),
+            upper_clearance_above_m: self.collision_clearance_above_m.max(0.25),
+            lower_half_length_m: lower_hl,
+            lower_half_width_m: lower_hw,
+            wheel_ground_margin_m: 0.06,
+            wheelbase_half_m,
+            track_half_m,
+            max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
+            max_climb_pitch_rad: self.max_climb_pitch_rad.clamp(0.35, 0.90),
+        }
+    }
+
+    pub fn local_surface_config(&self) -> LocalSurfaceConfig {
+        let support_h = self.effective_support_height_m();
+        LocalSurfaceConfig {
+            support_height_m: support_h,
+            headroom_m: (support_h + self.collision_clearance_above_m.max(0.25)).max(0.55),
+            max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
+            min_tread_depth_m: self.min_tread_depth_m.clamp(0.12, 0.40),
+            max_climb_pitch_rad: self.max_climb_pitch_rad.clamp(0.35, 0.90),
+            max_occluded_bridge_m: (self.min_tread_depth_m * 2.0).clamp(0.32, 0.50),
+        }
+    }
+
+    fn support_height_m(&self) -> f64 {
+        self.effective_support_height_m()
+    }
+
     pub fn mppi_config(&self, acceptance_radius_m: f64, task_speed_limit: Option<f64>) -> Mppi3dConfig {
         let max_speed = task_speed_limit
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(self.max_speed_mps))
             .unwrap_or(self.max_speed_mps)
             .clamp(0.10, 2.5);
+        let explicit_lower = self.lower_body_half_length_m.is_finite()
+            && self.lower_body_half_length_m > 0.0
+            && self.lower_body_half_width_m.is_finite()
+            && self.lower_body_half_width_m > 0.0;
+        let rect_half_extents = if explicit_lower {
+            let bp = self.body_profile_3d();
+            Some([bp.lower_half_length_m, bp.lower_half_width_m])
+        } else {
+            self.turn_half_extents_m
+        };
         Mppi3dConfig {
             max_speed_mps: max_speed,
             min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
-            max_lateral_mps: (0.35 * max_speed).clamp(0.12, 0.35),
+            max_lateral_mps: (0.65 * max_speed).clamp(0.28, 0.42),
             max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
             max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
             max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
@@ -1117,6 +1335,8 @@ impl NavdConfig {
             heading_align_exit_rad: self.heading_align_exit_rad,
             acceptance_radius_m: acceptance_radius_m.max(0.05),
             height_tolerance_m: self.goal_height_tolerance_m.max(0.10),
+            rect_half_extents,
+            support_height_m: self.support_height_m(),
             ..Mppi3dConfig::default()
         }
     }
@@ -1422,41 +1642,103 @@ impl PartialOrd for GridNode {
     }
 }
 
+/// Both thresholds and terrain costs use the RunPlan's 0..=100 cost scale.
+pub struct ExecutionGrid<'a> {
+    grid: &'a msg::ExplorationExecutionGrid,
+    limit: f64,
+}
+
+impl<'a> ExecutionGrid<'a> {
+    pub fn new(grid: &'a msg::ExplorationExecutionGrid, limit: f64) -> Result<Self, &'static str> {
+        if !grid.live || grid.header.frame_id != "map" {
+            return Err("binding_mismatch");
+        }
+        let info = &grid.info;
+        let cells = info.width as usize * info.height as usize;
+        if cells == 0
+            || grid.occupancy.len() != cells
+            || !info.resolution.is_finite()
+            || info.resolution <= 0.0
+            || !info.origin.position.x.is_finite()
+            || !info.origin.position.y.is_finite()
+        {
+            return Err("invalid_execution_grid");
+        }
+        if !grid.terrain_risk_ready {
+            return Err("terrain_risk_not_ready");
+        }
+        if grid.terrain_cost.len() != cells {
+            return Err("terrain_cost_grid_invalid");
+        }
+        Ok(Self { grid, limit })
+    }
+
+    pub fn is_free(&self, idx: usize) -> bool {
+        self.grid.occupancy[idx] == 0 && f64::from(self.grid.terrain_cost[idx]) <= self.limit
+    }
+
+    fn cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let info = &self.grid.info;
+        let col = ((x - info.origin.position.x) / f64::from(info.resolution)).floor();
+        let row = ((y - info.origin.position.y) / f64::from(info.resolution)).floor();
+        (col >= 0.0 && col < f64::from(info.width) && row >= 0.0 && row < f64::from(info.height))
+            .then_some((col as usize, row as usize))
+    }
+
+    /// Check the remaining polyline against a new, possibly shifted, rolling grid.
+    pub fn path_clear(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
+        let w = self.grid.info.width as usize;
+        let free = |(x, y)| self.is_free(y * w + x);
+        let Some(mut prev) = self.cell(start[0], start[1]).filter(|&c| free(c)) else {
+            return false;
+        };
+        let mut from = start;
+        let res = f64::from(self.grid.info.resolution);
+        for &to in path {
+            if self.cell(to[0], to[1]).is_none() {
+                return false;
+            }
+            let dx = to[0] - from[0];
+            let dy = to[1] - from[1];
+            // At most half a cell per axis. A diagonal must clear both side cells.
+            let steps = (2.0 * dx.abs().max(dy.abs()) / res).ceil() as usize;
+            for k in 1..=steps {
+                let t = k as f64 / steps as f64;
+                let Some(next) = self.cell(from[0] + t * dx, from[1] + t * dy) else {
+                    return false;
+                };
+                if !free(next)
+                    || (prev.0 != next.0
+                        && prev.1 != next.1
+                        && (!free((prev.0, next.1)) || !free((next.0, prev.1))))
+                {
+                    return false;
+                }
+                prev = next;
+            }
+            from = to;
+        }
+        true
+    }
+}
+
 pub fn plan_execution_segment(
     grid: &msg::ExplorationExecutionGrid,
     start_xyz: [f64; 3],
     target_xy: [f64; 2],
-    risk_stop: f64,
+    risk_limit: f64,
     max_distance_m: f64,
 ) -> Result<Vec<[f64; 3]>, String> {
+    let view = ExecutionGrid::new(grid, risk_limit)?;
     let w = grid.info.width as usize;
     let h = grid.info.height as usize;
     let res = grid.info.resolution as f64;
-    if w == 0 || h == 0 || !res.is_finite() || res <= 0.0 || grid.occupancy.len() != w * h {
-        return Err("invalid_execution_grid".to_owned());
-    }
     let dist_direct = (target_xy[0] - start_xyz[0]).hypot(target_xy[1] - start_xyz[1]);
     if dist_direct > max_distance_m {
         return Err("segment_exceeds_max_distance".to_owned());
     }
     let ox = grid.info.origin.position.x;
     let oy = grid.info.origin.position.y;
-    if !grid.terrain_risk_ready {
-        return Err("terrain_risk_not_ready".to_owned());
-    }
-    // `terrain_cost` is encoded on the shared [0, 100] traversability risk scale.
-    let risk_limit = (risk_stop.clamp(0.0, 1.0) * 100.0).round() as u8;
-    let has_cost = grid.terrain_cost.len() == w * h;
-
-    let world_to_cell = |wx: f64, wy: f64| -> Option<(usize, usize)> {
-        let gx = ((wx - ox) / res).floor() as isize;
-        let gy = ((wy - oy) / res).floor() as isize;
-        if gx >= 0 && gy >= 0 && (gx as usize) < w && (gy as usize) < h {
-            Some((gx as usize, gy as usize))
-        } else {
-            None
-        }
-    };
     let cell_to_world = |cx: usize, cy: usize| -> [f64; 3] {
         [
             ox + (cx as f64 + 0.5) * res,
@@ -1464,44 +1746,14 @@ pub fn plan_execution_segment(
             start_xyz[2],
         ]
     };
-    let is_traversable = |cx: usize, cy: usize| -> bool {
-        let idx = cy * w + cx;
-        let occ = grid.occupancy[idx];
-        // ExplorationExecutionGrid: 0 = free, 100 = occupied, 255 = unknown.
-        if occ != 0 {
-            return false;
-        }
-        if has_cost && grid.terrain_cost[idx] >= risk_limit && risk_limit > 0 {
-            return false;
-        }
-        true
-    };
-    let snap_free = |c: (usize, usize)| -> Option<(usize, usize)> {
-        if is_traversable(c.0, c.1) {
-            return Some(c);
-        }
-        for r in 1isize..=3 {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let nx = c.0 as isize + dx;
-                    let ny = c.1 as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        let nu = (nx as usize, ny as usize);
-                        if is_traversable(nu.0, nu.1) {
-                            return Some(nu);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    };
-
-    let start_c = world_to_cell(start_xyz[0], start_xyz[1])
-        .and_then(snap_free)
+    let is_traversable = |cx: usize, cy: usize| view.is_free(cy * w + cx);
+    let start_c = view
+        .cell(start_xyz[0], start_xyz[1])
+        .filter(|&(x, y)| is_traversable(x, y))
         .ok_or_else(|| "segment_start_not_traversable".to_owned())?;
-    let goal_c = world_to_cell(target_xy[0], target_xy[1])
-        .and_then(snap_free)
+    let goal_c = view
+        .cell(target_xy[0], target_xy[1])
+        .filter(|&(x, y)| is_traversable(x, y))
         .ok_or_else(|| "segment_target_not_traversable".to_owned())?;
 
     if start_c == goal_c {
@@ -1568,11 +1820,7 @@ pub fn plan_execution_segment(
             if closed[nidx] {
                 continue;
             }
-            let risk_pen = if has_cost {
-                (grid.terrain_cost[nidx].min(100) as f64 / 100.0) * 1.5
-            } else {
-                0.0
-            };
+            let risk_pen = f64::from(grid.terrain_cost[nidx]) / 100.0 * 1.5;
             let cand = g_cur + step_cost * (1.0 + risk_pen);
             if cand < g_score[nidx] {
                 g_score[nidx] = cand;
@@ -1594,29 +1842,37 @@ pub fn plan_execution_segment(
     let mut rev = Vec::new();
     let mut cur = goal_idx;
     while cur != usize::MAX {
-        rev.push(cell_to_world(cur % w, cur / w));
+        rev.push(cur);
         if cur == start_idx {
             break;
         }
         cur = came_from[cur];
     }
     rev.reverse();
-    // Subsample densely spaced grid points to ~0.25 m waypoints while keeping start & exact target.
+    // Thin only straight runs. Dropping a turn can cut through a blocked corner.
     let mut out = Vec::with_capacity(rev.len().min(64));
     out.push(start_xyz);
     let mut last = start_xyz;
-    for pt in rev.iter().skip(1) {
-        if (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25 {
-            out.push(*pt);
-            last = *pt;
+    for cells in rev.windows(3) {
+        let mid = cells[1];
+        let pt = cell_to_world(mid % w, mid / w);
+        if cells[0] + cells[2] != 2 * mid
+            || (pt[0] - last[0]).hypot(pt[1] - last[1]) >= 0.25
+        {
+            out.push(pt);
+            last = pt;
         }
     }
-    let exact_goal = [target_xy[0], target_xy[1], start_xyz[2]];
-    if out
-        .last()
-        .is_none_or(|p| (p[0] - exact_goal[0]).hypot(p[1] - exact_goal[1]) > 0.05)
-    {
-        out.push(exact_goal);
+    out.push([target_xy[0], target_xy[1], start_xyz[2]]);
+    let distance: f64 = out
+        .windows(2)
+        .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
+        .sum();
+    if distance > max_distance_m + 1e-6 {
+        return Err("segment_exceeds_max_distance".into());
+    }
+    if !view.path_clear(start_xyz, &out[1..]) {
+        return Err("segment_path_safety_validation_failed".into());
     }
     Ok(out)
 }

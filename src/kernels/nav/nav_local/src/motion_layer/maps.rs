@@ -130,16 +130,6 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.overflow.is_empty()
-    }
-
-    #[inline]
-    pub(super) fn size(&self) -> usize {
-        self.entries.len() + self.overflow.len()
-    }
-
-    #[inline]
     pub(super) fn find(&self, key: VoxelKey) -> Option<&V> {
         if !can_pack_key(key) {
             return self.overflow.get(&key);
@@ -512,11 +502,6 @@ impl<V: Clone> ShardedVoxelMap<V> {
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.overflow.is_empty() && self.shards.iter().all(|s| s.map.entries.is_empty())
-    }
-
-    #[inline]
     pub(super) fn packed_len(&self) -> usize {
         self.shards.iter().map(|s| s.map.entries.len()).sum()
     }
@@ -605,11 +590,6 @@ impl FlatVoxelSet {
                 self.gen = 1;
             }
         }
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.overflow.is_empty()
     }
 
     #[inline]
@@ -1906,45 +1886,6 @@ impl LocalBitGrid3D {
     #[inline(always)]
     pub(super) fn clear_bit(&mut self, idx: usize) {
         self.words[idx >> 6] &= !(1u64 << (idx & 63));
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Default)]
-pub(super) struct DenseSlot {
-    pub(super) gen: u32,
-    pub(super) idx: u32,
-    pub(super) height: f32,
-}
-
-/// Generation-stamped flat 3D index grid: O(1) zero-memset clear and direct
-/// array indexing for bounded local inflation/coarsening without hash probes.
-#[allow(dead_code)]
-#[derive(Clone, Default)]
-pub(super) struct DenseIndexGrid3D {
-    pub(super) slots: Vec<DenseSlot>,
-    pub(super) gen: u32,
-}
-
-#[allow(dead_code)]
-impl DenseIndexGrid3D {
-    pub(super) fn prepare(&mut self, total_cells: usize) -> u32 {
-        if self.slots.len() < total_cells {
-            self.slots.resize(total_cells, DenseSlot::default());
-        }
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            for s in &mut self.slots {
-                s.gen = 0;
-            }
-            self.gen = 1;
-        }
-        self.gen
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.slots.clear();
-        self.gen = 0;
     }
 }
 

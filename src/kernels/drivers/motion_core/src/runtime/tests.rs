@@ -176,6 +176,8 @@ impl Body for MockLoopBody {
                     | "lease_idle"
                     | "lease_preempt"
                     | "lease_release"
+                    | "lease_expired"
+                    | "lease_superseded"
             ) {
                 220
             } else {
@@ -188,8 +190,22 @@ impl Body for MockLoopBody {
         }
 
         let mut s = self.shared.lock().unwrap();
+        if matches!(scenario, "lease_expired" | "lease_superseded") {
+            let host = s.host.clone();
+            drop(s);
+            if scenario == "lease_expired" {
+                thread::sleep(Duration::from_millis(240));
+            } else {
+                let mut guard = self.shared.lock().unwrap();
+                guard.pending = Some(make_sample(scenario, &host, 0.0));
+            }
+            s = self.shared.lock().unwrap();
+        }
         let mut r = BodyResult::default();
-        if scenario == "lease_preempt" || scenario == "lease_release" {
+        if matches!(
+            scenario,
+            "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+        ) {
             s.simulated_lease = !s.remote_preempted;
             r.transport_ok = true;
             r.state.connected = true;
@@ -313,7 +329,10 @@ impl Body for MockLoopBody {
     fn capabilities(&self) -> Capabilities {
         let sc = self.shared.lock().unwrap().scenario;
         Capabilities {
-            control_lease: matches!(sc, "lease_idle" | "lease_preempt" | "lease_release"),
+            control_lease: matches!(
+                sc,
+                "lease_idle" | "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+            ),
             ..Capabilities::default()
         }
     }
@@ -383,6 +402,16 @@ impl DriverBus for MockLoopBus {
             return ReadResult {
                 latest: Some(make_sample(sc, &s.host, vx)),
                 valid_samples: 1,
+            };
+        }
+        if matches!(sc, "lease_expired" | "lease_superseded") {
+            let latest = s.pending.take();
+            if s.sent.len() >= 1 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                valid_samples: u64::from(latest.is_some()),
+                latest,
             };
         }
         if s.reads > 3 && s.sent.is_empty() {
@@ -605,6 +634,20 @@ fn loop_lease_release_after_idle_zero() {
     assert_eq!(s.stop_calls, 1);
     assert_eq!(s.zero_outputs.last(), Some(&true));
     assert!(!s.control_states.last().expect("control state").lease_valid);
+}
+
+#[test]
+fn lease_expired_before_send() {
+    let s = run_loop_scenario("lease_expired");
+    assert!(!s.sent.is_empty());
+    assert!(s.sent.iter().all(|v| v.is_zero()));
+}
+
+#[test]
+fn lease_superseded_before_send() {
+    let s = run_loop_scenario("lease_superseded");
+    assert!(!s.sent.is_empty());
+    assert!(s.sent.iter().all(|v| v.is_zero()));
 }
 
 // ============================================================================
@@ -1958,12 +2001,12 @@ fn go2_stale_state_tilt_and_imu_faults() {
         vec!["stop", "get", "disable", "get"]
     );
 
-    // Combined roll/pitch exceeds 30 deg tilt limit even though each axis is below it.
+    // Combined roll/pitch exceeds the (30 deg roll, 45 deg pitch) envelope even though each axis is below its own limit.
     let (mut body, sdk, telemetry) = make_mock_go2();
     assert!(body.refresh().state.ready);
     telemetry.on_sport(Go2SportSample {
-        roll: 0.4,
-        pitch: 0.4,
+        roll: 0.45,
+        pitch: 0.55,
         ..default_go2_sport()
     });
     assert!(!body.health().healthy);
@@ -2103,8 +2146,8 @@ fn go2_joint_telemetry_order_dedup_nan_and_expiry() {
 fn go2_hardware_telemetry_projection() {
     let (body, _sdk, telemetry) = make_mock_go2();
     telemetry.on_sport(Go2SportSample {
-        roll: 0.4,
-        pitch: 0.4,
+        roll: 0.45,
+        pitch: 0.55,
         ..default_go2_sport()
     });
     let mut low = Go2LowSample {
@@ -2120,11 +2163,40 @@ fn go2_hardware_telemetry_projection() {
     telemetry.on_low(low);
 
     let st = body.state();
-    assert!((st.telemetry.roll_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
-    assert!((st.telemetry.pitch_deg.unwrap() - 0.4_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.roll_deg.unwrap() - 0.45_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.pitch_deg.unwrap() - 0.55_f64.to_degrees()).abs() < 1e-4);
     assert_eq!(st.telemetry.fault_recoverable, Some(true));
     assert_eq!(st.telemetry.battery_soc_pct, Some(64.0));
     assert!((st.telemetry.battery_voltage_v.unwrap() - 29.4).abs() < 1e-4);
     assert!((st.telemetry.battery_current_a.unwrap() - (-3.2)).abs() < 1e-4);
     assert!((st.telemetry.max_motor_temp_c.unwrap() - 52.5).abs() < 1e-4);
+}
+
+// Stair pitch (34 deg + 5 deg roll) stays ready while excessive roll (32 deg) or pitch (47 deg) faults.
+#[test]
+fn go2_stair_pitch_vs_roll_tilt() {
+    let (mut body, _sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+
+    for (roll_deg, pitch_deg) in [(5.0_f32, 34.0_f32), (-5.0_f32, -34.0_f32)] {
+        telemetry.on_sport(Go2SportSample {
+            roll: roll_deg.to_radians(),
+            pitch: pitch_deg.to_radians(),
+            ..default_go2_sport()
+        });
+        assert!(body.health().healthy, "stair attitude ({roll_deg}, {pitch_deg}) must stay healthy");
+        assert!(body.refresh().state.ready, "stair attitude ({roll_deg}, {pitch_deg}) must stay ready");
+    }
+
+    for (roll_deg, pitch_deg) in [(32.0_f32, 0.0_f32), (0.0_f32, 47.0_f32)] {
+        telemetry.on_sport(Go2SportSample {
+            roll: roll_deg.to_radians(),
+            pitch: pitch_deg.to_radians(),
+            ..default_go2_sport()
+        });
+        let health = body.health();
+        assert!(!health.healthy, "excessive attitude ({roll_deg}, {pitch_deg}) must fault");
+        assert_eq!(health.reason, "tilt_limit_exceeded");
+        assert!(!body.refresh().state.ready);
+    }
 }

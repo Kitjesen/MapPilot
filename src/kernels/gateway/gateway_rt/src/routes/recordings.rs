@@ -9,11 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{Path as AxumPath, RawQuery, Request, State};
 use axum::response::Response;
 use bytes::Bytes;
 use http::{header, HeaderValue, StatusCode};
 use lingtu_nav_client::client::now_unix_ns;
+use lingtu_recording_cli::history::{read_history_series, SeriesQuery};
+use lingtu_recording_cli::preview::QueryError;
+use lingtu_recording_cli::scene::{read_recorded_scene, SceneQuery};
+use lingtu_recording_core_rs::camera_recording::{
+    read_camera_segment_index, resolve_camera_segment_path, CameraSegment,
+};
 use lingtu_recording_core_rs::mcap::read_mcap_file;
 use lingtu_recording_core_rs::mcap_session::MCAP_PROFILE;
 use lingtu_recording_core_rs::path_util::{lexically_normal, make_absolute, weakly_canonical};
@@ -26,6 +32,7 @@ use lingtu_recording_core_rs::recording_manager::{
     write_manifest, RecordingContext, RecordingIncident, RecordingState, RecordingStatus,
 };
 use lingtu_zenoh_bus::generated::topics::{self, TopicContract};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -2060,6 +2067,731 @@ pub async fn post_recording_validate(
     .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
+    }
+}
+
+fn decode_query_part(raw: &str) -> String {
+    let space_fixed = raw.replace('+', " ");
+    percent_decode_str(&space_fixed)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn parse_query_pairs(raw: Option<&str>) -> Vec<(String, String)> {
+    raw.unwrap_or("")
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (decode_query_part(k), decode_query_part(v)),
+            None => (decode_query_part(part), String::new()),
+        })
+        .collect()
+}
+
+fn parse_finite_f64(raw: &str, name: &str, code: &'static str) -> Result<f64, HttpErr> {
+    let parsed = raw.trim().parse::<f64>().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            code,
+            format!("Invalid '{name}' query parameter"),
+        )
+    })?;
+    if !parsed.is_finite() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            code,
+            format!("Query parameter '{name}' must be finite"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_usize_param(raw: &str, name: &str, code: &'static str) -> Result<usize, HttpErr> {
+    raw.trim().parse::<usize>().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            code,
+            format!("Invalid '{name}' query parameter"),
+        )
+    })
+}
+
+fn map_query_error(err: QueryError) -> HttpErr {
+    let status = if err.code.ends_with("invalid_query")
+        || err.code.ends_with("unsupported_topic")
+        || err.code.ends_with("unsupported_field")
+        || err.code.ends_with("unknown_field")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    (status, err.code, err.message)
+}
+
+fn parse_u64_json_field(val: &Value, key: &str) -> Option<u64> {
+    match val.get(key)? {
+        Value::String(s) => s.parse::<u64>().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+fn collect_camera_indexes(session_dir: &Path) -> Result<Vec<(PathBuf, CameraSegment)>, HttpErr> {
+    let mut index_paths = Vec::new();
+    for dir in [session_dir.to_path_buf(), session_dir.join("camera")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("camera_") && name.ends_with(".mcap") && path.is_file() {
+                index_paths.push(path);
+            }
+        }
+    }
+    index_paths.sort();
+
+    let mut out = Vec::new();
+    for index_path in index_paths {
+        let segments = read_camera_segment_index(&index_path).map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "recording_camera_index_invalid",
+                e.message().to_owned(),
+            )
+        })?;
+        for seg in segments {
+            out.push((index_path.clone(), seg));
+        }
+    }
+    out.sort_by(|(_, a), (_, b)| {
+        a.camera_id
+            .cmp(&b.camera_id)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    Ok(out)
+}
+
+fn segment_coverage_end_ns(seg: &CameraSegment) -> u64 {
+    let period_ns = if seg.nominal_fps.is_finite() && seg.nominal_fps > 0.0 {
+        (1e9 / seg.nominal_fps).round() as u64
+    } else {
+        0
+    };
+    seg.end_time_ns.saturating_add(period_ns)
+}
+
+fn ns_delta_s(ts_ns: u64, base_ns: u64) -> f64 {
+    (ts_ns as i128 - base_ns as i128) as f64 / 1e9
+}
+
+fn segment_covers_ns(seg: &CameraSegment, target_ns: u64) -> bool {
+    if target_ns < seg.start_time_ns {
+        return false;
+    }
+    if seg.nominal_fps.is_finite() && seg.nominal_fps > 0.0 {
+        target_ns < segment_coverage_end_ns(seg)
+    } else {
+        target_ns <= seg.end_time_ns
+    }
+}
+
+// Return only frames at or before target_ns so RecordingVisuals never drops future-timestamped frames.
+fn frame_at_or_before(seg: &CameraSegment, target_ns: u64) -> Option<(usize, u64, &'static str)> {
+    if target_ns < seg.start_time_ns {
+        return None;
+    }
+    if !seg.frame_timestamps_ns.is_empty() {
+        let stamps = &seg.frame_timestamps_ns;
+        let pos = stamps.partition_point(|&ts| ts <= target_ns);
+        if pos == 0 {
+            return None;
+        }
+        let idx = pos - 1;
+        return Some((idx, stamps[idx], "frame_timestamp_index"));
+    }
+
+    let fps = if seg.nominal_fps.is_finite() && seg.nominal_fps > 0.0 {
+        seg.nominal_fps
+    } else {
+        30.0
+    };
+    let dt_s = ns_delta_s(target_ns, seg.start_time_ns).max(0.0);
+    let max_idx = seg.frame_count.saturating_sub(1);
+    let idx = ((dt_s * fps).floor() as u64).min(max_idx) as usize;
+    let source_ns = seg
+        .start_time_ns
+        .saturating_add(((idx as f64) * (1e9 / fps)).floor() as u64)
+        .min(target_ns);
+    Some((idx, source_ns, "segment_cfr_estimate"))
+}
+
+pub async fn get_recording_series(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let pairs = parse_query_pairs(raw_query.as_deref());
+    let mut query = SeriesQuery::default();
+    let mut topic_seen = false;
+    for (k, v) in pairs {
+        match k.as_str() {
+            "topic" => {
+                topic_seen = !v.trim().is_empty();
+                query.topic = v.trim().to_owned();
+            }
+            "field" => query.field = v.trim().to_owned(),
+            "start" => match parse_finite_f64(&v, "start", "recording_series_invalid_query") {
+                Ok(val) => query.start_s = val,
+                Err((st, code, msg)) => return error_response(st, code, msg),
+            },
+            "end" => {
+                if !v.trim().is_empty() {
+                    match parse_finite_f64(&v, "end", "recording_series_invalid_query") {
+                        Ok(val) => query.end_s = Some(val),
+                        Err((st, code, msg)) => return error_response(st, code, msg),
+                    }
+                }
+            }
+            "max_points" => {
+                match parse_usize_param(&v, "max_points", "recording_series_invalid_query") {
+                    Ok(val) => query.max_points = val,
+                    Err((st, code, msg)) => return error_response(st, code, msg),
+                }
+            }
+            _ => {}
+        }
+    }
+    if !topic_seen {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "recording_series_invalid_query",
+            "Missing 'topic' query parameter",
+        );
+    }
+
+    let root = state.config.recording_root.clone();
+    match run_blocking_result("recording_series_error", "recording series", move || {
+        let (mcap_path, _manifest) = resolve_dds_mcap_artifact(&root, &id)?;
+        let series = read_history_series(&mcap_path, &query).map_err(map_query_error)?;
+        let series_val: Value = serde_json::from_str(&series.json()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recording_series_error",
+                format!("failed to serialize recording series: {e}"),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "session_id": id,
+            "series": series_val,
+        }))
+    })
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn get_recording_scene_info(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let mut query = SceneQuery {
+        info: true,
+        ..SceneQuery::default()
+    };
+    let mut custom_paths = Vec::new();
+    for (k, v) in parse_query_pairs(raw_query.as_deref()) {
+        match k.as_str() {
+            "cloud_topic" if !v.trim().is_empty() => query.cloud_topic = v.trim().to_owned(),
+            "pose_topic" if !v.trim().is_empty() => query.pose_topic = v.trim().to_owned(),
+            "path_topic" if !v.trim().is_empty() => custom_paths.push(v.trim().to_owned()),
+            _ => {}
+        }
+    }
+    if !custom_paths.is_empty() {
+        query.path_topics = custom_paths;
+    }
+
+    let root = state.config.recording_root.clone();
+    match run_blocking_result("recording_scene_error", "recording scene info", move || {
+        let (session_dir, manifest) = load_session_manifest(&root, &id)?;
+        ensure_terminal_session(&manifest)?;
+        let rec_state = manifest
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+
+        let dds_scene_val: Option<Value> = match resolve_dds_mcap_artifact(&root, &id) {
+            Ok((mcap_path, _)) => {
+                let scene = read_recorded_scene(&mcap_path, &query).map_err(map_query_error)?;
+                let parsed: Value = serde_json::from_str(&scene.json()).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "recording_scene_error",
+                        format!("failed to serialize recording scene: {e}"),
+                    )
+                })?;
+                Some(parsed)
+            }
+            Err((StatusCode::NOT_FOUND, _, _)) => None,
+            Err(err) => return Err(err),
+        };
+
+        let camera_entries = collect_camera_indexes(&session_dir)?;
+        let mut session_start_ns = dds_scene_val
+            .as_ref()
+            .and_then(|v| parse_u64_json_field(v, "start_time_ns"))
+            .unwrap_or(0);
+        if session_start_ns == 0 {
+            session_start_ns = camera_entries
+                .iter()
+                .map(|(_, s)| s.start_time_ns)
+                .min()
+                .unwrap_or(0);
+        }
+
+        let mut duration_s = dds_scene_val
+            .as_ref()
+            .and_then(|v| v.get("duration_s"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if duration_s == 0.0 && !camera_entries.is_empty() {
+            let max_end_ns = camera_entries
+                .iter()
+                .map(|(_, s)| segment_coverage_end_ns(s))
+                .max()
+                .unwrap_or(session_start_ns);
+            duration_s = ns_delta_s(max_end_ns, session_start_ns).max(0.0);
+        }
+
+        let available = !camera_entries.is_empty();
+        let all_exact =
+            available && camera_entries.iter().all(|(_, s)| !s.frame_timestamps_ns.is_empty());
+        let camera_timing = if all_exact {
+            "frame_timestamp_index"
+        } else {
+            "segment_cfr_estimate"
+        };
+        let frame_url = format!("/api/v1/recordings/{id}/camera-frame");
+        let segments_json: Vec<Value> = camera_entries
+            .into_iter()
+            .map(|(_, seg)| {
+                let exact = !seg.frame_timestamps_ns.is_empty();
+                let timing = if exact {
+                    "frame_timestamp_index"
+                } else {
+                    "segment_cfr_estimate"
+                };
+                let start_s = ns_delta_s(seg.start_time_ns, session_start_ns);
+                let end_s = ns_delta_s(seg.end_time_ns, session_start_ns);
+                let cov_end_ns = segment_coverage_end_ns(&seg);
+                let coverage_end_s = ns_delta_s(cov_end_ns, session_start_ns);
+                let mut obj = json!({
+                    "index": seg.index,
+                    "camera_id": seg.camera_id,
+                    "relative_path": seg.relative_path,
+                    "codec": seg.codec,
+                    "width": seg.width,
+                    "height": seg.height,
+                    "start_time_ns": seg.start_time_ns.to_string(),
+                    "end_time_ns": seg.end_time_ns.to_string(),
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "coverage_end_s": coverage_end_s,
+                    "frame_count": seg.frame_count,
+                    "dropped_frames": seg.dropped_frames,
+                    "frame_id": seg.frame_id,
+                    "frame_url": frame_url,
+                    "timing": timing,
+                    "exact": exact,
+                });
+                if exact {
+                    if let Some(map) = obj.as_object_mut() {
+                        let stamps: Vec<String> = seg
+                            .frame_timestamps_ns
+                            .iter()
+                            .map(|ts| ts.to_string())
+                            .collect();
+                        map.insert("frame_timestamps_ns".to_owned(), json!(stamps));
+                    }
+                }
+                obj
+            })
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "session_id": id,
+            "state": rec_state,
+            "scene": dds_scene_val,
+            "start_time_ns": session_start_ns.to_string(),
+            "duration_s": duration_s,
+            "camera": {
+                "available": available,
+                "timing": camera_timing,
+                "exact": all_exact,
+                "segments": segments_json,
+            },
+        }))
+    })
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn get_recording_scene(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let mut query = SceneQuery::default();
+    let mut end_seen = false;
+    let mut custom_paths = Vec::new();
+    for (k, v) in parse_query_pairs(raw_query.as_deref()) {
+        match k.as_str() {
+            "start" => match parse_finite_f64(&v, "start", "recording_scene_invalid_query") {
+                Ok(val) => query.start_s = val,
+                Err((st, code, msg)) => return error_response(st, code, msg),
+            },
+            "end" => {
+                if !v.trim().is_empty() {
+                    match parse_finite_f64(&v, "end", "recording_scene_invalid_query") {
+                        Ok(val) => {
+                            query.end_s = val;
+                            end_seen = true;
+                        }
+                        Err((st, code, msg)) => return error_response(st, code, msg),
+                    }
+                }
+            }
+            "max_frames" => {
+                match parse_usize_param(&v, "max_frames", "recording_scene_invalid_query") {
+                    Ok(val) => query.max_frames = val,
+                    Err((st, code, msg)) => return error_response(st, code, msg),
+                }
+            }
+            "max_points" => {
+                match parse_usize_param(&v, "max_points", "recording_scene_invalid_query") {
+                    Ok(val) => query.max_points = val,
+                    Err((st, code, msg)) => return error_response(st, code, msg),
+                }
+            }
+            "max_poses" => {
+                match parse_usize_param(&v, "max_poses", "recording_scene_invalid_query") {
+                    Ok(val) => query.max_poses = val,
+                    Err((st, code, msg)) => return error_response(st, code, msg),
+                }
+            }
+            "cloud_topic" if !v.trim().is_empty() => query.cloud_topic = v.trim().to_owned(),
+            "pose_topic" if !v.trim().is_empty() => query.pose_topic = v.trim().to_owned(),
+            "path_topic" if !v.trim().is_empty() => custom_paths.push(v.trim().to_owned()),
+            _ => {}
+        }
+    }
+    if !end_seen {
+        query.end_s = query.start_s + 10.0;
+    }
+    if !custom_paths.is_empty() {
+        query.path_topics = custom_paths;
+    }
+
+    let root = state.config.recording_root.clone();
+    match run_blocking_result("recording_scene_error", "recording scene", move || {
+        let (mcap_path, _manifest) = resolve_dds_mcap_artifact(&root, &id)?;
+        let scene = read_recorded_scene(&mcap_path, &query).map_err(map_query_error)?;
+        let scene_val: Value = serde_json::from_str(&scene.json()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recording_scene_error",
+                format!("failed to serialize recording scene: {e}"),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "session_id": id,
+            "scene": scene_val,
+        }))
+    })
+    .await
+    {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(resp) => resp,
+    }
+}
+
+enum CameraFrameResult {
+    Jpeg {
+        bytes: Vec<u8>,
+        rec_time_s: f64,
+        media_time_s: f64,
+        timing: &'static str,
+        source_time_ns: u64,
+        frame_index: usize,
+        frame_id: String,
+    },
+    NoContent,
+}
+
+pub async fn get_recording_camera_frame(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let mut t_opt: Option<f64> = None;
+    let mut seg_opt: Option<u32> = None;
+    let mut camera_id_opt: Option<String> = None;
+    for (k, v) in parse_query_pairs(raw_query.as_deref()) {
+        match k.as_str() {
+            "t" if !v.trim().is_empty() => {
+                match parse_finite_f64(&v, "t", "recording_camera_invalid_query") {
+                    Ok(val) if val >= 0.0 => t_opt = Some(val),
+                    Ok(_) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "recording_camera_invalid_query",
+                            "Query parameter 't' must be non-negative",
+                        );
+                    }
+                    Err((st, code, msg)) => return error_response(st, code, msg),
+                }
+            }
+            "segment" if !v.trim().is_empty() => {
+                match v.trim().parse::<u32>() {
+                    Ok(val) => seg_opt = Some(val),
+                    Err(_) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "recording_camera_invalid_query",
+                            "Invalid 'segment' query parameter",
+                        );
+                    }
+                }
+            }
+            "camera_id" if !v.trim().is_empty() => camera_id_opt = Some(v.trim().to_owned()),
+            _ => {}
+        }
+    }
+
+    let root = state.config.recording_root.clone();
+    let res = run_blocking_result(
+        "recording_camera_frame_error",
+        "recording camera frame",
+        move || {
+            let (session_dir, manifest) = load_session_manifest(&root, &id)?;
+            ensure_terminal_session(&manifest)?;
+
+            let mut session_start_ns = match resolve_dds_mcap_artifact(&root, &id) {
+                Ok((mcap_path, _)) => {
+                    let info = read_recorded_scene(
+                        &mcap_path,
+                        &SceneQuery {
+                            info: true,
+                            ..SceneQuery::default()
+                        },
+                    )
+                    .map_err(map_query_error)?;
+                    info.start_time_ns
+                }
+                Err((StatusCode::NOT_FOUND, _, _)) => 0,
+                Err(err) => return Err(err),
+            };
+
+            let all_entries = collect_camera_indexes(&session_dir)?;
+            let candidates: Vec<_> = match camera_id_opt {
+                Some(ref cid) => all_entries
+                    .into_iter()
+                    .filter(|(_, s)| s.camera_id == *cid)
+                    .collect(),
+                None => all_entries,
+            };
+            if candidates.is_empty() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "recording_camera_not_found",
+                    "Recording session has no camera stream".to_owned(),
+                ));
+            }
+            if session_start_ns == 0 {
+                session_start_ns = candidates
+                    .iter()
+                    .map(|(_, s)| s.start_time_ns)
+                    .min()
+                    .unwrap_or(0);
+            }
+
+            let target_ns_from_t =
+                t_opt.map(|t| session_start_ns.saturating_add((t * 1e9).floor() as u64));
+
+            let (index_path, seg) = if let Some(req_idx) = seg_opt {
+                let found = candidates
+                    .into_iter()
+                    .find(|(_, s)| s.index == req_idx)
+                    .ok_or((
+                        StatusCode::NOT_FOUND,
+                        "recording_camera_segment_not_found",
+                        format!("Camera segment {req_idx} not found"),
+                    ))?;
+                if let Some(target_ns) = target_ns_from_t {
+                    if !segment_covers_ns(&found.1, target_ns) {
+                        return Ok(CameraFrameResult::NoContent);
+                    }
+                }
+                found
+            } else if let Some(target_ns) = target_ns_from_t {
+                match candidates
+                    .into_iter()
+                    .filter(|(_, s)| segment_covers_ns(s, target_ns))
+                    .max_by_key(|(_, s)| s.start_time_ns)
+                {
+                    Some(found) => found,
+                    None => return Ok(CameraFrameResult::NoContent),
+                }
+            } else {
+                candidates.into_iter().next().ok_or((
+                    StatusCode::NOT_FOUND,
+                    "recording_camera_not_found",
+                    "Recording session has no camera stream".to_owned(),
+                ))?
+            };
+
+            let target_ns = target_ns_from_t.unwrap_or(seg.start_time_ns);
+            let Some((frame_index, source_time_ns, timing)) =
+                frame_at_or_before(&seg, target_ns)
+            else {
+                return Ok(CameraFrameResult::NoContent);
+            };
+            let media_time_s = ns_delta_s(source_time_ns, seg.start_time_ns).max(0.0);
+            let rec_time_s = ns_delta_s(source_time_ns, session_start_ns);
+
+            let seg_path = resolve_camera_segment_path(&index_path, &seg.relative_path)
+                .map_err(|e| {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "recording_camera_segment_invalid",
+                        e.message().to_owned(),
+                    )
+                })?;
+            if !seg_path.is_file() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "recording_camera_segment_missing",
+                    format!("Camera segment file missing: {}", seg.relative_path),
+                ));
+            }
+
+            let seek_arg = format!("{media_time_s:.6}");
+            let out = Command::new("ffmpeg")
+                .args(["-v", "error", "-ss", &seek_arg, "-i"])
+                .arg(&seg_path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ])
+                .output()
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "recording_camera_decoder_unavailable",
+                            "ffmpeg binary is required to extract recorded camera frames"
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "recording_camera_frame_error",
+                            format!("failed to spawn ffmpeg: {e}"),
+                        )
+                    }
+                })?;
+
+            if !out.status.success() {
+                let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                if out.stdout.is_empty() && err_msg.is_empty() {
+                    return Ok(CameraFrameResult::NoContent);
+                }
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "recording_camera_decode_failed",
+                    if err_msg.is_empty() {
+                        format!("ffmpeg exited with {}", out.status)
+                    } else {
+                        format!("ffmpeg failed: {err_msg}")
+                    },
+                ));
+            }
+            if out.stdout.is_empty() {
+                return Ok(CameraFrameResult::NoContent);
+            }
+
+            Ok(CameraFrameResult::Jpeg {
+                bytes: out.stdout,
+                rec_time_s,
+                media_time_s,
+                timing,
+                source_time_ns,
+                frame_index,
+                frame_id: seg.frame_id,
+            })
+        },
+    )
+    .await;
+
+    match res {
+        Ok(CameraFrameResult::NoContent) => {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            resp
+        }
+        Ok(CameraFrameResult::Jpeg {
+            bytes,
+            rec_time_s,
+            media_time_s,
+            timing,
+            source_time_ns,
+            frame_index,
+            frame_id,
+        }) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            let hdrs = resp.headers_mut();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Ok(v) = HeaderValue::from_str(&format!("{rec_time_s:.9}")) {
+                hdrs.insert("X-Recording-Time-S", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&format!("{media_time_s:.9}")) {
+                hdrs.insert("X-Recording-Media-Time-S", v);
+            }
+            hdrs.insert("X-Recording-Timing", HeaderValue::from_static(timing));
+            if let Ok(v) = HeaderValue::from_str(&source_time_ns.to_string()) {
+                hdrs.insert("X-Recording-Source-Time-Ns", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&frame_index.to_string()) {
+                hdrs.insert("X-Recording-Frame-Index", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&frame_id) {
+                hdrs.insert("X-Recording-Frame-Id", v);
+            }
+            resp
+        }
         Err(resp) => resp,
     }
 }

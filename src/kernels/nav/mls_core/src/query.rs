@@ -20,6 +20,46 @@ const DEAD_CELL: SurfaceCell = SurfaceCell::new(i32::MIN, i32::MIN, i32::MIN);
 const MAX_DENSE_ID_RATIO: usize = 8;
 const MAX_DENSE_ID_SLACK: usize = 65_536;
 
+pub(crate) type EdgeCostScale<'a> = Option<(f64, &'a dyn Fn([f64; 3]) -> f32)>;
+
+#[inline]
+fn cell_surface_world(cell: SurfaceCell, res: f64) -> [f64; 3] {
+    [
+        (cell.x as f64 + 0.5) * res,
+        (cell.y as f64 + 0.5) * res,
+        (cell.z as f64 + 1.0) * res,
+    ]
+}
+
+fn sample_edge_cost_scale(
+    graph: &crate::SurfaceGraph,
+    edge: usize,
+    res: f64,
+    scale_fn: &dyn Fn([f64; 3]) -> f32,
+) -> f32 {
+    let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
+    if raw_corridor.is_empty() {
+        return 1.0;
+    }
+    let n = raw_corridor.len();
+    let stride = (n / 6).max(1);
+    let mut sum = 0.0_f32;
+    let mut count = 0u32;
+    let mut max_s = 1.0_f32;
+    for (i, &c) in raw_corridor.iter().enumerate() {
+        if i == 0 || i + 1 == n || i == n / 2 || i % stride == 0 {
+            let s = scale_fn(cell_surface_world(c, res)).max(1.0);
+            sum += s;
+            if s > max_s {
+                max_s = s;
+            }
+            count += 1;
+        }
+    }
+    let avg = sum / (count.max(1) as f32);
+    (0.5 * avg + 0.5 * max_s).max(1.0)
+}
+
 #[derive(Clone, Copy)]
 struct EdgeInspection {
     aabb: [i32; 6],
@@ -2278,6 +2318,7 @@ fn surface_search_with_scratch(
     goals: Option<&[(usize, f32)]>,
     reverse: bool,
     budget: &mut Budget,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<u64, bool>,
     checked_detour: bool,
@@ -2711,7 +2752,21 @@ fn surface_search_with_scratch(
             {
                 continue;
             }
-            let next_cost = cost + surface.cost(current, next, base);
+            let next_cost = cost
+                + surface.cost(current, next, base)
+                    * match edge_cost_scale {
+                        Some((res, scale_fn)) => {
+                            let p0 = cell_surface_world(surface.cells[current], res);
+                            let p1 = cell_surface_world(surface.cells[next], res);
+                            let mid = [
+                                0.5 * (p0[0] + p1[0]),
+                                0.5 * (p0[1] + p1[1]),
+                                0.5 * (p0[2] + p1[2]),
+                            ];
+                            scale_fn(mid).max(1.0)
+                        }
+                        None => 1.0,
+                    };
             // Reject worse g-scores before computing heuristic or probing `admitted`.
             let cur_dist = if use_sparse {
                 sparse_entries
@@ -2885,6 +2940,7 @@ fn surface_search(
     goals: Option<&[(usize, f32)]>,
     reverse: bool,
     budget: &mut Budget,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<u64, bool>,
     checked_detour: bool,
@@ -2898,6 +2954,7 @@ fn surface_search(
                 goals,
                 reverse,
                 budget,
+                edge_cost_scale,
                 check,
                 admitted,
                 checked_detour,
@@ -2912,6 +2969,7 @@ fn surface_search(
                 goals,
                 reverse,
                 budget,
+                edge_cost_scale,
                 check,
                 admitted,
                 checked_detour,
@@ -3016,6 +3074,7 @@ fn sparse_search_with_scratch(
     goals: &Tree,
     budget: &mut Budget,
     policy: FastEdgePolicy<'_>,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<u64, bool>,
     scratch: &mut SparseScratch,
@@ -3059,6 +3118,11 @@ fn sparse_search_with_scratch(
 
     // For metric graphs (every edge cost >= 3-D Euclidean distance), Euclidean
     // + 16-landmark ALT is an exact admissible heuristic, skipping reverse Dijkstra.
+    let mut edge_scale_cache = if edge_cost_scale.is_some() {
+        fast_map_with_capacity::<usize, f32>(256)
+    } else {
+        FastHashMap::default()
+    };
     let cost_to_go = if surface.metric_costs {
         None
     } else {
@@ -3084,7 +3148,18 @@ fn sparse_search_with_scratch(
             for &(next_u32, edge_and_rev) in links.neighbors(current) {
                 let next = next_u32 as usize;
                 let edge = (edge_and_rev & EDGE_MASK) as usize;
-                let next_cost = cost + graph.edges[edge].cost;
+                let scale = if let Some((res, scale_fn)) = edge_cost_scale {
+                    if let Some(&cached) = edge_scale_cache.get(&edge) {
+                        cached
+                    } else {
+                        let computed = sample_edge_cost_scale(graph, edge, res, scale_fn);
+                        edge_scale_cache.insert(edge, computed);
+                        computed
+                    }
+                } else {
+                    1.0
+                };
+                let next_cost = cost + graph.edges[edge].cost * scale;
                 if next_cost + 1e-6 < ctg[next] {
                     ctg[next] = next_cost;
                     reverse_queue.push(Reverse((OrderedF32(next_cost), next)));
@@ -3188,7 +3263,18 @@ fn sparse_search_with_scratch(
             let next = next_u32 as usize;
             let edge = (edge_and_rev & EDGE_MASK) as usize;
             let reverse = (edge_and_rev & REVERSE_BIT) != 0;
-            let next_cost = cost + graph.edges[edge].cost;
+            let scale = if let Some((res, scale_fn)) = edge_cost_scale {
+                if let Some(&cached) = edge_scale_cache.get(&edge) {
+                    cached
+                } else {
+                    let computed = sample_edge_cost_scale(graph, edge, res, scale_fn);
+                    edge_scale_cache.insert(edge, computed);
+                    computed
+                }
+            } else {
+                1.0
+            };
+            let next_cost = cost + graph.edges[edge].cost * scale;
             // Reject worse g-scores before calling sqrt heuristic.
             if next_cost + 1e-6 >= scratch.dist(next) {
                 continue;
@@ -3341,6 +3427,7 @@ fn sparse_search(
     goals: &Tree,
     budget: &mut Budget,
     policy: FastEdgePolicy<'_>,
+    edge_cost_scale: EdgeCostScale<'_>,
     check: &mut impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
     admitted: &mut FastHashMap<u64, bool>,
 ) -> Result<SparseOutcome, QueryError> {
@@ -3353,6 +3440,7 @@ fn sparse_search(
                 goals,
                 budget,
                 policy,
+                edge_cost_scale,
                 check,
                 admitted,
                 &mut scratch,
@@ -3366,6 +3454,7 @@ fn sparse_search(
                 goals,
                 budget,
                 policy,
+                edge_cost_scale,
                 check,
                 admitted,
                 &mut tmp,
@@ -3444,6 +3533,7 @@ pub(crate) fn plan_budgeted_with_stage(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_budgeted_with_fast_policy(
     state: &PlannerState,
@@ -3453,6 +3543,33 @@ pub(crate) fn plan_budgeted_with_fast_policy(
     budget: &mut Budget,
     geometry_checked: bool,
     policy: FastEdgePolicy<'_>,
+    stage: &mut QueryStage,
+    check: impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
+) -> Result<Vec<SurfaceCell>, QueryError> {
+    plan_budgeted_with_fast_policy_and_cost(
+        state,
+        start,
+        goal,
+        max_snap_cells,
+        budget,
+        geometry_checked,
+        policy,
+        None,
+        stage,
+        check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_budgeted_with_fast_policy_and_cost(
+    state: &PlannerState,
+    start: SurfaceCell,
+    goal: SurfaceCell,
+    max_snap_cells: i32,
+    budget: &mut Budget,
+    geometry_checked: bool,
+    policy: FastEdgePolicy<'_>,
+    edge_cost_scale: EdgeCostScale<'_>,
     stage: &mut QueryStage,
     mut check: impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
 ) -> Result<Vec<SurfaceCell>, QueryError> {
@@ -3489,6 +3606,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                 Some(&goals.seeds),
                 false,
                 budget,
+                edge_cost_scale,
                 &mut check,
                 &mut admitted,
                 geometry_checked,
@@ -3511,6 +3629,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                     None,
                     false,
                     budget,
+                    edge_cost_scale,
                     &mut check,
                     &mut admitted,
                     false,
@@ -3522,6 +3641,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
                     None,
                     true,
                     budget,
+                    edge_cost_scale,
                     &mut check,
                     &mut admitted,
                     false,
@@ -3535,6 +3655,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
             &goal_tree,
             budget,
             policy,
+            edge_cost_scale,
             &mut check,
             &mut admitted,
         )? {
@@ -3573,6 +3694,7 @@ pub(crate) fn plan_budgeted_with_fast_policy(
             Some(&goals.seeds),
             false,
             budget,
+            edge_cost_scale,
             &mut check,
             &mut admitted,
             geometry_checked,
@@ -3871,6 +3993,7 @@ mod tests {
             goals,
             budget,
             FastEdgePolicy::None,
+            None,
             check,
             admitted,
         )? {
@@ -4542,6 +4665,7 @@ mod tests {
                 Some(&goal_seeds),
                 false,
                 &mut budget,
+                None,
                 &mut |_, _, _| 1,
                 &mut admitted,
                 false,
@@ -4593,6 +4717,7 @@ mod tests {
                 Some(&[(g_idx, 0.0)]),
                 false,
                 &mut budget,
+                None,
                 &mut |_, _, _| 1,
                 &mut admitted,
                 false,
@@ -4692,6 +4817,7 @@ mod tests {
                 None,
                 false,
                 &mut b_ref,
+                None,
                 &mut |a, b, k| asym_check(a, b, k),
                 &mut adm_ref,
                 false,
@@ -4706,6 +4832,7 @@ mod tests {
                 Some(&[(gi, 0.0)]),
                 false,
                 &mut b_alt,
+                None,
                 &mut |a, b, k| asym_check(a, b, k),
                 &mut adm_alt,
                 false,

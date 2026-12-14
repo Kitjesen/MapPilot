@@ -297,3 +297,23 @@ def test_actual_onnx_direct_load_and_switch_keep_physics_truth_and_restore_times
         assert engine._cts_previous_physics_dt is None
     finally:
         engine.close()
+
+
+def test_frame_major_single_obs_v0_0_13v_loads_and_matches_contract():
+    pytest.importorskip("onnxruntime")
+    from sim.runtime.control.policy_loader import load_policy
+
+    root = Path(__file__).resolve().parents[2]
+    onnx_path = root / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx"
+    pol = load_policy(str(onnx_path))
+    assert isinstance(pol, CtsPolicy)
+    assert pol._single_input_name == "obs"
+    assert pol._frame_major is True
+    assert pol.delta is None
+    np.testing.assert_allclose(pol.kp[:12], 90.0)
+    np.testing.assert_allclose(pol.kd[:12], 6.93)
+    obs = _observation(pol)
+    targets = pol.infer(obs)
+    assert targets.shape == (16,) and np.isfinite(targets).all()
+    torques = pol.clip_torques(np.full(16, 200.0), np.full(16, 10.0))
+    np.testing.assert_array_equal(torques, [120.0] * 12 + [17.0] * 4)

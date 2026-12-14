@@ -193,6 +193,8 @@ impl RobotToolExecutor for GatewayToolExecutor {
                 let _ = state.follow.stop_servo("", &state.session_id).await;
             }
             let backend = Arc::clone(&state.backend);
+            let run_id = state.telemetry.read().exploration.run_id.clone();
+            let sess_id = state.product_session_id.clone();
             let r = reason_owned.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let _ = backend.send_operator_sample(
@@ -208,6 +210,8 @@ impl RobotToolExecutor for GatewayToolExecutor {
                 );
                 let _ = backend.send_explore_command(
                     enums::ExplorationCommandKind::STOP,
+                    &run_id,
+                    &sess_id,
                     "",
                     "",
                     &r,
@@ -260,17 +264,29 @@ impl RobotToolExecutor for GatewayToolExecutor {
             if state.is_estop_latched() {
                 return Err("cannot start exploration while E-stop is latched".to_owned());
             }
+            let run_id = format!("exp-run-{}", uuid::Uuid::new_v4().simple());
+            let sess_id = state.product_session_id.clone();
+            let run_c = run_id.clone();
             let backend = Arc::clone(&state.backend);
             let outcome = tokio::task::spawn_blocking(move || {
                 backend.send_explore_command(
                     enums::ExplorationCommandKind::START,
-                    "",
+                    &run_c,
+                    &sess_id,
+                    "live",
                     "",
                     "rust_agent",
                 )
             })
             .await
             .map_err(|e| format!("explore task failed: {e}"))??;
+            if outcome.accepted {
+                let mut tel = state.telemetry.write();
+                tel.exploration.active = true;
+                tel.exploration.run_id = run_id;
+                tel.exploration.state = "running".to_owned();
+                tel.exploration.updated_at = Some(std::time::Instant::now());
+            }
             Ok(json!({
                 "ok": outcome.accepted,
                 "accepted": outcome.accepted,
@@ -283,13 +299,28 @@ impl RobotToolExecutor for GatewayToolExecutor {
         let reason = reason.to_owned();
         Box::pin(async move {
             let state = self.upgrade()?;
+            let run_id = state.telemetry.read().exploration.run_id.clone();
+            let sess_id = state.product_session_id.clone();
             let backend = Arc::clone(&state.backend);
             let r = reason.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                backend.send_explore_command(enums::ExplorationCommandKind::STOP, "", "", &r)
+                backend.send_explore_command(
+                    enums::ExplorationCommandKind::STOP,
+                    &run_id,
+                    &sess_id,
+                    "",
+                    "",
+                    &r,
+                )
             })
             .await
             .map_err(|e| format!("explore stop task failed: {e}"))??;
+            if outcome.accepted {
+                let mut tel = state.telemetry.write();
+                tel.exploration.active = false;
+                tel.exploration.state = "cancelled".to_owned();
+                tel.exploration.updated_at = Some(std::time::Instant::now());
+            }
             Ok(json!({
                 "ok": outcome.accepted,
                 "accepted": outcome.accepted,

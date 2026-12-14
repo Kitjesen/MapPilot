@@ -81,32 +81,32 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
         tel.safety.updated_at = Some(Instant::now());
     }
     state.yunzhuo.notify_wake();
-    let _ = state.follow.cancel_for_estop(reason).await;
-    state.mode_controller.clear_follow_lease();
 
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
     let backend_res = tokio::task::spawn_blocking(move || {
-        let _ = backend.send_operator_sample(
-            "gateway-estop",
-            1,
-            1,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            100,
-        );
-        let _ = backend.send_explore_command(
-            enums::ExplorationCommandKind::STOP,
-            "",
-            "",
-            &reason_owned,
-        );
         backend.send_nav_simple(enums::NavigationCommandKind::ESTOP, "", &reason_owned)
     })
     .await;
+
+    // Cancel secondary tasks asynchronously after ESTOP has been dispatched to navd
+    // so an unresponsive explore daemon or follow cleanup never delays emergency braking.
+    let exp_backend = Arc::clone(&state.backend);
+    let exp_reason = reason.to_owned();
+    let exp_run_id = state.telemetry.read().exploration.run_id.clone();
+    let exp_sess_id = state.product_session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = exp_backend.send_explore_command(
+            enums::ExplorationCommandKind::STOP,
+            &exp_run_id,
+            &exp_sess_id,
+            "",
+            "",
+            &exp_reason,
+        );
+    });
+    let _ = state.follow.cancel_for_estop(reason).await;
+    state.mode_controller.clear_follow_lease();
 
     match backend_res {
         Ok(Ok(outcome)) if outcome.accepted => {
@@ -246,6 +246,27 @@ pub async fn post_stop(
     OptionalJsonBody(req): OptionalJsonBody<StopRequest>,
 ) -> Response {
     let reason = req.reason.unwrap_or_else(|| "operator stop".to_owned());
+    let backend = Arc::clone(&state.backend);
+    let reason_owned = reason.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)
+    })
+    .await;
+
+    let exp_backend = Arc::clone(&state.backend);
+    let exp_reason = reason.clone();
+    let exp_run_id = state.telemetry.read().exploration.run_id.clone();
+    let exp_sess_id = state.product_session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = exp_backend.send_explore_command(
+            enums::ExplorationCommandKind::STOP,
+            &exp_run_id,
+            &exp_sess_id,
+            "",
+            "",
+            &exp_reason,
+        );
+    });
     if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
         let _ = state
             .follow
@@ -259,29 +280,6 @@ pub async fn post_stop(
         let _ = state.follow.stop_servo("", &state.session_id).await;
         state.mode_controller.clear_follow_lease();
     }
-    let backend = Arc::clone(&state.backend);
-    let reason_owned = reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let _ = backend.send_operator_sample(
-            "gateway-stop",
-            1,
-            1,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            150,
-        );
-        let _ = backend.send_explore_command(
-            enums::ExplorationCommandKind::STOP,
-            "",
-            "",
-            &reason_owned,
-        );
-        backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)
-    })
-    .await;
 
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {

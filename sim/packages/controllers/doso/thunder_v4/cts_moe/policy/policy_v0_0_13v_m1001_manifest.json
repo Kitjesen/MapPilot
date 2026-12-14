@@ -1,0 +1,42 @@
+{
+  "schema_version": "lingtu.sim_policy_manifest.v1",
+  "asset": "policy_locomotion_v0_0_13v_m1001.onnx",
+  "format": "onnx",
+  "onnx": {
+    "inputs": [
+      {
+        "name": "obs",
+        "shape": [
+          1,
+          530
+        ]
+      }
+    ],
+    "output_name": "actions",
+    "output_shape": [
+      1,
+      16
+    ],
+    "policy_contract": "thunder_cts_moe_v1"
+  },
+  "contract": {
+    "observation_frame_dim": 53,
+    "history_frames": 10,
+    "history_layout": "frame_major_oldest_first",
+    "action_dim": 16,
+    "inference_hz": 50,
+    "low_level_hz": 200,
+    "runtime_settings_source": "ONNX metadata runtime_contract",
+    "saved_contracts": [
+      "runtime_contract"
+    ]
+  },
+  "source_note": "Thunder locomotion v0.0.13v model_1001.pt student ONNX with runtime metadata embedded without graph changes.",
+  "source_sha256": "ec375e123183c39649a4f9c57f6103485d1a6ccfbbf7bb94b5f8de8a0f4fa80a",
+  "qualification": {
+    "passed": false,
+    "reason": "Offline MuJoCo benchmark verified; physical hardware qualification pending."
+  },
+  "simulation_only": true,
+  "real_robot_motion": false
+}

@@ -14,6 +14,9 @@ use lingtu_map_core_rs::grids::compute_esdf_2d;
 use lingtu_map_core_rs::rolling_occupancy::{
     LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
 };
+use lingtu_map_core_rs::terrain_semantics::{
+    decode_observation, decode_reset, encode_snapshot, TerrainSemanticsGrid, DEFAULT_RESOLUTION_M,
+};
 use lingtu_map_core_rs::voxel::{
     LtMapVoxelConfig, LtMapVoxelFrameParams, LtMapVoxelSnapshotRequest, VoxelLayer,
 };
@@ -122,6 +125,10 @@ pub struct LiveMapEngine {
     voxel: VoxelLayer,
     occupancy: RollingOccupancyGrid,
     accumulated: PersistentBlockGrid,
+    terrain_live: TerrainSemanticsGrid,
+    terrain_persistent: TerrainSemanticsGrid,
+    last_terrain_prune_xy: [f64; 2],
+    last_terrain_stamp_ns: i64,
     stats: LiveEngineStats,
     frame_id: String,
     last_stamp_ns: i64,
@@ -215,6 +222,10 @@ impl LiveMapEngine {
             voxel,
             occupancy,
             accumulated,
+            terrain_live: TerrainSemanticsGrid::new(DEFAULT_RESOLUTION_M, 0.35, 250_000),
+            terrain_persistent: TerrainSemanticsGrid::new(DEFAULT_RESOLUTION_M, 0.35, 1_500_000),
+            last_terrain_prune_xy: [0.0, 0.0],
+            last_terrain_stamp_ns: 0,
             stats: LiveEngineStats::default(),
             frame_id: "map".into(),
             last_stamp_ns: 0,
@@ -260,6 +271,8 @@ impl LiveMapEngine {
                 stamp_ns.max(0),
             );
             self.accumulated.reset();
+            self.terrain_live.clear();
+            self.terrain_persistent.clear();
             self.stats.epoch_resets += 1;
         }
 
@@ -380,6 +393,76 @@ impl LiveMapEngine {
         self.stats.pose_quality = obs.pose_confidence.min(obs.localization_quality);
         self.stats.pose_state = obs.pose_state.clone();
         self.stats.pose_reason = obs.pose_reason.clone();
+    }
+
+    pub fn ingest_terrain_observation(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        if let Some(stamp_ns) = decode_reset(bytes) {
+            self.terrain_live.clear();
+            if stamp_ns > self.last_terrain_stamp_ns {
+                self.last_terrain_stamp_ns = stamp_ns;
+            }
+            return Ok(0);
+        }
+        let (stamp_ns, voxel_size_m, samples) = decode_observation(bytes)?;
+        if self.terrain_live.is_empty() && (voxel_size_m - self.terrain_live.resolution_m()).abs() > 1e-4 {
+            self.terrain_live = TerrainSemanticsGrid::new(voxel_size_m, 0.35, 250_000);
+        }
+        if self.terrain_persistent.is_empty()
+            && (voxel_size_m - self.terrain_persistent.resolution_m()).abs() > 1e-4
+        {
+            self.terrain_persistent = TerrainSemanticsGrid::new(voxel_size_m, 0.35, 1_500_000);
+        }
+        let n = self.terrain_live.ingest_samples(&samples);
+        self.terrain_persistent.ingest_samples(&samples);
+        if stamp_ns > self.last_terrain_stamp_ns {
+            self.last_terrain_stamp_ns = stamp_ns;
+        }
+        let center = if self.stats.live {
+            self.last_sensor_origin
+        } else if let Some(first) = samples.first() {
+            [first.x as f64, first.y as f64, first.z as f64]
+        } else {
+            self.last_sensor_origin
+        };
+        let moved_m = (center[0] - self.last_terrain_prune_xy[0])
+            .hypot(center[1] - self.last_terrain_prune_xy[1]);
+        if moved_m > 1.5 {
+            self.terrain_live.prune_outside_radius(center, 12.0);
+            self.last_terrain_prune_xy = [center[0], center[1]];
+        }
+        Ok(n)
+    }
+
+    pub fn terrain_live_generation(&self) -> u64 {
+        self.terrain_live.generation()
+    }
+
+    pub fn decay_terrain_live(&mut self, factor: f32, min_keep: u8) -> usize {
+        self.terrain_live.decay_observed(factor, min_keep)
+    }
+
+    pub fn terrain_live_len(&self) -> usize {
+        self.terrain_live.len()
+    }
+
+    pub fn terrain_persistent_len(&self) -> usize {
+        self.terrain_persistent.len()
+    }
+
+    pub fn encode_terrain_live_snapshot(&self) -> Vec<u8> {
+        encode_snapshot(
+            &self.terrain_live,
+            self.terrain_live.generation(),
+            self.last_terrain_stamp_ns.max(self.last_stamp_ns),
+        )
+    }
+
+    pub fn snapshot_terrain_persistent(&self) -> Option<TerrainSemanticsGrid> {
+        if self.terrain_persistent.is_empty() {
+            None
+        } else {
+            Some(self.terrain_persistent.clone())
+        }
     }
 
     fn header(&self) -> msg::Header {
@@ -1015,5 +1098,60 @@ mod tests {
         assert_eq!(engine.stats().generation, 2);
         assert!(engine.stats().voxel_cells > 0);
         assert_eq!(engine.stats().accumulated_cells, 0);
+    }
+
+    #[test]
+    fn terrain_observation_updates_live_and_persistent_grids() {
+        use lingtu_map_core_rs::terrain_semantics::{
+            decode_snapshot, encode_observation, encode_reset, TerrainSample,
+        };
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let obs_bytes = encode_observation(
+            &[TerrainSample {
+                x: 2.1,
+                y: 0.4,
+                z: 0.0,
+                risk: 240,
+                steppable: 10,
+                preferred: 0,
+                weight: 100,
+            }],
+            5_000_000,
+            0.15,
+        );
+        let n = engine.ingest_terrain_observation(&obs_bytes).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(engine.terrain_live_len(), 1);
+        assert_eq!(engine.terrain_persistent_len(), 1);
+
+        let snap = engine.encode_terrain_live_snapshot();
+        let (_gen, ts, grid) = decode_snapshot(&snap).unwrap();
+        assert_eq!(ts, 5_000_000);
+        let cell = grid.query_ground(2.1, 0.4, 0.0, 0.2, 32).unwrap();
+        assert_eq!(cell.risk, 240);
+        assert!(engine.snapshot_terrain_persistent().is_some());
+
+        let prev_gen = engine.terrain_live_generation();
+        assert_eq!(engine.ingest_terrain_observation(&encode_reset(6_000_000)).unwrap(), 0);
+        assert_eq!(engine.terrain_live_len(), 0);
+        assert!(engine.terrain_live_generation() > prev_gen);
+
+        let obs2 = encode_observation(
+            &[TerrainSample {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+                risk: 100,
+                steppable: 200,
+                preferred: 0,
+                weight: 40,
+            }],
+            7_000_000,
+            0.15,
+        );
+        engine.ingest_terrain_observation(&obs2).unwrap();
+        assert_eq!(engine.terrain_live_len(), 1);
+        assert_eq!(engine.decay_terrain_live(0.2, 30), 1);
+        assert_eq!(engine.terrain_live_len(), 0);
     }
 }

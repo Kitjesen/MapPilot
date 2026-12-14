@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::grids::{encode_occupancy_npz, LtMapGridMeta};
-use lingtu_nav_rt::explore::{SEGMENT_CMD_EXECUTE, SEGMENT_STATE_REACHED};
+use lingtu_nav_rt::explore::{
+    SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE, SEGMENT_STATE_CANCELLED, SEGMENT_STATE_REACHED,
+};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 use serde_json::Value;
@@ -321,5 +323,142 @@ fn pure_rust_explore_dds_live_and_map_routes_e2e() {
     assert!(st["counters"]["plans"].as_u64().unwrap() >= 2);
     assert!(st["counters"]["segment_terminals"].as_u64().unwrap() >= 1);
     assert!(st["counters"]["goals_reached"].as_u64().unwrap() >= 1);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stop_file_cancels_active_segment() {
+    const DOMAIN: i32 = 211;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("lingtu_explore_stop_{}_{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let status_file = tmp.join("explore.status.json");
+    let stop_file = tmp.join("explore.stop");
+
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_lingtu_explore_dds"))
+            .args([
+                "--domain",
+                "211",
+                "--route",
+                "live",
+                "--tick-hz",
+                "20",
+                "--status-period",
+                "0.1",
+                "--status-file",
+                status_file.to_str().unwrap(),
+                "--stop-file",
+                stop_file.to_str().unwrap(),
+            ])
+            .env("LINGTU_PRODUCT_SESSION_ID", "sess-stop")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn lingtu_explore_dds"),
+    );
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while !status_file.is_file() && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let sess = BusSession::open(DOMAIN, None).unwrap();
+    let odom_pub = sess.declare_typed_publisher::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos).unwrap();
+    let snap_pub = sess.declare_typed_publisher::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos).unwrap();
+    let ctrl_pub = sess.declare_typed_publisher::<msg::ExplorationCommandRequest>(topics::EXPLORATION_COMMAND.wire_key, topics::EXPLORATION_COMMAND.qos).unwrap();
+    let ctrl_ack_sub = sess.declare_typed_subscriber::<msg::ExplorationCommandAck>(topics::EXPLORATION_ACK.wire_key, topics::EXPLORATION_ACK.qos).unwrap();
+    let seg_req_sub = sess.declare_typed_subscriber::<msg::ExplorationSegmentRequest>(topics::EXPLORATION_SEGMENT_REQUEST.wire_key, topics::EXPLORATION_SEGMENT_REQUEST.qos).unwrap();
+    let seg_ack_pub = sess.declare_typed_publisher::<msg::ExplorationSegmentAck>(topics::EXPLORATION_SEGMENT_ACK.wire_key, topics::EXPLORATION_SEGMENT_ACK.qos).unwrap();
+    let seg_st_pub = sess.declare_typed_publisher::<msg::ExplorationSegmentStatus>(topics::EXPLORATION_SEGMENT_STATUS.wire_key, topics::EXPLORATION_SEGMENT_STATUS.qos).unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        let _ = odom_pub.publish(&make_odom(0.0, 0.0));
+        let _ = snap_pub.publish(&make_frontier_grid("sess-stop", "", 0, 1, true));
+        if fs::read_to_string(&status_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["ready"] == true)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let _ = ctrl_pub.publish(&msg::ExplorationCommandRequest {
+        header: now_header("map"),
+        request_id: "req-start-stop".into(),
+        exploration_run_id: "run-stop-1".into(),
+        kind: enums::ExplorationCommandKind::START,
+        product_session_id: "sess-stop".into(),
+        ..Default::default()
+    });
+    let (ack, _) = ctrl_ack_sub.wait_take(Duration::from_secs(3)).unwrap().expect("start ack");
+    assert!(ack.accepted);
+
+    let mut seg_req = None;
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl && seg_req.is_none() {
+        let _ = odom_pub.publish(&make_odom(0.0, 0.0));
+        if let Ok(Some((r, _))) = seg_req_sub.wait_take(Duration::from_millis(80)) {
+            if r.kind == SEGMENT_CMD_EXECUTE {
+                seg_req = Some(r);
+            }
+        }
+    }
+    let seg_req = seg_req.expect("segment execute");
+    let _ = seg_ack_pub.publish(&msg::ExplorationSegmentAck {
+        header: now_header("map"),
+        request_id: seg_req.request_id.clone(),
+        kind: SEGMENT_CMD_EXECUTE,
+        accepted: true,
+        session_id: "sess-stop".into(),
+        reset_epoch: 1,
+        generation: 1,
+        live: true,
+        reason: "executing".into(),
+    });
+    thread::sleep(Duration::from_millis(80));
+
+    // Trigger stop-file while segment is active; assert SEGMENT_CMD_CANCEL is sent.
+    fs::write(&stop_file, b"stop\n").unwrap();
+    let mut saw_cancel = false;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl && !saw_cancel {
+        if let Ok(Some((r, _))) = seg_req_sub.wait_take(Duration::from_millis(80)) {
+            if r.kind == SEGMENT_CMD_CANCEL && r.request_id == seg_req.request_id {
+                saw_cancel = true;
+                let _ = seg_ack_pub.publish(&msg::ExplorationSegmentAck {
+                    header: now_header("map"),
+                    request_id: r.request_id.clone(),
+                    kind: SEGMENT_CMD_CANCEL,
+                    accepted: true,
+                    session_id: "sess-stop".into(),
+                    reset_epoch: 1,
+                    generation: 1,
+                    live: true,
+                    reason: "cancelled".into(),
+                });
+                let _ = seg_st_pub.publish(&msg::ExplorationSegmentStatus {
+                    header: now_header("map"),
+                    request_id: r.request_id,
+                    state: SEGMENT_STATE_CANCELLED,
+                    session_id: "sess-stop".into(),
+                    reset_epoch: 1,
+                    generation: 1,
+                    live: true,
+                    reason: "cancelled".into(),
+                });
+            }
+        }
+    }
+    assert!(saw_cancel, "shutdown did not emit SEGMENT_CMD_CANCEL for active segment");
+
+    let exit = child.0.wait().unwrap();
+    assert!(exit.success(), "exit={exit}");
+    let st: Value = serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
+    assert_eq!(st["state"], "stopped");
+    assert!(st["pending_segment"].is_null());
     let _ = fs::remove_dir_all(&tmp);
 }

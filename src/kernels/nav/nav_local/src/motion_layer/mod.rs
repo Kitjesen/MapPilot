@@ -29,7 +29,6 @@ pub const MAX_DYNAMIC_PREDICTION_POINTS: usize = 800;
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-const PREDICTION_STEP_S: f64 = 0.25;
 const MAX_PREDICTED_CLUSTERS: usize = 32;
 const MAX_RAY_WINDOW_HALF_XY: i32 = 192;
 const MAX_RAY_WINDOW_HALF_Z: i32 = 48;
@@ -299,24 +298,6 @@ impl Default for Cell {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct OutputPoint {
-    x: f32,
-    y: f32,
-    z: f32,
-    height: f32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct InflationOffset {
-    ix: i32,
-    iy: i32,
-    dx_m: f64,
-    dy_m: f64,
-    packed_delta: u64,
-    half_r2: f64,
-}
-
 #[derive(Clone, Copy)]
 struct SupportProfile {
     max_proj: [f64; 16],
@@ -335,6 +316,10 @@ impl Default for SupportProfile {
         }
     }
 }
+
+const CP_TRACK_HIST: usize = 16;
+const CP_WINDOW: usize = 48;
+const DEFAULT_CONFORMAL_MAX_PAD_M: f64 = 0.24;
 
 #[derive(Clone, Default)]
 struct ClusterTrack {
@@ -362,12 +347,12 @@ struct ClusterTrack {
     min_z: f64,
     max_z: f64,
     support_history: VecDeque<SupportProfile>,
-}
-
-#[derive(Clone, Copy)]
-struct RankedPoint {
-    pt: OutputPoint,
-    distance_squared: f64,
+    /// Fixed-size ring of recent `(stamp_s, x, y, vx, vy)` observations for online
+    /// multi-step conformal prediction residuals (arXiv:2601.02948).
+    pred_hist: [(f64, f64, f64, f64, f64); CP_TRACK_HIST],
+    pred_hist_len: u8,
+    pred_hist_head: u8,
+    conformal_pad_m: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -382,34 +367,6 @@ struct CandidateNode {
     entered_free_this_frame: bool,
     visited: bool,
     in_grid: bool,
-}
-
-pub fn filter_predicted_cloud(
-    predicted_xyzh: &[f32],
-    max_prediction_points: usize,
-    out: &mut [f32],
-) -> usize {
-    let prediction_points = max_prediction_points
-        .min(predicted_xyzh.len() / 4)
-        .min(out.len() / 4);
-    let mut appended = 0usize;
-    for index in 0..prediction_points {
-        let base = index * 4;
-        let x = predicted_xyzh[base];
-        let y = predicted_xyzh[base + 1];
-        let z = predicted_xyzh[base + 2];
-        let h = predicted_xyzh[base + 3];
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() {
-            continue;
-        }
-        let dst = appended * 4;
-        out[dst] = x;
-        out[dst + 1] = y;
-        out[dst + 2] = z;
-        out[dst + 3] = h;
-        appended += 1;
-    }
-    appended
 }
 
 #[derive(Clone, Copy)]
@@ -461,17 +418,8 @@ impl ScatterLane {
 pub struct MotionLayer {
     config: LtMotionLayerConfig,
     inv_voxel_size: f64,
-    inflation_steps: i32,
-    inflation_offsets: Vec<InflationOffset>,
     hit_cells: ShardedVoxelMap<Cell>,
     free_cells: FreeVoxelMap,
-    output_cells_scratch: FlatVoxelMap<OutputPoint>,
-    reduced_cells_scratch: FlatVoxelMap<OutputPoint>,
-    out_grid_scratch: DenseIndexGrid3D,
-    out_pts_scratch: Vec<OutputPoint>,
-    red_grid_scratch: DenseIndexGrid3D,
-    red_pts_scratch: Vec<OutputPoint>,
-    ranked_scratch: Vec<RankedPoint>,
     stats: LtMotionLayerStats,
     last_ray_clearing_s: f64,
     last_prune_s: f64,
@@ -510,10 +458,16 @@ pub struct MotionLayer {
     observed_min_elev_rad: f64,
     observed_max_elev_rad: f64,
     last_sensor_origin: LtSensorOrigin,
-    pub last_points_scratch: Vec<f32>,
     pub last_clusters_scratch: Vec<LtDynamicCluster>,
     last_observed_scratch: Vec<LtDynamicCluster>,
     pub last_volumes_scratch: Vec<LtPredictedVolume>,
+    /// Rolling online conformal prediction nonconformity score window (zero heap alloc).
+    cp_scores: [f64; CP_WINDOW],
+    cp_len: usize,
+    cp_head: usize,
+    cp_quantile_m: f64,
+    cp_max_pad_m: f64,
+    last_cp_score_s: f64,
 }
 
 impl MotionLayer {
@@ -521,17 +475,8 @@ impl MotionLayer {
         let mut layer = Self {
             config: LtMotionLayerConfig::default(),
             inv_voxel_size: 1.0 / 0.08,
-            inflation_steps: 0,
-            inflation_offsets: Vec::new(),
             hit_cells: ShardedVoxelMap::default(),
             free_cells: FreeVoxelMap::default(),
-            output_cells_scratch: FlatVoxelMap::default(),
-            reduced_cells_scratch: FlatVoxelMap::default(),
-            out_grid_scratch: DenseIndexGrid3D::default(),
-            out_pts_scratch: Vec::new(),
-            red_grid_scratch: DenseIndexGrid3D::default(),
-            red_pts_scratch: Vec::new(),
-            ranked_scratch: Vec::new(),
             stats: LtMotionLayerStats::default(),
             last_ray_clearing_s: -1.0,
             last_prune_s: -1.0,
@@ -570,10 +515,15 @@ impl MotionLayer {
             observed_min_elev_rad: f64::INFINITY,
             observed_max_elev_rad: f64::NEG_INFINITY,
             last_sensor_origin: LtSensorOrigin::default(),
-            last_points_scratch: Vec::new(),
             last_clusters_scratch: Vec::new(),
             last_observed_scratch: Vec::new(),
             last_volumes_scratch: Vec::new(),
+            cp_scores: [0.0; CP_WINDOW],
+            cp_len: 0,
+            cp_head: 0,
+            cp_quantile_m: 0.0,
+            cp_max_pad_m: DEFAULT_CONFORMAL_MAX_PAD_M,
+            last_cp_score_s: -1.0,
         };
         layer.configure(config);
         layer
@@ -605,30 +555,6 @@ impl MotionLayer {
         config.dynamic_match_distance_m = positive_or(config.dynamic_match_distance_m, 0.75);
         self.inv_voxel_size = 1.0 / config.voxel_size_m;
         self.config = config;
-
-        self.inflation_offsets.clear();
-        self.inflation_steps =
-            (self.config.inflation_radius_m / self.config.voxel_size_m).ceil() as i32;
-        if self.inflation_steps > 0 {
-            for ix in -self.inflation_steps..=self.inflation_steps {
-                for iy in -self.inflation_steps..=self.inflation_steps {
-                    let dx_m = (ix as f64) * self.config.voxel_size_m;
-                    let dy_m = (iy as f64) * self.config.voxel_size_m;
-                    if dx_m.hypot(dy_m) <= self.config.inflation_radius_m + 1e-9 {
-                        let packed_delta = (((ix as i64) << 42) as u64)
-                            .wrapping_add(((iy as i64) << 21) as u64);
-                        self.inflation_offsets.push(InflationOffset {
-                            ix,
-                            iy,
-                            dx_m,
-                            dy_m,
-                            packed_delta,
-                            half_r2: 0.5 * (dx_m * dx_m + dy_m * dy_m),
-                        });
-                    }
-                }
-            }
-        }
         self.refresh_stats();
     }
 
@@ -827,6 +753,8 @@ impl MotionLayer {
         };
         if cell.free_frames >= required_free && cell.last_free_s >= cell.last_hit_s {
             cell.state = CellState::Cleared;
+            cell.hit_frames = 0;
+            cell.hits = 0;
             cell.had_free_obs = true;
             if cell.free_frames >= 2 {
                 cell.strong_free_obs = true;
@@ -2136,13 +2064,6 @@ impl MotionLayer {
     pub fn clear(&mut self) {
         self.hit_cells.clear();
         self.free_cells.clear();
-        self.output_cells_scratch.clear();
-        self.reduced_cells_scratch.clear();
-        self.out_grid_scratch.clear();
-        self.out_pts_scratch.clear();
-        self.red_grid_scratch.clear();
-        self.red_pts_scratch.clear();
-        self.ranked_scratch.clear();
         self.current_hit_packed.clear();
         self.current_hit_indices.clear();
         self.hit_entries_compacted = false;
@@ -2170,10 +2091,14 @@ impl MotionLayer {
         self.cluster_tracks.clear();
         self.last_dynamic_clusters.clear();
         self.last_observed_clusters.clear();
-        self.last_points_scratch.clear();
         self.last_clusters_scratch.clear();
         self.last_observed_scratch.clear();
         self.last_volumes_scratch.clear();
+        self.cp_scores = [0.0; CP_WINDOW];
+        self.cp_len = 0;
+        self.cp_head = 0;
+        self.cp_quantile_m = 0.0;
+        self.last_cp_score_s = -1.0;
         self.last_ray_clearing_s = -1.0;
         self.last_prune_s = -1.0;
         self.current_stamp_s = -1.0;
@@ -2214,6 +2139,51 @@ impl MotionLayer {
     #[inline]
     pub fn predicted_volumes(&self) -> &[LtPredictedVolume] {
         &self.last_volumes_scratch
+    }
+
+    /// Current online finite-sample (1 - alpha = 0.90) conformal prediction radius padding [m].
+    #[inline]
+    pub fn conformal_quantile_m(&self) -> f64 {
+        self.cp_quantile_m
+    }
+
+    /// Configure the upper bound for online conformal dynamic radius padding (`0.0` disables).
+    #[inline]
+    pub fn set_conformal_max_pad_m(&mut self, max_pad_m: f64) {
+        self.cp_max_pad_m = if max_pad_m.is_finite() {
+            max_pad_m.clamp(0.0, 0.50)
+        } else {
+            DEFAULT_CONFORMAL_MAX_PAD_M
+        };
+        if self.cp_max_pad_m == 0.0 {
+            self.cp_quantile_m = 0.0;
+        } else {
+            self.cp_quantile_m = self.cp_quantile_m.min(self.cp_max_pad_m);
+        }
+    }
+
+    /// Record one nonconformity residual into the rolling conformal window and recompute the
+    /// finite-sample 90% quantile `q_{1-alpha}` with zero heap allocations.
+    pub(super) fn push_conformal_score(&mut self, score_m: f64, stamp_s: f64) {
+        if self.cp_max_pad_m <= 0.0 || !score_m.is_finite() {
+            return;
+        }
+        if stamp_s.is_finite() {
+            self.last_cp_score_s = stamp_s;
+        }
+        let s = score_m.clamp(0.0, self.cp_max_pad_m * 1.5);
+        self.cp_scores[self.cp_head] = s;
+        self.cp_head = (self.cp_head + 1) % CP_WINDOW;
+        if self.cp_len < CP_WINDOW {
+            self.cp_len += 1;
+        }
+        let n = self.cp_len;
+        let mut buf = [0.0_f64; CP_WINDOW];
+        buf[..n].copy_from_slice(&self.cp_scores[..n]);
+        // Finite-sample conformal quantile index: ceil((n + 1) * (1 - alpha)), alpha = 0.10.
+        let k = (((n + 1) as f64 * 0.90).ceil() as usize).clamp(1, n) - 1;
+        let (_, nth, _) = buf[..n].select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+        self.cp_quantile_m = (*nth).clamp(0.0, self.cp_max_pad_m);
     }
 
     fn refresh_stats(&mut self) {

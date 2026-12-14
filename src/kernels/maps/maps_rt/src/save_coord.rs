@@ -24,6 +24,9 @@ use lingtu_map_core_rs::spatial_chunks::{
     build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
     DEFAULT_MIN_POINTS_FOR_CHUNKING,
 };
+use lingtu_map_core_rs::terrain_semantics::{
+    write_terrain_semantics_atomic, TerrainSemanticsGrid, TERRAIN_SEMANTICS_FILENAME,
+};
 use lingtu_map_opt_core::cloud_io::{read_poses, sorted_point_cloud_files};
 use lingtu_map_opt_core::constraints::read_constraints;
 use lingtu_map_opt_core::loop_icp::LtMapOptLoopOptions;
@@ -142,6 +145,7 @@ pub struct SaveCommitWork {
     pub force_reoptimize: bool,
     pub clone_from_dir: Option<PathBuf>,
     pub cancel: Arc<AtomicBool>,
+    pub terrain_semantics: Option<TerrainSemanticsGrid>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,7 +180,7 @@ where
             return Err("cancelled".into());
         }
     }
-    commit_captured_map_with_cancel(
+    commit_captured_map_with_cancel_and_semantics(
         &work.store,
         &work.map_id,
         &work.capture_dir,
@@ -184,6 +188,7 @@ where
         &work.frame_id,
         work.force_reoptimize,
         Some(work.cancel.as_ref()),
+        work.terrain_semantics.as_ref(),
         on_phase,
     )
 }
@@ -739,6 +744,7 @@ impl SaveCoordinator {
             force_reoptimize: !job.source_job_id.is_empty(),
             clone_from_dir: None,
             cancel,
+            terrain_semantics: None,
         }))
     }
 
@@ -1445,6 +1451,7 @@ fn copy_saved_aux_artifacts(
         "sam_loops.json",
         "mapping_state.yaml",
         "semantic_map.bin",
+        TERRAIN_SEMANTICS_FILENAME,
     ] {
         let dst = staging_dir.join(name);
         if dst.exists() {
@@ -1555,6 +1562,34 @@ fn commit_captured_map_with_cancel<F>(
     frame_id: &str,
     force_reoptimize: bool,
     cancel: Option<&AtomicBool>,
+    on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    commit_captured_map_with_cancel_and_semantics(
+        store,
+        map_id,
+        capture_dir,
+        src_pcd,
+        frame_id,
+        force_reoptimize,
+        cancel,
+        None,
+        on_phase,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_captured_map_with_cancel_and_semantics<F>(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+    force_reoptimize: bool,
+    cancel: Option<&AtomicBool>,
+    terrain_semantics: Option<&TerrainSemanticsGrid>,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
 where
@@ -1681,6 +1716,11 @@ where
     let occ_ok = build_2d_artifacts(&staging_dir, &pts).is_ok();
     copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
     copy_preserved_annotations(&target_dir, &staging_dir)?;
+    if let Some(grid) = terrain_semantics {
+        if !grid.is_empty() {
+            write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
+        }
+    }
 
     let epoch = store.allocate_content_epoch()?;
     write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
@@ -3140,6 +3180,55 @@ mod tests {
         assert_eq!(pixel_at(0.5, 0.5), 0, "mid-tile tabletop interior must be occupied");
         assert_eq!(pixel_at(0.05, 0.05), 254, "floor bordering mid-tile tabletop stays free");
         assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_commit_work_persists_terrain_semantics_atomically() {
+        use lingtu_map_core_rs::terrain_semantics::{read_terrain_semantics, TerrainSample};
+
+        let tmp = temp_root("terrain_sem_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        fs::create_dir_all(&capture_dir).unwrap();
+        let src_pcd = capture_dir.join("map.pcd");
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 2.0, y: 0.0, z: 0.0 },
+        ];
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+
+        let mut grid = TerrainSemanticsGrid::new(0.15, 0.35, 10_000);
+        grid.ingest_samples(&[TerrainSample {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            risk: 230,
+            steppable: 15,
+            preferred: 0,
+            weight: 100,
+        }]);
+
+        let work = SaveCommitWork {
+            job_id: "job_tsem".into(),
+            store: store.clone(),
+            map_id: "tsem_site".into(),
+            capture_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: Some(grid),
+        };
+        let summary = run_commit_work(&work).expect("commit work with terrain semantics");
+        assert!(summary.content_epoch > 0);
+        let map_dir = store.map_path("tsem_site").unwrap();
+        let loaded = read_terrain_semantics(&map_dir.join(TERRAIN_SEMANTICS_FILENAME)).unwrap();
+        let cell = loaded.query_ground(1.0, 0.0, 0.0, 0.2, 32).unwrap();
+        assert_eq!(cell.risk, 230);
+        assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

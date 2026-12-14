@@ -17,6 +17,7 @@ use lingtu_map_core_rs::pcd::{
 use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
 use lingtu_nav_client::client::make_request_id;
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
+use lingtu_zenoh_bus::generated::enums;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -925,6 +926,24 @@ pub async fn post_load_map(
     let backend = Arc::clone(&state.backend);
     let name_owned = name.to_owned();
     let reloc = req.relocalize.unwrap_or(false);
+    let _transition_guard = if reloc {
+        match state.mode_controller.try_lock_transition() {
+            Ok(g) => Some(g),
+            Err(err) => return error_response(err.status, err.code, err.message),
+        }
+    } else {
+        None
+    };
+    state.mode_controller.reconcile_observed_mode(&state);
+    let cur_mode = state.mode_controller.current_status();
+    if reloc {
+        state.mode_controller.set_switching(true, None);
+        state.yunzhuo.notify_wake();
+    }
+    let cur_control_mode = crate::mode_controller::control_mode_enum(&cur_mode.control_mode);
+    let cur_avoid = cur_mode.teleop_local_planner;
+    let cur_mode_name = cur_mode.mode.clone();
+    let maps_dir = state.config.maps_dir.clone();
     let cached_prev_active = state
         .telemetry
         .read()
@@ -934,7 +953,7 @@ pub async fn post_load_map(
         .or_else(|| read_active_map_file(&state.config.maps_dir));
     let res = tokio::task::spawn_blocking(move || {
         // Query mapd's authoritative active map before staging so a failed
-        // relocalization restores the exact prior map instead of clearing it.
+        // relocalization or navd reconfigure restores the exact prior map cleanly.
         let prev_active = if backend.is_live_zenoh() {
             match backend.mapd_query(json!({"action": "get_active_map"})) {
                 Ok(Some(reply)) => reply
@@ -960,8 +979,27 @@ pub async fn post_load_map(
             cached_prev_active
         };
 
-        let ack = backend
-            .map_activation(MapActivationOp::Stage, &name_owned, "gateway load map")
+        if reloc && (backend.is_live_zenoh() || matches!(cur_mode_name.as_str(), "nav" | "explore"))
+        {
+            let stop_out = backend
+                .send_nav_simple(enums::NavigationCommandKind::STOP, "", "gateway load map")
+                .map_err(|e| (e, prev_active.clone(), false))?;
+            if !stop_out.accepted {
+                return Err((
+                    format!("navd rejected STOP before map load: {}", stop_out.reason),
+                    prev_active,
+                    false,
+                ));
+            }
+            if backend.is_live_zenoh() {
+                backend
+                    .wait_for_stop(&stop_out.request_id)
+                    .map_err(|e| (e, prev_active.clone(), false))?;
+            }
+        }
+
+        let (ack, active_epoch) = backend
+            .map_activation_with_epoch(MapActivationOp::Stage, &name_owned, "gateway load map")
             .map_err(|e| (e, prev_active.clone(), false))?;
         if !ack.accepted {
             return Err((
@@ -1015,13 +1053,76 @@ pub async fn post_load_map(
                     )),
                 };
             }
+
+            let nav_err = match backend.configure_nav_mode_with_epoch(
+                cur_control_mode,
+                cur_avoid,
+                &name_owned,
+                &map_path,
+                active_epoch,
+                "gateway load map",
+            ) {
+                Ok(nav_ack) if nav_ack.accepted => None,
+                Ok(nav_ack) => Some(format!("navd CONFIGURE_MODE rejected: {}", nav_ack.reason)),
+                Err(err) => Some(err),
+            };
+            if let Some(err) = nav_err {
+                if !staged_changed {
+                    return Err((err, prev_active, false));
+                }
+                let rb_res = match prev_active.as_deref().filter(|s| !s.is_empty()) {
+                    Some(prev) => {
+                        let prev_dir = maps_dir.join(prev);
+                        let prev_pcd = prev_dir.join("map.pcd");
+                        if prev_pcd.is_file() {
+                            let _ = backend.send_slam_relocalization(
+                                "start-localization",
+                                &prev_pcd.to_string_lossy(),
+                                None,
+                                30.0,
+                            );
+                        }
+                        backend.map_activation(
+                            MapActivationOp::Restore,
+                            prev,
+                            "rollback failed load_map navd configure",
+                        )
+                    }
+                    None => {
+                        let _ = backend.send_slam_relocalization("start-odometry", "", None, 10.0);
+                        backend.map_activation(
+                            MapActivationOp::Clear,
+                            "",
+                            "rollback failed load_map navd configure",
+                        )
+                    }
+                };
+                return match rb_res {
+                    Ok(rb_ack) if rb_ack.accepted => Err((err, prev_active, false)),
+                    Ok(rb_ack) => Err((
+                        format!("{err}; map rollback rejected: {}", rb_ack.reason),
+                        None,
+                        true,
+                    )),
+                    Err(rb_err) => Err((
+                        format!("{err}; map rollback failed: {rb_err}"),
+                        None,
+                        true,
+                    )),
+                };
+            }
         }
-        Ok::<(), (String, Option<String>, bool)>(())
+        Ok::<i64, (String, Option<String>, bool)>(active_epoch)
     })
     .await;
 
-    match res {
-        Ok(Ok(())) => {}
+    if reloc {
+        state.mode_controller.set_switching(false, None);
+        state.yunzhuo.notify_wake();
+    }
+
+    let active_epoch = match res {
+        Ok(Ok(ep)) => ep,
         Ok(Err((err, _prev, rollback_failed))) => {
             if rollback_failed {
                 let mut tel = state.telemetry.write();
@@ -1038,14 +1139,21 @@ pub async fn post_load_map(
                 format!("load_map task failed: {err}"),
             );
         }
-    }
+    };
 
     let _ = write_active_map_file(&state.config.maps_dir, Some(name));
+    if reloc {
+        state.mode_controller.record_loaded_map(name);
+    }
     {
         let mut tel = state.telemetry.write();
         tel.map_runtime.active_map_id = Some(name.to_owned());
+        tel.map_runtime.active_map_epoch = active_epoch;
         tel.localization.map_loaded = true;
         tel.localization.map_name = Some(name.to_owned());
+        if reloc {
+            tel.nav.map_id = name.to_owned();
+        }
     }
     state.emit_event("maps_changed", json!({"action": "load", "name": name}));
     json_response(
@@ -1094,7 +1202,7 @@ async fn rename_map_inner(state: &Arc<GatewayState>, old_name: &str, new_name: &
     if state.backend.is_live_zenoh() {
         let reply = match mapd_rpc(
             state,
-            json!({"action": "rename_map", "map_id": old_name, "new_name": new_name}),
+            json!({"action": "rename_map", "map_id": old_name, "new_map_id": new_name}),
             "rename_map request",
         )
         .await
@@ -1959,6 +2067,20 @@ fn parse_bounds_value(val: Option<&Value>) -> Result<LtMapBounds, &'static str> 
     })
 }
 
+fn bounds_to_json(b: &LtMapBounds) -> Value {
+    if b.enabled == 0 {
+        return Value::Null;
+    }
+    json!({
+        "min_x": b.min_x,
+        "max_x": b.max_x,
+        "min_y": b.min_y,
+        "max_y": b.max_y,
+        "min_z": b.min_z,
+        "max_z": b.max_z,
+    })
+}
+
 fn resolve_import_source_path(raw: &str, fallback_root: &Path) -> Result<PathBuf, (StatusCode, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -2058,7 +2180,7 @@ pub async fn post_import_pcd(
     let live_zenoh = state.backend.is_live_zenoh();
     let backend = Arc::clone(&state.backend);
     let name_c = name.clone();
-    let bounds_json = req.bounds.clone();
+    let bounds_json = bounds_to_json(&bounds);
 
     let payload = match run_blocking_result("import_error", "import_pcd task", move || {
         let src_path = resolve_import_source_path(&src_raw, &maps_dir)?;
@@ -2181,7 +2303,7 @@ pub async fn post_crop_map(
             json!({
                 "action": "crop_pcd",
                 "map_id": map_name,
-                "bounds": bounds_val,
+                "bounds": bounds_to_json(&bounds),
                 "invert": invert,
                 "voxel_size": voxel_size,
             }),
@@ -2235,6 +2357,9 @@ pub async fn post_crop_map(
                 format!("Failed to write cropped map.pcd: {e}"),
             )
         })?;
+        for stale in ["semantic_map.bin", "terrain_semantics.bin"] {
+            let _ = fs::remove_file(dir.join(stale));
+        }
         let meta_path = dir.join("metadata.json");
         let mut meta: Value = fs::read_to_string(&meta_path)
             .ok()
@@ -4201,5 +4326,18 @@ mod tests {
         assert!(!state.telemetry.read().localization.map_loaded);
         assert!(state.telemetry.read().map_runtime.active_map_id.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_bounds_serialize_all_six_axes() {
+        let partial = json!({"min_x": -5.0, "max_x": 5.0, "min_y": -3.0, "max_y": 3.0});
+        let b = parse_bounds_value(Some(&partial)).unwrap();
+        let out = bounds_to_json(&b);
+        assert_eq!(out["min_x"], -5.0);
+        assert_eq!(out["max_x"], 5.0);
+        assert_eq!(out["min_y"], -3.0);
+        assert_eq!(out["max_y"], 3.0);
+        assert_eq!(out["min_z"], -1e6);
+        assert_eq!(out["max_z"], 1e6);
     }
 }

@@ -170,10 +170,12 @@ pub struct ScheduleRecord {
 }
 
 fn active_map_id_hint(state: &GatewayState) -> Option<String> {
-    state
-        .telemetry
-        .read()
-        .map_runtime
+    let tel = state.telemetry.read();
+    let nav_map = tel.nav.map_id.trim();
+    if !nav_map.is_empty() && is_safe_id(nav_map) {
+        return Some(nav_map.to_owned());
+    }
+    tel.map_runtime
         .active_map_id
         .clone()
         .filter(|m| is_safe_id(m))
@@ -987,6 +989,23 @@ pub async fn post_inspection_task(
         let store = Store::new(dir.clone());
         let active = resolve_active_map_blocking(active_hint, &maps_dir);
         let (map_id, route) = if let Some(mid) = req_map {
+            if let Some(ref active_id) = active {
+                if mid != *active_id {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "inspection_map_mismatch",
+                        format!(
+                            "Inspection route belongs to map '{mid}', active map is '{active_id}'"
+                        ),
+                    ));
+                }
+            } else if backend.is_live_zenoh() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "no_active_map",
+                    "Cannot start inspection without an active map".to_owned(),
+                ));
+            }
             match store.get(mid.as_bytes(), rid_c.as_bytes()) {
                 Some(r) => (mid, r),
                 None => {
@@ -998,10 +1017,23 @@ pub async fn post_inspection_task(
                 }
             }
         } else if let Some((mid, r)) = active
-            .and_then(|m| store.get(m.as_bytes(), rid_c.as_bytes()).map(|r| (m, r)))
-            .or_else(|| find_route_across_maps(&store, &rid_c))
+            .as_deref()
+            .and_then(|m| store.get(m.as_bytes(), rid_c.as_bytes()).map(|r| (m.to_owned(), r)))
+            .or_else(|| {
+                if active.is_none() && !backend.is_live_zenoh() {
+                    find_route_across_maps(&store, &rid_c)
+                } else {
+                    None
+                }
+            })
         {
             (mid, r)
+        } else if active.is_none() && backend.is_live_zenoh() {
+            return Err((
+                StatusCode::CONFLICT,
+                "no_active_map",
+                "Cannot start inspection without an active map".to_owned(),
+            ));
         } else {
             return Err((
                 StatusCode::NOT_FOUND,

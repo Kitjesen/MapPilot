@@ -476,7 +476,7 @@ def test_ordinary_and_stair_sessions_inherit_the_single_thunder_controller_defau
         binding = resolved.control_plan["controllers"][0]
         assert binding["package"]["id"] == controller.id
         assert binding["adapter"]["plugin"] == "thunderv4_cts_moe"
-        assert binding["policy"]["artifact"].endswith("policy_cts_moe_v39_61128.onnx")
+        assert binding["policy"]["artifact"].endswith("policy_locomotion_v0_0_13v_m1001.onnx")
         policies.append(binding["policy"])
     assert policies[0] == policies[1]
 
@@ -932,8 +932,8 @@ def test_thunderv4_unreal_session_resolves_full_sensor_control_transport_slice()
     assert controller["package"]["id"] == "thunderv4_cts_moe"
     assert controller["adapter"] == {"plugin": "thunderv4_cts_moe", "abi": "lingtu.sim.controller-adapter.v1"}
     cts_policy = {
-        "artifact": "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_cts_moe_v39_61128.onnx",
-        "manifest": "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_v39_manifest.json",
+        "artifact": "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx",
+        "manifest": "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_v0_0_13v_m1001_manifest.json",
     }
     assert controller["policy"] == {
         "runtime": "onnxruntime",

@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_explore_core_rs::{
@@ -407,6 +408,96 @@ struct Counters {
     segment_ack_messages: u64,
     segment_status_messages: u64,
     segment_terminals: u64,
+}
+
+fn is_estop_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "estop" | "estop_active" | "estop_latched"
+    )
+}
+
+fn terminate_on_estop(
+    reason: &str,
+    lifecycle: &mut RunLifecycle,
+    outbox: &mut RunEventOutbox,
+    control: &mut ExploreControl,
+    directed: &mut DirectedIntentStore,
+    queued: &mut Option<QueuedGoal>,
+    last_rejected_goal: &mut Option<(LtExplorePose2D, u32)>,
+    last_decision: &mut ExploreDecision,
+    seg_barrier: &mut Option<SegmentReplanBarrier>,
+    now_s: f64,
+) -> bool {
+    if !is_estop_reason(reason) {
+        return false;
+    }
+    if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
+        let _ = lifecycle.fail(outbox, now_s, "exploration_stopped_by_estop", false);
+    }
+    control.complete();
+    directed.reset();
+    *queued = None;
+    *last_rejected_goal = None;
+    *last_decision = ExploreDecision::default();
+    *seg_barrier = None;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_goal_rejection(
+    rej: QueuedGoal,
+    rej_reason: &str,
+    lifecycle: &mut RunLifecycle,
+    outbox: &mut RunEventOutbox,
+    control: &mut ExploreControl,
+    directed: &mut DirectedIntentStore,
+    visited: &mut Vec<LtExplorePose2D>,
+    queued: &mut Option<QueuedGoal>,
+    last_rejected_goal: &mut Option<(LtExplorePose2D, u32)>,
+    last_decision: &mut ExploreDecision,
+    seg_barrier: &mut Option<SegmentReplanBarrier>,
+    next_goal_dispatch_s: &mut f64,
+    mono_s: f64,
+    command_retry_s: f64,
+    now_s: f64,
+) {
+    if terminate_on_estop(
+        rej_reason,
+        lifecycle,
+        outbox,
+        control,
+        directed,
+        queued,
+        last_rejected_goal,
+        last_decision,
+        seg_barrier,
+        now_s,
+    ) {
+        return;
+    }
+    if !control.running() {
+        return;
+    }
+    let permanent_reject = rej_reason.contains("unreachable")
+        || rej_reason.contains("no_go")
+        || rej_reason.contains("blocked")
+        || rej_reason.contains("outside")
+        || rej_reason.contains("invalid")
+        || rej_reason.contains("failed");
+    let retries = match *last_rejected_goal {
+        Some((prev, n)) if (prev.x - rej.target.x).hypot(prev.y - rej.target.y) < 0.05 => n + 1,
+        _ => 1,
+    };
+    if permanent_reject || retries >= 2 {
+        visited.push(rej.target);
+        *last_rejected_goal = None;
+        *last_decision = ExploreDecision::default();
+    } else {
+        *last_rejected_goal = Some((rej.target, retries));
+        *queued = Some(rej);
+    }
+    *next_goal_dispatch_s = mono_s + command_retry_s;
 }
 
 fn write_status_file(path: &Path, body: &serde_json::Value) {
@@ -987,7 +1078,8 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     last_reason = "exploration_goal_reached".into();
                 }
                 enums::NavigationGoalState::FAILED => {
-                    if current_map {
+                    let estop_hit = is_estop_reason(&st_reason);
+                    if current_map && !estop_hit {
                         visited.push(p.target);
                     }
                     goal_lane.finish_goal();
@@ -999,7 +1091,22 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     queued = None;
                     last_decision = ExploreDecision::default();
                     counters.goal_failures += 1;
-                    last_reason = format!("exploration_goal_failed:{st_reason}");
+                    if terminate_on_estop(
+                        &st_reason,
+                        &mut lifecycle,
+                        &mut outbox,
+                        &mut control,
+                        &mut directed,
+                        &mut queued,
+                        &mut last_rejected_goal,
+                        &mut last_decision,
+                        &mut seg_barrier,
+                        now_s,
+                    ) {
+                        last_reason = "exploration_stopped_by_estop".into();
+                    } else {
+                        last_reason = format!("exploration_goal_failed:{st_reason}");
+                    }
                 }
                 enums::NavigationGoalState::CANCELLED => {
                     goal_lane.finish_goal();
@@ -1008,7 +1115,22 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                     pending = None;
                     cancel_reason = None;
-                    last_reason = format!("exploration_goal_cancelled:{st_reason}");
+                    if terminate_on_estop(
+                        &st_reason,
+                        &mut lifecycle,
+                        &mut outbox,
+                        &mut control,
+                        &mut directed,
+                        &mut queued,
+                        &mut last_rejected_goal,
+                        &mut last_decision,
+                        &mut seg_barrier,
+                        now_s,
+                    ) {
+                        last_reason = "exploration_stopped_by_estop".into();
+                    } else {
+                        last_reason = format!("exploration_goal_cancelled:{st_reason}");
+                    }
                 }
                 _ => {
                     last_reason = format!("exploration_goal_{st_reason}");
@@ -1087,7 +1209,22 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 }
                 counters.segment_terminals += 1;
                 queued = None;
-                last_reason = format!("exploration_segment_terminal:{reason}");
+                if terminate_on_estop(
+                    &reason,
+                    &mut lifecycle,
+                    &mut outbox,
+                    &mut control,
+                    &mut directed,
+                    &mut queued,
+                    &mut last_rejected_goal,
+                    &mut last_decision,
+                    &mut seg_barrier,
+                    now_s,
+                ) {
+                    last_reason = "exploration_stopped_by_estop".into();
+                } else {
+                    last_reason = format!("exploration_segment_terminal:{reason}");
+                }
             }
         }
         while let Ok(Some((st, _))) = seg_status_sub.take() {
@@ -1131,7 +1268,22 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 }
                 counters.segment_terminals += 1;
                 queued = None;
-                last_reason = format!("exploration_segment_terminal:{reason}");
+                if terminate_on_estop(
+                    &reason,
+                    &mut lifecycle,
+                    &mut outbox,
+                    &mut control,
+                    &mut directed,
+                    &mut queued,
+                    &mut last_rejected_goal,
+                    &mut last_decision,
+                    &mut seg_barrier,
+                    now_s,
+                ) {
+                    last_reason = "exploration_stopped_by_estop".into();
+                } else {
+                    last_reason = format!("exploration_segment_terminal:{reason}");
+                }
             }
         }
         if let (Some(ref barrier), Some(ref snap)) = (&seg_barrier, &snapshot) {
@@ -1306,30 +1458,42 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     if lifecycle.stop_confirmation_pending() {
                         let _ = lifecycle.confirm_motion_stop(&mut outbox, now_s, "navigation_goal_rejected_before_motion");
                     }
-                } else if control.running() {
-                    let permanent_reject = rej_reason.contains("unreachable")
-                        || rej_reason.contains("no_go")
-                        || rej_reason.contains("blocked")
-                        || rej_reason.contains("outside")
-                        || rej_reason.contains("invalid")
-                        || rej_reason.contains("failed");
-                    let retries = match last_rejected_goal {
-                        Some((prev, n))
-                            if (prev.x - rej.target.x).hypot(prev.y - rej.target.y) < 0.05 =>
-                        {
-                            n + 1
-                        }
-                        _ => 1,
-                    };
-                    if permanent_reject || retries >= 2 {
-                        visited.push(rej.target);
-                        last_rejected_goal = None;
-                        last_decision = ExploreDecision::default();
-                    } else {
-                        last_rejected_goal = Some((rej.target, retries));
-                        queued = Some(rej);
+                    if terminate_on_estop(
+                        &rej_reason,
+                        &mut lifecycle,
+                        &mut outbox,
+                        &mut control,
+                        &mut directed,
+                        &mut queued,
+                        &mut last_rejected_goal,
+                        &mut last_decision,
+                        &mut seg_barrier,
+                        now_s,
+                    ) {
+                        last_reason = "exploration_stopped_by_estop".into();
                     }
-                    next_goal_dispatch_s = mono_s + cfg.command_retry_s;
+                } else {
+                    let was_estop = is_estop_reason(&rej_reason);
+                    apply_goal_rejection(
+                        rej,
+                        &rej_reason,
+                        &mut lifecycle,
+                        &mut outbox,
+                        &mut control,
+                        &mut directed,
+                        &mut visited,
+                        &mut queued,
+                        &mut last_rejected_goal,
+                        &mut last_decision,
+                        &mut seg_barrier,
+                        &mut next_goal_dispatch_s,
+                        mono_s,
+                        cfg.command_retry_s,
+                        now_s,
+                    );
+                    if was_estop {
+                        last_reason = "exploration_stopped_by_estop".into();
+                    }
                 }
             }
         }
@@ -1598,9 +1762,142 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
     }
 
+    // Cancel any active goal or segment before writing final stopped status.
+    if pending.is_some() || pending_seg.is_some() {
+        let shut_reason = "exploration_endpoint_stopped";
+        let shut_cmd_s = started_mono.elapsed().as_secs_f64();
+        if let Some(ref mut seg) = pending_seg {
+            if seg.phase != SegmentPhase::CancelRequested {
+                seg.phase = SegmentPhase::CancelRequested;
+                seg.phase_started_s = shut_cmd_s;
+                seg.cancel_acked = false;
+                send_seg_req(seg, SEGMENT_CMD_CANCEL, shut_reason);
+                counters.segment_requests += 1;
+                last_seg_attempt_s = shut_cmd_s;
+            }
+        }
+        if let Some(ref mut p) = pending {
+            if p.cancel_request_id.is_empty() {
+                if goal_lane.request_cancel(shut_reason, shut_cmd_s) {
+                    p.cancel_request_id = goal_lane.cancel_req_id().to_owned();
+                } else {
+                    pending = None;
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while (pending.is_some() || pending_seg.is_some()) && Instant::now() < deadline {
+            let cmd_s = started_mono.elapsed().as_secs_f64();
+            let mut acks = Vec::new();
+            while let Ok(Some((ack, _))) = cmd_ack_sub.take() {
+                acks.push(ack);
+            }
+            for ack in &acks {
+                if let Some(ref p) = pending {
+                    if ack.task_id == p.task_id
+                        && ack.kind == enums::NavigationCommandKind::TASK_CANCEL
+                        && !p.cancel_request_id.is_empty()
+                        && ack.request_id == p.cancel_request_id
+                        && !ack.accepted
+                        && matches!(ack.reason.as_str(), "no_active_goal" | "task_not_active")
+                    {
+                        goal_lane.finish_goal();
+                        pending = None;
+                    }
+                }
+            }
+            let transport_ready =
+                cmd_req_pub.matched_subscribers() > 0 && cmd_ack_sub.matched_publishers() > 0;
+            for w in goal_lane.advance(cmd_s, transport_ready, &acks) {
+                if w.kind == enums::NavigationCommandKind::TASK_CANCEL {
+                    let ok = send_nav_cmd(&w, robot_z);
+                    goal_lane.record_write_result(&w.request_id, ok);
+                }
+            }
+            while let Ok(Some((gs, _))) = goal_status_sub.take() {
+                if let Some(ref p) = pending {
+                    let matched = gs.task_id == p.task_id
+                        && (gs.request_id == p.request_id
+                            || (!p.cancel_request_id.is_empty()
+                                && gs.request_id == p.cancel_request_id));
+                    if matched
+                        && matches!(
+                            gs.state,
+                            enums::NavigationGoalState::REACHED
+                                | enums::NavigationGoalState::FAILED
+                                | enums::NavigationGoalState::CANCELLED
+                        )
+                    {
+                        goal_lane.finish_goal();
+                        pending = None;
+                    }
+                }
+            }
+            while let Ok(Some((ack, _))) = seg_ack_sub.take() {
+                if let Some(ref mut seg) = pending_seg {
+                    if ack.kind == SEGMENT_CMD_CANCEL
+                        && seg.binding.matches(
+                            &ack.request_id,
+                            &ack.header.frame_id,
+                            &ack.session_id,
+                            ack.reset_epoch,
+                            ack.generation,
+                            ack.live,
+                            seg.exec_gen,
+                        )
+                    {
+                        if ack.accepted {
+                            seg.cancel_acked = true;
+                            if seg.exec_gen == 0 {
+                                pending_seg = None;
+                            }
+                        } else if matches!(
+                            ack.reason.as_str(),
+                            "no_active_segment" | "segment_not_active"
+                        ) {
+                            pending_seg = None;
+                        }
+                    }
+                }
+            }
+            while let Ok(Some((st, _))) = seg_status_sub.take() {
+                if let Some(ref seg) = pending_seg {
+                    if is_terminal_segment_state(st.state)
+                        && seg.binding.matches(
+                            &st.request_id,
+                            &st.header.frame_id,
+                            &st.session_id,
+                            st.reset_epoch,
+                            st.generation,
+                            st.live,
+                            seg.exec_gen,
+                        )
+                    {
+                        pending_seg = None;
+                        counters.segment_terminals += 1;
+                    }
+                }
+            }
+            if let Some(ref seg) = pending_seg {
+                if !seg.cancel_acked && cmd_s - last_seg_attempt_s >= cfg.command_retry_s {
+                    send_seg_req(seg, SEGMENT_CMD_CANCEL, "exploration_segment_cancel_retry");
+                    counters.segment_requests += 1;
+                    last_seg_attempt_s = cmd_s;
+                }
+            }
+            if pending.is_none() && pending_seg.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     // Graceful shutdown flush.
     let now_s = now_unix_s();
     let motion_pending = pending.is_some() || pending_seg.is_some();
+    if motion_pending {
+        last_reason = "exploration_shutdown_stop_unconfirmed".into();
+    }
     if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
         let _ = lifecycle.fail(&mut outbox, now_s, "exploration_endpoint_stopped", motion_pending);
     }
@@ -1647,14 +1944,23 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 "generation": gen_s,
                 "live": live_s,
             },
-            "state": "stopped",
+            "state": if motion_pending { "stop_unconfirmed" } else { "stopped" },
             "reason": last_reason,
             "active": false,
             "paused": false,
             "exploration_run_id": control.run_id(),
             "ready": false,
-            "pending_goal": serde_json::Value::Null,
-            "pending_segment": serde_json::Value::Null,
+            "pending_goal": pending.as_ref().map(|p| json!({
+                "x": p.target.x, "y": p.target.y,
+                "task_id": p.task_id,
+                "request_id": p.request_id,
+                "start_acked": p.start_acked,
+            })),
+            "pending_segment": pending_seg.as_ref().map(|s| json!({
+                "x": s.target.x, "y": s.target.y,
+                "request_id": s.binding.request_id,
+                "phase": s.phase.as_str(),
+            })),
             "planner": {
                 "phase": d.phase,
                 "accepted_generation": d.accepted_generation,
@@ -1705,4 +2011,158 @@ pub fn run_cli() -> ExitCode {
 #[allow(dead_code)]
 fn main() -> ExitCode {
     run_cli()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start_active_run(
+        control: &mut ExploreControl,
+        lifecycle: &mut RunLifecycle,
+        outbox: &mut RunEventOutbox,
+        now_s: f64,
+    ) {
+        let ctrl_in = ControlInput {
+            kind: enums::ExplorationCommandKind::START,
+            request_id: "req-start-1".into(),
+            exploration_run_id: "run-1".into(),
+            product_session_id: "sess-1".into(),
+            expected_product_session_id: "sess-1".into(),
+            reason: "test".into(),
+            frame_id: "map".into(),
+            stamp_s: now_s,
+            now_s,
+            max_age_s: 10.0,
+            future_tolerance_s: 0.5,
+            inputs_ready: true,
+            snapshot_ready: true,
+            goal_pending: false,
+            cancellation_pending: false,
+            event_capacity_ready: true,
+            has_directed_target: false,
+            directed_target_x: 0.0,
+            directed_target_y: 0.0,
+            directed_target_ttl_s: 0.0,
+            max_directed_target_ttl_s: 300.0,
+        };
+        assert!(control.apply(&ctrl_in).accepted);
+        assert!(lifecycle.start(
+            outbox,
+            RunBinding {
+                exploration_run_id: "run-1".into(),
+                start_request_id: "req-start-1".into(),
+                product_session_id: "sess-1".into(),
+                route: "map".into(),
+                map_id: "warehouse".into(),
+                map_content_epoch: 1,
+            },
+            now_s,
+            "exploration_start_admitted",
+        ));
+    }
+
+    // E-STOP goal rejection terminates exploration immediately and never blacklists the target.
+    #[test]
+    fn estop_reject_stops_run() {
+        let mut outbox = RunEventOutbox::new("boot-1".into(), 16);
+        let mut lifecycle = RunLifecycle::default();
+        let mut control = ExploreControl::new(16);
+        let mut directed = DirectedIntentStore::default();
+        start_active_run(&mut control, &mut lifecycle, &mut outbox, 100.0);
+
+        let mut visited = Vec::new();
+        let mut queued = Some(QueuedGoal {
+            target: LtExplorePose2D { x: 1.0, y: 2.0, yaw: 0.0 },
+            map: ExploreMapIdentity::default(),
+        });
+        let mut last_rejected = None;
+        let mut last_decision = ExploreDecision::default();
+        let mut seg_barrier = Some(SegmentReplanBarrier {
+            map: ExploreMapIdentity::default(),
+            terminal_generation: 3,
+        });
+        let mut next_dispatch = 0.0;
+
+        apply_goal_rejection(
+            QueuedGoal {
+                target: LtExplorePose2D { x: 4.0, y: 5.0, yaw: 0.0 },
+                map: ExploreMapIdentity::default(),
+            },
+            "estop_active",
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            &mut directed,
+            &mut visited,
+            &mut queued,
+            &mut last_rejected,
+            &mut last_decision,
+            &mut seg_barrier,
+            &mut next_dispatch,
+            10.0,
+            0.5,
+            101.0,
+        );
+
+        assert!(!control.running());
+        assert!(!control.active());
+        assert!(!lifecycle.active());
+        assert!(visited.is_empty());
+        assert!(queued.is_none());
+        assert!(seg_barrier.is_none());
+        let mut events = Vec::new();
+        outbox.flush(16, |ev| {
+            events.push(ev.clone());
+            true
+        });
+        let last = events.last().expect("terminal event");
+        assert_eq!(last.state, enums::ExplorationRunState::FAILED);
+        assert_eq!(last.reason, "exploration_stopped_by_estop");
+        assert!(last.motion_stop_confirmed);
+    }
+
+    // E-STOP cancel on a live segment or active goal ends the run so E-STOP reset stays idle.
+    #[test]
+    fn estop_cancel_stops_run() {
+        let mut outbox = RunEventOutbox::new("boot-2".into(), 16);
+        let mut lifecycle = RunLifecycle::default();
+        let mut control = ExploreControl::new(16);
+        let mut directed = DirectedIntentStore::default();
+        start_active_run(&mut control, &mut lifecycle, &mut outbox, 200.0);
+
+        let mut queued = None;
+        let mut last_rejected = None;
+        let mut last_decision = ExploreDecision::default();
+        let mut seg_barrier = None;
+
+        assert!(!terminate_on_estop(
+            "operator_cancel",
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            &mut directed,
+            &mut queued,
+            &mut last_rejected,
+            &mut last_decision,
+            &mut seg_barrier,
+            201.0,
+        ));
+        assert!(control.running());
+
+        assert!(terminate_on_estop(
+            "estop",
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            &mut directed,
+            &mut queued,
+            &mut last_rejected,
+            &mut last_decision,
+            &mut seg_barrier,
+            202.0,
+        ));
+        assert!(!control.running());
+        assert!(!lifecycle.active());
+    }
 }

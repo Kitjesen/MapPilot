@@ -1908,6 +1908,7 @@ dependencies = [
  "lingtu_map_core_rs",
  "lingtu_nav_client",
  "lingtu_pointcloud_codec",
+ "lingtu_recording_cli",
  "lingtu_recording_core_rs",
  "lingtu_zenoh_bus",
  "mime",
@@ -2025,7 +2026,6 @@ dependencies = [
  "lingtu_nav_ctrl",
  "lingtu_nav_geom",
  "lingtu_nav_local",
- "lingtu_nav_traj",
 ]
 
 [[package]]
@@ -2034,7 +2034,6 @@ version = "0.1.0"
 dependencies = [
  "lingtu_nav_geom",
  "lingtu_nav_local",
- "lingtu_nav_traj",
 ]
 
 [[package]]
@@ -2062,14 +2061,6 @@ dependencies = [
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "lingtu_nav_traj"
-version = "0.1.0"
-dependencies = [
- "lingtu_nav_geom",
- "lingtu_nav_local",
 ]
 
 [[package]]
@@ -2114,6 +2105,23 @@ dependencies = [
  "lingtu_slam_core",
  "lingtu_zenoh_bus",
  "serde_json",
+]
+
+[[package]]
+name = "lingtu_surface_rt"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "flate2",
+ "libc",
+ "lingtu_map_core_rs",
+ "lingtu_zenoh_bus",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "webpki-roots",
 ]
 
 [[package]]

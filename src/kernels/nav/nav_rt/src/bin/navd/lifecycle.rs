@@ -102,11 +102,7 @@ impl NavdRuntime {
         let mut columns = self.scene.take_observed_clear_columns();
         if force {
             if let Some((pos, _)) = self.pose {
-                let support_h = self
-                    .cfg
-                    .octo_options
-                    .support_height_m
-                    .max(self.cfg.collision_clearance_below_m + 0.18);
+                let support_h = self.cfg.effective_support_height_m();
                 let ground_z = pos[2] - support_h;
                 let (_, fresh_clear) =
                     self.scene
@@ -132,11 +128,7 @@ impl NavdRuntime {
         let Some((pos, _)) = self.pose else {
             return;
         };
-        let support_h = self
-            .cfg
-            .octo_options
-            .support_height_m
-            .max(self.cfg.collision_clearance_below_m + 0.18);
+        let support_h = self.cfg.effective_support_height_m();
         let ground_z = pos[2] - support_h;
         self.scene
             .request_clear_columns(self.last_sensor_origin, ground_z);
@@ -213,10 +205,8 @@ impl NavdRuntime {
         }
         self.map_odom_buf.clear();
         self.tracker.clear();
-        self.scan_local.reset();
         self.mppi_local.reset();
         self.local_esdf.invalidate();
-        self.scan_plan_in_flight = None;
         self.clear_global_path(global_path_pub);
         self.last_local_path.clear();
         self.last_local_path_points = 0;
@@ -570,8 +560,8 @@ impl NavdRuntime {
 
     pub(super) fn reset_goal_executors(&mut self) {
         self.tracker.clear();
-        self.scan_local.reset();
         self.mppi_local.reset();
+        self.smoother.reset();
         self.nav_fsm.reset();
         self.recovery.reset_history();
         self.blockage_gate.reset();
@@ -698,7 +688,6 @@ impl NavdRuntime {
                     self.fail_active_goal("stair_blocked_no_spin", goal_pub);
                     return;
                 }
-                self.scan_local.reset();
                 self.mppi_local.reset();
                 self.recovery.reset();
                 self.blockage_gate.clear_blocked_timer();
@@ -743,7 +732,6 @@ impl NavdRuntime {
                 reason: reason.to_owned(),
             });
             self.tracker.clear();
-            self.scan_local.reset();
             self.mppi_local.reset();
             if self.active_goal.is_none() {
                 self.clear_global_path(None);

@@ -324,6 +324,22 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/recordings/{id}/validate",
             post(recordings::post_recording_validate),
         )
+        .route(
+            "/api/v1/recordings/{id}/series",
+            get(recordings::get_recording_series),
+        )
+        .route(
+            "/api/v1/recordings/{id}/scene-info",
+            get(recordings::get_recording_scene_info),
+        )
+        .route(
+            "/api/v1/recordings/{id}/scene",
+            get(recordings::get_recording_scene),
+        )
+        .route(
+            "/api/v1/recordings/{id}/camera-frame",
+            get(recordings::get_recording_camera_frame),
+        )
         // Inspection routes, tasks, schedules & evidence
         .route(
             "/api/v1/inspection/status",

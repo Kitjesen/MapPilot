@@ -14,10 +14,10 @@ lingtu down
 
 The field executable reads profiles, modes and real systemd unit mappings from the release under `LINGTU_REPO`. Linux deployments default to `/opt/lingtu/current` when installed. In a development checkout it uses the workspace containing the crate. The default profile is standard. The installed service configuration selects the gateway unless overridden by `LINGTU_GATEWAY_IMPL` or `--gateway-impl`.
 
-A provisioned robot can use the native configuration already supplied to its installed systemd units. For explicit robot selection with `--robot` or `LINGTU_ROBOT`, the CLI uses the matching prepared profile or the installed `/etc/lingtu/stack.env` when it declares the same robot. To prepare a profile with the existing Product compiler, run the following during deployment in the installed release's project Python environment. Repeat for the profiles being deployed and regenerate whenever robot calibration or release configuration changes.
+A provisioned robot can use the native configuration already supplied to its installed systemd units. For explicit robot selection with `--robot` or `LINGTU_ROBOT`, the CLI uses the matching prepared profile, `/etc/lingtu/stack.env` when it declares the same robot, or compiles the profile directly from the repository YAML configs on the fly when neither exists. To pre-bake a profile explicitly:
 
 ```sh
-PYTHONPATH=src python src/kernels/gateway/gateway_rt/tools/prepare_profile.py unitree/go2 camera
+lingtu prepare-profile unitree/go2 camera
 lingtu up --robot unitree/go2 --profile camera --gateway-impl rust
 ```
 
@@ -25,8 +25,4 @@ Preparation writes one file under `/etc/lingtu/plans/<robot>/<profile>/`. For a 
 
 Lifecycle commands require local Linux systemd. Startup checks required services and the Gateway's health, status and boot mode. It refuses to replace an active stack. Down requires matching fresh navd zero-speed evidence when navigation is running, even if HTTP is unavailable. An unconfirmed stop leaves the services running. Online mode changes go through the Gateway's existing controller. A successful up reports service startup only. Sensor readiness and permission for field motion require their normal independent checks.
 
-`mode` and `status` also run on Windows. Select the cleartext HTTP endpoint using `--gateway` or `GW` (default `http://127.0.0.1:5050`). API keys come from `LINGTU_API_KEY` or the literal assignment in the gateway environment file. Sim supervisor lifecycle and HTTPS are outside this field binary. Continue using the Python launcher for those operations.
-
-## Timing
-
-Run `python src/kernels/gateway/gateway_rt/tools/startup.py PATH_TO_RELEASE_BINARY` on the target. The harness times process creation through exit, including one real loopback HTTP exchange for status. It reports the first invocation separately and median and p95 across 50 additional fresh processes. It does not evict the OS file cache.
+`mode` and `status` also run on Windows. Select the cleartext HTTP endpoint using `--gateway` or `GW` (default `http://127.0.0.1:5050`). API keys come from `LINGTU_API_KEY` or the literal assignment in the gateway environment file.
