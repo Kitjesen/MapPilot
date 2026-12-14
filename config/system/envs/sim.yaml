@@ -13,7 +13,7 @@ supported_products:
   - explore
 backends:
   mujoco:
-    summary: Persistent MuJoCo runtime around the pure-Rust/native Zenoh control chain (SCAN B-spline + MotionLayer).
+    summary: Persistent MuJoCo runtime around the pure-Rust/native Zenoh control chain (3D ESDF-MPPI + MotionLayer).
     local_planners: [scan]
     supported_products:
       - teleop

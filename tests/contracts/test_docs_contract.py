@@ -75,14 +75,15 @@ def test_gateway_inventory_preserves_canonical_recording_routes() -> None:
 @pytest.mark.parametrize(
     ("module", "register_name"),
     [
-        ("gateway.navigation.routes", "register_navigation_routes"),
-        ("gateway.navigation.diagnostics", "register_navigation_diagnostic_routes"),
-        ("gateway.maps.routes", "register_map_routes"),
         ("gateway.maps.locations", "register_location_routes"),
-        ("gateway.routes.status", "register_status_routes"),
+        ("gateway.routes.agent_workspace", "register_agent_workspace_routes"),
+        ("gateway.routes.body", "register_body_routes"),
+        ("gateway.routes.camera", "register_camera_routes"),
+        ("gateway.routes.commands", "register_command_routes"),
         ("gateway.routes.health", "register_health_routes"),
-        ("gateway.routes.diagnostics", "register_diagnostic_routes"),
-        ("gateway.routes.realtime", "register_realtime_routes"),
+        ("gateway.routes.sensor_control", "register_sensor_control_routes"),
+        ("gateway.routes.status", "register_status_routes"),
+        ("gateway.routes.video", "register_video_routes"),
     ],
 )
 def test_gateway_inventory_matches_route_owners(module, register_name) -> None:

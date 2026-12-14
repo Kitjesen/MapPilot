@@ -57,5 +57,5 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     assert '"map" => None,' in trav_lib
     assert '"odom" => Some(map_odom.ok_or("map_odom_tf_missing")?),' in trav_lib
     assert "evaluate_final_safety_with_grid" in navd_lib
-    assert "self.scene.evaluate_safety(" in navd_bin
+    assert "self.scene.evaluate_safety_pitched(" in navd_bin
     assert "topics::LOCAL_TRAVERSABILITY" not in navd_bin

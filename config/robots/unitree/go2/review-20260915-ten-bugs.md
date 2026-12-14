@@ -28,8 +28,7 @@
 
 ## 3. [P2] 点云体素取整向零截断，跨原点的点误合并
 
-- 位置：[cloud_viewer.py](../../../../src/gateway/services/cloud_viewer.py:1294)，
-  [cloud_scene_cache.py](../../../../src/gateway/services/cloud_scene_cache.py:80)。
+- 位置：`src/gateway/services/cloud_viewer.py:1294`、`src/gateway/services/cloud_scene_cache.py:80`（历史 Python 端点，已迁移至 Rust `lingtu_gateway`）。
 - 触发：点坐标位于体素原点两侧，包含负数；当前 registered scan 降采样也使用此函数。
 - 原因：浮点数直接 `astype(int)`，没有先 floor；原点附近的一个格实际覆盖接近两个格宽。
 - 复现：0.15 m 体素下，X=-0.14 与 X=+0.14 两点相距 0.28 m，却只保留一个；floor 后是两个格。
@@ -77,7 +76,7 @@
 
 ## 8. [P2] 无数据期间关闭页面，点云/相机订阅不能及时退出
 
-- 位置：[realtime.py](../../../../src/gateway/routes/realtime.py:334)，scan 在 363 行，相机循环在 61 行。
+- 位置：`src/gateway/routes/realtime.py:334`（历史 Python 端点，已迁移至 Rust `lingtu_gateway`），scan 在 363 行，相机循环在 61 行。
 - 触发：点云停发时关闭页面；或者相机停帧后关闭相机面板。
 - 原因：点云循环只等 q.get，相机循环只看缓存序号，没有消费 websocket.disconnect；没有新发送也就不能通过发送失败退出。
 - 复现：使用真实 Starlette WebSocket，断开消息已排队，endpoint 仍等待点云队列，订阅仍为 1；取消任务后 finally 才清理。
@@ -86,7 +85,7 @@
 
 ## 9. [P2] 相机新订阅把旧 JPEG 缓存当成新画面
 
-- 位置：[realtime.py](../../../../src/gateway/routes/realtime.py:61)，
+- 位置：`src/gateway/routes/realtime.py:61`（历史 Python 端点，已迁移至 Rust `lingtu_gateway`），
   [gateway_module.py](../../../../src/gateway/gateway_module.py:532)，
   [useCamera.ts](../../../../web/src/hooks/useCamera.ts:66)。
 - 触发：相机停止产生新帧，但 Host 保留最后 JPEG；此时重新打开面板。

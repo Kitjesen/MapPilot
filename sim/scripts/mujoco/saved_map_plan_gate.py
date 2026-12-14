@@ -301,7 +301,7 @@ def _plan_native(
         "protocol_version": 1,
         "map_path": str(map_path.resolve()),
         "map_source": {
-            "kind": "octomap_file",
+            "kind": "pointcloud" if map_path.suffix.lower() == ".pcd" else "octomap_file",
             "path": str(map_path.resolve()),
             "format": map_path.suffix.lower().lstrip("."),
             "frame": "map",
@@ -2475,8 +2475,9 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     plan: dict[str, Any] = {"skipped": bool(args.skip_plan)}
     if artifact_gate.get("ok") is True and not args.skip_plan:
         start, goal = effective_start_goal(args)
+        plan_map_path = map_dir / "map.pcd" if (map_dir / "map.pcd").is_file() else map_dir / "octomap.ot"
         plan = _plan_native(
-            map_path=map_dir / "octomap.ot",
+            map_path=plan_map_path,
             start=start,
             goal=goal,
             constraints=planner_constraint_overrides(args),

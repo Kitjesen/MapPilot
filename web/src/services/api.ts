@@ -1148,6 +1148,7 @@ export interface SaveMapResult extends MapLifecycleResponse {
   map_save_source?: string | null
   relocalization_supported?: boolean | null
   saved_map_relocalization_supported?: boolean | null
+  global_relocalization_supported?: boolean | null
   restart_recovery_supported?: boolean | null
   recovery_method?: string | null
   warnings?: unknown[] | null

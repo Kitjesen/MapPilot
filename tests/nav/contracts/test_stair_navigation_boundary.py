@@ -1,10 +1,10 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-NAV_RECOVERY = ROOT / "src/kernels/nav/nav_core/src/recovery.rs"
+NAV_RECOVERY = ROOT / "src/kernels/nav/nav_ctrl/src/recovery.rs"
 NAVD_BIN = ROOT / "src/kernels/nav/nav_rt/src/bin/navd.rs"
 NAVD_GOAL_FLOW = ROOT / "src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs"
-MAP_STAIRS = ROOT / "src/kernels/maps/map_core/src/stairs.rs"
+MAP_STAIRS = ROOT / "src/kernels/maps/map_dufo/src/stairs.rs"
 MAPS_SERVICE = ROOT / "src/kernels/maps/maps_rt/src/service.rs"
 
 

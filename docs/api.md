@@ -616,15 +616,15 @@ _AgentPlannerModule - multi-turn agent loop for complex instructions._
 | `cancel_agent_task` | `AgentPlannerModule` | `run_id: str` | `str` | Cancel only the specified Agent task; the result does not prove physical stopping. |
 | `get_agent_status` | `AgentPlannerModule` | — | `str` | Report loop state separately from verified motion and its native task. |
 
-## src/decision/modules/semantic_planner.py
-_SemanticPlannerModule - unified semantic planning in one Module._
+## src/decision/modules/semantic_planner/ownership.py
+_SemanticPlannerModule mixin: ownership._
 
 | Tool | Module | Parameters | Returns | Description |
 | --- | --- | --- | --- | --- |
-| `get_planner_status` | `SemanticPlannerModule` | — | `str` | Return current semantic planner state and counters. |
-| `get_scene_objects` | `SemanticPlannerModule` | — | `str` | Read objects from the latest scene graph as a JSON array of label, confidence and position. This is cached perception, not proof of a freshly confirmed target or an executable goal. |
-| `decompose_task` | `SemanticPlannerModule` | `instruction: str` | `str` | Parse an instruction into a symbolic task plan without grounding or motion. status=parsed returns task_plan.v1; status=needs_llm returns a prompt, not a completed model request. A parsed plan still needs scene grounding with resolve_task_step and explicit execution. |
-| `resolve_task_step` | `SemanticPlannerModule` | `task_plan: str` | `str` | Ground the active symbolic task step against the current scene and map identity. Pass JSON from decompose_task or a validated task_plan.v1. This returns a candidate only; it neither checks an executable route nor publishes motion. Waiting, invalid or needs_llm results are not successful execution. |
+| `get_planner_status` | `_OwnershipMixin` | — | `str` | Return current semantic planner state and counters. |
+| `get_scene_objects` | `_OwnershipMixin` | — | `str` | Read objects from the latest scene graph as a JSON array of label, confidence and position. This is cached perception, not proof of a freshly confirmed target or an executable goal. |
+| `decompose_task` | `_OwnershipMixin` | `instruction: str` | `str` | Parse an instruction into a symbolic task plan without grounding or motion. status=parsed returns task_plan.v1; status=needs_llm returns a prompt, not a completed model request. A parsed plan still needs scene grounding with resolve_task_step and explicit execution. |
+| `resolve_task_step` | `_OwnershipMixin` | `task_plan: str` | `str` | Ground the active symbolic task step against the current scene and map identity. Pass JSON from decompose_task or a validated task_plan.v1. This returns a candidate only; it neither checks an executable route nor publishes motion. Waiting, invalid or needs_llm results are not successful execution. |
 
 ## src/decision/modules/visual_servo.py
 _Visual servo Module._
@@ -732,58 +732,6 @@ Each source file has one complete table; the rows are the route contract.
 | `DELETE /api/v1/locations/{name}` | Delete a tagged navigation location | `LocationOperationResponse` | `delete_location` |
 | `PUT /api/v1/locations/{name}` | Update a tagged navigation location | `LocationOperationResponse` | `put_location` |
 
-### src/gateway/maps/routes.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/map/global/points` | Native online whole-map preview | `—` | `get_global_map_points` |
-| `GET /api/v1/map/points` | Map point cloud as JSON (from ikd-tree snapshot) | `MapPointsResponse` | `get_map_points` |
-| `POST /api/v1/map/rename` | Rename a saved map | `MapLifecycleResponse` | `rename_map` |
-| `POST /api/v1/map/save` | Request a map save | `MapSaveOperationResponse` | `save_map_now` |
-| `POST /api/v1/map_cloud/reset` | Clear accumulated map cloud (viz only, SLAM ikd-tree untouched) | `MapLifecycleResponse` | `reset_map_cloud` |
-| `GET /api/v1/maps/environment/layers` | Operator-facing environment map layer state | `—` | `get_environment_map_layers` |
-| `POST /api/v1/maps/import_pcd` | Import a PCD file into a LingTu map package | `MapLifecycleResponse` | `import_pcd_map` |
-| `GET /api/v1/maps/operations` | List durable map-save operations | `MapSaveOperationResponse` | `list_map_operations` |
-| `GET /api/v1/maps/operations/{operation_id}` | Get a durable map-save operation | `MapSaveOperationResponse` | `get_map_operation` |
-| `POST /api/v1/maps/operations/{operation_id}/cancel` | Cancel a durable map-save operation | `MapSaveOperationResponse` | `cancel_map_operation` |
-| `POST /api/v1/maps/operations/{operation_id}/process` | Process an already saved point cloud | `MapSaveOperationResponse` | `process_map_operation` |
-| `POST /api/v1/maps/operations/{operation_id}/reoptimize` | Realign archived scans and rebuild the navigation map | `MapSaveOperationResponse` | `reoptimize_map_operation` |
-| `POST /api/v1/maps/operations/{operation_id}/retry` | Retry a failed durable map-save operation | `MapSaveOperationResponse` | `retry_map_operation` |
-| `GET /api/v1/maps/operations/{operation_id}/source/pcd` | Download the point cloud archived by this save operation | `—` | `get_operation_source` |
-| `DELETE /api/v1/maps/{name}` | Delete a saved map | `MapLifecycleResponse` | `delete_saved_map` |
-| `POST /api/v1/maps/{name}/build_occupancy` | Build a 2D occupancy artifact from a saved map | `MapLifecycleResponse` | `build_saved_map_occupancy` |
-| `POST /api/v1/maps/{name}/build_octomap` | Build OctoPlanner3D octomap.ot from saved map.pcd | `MapLifecycleResponse` | `build_saved_map_octomap` |
-| `GET /api/v1/maps/{name}/chunks` | Stream robot-centered spatial point-cloud chunks for large saved maps | `—` | `get_map_chunks` |
-| `POST /api/v1/maps/{name}/crop` | Crop a saved map point cloud and invalidate derived artifacts | `MapLifecycleResponse` | `crop_saved_map` |
-| `POST /api/v1/maps/{name}/edit_preview` | Preview edits on the complete saved point cloud | `—` | `preview_map_edits` |
-| `POST /api/v1/maps/{name}/mark_zone` | Mark occupied/free/preblocked/traversable zones in the saved OctoMap | `MapLifecycleResponse` | `mark_saved_map_zone` |
-| `GET /api/v1/maps/{name}/minimap` | 2D top-down raster minimap PNG or JSON for mobile/App tap-to-navigate | `—` | `get_saved_map_minimap` |
-| `GET /api/v1/maps/{name}/no_go` | Read independent 3D no-go regions | `—` | `get_no_go` |
-| `PUT /api/v1/maps/{name}/no_go` | Add or replace an independent 3D no-go region | `—` | `set_no_go` |
-| `DELETE /api/v1/maps/{name}/no_go/{region_id}` | Remove a no-go region without changing sensor occupancy | `—` | `delete_no_go` |
-| `GET /api/v1/maps/{name}/octomap` | Serve the native navigation OctoMap for inline preview | `—` | `get_map_octomap` |
-| `GET /api/v1/maps/{name}/pcd` | Serve raw PCD file for inline preview | `—` | `get_map_pcd` |
-| `GET /api/v1/maps/{name}/points` | Saved map point cloud as JSON | `MapPointsResponse` | `get_saved_map_points` |
-| `GET /api/v1/maps/{name}/preview` | Saved map thumbnail point sample | `MapPreviewResponse` | `get_saved_map_preview` |
-| `POST /api/v1/maps/{name}/save_as` | Copy a saved source, optionally applying point-cloud subset edits | `—` | `save_edited_map_as` |
-| `GET /api/v1/maps/{name}/scene-assets` | Describe optional 3D visual scene assets (structural GLB / 3DGS splat) for a saved map | `—` | `get_map_scene_assets` |
-| `GET /api/v1/maps/{name}/scene.glb` | Stream saved structural or textured glTF 2.0 scene mesh | `—` | `get_map_scene_glb` |
-| `GET /api/v1/maps/{name}/scene.splat` | Stream saved 3D Gaussian Splatting scene | `—` | `get_map_scene_splat` |
-| `POST /api/v1/maps/{name}/scene/build-structure` | Build CPU structural scene.glb directly from saved map.pcd | `—` | `build_map_scene_structure` |
-| `GET /api/v1/maps/{name}/surface` | Preview native observed and inferred support surfaces | `—` | `get_surface_map` |
-| `POST /api/v1/maps/{name}/validate_plan` | Preview a route on the active saved map without publishing a goal | `—` | `validate_saved_map_plan` |
-| `POST /api/v1/maps/{name}/voxels/edit` | Edit saved OctoMap voxels for OctoPlanner3D | `MapLifecycleResponse` | `edit_saved_map_voxels` |
-| `GET /api/v1/maps/{name}/voxels/edits` | Saved OctoMap voxel edit overlay | `—` | `get_saved_map_voxel_edits` |
-| `GET /api/v1/slam/maps` | List maps through native mapd | `MapListResponse` | `slam_maps` |
-
-### src/gateway/maps/stairs.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/maps/{name}/stairs` | — | `StairListResponse` | `list_stairs` |
-| `DELETE /api/v1/maps/{name}/stairs/{stair_id}` | — | `StairListResponse` | `delete_stair` |
-| `PUT /api/v1/maps/{name}/stairs/{stair_id}` | — | `StairListResponse` | `put_stair` |
-
 ### src/gateway/mcp_server.py
 
 | Route | Summary | Response model | Handler |
@@ -791,32 +739,6 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /capabilities` | — | `—` | `capabilities` |
 | `GET /health` | — | `—` | `health` |
 | `POST /mcp` | — | `—` | `mcp_endpoint` |
-
-### src/gateway/navigation/diagnostics.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/navigation/dds_snapshot` | Latest navigation data for the native DDS endpoint | `NavigationDdsSnapshotResponse` | `get_navigation_dds_snapshot` |
-| `GET /api/v1/path` | Latest planned path | `PathResponse` | `get_path` |
-
-### src/gateway/navigation/routes.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `POST /api/v1/goal` | Send navigation goal | `ControlCommandResponse` | `post_goal` |
-| `POST /api/v1/navigate/click` | Navigate to map-viewer click point | `ControlCommandResponse` | `post_navigate_click` |
-| `POST /api/v1/navigation/cancel` | Compatibility cancel for the current navigation mission | `ControlCommandResponse` | `post_navigation_cancel` |
-| `POST /api/v1/navigation/goal_candidate` | Construct and optionally preview a navigation goal without publishing it | `GoalCandidateResponse` | `post_navigation_goal_candidate` |
-| `GET /api/v1/navigation/goals/{request_id}` | Request-correlated native navigation lifecycle status | `NavigationGoalStatusQueryResponse` | `get_navigation_goal_status` |
-| `POST /api/v1/navigation/plan` | Preview navigation plan without publishing a goal | `PlanPreviewResponse` | `post_navigation_plan` |
-| `POST /api/v1/navigation/planner` | Select the local planner after ending the current navigation task | `ControlCommandResponse` | `post_navigation_planner` |
-| `POST /api/v1/navigation/resume` | Release a native motion hold without replaying previous motion | `ControlCommandResponse` | `post_navigation_resume` |
-| `GET /api/v1/navigation/status` | Public navigation status | `NavigationStatusResponse` | `get_navigation_status` |
-| `GET /api/v1/navigation/tasks/{task_id}` | Stable native navigation task lifecycle status | `NavigationTaskStatusQueryResponse` | `get_navigation_task_status` |
-| `POST /api/v1/navigation/tasks/{task_id}/cancel` | Request cancellation of one navigation task | `ControlCommandResponse` | `post_navigation_task_cancel` |
-| `POST /api/v1/navigation/tasks/{task_id}/pause` | Request a stop-confirmed pause of one navigation task | `ControlCommandResponse` | `post_navigation_task_pause` |
-| `POST /api/v1/navigation/tasks/{task_id}/resume` | Request continuation of the same paused navigation task | `ControlCommandResponse` | `post_navigation_task_resume` |
-| `POST /api/v1/navigation/tasks/{task_id}/speed-limit` | Update the active task speed limit while retaining its route | `ControlCommandResponse` | `post_navigation_task_speed_limit` |
 
 ### src/gateway/routes/agent_workspace.py
 
@@ -828,28 +750,6 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/agent/workspaces/{workspace_id}/checkpoints` | — | `—` | `list_agent_checkpoints` |
 | `POST /api/v1/agent/workspaces/{workspace_id}/checkpoints` | — | `—` | `create_agent_checkpoint` |
 | `POST /api/v1/agent/workspaces/{workspace_id}/checkpoints/{checkpoint_id}/restore` | — | `—` | `restore_agent_checkpoint` |
-
-### src/gateway/routes/amap.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /_AMapService/{path:path}` | — | `—` | `amap_proxy` |
-| `GET /api/v1/geography/map-config` | — | `—` | `map_config` |
-
-### src/gateway/routes/app.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/app/bootstrap` | App/Web bootstrap snapshot | `AppBootstrapResponse` | `app_bootstrap` |
-| `GET /api/v1/app/capabilities` | App/Web API capability manifest | `AppCapabilitiesResponse` | `app_capabilities` |
-| `GET /api/v1/app/traffic` | App/Web realtime traffic and client polling policy | `AppTrafficResponse` | `app_traffic` |
-| `GET /api/v1/geography/location` | Fresh WGS84 position from the robot GNSS owner | `—` | `geographic_location_snapshot` |
-
-### src/gateway/routes/assets.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /robot/meshes/{filename}` | Serve robot STL mesh files | `—` | `serve_robot_mesh` |
 
 ### src/gateway/routes/body.py
 
@@ -920,24 +820,6 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/stop` | Emergency stop | `ControlCommandResponse` | `post_stop` |
 | `POST /api/v1/visual_servo` | Set visual servo target | `ControlCommandResponse` | `post_visual_servo` |
 
-### src/gateway/routes/diagnostics.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/diagnostic_pack` | Export diagnostic tarball | `—` | `diagnostic_pack` |
-| `POST /api/v1/diagnostics/field-check` | Run read-only product field readiness check | `ProductFieldCheckResponse` | `product_field_check` |
-| `GET /api/v1/diagnostics/real-runtime-evidence/latest` | Read latest Thunder field runtime evidence gate summary | `RealRuntimeEvidenceLatestResponse` | `real_runtime_evidence_latest` |
-| `GET /api/v1/diagnostics/routecheck/latest` | Read latest non-motion routecheck summary | `RoutecheckLatestResponse` | `routecheck_latest` |
-| `GET /api/v1/diagnostics/runtime-contract` | Read canonical runtime interface contract | `RuntimeContractResponse` | `runtime_contract` |
-| `POST /api/v1/inspection/acceptance` | Run read-only inspection acceptance without publishing motion commands | `InspectionAcceptanceResponse` | `inspection_acceptance` |
-| `DELETE /api/v1/logs` | Clear runtime logs | `—` | `clear_runtime_logs` |
-| `GET /api/v1/logs` | Query structured backend runtime logs | `—` | `get_runtime_logs` |
-| `POST /api/v1/logs` | Append one structured runtime log entry | `—` | `post_runtime_log` |
-| `GET /api/v1/logs/export` | Download runtime logs as JSONL | `—` | `export_runtime_logs` |
-| `GET /api/v1/runtime/dataflow` | Read-only Product motion and Gateway observability | `RuntimeDataflowResponse` | `get_runtime_dataflow` |
-| `POST /api/v1/runtime/dataflow/subscribe` | Create a read-only Gateway SSE subscription plan | `RuntimeDataflowSubscribeResponse` | `post_runtime_dataflow_subscribe` |
-| `GET /api/v1/runtime/dataflow/topic` | Inspect one Gateway-observable Product topic | `RuntimeDataflowTopicDetailResponse` | `get_runtime_dataflow_topic` |
-
 ### src/gateway/routes/health.py
 
 | Route | Summary | Response model | Handler |
@@ -948,135 +830,11 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /health` | Liveness probe | `LivenessResponse` | `liveness_health` |
 | `GET /ready` | Readiness probe | `ReadinessResponse` | `readiness_ready` |
 
-### src/gateway/routes/inspection.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/inspection/evidence` | List recent verified inspection evidence | `—` | `list_inspection_evidence` |
-| `GET /api/v1/inspection/evidence/{evidence_id}` | Read one verified inspection evidence manifest | `—` | `get_inspection_evidence` |
-| `GET /api/v1/inspection/evidence/{evidence_id}/artifacts/{kind}` | Read one verified inspection evidence artifact | `—` | `get_inspection_evidence_artifact` |
-| `GET /api/v1/inspection/evidence/{evidence_id}/measurements/{sensor_id}` | Download one verified inspection measurement by sensor identity | `—` | `get_inspection_evidence_measurement` |
-| `POST /api/v1/inspection/evidence/{evidence_id}/review` | Record a human inspection finding without changing task execution | `—` | `review_inspection_evidence` |
-| `GET /api/v1/inspection/routes` | List native inspection routes for a map | `InspectionRouteListResponse` | `list_inspection_routes` |
-| `POST /api/v1/inspection/routes` | Create or update a native inspection route | `InspectionRouteResponse` | `put_inspection_route` |
-| `DELETE /api/v1/inspection/routes/{route_id}` | Delete one native inspection route | `InspectionCommandResponse` | `delete_inspection_route` |
-| `GET /api/v1/inspection/routes/{route_id}` | Read one native inspection route | `InspectionRouteResponse` | `get_inspection_route` |
-| `GET /api/v1/inspection/status` | Read native inspection store/status snapshot | `InspectionStatusResponse` | `inspection_status` |
-| `GET /api/v1/inspection/tasks` | List retained inspection task projections | `InspectionTaskListResponse` | `list_inspection_tasks` |
-| `POST /api/v1/inspection/tasks` | Submit a task-addressed native inspection route | `InspectionTaskCommandResponse` | `start_inspection_task` |
-| `GET /api/v1/inspection/tasks/{task_id}` | Read the fact-backed state of one inspection task | `InspectionTaskStatusResponse` | `get_inspection_task` |
-| `POST /api/v1/inspection/tasks/{task_id}/cancel` | Request cancellation for one native inspection task | `InspectionTaskCommandResponse` | `cancel_inspection_task` |
-| `GET /api/v1/inspection/tasks/{task_id}/guidance` | Read presentation guidance for one inspection task | `InspectionGuidanceResponse` | `get_inspection_task_guidance` |
-| `POST /api/v1/inspection/tasks/{task_id}/pause` | Request pause for one native inspection task | `InspectionTaskCommandResponse` | `pause_inspection_task` |
-| `GET /api/v1/inspection/tasks/{task_id}/report` | Read the business result of one inspection task | `InspectionTaskReportResponse` | `get_inspection_task_report` |
-| `POST /api/v1/inspection/tasks/{task_id}/resume` | Request resume for one native inspection task | `InspectionTaskCommandResponse` | `resume_inspection_task` |
-
-### src/gateway/routes/inspection_schedules.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/inspection/schedules` | — | `—` | `list_inspection_schedules` |
-| `POST /api/v1/inspection/schedules` | — | `—` | `create_inspection_schedule` |
-| `DELETE /api/v1/inspection/schedules/{schedule_id}` | — | `—` | `delete_inspection_schedule` |
-| `PUT /api/v1/inspection/schedules/{schedule_id}` | — | `—` | `update_inspection_schedule` |
-
-### src/gateway/routes/measurements.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/measurements` | — | `—` | `list_measurements` |
-| `GET /api/v1/measurements/{sensor_id}` | — | `—` | `get_measurement` |
-| `GET /api/v1/measurements/{sensor_id}/preview` | — | `—` | `get_measurement_preview` |
-| `GET /api/v1/measurements/{sensor_id}/raw` | — | `—` | `get_raw_measurement` |
-
-### src/gateway/routes/mode.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/mode` | Current runtime mode and capabilities | `—` | `mode_status` |
-| `POST /api/v1/mode/stop` | Stop active task and return to safe teleop_avoid standby | `—` | `mode_stop` |
-| `POST /api/v1/mode/switch` | Switch active runtime mode online | `—` | `mode_switch` |
-
-### src/gateway/routes/observations.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/robot/capabilities` | — | `—` | `robot_capabilities` |
-| `GET /api/v1/robot/imu/live` | Live samples from the selected robot IMU adapter | `—` | `imu_live` |
-| `GET /api/v1/robot/imu/records` | List saved IMU monitoring records | `—` | `imu_records` |
-| `POST /api/v1/robot/imu/records` | Start durable IMU monitoring record | `—` | `start_imu_record` |
-| `GET /api/v1/robot/imu/records/{identity}` | Review a recorded IMU trace | `—` | `imu_record` |
-| `GET /api/v1/robot/imu/records/{identity}/download` | Download complete IMU samples as CSV or JSONL | `—` | `imu_download` |
-| `POST /api/v1/robot/imu/records/{identity}/stop` | Stop exactly this IMU record | `—` | `stop_imu_record` |
-| `GET /api/v1/robot/sensors/{sensor}` | — | `—` | `robot_sensor` |
-
-### src/gateway/routes/operations.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `POST /api/v1/explore/directed` | Set an explicit native TARE exploration direction intent | `DirectedExplorationResponse` | `explore_directed` |
-| `POST /api/v1/explore/directed/clear` | Clear the explicit native TARE exploration direction intent | `DirectedExplorationResponse` | `clear_explore_directed` |
-| `GET /api/v1/explore/runs` | List recent durable native Explore executions | `ExplorationRunListResponse` | `explore_runs_list` |
-| `GET /api/v1/explore/runs/{exploration_run_id}` | Query one durable native Explore execution | `ExplorationRunResponse` | `explore_run_get` |
-| `POST /api/v1/explore/start` | Start autonomous frontier exploration | `ExplorationCommandResponse` | `explore_start` |
-| `GET /api/v1/explore/status` | Exploration status | `ExplorationStatusResponse` | `explore_status` |
-| `POST /api/v1/explore/stop` | Stop autonomous frontier exploration | `ExplorationCommandResponse` | `explore_stop` |
-| `POST /api/v1/localization/map-tracking` | Start continuous tracking against the running Product's active map | `LocalizationOperationResponse` | `localization_map_tracking` |
-| `POST /api/v1/localization/relocalizations` | Relocalize against the running Product's active map | `LocalizationOperationResponse` | `localization_relocalize` |
-| `GET /api/v1/memory/temporal` | Query temporal entity observations | `TemporalMemoryResponse` | `get_temporal_memory` |
-| `POST /api/v1/memory/temporal/semantic` | Semantic similarity search over temporal observations | `TemporalMemoryResponse` | `post_temporal_semantic` |
-| `POST /api/v1/recordings/start` | Start native MCAP recording | `RecordingOperationResponse` | `recording_start` |
-| `GET /api/v1/recordings/status` | Native MCAP recording status | `RecordingStatusResponse` | `recording_status` |
-| `POST /api/v1/recordings/stop` | Stop native MCAP recording | `RecordingOperationResponse` | `recording_stop` |
-| `GET /api/v1/services/status` | Product service status | `ServiceStatusResponse` | `service_status` |
-| `GET /api/v1/slam/status` | SLAM service status | `SlamStatusResponse` | `slam_status` |
-
-### src/gateway/routes/realtime.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/events` | SSE event stream | `—` | `sse_events` |
-
-### src/gateway/routes/recordings.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/recordings` | — | `—` | `recording_list` |
-| `GET /api/v1/recordings/blackbox` | — | `—` | `blackbox_status` |
-| `POST /api/v1/recordings/blackbox/save` | — | `—` | `blackbox_save` |
-| `POST /api/v1/recordings/blackbox/start` | — | `—` | `blackbox_start` |
-| `GET /api/v1/recordings/catalog` | — | `—` | `recording_topic_catalog` |
-| `GET /api/v1/recordings/streams` | — | `—` | `recording_streams` |
-| `DELETE /api/v1/recordings/{session_id}` | — | `—` | `recording_remove` |
-| `GET /api/v1/recordings/{session_id}` | — | `—` | `recording_detail` |
-| `GET /api/v1/recordings/{session_id}/archive` | — | `—` | `recording_archive` |
-| `GET /api/v1/recordings/{session_id}/camera-frame` | — | `—` | `camera_frame` |
-| `GET /api/v1/recordings/{session_id}/events` | — | `—` | `recording_events` |
-| `GET /api/v1/recordings/{session_id}/files/{artifact_path:path}` | — | `—` | `recording_artifact` |
-| `GET /api/v1/recordings/{session_id}/scene` | — | `—` | `scene_window` |
-| `GET /api/v1/recordings/{session_id}/scene-info` | — | `—` | `scene_info` |
-| `GET /api/v1/recordings/{session_id}/series` | — | `—` | `recording_series` |
-| `GET /api/v1/recordings/{session_id}/summary` | — | `—` | `recording_summary` |
-| `POST /api/v1/recordings/{session_id}/validate` | — | `—` | `recording_validate` |
-
-### src/gateway/routes/safety.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/safety/modes/estop` | Read emergency-stop state | `SafetyEstopResponse` | `get_safety_estop` |
-| `POST /api/v1/safety/modes/estop` | Activate emergency stop | `SafetyEstopResponse` | `post_safety_estop` |
-
 ### src/gateway/routes/sensor_control.py
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
 | `POST /api/v1/sensors/{sensor_id}/control` | — | `—` | `control_sensor` |
-
-### src/gateway/routes/session.py
-
-| Route | Summary | Response model | Handler |
-| --- | --- | --- | --- |
-| `GET /api/v1/session` | Current Product session state and capabilities | `SessionResponse` | `session_get` |
 
 ### src/gateway/routes/status.py
 
@@ -1094,3 +852,227 @@ Each source file has one complete table; the rows are the route contract.
 | `DELETE /api/v1/webrtc/sessions/{resource_path:path}` | Release a video receiver | `—` | `delete_session` |
 | `GET /api/v1/webrtc/status` | Probe the selected media endpoint and camera display configuration | `WebRTCStatusResponse` | `media_status` |
 | `POST /api/v1/webrtc/whep` | Negotiate a video receiver with the media endpoint | `—` | `offer` |
+
+### src/kernels/gateway/gateway_rt/src/routes/mod.rs
+
+| Route | Summary | Response model | Handler |
+| --- | --- | --- | --- |
+| `ANY /api/v1/agent` | — | `—` | `realtime::proxy_agent_upstream` |
+| `POST /api/v1/agent/connections/test` | — | `—` | `agent::post_agent_connection_test` |
+| `GET /api/v1/agent/options` | — | `—` | `agent::get_agent_options` |
+| `GET /api/v1/agent/runs/{run_id}` | — | `—` | `agent::get_agent_run` |
+| `POST /api/v1/agent/runs/{run_id}/cancel` | — | `—` | `agent::post_agent_run_cancel` |
+| `ANY /api/v1/agent/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
+| `GET /api/v1/app/bootstrap` | — | `—` | `health::get_app_bootstrap` |
+| `GET /api/v1/app/capabilities` | — | `—` | `health::get_app_capabilities` |
+| `GET /api/v1/app/traffic` | — | `—` | `health::get_app_traffic` |
+| `GET /api/v1/camera/snapshot` | — | `—` | `realtime::get_camera_snapshot` |
+| `GET /api/v1/camera/status` | — | `—` | `realtime::get_camera_status` |
+| `GET /api/v1/cloud/ws` | — | `—` | `realtime::ws_cloud` |
+| `POST /api/v1/commands/gait` | — | `—` | `commands::post_command_gait` |
+| `POST /api/v1/commands/motion` | — | `—` | `commands::post_command_motion` |
+| `POST /api/v1/commands/posture` | — | `—` | `commands::post_command_posture` |
+| `POST /api/v1/commands/speed` | — | `—` | `commands::post_command_speed` |
+| `ANY /api/v1/conversations` | — | `—` | `realtime::proxy_agent_upstream` |
+| `ANY /api/v1/conversations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
+| `GET /api/v1/diagnostic_pack` | — | `—` | `diagnostics::get_diagnostic_pack` |
+| `GET /api/v1/diagnostics/field-check` | — | `—` | `diagnostics::handle_field_check` |
+| `POST /api/v1/diagnostics/field-check` | — | `—` | `diagnostics::handle_field_check` |
+| `GET /api/v1/diagnostics/real-runtime-evidence/latest` | — | `—` | `diagnostics::get_real_runtime_evidence_latest` |
+| `GET /api/v1/diagnostics/routecheck/latest` | — | `—` | `diagnostics::get_routecheck_latest` |
+| `POST /api/v1/estop/reset` | — | `—` | `safety::post_estop_release` |
+| `GET /api/v1/events` | — | `—` | `realtime::sse_events` |
+| `POST /api/v1/exploration/start` | — | `—` | `navigation::post_exploration_start` |
+| `GET /api/v1/exploration/status` | — | `—` | `navigation::get_exploration_status` |
+| `POST /api/v1/exploration/stop` | — | `—` | `navigation::post_exploration_stop` |
+| `POST /api/v1/explore/directed` | — | `—` | `navigation::post_explore_directed` |
+| `POST /api/v1/explore/directed/clear` | — | `—` | `navigation::post_explore_directed_clear` |
+| `POST /api/v1/explore/start` | — | `—` | `navigation::post_exploration_start` |
+| `GET /api/v1/explore/status` | — | `—` | `navigation::get_exploration_status` |
+| `POST /api/v1/explore/stop` | — | `—` | `navigation::post_exploration_stop` |
+| `GET /api/v1/follow/status` | — | `—` | `follow::get_follow_status` |
+| `POST /api/v1/follow/stop_active` | — | `—` | `follow::post_follow_stop_active` |
+| `GET /api/v1/follow/{follow_task_id}` | — | `—` | `follow::get_follow_task` |
+| `POST /api/v1/follow/{follow_task_id}/cancel` | — | `—` | `follow::post_follow_cancel` |
+| `POST /api/v1/follow/{follow_task_id}/confirm` | — | `—` | `follow::post_follow_confirm` |
+| `GET /api/v1/follow/{follow_task_id}/selection` | — | `—` | `follow::get_follow_selection` |
+| `GET /api/v1/geography/location` | — | `—` | `diagnostics::get_geography_location` |
+| `GET /api/v1/geography/map-config` | — | `—` | `diagnostics::get_geography_map_config` |
+| `POST /api/v1/goal` | — | `—` | `navigation::post_nav_goal` |
+| `GET /api/v1/health` | — | `—` | `health::get_health` |
+| `GET /api/v1/inspection/evidence` | — | `—` | `inspection::get_inspection_evidence` |
+| `GET /api/v1/inspection/evidence/{evidence_id}` | — | `—` | `inspection::get_inspection_evidence_detail` |
+| `GET /api/v1/inspection/evidence/{evidence_id}/artifacts/{kind}` | — | `—` | `inspection::get_inspection_evidence_artifact` |
+| `GET /api/v1/inspection/evidence/{evidence_id}/measurements/{sensor_id}` | — | `—` | `inspection::get_inspection_evidence_measurement` |
+| `POST /api/v1/inspection/evidence/{evidence_id}/review` | — | `—` | `inspection::post_inspection_evidence_review` |
+| `GET /api/v1/inspection/routes` | — | `—` | `inspection::get_inspection_routes` |
+| `POST /api/v1/inspection/routes` | — | `—` | `inspection::post_inspection_route` |
+| `DELETE /api/v1/inspection/routes/{route_id}` | — | `—` | `inspection::delete_inspection_route` |
+| `GET /api/v1/inspection/routes/{route_id}` | — | `—` | `inspection::get_inspection_route` |
+| `PUT /api/v1/inspection/routes/{route_id}` | — | `—` | `inspection::put_inspection_route` |
+| `DELETE /api/v1/inspection/schedules` | — | `—` | `inspection::delete_inspection_schedule_query` |
+| `GET /api/v1/inspection/schedules` | — | `—` | `inspection::get_inspection_schedules` |
+| `POST /api/v1/inspection/schedules` | — | `—` | `inspection::post_inspection_schedule` |
+| `DELETE /api/v1/inspection/schedules/{schedule_id}` | — | `—` | `inspection::delete_inspection_schedule` |
+| `PUT /api/v1/inspection/schedules/{schedule_id}` | — | `—` | `inspection::put_inspection_schedule` |
+| `GET /api/v1/inspection/status` | — | `—` | `inspection::get_inspection_status` |
+| `GET /api/v1/inspection/tasks` | — | `—` | `inspection::get_inspection_tasks` |
+| `POST /api/v1/inspection/tasks` | — | `—` | `inspection::post_inspection_task` |
+| `GET /api/v1/inspection/tasks/{task_id}` | — | `—` | `inspection::get_inspection_task` |
+| `POST /api/v1/inspection/tasks/{task_id}/cancel` | — | `—` | `inspection::post_inspection_task_cancel` |
+| `POST /api/v1/inspection/tasks/{task_id}/pause` | — | `—` | `inspection::post_inspection_task_pause` |
+| `GET /api/v1/inspection/tasks/{task_id}/report` | — | `—` | `inspection::get_inspection_task_report` |
+| `POST /api/v1/inspection/tasks/{task_id}/resume` | — | `—` | `inspection::post_inspection_task_resume` |
+| `POST /api/v1/instruction` | — | `—` | `agent::post_instruction` |
+| `POST /api/v1/lease` | — | `—` | `mode::post_lease` |
+| `POST /api/v1/localization/initial-pose` | — | `—` | `localization::post_initial_pose` |
+| `POST /api/v1/localization/map-tracking` | — | `—` | `localization::post_map_tracking` |
+| `POST /api/v1/localization/relocalizations` | — | `—` | `localization::post_relocalize` |
+| `POST /api/v1/localization/relocalize` | — | `—` | `localization::post_relocalize` |
+| `POST /api/v1/localization/reset` | — | `—` | `localization::post_localization_reset` |
+| `GET /api/v1/localization/status` | — | `—` | `localization::get_localization_status` |
+| `GET /api/v1/locations` | — | `—` | `maps::get_locations` |
+| `POST /api/v1/locations` | — | `—` | `maps::post_location` |
+| `DELETE /api/v1/locations/{name}` | — | `—` | `maps::delete_location` |
+| `PUT /api/v1/locations/{name}` | — | `—` | `maps::put_location` |
+| `DELETE /api/v1/logs` | — | `—` | `diagnostics::delete_logs` |
+| `GET /api/v1/logs` | — | `—` | `diagnostics::get_logs` |
+| `POST /api/v1/logs` | — | `—` | `diagnostics::post_logs` |
+| `GET /api/v1/logs/export` | — | `—` | `diagnostics::get_logs_export` |
+| `GET /api/v1/map/global/points` | — | `—` | `maps::get_global_map_points` |
+| `GET /api/v1/map/points` | — | `—` | `maps::get_map_points` |
+| `POST /api/v1/map/rename` | — | `—` | `maps::post_rename_map_legacy` |
+| `POST /api/v1/map/save` | — | `—` | `maps::post_save_map` |
+| `POST /api/v1/map_cloud/reset` | — | `—` | `maps::post_map_cloud_reset` |
+| `GET /api/v1/maps` | — | `—` | `maps::get_maps` |
+| `GET /api/v1/maps/active` | — | `—` | `maps::get_active_map` |
+| `POST /api/v1/maps/import_pcd` | — | `—` | `maps::post_import_pcd` |
+| `POST /api/v1/maps/load` | — | `—` | `maps::post_load_map` |
+| `GET /api/v1/maps/operations` | — | `—` | `maps::get_map_operations` |
+| `GET /api/v1/maps/operations/{operation_id}` | — | `—` | `maps::get_map_operation` |
+| `GET /api/v1/maps/operations/{operation_id}/source/pcd` | — | `—` | `maps::get_map_operation_source_pcd` |
+| `POST /api/v1/maps/operations/{operation_id}/{action}` | — | `—` | `maps::post_map_operation_action` |
+| `POST /api/v1/maps/save` | — | `—` | `maps::post_save_map` |
+| `DELETE /api/v1/maps/{name}` | — | `—` | `maps::delete_map` |
+| `POST /api/v1/maps/{name}/build_occupancy` | — | `—` | `maps::post_build_occupancy` |
+| `POST /api/v1/maps/{name}/build_octomap` | — | `—` | `maps::post_build_octomap` |
+| `GET /api/v1/maps/{name}/chunks` | — | `—` | `maps::get_map_chunks` |
+| `POST /api/v1/maps/{name}/crop` | — | `—` | `maps::post_crop_map` |
+| `POST /api/v1/maps/{name}/edit_preview` | — | `—` | `maps::post_edit_preview` |
+| `POST /api/v1/maps/{name}/mark_zone` | — | `—` | `maps::post_mark_zone` |
+| `GET /api/v1/maps/{name}/minimap` | — | `—` | `maps::get_map_minimap` |
+| `DELETE /api/v1/maps/{name}/no_go` | — | `—` | `maps::delete_map_no_go` |
+| `GET /api/v1/maps/{name}/no_go` | — | `—` | `maps::get_map_no_go` |
+| `PUT /api/v1/maps/{name}/no_go` | — | `—` | `maps::put_map_no_go` |
+| `DELETE /api/v1/maps/{name}/no_go/{region_id}` | — | `—` | `maps::delete_map_no_go_by_id` |
+| `GET /api/v1/maps/{name}/octomap` | — | `—` | `maps::get_map_octomap` |
+| `GET /api/v1/maps/{name}/pcd` | — | `—` | `maps::get_map_pcd` |
+| `GET /api/v1/maps/{name}/points` | — | `—` | `maps::get_saved_map_points` |
+| `DELETE /api/v1/maps/{name}/pois` | — | `—` | `maps::delete_map_poi_query` |
+| `GET /api/v1/maps/{name}/pois` | — | `—` | `maps::get_map_pois` |
+| `POST /api/v1/maps/{name}/pois` | — | `—` | `maps::post_map_poi` |
+| `DELETE /api/v1/maps/{name}/pois/{poi_id}` | — | `—` | `maps::delete_map_poi_by_id` |
+| `POST /api/v1/maps/{name}/rename` | — | `—` | `maps::post_rename_map` |
+| `POST /api/v1/maps/{name}/save_as` | — | `—` | `maps::post_save_as` |
+| `GET /api/v1/maps/{name}/stairs` | — | `—` | `maps::get_map_stairs` |
+| `DELETE /api/v1/maps/{name}/stairs/{stair_id}` | — | `—` | `maps::delete_map_stair` |
+| `PUT /api/v1/maps/{name}/stairs/{stair_id}` | — | `—` | `maps::put_map_stair` |
+| `GET /api/v1/maps/{name}/surface` | — | `—` | `maps::get_map_surface` |
+| `POST /api/v1/maps/{name}/validate_plan` | — | `—` | `maps::post_validate_plan` |
+| `POST /api/v1/maps/{name}/voxels/edit` | — | `—` | `maps::post_mark_zone` |
+| `GET /api/v1/maps/{name}/voxels/edits` | — | `—` | `maps::get_map_voxel_edits` |
+| `GET /api/v1/measurements` | — | `—` | `diagnostics::get_measurements` |
+| `GET /api/v1/measurements/{id}` | — | `—` | `diagnostics::get_measurement_by_id` |
+| `GET /api/v1/metrics` | — | `—` | `health::get_metrics` |
+| `GET /api/v1/mode` | — | `—` | `mode::get_mode` |
+| `POST /api/v1/mode` | — | `—` | `mode::post_mode_switch` |
+| `POST /api/v1/mode/stop` | — | `—` | `mode::post_mode_stop` |
+| `POST /api/v1/mode/switch` | — | `—` | `mode::post_mode_switch` |
+| `POST /api/v1/motion/motors/disable` | — | `—` | `commands::post_motors_disable` |
+| `POST /api/v1/motion/motors/enable` | — | `—` | `commands::post_motors_enable` |
+| `POST /api/v1/motion/profile` | — | `—` | `commands::post_command_gait` |
+| `POST /api/v1/motion/sit` | — | `—` | `commands::post_motion_sit` |
+| `POST /api/v1/motion/stand` | — | `—` | `commands::post_motion_stand` |
+| `POST /api/v1/motion/stop` | — | `—` | `safety::post_stop` |
+| `POST /api/v1/navigate/click` | — | `—` | `navigation::post_nav_goal` |
+| `POST /api/v1/navigation/cancel` | — | `—` | `navigation::post_nav_cancel` |
+| `GET /api/v1/navigation/dds_snapshot` | — | `—` | `navigation::get_nav_dds_snapshot` |
+| `POST /api/v1/navigation/goal` | — | `—` | `navigation::post_nav_goal` |
+| `POST /api/v1/navigation/goal_candidate` | — | `—` | `navigation::post_nav_goal_candidate` |
+| `GET /api/v1/navigation/goals/{request_id}` | — | `—` | `navigation::get_nav_goal_status` |
+| `POST /api/v1/navigation/plan` | — | `—` | `navigation::post_nav_plan` |
+| `POST /api/v1/navigation/resume` | — | `—` | `navigation::post_nav_resume` |
+| `GET /api/v1/navigation/status` | — | `—` | `navigation::get_nav_status` |
+| `GET /api/v1/navigation/tasks` | — | `—` | `navigation::get_nav_tasks` |
+| `POST /api/v1/navigation/tasks` | — | `—` | `navigation::post_nav_tasks` |
+| `GET /api/v1/navigation/tasks/{task_id}` | — | `—` | `navigation::get_nav_task` |
+| `POST /api/v1/navigation/tasks/{task_id}/cancel` | — | `—` | `navigation::post_nav_task_cancel` |
+| `POST /api/v1/navigation/tasks/{task_id}/pause` | — | `—` | `navigation::post_nav_task_pause` |
+| `POST /api/v1/navigation/tasks/{task_id}/resume` | — | `—` | `navigation::post_nav_task_resume` |
+| `POST /api/v1/navigation/tasks/{task_id}/speed-limit` | — | `—` | `navigation::post_nav_task_speed_limit` |
+| `ANY /api/v1/observations` | — | `—` | `realtime::proxy_agent_upstream` |
+| `ANY /api/v1/observations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
+| `GET /api/v1/path` | — | `—` | `health::get_path` |
+| `GET /api/v1/readiness` | — | `—` | `health::get_readiness` |
+| `GET /api/v1/realtime/events` | — | `—` | `realtime::sse_events` |
+| `GET /api/v1/recordings` | — | `—` | `recordings::get_recordings` |
+| `GET /api/v1/recordings/blackbox` | — | `—` | `recordings::get_blackbox_status` |
+| `POST /api/v1/recordings/blackbox/save` | — | `—` | `recordings::post_blackbox_save` |
+| `POST /api/v1/recordings/blackbox/start` | — | `—` | `recordings::post_blackbox_start` |
+| `GET /api/v1/recordings/catalog` | — | `—` | `recordings::get_recordings_catalog` |
+| `POST /api/v1/recordings/start` | — | `—` | `recordings::post_recordings_start` |
+| `GET /api/v1/recordings/status` | — | `—` | `recordings::get_recordings_status` |
+| `POST /api/v1/recordings/stop` | — | `—` | `recordings::post_recordings_stop` |
+| `GET /api/v1/recordings/streams` | — | `—` | `recordings::get_recordings_streams` |
+| `DELETE /api/v1/recordings/{id}` | — | `—` | `recordings::delete_recording` |
+| `GET /api/v1/recordings/{id}` | — | `—` | `recordings::get_recording_detail` |
+| `GET /api/v1/recordings/{id}/archive` | — | `—` | `recordings::get_recording_archive` |
+| `GET /api/v1/recordings/{id}/camera-frame` | — | `—` | `recordings::get_recording_camera_frame` |
+| `GET /api/v1/recordings/{id}/events` | — | `—` | `recordings::get_recording_events` |
+| `GET /api/v1/recordings/{id}/files/{*artifact_path}` | — | `—` | `recordings::get_recording_file` |
+| `GET /api/v1/recordings/{id}/scene` | — | `—` | `recordings::get_recording_scene` |
+| `GET /api/v1/recordings/{id}/scene-info` | — | `—` | `recordings::get_recording_scene_info` |
+| `GET /api/v1/recordings/{id}/series` | — | `—` | `recordings::get_recording_series` |
+| `GET /api/v1/recordings/{id}/summary` | — | `—` | `recordings::get_recording_summary` |
+| `POST /api/v1/recordings/{id}/validate` | — | `—` | `recordings::post_recording_validate` |
+| `GET /api/v1/robot/capabilities` | — | `—` | `diagnostics::get_robot_capabilities` |
+| `GET /api/v1/robot/imu` | — | `—` | `diagnostics::get_robot_imu` |
+| `GET /api/v1/robot/imu/live` | — | `—` | `diagnostics::get_robot_imu` |
+| `GET /api/v1/robot/sensors/{sensor_id}` | — | `—` | `diagnostics::get_robot_sensor` |
+| `GET /api/v1/runtime/dataflow` | — | `—` | `diagnostics::get_runtime_dataflow` |
+| `POST /api/v1/runtime/dataflow/subscribe` | — | `—` | `diagnostics::post_runtime_dataflow_subscribe` |
+| `GET /api/v1/runtime/dataflow/topic` | — | `—` | `diagnostics::get_runtime_dataflow_topic` |
+| `GET /api/v1/safety` | — | `—` | `safety::get_safety` |
+| `POST /api/v1/safety/estop` | — | `—` | `safety::post_estop` |
+| `POST /api/v1/safety/estop/release` | — | `—` | `safety::post_estop_release` |
+| `GET /api/v1/safety/modes/estop` | — | `—` | `safety::get_safety` |
+| `POST /api/v1/safety/modes/estop` | — | `—` | `safety::post_estop` |
+| `GET /api/v1/scene_graph` | — | `—` | `health::get_scene_graph` |
+| `GET /api/v1/sensors/{sensor_id}` | — | `—` | `diagnostics::get_robot_sensor` |
+| `POST /api/v1/sensors/{sensor_id}/control` | — | `—` | `diagnostics::post_sensor_control` |
+| `GET /api/v1/services/status` | — | `—` | `health::get_services_status` |
+| `GET /api/v1/session` | — | `—` | `health::get_session` |
+| `GET /api/v1/slam/maps` | — | `—` | `maps::get_maps` |
+| `GET /api/v1/slam/status` | — | `—` | `localization::get_localization_status` |
+| `GET /api/v1/state` | — | `—` | `health::get_status` |
+| `GET /api/v1/status` | — | `—` | `health::get_status` |
+| `POST /api/v1/stop` | — | `—` | `safety::post_stop` |
+| `GET /api/v1/teleop/ws` | — | `—` | `commands::ws_teleop` |
+| `GET /api/v1/video/status` | — | `—` | `realtime::get_video_status` |
+| `POST /api/v1/video/whep` | — | `—` | `realtime::proxy_whep_offer` |
+| `DELETE /api/v1/video/whep/{*tail}` | — | `—` | `realtime::proxy_whep_session` |
+| `PATCH /api/v1/video/whep/{*tail}` | — | `—` | `realtime::proxy_whep_session` |
+| `POST /api/v1/visual_servo` | — | `—` | `follow::post_visual_servo` |
+| `GET /api/v1/visual_servo/status` | — | `—` | `follow::get_follow_status` |
+| `GET /api/v1/visual_servo/target` | — | `—` | `follow::get_visual_servo_target` |
+| `DELETE /api/v1/webrtc/sessions/{*tail}` | — | `—` | `realtime::proxy_whep_session` |
+| `PATCH /api/v1/webrtc/sessions/{*tail}` | — | `—` | `realtime::proxy_whep_session` |
+| `GET /api/v1/webrtc/status` | — | `—` | `realtime::get_video_status` |
+| `POST /api/v1/webrtc/whep` | — | `—` | `realtime::proxy_whep_offer` |
+| `GET /health` | — | `—` | `health::get_health` |
+| `GET /ready` | — | `—` | `health::get_readiness` |
+| `GET /ws/camera` | — | `—` | `realtime::ws_camera` |
+| `GET /ws/cloud` | — | `—` | `realtime::ws_cloud` |
+| `GET /ws/events` | — | `—` | `realtime::ws_events` |
+| `GET /ws/scan` | — | `—` | `realtime::ws_scan` |
+| `GET /ws/teleop` | — | `—` | `commands::ws_teleop` |

@@ -18,7 +18,7 @@ The Host assembly creates these Modules when the selected Product enables them:
 
 | Module | Source | Responsibility / owned state |
 | --- | --- | --- |
-| `SemanticPlannerModule` | [semantic_planner.py](modules/semantic_planner.py) | Current instruction, observed target, pending preview/model requests, verification, recovery and owned navigation goals. |
+| `SemanticPlannerModule` | [semantic_planner](modules/semantic_planner/) | Current instruction, observed target, pending preview/model requests, verification, recovery and owned navigation goals. |
 | `AgentPlannerModule` | [agent_planner.py](modules/agent_planner.py) | Current `AgentRun`, cancellation and owned skill results; [AgentLoop](tasks/agent.py) holds model messages and tool progression. |
 | `VisualServoModule` | [visual_servo.py](modules/visual_servo.py) | Person reference, visual phase, Follow task records and native child goals; also retains the simpler visual Find mode. |
 | `LLMModule` | [llm.py](modules/llm.py) | Model request/response handling and client lifetime; does not own a robot task. |
@@ -180,7 +180,7 @@ confirms the requested outcome.
 | Plan preview | `POST /api/v1/navigation/plan` | Previews feasibility without publishing a goal. |
 | Native status/control | `get_navigation_status`, task status/cancel/pause/resume routes | Queries or controls native task lifecycle. |
 
-HTTP routes are in [navigation routes](../gateway/navigation/routes.py). MCP
+HTTP routes are in [navigation package](../gateway/navigation/) and Rust `lingtu_gateway`. MCP
 discovery and built-in read tools are in [MCP server](../gateway/mcp_server.py).
 
 ## Find and Follow status
@@ -289,12 +289,12 @@ Current memory boundaries are in [memory README](../memory/README.md), and archi
 
 ## Read the code in this order
 
-1. [Semantic planner](modules/semantic_planner.py) -- instruction, grounding, verification, and native feedback.
+1. [Semantic planner](modules/semantic_planner/) -- instruction, grounding, verification, and native feedback.
 2. [Agent Module](modules/agent_planner.py) and [AgentLoop](tasks/agent.py) -- the separate model/tool loop.
 3. [Decomposition](tasks/decomposition.py) -- TaskPlan and symbolic subgoals. [ActionExecutor](tasks/actions.py) shapes commands; it does not execute hardware motion.
 4. [Visual servo](modules/visual_servo.py) -- Follow and the thinner Find trigger.
 5. [semantic task stack](../lingtu/assembly/host/stacks/semantic_tasks.py) and [semantic wires](../lingtu/assembly/host/wiring/semantic.py) -- what is loaded and connected.
-6. [MCP server](../gateway/mcp_server.py) and [navigation routes](../gateway/navigation/routes.py) -- external skills and HTTP boundaries.
+6. [MCP server](../gateway/mcp_server.py) and [navigation package](../gateway/navigation/) -- external skills and HTTP boundaries.
 7. [goals](goals/), [semantic_navigation](semantic_navigation/), [frontiers](frontiers/), and [vision](vision/) -- algorithms used by runtime or documented experiments.
 
 ## Product boundary

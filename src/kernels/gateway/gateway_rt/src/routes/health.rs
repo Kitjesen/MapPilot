@@ -142,6 +142,8 @@ pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Respon
 }
 
 pub async fn get_app_capabilities(State(state): State<Arc<GatewayState>>) -> Response {
+    let whep = state.whep_upstream.is_some();
+    let agent = state.agent_upstream.is_some();
     json_response(
         StatusCode::OK,
         json!({
@@ -151,10 +153,19 @@ pub async fn get_app_capabilities(State(state): State<Arc<GatewayState>>) -> Res
             "navigation": true,
             "mapping": true,
             "exploration": true,
-            "video_whep": state.whep_upstream.is_some(),
-            "semantic_agent": state.agent_upstream.is_some(),
+            "video_whep": whep,
+            "semantic_agent": agent,
             "auth_enabled": state.auth.enabled(),
             "modes": crate::mode_controller::SUPPORTED_MODES,
+            "features": {
+                "map_management": true,
+                "teleop": true,
+                "navigation": true,
+                "mapping": true,
+                "exploration": true,
+                "video_whep": whep,
+                "semantic_agent": agent,
+            },
         }),
     )
 }

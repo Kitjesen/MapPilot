@@ -67,7 +67,7 @@ export function MapView({
   useEffect(() => {
     let active = true
     void api.fetchAppCapabilities().then(result => {
-      if (active) setManagementAvailable(result.features.map_management === true)
+      if (active) setManagementAvailable(result?.features?.map_management === true)
     }, () => { if (active) setManagementAvailable(false) })
     return () => { active = false }
   }, [session?.product_session_id])
