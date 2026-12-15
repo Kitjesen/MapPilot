@@ -211,6 +211,7 @@ export interface Scene3DProps {
   cloudHeightStyle?: CloudHeightStyle
   pointSize: number
   onPendingGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => { x: number; y: number; z?: number } | void
+  onDirectGoal?: (x: number, y: number, z?: number, mode?: GoalPickMode) => void
   goalPickMode?: GoalPickMode
   supportHeightM?: number
   activeFloorZ?: number | null
@@ -266,7 +267,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     jointTelemetry, motionTelemetry, snapshotStampS = null, snapshotReceivedAtMs = null, nativeLocalPathActive = false, showLocalPath = false,
     followRobot = false, robotValid, yaw, trail, path, localPath, localPlannerSnapshot,
     safetyEnvelope, safetyView = 'slice', layers, pointSize, cloudColorMode = 'height',
-    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, goalPickMode = 'plane', supportHeightM, activeFloorZ = null, pickingPlaneZ = null, mapFloors,
+    cloudMinZ, cloudMaxZ, cloudHeightStyle = 'clip', onPendingGoal, onDirectGoal, goalPickMode = 'plane', supportHeightM, activeFloorZ = null, pickingPlaneZ = null, mapFloors,
     onRelocalize, onUserOrbitStart, onTopViewChange, pendingGoal, pendingGoalYaw, pendingGoalStatus = 'pending',
     pendingGoalRadius = 0.45, hoverCoordsRef, plannedGoal = null, goalHeadingEditing = false,
     onGoalHeadingChange, onGoalHeadingComplete, pendingGoalLabel = '待确认目标',
@@ -434,7 +435,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
     observationDisplayZ, robotZ, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
-    rulerMode, onRulerPoint, onPendingGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
+    rulerMode, onRulerPoint, onPendingGoal, onDirectGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   })
 

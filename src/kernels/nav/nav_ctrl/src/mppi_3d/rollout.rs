@@ -623,9 +623,9 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
         2.2
     };
     c += yaw_w * (1.0 - cos_yaw_diff) * DT;
-    if !HAS_PREDS && !ctx.ref_blocked_ahead && cos_yaw_diff < COS_MISALIGN_THR && u[0] > 0.05 {
+    if !HAS_PREDS && !ctx.ref_blocked_ahead && cos_yaw_diff < COS_MISALIGN_THR && u[0] > 0.01 {
         let excess = cos_yaw_diff.acos() - 1.02;
-        c += 8.0 * excess * u[0] * DT;
+        c += 18.0 * excess * u[0] * DT;
     }
 
     let effort_scale = if REVERSE_ALLOWED && ctx.reverse_yield && HAS_PREDS { 0.15 } else { 1.0 };

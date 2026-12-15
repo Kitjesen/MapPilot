@@ -2056,6 +2056,10 @@ function SceneViewComponent(props: SceneViewProps) {
                   : navigationSelectionMode === 'route'
                     ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
+              onDirectGoal={!isMappingWorkspace && !isMappingSession && !isExplorationSession
+                && !observe && !goal.goalSendPending && navigationSelectionMode === 'single' && canScenePick
+                ? (x, y, z, mode) => { void goal.directGoToPoint(x, y, z, mode) }
+                : undefined}
               goalPickMode={goalPickMode}
               supportHeightM={navigationSupportHeight}
               activeFloorZ={activeFloorIndex !== null && mapFloors[activeFloorIndex] ? mapFloors[activeFloorIndex].z : null}

@@ -15,7 +15,7 @@ use crate::nav_gates::{
 use lingtu_nav_geom::scan_grid::{FlatOccPlane, ScanGridView, SupportQuery};
 use lingtu_nav_local::esdf_3d::{EsdfFlatPlane, EsdfZSlice, LocalEsdf3d};
 
-const HORIZON_STEPS: usize = 18;
+const HORIZON_STEPS: usize = 24;
 mod escape_grid;
 mod rollout;
 mod seeds;
@@ -26,7 +26,7 @@ use escape_grid::EscapeGridScratch;
 use rollout::{savitzky_golay_smooth, EvalBest};
 use seeds::build_noise_bank;
 
-const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead
+const HORIZON_DT_S: f64 = 0.10; // 24 * 0.10 = 2.40 s lookahead (upstream Nav2 MPPI default: 56 * 0.05 = 2.80 s)
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;

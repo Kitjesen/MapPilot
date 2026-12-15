@@ -5615,6 +5615,16 @@
   opacity: 0.88;
 }
 
+.railFloorSwatch {
+  position: absolute;
+  left: 3px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 2px;
+  opacity: 0.88;
+}
+
 .railBtn {
   display: inline-flex;
   align-items: center;

@@ -215,10 +215,11 @@ test('avatar wheel travel and mesh fallback', async () => {
   }
 })
 
-test('EDL color and floor initialization', async () => {
+test('EDL color, floor initialization, and double-click direct-go', async () => {
   const { readFileSync } = await import('node:fs')
   const edlSrc = readFileSync(new URL('../src/components/scene3d/layers/edlPass.ts', import.meta.url), 'utf8')
   const sceneSrc = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
+  const pointersSrc = readFileSync(new URL('../src/components/scene3d/useScenePointers.ts', import.meta.url), 'utf8')
   const sceneViewSrc = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
 
   assert.match(edlSrc, /#include <colorspace_fragment>/)
@@ -226,5 +227,6 @@ test('EDL color and floor initialization', async () => {
   const explodeEffectIdx = sceneSrc.lastIndexOf('setCloudFloorExplode(pts.material')
   assert.ok(createMapIdx > 0 && explodeEffectIdx > createMapIdx, 'setCloudFloorExplode effect must run after createSavedMapLayer')
   assert.match(sceneSrc, /spinFallbackWheels\?\.\(forwardDelta\)/)
+  assert.match(pointersSrc, /directGo\?\.\(wx, wy, wz, mode\)/)
   assert.equal((sceneViewSrc.match(/<CommandPalette\b/g) ?? []).length, 1, 'CommandPalette must be mounted only once')
 })
