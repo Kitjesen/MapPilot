@@ -706,10 +706,11 @@ pub fn compute_map_point_covariances_aniso(
         0.0
     };
 
+    let pose_cov_blocks = PoseCovBlocks::from_state_cov(&state.cov);
     for (i, pt) in lidar_points.iter().enumerate() {
         let p_lidar = [pt.x as f64, pt.y as f64, pt.z as f64];
         let p_imu = add3(mat3_vec(&r_il, p_lidar), extrinsic.t_il);
-        let pose_cov = matching_point_pose_covariance(p_imu, &r_wb, &state.cov);
+        let pose_cov = pose_cov_blocks.eval(p_imu, &r_wb);
         let sensor_cov = if use_aniso {
             anisotropic_world_covariance(p_lidar, &r_wl, range_sigma_m, sin_ang)
         } else {
@@ -1003,7 +1004,7 @@ impl ScanMatchCache {
             let p_imu_all = &self.point_imu;
             let p_lidar_all = &self.point_lidar;
             let p_world_all = &self.point_world;
-            let state_cov = &state.cov;
+            let pose_cov_blocks = PoseCovBlocks::from_state_cov(&state.cov);
             let dev_q = params.matching_deviation_q_wxyz;
             let dev_t = params.matching_deviation_t;
             let init_thresh = params.hybrid_point_initial_threshold_m;
@@ -1015,8 +1016,7 @@ impl ScanMatchCache {
                     for local_i in 0..match_slice.len() {
                         let i = start + local_i;
                         let pt_world = p_world_all[i];
-                        let pose_cov =
-                            matching_point_pose_covariance(p_imu_all[i], &r_wb, state_cov);
+                        let pose_cov = pose_cov_blocks.eval(p_imu_all[i], &r_wb);
                         let sensor_cov_i = if use_aniso {
                             anisotropic_world_covariance(
                                 p_lidar_all[i],
@@ -1112,14 +1112,12 @@ impl ScanMatchCache {
             let max_d2 = params.neighbor_max_dist2;
             self.eligible.fill(0);
 
-            // Phase 1: Batch KNN search directly on `map.tree()` (zero per-point heap allocs!).
+            // Both plane and GenZ-LIO hybrid matching require at least one neighbor within `max_d2`,
+            // so always bound KNN by `max_d2.sqrt()` instead of `f64::INFINITY` (which triggers
+            // O(N_scan * N_map_buckets) full-map scans on isolated scan points).
             let tree = map.tree();
             let pw = &self.point_world;
-            let knn_max_dist = if hybrid_enabled {
-                f64::INFINITY
-            } else {
-                max_d2.sqrt()
-            };
+            let knn_max_dist = max_d2.sqrt();
 
             let knn_worker = |pw_slice: &[[f64; 3]],
                               roots_out: &mut [QueryRoots],

@@ -1084,3 +1084,73 @@ fn prepared_cloud_normal_parity() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn bench_lane2_map_opt() {
+    use std::hint::black_box;
+
+    // 1. voxel_downsample on 200k points.
+    let mut pts_200k = Vec::with_capacity(200_000);
+    for i in 0..200_000 {
+        let x = ((i % 400) as f32) * 0.08 - 16.0;
+        let y = (((i / 400) % 400) as f32) * 0.08 - 16.0;
+        let z = ((i % 17) as f32) * 0.12;
+        pts_200k.push(LtMapOptPoint { x, y, z, intensity: 1.0 });
+    }
+    let t_vox = Instant::now();
+    for _ in 0..5 {
+        let ds = loop_icp::voxel_downsample(&pts_200k, 0.2, 100_000);
+        black_box(ds.len());
+    }
+    let vox_ms = t_vox.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+    // 2. OnlinePreviewGrid add + copy_points_into on 80k points.
+    let mut grid = OnlinePreviewGrid::new(0.25, 250_000).unwrap();
+    let t_add = Instant::now();
+    grid.add_transformed_points(&pts_200k[..80_000], LtMapOptPose::identity());
+    let prev_add_ms = t_add.elapsed().as_secs_f64() * 1e3;
+    let mut out_buf = vec![LtMapOptPoint::default(); grid.len()];
+    let t_cp = Instant::now();
+    for _ in 0..10 {
+        let n = grid.copy_points_into(&mut out_buf).unwrap();
+        black_box(n);
+    }
+    let prev_copy_ms = t_cp.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+    // 3. register_6dof_p2plane (10k source vs 40k target).
+    let mut target = Vec::with_capacity(40_000);
+    for ix in -50..50 {
+        for iy in -50..50 {
+            let x = ix as f32 * 0.15;
+            let y = iy as f32 * 0.15;
+            target.push(LtMapOptPoint { x, y, z: 0.0, intensity: 1.0 });
+            target.push(LtMapOptPoint { x, y: -7.5, z: (iy + 50) as f32 * 0.08, intensity: 1.0 });
+            target.push(LtMapOptPoint { x: 7.5, y, z: (ix + 50) as f32 * 0.08, intensity: 1.0 });
+        }
+    }
+    let opts = LtMapOptLoopOptions {
+        normal_radius_m: 0.50,
+        normal_min_neighbors: 6,
+        normal_min_middle_variance_m2: 1.0e-4,
+        ..Default::default()
+    };
+    let prepared = loop_icp::PreparedCloud::build(target.clone(), &opts);
+    let source: Vec<LtMapOptPoint> = target.iter().step_by(3).copied().collect();
+    let init = LtMapOptPose { x: 0.12, y: -0.08, z: 0.05, ..Default::default() };
+    let icp_cfg = loop_icp::LtMapOptIcp6Config {
+        max_iterations: 15,
+        max_correspondence_distance_m: 1.0,
+        ..Default::default()
+    };
+    let t_icp = Instant::now();
+    for _ in 0..5 {
+        let res = loop_icp::register_6dof_p2plane(&source, &prepared, init, &icp_cfg);
+        black_box(res.inliers);
+    }
+    let icp_ms = t_icp.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+    println!(
+        "[LANE2_BENCH map_opt_core] voxel_ds_200k={vox_ms:.2}ms | preview_add_80k={prev_add_ms:.2}ms | preview_copy={prev_copy_ms:.2}ms | icp6_10k={icp_ms:.2}ms"
+    );
+}

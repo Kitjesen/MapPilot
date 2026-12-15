@@ -2848,14 +2848,16 @@ pub fn write_cleaned_map(options: &SaveMapOptions, remove_mask: &[u8]) -> CleanS
             }
         }
 
-        if let Err(e) = fs::copy(&options.clean_pcd, &options.tmp_map_pcd) {
-            return CleanStaticResult::fail(
-                "tmp_write_failed",
-                format!(
-                    "failed to stage cleaned map: {}: {e}",
-                    options.tmp_map_pcd.display()
-                ),
-            );
+        if fs::hard_link(&options.clean_pcd, &options.tmp_map_pcd).is_err() {
+            if let Err(e) = fs::copy(&options.clean_pcd, &options.tmp_map_pcd) {
+                return CleanStaticResult::fail(
+                    "tmp_write_failed",
+                    format!(
+                        "failed to stage cleaned map: {}: {e}",
+                        options.tmp_map_pcd.display()
+                    ),
+                );
+            }
         }
 
         let mut rename_err = fs::rename(&options.tmp_map_pcd, &options.map_pcd).err();

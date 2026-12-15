@@ -15,15 +15,15 @@
 //! - Competing-place ambiguity gate & 4-pose raw-odometry SE(3) cycle consistency
 //! - Adaptive resolution-doubling voxel preview grid (`addPreviewPoint`)
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::loop_icp::FlatKdTree;
 use crate::pgo::{BlockSparseSystem, RobustKernel};
 use crate::se3::{
-    add3, between_poses, compose_pose, cross3, dot3, inverse_pose, is_valid_pose, mat3_identity,
-    mat3_mul, mat3_transpose, mat3_vec, norm3, normalize_pose, pose_from_rt, se3_between_residual_and_jacobians,
-    se3_exp, se3_log, so3_log, sub3, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
+    add3, between_poses, compose_pose, cross3, dot3, fast_map_with_capacity, inverse_pose,
+    is_valid_pose, mat3_identity, mat3_mul, mat3_transpose, mat3_vec, norm3, normalize_pose,
+    pose_from_rt, se3_between_residual_and_jacobians, se3_exp, se3_log, so3_log, sub3,
+    FastHashMap, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
 };
 
 pub const LT_MAP_OPT_ONLINE_REASON_NO_CANDIDATE: u32 = 0;
@@ -402,23 +402,36 @@ fn voxel_key_i64(x: f64, y: f64, z: f64, leaf: f64) -> (i64, i64, i64) {
 }
 
 fn voxel_centroid_uncapped(points: &[LtMapOptPoint], leaf: f64) -> Vec<LtMapOptPoint> {
-    let mut map: HashMap<(i64, i64, i64), CellAccum> = HashMap::with_capacity(points.len());
+    let cap = (points.len() / 2).max(64);
+    let mut voxel_ids: FastHashMap<(i64, i64, i64), u32> = fast_map_with_capacity(cap);
+    let mut accums: Vec<CellAccum> = Vec::with_capacity(cap);
+    let mut ordered: Vec<((i64, i64, i64), u32)> = Vec::with_capacity(cap);
     for &p in points {
         if !p.is_finite() {
             continue;
         }
         let key = voxel_key_i64(p.x as f64, p.y as f64, p.z as f64, leaf);
-        let acc = map.entry(key).or_default();
+        let slot = match voxel_ids.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get() as usize,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let id = accums.len() as u32;
+                e.insert(id);
+                accums.push(CellAccum::default());
+                ordered.push((key, id));
+                id as usize
+            }
+        };
+        let acc = &mut accums[slot];
         acc.x += p.x as f64;
         acc.y += p.y as f64;
         acc.z += p.z as f64;
         acc.intensity += p.intensity as f64;
         acc.count += 1;
     }
-    let mut ordered: Vec<((i64, i64, i64), CellAccum)> = map.into_iter().collect();
     ordered.sort_unstable_by_key(|&(k, _)| k);
     let mut out = Vec::with_capacity(ordered.len());
-    for (_, acc) in ordered {
+    for (_, id) in ordered {
+        let acc = accums[id as usize];
         let inv = 1.0 / (acc.count as f64);
         out.push(LtMapOptPoint {
             x: (acc.x * inv) as f32,
@@ -1473,7 +1486,7 @@ fn run_point_to_point_svd_icp(
 pub struct OnlinePreviewGrid {
     resolution_m: f64,
     max_points: usize,
-    cells: HashMap<(i64, i64, i64), CellAccum>,
+    cells: FastHashMap<(i64, i64, i64), CellAccum>,
 }
 
 impl OnlinePreviewGrid {
@@ -1484,7 +1497,7 @@ impl OnlinePreviewGrid {
         Ok(Self {
             resolution_m: initial_voxel_m,
             max_points,
-            cells: HashMap::new(),
+            cells: fast_map_with_capacity(256),
         })
     }
 
@@ -1532,8 +1545,8 @@ impl OnlinePreviewGrid {
 
             while self.cells.len() > self.max_points {
                 self.resolution_m *= 2.0;
-                let mut reduced: HashMap<(i64, i64, i64), CellAccum> =
-                    HashMap::with_capacity(self.cells.len());
+                let mut reduced: FastHashMap<(i64, i64, i64), CellAccum> =
+                    fast_map_with_capacity(self.cells.len());
                 for (_, old) in self.cells.drain() {
                     let inv = 1.0 / (old.count as f64);
                     let rkey =
@@ -1550,15 +1563,12 @@ impl OnlinePreviewGrid {
         }
     }
 
-    /// Copy voxel centroids in deterministic sorted voxel-key order.
+    /// Copy voxel centroids directly into `out` without O(N log N) sorting on every preview publish.
     pub fn copy_points_into(&self, out: &mut [LtMapOptPoint]) -> Result<usize, &'static str> {
         if out.len() < self.cells.len() {
             return Err("preview output buffer capacity insufficient");
         }
-        let mut ordered: Vec<((i64, i64, i64), CellAccum)> =
-            self.cells.iter().map(|(&k, &v)| (k, v)).collect();
-        ordered.sort_unstable_by_key(|&(k, _)| k);
-        for (dst, (_, cell)) in out.iter_mut().zip(ordered.into_iter()) {
+        for (dst, cell) in out.iter_mut().zip(self.cells.values()) {
             let scale = 1.0 / (cell.count as f64);
             *dst = LtMapOptPoint {
                 x: (cell.x * scale) as f32,

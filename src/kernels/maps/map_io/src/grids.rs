@@ -590,43 +590,40 @@ pub fn encode_traversability_npz(cost: &[f32], meta: &LtMapGridMeta) -> MapResul
 // ============================================================================
 
 struct Edt1DScratch {
-    features: Vec<i32>,
     v: Vec<i32>,
     z: Vec<f64>,
 }
 
 fn distance_transform_1d_into(f: &[f32], d: &mut [f32], scratch: &mut Edt1DScratch) {
     let inf = 1e20_f32;
+    let inf_half = inf * 0.5;
     let n = f.len();
-    d[..n].fill(inf);
     if n == 0 {
         return;
     }
-    scratch.features.clear();
-    for (i, &val) in f.iter().enumerate() {
-        if val.is_finite() && val < inf * 0.5 {
-            scratch.features.push(i as i32);
-        }
+    if scratch.v.len() < n {
+        scratch.v.resize(n, 0);
     }
-    let feature_count = scratch.features.len();
-    if feature_count == 0 {
-        return;
-    }
-    if scratch.v.len() < feature_count {
-        scratch.v.resize(feature_count, 0);
-    }
-    if scratch.z.len() < feature_count + 1 {
-        scratch.z.resize(feature_count + 1, 0.0);
+    if scratch.z.len() < n + 1 {
+        scratch.z.resize(n + 1, 0.0);
     }
 
+    let mut first = true;
     let mut k = 0usize;
-    scratch.v[0] = scratch.features[0];
-    scratch.z[0] = f64::NEG_INFINITY;
-    scratch.z[1] = f64::INFINITY;
-    for qi in 1..feature_count {
-        let q = scratch.features[qi];
+    for (qi, &val) in f.iter().enumerate() {
+        if !val.is_finite() || val >= inf_half {
+            continue;
+        }
+        let q = qi as i32;
+        if first {
+            first = false;
+            scratch.v[0] = q;
+            scratch.z[0] = f64::NEG_INFINITY;
+            scratch.z[1] = f64::INFINITY;
+            continue;
+        }
         let dq = q as f64;
-        let fq = f[q as usize] as f64;
+        let fq = val as f64;
         let mut s;
         loop {
             let vk = scratch.v[k];
@@ -644,16 +641,107 @@ fn distance_transform_1d_into(f: &[f32], d: &mut [f32], scratch: &mut Edt1DScrat
         scratch.z[k] = s;
         scratch.z[k + 1] = f64::INFINITY;
     }
-    k = 0;
-    for q in 0..n {
-        let dq = q as f64;
-        while scratch.z[k + 1] < dq {
-            k += 1;
-        }
-        let vk = scratch.v[k];
-        let diff = (q as i32 - vk) as f64;
-        d[q] = (diff * diff + (f[vk as usize] as f64)) as f32;
+    if first {
+        d[..n].fill(inf);
+        return;
     }
+
+    k = 0;
+    let mut vk = scratch.v[0];
+    let mut fvk = f[vk as usize] as f64;
+    let mut next_z = scratch.z[1];
+    for (q, dst) in d[..n].iter_mut().enumerate() {
+        let dq = q as f64;
+        while next_z < dq {
+            k += 1;
+            vk = scratch.v[k];
+            fvk = f[vk as usize] as f64;
+            next_z = scratch.z[k + 1];
+        }
+        let diff = (q as i32 - vk) as f64;
+        *dst = (diff * diff + fvk) as f32;
+    }
+}
+
+fn distance_transform_1d_binary_into(feature: &[u8], d: &mut [f32], scratch: &mut Vec<i32>) {
+    let inf = 1e20_f32;
+    let n = feature.len();
+    if n == 0 {
+        return;
+    }
+    if scratch.len() < n {
+        scratch.resize(n, i32::MAX);
+    }
+    let mut last = -1i32;
+    for col in 0..n {
+        if feature[col] != 0 {
+            last = col as i32;
+            scratch[col] = 0;
+        } else if last >= 0 {
+            scratch[col] = (col as i32) - last;
+        } else {
+            scratch[col] = i32::MAX;
+        }
+    }
+    let mut next = -1i32;
+    for col in (0..n).rev() {
+        let mut best = scratch[col];
+        if feature[col] != 0 {
+            next = col as i32;
+            best = 0;
+        } else if next >= 0 {
+            let dist = next - (col as i32);
+            if dist < best {
+                best = dist;
+            }
+        }
+        d[col] = if best == i32::MAX {
+            inf
+        } else {
+            let df = best as f64;
+            (df * df) as f32
+        };
+    }
+}
+
+fn transpose_blocked_f32(src: &[f32], dst: &mut [f32], src_rows: usize, src_cols: usize, workers: usize) {
+    const TILE: usize = 64;
+    if workers <= 1 || src_cols < TILE {
+        for r0 in (0..src_rows).step_by(TILE) {
+            let r1 = (r0 + TILE).min(src_rows);
+            for c0 in (0..src_cols).step_by(TILE) {
+                let c1 = (c0 + TILE).min(src_cols);
+                for r in r0..r1 {
+                    let srow = r * src_cols;
+                    for c in c0..c1 {
+                        dst[c * src_rows + r] = src[srow + c];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let cols_per_worker = src_cols.div_ceil(workers);
+    std::thread::scope(|s| {
+        for (band, dst_chunk) in dst.chunks_mut(cols_per_worker * src_rows).enumerate() {
+            let c_start = band * cols_per_worker;
+            let c_len = dst_chunk.len() / src_rows;
+            s.spawn(move || {
+                for r0 in (0..src_rows).step_by(TILE) {
+                    let r1 = (r0 + TILE).min(src_rows);
+                    for lc0 in (0..c_len).step_by(TILE) {
+                        let lc1 = (lc0 + TILE).min(c_len);
+                        for r in r0..r1 {
+                            let srow = r * src_cols + c_start;
+                            for lc in lc0..lc1 {
+                                dst_chunk[lc * src_rows + r] = src[srow + lc];
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 pub fn distance_transform_2d(feature: &[u8], rows: usize, cols: usize) -> MapResult<Vec<f32>> {
@@ -662,36 +750,96 @@ pub fn distance_transform_2d(feature: &[u8], rows: usize, cols: usize) -> MapRes
             "distanceTransform2D: invalid geometry",
         ));
     }
-    let inf = 1e20_f32;
-    let max_dim = rows.max(cols);
-    let mut temp = vec![inf; rows * cols];
-    let mut line = vec![inf; max_dim];
-    let mut line_out = vec![inf; max_dim];
-    let mut scratch = Edt1DScratch {
-        features: Vec::with_capacity(max_dim),
-        v: vec![0i32; max_dim],
-        z: vec![0.0f64; max_dim + 1],
+    let total = rows * cols;
+    // Only parallelize multi-megapixel grids where OS thread spawn is amortized.
+    let workers = if total >= 4_000_000 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
     };
 
-    for row in 0..rows {
-        let row_off = row * cols;
-        for col in 0..cols {
-            line[col] = if feature[row_off + col] != 0 { 0.0 } else { inf };
+    // Pass 1: O(N) binary 1D EDT along rows (no parabola divisions).
+    let mut temp = vec![0.0_f32; total];
+    if workers <= 1 || rows < 8 {
+        let mut dist_scratch = vec![i32::MAX; cols];
+        for row in 0..rows {
+            let row_off = row * cols;
+            distance_transform_1d_binary_into(
+                &feature[row_off..row_off + cols],
+                &mut temp[row_off..row_off + cols],
+                &mut dist_scratch,
+            );
         }
-        distance_transform_1d_into(&line[..cols], &mut temp[row_off..row_off + cols], &mut scratch);
+    } else {
+        let rows_per_worker = rows.div_ceil(workers);
+        std::thread::scope(|s| {
+            for (band, out_band) in temp.chunks_mut(rows_per_worker * cols).enumerate() {
+                let r_start = band * rows_per_worker;
+                let band_rows = out_band.len() / cols;
+                s.spawn(move || {
+                    let mut dist_scratch = vec![i32::MAX; cols];
+                    for lr in 0..band_rows {
+                        let feat_off = (r_start + lr) * cols;
+                        let out_off = lr * cols;
+                        distance_transform_1d_binary_into(
+                            &feature[feat_off..feat_off + cols],
+                            &mut out_band[out_off..out_off + cols],
+                            &mut dist_scratch,
+                        );
+                    }
+                });
+            }
+        });
     }
 
-    let mut out = vec![inf; rows * cols];
-    for col in 0..cols {
-        for row in 0..rows {
-            line[row] = temp[row * cols + col];
+    // Cache-blocked transpose -> contiguous row-major Pass 2 -> transpose back into `temp`.
+    let mut trans = vec![0.0_f32; total];
+    transpose_blocked_f32(&temp, &mut trans, rows, cols, workers);
+    let mut trans_out = vec![0.0_f32; total];
+    if workers <= 1 || cols < 8 {
+        let mut scratch = Edt1DScratch {
+            v: vec![0i32; rows],
+            z: vec![0.0f64; rows + 1],
+        };
+        for col in 0..cols {
+            let off = col * rows;
+            distance_transform_1d_into(
+                &trans[off..off + rows],
+                &mut trans_out[off..off + rows],
+                &mut scratch,
+            );
         }
-        distance_transform_1d_into(&line[..rows], &mut line_out[..rows], &mut scratch);
-        for row in 0..rows {
-            out[row * cols + col] = line_out[row];
-        }
+    } else {
+        let cols_per_worker = cols.div_ceil(workers);
+        std::thread::scope(|s| {
+            let trans_ref = &trans;
+            for (band, out_band) in trans_out.chunks_mut(cols_per_worker * rows).enumerate() {
+                let c_start = band * cols_per_worker;
+                let band_cols = out_band.len() / rows;
+                s.spawn(move || {
+                    let mut scratch = Edt1DScratch {
+                        v: vec![0i32; rows],
+                        z: vec![0.0f64; rows + 1],
+                    };
+                    for lc in 0..band_cols {
+                        let src_off = (c_start + lc) * rows;
+                        let dst_off = lc * rows;
+                        distance_transform_1d_into(
+                            &trans_ref[src_off..src_off + rows],
+                            &mut out_band[dst_off..dst_off + rows],
+                            &mut scratch,
+                        );
+                    }
+                });
+            }
+        });
     }
-    Ok(out)
+
+    transpose_blocked_f32(&trans_out, &mut temp, cols, rows, workers);
+    Ok(temp)
 }
 
 pub fn occupancy_to_cost_2d(occ: &[i8]) -> Vec<f32> {

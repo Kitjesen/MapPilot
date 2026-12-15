@@ -6,17 +6,17 @@
 //! Pure safe Rust (`0 unsafe`, `std` only).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 
 use crate::pgo::{valid_information_upper, LtMapOptEdge, LT_MAP_OPT_KERNEL_L2};
 use crate::se3::{
-    between_poses, compose_pose, cross3, gravity_body_pose, gravity_measurement_to_body,
-    inverse_pose, is_valid_pose, map_gravity_pose, mat3_mul, mat3_vec, pack_upper_21,
-    pose_from_rt, pose_rpy, pose_translation_distance, pose_with_rpy, pose_xy_distance,
-    pose_yaw_difference, se3_adjoint, so3_exp, sym_eigen, wrap_angle, LtMapOptPoint,
-    LtMapOptPose, Mat4, Mat4x6, Mat6, RigidTransform, TWO_PI,
+    between_poses, compose_pose, cross3, fast_map_with_capacity, gravity_body_pose,
+    gravity_measurement_to_body, inverse_pose, is_valid_pose, map_gravity_pose, mat3_mul,
+    mat3_vec, pack_upper_21, pose_from_rt, pose_rpy, pose_translation_distance, pose_with_rpy,
+    pose_xy_distance, pose_yaw_difference, se3_adjoint, so3_exp, sym_eigen, wrap_angle,
+    FastHashMap, LtMapOptPoint, LtMapOptPose, Mat4, Mat4x6, Mat6, RigidTransform, TWO_PI,
 };
 
 // ============================================================================
@@ -573,13 +573,32 @@ pub fn voxel_downsample(
     resolution: f64,
     max_points: usize,
 ) -> Vec<LtMapOptPoint> {
-    let mut voxels: HashMap<VoxelKey, VoxelAccum> = HashMap::with_capacity(input.len());
+    let init_cap = (input.len() / 2).min(max_points.saturating_mul(2).max(64)).max(64);
+    // Keep hash table compact (VoxelKey -> dense u32 slot) and sort 16B (key, idx) pairs.
+    let mut voxel_ids: FastHashMap<VoxelKey, u32> = fast_map_with_capacity(init_cap);
+    let mut accums: Vec<VoxelAccum> = Vec::with_capacity(init_cap);
+    let mut ordered: Vec<(VoxelKey, u32)> = Vec::with_capacity(init_cap);
+    let safe_res = resolution.max(1.0e-6);
     for &p in input {
         if !p.is_finite() {
             continue;
         }
-        let key = voxel_key(p.x as f64, p.y as f64, p.z as f64, resolution);
-        let acc = voxels.entry(key).or_default();
+        let key = VoxelKey {
+            x: (p.x as f64 / safe_res).floor() as i32,
+            y: (p.y as f64 / safe_res).floor() as i32,
+            z: (p.z as f64 / safe_res).floor() as i32,
+        };
+        let slot = match voxel_ids.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get() as usize,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let id = accums.len() as u32;
+                e.insert(id);
+                accums.push(VoxelAccum::default());
+                ordered.push((key, id));
+                id as usize
+            }
+        };
+        let acc = &mut accums[slot];
         acc.x += p.x as f64;
         acc.y += p.y as f64;
         acc.z += p.z as f64;
@@ -587,7 +606,6 @@ pub fn voxel_downsample(
         acc.count += 1;
     }
 
-    let mut ordered: Vec<(VoxelKey, VoxelAccum)> = voxels.into_iter().collect();
     ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let limit = max_points.max(1);
@@ -599,7 +617,7 @@ pub fn voxel_downsample(
     let mut output = Vec::with_capacity(limit.min(ordered.len()));
     let mut idx = 0usize;
     while idx < ordered.len() && output.len() < limit {
-        let acc = ordered[idx].1;
+        let acc = accums[ordered[idx].1 as usize];
         if acc.count > 0 {
             let scale = 1.0 / (acc.count as f64);
             output.push(LtMapOptPoint {
@@ -1663,7 +1681,7 @@ pub fn collect_spatial_queries(
     }
     let path = cumulative_path(poses);
     let cell_size = options.candidate_xy_radius_m.max(0.1);
-    let mut spatial: HashMap<VoxelKey, Vec<usize>> = HashMap::new();
+    let mut spatial: FastHashMap<VoxelKey, Vec<usize>> = fast_map_with_capacity(poses.len());
     let mut next_history = 0usize;
 
     for (to_index, &current_pose) in poses.iter().enumerate() {
@@ -2924,25 +2942,44 @@ pub fn register_6dof_p2plane(
     let mut prev_cost = f64::INFINITY;
     let mut lambda = 1e-4_f64;
 
-    for iter in 0..config.max_iterations {
+    // Pre-filter and widen finite source points once instead of every ICP iteration.
+    let finite_src: Vec<[f64; 3]> = source
+        .iter()
+        .filter(|sp| sp.is_finite())
+        .map(|sp| [sp.x as f64, sp.y as f64, sp.z as f64])
+        .collect();
+    if finite_src.len() < config.min_inliers {
+        return out;
+    }
+
+    // Spawn persistent scoped helpers once across all ICP iterations when cloud size amortizes spawn.
+    let icp_workers = if finite_src.len() >= 32_768 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(finite_src.len() / 8_192)
+            .max(1)
+    } else {
+        1
+    };
+
+    type IcpPartial = ([[f64; 6]; 6], [f64; 6], usize, f64, f64);
+
+    let accum_chunk = |slice: &[[f64; 3]], cur_r: &[[f64; 3]; 3], cur_t: [f64; 3]| -> IcpPartial {
         let mut h = [[0.0; 6]; 6];
         let mut g = [0.0; 6];
         let mut inliers = 0usize;
         let mut sq_sum = 0.0;
         let mut huber_sum = 0.0;
-
-        for &sp in source {
-            if !sp.is_finite() {
-                continue;
-            }
-            let p_src = [sp.x as f64, sp.y as f64, sp.z as f64];
-            let rp = mat3_vec(&cur_r, p_src);
+        for &p_src in slice {
+            let rp = mat3_vec(cur_r, p_src);
             let q = [rp[0] + cur_t[0], rp[1] + cur_t[1], rp[2] + cur_t[2]];
             let q_pt = LtMapOptPoint {
                 x: q[0] as f32,
                 y: q[1] as f32,
                 z: q[2] as f32,
-                intensity: sp.intensity,
+                intensity: 0.0,
             };
             let Some((tgt_idx, _)) = prepared_target.match_index.nearest_within_strict(q_pt, max_d2)
             else {
@@ -2968,29 +3005,46 @@ pub fn register_6dof_p2plane(
             let rpxn = cross3(rp, n);
             let j = [rpxn[0], rpxn[1], rpxn[2], n[0], n[1], n[2]];
             for r in 0..6 {
-                g[r] += w * j[r] * res;
+                let wjr = w * j[r];
+                g[r] += wjr * res;
                 for c in r..6 {
-                    h[r][c] += w * j[r] * j[c];
-                    h[c][r] = h[r][c];
+                    h[r][c] += wjr * j[c];
                 }
             }
             sq_sum += res * res;
             huber_sum += loss;
             inliers += 1;
         }
+        (h, g, inliers, sq_sum, huber_sum)
+    };
 
-        if inliers < config.min_inliers {
-            if best_inliers >= config.min_inliers {
-                break;
+    let mut aborted = false;
+    let mut step_lm = |iter: usize,
+                       cur_r: &mut [[f64; 3]; 3],
+                       cur_t: &mut [f64; 3],
+                       mut h: [[f64; 6]; 6],
+                       g: [f64; 6],
+                       inliers: usize,
+                       sq_sum: f64,
+                       huber_sum: f64|
+     -> bool {
+        for r in 0..6 {
+            for c in (r + 1)..6 {
+                h[c][r] = h[r][c];
             }
-            return out;
+        }
+        if inliers < config.min_inliers {
+            if best_inliers < config.min_inliers {
+                aborted = true;
+            }
+            return false;
         }
         let cur_rmse = (sq_sum / (inliers as f64)).sqrt();
         let cur_cost = huber_sum / (inliers as f64);
         if cur_cost < best_cost {
             best_cost = cur_cost;
-            best_r = cur_r;
-            best_t = cur_t;
+            best_r = *cur_r;
+            best_t = *cur_t;
             best_hessian = h;
             best_inliers = inliers;
             best_rmse = cur_rmse;
@@ -3011,27 +3065,104 @@ pub fn register_6dof_p2plane(
         }
         let neg_g = [-g[0], -g[1], -g[2], -g[3], -g[4], -g[5]];
         let Some(delta) = solve_spd_6x6(&damped, &neg_g) else {
-            if best_inliers >= config.min_inliers {
-                break;
+            if best_inliers < config.min_inliers {
+                aborted = true;
             }
-            return out;
+            return false;
         };
         let dr = so3_exp([delta[0], delta[1], delta[2]]);
-        cur_r = mat3_mul(&dr, &cur_r);
-        cur_t = [cur_t[0] + delta[3], cur_t[1] + delta[4], cur_t[2] + delta[5]];
+        *cur_r = mat3_mul(&dr, cur_r);
+        *cur_t = [cur_t[0] + delta[3], cur_t[1] + delta[4], cur_t[2] + delta[5]];
 
         out.iterations = iter + 1;
         let d_rot = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let d_trans = (delta[3] * delta[3] + delta[4] * delta[4] + delta[5] * delta[5]).sqrt();
         if d_trans < config.convergence_translation_m && d_rot < config.convergence_rotation_rad {
-            best_r = cur_r;
-            best_t = cur_t;
+            best_r = *cur_r;
+            best_t = *cur_t;
             best_hessian = h;
             best_inliers = inliers;
             best_rmse = cur_rmse;
             out.converged = 1;
-            break;
+            return false;
         }
+        true
+    };
+
+    if icp_workers <= 1 {
+        for iter in 0..config.max_iterations {
+            let (h, g, inliers, sq_sum, huber_sum) = accum_chunk(&finite_src, &cur_r, cur_t);
+            if !step_lm(iter, &mut cur_r, &mut cur_t, h, g, inliers, sq_sum, huber_sum) {
+                break;
+            }
+        }
+    } else {
+        let chunk_len = finite_src.len().div_ceil(icp_workers);
+        let slices: Vec<&[[f64; 3]]> = finite_src.chunks(chunk_len).collect();
+        let active_workers = slices.len();
+        let start_bar = std::sync::Barrier::new(active_workers);
+        let end_bar = std::sync::Barrier::new(active_workers);
+        let iter_pose: std::sync::Mutex<Option<([[f64; 3]; 3], [f64; 3])>> =
+            std::sync::Mutex::new(None);
+        let helper_partials: Vec<std::sync::Mutex<IcpPartial>> = (1..active_workers)
+            .map(|_| std::sync::Mutex::new(([[0.0; 6]; 6], [0.0; 6], 0, 0.0, 0.0)))
+            .collect();
+
+        std::thread::scope(|s| {
+            let start_ref = &start_bar;
+            let end_ref = &end_bar;
+            let pose_ref = &iter_pose;
+            let accum_ref = &accum_chunk;
+            for (&slice, slot) in slices[1..].iter().zip(helper_partials.iter()) {
+                s.spawn(move || loop {
+                    start_ref.wait();
+                    let Some((r_val, t_val)) = *pose_ref.lock().unwrap() else {
+                        break;
+                    };
+                    *slot.lock().unwrap() = accum_ref(slice, &r_val, t_val);
+                    end_ref.wait();
+                });
+            }
+
+            for iter in 0..config.max_iterations {
+                *pose_ref.lock().unwrap() = Some((cur_r, cur_t));
+                start_ref.wait();
+                let p0 = accum_ref(slices[0], &cur_r, cur_t);
+                end_ref.wait();
+
+                let (mut h_tot, mut g_tot, mut inl_tot, mut sq_tot, mut hub_tot) = p0;
+                for slot in &helper_partials {
+                    let (ph, pg, pi, psq, phub) = *slot.lock().unwrap();
+                    for r in 0..6 {
+                        g_tot[r] += pg[r];
+                        for c in r..6 {
+                            h_tot[r][c] += ph[r][c];
+                        }
+                    }
+                    inl_tot += pi;
+                    sq_tot += psq;
+                    hub_tot += phub;
+                }
+                if !step_lm(
+                    iter,
+                    &mut cur_r,
+                    &mut cur_t,
+                    h_tot,
+                    g_tot,
+                    inl_tot,
+                    sq_tot,
+                    hub_tot,
+                ) {
+                    break;
+                }
+            }
+            *pose_ref.lock().unwrap() = None;
+            start_ref.wait();
+        });
+    }
+
+    if aborted {
+        return out;
     }
 
     let sigma2 = (best_rmse * best_rmse).max(1e-6);

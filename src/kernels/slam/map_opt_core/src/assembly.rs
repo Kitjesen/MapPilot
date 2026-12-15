@@ -4,11 +4,9 @@
 //!
 //! Pure safe Rust (`0 unsafe`, `std` only).
 
-use std::collections::HashMap;
-
 use crate::loop_icp::{voxel_key, FlatKdTree, VoxelKey};
 use crate::pgo::{connected_pose_indices, LtMapOptEdge};
-use crate::se3::{LtMapOptPoint, LtMapOptPose, RigidTransform};
+use crate::se3::{fast_map_with_capacity, FastHashMap, LtMapOptPoint, LtMapOptPose, RigidTransform};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -117,7 +115,8 @@ pub fn assemble_submap_clouds(
         }
         pts
     } else {
-        let mut grid: HashMap<VoxelKey, GlobalVoxel> = HashMap::with_capacity(total_in / 2 + 16);
+        let mut grid: FastHashMap<VoxelKey, GlobalVoxel> =
+            fast_map_with_capacity(total_in / 2 + 16);
         for (submap_idx, (cloud, &pose)) in submaps.iter().zip(poses.iter()).enumerate() {
             let tf = RigidTransform::from_pose(pose);
             let submap_tag = (submap_idx as u32).wrapping_add(1);
