@@ -50,7 +50,7 @@ use lingtu_nav_core::recovery::{
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, QosProfile};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::depth_shm::DepthShmReader;
