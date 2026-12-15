@@ -257,8 +257,6 @@ test('SettingsMenu guards backdrop drag, honors defaultPrevented/IME Esc, and wr
     require: (name: string) => {
       if (name === 'react') return runner.reactMock
       if (name === 'react-dom') return { createPortal: (node: unknown) => node }
-      if (name === './SheetGrabber') return { SheetGrabber: () => null }
-      if (name === './SegmentedControl') return { SegmentedControl: 'div' }
       if (name.endsWith('.css')) return { default: {} }
       if (name.includes('services/agentConversation')) {
         return { CONVERSATION_PERMISSION_MODES: ['read_only', 'default', 'full_access'], isConversationPermission: () => true }

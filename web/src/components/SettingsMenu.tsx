@@ -13,8 +13,7 @@ import {
   Languages,
   Network,
   PanelsTopLeft,
-  Contrast,
-  Settings2,
+  Palette,
   Pencil,
   RefreshCw,
   SlidersHorizontal,
@@ -43,8 +42,6 @@ import type { HealthResponse, RecordingStatusResponse, SSEState, ToastKind } fro
 import * as api from '../services/api'
 import { RECORDING_STATUS_POLL_MS } from '../services/recordingStatus'
 import { resetAllLayouts } from './floatingWidgetLayout'
-import { SheetGrabber } from './SheetGrabber'
-import { SegmentedControl } from './SegmentedControl'
 import type { ResolvedTheme, Theme } from './useTheme'
 import { text, type Locale } from '../i18n'
 import styles from './SettingsMenu.module.css'
@@ -726,12 +723,11 @@ export function SettingsMenu({
 
   const activeDebugTool = debugMode && section === 'system' ? DEBUG_TOOLS.find(item => item.value === debugTool) ?? null : null
   const categories = [
-    { value: 'general' as const, icon: Settings2, en: 'General', zh: '通用' },
+    { value: 'general' as const, icon: Palette, en: 'General', zh: '通用' },
     { value: 'assistant' as const, icon: BotIcon, en: 'Assistant', zh: '助手' },
     { value: 'devices' as const, icon: Cpu, en: 'Devices', zh: '设备' },
     { value: 'system' as const, icon: Activity, en: 'System', zh: '系统' },
   ]
-  const currentCategory = categories.find(item => item.value === section)!
 
   return createPortal(<div
     className={styles.backdrop}
@@ -746,58 +742,51 @@ export function SettingsMenu({
   >
     <aside ref={panel} tabIndex={-1} className={`${styles.panel} ${activeDebugTool ? styles.expandedPanel : ''}`} role="dialog" aria-modal="true"
       aria-label={text(locale, 'Settings', '设置')} onClick={event => event.stopPropagation()}>
-      <SheetGrabber onDismiss={onClose} />
       <header className={styles.header}>
         <h2>{text(locale, 'Settings', '设置')}</h2>
         <nav className={styles.categories} aria-label={text(locale, 'Settings categories', '设置分类')}>
           {categories.map(({ value, icon: Icon, en, zh }) => (
-            <button key={value} type="button" data-section={value}
+            <button key={value} type="button"
               aria-current={section === value ? 'page' : undefined}
               onClick={() => {
                 setSectionOverride({ key: openKey, value })
                 setDebugToolOverride({ key: openKey, value: null })
               }}>
-              <span className={styles.categoryIcon} aria-hidden="true"><Icon size={16} strokeWidth={2} /></span>
-              {text(locale, en, zh)}
+              <Icon size={16} />{text(locale, en, zh)}
             </button>
           ))}
         </nav>
-        <h2 className={styles.categoryTitle} aria-hidden="true">
-          {text(locale, currentCategory.en, currentCategory.zh)}
-        </h2>
         <button type="button" className={styles.iconButton} aria-label={text(locale, 'Close settings', '关闭设置')} onClick={onClose}><X size={18} /></button>
       </header>
       <div className={styles.body}>
-        <div key={section} className={`${styles.content} ${activeDebugTool ? styles.diagnosticContent : ''}`}>
+        <div className={`${styles.content} ${activeDebugTool ? styles.diagnosticContent : ''}`}>
           {section === 'general' && <>
-            <div className={styles.preferences}>
-              <section className={styles.themeOptions}>
-                <div>
-                  <h3><Contrast size={19} aria-hidden="true" />{text(locale, 'Theme', '主题')}</h3>
-                  {theme === 'system' && (
-                    <p>{resolvedTheme === 'dark' ? text(locale, 'Using black', '当前为黑色') : text(locale, 'Using light', '当前为浅色')}</p>
-                  )}
-                </div>
-                <SegmentedControl className={styles.segmented} aria-label={text(locale, 'Theme', '主题')}>
-                  {THEMES.map(option => (
-                    <button key={option.value} type="button" aria-pressed={theme === option.value}
-                      onClick={() => onThemeChange(option.value)}>
-                      {text(locale, option.en, option.zh)}
-                    </button>
-                  ))}
-                </SegmentedControl>
-              </section>
-              <section className={styles.languageSection}>
-                <h3><Languages size={19} aria-hidden="true" />{text(locale, 'Language', '语言')}</h3>
-                <SegmentedControl className={styles.segmented} aria-label={text(locale, 'Language', '语言')}>
-                  <button type="button" aria-pressed={locale === 'zh'} onClick={() => onLocaleChange('zh')}>中文</button>
-                  <button type="button" aria-pressed={locale === 'en'} onClick={() => onLocaleChange('en')}>English</button>
-                </SegmentedControl>
-              </section>
-            </div>
+            <section className={styles.themeOptions}>
+              <div>
+                <h3><Palette size={17} aria-hidden="true" />{text(locale, 'Theme', '主题')}</h3>
+                {theme === 'system' && (
+                  <p>{resolvedTheme === 'dark' ? text(locale, 'Using black', '当前为黑色') : text(locale, 'Using light', '当前为浅色')}</p>
+                )}
+              </div>
+              <div className={styles.segmented} role="group" aria-label={text(locale, 'Theme', '主题')}>
+                {THEMES.map(option => (
+                  <button key={option.value} type="button" aria-pressed={theme === option.value}
+                    onClick={() => onThemeChange(option.value)}>
+                    {text(locale, option.en, option.zh)}
+                  </button>
+                ))}
+              </div>
+            </section>
+            <section className={styles.languageSection}>
+              <h3><Languages size={17} aria-hidden="true" />{text(locale, 'Language', '语言')}</h3>
+              <div className={styles.segmented} role="group" aria-label={text(locale, 'Language', '语言')}>
+                <button type="button" aria-pressed={locale === 'zh'} onClick={() => onLocaleChange('zh')}>中文</button>
+                <button type="button" aria-pressed={locale === 'en'} onClick={() => onLocaleChange('en')}>English</button>
+              </div>
+            </section>
             <div className={styles.resetRow}>
               <div>
-                <h3><PanelsTopLeft size={19} aria-hidden="true" />{text(locale, 'Layout', '界面布局')}</h3>
+                <h3><PanelsTopLeft size={17} aria-hidden="true" />{text(locale, 'Layout', '界面布局')}</h3>
                 <p>{text(locale, 'Reset panel sizes and positions, then reload.', '还原浮窗大小和位置并刷新页面。')}</p>
               </div>
               <button type="button" className={styles.actionButton} onClick={resetAllLayouts}>

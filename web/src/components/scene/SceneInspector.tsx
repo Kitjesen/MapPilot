@@ -12,8 +12,6 @@ import {
 } from '../../services/cloudHeightColor.ts'
 import { HeightRangeControl } from '../HeightRangeControl'
 import type { SceneLayers } from './sceneFormat.ts'
-import { SheetGrabber } from '../SheetGrabber'
-import { SegmentedControl } from '../SegmentedControl'
 import styles from '../SceneView.module.css'
 
 function isDebugOverlayEnabled(): boolean {
@@ -125,12 +123,15 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
       }}
       hidden={(drawerOpen && !observe) || !inspectorOpen}
     >
-      <SheetGrabber onDismiss={onClose} />
       <div className={styles.inspectorHeader}>
-        <h2 className={styles.layerTitle}><Layers2 size={19} aria-hidden="true" />图层</h2>
+        <div className={styles.compactLayerHeader} style={{ flex: 1, paddingLeft: 4 }}>
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Layers2 size={15} aria-hidden="true" />图层
+          </strong>
+        </div>
         <button type="button" className={styles.inspectorClose} aria-label="关闭图层" title="关闭"
           onClick={() => { onCancelLayerDismiss(); onClose() }}>
-          <X size={18} aria-hidden="true" />
+          <X size={15} aria-hidden="true" />
         </button>
       </div>
 
@@ -176,19 +177,19 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
           <div className={styles.cloudAppearance}>
             <div className={styles.cloudColorRow}>
               <span>着色</span>
-              <SegmentedControl className={`${styles.colorModeSwitch} ${styles.heightModeSwitch}`} aria-label="点云着色">
+              <div className={`${styles.colorModeSwitch} ${styles.heightModeSwitch}`} role="group" aria-label="点云着色">
                 <button type="button" aria-pressed={cloudColorMode === 'structure'} onClick={() => onCloudColorModeChange('structure')}>结构</button>
                 <button type="button" aria-pressed={cloudColorMode === 'height'} onClick={() => onCloudColorModeChange('height')}>高度</button>
                 <button type="button" aria-pressed={cloudColorMode === 'neutral'} onClick={() => onCloudColorModeChange('neutral')}>单色</button>
-              </SegmentedControl>
+              </div>
             </div>
             {onToggleEdl && (
               <div className={styles.cloudColorRow}>
                 <span>立体轮廓</span>
-                <SegmentedControl className={styles.colorModeSwitch} aria-label="立体轮廓增强">
+                <div className={styles.colorModeSwitch} role="group" aria-label="立体轮廓增强">
                   <button type="button" aria-pressed={edlEnabled} onClick={() => { if (!edlEnabled) onToggleEdl() }}>开启</button>
                   <button type="button" aria-pressed={!edlEnabled} onClick={() => { if (edlEnabled) onToggleEdl() }}>关闭</button>
-                </SegmentedControl>
+                </div>
               </div>
             )}
             {cloudColorMode !== 'neutral' && (
@@ -207,11 +208,11 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
             </label>
             <div className={styles.cloudColorRow}>
               <span>高度视图</span>
-              <SegmentedControl className={`${styles.colorModeSwitch} ${styles.heightModeSwitch}`} aria-label="点云高度范围">
+              <div className={`${styles.colorModeSwitch} ${styles.heightModeSwitch}`} role="group" aria-label="点云高度范围">
                 <button type="button" aria-pressed={cloudHeightMode === 'all'} onClick={() => onCloudHeightModeChange('all')}>全图</button>
                 <button type="button" aria-pressed={cloudHeightMode === 'follow'} onClick={() => onCloudHeightModeChange('follow')}>跟随</button>
                 <button type="button" aria-pressed={cloudHeightMode === 'fixed'} onClick={() => onCloudHeightModeChange('fixed')}>固定</button>
-              </SegmentedControl>
+              </div>
             </div>
             {cloudHeightMode !== 'all' && (
               <div className={styles.cloudHeightSettings}>

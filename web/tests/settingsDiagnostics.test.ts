@@ -73,8 +73,6 @@ function settings(search = '') {
         },
       }
       if (name === 'react-dom') return { createPortal: (view: unknown) => view }
-      if (name === './SheetGrabber') return { SheetGrabber: () => null }
-      if (name === './SegmentedControl') return { SegmentedControl: 'div' }
       if (name === './agentConversation/ModelConnections') return { ModelConnections: () => null }
       if (name === './agentConversation/Bot') return { Bot: () => null }
       if (name === './agentConversation/BotStudio') return { BotStudio: () => null }

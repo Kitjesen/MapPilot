@@ -105,8 +105,6 @@ test('dead SurfaceSettings is deleted and global Settings has no map tab or surf
   assert.doesNotMatch(hookSrc, /surfaceOptions|SurfaceOptions|setTarget|request|MapSettingsFocus/)
 
   const Settings = component('SettingsMenu', {
-    './SheetGrabber': { SheetGrabber: () => null },
-    './SegmentedControl': { SegmentedControl: 'div' },
     './agentConversation/ModelConnections': { ModelConnections: () => null },
     './agentConversation/Bot': { Bot: () => null },
     './agentConversation/BotStudio': { BotStudio: () => null },

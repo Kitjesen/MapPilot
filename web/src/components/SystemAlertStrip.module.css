@@ -61,12 +61,11 @@
   gap: 8px;
   min-height: 38px;
   padding: 4px 12px;
-  border-radius: 22px;
-  background: var(--hud-material);
-  backdrop-filter: blur(var(--hud-blur)) saturate(145%);
+  border-radius: 12px;
+  background: var(--hud-surface);
   color: var(--tone);
-  font-size: var(--type-secondary);
-  font-weight: 550;
+  font-size: var(--type-caption);
+  font-weight: 600;
   pointer-events: auto;
   animation: alert-in 180ms var(--ease-out);
 }
@@ -74,7 +73,7 @@
 .item[data-severity='danger'] { --tone: var(--hud-danger); }
 .item[data-severity='info'] { --tone: var(--hud-selected); }
 
-.severityIcon { flex-shrink: 0; stroke-width: 2.1; }
+.severityIcon { flex-shrink: 0; }
 .label {
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -105,8 +104,8 @@
   min-height: 32px;
   padding: 3px 10px;
   border: 0;
-  border-radius: var(--r-full);
-  background: var(--control-bg);
+  border-radius: 8px;
+  background: var(--hud-field);
   color: var(--hud-fg);
   font-size: 13px;
   font-weight: 600;
@@ -152,7 +151,7 @@
 
 @media (max-width: 760px) {
   .strip[data-inline] { justify-content: flex-start; gap: 5px; }
-  .item { gap: 6px; padding-inline: 9px; min-height: 36px; font-size: 13px; }
+  .item { gap: 6px; padding-inline: 9px; min-height: 35px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .item {

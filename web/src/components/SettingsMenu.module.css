@@ -4,33 +4,34 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgb(0 0 0 / 26%);
-  backdrop-filter: blur(14px) saturate(115%);
+  background: rgba(242, 243, 247, 0.42);
+  backdrop-filter: blur(10px);
   z-index: 100;
   animation: overlay-reveal var(--duration-ui) var(--ease-out);
 }
 
 :global([data-theme='dark']) .backdrop {
-  background: rgb(0 0 0 / 48%);
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(8px);
 }
 
 .panel {
-  display: grid;
-  grid-template-columns: 194px minmax(0, 1fr) 62px;
-  grid-template-rows: 76px minmax(0, 1fr);
-  width: min(830px, 100%);
+  width: min(712px, 100%);
   min-height: min(440px, calc(100dvh - 48px));
   max-height: min(740px, calc(100dvh - 48px));
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  border-radius: 30px;
+  padding: 0;
   background: var(--hud-surface-elevated);
+  border-radius: 21px;
   box-shadow: var(--shadow-lg);
   color: var(--hud-fg);
   outline: none;
-  animation: panel-reveal 230ms var(--ease-settle);
+  animation: panel-reveal var(--duration-panel) var(--ease-out);
 }
 
-.panel:has(.preferences) {
+.panel:has(.themeOptions) {
   min-height: 0;
 }
 
@@ -40,80 +41,75 @@
   max-height: calc(100dvh - 48px);
 }
 
-.header { display: contents; }
+.header {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 16px 22px;
+  gap: 16px;
+  border-radius: var(--hud-radius) var(--hud-radius) 0 0;
+  background: transparent;
+}
 
 .header h2 {
-  align-self: center;
   margin: 0;
-  padding-left: 26px;
-  font-size: 23px;
-  font-weight: 650;
-  letter-spacing: -.03em;
-  line-height: 1.2;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   color: var(--hud-fg);
 }
 
-.header .categoryTitle {
-  grid-area: 1 / 2;
-  padding-left: 22px;
-  font-size: 20px;
-  letter-spacing: -.02em;
-}
-
-.header > .iconButton {
-  grid-area: 1 / 3;
-  align-self: center;
-  justify-self: start;
-  border-radius: 50%;
-}
-
 .categories {
-  grid-area: 2 / 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 0 0 20px 14px;
-  min-height: 0;
-  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  justify-self: center;
+  width: min(396px, 100%);
+  min-width: 0;
+  gap: 3px;
+  margin: 0;
+  padding: 3px;
+  border: 0;
+  border-radius: 11px;
+  background: var(--hud-field);
 }
 
 .categories button {
   display: flex;
   align-items: center;
-  gap: 11px;
-  min-height: 46px;
-  padding: 7px 12px;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 10px;
   border: 0;
-  border-radius: 14px;
+  border-radius: 8px;
   background: transparent;
-  color: var(--hud-fg);
-  font: 500 15px/1.25 var(--font-ui);
+  color: var(--hud-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
 
-.categories button:hover { background: var(--hud-field); }
+.categories button:hover {
+  color: var(--hud-fg);
+}
+
+.categories button:hover:not([aria-current="page"]) {
+  background: var(--hud-hover);
+}
+
 .categories button[aria-current="page"] {
-  background: var(--hud-selection);
+  background: var(--hud-fg);
+  color: var(--bg-layer-1);
   font-weight: 600;
 }
 
-.categories button:focus-visible { outline-offset: -2px; }
-
-.categoryIcon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  border-radius: 8px;
-  background: #74747b;
-  color: #fff;
+.categories button:focus-visible {
+  outline-offset: -2px;
 }
-
-[data-section="assistant"] .categoryIcon { background: #8956dc; }
-[data-section="devices"] .categoryIcon { background: #087ae6; }
-[data-section="system"] .categoryIcon { background: #218e52; }
 
 .iconButton {
   display: grid;
@@ -140,21 +136,20 @@
 }
 
 .body {
-  grid-area: 2 / 2 / 3 / -1;
   display: flex;
   flex: 1;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  border-radius: 0 0 var(--hud-radius) var(--hud-radius);
+  background: transparent;
 }
 
 .content {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 0 26px 28px 22px;
-  animation: overlay-reveal var(--duration-ui) var(--ease-out);
+  padding: 22px 24px 24px;
 }
 
 .content h3 {
@@ -220,13 +215,6 @@
   color: var(--hud-fg);
 }
 
-.preferences,
-.resetRow {
-  background: var(--hud-group);
-  border-radius: 21px;
-  padding: 6px 16px;
-}
-
 .themeOptions,
 .languageSection,
 .resetRow,
@@ -238,61 +226,60 @@
   gap: 16px;
 }
 
-.themeOptions, .languageSection { min-height: 68px; }
 .themeOptions h3,
 .languageSection h3,
 .resetRow h3 {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  font-size: 15px;
-  font-weight: 530;
+  gap: 9px;
 }
 
 .themeOptions h3 svg,
 .languageSection h3 svg,
-.resetRow h3 svg { color: var(--hud-muted); flex-shrink: 0; }
+.resetRow h3 svg { color: var(--hud-muted); }
 
 .themeOptions p,
-.resetRow p { margin: 3px 0 0 29px; line-height: 1.4; font-size: 13px; }
+.resetRow p { margin: 3px 0 0 26px; }
 
-.resetRow {
-  min-height: 86px;
-  margin-top: 16px;
-  padding-block: 14px;
-}
+.languageSection,
+.resetRow { margin-top: 24px; }
 
-.resetRow .actionButton {
-  min-height: 40px;
-  border-radius: var(--r-full);
-  background: color-mix(in srgb, var(--hud-action) 12%, transparent);
-  color: var(--hud-action);
-  font-size: 14px;
-}
-
-.resetRow .actionButton:hover { background: color-mix(in srgb, var(--hud-action) 18%, transparent); }
+.resetRow .actionButton { min-height: 38px; }
 
 .downloadRow,
 .rowSection { padding-top: 16px; }
-.rowSection { flex-wrap: wrap; }
 
 .segmented {
-  composes: track from './SegmentedControl.module.css';
+  display: inline-flex;
   flex-shrink: 0;
+  padding: 3px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--hud-field);
+  gap: 2px;
 }
 
-.themeOptions .segmented { width: 242px; }
-.languageSection .segmented { width: 162px; }
-.rowSection .segmented { max-width: 100%; }
+.segmented button {
+  min-height: 33px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-muted);
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
 
-@media (prefers-reduced-motion: no-preference) {
-  .header button, .actionButton, .ghostButton {
-    transition: background-color 160ms ease, scale 240ms var(--ease-settle);
-  }
-  .header button:active, .actionButton:active, .ghostButton:active {
-    scale: .96;
-    transition-duration: 75ms;
-  }
+.segmented button:hover {
+  color: var(--hud-fg);
+}
+
+.segmented button[aria-pressed="true"] {
+  background: var(--hud-fg);
+  color: var(--bg-layer-1);
+  font-weight: 600;
 }
 
 .actionButton {
@@ -701,99 +688,51 @@
   }
 }
 
-/* Category changes can grow the content without moving the sidebar under the pointer. */
-@media (min-width: 761px) {
+@media (max-width: 640px) {
   .backdrop {
-    --settings-top: clamp(24px, 50dvh - 244px, 22dvh);
-    align-items: start;
-    padding-top: var(--settings-top);
-  }
-  .panel {
-    min-height: min(440px, 100dvh - var(--settings-top) - 24px);
-    max-height: min(740px, 100dvh - var(--settings-top) - 24px);
-  }
-  .expandedPanel { max-height: calc(100dvh - var(--settings-top) - 24px); }
-}
-
-@media (max-width: 760px) {
-  /* Keep the independent stop reachable below the sheet. */
-  .backdrop {
-    --stop-space: calc(60px + max(14px, env(safe-area-inset-bottom)));
-    padding: max(12px, env(safe-area-inset-top)) 8px var(--stop-space);
-    align-items: end;
+    padding: 12px;
   }
 
   .panel {
-    display: flex;
-    flex-direction: column;
-    width: min(560px, 100%);
-    min-height: min(460px, 65dvh);
-    max-height: calc(100dvh - var(--stop-space) - max(12px, env(safe-area-inset-top)));
-    animation: sheet-reveal 300ms var(--ease-spring);
+    max-height: calc(100dvh - 24px);
   }
 
   .header {
-    display: grid;
-    flex: none;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    padding: 0 14px 12px;
-    row-gap: 10px;
+    padding: 11px 12px 9px;
+    gap: 10px;
   }
 
-  .header h2 { padding-left: 6px; font-size: 24px; }
-  .header .categoryTitle { display: none; }
-  .header > .iconButton { grid-area: 1 / 2; width: 40px; height: 40px; }
-
-  .categories {
-    grid-area: 2 / 1 / 3 / -1;
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0;
-    padding: 3px;
-    border-radius: 15px;
-    background: var(--hud-field);
+  .content {
+    padding: 14px 12px 18px;
   }
 
-  .categories button {
-    justify-content: center;
-    min-height: 38px;
-    font-size: 13px;
-    padding-inline: 0;
-    border-radius: 12px;
-    color: var(--hud-muted);
+  .diagnosticList {
+    grid-template-columns: 1fr;
   }
-
-  .categories button[aria-current="page"] {
-    color: var(--hud-fg);
-    background: var(--hud-thumb);
-    box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
-  }
-
-  .categoryIcon { display: none; }
-  .content { padding: 0 14px 18px; }
-  .preferences, .resetRow { padding-inline: 12px; border-radius: 19px; }
-  .themeOptions, .languageSection, .resetRow { gap: 8px; }
-  .themeOptions .segmented { width: min(66%, 225px); }
-  .languageSection .segmented { width: min(56%, 156px); }
-  .segmented > button { padding-inline: 3px; }
-  .themeOptions p, .resetRow p { margin-left: 0; text-wrap: pretty; }
-  .resetRow .actionButton { padding-inline: 10px; }
-  .diagnosticList { grid-template-columns: 1fr; }
 }
 
-@media (max-width: 380px) {
-  .themeOptions, .languageSection {
-    flex-direction: column;
-    align-items: stretch;
-    padding-block: 10px;
+@media (max-width: 560px) {
+  .themeOptions, .languageSection, .resetRow { gap: 8px; }
+  .themeOptions p, .resetRow p { margin-left: 0; text-wrap: pretty; }
+  .resetRow .actionButton { padding-inline: 10px; }
+  .themeOptions .segmented button,
+  .languageSection .segmented button { padding-inline: 9px; }
+
+  .header .categories {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: stretch;
+    width: 100%;
   }
-  .themeOptions .segmented, .languageSection .segmented { width: 100%; }
-  .themeOptions h3, .languageSection h3, .resetRow h3 { font-size: 14px; }
-  .themeOptions p { display: inline; margin-left: 8px; }
-  .resetRow { margin-top: 12px; }
-  .resetRow .actionButton { font-size: 13px; }
-  .categories button { font-size: 12px; }
+
+  .header > .iconButton {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .categories button svg {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

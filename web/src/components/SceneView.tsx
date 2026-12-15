@@ -1698,19 +1698,6 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [goal.pendingGoal])
   const handleToggleTeleop = useCallback(() => { setDrawerOpen(false); setTeleopMode(v => !v) }, [])
   const handleToggleCamera = useCallback(() => { setCameraExpanded(false); setCameraPreference(v => !v) }, [])
-  useEffect(() => {
-    if (!inspectorOpen) return
-    const hud = workspaceRef.current?.querySelector<HTMLElement>('.' + styles.hudLayout)
-    const panel = inspectorPanelRef.current
-    if (!hud || !panel) return
-    // Mobile alerts wrap and telemetry unfolds above the layer sheet.
-    const observer = new ResizeObserver(() => {
-      panel.style.setProperty('--hud-end', (hud.offsetTop + hud.offsetHeight + 10) + 'px')
-    })
-    observer.observe(hud)
-    return () => observer.disconnect()
-  }, [inspectorOpen])
-
   const handleToggleLayers = useCallback(() => {
     if (inspectorOpen && !drawerOpen) setInspectorOpen(false)
     else { setInspectorOpen(true); setDrawerOpen(false); setCameraExpanded(false) }

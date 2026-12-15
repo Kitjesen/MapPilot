@@ -23,29 +23,9 @@ controls borderless and show selection with a solid fill. Start without a
 reference grid or synthetic floor frames. Let operators enable the grid in
 Layers. Preserve route, measurement, safety and keyboard focus indicators.
 
-Use translucent material only for floating controls. Keep point clouds and
-sensor imagery unobstructed. Use the system typeface on Apple devices and
-the bundled fonts where needed. Reserve green for live indicators and
-enabled switches, amber for warnings and red for stop actions or faults.
-The control owner and motion readiness are separate signals.
-
-The gear opens settings directly. Hovering the gear leaves the dock in
-place. A persistent sidebar keeps desktop categories under the pointer.
-On phones, settings and layers rise from the bottom above the independent
-stop. Drag the grabber to dismiss. A short pull or cancelled gesture
-returns to the sheet. Scrolling the content leaves the sheet in place.
-Keep the close button and keyboard path available with reduced motion.
-
-Offer System, Light and Black as text buttons in General settings. The
-selection follows a horizontal drag and commits when released. Arrow keys,
-Home and End select display options. Keep this interaction scoped to theme,
-language and point-cloud presentation. Mode controls show the confirmed
-mode and retain their explicit actions. Keep engineering metadata out of
-General settings. Explain which layout preferences reset before reloading.
-
-See Apple's guidance on [materials](https://developer.apple.com/design/human-interface-guidelines/materials),
-[sheets](https://developer.apple.com/design/human-interface-guidelines/sheets)
-and [motion](https://developer.apple.com/design/human-interface-guidelines/motion).
+Offer System, Light and Black as text buttons in General settings.
+Keep engineering metadata out of General settings. Explain which layout
+preferences will reset before the page reloads.
 
 ## Business workspaces — 2026-11-10 (current)
 
@@ -307,8 +287,9 @@ The two parameter cards share one row; their native slider hit areas remain44px.
 Point-cloud background choices use compact 44 px rows with icon and label
 side by side. General settings fit their content without a minimum height.
 
-On smaller screens, place the four settings categories below the title and
-keep the close control at the trailing edge. The scene dock groups spatial,The scene dock groups spatial, top-down and fit-map controls at its right
+Settings categories sit beside the dialog title, with the close control fixed at
+the far end. Long localized labels scroll within the category strip on narrow
+screens. The scene dock groups spatial, top-down and fit-map controls at its right
 edge as distinct 40 px icons with accessible names and hover titles. Mapping menus
 retain their text labels. Preserve the 920 px dock width and existing drag bounds.
 

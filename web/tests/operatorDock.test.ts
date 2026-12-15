@@ -46,9 +46,7 @@ test('dock hover waits, cancels a pass, closes on exit and releases timers', t =
   assert.ok(effect)
   const handlers = new Map<string, (event: object) => void>()
   let collapsed = true
-  let overSettings = false
   const dock = {
-    querySelector: (selector: string) => selector === '[data-settings]:hover' && overSettings ? {} : null,
     addEventListener: (key: string, handler: (event: object) => void) => handlers.set(key, handler),
     removeEventListener: (key: string) => handlers.delete(key),
     contains: () => false,
@@ -59,12 +57,6 @@ test('dock hover waits, cancels a pass, closes on exit and releases timers', t =
       exports, dockRef: { current: dock }, dragRef: { current: null }, document: { activeElement: null }, setTimeout, clearTimeout,
       setCollapsed: (value: boolean) => { collapsed = value }
     })
-  overSettings = true
-  handlers.get('pointerenter')!({ pointerType: 'mouse' })
-  t.mock.timers.tick(300)
-  assert.equal(collapsed, true, 'hovering the settings button must not move it')
-  overSettings = false
-  handlers.get('pointerleave')!({ pointerType: 'mouse' })
   handlers.get('pointerenter')!({ pointerType: 'mouse' })
   t.mock.timers.tick(100)
   assert.equal(collapsed, true)
