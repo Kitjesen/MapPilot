@@ -317,3 +317,28 @@ def test_frame_major_single_obs_v0_0_13v_loads_and_matches_contract():
     assert targets.shape == (16,) and np.isfinite(targets).all()
     torques = pol.clip_torques(np.full(16, 200.0), np.full(16, 10.0))
     np.testing.assert_array_equal(torques, [120.0] * 12 + [17.0] * 4)
+
+
+def test_frame_major_single_obs_v0_0_14k_loads_and_matches_contract():
+    pytest.importorskip("onnxruntime")
+    from sim.runtime.control.policy_loader import load_policy
+
+    root = Path(__file__).resolve().parents[2]
+    onnx_path = root / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14k_m1251.onnx"
+    pol = load_policy(str(onnx_path))
+    assert isinstance(pol, CtsPolicy)
+    assert pol._single_input_name == "obs"
+    assert pol._frame_major is True
+    assert pol.delta is None
+    assert pol._use_dcmotor_clip is True
+    assert pol.zero_wheels_at_idle is False
+    np.testing.assert_allclose(pol.position_scale, [0.125, 0.25, 0.25] * 4)
+    np.testing.assert_allclose(pol.kp[:12], 90.0)
+    np.testing.assert_allclose(pol.kd[:12], 6.93)
+    obs = _observation(pol)
+    targets = pol.infer(obs)
+    assert targets.shape == (16,) and np.isfinite(targets).all()
+    plateau = pol.clip_torques(np.full(16, 200.0), np.full(16, 10.0))
+    np.testing.assert_array_equal(plateau, [120.0] * 12 + [17.0] * 4)
+    rolloff = pol.clip_torques(np.full(16, 200.0), np.full(16, 15.0))
+    np.testing.assert_allclose(rolloff[:12], 240.0 * (1.0 - 15.0 / 20.94), atol=1e-6)

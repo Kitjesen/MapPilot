@@ -16,8 +16,8 @@ def test_development_entrypoints_follow_robot_default_controller():
     from drivers.sim.mujoco.driver import MujocoDriverModule
 
     policy = resolve_robot_default_policy(ROOT, "thunderv4@1.0.3")
-    assert policy["artifact"].name == "policy_locomotion_v0_0_13v_m1001.onnx"
-    assert policy["manifest"].name == "policy_v0_0_13v_m1001_manifest.json"
+    assert policy["artifact"].name == "policy_locomotion_v0_0_14k_m1251.onnx"
+    assert policy["manifest"].name == "policy_v0_0_14k_m1251_manifest.json"
     assert Path(RobotConfig.default_thunder_v4().policy_onnx) == policy["artifact"]
     assert Path(MujocoDriverModule(drive_mode="policy")._policy_path) == policy["artifact"]
     assert native_dds_sensors._resolve_policy_path_for_drive("policy", "") == policy["artifact"]

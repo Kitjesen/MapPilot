@@ -126,8 +126,8 @@ def test_explicit_stair_session_is_resolved_with_real_policy_bindings(tmp_path: 
     saved = tmp_path / "control.json"
     saved.write_text(json.dumps(plan.simulation["control_plan"]), encoding="utf-8")
     policy = load_control_plan(saved).controllers[0].policy
-    assert policy.artifact.endswith("policy_locomotion_v0_0_13v_m1001.onnx")
-    assert policy.manifest.endswith("policy_v0_0_13v_m1001_manifest.json")
+    assert policy.artifact.endswith("policy_locomotion_v0_0_14k_m1251.onnx")
+    assert policy.manifest.endswith("policy_v0_0_14k_m1251_manifest.json")
     assert policy.profiles["stairs_up"] == {"artifact": policy.artifact, "manifest": policy.manifest}
     assert policy.profiles["stairs_down"] == policy.profiles["stairs_up"]
     assert RunPlan.from_dict(plan.as_dict()) == plan

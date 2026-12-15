@@ -337,8 +337,9 @@ def _rename_tree(elem: ET.Element, show_collisions: bool) -> None:
         elem.attrib.setdefault("group", "3")
         elem.attrib.setdefault("contype", "1")
         elem.attrib.setdefault("conaffinity", "15")
+        elem.attrib.setdefault("condim", "1")
         elem.attrib.setdefault("solref", "0.004 1")
-        elem.attrib.setdefault("friction", "0.9 0.2 0.2")
+        elem.attrib.setdefault("friction", "0.8 0.005 0.0001")
         if not show_collisions:
             # MuJoCo continues to use these geoms for contact.  Only their
             # render alpha is zeroed, so the CAD mesh remains the visible body.
@@ -367,7 +368,8 @@ def _mark_wheel_collisions(body: ET.Element) -> None:
             if geom.attrib.get("type") == "cylinder" and geom.attrib.get("contype") != "0":
                 geom.attrib["name"] = f"{leg}_wheel"
                 geom.attrib["class"] = "rubber_wheel"
-                # Let the wheel material replace the generic collision friction.
+                # Let the wheel material replace the generic collision friction and contact dim.
+                geom.attrib.pop("condim", None)
                 geom.attrib.pop("friction", None)
     for child in body.findall("body"):
         _mark_wheel_collisions(child)
@@ -442,14 +444,14 @@ def _build_model(urdf_path: Path, scene: str = "flat", show_collisions: bool = F
         {"condim": "4", "contype": "1", "conaffinity": "15", "solref": "0.004 1"},
     )
     leg_default = ET.SubElement(default, "default", {"class": "leg_joint_param"})
-    ET.SubElement(leg_default, "joint", {"damping": "0.01", "frictionloss": "0.01", "armature": "0.01"})
+    ET.SubElement(leg_default, "joint", {"damping": "0.05", "frictionloss": "0.01", "armature": "0.032"})
     wheel_joint_default = ET.SubElement(default, "default", {"class": "wheel_joint_param"})
-    ET.SubElement(wheel_joint_default, "joint", {"damping": "0.02", "frictionloss": "0.01", "armature": "0.01"})
+    ET.SubElement(wheel_joint_default, "joint", {"damping": "0.01", "frictionloss": "0.01", "armature": "0.003"})
     wheel_default = ET.SubElement(default, "default", {"class": "rubber_wheel"})
     ET.SubElement(
         wheel_default,
         "geom",
-        {"condim": "4", "solref": "0.004 1", "friction": "1.0 0.005 0.0001", "rgba": "0.12 0.12 0.12 1"},
+        {"condim": "4", "priority": "1", "solref": "0.004 1", "friction": "1.0 0.005 0.0001", "rgba": "0.12 0.12 0.12 1"},
     )
 
     custom = ET.SubElement(mujoco_root, "custom")
@@ -514,7 +516,9 @@ def _build_model(urdf_path: Path, scene: str = "flat", show_collisions: bool = F
         base.append(copy.deepcopy(visual_geom))
 
     for geom in raw_worldbody.findall("geom"):
-        base.append(copy.deepcopy(geom))
+        copied = copy.deepcopy(geom)
+        copied.attrib["condim"] = "1"
+        base.append(copied)
 
     for body in raw_worldbody.findall("body"):
         renamed = copy.deepcopy(body)
@@ -616,8 +620,8 @@ def _validate(
     if actuator_names != ACTUATOR_ORDER:
         raise RuntimeError(f"Unexpected actuator order:\n  got:      {actuator_names}\n  expected: {ACTUATOR_ORDER}")
     mass = float(model.body_mass.sum())
-    if abs(mass - 45.8086) > 1e-3:
-        raise RuntimeError(f"Unexpected V4 mass {mass:.6f}; expected 45.8086 kg")
+    if abs(mass - 49.1521) > 1e-3:
+        raise RuntimeError(f"Unexpected V5-aligned mass {mass:.6f}; expected 49.1521 kg")
     for key_name in ("v4_board_stand", "v4_nominal_stand"):
         if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, key_name) < 0:
             raise RuntimeError(f"Generated XML is missing the {key_name} keyframe")

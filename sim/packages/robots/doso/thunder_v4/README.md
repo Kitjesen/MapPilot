@@ -20,17 +20,19 @@ python D:\inovxio\brain\lingtu\sim\packages\robots\doso\thunder_v4\tools\check_t
 Collision primitives are physically enabled but transparent by default. For a
 geometry-debug XML, add `--show-collisions` to either generator command.
 
-Generated hardware contract:
+Generated hardware contract (V5-aligned for `v0.0.14k m1251`):
 
-- total modeled mass: `45.8086 kg`
+- total modeled mass: `49.1521 kg`
 - free floating `base_link`
 - RobotLab-compatible joint names and policy action order
 - actuator order: 12 leg joints first, then 4 wheel joints
-- leg actuator limit: `120 Nm`
-- wheel actuator limit: `17 Nm`
-- leg speed limit: `17.48 rad/s`; wheel speed limit: `44 rad/s`
-- Wheel collision radius is copied from the selected URDF; the checked-in
-  MJCF uses `0.093 m`.
+- leg actuator limit: `120 Nm` (RS04 48V, saturation `240 Nm`)
+- wheel actuator limit: `17 Nm` (RS02 48V, saturation `24 Nm`)
+- leg speed limit: `20.94 rad/s`; wheel speed limit: `42.93 rad/s`
+- leg joint armature/damping: `0.032 / 0.05`; wheel joint armature/damping: `0.003 / 0.01`
+- unlocked joint ranges matching V5 training physics: `*_thigh_joint` `[-3.14, 3.14]`, `RR_calf_joint` `[-6.28, 0]`, `RL_calf_joint` `[0, 6.28]`
+- Wheel collision radius aligned to V5 training geometry: `0.10 m`.
+- Leg link geometry and contact contract aligned to V5 training asset (`*_calf z=-0.04115 m`, `*_foot`; non-wheel robot collision geoms `condim=1`, `*_wheel priority=1 condim=4`).
 - `v4_board_stand` starts the simulation at the deployed W5 standing angles and
   the `0.46 m` training reset height above the spawn origin.
 - `v4_nominal_stand` is the reference for regenerating the shared navigation

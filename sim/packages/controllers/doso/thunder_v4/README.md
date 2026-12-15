@@ -12,15 +12,15 @@ robot package selects it through `defaults.controller`; current ordinary and
 stair sessions inherit that default. Sessions that explicitly set
 `controller: null` still disable control.
 
-The selected model is `cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx`, described by
-`cts_moe/policy/policy_v0_0_13v_m1001_manifest.json`, with adapter plugin
+The selected model is `cts_moe/policy/policy_locomotion_v0_0_14k_m1251.onnx`, described by
+`cts_moe/policy/policy_v0_0_14k_m1251_manifest.json`, with adapter plugin
 `thunderv4_cts_moe`. It accepts `obs[1,530]` (ten 53-dim frames stacked oldest first,
-frame-major), produces 16 actions (`position_scale=0.25` for legs, `velocity_scale=5.0`
-for wheels), and runs inference at 50 Hz with a 200 Hz low-level loop. `CtsPolicy` also
-retains backward compatibility with the earlier dual-input `policy_cts_moe_v39_61128.onnx`
-(`history[1,530]` + `single_obs[1,53]`). The ordinary policy and navigation's `stairs_up` /
-`stairs_down` aliases all resolve to this same artifact; they do not switch between flat
-and stair models.
+frame-major), produces 16 actions (`position_scale=[0.125,0.25,0.25]` for `[hip,thigh,calf]`,
+`velocity_scale=5.0` for wheels), and runs inference at 50 Hz with a 200 Hz low-level loop.
+`CtsPolicy` also retains compatibility with `policy_locomotion_v0_0_13v_m1001.onnx` and
+the earlier dual-input `policy_cts_moe_v39_61128.onnx` (`history[1,530]` + `single_obs[1,53]`).
+The ordinary policy and navigation's `stairs_up` / `stairs_down` aliases all resolve to this
+same artifact; they do not switch between flat and stair models.
 
 The selection chain is RobotPackage `defaults.controller` -> this controller's
 `policy` and `adapter` -> Catalog `control_plan` -> the published Product RunPlan.

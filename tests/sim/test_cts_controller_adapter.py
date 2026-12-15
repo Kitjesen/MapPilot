@@ -30,7 +30,7 @@ from sim.runtime.control.thunder.cts_policy import TERM_DIMS
 from sim.runtime.control.thunder.legacy_controller import DART_ACTUATOR_ORDER, MUJOCO_ACTUATOR_ORDER
 
 ROOT = Path(__file__).resolve().parents[2]
-POLICY = "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx"
+POLICY = "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14k_m1251.onnx"
 GENERATION = GenerationStamp(0, 0)
 
 
